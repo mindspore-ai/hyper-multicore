@@ -102,6 +102,7 @@ def main() -> int:
 
     nn_common = nn_revisions["common"]
     verify_git_dependency(nn_common, ops_nn_source, dependency_name="ops_nn.common")
+    verify_git_dependency(nn_revisions["situ"], ops_nn_source, dependency_name="ops_nn.situ")
     verify_git_dependency(
         transformer_revisions["gmm"],
         ops_transformer_source,
@@ -116,6 +117,7 @@ def main() -> int:
         verify_git_dependency(lock["ops_tensor"], ops_tensor_source, dependency_name="ops_tensor")
 
     ops_nn_copy = work_dir / "adapter-inputs" / "ops-nn"
+    situ_copy = work_dir / "adapter-inputs" / "ops-nn-situ"
     transformer_copy = work_dir / "adapter-inputs" / "ops-transformer"
     transformer_mhc_copy = work_dir / "adapter-inputs" / "ops-transformer-mhc"
     _export_git_tree(
@@ -136,6 +138,9 @@ def main() -> int:
         transformer_revisions["mhc"]["commit"],
         _OPS_TRANSFORMER_MHC_PATHS,
     )
+    situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
+    _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
+    _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
     _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"])
     _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
@@ -147,6 +152,11 @@ def main() -> int:
         transformer_copy,
         transformer_mhc_copy,
     )
+    for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
+        kernel = source_root / operator / "op_kernel"
+        for name in ("situ_glu", "situ_glu_grad"):
+            (kernel / name).mkdir()
+            shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
     if ops_tensor_source is not None:
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
