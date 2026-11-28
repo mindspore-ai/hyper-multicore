@@ -48,6 +48,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.backward.tiling_tables impor
     get_w1_grad_tiling_bytes,
     get_w2_grad_tiling_bytes,
 )
+from hyper_multicore.modules.mega_moe.spec import expert_event_layout
 from hyper_multicore.scheduler.builder import allocate_graph_config
 from hyper_multicore.scheduler.config import (
     RuntimeConfigC,
@@ -112,7 +113,8 @@ def build_config_for_rank(graph: ComputeGraph, tsv: TaskSplitValue, rank_id: int
     Returns:
         Validated runtime image including transport handshakes and profiler metadata.
     """
-    cfg = allocate_graph_config(graph, tsv, num_cube_cores)
+    event_capacity, _ = expert_event_layout(tsv.all_expert_num, tsv.ep)
+    cfg = allocate_graph_config(graph, tsv, num_cube_cores, event_capacity=event_capacity)
     cfg.num_workers    = 2 * num_cube_cores   # A 1:2 mixed launch uses two AIVs per Cube.
 
     # Reset counters
@@ -253,8 +255,9 @@ def _write_common_buffers(context: _GenerationContext) -> None:
     """Write event-counter and GMM workspace payloads."""
     task_values = context.task_values
     output_dir = context.args.output_dir
+    event_capacity, _ = expert_event_layout(task_values.all_expert_num, task_values.ep)
     write_bin(os.path.join(output_dir, 'all_event_counters.bin'),
-              bytes(event_workspace_bytes(task_values.ep, task_values.all_expert_num)))
+              bytes(event_workspace_bytes(task_values.ep, event_capacity)))
     write_bin(os.path.join(output_dir, 'gmm_workspace.bin'),
               bytes(256 * 1024 * 1024))
 
