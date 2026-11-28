@@ -18,11 +18,13 @@ import unittest
 
 from hyper_multicore._core_spec import DEFAULT_CORE_SPEC
 from hyper_multicore.scheduler.config import (
+    ATOMIC_ADD_VALUE_LEN,
+    MIN_EVENT_CAPACITY,
     TaskSplitValue,
     TaskType,
+    align_event_capacity,
     configure_ready_handshake,
     event_workspace_bytes,
-    mega_moe_event_capacity,
     validate_runtime_config,
 )
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -129,25 +131,25 @@ class TestReadyHandshakeConfig(unittest.TestCase):
     def test_ready_event_uses_expanded_counter_capacity(self) -> None:
         """Reserve the ready event and its atomic lanes beyond event 1024."""
         values = TaskSplitValue(tp=1, ep=64, seq_size=128, all_expert_num=1024, top_k=2)
-        config = allocate_runtime_config(16, mega_moe_event_capacity(1024, 64))
+        config = allocate_runtime_config(16, 1104)
         configure_ready_handshake(config, values)
         rebuilt = type(config).from_buffer_copy(bytes(config))
         self.assertEqual(rebuilt.ready_event, values.all_event_num + 3)
         self.assertGreater(rebuilt.ready_event, 1024)
         self.assertEqual(rebuilt.all_event_num_triggers[rebuilt.ready_event], 1)
-        self.assertEqual(event_workspace_bytes(64, 1024), 1104 * 4 + 2 * 65 * 64)
+        self.assertEqual(event_workspace_bytes(64, config.event_capacity), 1104 * 4 + 2 * 65 * 64)
         with self.assertRaisesRegex(ValueError, "event_capacity"):
             configure_ready_handshake(allocate_runtime_config(16), values)
 
     def test_ready_atomic_tail_crosses_event_alignment_boundary(self) -> None:
         """Include ready's final zero lanes when termination alone fits."""
         values = TaskSplitValue(tp=1, ep=71, seq_size=128, all_expert_num=1065, top_k=2)
-        capacity = mega_moe_event_capacity(values.all_expert_num, values.ep)
+        capacity = align_event_capacity(values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN)
         config = allocate_runtime_config(16, capacity)
         configure_ready_handshake(config, values)
         self.assertEqual(capacity, 1136)
         self.assertEqual(config.ready_event, 1114)
-        self.assertLessEqual(config.ready_event + 8, capacity)
+        self.assertLessEqual(config.ready_event + 2 * ATOMIC_ADD_VALUE_LEN, capacity)
 
     def test_single_rank_disables_handshake_and_persistent_tail(self) -> None:
         """EP1 needs neither a peer event nor persistent signal storage."""
@@ -155,7 +157,7 @@ class TestReadyHandshakeConfig(unittest.TestCase):
         config = allocate_runtime_config(16)
         configure_ready_handshake(config, values)
         self.assertEqual(config.ready_event, 0)
-        self.assertEqual(event_workspace_bytes(1, 4), 4096)
+        self.assertEqual(event_workspace_bytes(1, MIN_EVENT_CAPACITY), 4096)
 
 
 if __name__ == "__main__":

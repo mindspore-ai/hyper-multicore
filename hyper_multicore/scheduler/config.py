@@ -45,22 +45,10 @@ SITU_RUNTIME_PROTOCOL_VERSION = 2
 RUNTIME_PROTOCOL_VERSION = 3
 
 
-def mega_moe_event_capacity(num_experts: int, ep_size: int, compute_stages: int = 3) -> int:
-    """Reserve graph events and the complete atomic write at the last trigger.
-
-    Args:
-        num_experts: Global expert count.
-        ep_size: Expert-parallel group size.
-
-    Returns:
-        Cache-line-aligned event slots, with a minimum of 1024.
-    """
-    if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
-        raise ValueError("num_experts must be positive and divisible by ep_size")
-    # Ready and worker completion follow termination with separate atomic lanes.
-    final_event = num_experts + compute_stages * (num_experts // ep_size) + 4 + ATOMIC_ADD_VALUE_LEN
-    required = final_event + ATOMIC_ADD_VALUE_LEN
-    return max(MIN_EVENT_CAPACITY, (required + 15) // 16 * 16)
+def align_event_capacity(required_slots: int) -> int:
+    """Align the requested event slots to the runtime's counter layout."""
+    slots_per_line = READY_CACHE_LINE_BYTES // ctypes.sizeof(ctypes.c_int32)
+    return max(MIN_EVENT_CAPACITY, (required_slots + slots_per_line - 1) // slots_per_line * slots_per_line)
 
 
 # ── Enums ─────────────────────────────────────────────────────────────────────
@@ -125,6 +113,9 @@ class TaskType(IntEnum):
     TASK_MX_SWIGLU_GRAD_QUANT        = 146
     TASK_SITU_GLU                    = 147
     TASK_SITU_GLU_GRAD               = 148
+    TASK_MX_BMM                    = 152
+    TASK_MX_BMM_PARTIAL            = 153
+    TASK_MX_BMM_REDUCE             = 154
 
 
 SITU_TASKS = (TaskType.TASK_SITU_GLU, TaskType.TASK_SITU_GLU_GRAD)
@@ -530,17 +521,17 @@ def configure_ready_handshake(cfg: RuntimeConfigC, tsv: TaskSplitValue) -> None:
     cfg.all_event_num_triggers[completion_event] = cfg.num_workers
 
 
-def event_workspace_bytes(ep_size: int, num_experts: int, compute_stages: int = 3) -> int:
+def event_workspace_bytes(ep_size: int, event_capacity: int) -> int:
     """Return graph counters plus separate ready and completion generations.
 
     Args:
         ep_size: Number of expert-parallel ranks sharing the symmetric arena.
-        num_experts: Global expert count used to size ordinary event counters.
+        event_capacity: Resolved capacity of the runtime event counters.
 
     Returns:
         Required byte count for one direction's event workspace.
     """
-    counter_bytes = mega_moe_event_capacity(num_experts, ep_size, compute_stages) * ctypes.sizeof(ctypes.c_int32)
+    counter_bytes = event_capacity * ctypes.sizeof(ctypes.c_int32)
     if ep_size <= 1:
         return counter_bytes
     return counter_bytes + 2 * (ep_size + 1) * READY_CACHE_LINE_BYTES

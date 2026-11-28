@@ -73,6 +73,29 @@ def test_extended_image_is_accepted_by_production_cpp_reader():
     assert not reader.valid_runtime(ctypes.create_string_buffer(bytes(damaged)), len(raw), 4096)
 
 
+def test_queue_split_is_validated_by_host_and_native_reader():
+    cfg = install_worker_queues(
+        configuration(), [[0, 1], []], [[2], [], [3, 4, 5], []], candidate_tasks=range(4, 5),
+    )
+    assert list(cfg.vector_task_indices[:4]) == [2, 3, 5, 4]
+    assert cfg.worker_queue_splits == (2, 2, 1, 1, 3, 4)
+    assert serialize_runtime_config(copy_runtime_config(cfg)) == serialize_runtime_config(cfg)
+    raw = serialize_runtime_config(cfg)
+    offset = struct.unpack_from('<I', raw, 44)[0]
+    assert struct.unpack_from('<6I', raw, offset + 6 * 24) == cfg.worker_queue_splits
+
+    abi.TestRuntimeCppReader.setUpClass()
+    reader = abi.TestRuntimeCppReader.reader
+    assert reader.valid_runtime(ctypes.create_string_buffer(raw), len(raw), 4096)
+    assert not reader.valid_runtime(ctypes.create_string_buffer(raw), len(raw) - 1, 4096)
+    damaged = bytearray(raw)
+    struct.pack_into('<I', damaged, offset + 6 * 24 + 4 * 4, 0)
+    assert not reader.valid_runtime(ctypes.create_string_buffer(bytes(damaged)), len(damaged), 4096)
+    cfg.worker_queues[4].wait_mode = 0
+    with pytest.raises(ValueError, match='periodic rescan'):
+        serialize_runtime_config(cfg)
+
+
 def test_strided_views_preserve_master_placement_and_wait_contract():
     """Check strided assignments and their wait policy."""
     cfg = configuration()

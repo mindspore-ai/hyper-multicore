@@ -21,6 +21,7 @@ automatically computes task_num / split_dim for every node from their SplitSpec.
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from heapq import heappop, heappush
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 from hyper_multicore.scheduler.config import TaskDescC, TaskSplitValue
@@ -30,8 +31,11 @@ class OpType(Enum):
     """Operator kinds supported by the multicore compute graph."""
 
     ALLTOALL    = "alltoall"
+    BARRIER     = "barrier"
     AIV_PIPELINE = "aiv_pipeline"
     GMM         = "gmm"
+    BMM         = "bmm"
+    REDUCE      = "reduce"
     QUANTIZE    = "quantize"
     SWIGLU_QUANT = "swiglu_quant"
     SWIGLU_GRAD_QUANT = "swiglu_grad_quant"
@@ -127,11 +131,12 @@ class OperatorNode:
 class ComputeGraph:
     """Directed acyclic graph describing operator execution order."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, prefer_insertion_order: bool = False) -> None:
         """Initialize an empty compute graph."""
         self.task_validator: Optional[Callable[..., None]] = None
         self._nodes_by_name: dict[str, OperatorNode] = {}
         self._insertion_order: list[str] = []  # One concrete name per node, in insertion order.
+        self._prefer_insertion_order = prefer_insertion_order
 
     def add_op(self, op: OperatorNode, *, alias: str | None = None) -> 'ComputeGraph':
         """Add an operator node to the graph.
@@ -174,17 +179,29 @@ class ComputeGraph:
         return self._nodes_by_name[name]
 
     def topological_sort(self) -> List[OperatorNode]:
-        """Kahn's algorithm; insertion order used for tie-breaking."""
+        """Sort by dependencies, preferring ready order or earlier insertion."""
         in_deg = {n: len(self._nodes_by_name[n].predecessors) for n in self._insertion_order}
-        queue  = deque(n for n in self._insertion_order if in_deg[n] == 0)
-        order  = []
+        ready = (name for name, degree in in_deg.items() if degree == 0)
+        if self._prefer_insertion_order:
+            positions = {name: i for i, name in enumerate(self._insertion_order)}
+            queue = [positions[name] for name in ready]  # Already a min-heap.
+
+            def pop_ready():
+                return self._insertion_order[heappop(queue)]
+
+            def add_ready(name):
+                heappush(queue, positions[name])
+        else:
+            queue = deque(ready)
+            pop_ready, add_ready = queue.popleft, queue.append
+        order = []
         while queue:
-            n = queue.popleft()
+            n = pop_ready()
             order.append(self._nodes_by_name[n])
             for succ in self._nodes_by_name[n].successors:
                 in_deg[succ.name] -= 1
                 if in_deg[succ.name] == 0:
-                    queue.append(succ.name)
+                    add_ready(succ.name)
         if len(order) != len(self._insertion_order):
             raise ValueError("ComputeGraph has a cycle")
         return order

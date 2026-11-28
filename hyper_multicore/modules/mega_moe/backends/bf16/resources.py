@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import Any
 import torch
 from ...resources import _MegaMoeExecutionResources
+from ...spec import expert_event_layout
 from .plan import build_mega_moe_plan
 
 class BF16Resources(_MegaMoeExecutionResources):

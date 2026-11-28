@@ -13,6 +13,7 @@
 #include "dynamic_mx_quant_with_dual_axis/arch35/dynamic_mx_quant_with_dual_axis_base.h"
 #include "swiglu_group_quant_with_dual_axis/arch35/swiglu_group_quant_mx_kernel.h"
 #include "swiglu_backward_group_quant_with_dual_axis/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h"
+#include "swiglu_backward_mx_quant_with_dual_axis/arch35/swiglu_backward_mx_quant_with_dual_axis_regbase.h"
 
 
 namespace MulticoreMx {
@@ -62,6 +63,27 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
     bfloat16_t, fp8_e4m3fn_t, half, TPL_MODE_ROTATE, false, false, Clamp>
     op(&tiling, &pipe, r.worker_index);
   op.Init(source, gradient, nullptr, nullptr, nullptr, nullptr, nullptr, row, row_scale, column, column_scale);
+  op.Process();
+}
+
+__aicore__ inline void ExecuteDenseMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+                                               GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
+                                               GM_ADDR column, GM_ADDR column_scale) {
+  SwigluBackwardMxQuantWithDualAxisTilingData tiling{};
+  tiling.usedCoreNum = r.worker_count;
+  tiling.activateLeft = 1;
+  tiling.dimM = count;
+  tiling.dimN = r.columns / 2;
+  tiling.dimGradX = r.columns;
+  tiling.numGroups = tiling.dimBatch = 1;
+  tiling.blockW = r.block_columns;
+  tiling.splitBlockH = r.block_rows;
+  tiling.dimNBlockNum = MxQuantCeil(tiling.dimN, tiling.blockW);
+  tiling.dimNTail = (tiling.dimN - 1) % tiling.blockW + 1;
+  SwigluBackwardMxQuantWithDualAxis::SwigluBackwardMxQuantWithDualAxisBase<
+    bfloat16_t, fp8_e4m3fn_t, TPL_MODE_ROTATE, AscendC::RoundMode::CAST_RINT, 1, TPL_NO_GROUP_INDEX>
+    op(&tiling, &pipe, r.worker_index);
+  op.Init(source, gradient, nullptr, row, row_scale, column, column_scale);
   op.Process();
 }
 
@@ -117,7 +139,9 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
     }
   } else {
     gradient += start * (width / 2) * sizeof(bfloat16_t);
-    if (r.clamp_limit > 0.0f) {
+    if (r.dense_swiglu_grad) {
+      ExecuteDenseMxSwiGLUGrad(r, pipe, count, source, gradient, row, row_scale, column, column_scale);
+    } else if (r.clamp_limit > 0.0f) {
       ExecuteMxSwiGLUGrad<true>(r, pipe, count, source, gradient, row, row_scale, column, column_scale);
     } else {
       ExecuteMxSwiGLUGrad<false>(r, pipe, count, source, gradient, row, row_scale, column, column_scale);

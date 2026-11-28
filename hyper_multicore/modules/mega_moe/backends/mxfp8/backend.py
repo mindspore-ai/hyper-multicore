@@ -24,11 +24,16 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
 from ...resources import _MegaMoeExecutionResources
+from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
+from .launch import require_mxfp8_backend
+from .shared_expert import SharedMatmulTilings
+from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
 from .weights import MXFP8ExpertWeightBinding
 
 
@@ -47,9 +52,11 @@ class _DeviceRuntime:
     runtime: torch.Tensor
     gmm: torch.Tensor
     quant: torch.Tensor
+    bmm: torch.Tensor | None
     event_capacity: int
     host: object
     spec: object
+    shared_group: torch.Tensor | None
 
     @cached_property
     def diagnostics(self) -> Any:
@@ -58,16 +65,22 @@ class _DeviceRuntime:
 
 
 def _device_runtime(host, device, spec):
+    shared_group = None
+    if host.shared_rows is not None:
+        with torch.inference_mode(False):
+            shared_group = torch.full((1,), host.shared_rows, dtype=torch.int64, device=device)
     return _DeviceRuntime(_device_bytes(serialize_runtime_config(host.config), device),
                           _device_bytes(host.gmm_descriptors, device),
-                          _device_bytes(host.quant_descriptors, device), host.config.event_capacity, host, spec)
+                          _device_bytes(host.quant_descriptors, device),
+                          _device_bytes(host.bmm_descriptors, device) if host.bmm_descriptors else None,
+                          host.config.event_capacity, host, spec, shared_group)
 
 
 @dataclass(frozen=True)
 class _MXFP8Plan:
     spec: object
     forward: _DeviceRuntime
-    backward: _DeviceRuntime
+    backward: _DeviceRuntime | None = None
 
 
 class Resources(_MegaMoeExecutionResources):
@@ -100,17 +113,23 @@ class Resources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require arch35")
+        require_mxfp8_backend()
+        if any(self.spec.shared_stage_endpoints):
+            require_queue_backend(SPLIT_QUEUE_LAYOUT)
 
-    def prepare_forward(self, tokens: int, capacity: int, rows: torch.Tensor
-                        ) -> tuple[_MXFP8Plan, tuple[_ForwardBuffers, torch.Tensor]]:
+    def prepare_forward(
+        self, tokens: int, capacity: int, rows: torch.Tensor, *, shared_tilings: SharedMatmulTilings | None = None,
+    ) -> tuple[_MXFP8Plan, tuple[_ForwardBuffers, torch.Tensor]]:
         """Prepare one bounded invocation while count metadata remains on Device."""
-        plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens)
+        plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens, shared_tilings=shared_tilings)
         buffers = _prepare_forward_buffers(self, capacity, rows)
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
 
-    def plan_for_capacity(self, capacity: int, device: torch.device, *,
-                          tokens: int | None = None) -> _MXFP8Plan:
+    def plan_for_capacity(
+        self, capacity: int, device: torch.device, *, tokens: int | None = None,
+        shared_tilings: SharedMatmulTilings | None = None,
+    ) -> _MXFP8Plan:
         """Cache pointer-free Pull plans independently of the live per-expert loads."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
         if coverage > self._token_capacity:
@@ -121,16 +140,23 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        key = (coverage, capacity)
-        if key not in self._plans:
-            spec = replace(active_spec, receive_capacity=capacity)
-            self._plans[key] = _MXFP8Plan(
-                spec, _device_runtime(build_mxfp8_runtime(spec, forward=True), device, spec),
-                _device_runtime(build_mxfp8_runtime(spec, forward=False), device, spec))
+        key = (coverage, capacity, None if shared_tilings is None else shared_tilings.rows)
+        plan = self._plans.get(key)
+        spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
+
+        def build(forward):
+            return _device_runtime(build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings),
+                                   device, spec)
+
+        if plan is None:
+            plan = _MXFP8Plan(spec, build(True))
+        if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
+            plan = replace(plan, backward=build(False))
+        self._plans[key] = plan
         self._plans.move_to_end(key)
         while len(self._plans) > 4:
             self._plans.popitem(last=False)
-        return self._plans[key]
+        return plan
 
 
 def validate_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
@@ -145,14 +171,33 @@ def validate_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.
             raise ValueError("MX physical weights and hidden states must share a device")
 
 
+def validate_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
+                            hidden: torch.Tensor) -> None:
+    """Check the local Dense weights in their original output-by-input layout."""
+    h, width = module.hidden_size, module.shared_intermediate_size
+    weight1, weight2 = weights
+    for root, shape in ((weight1, (2 * width, h)), (weight2, (h, width))):
+        if not isinstance(root, torch.Tensor) or tuple(root.shape) != shape:
+            raise ValueError(f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}")
+        if root.device != hidden.device:
+            raise ValueError("MX shared expert weights and hidden states must share a device")
+        MXFP8ExpertWeightBinding(root, (1, *shape), forward_axis="row").resolve("forward")
+
+
 def forward(
     module: MegaMoeExperts, hidden_states: torch.Tensor, hidden_flat: torch.Tensor,
     topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor],
-    resources: Resources, route: PreparedTopKRoute,
+    resources: Resources, route: PreparedTopKRoute, *,
+    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    shared_tilings: SharedMatmulTilings | None = None,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
     shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
               (module.local_experts, module.intermediate_size, module.hidden_size))
-    execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone)
-    return execute_mxfp8_experts(hidden_states, *weights, route, topk_weights, shapes, execution)
+    execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
+                               shared_tilings=shared_tilings)
+    args = (hidden_states, *weights, route, topk_weights, shapes, execution)
+    if shared_expert_weights is None:
+        return execute_mxfp8_experts(*args)
+    return execute_mxfp8_experts(*args, shared_expert_weights=shared_expert_weights)
