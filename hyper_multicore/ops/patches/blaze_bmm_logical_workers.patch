@@ -1,0 +1,214 @@
+--- a/include/blaze/gemm/block/block_scheduler_qbmm.h
++++ b/include/blaze/gemm/block/block_scheduler_qbmm.h
+@@ -46,7 +46,8 @@
+         int64_t nTailMain;
+     };
+ 
+-    __aicore__ inline BlockSchedulerQuantBatchMatmulV3(const ProblemShape& shape, const Params& params)
++    __aicore__ inline BlockSchedulerQuantBatchMatmulV3(const ProblemShape& shape, const Params& params,
++                                                         uint32_t logicalIdx = 0, uint32_t logicalCount = 0)
+     {
+         const int64_t m = asc::te::get<MNK_M>(shape);
+         const int64_t n = asc::te::get<MNK_N>(shape);
+@@ -55,8 +56,8 @@
+         mBlockNums_ = Blaze::Gemm::CeilDiv(m, baseM_);
+         nBlockNums_ = Blaze::Gemm::CeilDiv(n, baseN_);
+         blockNums_ = mBlockNums_ * nBlockNums_;
+-        blockIdx_ = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+-        coreNums_ = AscendC::GetBlockNum();
++        blockIdx_ = logicalCount ? logicalIdx : AscendC::GetBlockIdx() / AscendC::GetTaskRation();
++        coreNums_ = logicalCount ? logicalCount : AscendC::GetBlockNum();
+         if (coreNums_ <= 0) {
+             return;
+         }
+--- a/include/blaze/gemm/kernel/kernel_qbmm_mx_without_batch.h
++++ b/include/blaze/gemm/kernel/kernel_qbmm_mx_without_batch.h
+@@ -89,7 +89,10 @@
+         QBMMTiling qbmmParams;
+     };
+ 
+-    __aicore__ inline void operator()(const Params& params) { Run(params); }
++    __aicore__ inline void operator()(const Params& params, uint32_t logicalIdx = 0, uint32_t logicalCount = 0)
++    {
++        Run(params, logicalIdx, logicalCount);
++    }
+ 
+ private:
+     static constexpr bool WEIGHT_NZ = IsWeightNz<LayoutB>::value;
+@@ -108,8 +111,8 @@
+         TRANS_B, asc::te::frame_layout_format<asc::te::scaleb_dn_layout_ptn, AscendC::Std::Int<SCALE_C0>>,
+         asc::te::frame_layout_format<asc::te::scaleb_nd_layout_ptn, AscendC::Std::Int<SCALE_C0>>>;
+ 
+-    __aicore__ inline void Run(const Params& params);
+-    __aicore__ inline void Process(const Params& params, BlockScheduler& bs);
++    __aicore__ inline void Run(const Params& params, uint32_t logicalIdx, uint32_t logicalCount);
++    __aicore__ inline void Process(const Params& params, BlockScheduler& bs, uint32_t coreCount);
+ 
+     // Process one block, keeping Process compact.
+     template <class GmTensorA, class GmTensorB, class GmTensorScaleA, class GmTensorScaleB, class GmTensorBias,
+@@ -134,7 +137,8 @@
+ };
+ 
+ QBMM_MX_WITHOUT_BATCH_KERNEL_CLASS_TEM_PARAMS
+-__aicore__ inline void GemmUniversal<QBMM_MX_WITHOUT_BATCH_KERNEL_TEM_PARAMS>::Run(const Params& params)
++__aicore__ inline void GemmUniversal<QBMM_MX_WITHOUT_BATCH_KERNEL_TEM_PARAMS>::Run(
++    const Params& params, uint32_t logicalIdx, uint32_t logicalCount)
+ {
+     if ASCEND_IS_AIV {
+         return;
+@@ -154,12 +158,12 @@
+         biasGmAddr_ = reinterpret_cast<__gm__ BiasType*>(params.mmadParams.biasGmAddr);
+     }
+ 
+-    BlockScheduler bs(problemShape, params.schParams);
++    BlockScheduler bs(problemShape, params.schParams, logicalIdx, logicalCount);
+ 
+     const BlockShape l0BlockShape{qbmmParams.baseM, qbmmParams.baseN, qbmmParams.baseK, 0};
+     mmadOp_.Init(problemShape, l0BlockShape, params.l1Params, isBias, qbmmParams.dbL0C > 1);
+ 
+-    Process(params, bs);
++    Process(params, bs, logicalCount ? logicalCount : AscendC::GetBlockNum());
+     if constexpr (IS_ATOMIC_ADD) {
+         AscendC::SetAtomicNone();
+     }
+@@ -200,8 +204,8 @@
+ }
+ 
+ QBMM_MX_WITHOUT_BATCH_KERNEL_CLASS_TEM_PARAMS
+-__aicore__ inline void GemmUniversal<QBMM_MX_WITHOUT_BATCH_KERNEL_TEM_PARAMS>::Process(const Params& params,
+-                                                                                       BlockScheduler& bs)
++__aicore__ inline void GemmUniversal<QBMM_MX_WITHOUT_BATCH_KERNEL_TEM_PARAMS>::Process(
++    const Params& params, BlockScheduler& bs, uint32_t coreCount)
+ {
+     const auto& problemShape = params.problemShape;
+     const auto m = asc::te::get<MNK_M>(problemShape);
+@@ -226,7 +230,7 @@
+ 
+     const auto mTailTile = params.schParams.mTailTile;
+     const auto nTailTile = params.schParams.nTailTile;
+-    if ((bs.GetEndBlockIdx() + 1) * mTailTile * nTailTile <= AscendC::GetBlockNum()) {
++    if ((bs.GetEndBlockIdx() + 1) * mTailTile * nTailTile <= coreCount) {
+         bs.UpdateTailTile(mTailTile, nTailTile);
+     }
+ 
+--- a/include/blaze/gemm/kernel/kernel_qbmm_streamk.h
++++ b/include/blaze/gemm/kernel/kernel_qbmm_streamk.h
+@@ -73,6 +73,25 @@
+ 
+         if ASCEND_IS_AIV {
+             ProcessAiv(params, bs);
++        }
++    }
++
++    __aicore__ inline void RunAicTask(Params const& params, uint32_t lane, uint32_t workers)
++    {
++        Init(params);
++        BlockScheduler_ bs(problemShape_, params.schParams);
++        for (uint32_t nativeLane = lane; nativeLane < usedCoreNums_; nativeLane += workers) {
++            ProcessAicBlocks(params, bs, nativeLane);
++        }
++    }
++
++    __aicore__ inline void RunAivTask(Params const& params, uint32_t lane, uint32_t workers, uint32_t taskRatio)
++    {
++        Init(params);
++        BlockScheduler_ bs(problemShape_, params.schParams);
++        for (uint64_t nativeLane = lane; nativeLane < NativeAivCount(taskRatio); nativeLane += workers) {
++            RunEpilogue(params, bs, nativeLane, taskRatio);
++            AscendC::PipeBarrier<PIPE_ALL>(); // The next logical lane reuses the same UB.
+         }
+     }
+ 
+@@ -298,21 +317,28 @@
+         SignalAicFinish();
+     }
+ 
+-    __aicore__ inline void ProcessAiv(Params const& params, BlockScheduler& bs)
+-    {
+-        int64_t mnBlockNums = mBlockNums_ * nBlockNums_;
+-        uint64_t lastLoopTotalCnt = (mnBlockNums % usedCoreNums_) * skBlockNums_;
+-        uint64_t curBlockIdxInAiv = AscendC::GetBlockIdx();
+-        AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIC_SYNC_AIV_FLAG);
+-        if (curBlockIdxInAiv >= lastLoopTotalCnt * AscendC::GetTaskRation()) {
+-            return;
+-        }
+-
++    __aicore__ inline uint64_t NativeAivCount(uint32_t taskRatio) const
++    {
++        return ((mBlockNums_ * nBlockNums_) % usedCoreNums_) * skBlockNums_ * taskRatio;
++    }
++
++    __aicore__ inline void RunEpilogue(Params const& params, BlockScheduler& bs, uint64_t lane, uint32_t taskRatio)
++    {
+         ProblemShape l1BlockShape = {params.schParams.baseM, params.schParams.baseN, params.schParams.kL1, 1};
+         BlockEpilogue epilogueOp;
+         epilogueOp.Init(params.epilogueParams, problemShape_, l1BlockShape, {mBlockNums_, nBlockNums_, skBlockNums_, 1},
+-                        usedCoreNums_, bs.CheckIsSkScene(0));
++                        usedCoreNums_, bs.CheckIsSkScene(0), lane, taskRatio);
+         epilogueOp();
++    }
++
++    __aicore__ inline void ProcessAiv(Params const& params, BlockScheduler& bs)
++    {
++        AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIC_SYNC_AIV_FLAG);
++        const auto lane = AscendC::GetBlockIdx();
++        const auto taskRatio = AscendC::GetTaskRation();
++        if (lane < NativeAivCount(taskRatio)) {
++            RunEpilogue(params, bs, lane, taskRatio);
++        }
+     }
+ 
+     static constexpr uint8_t AIC_ONLY_SYNC_MODE = 0;
+--- a/include/blaze/epilogue/block/block_epilogue_matmul_streamk.h
++++ b/include/blaze/epilogue/block/block_epilogue_matmul_streamk.h
+@@ -61,6 +61,8 @@
+     uint64_t round_ = 1;
+     uint64_t usedCoreNum_ = 0;
+     uint64_t aivMte2Num_ = 0;
++    uint64_t logicalIndex_ = 0;
++    uint64_t taskRatio_ = 0;
+ 
+     struct AivParams {
+         uint64_t indexParams = 0;
+@@ -96,7 +98,8 @@
+     CopyUb2GmParams copyUb2GmParams_;
+ 
+     __aicore__ inline void Init(Params const& params, BlockShape blockShapeInAiv, BlockShape tileL1ShapeInAiv,
+-                                BlockCoord coordInAiv, uint64_t usedCoreNum, bool checkIsSkScene)
++                                BlockCoord coordInAiv, uint64_t usedCoreNum, bool checkIsSkScene,
++                                uint64_t taskIndex = 0, uint64_t taskRatio = 0)
+     {
+         m_ = asc::te::get<Blaze::Gemm::MNK_M>(blockShapeInAiv);
+         n_ = asc::te::get<Blaze::Gemm::MNK_N>(blockShapeInAiv);
+@@ -107,8 +110,10 @@
+         kCnt_ = asc::te::get<Blaze::Gemm::MNK_K>(coordInAiv);
+         bCnt_ = asc::te::get<Blaze::Gemm::MNK_B>(coordInAiv);
+         usedCoreNum_ = usedCoreNum;
++        logicalIndex_ = taskRatio ? taskIndex : AscendC::GetBlockIdx();
++        taskRatio_ = taskRatio ? taskRatio : AscendC::GetTaskRation();
+         // Decrease tile size of per vector core to prevent data race of cube and vector
+-        aivMte2Num_ = checkIsSkScene ? AscendC::GetTaskRation() : AscendC::BLOCK_CUBE;
++        aivMte2Num_ = checkIsSkScene ? taskRatio_ : AscendC::BLOCK_CUBE;
+         cGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ OutType*>(params.cGmAddr));
+         workspaceGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ WorkspaceType*>(params.workspaceGmAddr));
+         AscendC::ICachePreLoad(NUM_TWO);
+@@ -184,8 +189,8 @@
+ 
+     __aicore__ inline void UpdateAivBasicIndex()
+     {
+-        uint64_t newBlockIdx = AscendC::GetBlockIdx() / (AscendC::GetTaskRation() * kCnt_);
+-        aivParams_.kCntIndex = AscendC::GetBlockIdx() % (AscendC::GetTaskRation() * kCnt_);
++        uint64_t newBlockIdx = logicalIndex_ / (taskRatio_ * kCnt_);
++        aivParams_.kCntIndex = logicalIndex_ % (taskRatio_ * kCnt_);
+         aivParams_.bCntIndex = newBlockIdx / (mCnt_ * nCnt_);
+         aivParams_.indexParams = newBlockIdx;
+         uint64_t cGmIndex = (aivParams_.indexParams + (bCnt_ * mCnt_ * nCnt_ - bCnt_ * mCnt_ * nCnt_ % usedCoreNum_)) %
+@@ -226,7 +231,7 @@
+     __aicore__ inline void UpdateAivParams(uint64_t index)
+     {
+         mBurstBase_ = Blaze::Gemm::CeilAlign(
+-            Blaze::Gemm::CeilDiv(aivParams_.curML1InAiv, kCnt_ * AscendC::GetTaskRation()),
++            Blaze::Gemm::CeilDiv(aivParams_.curML1InAiv, kCnt_ * taskRatio_),
+             Blaze::Gemm::CeilDiv(UB2GM_SRCGAP_UNIT, aivParams_.curAlignedNInAiv));
+         uint64_t mBurstCnt = Blaze::Gemm::CeilDiv(aivParams_.curML1InAiv, mBurstBase_);
+         uint64_t mBurstTail = aivParams_.curML1InAiv - (mBurstCnt - 1) * mBurstBase_;

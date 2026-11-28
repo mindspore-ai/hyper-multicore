@@ -30,12 +30,11 @@ from hyper_multicore import _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
     event_workspace_bytes,
-    mega_moe_event_capacity,
 )
 from hyper_multicore.shmem import _lifecycle
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _resolve_receive_capacity
+from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout
 
 # The composed Cube-only GMM and SwiGLU-grad kernels do not use these
 # tensor arguments. Keep non-empty ABI placeholders; native tiling reserves
@@ -55,12 +54,14 @@ def _workspace_allocation_specs(
     num_experts: int,
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
-    compute_stages: int = 3,
+    precision: str = 'bf16',
+    shared_intermediate_size: int | None = None,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
     data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
-    event_bytes = event_workspace_bytes(ep_size, num_experts, compute_stages)
+    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_bytes = event_workspace_bytes(ep_size, event_capacity)
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
@@ -97,15 +98,38 @@ def _spec_workspace_bytes(
         hidden_size=specification["hidden_size"],
         ep_size=specification["ep_size"],
         num_experts=specification["num_experts"],
-        compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        precision=specification.get("precision", "bf16"),
+        shared_intermediate_size=specification.get("shared_intermediate_size"),
     )
     return sum(
         spec.dtype.itemsize * math.prod(spec.shape)
         + spec.alignment_bytes - 1
         for _, spec in allocations
     )
+
+
+def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int):
+    return _workspace_allocation_specs(
+        dispatch_mode=spec.dispatch_mode,
+        routed_slots=spec.routed_slots,
+        receive_capacity=receive_capacity,
+        hidden_size=spec.hidden_size,
+        ep_size=spec.ep_size,
+        num_experts=spec.num_experts,
+        dtype=dtype,
+        apply_probs_before_fc2=spec.apply_probs_before_fc2,
+        precision=spec.precision,
+        shared_intermediate_size=spec.shared_intermediate_size,
+    )
+
+
+def _event_counter_bytes(spec: MegaMoeSpec) -> int:
+    event_capacity, _ = expert_event_layout(
+        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size,
+    )
+    return 4 * event_capacity
 
 
 class ProbabilityWorkspace:
@@ -193,17 +217,7 @@ class MegaMoeWorkspace:
         """Project materialized symmetric fields into ordered restart replacements."""
         if self.completion_event is None:
             return ()
-        targets = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=receive_capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
-            compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
-            dtype=dtype,
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
+        targets = _bound_workspace_allocations(spec, dtype, receive_capacity)
         replacement = _lifecycle._AllocationReplacement  # pylint: disable=protected-access
         return tuple(replacement(getattr(self, field_name), target) for field_name, target in targets)
 
@@ -224,17 +238,7 @@ class MegaMoeWorkspace:
             if replacements:
                 raise RuntimeError("lazy workspace must not describe restart Allocations")
             return False
-        expected = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=current_capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
-            compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
-            dtype=dtype,
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
+        expected = _bound_workspace_allocations(spec, dtype, current_capacity)
         if len(replacements) != len(expected):
             raise RuntimeError("materialized workspace has an incomplete restart Allocation mapping")
         for (field_name, current_spec), replacement in zip(expected, replacements):
@@ -254,17 +258,7 @@ class MegaMoeWorkspace:
         tensors: tuple[torch.Tensor, ...],
     ) -> None:
         """Bind validated replacement Tensors without allocating or running collectives."""
-        targets = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=receive_capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
-            compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
-            dtype=dtype,
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
+        targets = _bound_workspace_allocations(spec, dtype, receive_capacity)
         self.probability_views = None
         self.source_buffer = None
         self.expert_buffer = None
@@ -276,8 +270,7 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(spec.num_experts, spec.ep_size, stages) * 4
+        self.event_counter_bytes = _event_counter_bytes(spec)
         self.forward_ready_initialized = False
         self.backward_ready_initialized = False
 
@@ -289,17 +282,7 @@ class MegaMoeWorkspace:
         tensors: tuple[torch.Tensor, ...],
     ) -> None:
         """Validate a complete replacement slice without modifying workspace state."""
-        targets = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=receive_capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
-            compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
-            dtype=dtype,
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
+        targets = _bound_workspace_allocations(spec, dtype, receive_capacity)
         if len(tensors) != len(targets):
             raise RuntimeError("SHMEM restart returned an unexpected Allocation count")
         for tensor, (_, target) in zip(tensors, targets):
@@ -363,24 +346,13 @@ class MegaMoeWorkspace:
     @torch.inference_mode(False)
     def _allocate_buffers(self, spec, dtype, device, requested_capacity):
         """Create mutable persistent buffers even after an inference-only first call."""
-        allocations = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=requested_capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
-            compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
-            dtype=dtype,
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
+        allocations = _bound_workspace_allocations(spec, dtype, requested_capacity)
         self.dispatch_mode = spec.dispatch_mode
         self.dtype = dtype
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(spec.num_experts, spec.ep_size, stages) * 4
+        self.event_counter_bytes = _event_counter_bytes(spec)
         try:
             for field_name, allocation in allocations:
                 setattr(self, field_name, shmem.empty(

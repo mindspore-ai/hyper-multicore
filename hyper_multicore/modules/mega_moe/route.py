@@ -580,15 +580,30 @@ def _validate_dynamic_sizes(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 
 
 _INVALID_WEIGHT_MASK = 1 << 5
+_SHARED_TILING_ERROR_MASK = 1 << 8
+
+
+class _SharedTilingError(ValueError):
+    """A shared tiling failed on an EP rank before route publication."""
+
+
+def _validate_route_participation(rows: list[list[int]]) -> None:
+    errors = _INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK
+    mask = rows[0][2]
+    if not (mask & errors or any(row[2] != mask for row in rows)):
+        return
+    failed = [rank for rank, row in enumerate(rows) if row[2] & _SHARED_TILING_ERROR_MASK]
+    if failed:
+        raise _SharedTilingError(f"Shared expert tiling failed on EP ranks {failed}")
+    if any(row[2] & _INVALID_WEIGHT_MASK for row in rows):
+        raise ValueError("expert weights do not match the bound layout on all EP ranks")
+    raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
 
 
 def _validate_dynamic_rows(rows: list[list[int]], spec: MegaMoeSpec) -> None:
     """Validate every rank before any automatic allocation or SHMEM write."""
     _validate_dynamic_sizes(rows, spec)
-    if rows[0][2] & _INVALID_WEIGHT_MASK or any(row[2] != rows[0][2] for row in rows):
-        if any(row[2] & _INVALID_WEIGHT_MASK for row in rows):
-            raise ValueError("expert weights do not match the bound layout on all EP ranks")
-        raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
+    _validate_route_participation(rows)
     if any(not _valid_route_counts(row, spec.top_k) for row in rows):
         raise RuntimeError("MegaMoe counts must describe the actual distinct Top-K routes")
 
@@ -675,11 +690,7 @@ def _reuse_cached_route(
 ) -> tuple[tuple[int, int, int], list[list[int]], RouteMetadata | None]:
     """Validate and reuse one exact cached descriptor."""
     _validate_dynamic_sizes(raw, spec)
-    expected_mask = raw[0][2] & ~_INVALID_WEIGHT_MASK
-    if any(row[2] != expected_mask for row in raw):
-        if any(row[2] & _INVALID_WEIGHT_MASK for row in raw):
-            raise ValueError("expert weights do not match the bound layout on all EP ranks")
-        raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
+    _validate_route_participation(raw)
     if source_rows is not None:
         source_rows.extend(cached.source_totals)
     cached.wait(device, stream)

@@ -13,11 +13,12 @@
 # limitations under the License.
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import (TaskSplitValue,
-    init_task_split_value, configure_ready_handshake, validate_runtime_config, mega_moe_event_capacity)
+    init_task_split_value, configure_ready_handshake, validate_runtime_config)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
@@ -28,7 +29,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
 from hyper_multicore.tasks.swiglu import encode_swiglu_clamp_limit
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
-from ...spec import MegaMoeSpec
+from ...spec import MegaMoeSpec, expert_event_layout
+from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
 from ...schedule import configure_expert_queues
 
 
@@ -50,8 +52,12 @@ class MXFP8Runtime:
     gmm_descriptors: bytes
     quant_descriptors: bytes
     buffer_count: int
+    bmm_descriptors: bytes = b""
     transport_schedule: str = 'QP1'
     native_operator: str = 'HyperMegaMoeMxfp8'
+    shared_buffer_names: tuple[str, ...] = ()
+    shared_scratch_bytes: int = 0
+    shared_rows: int | None = None
 
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
@@ -116,7 +122,9 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     return result
 
 
-def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool) -> MXFP8Runtime:
+def build_mxfp8_runtime(
+    spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
+) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -124,7 +132,11 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool) -> MXFP8Runtime:
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
-    specs, graph, gmms, quants = _buffer_specs(spec, forward), ComputeGraph(), [], []
+    has_shared_expert = spec.shared_intermediate_size is not None
+    head_only = (spec.ready_depth or 0) <= 1
+    # Keep routed descriptors before shared descriptors when both branches are ready.
+    graph = ComputeGraph(prefer_insertion_order=has_shared_expert)
+    specs, gmms, quants = _buffer_specs(spec, forward), [], []
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
     vectors = 2 * cubes
@@ -148,7 +160,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool) -> MXFP8Runtime:
         _gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23))
         _quant('swiglu_quant', MX_SWIGLU_TASK, width, [7], [8, 20, 21, 22])
         _gmm('down', 'NN', (capacity, h, width), [8, 9], 11, (20, 24))
-        order = ['dispatch', 'quant_x', 'up', 'swiglu_quant', 'down', 'combine']
+        routed_order = ['dispatch', 'quant_x', 'up', 'swiglu_quant', 'down', 'combine']
     else:
         _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
         _gmm('dw2', 'TN', (width, h, capacity), [5, 22], 6, (24, 23))
@@ -156,30 +168,56 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool) -> MXFP8Runtime:
         _quant('swiglu_grad_quant', MX_SWIGLU_GRAD_TASK, 2 * width, [9, 8], [10, 26, 27, 28])
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29))
-        order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
-    for left, right in zip(order, order[1:]):
+        routed_order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
+    for left, right in zip(routed_order, routed_order[1:]):
         graph.add_edge(left, right)
+    shared_buffers, bmms, shared_scratch_bytes = (), [], 0
+    if has_shared_expert:
+        shared_buffers, shared_candidate_ops, shared_scratch_bytes = add_shared_expert(
+            graph, spec, forward, specs, specs[qtable], bmms, quants, clamp_bits, shared_tilings,
+            head_only=head_only,
+        )
     graph.propagate_splits(values)
-    tasks = 1 + sum(op.task_num for op in graph.topological_sort())
-    event_capacity = mega_moe_event_capacity(spec.num_experts, spec.ep_size, compute_stages=6)
-    cfg = allocate_runtime_config(tasks, event_capacity, spec.local_experts, num_workers=2 * cubes)
+    ops = graph.topological_sort()
+    routed_names = set(routed_order)
+    routed_ops = [op for op in ops if op.name in routed_names]
+    shared_ops = [op for op in ops if op.name not in routed_names]
+    task_count = sum(op.task_num for op in ops)
+    event_capacity, shared_event_start = expert_event_layout(
+        spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size,
+    )
+    cfg = allocate_runtime_config(task_count + 1, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
     values.rank_id = spec.rank_id
-    for op in graph.topological_sort():
+    for op in routed_ops:
         op.fill_config.fill(cfg, op, values)
     combine = graph.get_op('combine')
-    add_terminate(cfg, values, combine.task_num)
-    middle_vectors = sum(graph.get_op(name).task_num for name in order
-                         if name not in ('dispatch', 'combine') and graph.get_op(name).op_type
-                         in (OpType.QUANTIZE, OpType.SWIGLU_QUANT, OpType.SWIGLU_GRAD_QUANT))
+    shared_tasks = range(0)
+    shared_candidates: set[int] = set()
+    terminate_values = values
+    if shared_ops:
+        # Combine consumes these per-expert events in all cases. The shared
+        # join also consumes them when the main queue can skip its head.
+        routed_events = range(values.pre_pre_event_num - spec.local_experts + 1, values.pre_pre_event_num + 1)
+        shared_tasks, vector_count, shared_candidates = fill_shared_expert(
+            cfg, values, shared_ops, routed_events, shared_event_start,
+            head_only=head_only, candidate_ops=shared_candidate_ops,
+        )
+        terminate_values = replace(values, pre_task_num=shared_tasks.stop, pre_vector_task_num=vector_count)
+    add_terminate(cfg, terminate_values, combine.task_num)
+    middle_vectors = sum(op.task_num for op in routed_ops
+                         if op.op_type in (OpType.QUANTIZE, OpType.SWIGLU_QUANT, OpType.SWIGLU_GRAD_QUANT))
     revise_task_queue(cfg, values, graph.get_op('dispatch').task_num, middle_vectors, combine.task_num)
     add_dynamic_data(cfg, values, glist)
-    cfg.task_num = sum(op.task_num for op in graph.topological_sort())
+    cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     validate_runtime_config(cfg, values, cubes)
-    cfg = configure_expert_queues(cfg, graph, spec, forward=forward)
+    cfg = configure_expert_queues(
+        cfg, graph, spec, forward=forward, shared_tasks=shared_tasks, shared_candidates=shared_candidates,
+    )
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
-                        serialize_mx_quant_descriptors(quants), 27 if forward else 33,
-                        f'{spec.schedule_policy}/QP1', native_operator)
+                        serialize_mx_quant_descriptors(quants), len(specs) + len(shared_buffers),
+                        b"".join(bmms), f'{spec.schedule_policy}/QP1', native_operator, shared_buffers,
+                        shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None)

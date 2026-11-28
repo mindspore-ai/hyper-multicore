@@ -14,6 +14,7 @@
 # ============================================================================
 """Lightweight tuning options for the public MegaMoe expert module."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,6 +30,7 @@ class MegaMoeSchedulerOptions:
         queue_ready_lookahead: ``0`` runs FIFO, ``1`` checks only the head, and
             ``8`` selects the first ready task within eight slots. ``None`` uses
             FIFO on arch35 and a 256-slot Vector window on arch22 compact.
+            Shared gap filling checks its next candidate separately from this window.
         batch_experts: On arch22 BF16, ``True`` batches GMMs by stage and disables
             per-expert pipeline ordering. ``None`` is equivalent to ``False``.
         nominal_schedule: On arch22 BF16 compact, ``True`` limits the lane count
@@ -36,12 +38,27 @@ class MegaMoeSchedulerOptions:
         lowering: ``"auto"`` selects compact for eligible arch22 BF16 Push plans;
             ``"dense"`` uses fixed partitions and ``"compact"`` requires eligibility.
             On arch35, both precisions use dense lowering.
+        prioritize_shared: Optional mapping from ``"forward"`` or ``"backward"`` to
+            the last shared expert stage eligible for early scheduling. The prefix
+            includes that stage. Omitted directions and stages after the endpoint
+            use tail scheduling. A nonempty mapping requires an MXFP8 shared expert.
+            Workers check shared candidates when no task in the main-queue window
+            is ready. All supported window sizes allow early scheduling. A narrow
+            window can leave ready routed tasks outside the scan. A shared task runs
+            to completion once selected, which can delay the routed work that feeds Combine.
+            Prefer omitting this option with a head-only window (``None``, ``0``, or
+            ``1``) when routed work must feed Combine promptly.
+            With a FIFO or head-only window, tail Vector tasks follow local routed work
+            and wait for their data. The first tail Cube stage also waits for routed
+            math on the rank. Window ``8`` attaches that routed dependency to the first
+            tail stage.
     """
     policy: str | None = None
     queue_ready_lookahead: int | None = None
     batch_experts: bool | None = None
     nominal_schedule: bool | None = None
     lowering: Literal["auto", "dense", "compact"] = "auto"
+    prioritize_shared: Mapping[Literal["forward", "backward"], str] | None = None
 
 
 @dataclass(frozen=True)

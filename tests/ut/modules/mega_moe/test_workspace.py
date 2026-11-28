@@ -27,6 +27,7 @@ from hyper_multicore import _collective
 from hyper_multicore.modules.mega_moe import workspace as workspace_module
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapManager, _workspace_layout
 from hyper_multicore.modules.mega_moe.spec import (
+    MegaMoeSpec,
     _resolve_receive_capacity,
 )
 from hyper_multicore.modules.mega_moe.workspace import (
@@ -164,8 +165,9 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         Description: Allocate and reuse event storage through the SHMEM API.
         Expectation: Preserve dynamic counters and ready tails without reallocating.
         """
-        spec = SimpleNamespace(apply_probs_before_fc2=False, receive_capacity=128, routed_slots=256, hidden_size=16,
-                               ep_size=64, num_experts=1024, dispatch_mode="push")
+        spec = MegaMoeSpec(local_num_tokens=128, hidden_size=16, intermediate_size=8, num_experts=1024, top_k=2,
+                           initial_capacity_factor=None, receive_capacity=128, ep_size=64, ep_group=None,
+                           rank_id=0, num_cube_cores=24)
         workspace = MegaMoeWorkspace(shared=True)
         with (
             patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw: torch.empty(
@@ -178,7 +180,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         self.assertEqual(allocate.call_count, 4)
         self.assertEqual(workspace.event_counter_bytes, 1104 * 4)
         for tensor in (workspace.forward_event_counters, workspace.backward_event_counters):
-            self.assertEqual(tensor.numel(), event_workspace_bytes(spec.ep_size, spec.num_experts))
+            self.assertEqual(tensor.numel(), event_workspace_bytes(spec.ep_size, 1104))
         for allocation in allocate.call_args_list:
             self.assertEqual(allocation.kwargs["alignment"], _WORKSPACE_ALIGNMENT)
         self.assertEqual(workspace.gmm_workspace.numel(), 512)
@@ -214,8 +216,9 @@ class TestReadyEventWorkspace(unittest.TestCase):
     @patch.object(workspace_module.shmem, "host_barrier")
     def test_initializes_once_and_preserves_ready_tail_per_direction(self, mock_barrier, mock_free) -> None:
         """Clear stale task counters without clearing a later peer signal."""
-        workspace = MegaMoeWorkspace(shared=True, event_counter_bytes=1104 * 4)
-        events = [torch.full((event_workspace_bytes(64, 1024),), 123, dtype=torch.uint8) for _ in range(2)]
+        event_capacity = 1104
+        workspace = MegaMoeWorkspace(shared=True, event_counter_bytes=event_capacity * 4)
+        events = [torch.full((event_workspace_bytes(64, event_capacity),), 123, dtype=torch.uint8) for _ in range(2)]
         workspace.forward_event_counters, workspace.backward_event_counters = events
         for forward, tensor in zip((True, False), events):
             with self.subTest(forward=forward):
@@ -270,8 +273,9 @@ if __name__ == "__main__":
 
 def test_inference_first_workspace_remains_mutable_for_training():
     """Ensure persistent workspace tensors permit training after inference."""
-    spec = SimpleNamespace(apply_probs_before_fc2=False, receive_capacity=128, routed_slots=256,
-                           hidden_size=16, ep_size=2, num_experts=8, dispatch_mode="push")
+    spec = MegaMoeSpec(local_num_tokens=128, hidden_size=16, intermediate_size=8, num_experts=8, top_k=2,
+                       initial_capacity_factor=None, receive_capacity=128, ep_size=2, ep_group=None,
+                       rank_id=0, num_cube_cores=24)
     workspace = MegaMoeWorkspace(shared=True)
     with (patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw:
                        torch.empty(shape, dtype=kw["dtype"])),

@@ -22,12 +22,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_multicore import SwiGLUParameters
-from hyper_multicore.modules.mega_moe import invocation
+from hyper_multicore import MegaMoeExperts, SwiGLUParameters
+from hyper_multicore.modules.mega_moe import invocation, route as route_module
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.tasks import bmm_mxfp8
 from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK
 
 
@@ -50,6 +51,53 @@ def test_error_converges_in_existing_route_and_releases_source_lease(mode):
                 pytest.fail('invalid roots must never reach a backend')
     route.assert_called_once()
     assert resources.workspace.release.call_count == int(mode == 'pull')
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
+    spec = MegaMoeSpec(128, 64, 64, 2, 1, None, 256, 2, None, rank, 32, auto_tokens=True,
+                       precision='mxfp8', shared_intermediate_size=64)
+    tokens = 1 - rank
+    hidden = torch.empty((tokens, 64), dtype=torch.bfloat16)
+    ids, probs = torch.zeros((tokens, 1), dtype=torch.int32), torch.ones((tokens, 1))
+    workspace = Mock(route_cache=OrderedDict(), route_header_cache=OrderedDict())
+    resources = SimpleNamespace(spec=spec, workspace=workspace, prepare_auto_workspace=Mock(), placement=None)
+    layer = SimpleNamespace(
+        ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, False)),
+        _get_execution_resources=Mock(return_value=resources),
+        _backend=SimpleNamespace(prepare_shared_tilings=backend.prepare_shared_tilings, forward=Mock()),
+    )
+    healthy = [[0, 1, 0, 1, 0], [0, 0, 0, 0, 0]]
+    cached = Mock(raw=healthy, signature=route_module._route_cache_signature(spec, hidden.device))
+    if rank == 1:
+        key = cached.signature, route_module._route_descriptor_key(healthy)
+        workspace.route_cache[key] = cached
+        workspace.route_cache_probe_after = 0
+    failed = [[0, 1, route_module._SHARED_TILING_ERROR_MASK, 1, 0], healthy[1]]
+
+    def gather(output, payload, *, group, async_op):
+        assert group is spec.ep_group and async_op
+        assert payload.tolist() == failed[rank]
+        output.copy_(torch.tensor(failed, dtype=payload.dtype).flatten())
+        return Mock()
+
+    monkeypatch.setattr(torch.npu, 'is_current_stream_capturing', lambda: False)
+    monkeypatch.setattr(route_module.dist, 'all_gather_into_tensor', gather)
+    monkeypatch.setattr(route_module, '_permute_topk_input', lambda x, indices: (x, indices.flatten()))
+    monkeypatch.setattr(bmm_mxfp8, '_native_tiling', Mock(side_effect=AttributeError('missing DoOpTilingForCompile')))
+    bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+    try:
+        with torch.no_grad(), pytest.raises(ValueError, match=r"tiling failed on EP ranks \[0\]") as caught:
+            MegaMoeExperts.forward(layer, hidden, ids, probs, expert_weights=(hidden, hidden),
+                                   shared_expert_weights=(hidden, hidden))
+    finally:
+        bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+    assert (caught.value.__cause__ is not None) == (rank == 0)
+    assert ('Shared expert up (NT, (1, 128, 64))' in str(caught.value)) == (rank == 0)
+    assert ('missing DoOpTilingForCompile' in str(caught.value)) == (rank == 0)
+    cached.wait.assert_not_called()
+    resources.prepare_auto_workspace.assert_not_called()
+    layer._backend.forward.assert_not_called()
 
 
 @pytest.mark.parametrize('mode', ['push', 'pull'])

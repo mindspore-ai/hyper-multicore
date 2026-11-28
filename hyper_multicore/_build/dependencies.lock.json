@@ -77,6 +77,19 @@
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
                 "sha256": "01389388e3b5d58cfee47f1325c70e93c1a9c5d58dcc5ee7019784b67d2f80a6",
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_backward_mx_quant_fusion.patch",
+                "sha256": "1b74a6e5b5909e8b2426f8028396f532ee78c516dd7def5e797ff3b628fa5c4f",
+                "purpose": "bind the task-local vector index for dense SwiGLU backward MXFP8 quantization"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/quant_batch_matmul_v3_fusion.patch",
+                "sha256": "230444c744e16a254758a7eb053dfdd13a6389479a7ecac567da5a16eac0bac9",
+                "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
@@ -192,6 +205,14 @@
             "path": "hyper_multicore/ops/patches/blaze_gmm_logical_workers.patch",
             "sha256": "76cd743f4ce1f41cdde5ae1ba8953a32d2535f58f64dcaaa6a56821bd3fd9f36",
             "purpose": "BF16 and MXFP8 GMM task-local entry and logical-worker binding for arch35; standard mathematics unchanged",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/blaze_bmm_logical_workers.patch",
+            "sha256": "3d165317c17ceed8251e9d9e4e16bd6291b59211e1f33f85909d7b3d6c236aa0",
+            "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
             "architectures": [
               "arch35"
             ]
