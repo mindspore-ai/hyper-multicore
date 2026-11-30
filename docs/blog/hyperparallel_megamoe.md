@@ -10,9 +10,7 @@
 
 昇腾 AI Core 提供了分工明确的 Cube 与 Vector 资源。Cube 擅长矩阵乘加，Vector 承担向量计算，并配合数据搬运完成设备侧通信。这为通信、矩阵计算和向量计算的并行执行提供了硬件基础。**MegaMoE** 源于 HyperParallel 的 Multicore 实现，现由独立的 HyperMulticore 包提供。它将不同专家组的通信与计算组织成流水。同一框架还提供 MegaGate 与 MegaMHC，分别面向专家路由和多流残差连接。
 
-MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>
-
-在 910C 的 BF16 路由专家训练对照中，MegaMoE 的前向输出、反向梯度和参数更新均与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
+MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>MegaMoE 能与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
 
 ![Multicore多核并行框架与MegaMoE总览](assets/hyperparallel_megamoe/multicore_overview.png)
 
