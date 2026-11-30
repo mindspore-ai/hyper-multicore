@@ -7,6 +7,7 @@
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "mxfp8_resource_policy.h"
 #include "common/mega_moe/gmm_logical_workers.h"
+#include "common/mega_moe/adapters/arch35/mx_matrix.h"
 #include "blaze/gemm/block/block_mmad_qgmm_mx.h"
 #include "blaze/gemm/kernel/kernel_qgmm_mx.h"
 
@@ -59,16 +60,7 @@ __aicore__ inline void ExecuteMxGmmLayout(const MxGmmDescriptor& r, GM_ADDR x, G
 __aicore__ inline void ZeroMxWeightGradient(const MxGmmDescriptor& r, GM_ADDR y) {
   const uint64_t words = static_cast<uint64_t>(r.m) * r.n *
       (r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4) / sizeof(uint32_t);
-  AscendC::GlobalTensor<uint32_t> output;
-  output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(y), words);
-  // One logical worker owns each complete cache line, including its write-back.
-  for (uint64_t line = r.cube_index; line < (words + 15) / 16; line += r.cube_count) {
-    for (uint64_t i = line * 16; i < (line + 1) * 16 && i < words; ++i) {
-      output.SetValue(i, 0);
-    }
-    AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                     AscendC::DcciDst::CACHELINE_OUT>(output[line * 16]);
-  }
+  ZeroMxMatrix(y, words, r.cube_index, r.cube_count);
 }
 
 __aicore__ inline void ExecuteMxGmm(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
@@ -87,10 +79,6 @@ __aicore__ inline void ExecuteMxGmm(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR
 }
 
 // The task caller supplies current physical storage; descriptors never retain pointers.
-__aicore__ inline void CheckMxRange(uint64_t offset, uint64_t bytes, uint64_t capacity) {
-  if (offset > capacity || bytes > capacity - offset) AscendC::Trap();
-}
-
 __aicore__ inline MxGmmDescriptor LoadMxGmmDescriptor(const __gm__ MxGmmDescriptor* source) {
   MxGmmDescriptor r;
   r.magic = source->magic;

@@ -33,7 +33,8 @@ def test_one_frontend_dispatches_without_owning_external_weights(precision):
               patch.object(backend, 'forward', return_value=object()) as forward):
             result = layer(hidden, ids, probs, tokens_per_expert=counts, expert_weights=roots)
             assert result is forward.return_value
-            prepare.assert_called_once_with(flat, ids, probs, counts, roots, resources, weight_error=False, planner=None)
+            prepare.assert_called_once_with(flat, ids, probs, counts, roots, resources,
+                                            weight_error=False, tiling_error=None, planner=None)
             forward.assert_called_once_with(layer, hidden, flat, ids, probs, roots, resources, route)
         assert not layer.state_dict()
     finally:
@@ -64,7 +65,7 @@ def test_mx_passes_current_roots_and_prepared_route_to_autograd():
     with (patch.object(mx_backend, 'MXFP8Execution') as execution,
           patch.object(mx_backend, 'execute_mxfp8_experts') as run):
         result = mx_backend.forward(layer, hidden, flat, ids, probs, roots, resources, route)
-        execution.assert_called_once_with(resources, nograd_no_clone=True)
+        execution.assert_called_once_with(resources, nograd_no_clone=True, shared_tilings=None)
         run.assert_called_once_with(hidden, *roots, route, probs, ((6, 64, 128), (6, 64, 64)),
                                     execution.return_value)
         assert result is run.return_value

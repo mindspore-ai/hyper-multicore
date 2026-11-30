@@ -108,6 +108,9 @@ enum class TaskType : uint32_t {
   TASK_MX_QUANT = 143,
   TASK_MX_SWIGLU_QUANT = 145,
   TASK_MX_SWIGLU_GRAD_QUANT = 146,
+  TASK_MX_BMM = 147,
+  TASK_MX_BMM_PARTIAL = 148,
+  TASK_MX_BMM_REDUCE = 149,
 };
 
 enum class EventType : uint32_t {
@@ -206,16 +209,27 @@ struct WorkerQueue {
   uint32_t poll_interval_us;
 };
 static_assert(sizeof(WorkerQueue) == 24);
+constexpr uint32_t EXPLICIT_WORKER_QUEUES = 2;
+constexpr uint32_t SPLIT_WORKER_QUEUES = 3;
 __aicore__ inline uint32_t getQueueLayout(__gm__ uint8_t *tiling) {
   return reinterpret_cast<__gm__ RuntimeHeader *>(tiling)->queue_layout;
 }
 __aicore__ inline bool usesExplicitWorkerQueues(__gm__ uint8_t *tiling) {
-  return getQueueLayout(tiling) == 2;
+  const uint32_t layout = getQueueLayout(tiling);
+  return layout == EXPLICIT_WORKER_QUEUES || layout == SPLIT_WORKER_QUEUES;
 }
 __aicore__ inline WorkerQueue getWorkerQueue(__gm__ uint8_t *tiling, uint32_t worker) {
   const uint32_t offset = reinterpret_cast<__gm__ RuntimeHeader *>(tiling)->worker_queue_offset;
   auto r = reinterpret_cast<__gm__ WorkerQueue *>(tiling + offset) + worker;
   return {r->begin, r->end, r->ready_depth, r->stride, r->wait_mode, r->poll_interval_us};
+}
+
+// Layout 3 appends one split index per worker after the queue records.
+__aicore__ inline uint32_t getWorkerQueueSplit(__gm__ uint8_t *tiling, uint32_t worker) {
+  const auto header = reinterpret_cast<__gm__ RuntimeHeader *>(tiling);
+  const uint32_t workers = header->num_workers + header->num_workers / 2;
+  const uint32_t offset = header->worker_queue_offset + workers * sizeof(WorkerQueue);
+  return reinterpret_cast<__gm__ uint32_t *>(tiling + offset)[worker];
 }
 
 static_assert(sizeof(RuntimeHeader) == 64);
@@ -481,6 +495,10 @@ __aicore__ inline bool areWorkerQueuesValid(__gm__ uint8_t *tiling, uint64_t cub
     const uint32_t count = getTaskIndexNumByTaskType(tiling, kind);
     if (r.end > count || r.begin > r.end || r.stride == 0 || r.ready_depth > 256 ||
         r.wait_mode > 1 || (r.wait_mode == 1 && r.poll_interval_us == 0)) return false;
+    if (getQueueLayout(tiling) == SPLIT_WORKER_QUEUES) {
+      const uint32_t split = getWorkerQueueSplit(tiling, i);
+      if (split < r.begin || split > r.end || (split < r.end && (r.stride != 1 || r.wait_mode != 1))) return false;
+    }
   }
   return true;
 }
@@ -502,12 +520,15 @@ __aicore__ inline bool isRuntimeTailValid(__gm__ uint8_t *tiling, uint64_t runti
   if (required >= RUNTIME_ADDRESS_SPACE_BYTES || runtime_bytes < required) return false;
   auto header = reinterpret_cast<__gm__ RuntimeHeader *>(tiling);
   if (header->queue_layout == 0) return header->worker_queue_offset == 0;
-  if (header->queue_layout != 2 || header->worker_queue_offset != required || header->num_workers % 2 != 0) {
+  if (!usesExplicitWorkerQueues(tiling) || header->worker_queue_offset != required || header->num_workers % 2 != 0) {
     return false;
   }
   const uint64_t cubes = header->num_workers / 2;
   const uint64_t workers = cubes + header->num_workers;
-  if (workers == 0 || required + workers * sizeof(WorkerQueue) > runtime_bytes) return false;
+  const uint64_t record_bytes = sizeof(WorkerQueue) +
+      (header->queue_layout == SPLIT_WORKER_QUEUES ? sizeof(uint32_t) : 0);
+  const uint64_t end = required + workers * record_bytes;
+  if (workers == 0 || end >= RUNTIME_ADDRESS_SPACE_BYTES || end > runtime_bytes) return false;
   return areWorkerQueuesValid(tiling, cubes, workers);
 }
 

@@ -99,7 +99,8 @@ MegaMoE 不接受 TP 大小参数。
 | `top_k` | 必填 | 每个 token 选择的专家数 K |
 | `ep_group` | `None` | 独立单 rank 可省略；分布式作业显式指定 EP 组 |
 | `precision` | `"bf16"` | 可选 `"bf16"` 或 `"mxfp8"`，硬件与权重要求见精度支持 |
-| `numerics_options` | `None` | 默认不裁剪、FC2 后加权，完整字段见数值配置 |
+| `numerics_options` | `None` | FC2 后加权，原生 partial dW 精度，路由输出在共享加法左侧 |
+| `shared_intermediate_size` | `None` | 一个本地 MXFP8 共享专家的 SwiGLU 中间维度，启用时取 64 的正整数倍 |
 | `tuning_options` | `None` | 使用默认执行策略，公开实验配置见执行调优 |
 
 本地专家数为 E/EP，专家归属按组内 rank 顺序确定。同一进程的 SHMEM 同时只能绑定一组有序的 EP 成员。
@@ -118,6 +119,7 @@ MegaMoE 不接受 TP 大小参数。
 | `topk_weights` | `[T, K]` | 浮点路由概率；参与专家结果加权，可回传梯度 |
 | `expert_weights` | 两个本地权重组成的 tuple | 每次调用必填；BF16 布局见下文，MXFP8 物理权重见精度支持 |
 | `tokens_per_expert` | `[E]` | 可选的 INT32/INT64 精确本 rank histogram |
+| `shared_expert_weights` | `([2I_s,H], [H,I_s])` | 启用共享专家时每次传入当前的 Dense MXFP8 权重根 |
 | 返回的 `output` | 与 `hidden_states` 相同 | 保持输入 shape 和 BF16 dtype，恢复到原 token 顺序 |
 
 两种精度均按实际输入管理 token，各 rank 可不等长或为空。所有 EP rank 必须按相同顺序进入正反向，
@@ -199,6 +201,51 @@ M 和 N 必须均为 64 的倍数。root 上的物理字段按以下布局解释
 将当前物理字段更新到同一个原始 root 上；执行器保留 root，并在反向重新读取字段，
 不保存临时 view 来替代当前权重。权重准备的完整回放入口见
 [ascend950 独立回放](build.md#独立回放与队列诊断)。
+
+### MXFP8 共享专家
+
+在 `ascend950` 上设置 `shared_intermediate_size=I_s`，并在每次调用时传入
+`shared_expert_weights=(gate_up_weight, down_weight)`。共享专家对本 rank 的全部原始 token
+执行 SwiGLU FFN，独立于 `num_experts`、TopK 和路由权重。共享权重使用上述 MXFP8 root
+约定中的物理 dtype，按 Dense EOI 布局解释。前向需要 `row_data/row_scale`，反向需要
+当次 gather 后的 `col_data/col_scale`。共享专家沿用执行器的激活参数与 partial dW 精度。
+无 bias 的当前接口由调用方持有权重和相应的 FSDP 分组。
+
+共享专家的矩阵乘使用 CANN Dense `QuantBatchMatmulV3` 的无 batch Blaze 路径。
+使用已安装的 CANN OPP tiler 按实际本地 token 数生成 tiling。普通和 L0C ping-pong 分支由
+Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，AIV0 等全部 partial 就绪后
+按原生顺序归并 FP32 分片，再转换为输出 dtype。同一个共享阶段的计算和归并使用同一调度配置。
+运行环境需要提供 `tbe.common.utils.op_tiling` 和与 worker 兼容的 tiling。
+推理校验前向各阶段，带梯度的调用在路由前一并校验反向。若 tiling 失败，出错 rank 的异常
+包含共享专家阶段、布局和矩阵形状。多卡运行时，EP 组各 rank 都会收到失败类别和出错 rank。
+普通 SwiGLU 的共享专家反向量化复用 CANN Dense 算子，沿用其浮点运算顺序。
+启用 clamp 时，共享专家反向继续使用支持 clamp 的 GroupQuant 算子。
+
+默认在同一个 kernel 内，每个 AIV0 完成本核路由任务后接着执行共享 QuantX。
+共享 BMM1 等待所有 QuantX 任务和本地路由 GEMM 完成，AIV1 并行发送剩余 Combine。
+可通过[共享专家调度](#共享专家调度)允许指定阶段提前使用本地计算队列的空档。
+执行器恢复路由输出的 token 顺序并加权，随后与共享结果相加，返回一个 BF16 输出。
+`MegaMoeNumericsOptions(shared_expert_add_order="routed_first")` 沿用路由加共享的顺序。
+`"shared_first"` 将共享输出放在最后一次加法的左侧。
+调用者在整个 EP 组内使用一致的共享配置和梯度参与方式。
+
+#### 单卡逐 bit 回放
+
+在 Ascend950 上使用兼容的 CANN 9.2、PyTorch、TorchNPU 环境和 `cann_ops_nn` Torch 扩展，
+在源码根目录构建并激活该版本的 native payload。该扩展需注册 grouped dual-axis
+量化及 SwiGLU 前向和反向 dual-axis 量化算子。
+
+```bash
+source /path/to/cann/set_env.sh
+bash hyper_multicore/build.sh --soc-list ascend950 --jobs 16
+source build/native/payload/hyper_multicore/lib/set_env.bash
+python -m tests.torch._test_mega_moe_pangu_mxfp8_bitwise --output shared-bitwise.json
+```
+
+用例用相同的输入、路由和权重，通过 PanGu MXFP8 配方使用的 CANN 算子独立计算路由与共享结果，
+逐 bit 比较 MegaMoE 融合路径的输出、输入梯度、路由概率梯度以及路由和共享权重梯度。
+可用 `--tokens`、`--partial-weight-grad-dtype` 和 `--schedule` 切换回放形状、梯度精度和共享调度。
+该用例的验证范围为单卡专家计算与梯度。
 
 ### 通信与诊断支持
 
@@ -420,10 +467,11 @@ experts = MegaMoeExperts(
 | 参数 | 可选值 | BF16 · `arch22` | BF16 / MXFP8 · `arch35`（`ascend950`） |
 | --- | --- | --- | --- |
 | `policy` | `None`（默认）、`"two_expert_pipeline"`、`"builder_order"` | 用 `None`，由 lowering 选择队列。指定策略名会报错。 | `None` 等同 `"two_expert_pipeline"`，交错相邻专家的数学阶段。`"builder_order"` 保留建图时的数学任务相对顺序。两者保持相同的任务覆盖、核归属和通信队列。 |
-| `queue_ready_lookahead` | `None`（默认）、整数 `0`、`1`、`8` | compact 的窗口只作用于 Vector 队列，`None` 保留默认 `256`，Cube 始终 FIFO。dense 使用 FIFO，接受 `None` 或 `0`。 | `None` 等同 `0`。窗口作用于 Cube 和数学 Vector 队列，通信 Vector 始终 FIFO。 |
+| `queue_ready_lookahead` | `None`（默认）、整数 `0`、`1`、`8` | compact 的窗口只作用于 Vector 队列，`None` 保留默认 `256`，Cube 始终 FIFO。dense 使用 FIFO，接受 `None` 或 `0`。 | 默认等同 `0`。窗口作用于 Cube 和数学 Vector 的主队列。MXFP8 插空候选独立于窗口，通信 Vector 始终 FIFO。 |
 | `batch_experts` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 将每个 GMM 阶段的逐专家描述符合并为批处理，取消逐专家流水重排。dense 与 compact 均可用，compact 保留 Vector 就绪扫描。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
+| `prioritize_shared` | `None`（默认），或从 `"forward"` / `"backward"` 到阶段名的映射 | 使用默认值或空映射。 | 启用 MXFP8 共享专家时，可按[共享专家阶段](#共享专家调度)配置各方向的优先调度终点。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
 `256` 是 `arch22` compact 的内部默认值，使用 `None` 选择。窗口按单个 worker 队列中的任务槽计数，
@@ -459,6 +507,76 @@ tuning = MegaMoeTuningOptions(
 设备绑定及构图阶段校验架构和实际分桶。显式请求 compact 或非零 Vector 窗口时，
 若某个分桶只能使用 dense，会报错。`arch22` 使用策略名也会在构图时报错。
 `arch35` 的具名策略和数学窗口对 MTE 与 UDMA 都生效。
+
+在 `ascend950` 上，MegaMoE 的 Push 和 Pull 使用相同的默认依赖轮询间隔，Cube 为 10 微秒、Vector 为
+30 微秒，适用于 EP 入口就绪等待及未指定任务级间隔的依赖等待。
+
+#### 共享专家调度
+
+在 `ascend950` 上，给启用 `shared_intermediate_size` 的 MXFP8 `MegaMoeExperts` 实例
+传入 `prioritize_shared`，即可分别指定前向和反向最后一个允许提前调度的共享专家阶段。
+相应方向从入口到指定阶段（含该阶段）的任务进入共享候选队列。配置在构造时读取，各 EP rank 应使用一致的配置。
+
+- 省略某个方向，该方向的所有阶段使用尾部调度。省略整个字段、传入 `None` 或空映射时，两个方向
+  都使用尾部调度。默认窗口及显式窗口 `0/1` 下，尾部阶段排在本核路由任务及前序共享任务之后，
+  并等待共享数据依赖。首个采用尾部调度的共享 Cube 阶段还要等待本 rank 全部路由 Cube 任务完成。
+- worker 在主队列的检查范围内找不到就绪任务时，才检查下一个共享候选。候选任务依然等待各自的数据依赖。
+- 窗口 `8` 使用逐专家事件汇合。首个采用尾部调度的阶段同时等待共享数据依赖和本 rank 的路由
+  计算完成（前向 `down`，反向 `dx`）。AIV1 独立推进 Combine。
+
+阶段名沿用 MegaMoE 内部命名。表中顺序用于确定各方向的候选前缀。
+
+| 方向 | 阶段名 | 计算 |
+| --- | --- | --- |
+| 前向 | `quant_x` | 量化本地输入 `X` |
+| 前向 | `up` | Gate/Up 投影 |
+| 前向 | `swiglu_quant` | SwiGLU 与激活量化 |
+| 前向 | `down` | Down 投影 |
+| 反向 | `quant_dy` | 量化本地输出梯度 `dY` |
+| 反向 | `dw2` | 计算 Down 权重梯度 |
+| 反向 | `da` | 计算 Down 的输入梯度 |
+| 反向 | `swiglu_grad_quant` | SwiGLU 反向与量化 |
+| 反向 | `dw1` | 计算 Gate/Up 权重梯度 |
+| 反向 | `dx` | 计算共享专家的输入梯度 |
+
+例如，允许前向前两阶段和反向前三阶段参与优先调度。
+
+```python
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+
+tuning = MegaMoeTuningOptions(
+    scheduler=MegaMoeSchedulerOptions(
+        prioritize_shared={"forward": "up", "backward": "da"},
+    ),
+)
+# 构造 MXFP8 MegaMoeExperts 时传入 tuning_options=tuning 和 shared_intermediate_size。
+```
+
+上例的前向候选为 `quant_x`、`up`，反向候选为 `quant_dy`、`dw2`、`da`。其余阶段采用尾部调度。
+默认窗口及 `0/1` 下，`swiglu_quant` 排在本核路由 Vector 队列之后并等待共享 `up`，
+共享 `down` 等待 `swiglu_quant` 和本 rank 的路由 Cube 汇合。反向的 `swiglu_grad_quant`
+排在本核路由 Vector 队列之后并等待共享 `da`。之后的首个尾部 Cube 任务等待该量化与本 rank 的
+路由 Cube 汇合。指定 `{"forward": "down", "backward": "dx"}` 可让所有共享阶段成为候选。
+
+反向的 `da` 或 `dx` 命中 Stream-K 时，如果对应的 `dw2` 或 `dw1` 是普通 Cube BMM，
+且两阶段同属候选队列或同属尾部调度，Cube 先计算输入梯度的 partial。全部 partial 完成后，
+Cube 的权重梯度和 AIV0 的归并可以并行。候选前缀切在这两个阶段之间，或权重梯度也命中
+Stream-K 时，这一组仍先执行权重梯度。
+
+**窗口选择与通信时序。** 所有受支持的 `queue_ready_lookahead` 值都可以与 `prioritize_shared` 一起使用。
+存在共享候选时，`None`、`0` 或 `1` 只检查主队列队首，`8` 检查当前前 8 个槽。路由优先级以
+检查范围内的就绪任务为准。窄窗口下，即使后面的路由任务已经就绪，worker 也可能先选中共享候选。
+**窗口只检查队首时，建议省略 `prioritize_shared`，尤其是需要保证路由任务及时为 Combine 供数的场景。**
+
+共享任务一旦启动，会占用该计算核直至完成。此后就绪的路由任务仍需等待，即使使用较宽的窗口也会
+出现这种情况。Dispatch 和 Combine 由 AIV1 按 FIFO 推进，路由计算延后可能推迟依赖其输出的 Combine
+启动或收尾。窗口大小和候选阶段的收益取决于路由分布、共享计算耗时及通信进度。按实际负载比较整层耗时
+和末条有效远端 Combine 的完成时刻，再选择配置。
+
+两边都未就绪时，计算 worker 每隔约 10 微秒重查，可能错过更短的空档。主队列持续有就绪任务时，共享候选
+可能等到路由段结束。非空映射要求启用共享专家。方向键错误或阶段名不属于该方向时，
+构造 `MegaMoeExperts` 会报 `ValueError`。
+实际生成共享候选的配置要求使用支持 worker 队列布局 3 的 native 产物。
 
 ## 模型接入
 

@@ -20,7 +20,8 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 import torch
 from .route import (
-    _INVALID_WEIGHT_MASK, PreparedTopKRoute, _permute_topk_input, prepare_topk_route,
+    _INVALID_WEIGHT_MASK, _SHARED_TILING_ERROR_MASK, _SharedTilingError,
+    PreparedTopKRoute, _permute_topk_input, prepare_topk_route,
 )
 
 if TYPE_CHECKING:
@@ -33,18 +34,26 @@ def prepare_expert_invocation(
     hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
-    planner: "BasePlanner | None" = None,
+    tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
+    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> Iterator[PreparedTopKRoute]:
-    """Converge weight errors on the existing route collective before physical binding.
+    """Converge preflight errors on the existing route collective before physical binding.
 
     Pull source publication and consumption share one lease. Automatic capacity
     changes happen before claiming that lease. No precision implementation may
     repeat route preparation or add a second validation collective.
     """
-    mask = _INVALID_WEIGHT_MASK if weight_error else (
-        int(torch.is_grad_enabled()) | (int(hidden.requires_grad) << 1)
-        | (int(weights[0].requires_grad) << 2) | (int(weights[1].requires_grad) << 3)
-        | (int(probs.requires_grad) << 4))
+    if weight_error:
+        mask = _INVALID_WEIGHT_MASK
+    elif tiling_error is not None:
+        mask = _SHARED_TILING_ERROR_MASK
+    else:
+        mask = (int(torch.is_grad_enabled()) | (int(hidden.requires_grad) << 1)
+                | (int(weights[0].requires_grad) << 2) | (int(weights[1].requires_grad) << 3)
+                | (int(probs.requires_grad) << 4))
+        if shared_expert_weights is not None:
+            shared_w1, shared_w2 = shared_expert_weights
+            mask |= (int(shared_w1.requires_grad) << 6) | (int(shared_w2.requires_grad) << 7)
     pull = resources.spec.dispatch_mode == "pull"
     claimed = False
 
@@ -59,7 +68,8 @@ def prepare_expert_invocation(
         from hyper_multicore.modules.hot_replica.checkpoint import agree_replay, route_record  # pylint: disable=import-outside-toplevel
 
         record, replay = route_record(resources)
-        if replay and agree_replay(record, hidden, ids, probs, counts, resources.spec, mask, weight_error=weight_error):
+        if replay and agree_replay(record, hidden, ids, probs, counts, resources.spec, mask,
+                                   weight_error=weight_error or tiling_error is not None):
             resources.placement.statistics["route_replays"] += 1
             route = record.route
             selected = route.execution_resources or resources
@@ -87,10 +97,15 @@ def prepare_expert_invocation(
         resources.workspace.claim()
         claimed = True
     try:
-        # Routing may allocate or replace persistent SHMEM owners.
-        with torch.inference_mode(False), torch.no_grad():
-            route = prepare_topk_route(hidden, ids, probs, resources.spec, counts,
-                                       workspace=resources.workspace, **options)
+        try:
+            # Routing may allocate or replace persistent SHMEM owners.
+            with torch.inference_mode(False), torch.no_grad():
+                route = prepare_topk_route(hidden, ids, probs, resources.spec, counts,
+                                           workspace=resources.workspace, **options)
+        except _SharedTilingError as error:
+            if tiling_error is not None:
+                raise _SharedTilingError(f"{error}: {tiling_error}") from tiling_error
+            raise
         if not pull and not resources.spec.auto_tokens:
             with torch.inference_mode(False):
                 resources.ensure_capacity(route.maximum_received_slots)

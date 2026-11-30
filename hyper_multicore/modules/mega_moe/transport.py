@@ -3,22 +3,26 @@ import os
 from functools import lru_cache
 
 from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT
 from hyper_multicore.tasks.alltoall import set_transfer_engine
 
 TRANSPORT_TASKS = (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)
 
 
-@lru_cache(maxsize=1)
-def require_queue_backend():
+@lru_cache(maxsize=2)
+def require_queue_backend(minimum_layout=EXPLICIT_QUEUE_LAYOUT):
     """Require the native runtime ABI needed to interpret explicit worker queues."""
-    # Resolve the selected framework adapter only when the UDMA queue is used.
+    # Resolve the selected framework adapter only when the queue ABI is needed.
     # pylint: disable-next=import-outside-toplevel
     import torch
     # pylint: disable-next=import-outside-toplevel
     from hyper_multicore.torch.ops import _load_native
     _load_native()
-    if torch.ops.hyper_multicore.worker_queue_layout_version() != 2:
-        raise RuntimeError("Explicit worker queues require a matching rebuilt native payload")
+    version = torch.ops.hyper_multicore.worker_queue_layout_version()
+    if version < minimum_layout:
+        raise RuntimeError(
+            f"Worker queue layout {minimum_layout} requires a matching rebuilt native payload (found {version})"
+        )
 
 
 def requested_transport() -> str | None:

@@ -489,7 +489,7 @@ class TestRuntimeCppReader(unittest.TestCase):
                 cfg.aic_profile_record_capacity, cfg.aiv_profile_record_capacity = 101, 203
                 data = serialize_runtime_config(cfg)
                 buffer = ctypes.create_string_buffer(data)
-                event_bytes = event_workspace_bytes(ep_size, experts)
+                event_bytes = event_workspace_bytes(ep_size, events)
                 fields = (ctypes.c_uint32 * 5)()
                 self.reader.read_protocol_profile(buffer, fields)
                 self.assertEqual(list(fields), [cfg.ready_event, cfg.completion_event, 1, 101, 203])

@@ -12,6 +12,7 @@ import pytest
 from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import (
     describe_schedule_policy, explain_schedule, list_schedule_policies, validate_schedule_options,
 )
@@ -43,6 +44,56 @@ def test_only_explicit_options_apply(monkeypatch):
             layer.precision = 'mxfp8'
     finally:
         layer.close()
+
+
+def test_prioritize_shared_snapshots_endpoints_in_direction_order():
+    priority = {'backward': 'da', 'forward': 'up'}
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+        precision='mxfp8', shared_intermediate_size=64,
+        tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(
+            prioritize_shared=priority,
+        )),
+    )
+    try:
+        priority.clear()
+        assert layer._resource_group.specification['shared_stage_endpoints'] == ('up', 'da')
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('priority, expected', [
+    (None, (None, None)),
+    ({}, (None, None)),
+    ({'forward': 'quant_x'}, ('quant_x', None)),
+    ({'backward': 'quant_dy'}, (None, 'quant_dy')),
+])
+def test_prioritize_shared_uses_tail_for_omitted_directions(priority, expected):
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+        precision='mxfp8', shared_intermediate_size=64,
+        tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(prioritize_shared=priority)),
+    )
+    try:
+        assert layer._resource_group.specification['shared_stage_endpoints'] == expected
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('priority, shared, error, match', [
+    ([], 64, TypeError, 'must map'),
+    ({'sideways': 'up'}, 64, ValueError, 'Unknown prioritize_shared direction'),
+    ({'backward': 'up'}, 64, ValueError, r"backward stage 'up'"),
+    ({'forward': 'tail'}, 64, ValueError, r"forward stage 'tail'"),
+    ({'forward': 'up'}, None, ValueError, 'requires an enabled MXFP8 shared expert'),
+])
+def test_invalid_prioritize_shared_fails_on_construction(priority, shared, error, match):
+    with pytest.raises(error, match=match):
+        MegaMoeExperts(
+            hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+            precision='mxfp8', shared_intermediate_size=shared,
+            tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(prioritize_shared=priority)),
+        )
 
 
 @pytest.mark.parametrize('value', [True, -1, 2, 64, 256, 1.0, '8'])
@@ -99,12 +150,16 @@ def test_arch22_compact_batched_plan_preserves_vector_ready_queues(lookahead):
         assert serialize_runtime_config(config)
 
 
-def test_explain_is_read_only_and_profile_uses_same_queues():
+@pytest.mark.parametrize('with_candidates', [False, True])
+def test_explain_is_read_only_and_profile_uses_same_queues(with_candidates):
     """Check queue identity in schedule explanation and profiling."""
     spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 32,
                        architecture=3510, transport_engine='udma', ready_depth=8, precision='mxfp8',
                        dispatch_split=512, combine_split=512)
-    plan = build_mxfp8_runtime(spec, forward=True)
+    if with_candidates:
+        spec = replace(spec, shared_intermediate_size=128, shared_stage_endpoints=('quant_x', None))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=False) if with_candidates else None
+    plan = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
     cfg = plan.config
     ordinary = explain_schedule(cfg)
     cfg.diagnostic_mode = 1
@@ -114,10 +169,11 @@ def test_explain_is_read_only_and_profile_uses_same_queues():
     assert ordinary['plan_sha256'] == profiled['plan_sha256']
     assert ordinary['runtime_sha256'] != profiled['runtime_sha256']
     assert json.loads(json.dumps(profiled))['layout'] == 'explicit'
+    assert any(queue.get('candidate_tasks') for queue in profiled['queues']) == with_candidates
     # Every odd communication-owner queue remains FIFO, even with math ready selection.
     assert all(queue['queue_ready_lookahead'] == 0 for queue in profiled['queues']
                if queue['kind'] == 'aiv' and queue['worker'] % 2)
-    alternative = build_mxfp8_runtime(replace(spec, ready_depth=1), forward=True)
+    alternative = build_mxfp8_runtime(replace(spec, ready_depth=1), forward=True, shared_tilings=tilings)
     assert ordinary['queues'] != explain_schedule(alternative.config)['queues']
 
 

@@ -36,6 +36,7 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.diagnostics.common.graph import _scheduled_task_ids
 from hyper_multicore.diagnostics.common.runtime import DiagnosticMode, PreparedDiagnosticRuntime
 from hyper_multicore.scheduler.runtime import runtime_cube_worker_capacity
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT
 
 
 # Minimum AIC/AIV profile slots.
@@ -295,7 +296,7 @@ def _calculate_event_driven_profile_layout(
         int(runtime_config.task_index_num[1]),
         num_workers // vector_worker_stride,
     )
-    if runtime_config.queue_layout == 2:
+    if runtime_config.queue_layout in (EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT):
         def queue_records(record, indices):
             # At most one idle episode is emitted between two completed tasks.
             return sum(_records_for_task(runtime_config.all_tasks[indices[i]]) + 1
@@ -379,10 +380,11 @@ class _PreparedProfileRuntime:
         """Build only profiling-owned metadata, layout and Device configuration."""
         runtime_config = runtime.copy_host_config()
         self._metadata = _configure_trace_metadata(runtime_config, runtime.metadata)
+        explicit = runtime_config.queue_layout in (EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT)
         self._metadata = _ProfileMetadata(
             self._metadata.kernel_name, self._metadata.owner_label, self._metadata.stage_names,
             self._metadata.task_stage_names, _TaskExecutionMode(runtime.spec.execution_mode),
-            1 if runtime_config.queue_layout == 2 else runtime.spec.vector_worker_stride,
+            1 if explicit else runtime.spec.vector_worker_stride,
         )
         self._layout = _configure_profile_layout(runtime_config, self._metadata)
         self._rank = runtime.rank

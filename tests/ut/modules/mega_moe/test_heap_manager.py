@@ -403,13 +403,13 @@ class TestMegaMoeHeapManager(unittest.TestCase):
             allow_resize=True,
         )
         manager._runtime_attached = True
+        push_spec = MegaMoeSpec(local_num_tokens=2, hidden_size=4, intermediate_size=2, num_experts=2, top_k=1,
+                               initial_capacity_factor=None, receive_capacity=1, ep_size=1, ep_group=None,
+                               rank_id=0, num_cube_cores=24)
         bound_specs = (
-            SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="push", routed_slots=2,
-                            hidden_size=4, ep_size=1, num_experts=2),
-            SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="push", routed_slots=2,
-                            hidden_size=4, ep_size=1, num_experts=2),
-            SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="pull", routed_slots=3,
-                            hidden_size=4, ep_size=1, num_experts=2),
+            push_spec,
+            push_spec,
+            replace(push_spec, dispatch_mode="pull", local_num_tokens=3, receive_capacity=2),
         )
         workspaces = [MegaMoeWorkspace(shared=True), MegaMoeWorkspace(shared=False), MegaMoeWorkspace(shared=False)]
         materialized_indices = (0, 2)

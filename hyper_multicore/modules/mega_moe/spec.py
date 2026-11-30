@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 import torch
@@ -26,11 +27,51 @@ import torch.distributed as dist
 
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
+from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 
 
 _COMMUNICATION_SPLIT = 128
 _DEFAULT_CAPACITY_FACTOR = 1.25
+
+
+class SharedForwardStage(str, Enum):
+    """Stage names used by the forward shared graph and scheduler options."""
+
+    QUANT_X = 'quant_x'
+    UP = 'up'
+    SWIGLU_QUANT = 'swiglu_quant'
+    DOWN = 'down'
+
+
+class SharedBackwardStage(str, Enum):
+    """Stage names used by the backward shared graph and scheduler options."""
+
+    QUANT_DY = 'quant_dy'
+    DW2 = 'dw2'
+    DA = 'da'
+    SWIGLU_GRAD_QUANT = 'swiglu_grad_quant'
+    DW1 = 'dw1'
+    DX = 'dx'
+
+
+# Routed completion, one event per logical stage and up to four Stream-K partial events.
+_SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
+
+
+def expert_event_layout(
+    num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
+) -> tuple[int, int]:
+    """Return the capacity and the shared event cursor for either direction."""
+    if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
+        raise ValueError("num_experts must be positive and divisible by ep_size")
+    compute_stages = 6 if precision == 'mxfp8' else 3
+    # Route and compute events, followed by termination and separate ready/completion atomic writes.
+    routed_slots = num_experts + compute_stages * (num_experts // ep_size) + 4 + 2 * ATOMIC_ADD_VALUE_LEN
+    # Place the shared events at the end, allowing a full atomic write at the last event.
+    shared_slots = _SHARED_EXPERT_EVENTS + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
+    capacity = align_event_capacity(routed_slots + shared_slots)
+    return capacity, capacity - shared_slots if shared_slots else EVENT_INVALID_ID
 
 
 @dataclass(frozen=True)
@@ -68,6 +109,9 @@ class MegaMoeSpec:
     ready_depth: int | None = None
     schedule_policy: str = "auto"
     lowering: str = "auto"
+    shared_intermediate_size: int | None = None
+    shared_expert_add_order: str = "routed_first"
+    shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -240,4 +284,7 @@ def bind_mega_moe_spec(
         ready_depth=specification.get("ready_depth"),
         schedule_policy=specification.get("schedule_policy", "auto"),
         lowering=specification.get("lowering", "auto"),
+        shared_intermediate_size=specification.get("shared_intermediate_size"),
+        shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
+        shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
     )

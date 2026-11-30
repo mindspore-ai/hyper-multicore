@@ -47,11 +47,15 @@ _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
 _MX_SWIGLU = "swiglu_group_quant_with_dual_axis"
 _MX_SWIGLU_GRAD = "swiglu_backward_group_quant_with_dual_axis"
+_MX_DENSE_SWIGLU_GRAD = "swiglu_backward_mx_quant_with_dual_axis"
+_MX_BMM = "matmul/quant_batch_matmul_v3/op_kernel/arch35"
 _MX_OPS_NN_PATHS = (
     _KERNEL_INCLUDES,
     f"quant/{_MX_QUANT}/op_kernel/arch35",
+    f"quant/{_MX_DENSE_SWIGLU_GRAD}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35",
+    _MX_BMM,
 )
 _OPS_TRANSFORMER_MHC_PATHS = (
     "common/include",
@@ -176,10 +180,16 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
     shutil.copytree(ops_tensor / "include" / "blaze", target / "include" / "blaze")
     shutil.copytree(ops_nn / "activation/swi_glu_grad/op_kernel/arch35", target / "swi_glu_grad/arch35")
     shutil.copytree(ops_nn / _KERNEL_INCLUDES, target / "swi_glu_grad" / "inc")
-    shutil.copytree(mxfp8 / "quant" / _MX_QUANT / "op_kernel/arch35", target / _MX_QUANT / "arch35")
-    shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / _MX_QUANT / "inc")
+    for operator in (_MX_QUANT, _MX_DENSE_SWIGLU_GRAD):
+        shutil.copytree(mxfp8 / "quant" / operator / "op_kernel/arch35", target / operator / "arch35")
+        shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / operator / "inc")
     for operator in (_MX_SWIGLU, _MX_SWIGLU_GRAD):
         shutil.copytree(mxfp8 / "activation" / operator / "op_kernel/arch35", target / operator / "arch35")
+    bmm = target / "quant_batch_matmul_v3"
+    bmm.mkdir()
+    for name in ("qbmm_mx_without_batch_tensor_api_blaze.h", "qbmm_mx_l0c_pingpong.h",
+                 "quant_batch_matmul_v3_tiling_data.h"):
+        shutil.copy2(mxfp8 / _MX_BMM / name, bmm / name)
     # GroupQuant uses ../../inc from its arch35 headers.
     shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / "inc")
     files = {str(path.relative_to(target)): _sha256(path)

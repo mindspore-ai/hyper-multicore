@@ -46,8 +46,6 @@ constexpr uint32_t VECTOR_WORKER_STRIDE = 2;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 // GetSystemCycle uses the fixed system counter, independent of AI Core clocks.
 constexpr int64_t SYSTEM_CYCLES_PER_US = 1000;
-constexpr int64_t CUBE_EVENT_REFRESH_INTERVAL_US = 50;
-constexpr int64_t VECTOR_EVENT_REFRESH_INTERVAL_US = 150;
 #else
 constexpr int64_t EVENT_REFRESH_TIME_UNIT_CYCLES = 50;
 constexpr int64_t CUBE_EVENT_REFRESH_INTERVAL_UNITS = 50;     // 2,500 system cycles.
@@ -66,6 +64,9 @@ enum class RuntimeStorageBoundsPolicy : uint32_t {
 
 // Default workers have only local events; distributed operators supply a protocol.
 struct LocalInvocationProtocol {
+  static constexpr uint32_t CUBE_DEPENDENCY_POLL_INTERVAL_US = 50;
+  static constexpr uint32_t VECTOR_DEPENDENCY_POLL_INTERVAL_US = 150;
+
   template <class Worker>
   __aicore__ static inline void Publish(Worker &worker, const ReadyHandshakeMeta &meta, bool completion) {
     if (!completion) worker.TriggerEvent(meta.ready_event);
@@ -240,7 +241,10 @@ class KernelWorkerBase {
 #endif
     const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
     ReadyExecution execution{*this, mode, recorder, view};
-    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth);
+    const uint32_t split = getQueueLayout(this->runtimeConfigPtr) == SPLIT_WORKER_QUEUES
+        ? getWorkerQueueSplit(this->runtimeConfigPtr, index)
+        : view.end;
+    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split);
   }
 
   __aicore__ inline bool LoadReadyHandshakeMeta(ReadyHandshakeMeta *meta) {
@@ -403,13 +407,11 @@ class KernelWorkerBase {
   }
 
   __aicore__ inline void WaitForDependency(uint32_t event_index, uint32_t poll_interval_us = 0) {
-    // Pull producers signal locally after MTE3 completion. Observe short-lived
-    // GMM/SwiGLU dependencies promptly while retaining a bounded refresh rate.
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 #ifdef HMC_RUNTIME_CUBE
-    const uint32_t default_poll_interval_us = pull_protocol_ ? 10 : CUBE_EVENT_REFRESH_INTERVAL_US;
+    constexpr uint32_t default_poll_interval_us = InvocationProtocol::CUBE_DEPENDENCY_POLL_INTERVAL_US;
 #else
-    const uint32_t default_poll_interval_us = pull_protocol_ ? 30 : VECTOR_EVENT_REFRESH_INTERVAL_US;
+    constexpr uint32_t default_poll_interval_us = InvocationProtocol::VECTOR_DEPENDENCY_POLL_INTERVAL_US;
 #endif
 #else
 #ifdef HMC_RUNTIME_CUBE

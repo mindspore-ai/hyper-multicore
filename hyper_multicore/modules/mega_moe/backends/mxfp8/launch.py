@@ -11,12 +11,16 @@ from hyper_multicore.torch.ops import _load_native
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
+_MXFP8_ABI_VERSION = 4
+
 
 @lru_cache(maxsize=1)
-def _load_mxfp8_native() -> None:
+def require_mxfp8_backend() -> None:
     _load_native()
-    if torch.ops.hyper_multicore.mega_moe_mxfp8_abi_version() != 3:
-        raise RuntimeError('MXFP8 MegaMoE adapter ABI mismatch; rebuild the local multicore component.')
+    version = torch.ops.hyper_multicore.mega_moe_mxfp8_abi_version()
+    if version != _MXFP8_ABI_VERSION:
+        raise RuntimeError(f'MXFP8 MegaMoE adapter ABI mismatch (expected {_MXFP8_ABI_VERSION}, found {version}). '
+                           'Rebuild the local multicore component.')
 
 
 def _byte_aliases(buffers: Sequence[torch.Tensor]) -> list[torch.Tensor]:
@@ -51,7 +55,6 @@ def launch_mxfp8_experts(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                            *, direction: str = 'forward') -> None:
     """Run the native fused MoE with alias-preserving physical arguments."""
     aliases = _byte_aliases(buffers)
-    _load_mxfp8_native()
     if direction not in ('forward', 'backward'):
         raise ValueError('MX native direction must be forward or backward')
     primary = (torch.ops.hyper_multicore.mega_moe_mxfp8_grad if direction == 'backward'

@@ -16,8 +16,8 @@
 from dataclasses import replace
 from typing import Any
 import torch
-from hyper_multicore.scheduler.config import mega_moe_event_capacity
 from ...resources import _MegaMoeExecutionResources
+from ...spec import expert_event_layout
 from .plan import build_mega_moe_plan
 
 class BF16Resources(_MegaMoeExecutionResources):
@@ -68,7 +68,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             # INT32 route bounds allow at most 25 buckets starting at 128 rows.
             # A growing partial bucket replaces its plan; backward keeps the old object.
             if spec.num_experts != self.spec.num_experts:
-                counters = 4 * mega_moe_event_capacity(spec.num_experts, spec.ep_size)
-                plan = replace(plan, event_counter_bytes=counters)
+                event_capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size)
+                plan = replace(plan, event_counter_bytes=4 * event_capacity)
             self._plans[key] = plan
         return plan
