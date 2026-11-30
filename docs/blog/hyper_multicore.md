@@ -8,11 +8,11 @@
 
 随着大模型向更大的参数规模、长上下文和原生多模态演进，模型结构也在持续调整计算与存储的分配方式。其中，混合专家架构（Mixture of Experts，MoE）通过仅激活部分专家，在扩大模型容量的同时控制每个token的计算量，已成为大模型扩展的主流技术路线之一。但稀疏激活也使执行过程更加复杂：token需要根据路由结果跨卡交换，不同专家的接收量动态变化，矩阵计算、激活计算与通信之间又存在连续的数据依赖。随着单项算子的性能逐步提高，**跨算子的等待、核资源的交替空闲和热点专家的执行长尾，越来越直接地影响MoE训练效率。**
 
-昇腾 AI Core 提供了分工明确的 Cube 与 Vector 资源。Cube 擅长矩阵乘加，Vector 承担向量计算，并配合数据搬运完成设备侧通信。这为通信、矩阵计算和向量计算的并行执行提供了硬件基础。我们设计了 **HyperMulticore 多核并行编程框架**，通过 MegaMoE 实现专家训练前后向的细粒度流水。项目还提供 MegaGate 与 MegaMHC，分别用于专家路由和多流残差连接。HyperMulticore 已独立开源，提供 Ascend 多核算子与 PyTorch 运行时，HyperParallel 等上层训练框架可通过公共接口接入。
+昇腾 AI Core 提供了分工明确的 Cube 与 Vector 资源。Cube 擅长矩阵乘加，Vector 承担向量计算，并配合数据搬运完成设备侧通信。这为通信、矩阵计算和向量计算的并行执行提供了硬件基础。我们设计了 **HyperMulticore 多核并行编程框架**，通过 MegaMoE 实现专家训练前后向的细粒度流水。项目还提供 MegaGate 与 MegaMHC，分别用于专家路由和多流残差连接。HyperMulticore 已独立开源，提供 Ascend 多核算子与 PyTorch 运行时，供上层训练框架通过公共接口接入。
 
 MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>MegaMoE 能与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
 
-![HyperMulticore 多核并行框架与 MegaMoE 总览](assets/hyperparallel_megamoe/multicore_overview.png)
+![HyperMulticore 多核并行框架与 MegaMoE 总览](assets/hyper_multicore/multicore_overview.png)
 
 图1　HyperMulticore 统一编排矩阵、向量与通信任务。右侧以 BF16 前向为例，示意专家组间的通算流水。
 
@@ -20,7 +20,7 @@ MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并�
 
 MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个token选择少量专家，并生成对应的加权系数。在专家并行（Expert Parallel，EP）下，不同设备持有不同专家的参数。来源设备先根据路由结果整理 token，再通过 Dispatch 把输入发送到专家所在设备。各专家完成前馈计算后，Combine 将结果送回来源设备，随后恢复 token 顺序。默认在 FC2 后按路由概率加权。以常用的SwiGLU专家为例，计算包含gate/up投影、SwiGLU激活和down投影，多个专家的矩阵乘通过Grouped MatMul（GMM）组织。由此，专家执行形成了**Dispatch、GMM1、SwiGLU、GMM2、Combine**这条核心流程，其中两次GMM主要使用Cube，激活和通信任务使用Vector侧资源。<sup>[\[2\]](#ref2)</sup>
 
-![MoE基本机制与专家并行](assets/hyperparallel_megamoe/moe_expert_parallelism.png)
+![MoE基本机制与专家并行](assets/hyper_multicore/moe_expert_parallelism.png)
 
 图2　以一个 token 选择两个专家为例，展示跨设备分发、专家计算与结果返回。图中使用默认的 FC2 后加权。
 
@@ -38,7 +38,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 以 BF16 的 SwiGLU 路径为例，MegaMoE 将 Dispatch 到 Combine 的五个核心阶段组织进一次 megakernel 执行。GMM1 合并计算专家的 gate 和 up 投影，Vector 上的 SwiGLU 消费投影结果，GMM2 再将激活映射回隐藏维度。通信任务把来源 token 送到专家，并将专家输出写回。对同一组专家，任务仍按数据依赖推进。对不同专家组，分发、激活或回传可以与另一组的矩阵计算重叠。完整调用还包含路由整理和输出恢复。MXFP8 沿用路由与通信流程，并对专家输入和中间激活进行量化，为 GMM 提供量化数据及其 scale。<sup>[\[2\]](#ref2)</sup>
 
-![MegaMoE前向通算与Cube/Vector流水](assets/hyperparallel_megamoe/forward_pipeline.png)
+![MegaMoE前向通算与Cube/Vector流水](assets/hyper_multicore/forward_pipeline.png)
 
 图3　相同阶段工作量假设下的执行排布。专家组A的矩阵计算可与组B的分发重叠，A的激活可与B的矩阵计算重叠，A的结果回传也可与B的后续计算重叠。两条结束虚线标出各自完成位置，间隔表示流水带来的执行时间缩短，仅为机制示意。
 
@@ -48,7 +48,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 为了让跨卡数据传输参与核内流水，MegaMoE 通过 SHMEM 对称内存发起单边读写。路由元数据给出位置和长度，完成协议保证数据可见并允许后续任务消费或复用对应存储。Dispatch 默认用 Push，由来源 rank 发起 PUT。切换到 Pull 后，由专家所在 rank 发起 GET。两种模式下 Combine 均通过 PUT 返回结果。分发方向决定来源区和接收区的使用方式，可按负载和显存需求选择。<sup>[\[3\]](#ref3)</sup>
 
-![RATR通信顺序与热点接收示意](assets/hyperparallel_megamoe/rank_aware_reordering.png)
+![RATR通信顺序与热点接收示意](assets/hyper_multicore/rank_aware_reordering.png)
 
 图4　以 EP4 Push 为例，示意 RATR 如何按来源 rank 循环错开目标 peer。图中的轮次表示一种排队方式，实际传输时序取决于队列分配、数据依赖、负载和互联。
 
@@ -58,7 +58,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 MoE 训练的反向要计算输入梯度、gate/up 与 down 权重梯度，以及路由概率梯度。以 BF16 为例，独立的反向任务图统一调度梯度分发（DispatchGrad）、四类 GMM、SwiGLUGrad 和输入梯度回传（CombineGrad）。四类 GMM 分别处理 down 权重梯度、中间激活梯度、专家输入梯度和 gate/up 权重梯度。激活与输入梯度位于继续向前一层传播的依赖链上，权重梯度交给外层训练框架用于参数更新。<sup>[\[4\]](#ref4)</sup>
 
-![MegaMoE反向计算图与Cube队列](assets/hyperparallel_megamoe/backward_schedule.png)
+![MegaMoE反向计算图与Cube队列](assets/hyper_multicore/backward_schedule.png)
 
 图5　BF16 反向任务依赖及一种 Cube 队列排布。GateGrad 到 W1Grad 的箭头表示任务调度依赖，W1Grad 的数学输入是专家输入和投影梯度。四类 GMM 共享 Cube。
 
@@ -106,7 +106,7 @@ MoE 在专家执行前通过 Router 完成评分与选择。MegaGate 的线性�
 
 mHC将单条残差连接扩展为多条残差流，通过可学习映射完成输入混合、子层输出回写与残差流之间的信息传递。这一结构在每个连接边界包含残差更新、归一化、映射投影与映射生成等操作，矩阵计算和向量计算交替出现，也存在可以独立推进的分支。我们面向四流shifted mHC实现了MegaMHC，在保留跨层状态与数学定义的基础上，通过 HyperMulticore 统一编排这些操作。残差更新与归一化转换完成后，Cube 执行映射投影，Vector 推进输入混合与 RMSNorm。投影结果就绪后再完成映射生成及 Sinkhorn 处理。<strong>利用shifted布局中的分支独立性，映射投影可以与输入混合、RMSNorm形成CV重叠。</strong>我们进一步按token分块组织任务，以事件协调数据就绪和中间缓冲复用，减少按完整阶段串行执行产生的等待。MegaMHC同时提供前向和反向路径，已有四流 shifted mHC 模块可通过 `MegaMhc.from_module` 绑定原参数和配置，Attention、FFN等子层计算继续由原模型执行。<sup>[\[9\]](#ref9)</sup>
 
-![MegaGate路由融合与MegaMHC的CV流水](assets/hyperparallel_megamoe/megagate_and_megamhc.png)
+![MegaGate路由融合与MegaMHC的CV流水](assets/hyper_multicore/megagate_and_megamhc.png)
 
 图6　MegaGate 以 NPU 上的 `sqrtsoftplus` 路径为例，线性投影独立执行，native Route 融合后续路由处理。MegaMHC 利用 shifted 布局，将映射投影与输入混合、RMSNorm 分支交错推进。图中展示前向依赖。
 
@@ -134,7 +134,7 @@ HyperMulticore 的内部 Profiler 可采集 BF16 和 MXFP8 前反向的 Worker �
 
 仅启用 MegaMoE 时，训练单步时间为 3.670 s，整网加速 1.193×。相对 Native，三组件组合将单步时间从 4.379 s 降至 3.403 s，吞吐提高 28.7%，单 die 采样 HBM 峰值从 42.120 GiB 降至 35.003 GiB，下降 16.9%。
 
-![三组配置的整网加速比与单 die 采样 HBM 峰值](assets/hyperparallel_megamoe/network_benefits.png)
+![三组配置的整网加速比与单 die 采样 HBM 峰值](assets/hyper_multicore/network_benefits.png)
 
 图7　三组配置的整网加速比与单 die 采样 HBM 峰值
 
