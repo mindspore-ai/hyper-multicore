@@ -75,7 +75,7 @@
             "patches": [
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
-                "sha256": "bfdcbabe9e296a01d4d577e143414ee10dd1cdc00034aa45944327937a7afc96",
+                "sha256": "01389388e3b5d58cfee47f1325c70e93c1a9c5d58dcc5ee7019784b67d2f80a6",
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
               }
             ],

@@ -21,10 +21,7 @@
      __aicore__ inline void Init(GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2);
      __aicore__ inline void Process();
  
-@@ -184,6 +186,7 @@
-     GlobalTensor<uint8_t> mxScaleGm2_;
- 
-     // base varible
+@@ -187,3 +189,4 @@
 +    int64_t logicalBlockIndex_ = -1;
      int64_t blockIdx_ = 0;
      // 当前
