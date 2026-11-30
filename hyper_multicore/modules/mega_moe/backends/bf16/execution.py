@@ -38,7 +38,10 @@ def forward(
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
     plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
-    plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
+    if route.forward_preparation is None:
+        plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
+    else:
+        plan = route.forward_preparation[0]
     options = {} if binding is None else {"weight_binding": binding}
     record = route.checkpoint_record
     if not torch.is_grad_enabled():

@@ -43,6 +43,7 @@ from .spec import (
     _COMMUNICATION_SPLIT,
     _grow_source_capacity,
     _resolve_capacity_factors,
+    _device_route_capacity_factor,
 )
 from .transport import requested_transport
 from .schedule import validate_schedule_options
@@ -207,6 +208,7 @@ class MegaMoeExperts(MulticoreModule):
         ep_size = _resolve_ep_size(ep_group)
         placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
         specification = {
+            "device_route_capacity_factor": _device_route_capacity_factor(),
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
@@ -287,6 +289,11 @@ class MegaMoeExperts(MulticoreModule):
             specification["initial_capacity_factor"],
             specification["capacity_growth_factor"],
         )
+        if specification.get("device_route_capacity_factor") is not None:
+            if specification["hot_replica"]:
+                raise ValueError("MegaMoE device routing does not support HotReplica placement")
+            if specification["dispatch_mode"] != "pull":
+                raise ValueError("MegaMoE device routing requires Pull dispatch")
         cls._validate_topology(
             local_num_tokens=specification["local_num_tokens"],
             hidden_size=specification["hidden_size"],
