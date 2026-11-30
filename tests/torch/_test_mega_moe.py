@@ -24,6 +24,7 @@ import statistics
 import time
 from dataclasses import dataclass, fields
 from pathlib import Path
+from unittest.mock import patch
 
 # The launcher activates the Ascend runtime and multicore payload before importing this
 # worker. Framework imports stay out of the ``test_mega_moe.py`` launcher.
@@ -32,6 +33,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts
+from hyper_multicore.modules.mega_moe.route import _PendingDeviceRoute
 from tests.common.multicore.moe_reference import TorchExperts
 from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts as _MegaMoeExperts
 
@@ -476,8 +478,22 @@ def assert_results_close(common_result: _RunResult, mega_result: _RunResult) -> 
         assert_close(field_name, mega_tensor, common_tensor)
 
 
+def _assert_device_route_training(shape, hidden_states, grad_output) -> None:
+    """Cover opt-in Pull training in the existing two-rank smoke worker."""
+    topk_ids, topk_weights, _ = make_balanced_route(shape)
+    with patch.dict(os.environ, {"HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE": "1"}):
+        mega, common_moe = new_layers(shape, dispatch_mode="pull")
+    try:
+        expected = run_layer(common_moe, hidden_states, topk_ids, topk_weights, None, grad_output)
+        with patch.object(_PendingDeviceRoute, "finish", side_effect=AssertionError("route count readback")):
+            actual = run_layer(mega, hidden_states, topk_ids, topk_weights, None, grad_output)
+        assert_results_close(expected, actual)
+    finally:
+        mega.close()
+
+
 def test_mega_moe_level0_balanced() -> None:
-    """Compare EIO/EOI routed-expert F+B and optimizer updates with common MoE."""
+    """Compare default and device-routed expert training with common MoE."""
     shape = MoeShape()
     hidden_states, grad_output = make_data(shape)
     mega, common_moe = new_layers(shape)
@@ -543,6 +559,7 @@ def test_mega_moe_level0_balanced() -> None:
             assert_results_close(reference, actual)
     finally:
         bounded.close()
+    _assert_device_route_training(shape, hidden_states, grad_output)
 
 
 def performance_shape() -> MoeShape:
