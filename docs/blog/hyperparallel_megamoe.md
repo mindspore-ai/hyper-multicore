@@ -12,6 +12,8 @@
 
 MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>
 
+在 910C 的 BF16 路由专家训练对照中，MegaMoE 的 Push 与 Pull 均与仓库的原生 MoE 实现达到 **bitwise 对齐**。对照在相同输入、路由、初始权重和数值配置下，以 EP8 分别运行 4 步。每步在所有 rank 上逐字节比较前向输出、输入梯度、路由概率梯度、两组专家权重梯度，以及 AdamW 更新后的 BF16 参数、FP32 主权重和优化器状态。<sup>[\[11\]](#ref11)</sup>
+
 ![Multicore多核并行框架与MegaMoE总览](assets/hyperparallel_megamoe/multicore_overview.png)
 
 图1　Multicore 统一编排矩阵、向量与通信任务。右侧以 BF16 前向为例，示意专家组间的通算流水。
@@ -159,5 +161,6 @@ MegaMoE 将专家前反向的通信、矩阵计算和向量计算组织成按依
 8. <a name="ref8"></a>[MegaGate 路由语义与训练路径](../mega_gate.md)。
 9. <a name="ref9"></a>[MegaMHC 四流状态与训练接口](../mega_mhc.md)、[前向任务图](../../hyper_multicore/modules/mega_mhc/graph.py)。
 10. <a name="ref10"></a>[HotReplica 设备与制品要求](../../hyper_multicore/modules/hot_replica/capability.py)、[专家放置规划器](../../hyper_multicore/modules/hot_replica/planner.py)。
+11. <a name="ref11"></a>[BF16 专家训练 bitwise 对照用例](../../tests/README.md#npu-入口与设备数)。
 
 相关技术阅读：[Hazy Research：Look Ma, No Bubbles!](https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles)、[Cohere：Inside the megakernel serving engine for North Mini Code](https://cohere.com/blog/megakernels)、[Mirage作者博客：Compiling LLMs into a MegaKernel](https://zhihaojia.medium.com/compiling-llms-into-a-megakernel-a-path-to-low-latency-inference-cf7840913c17)、[Triton-distributed：EP All-to-All Fused Megakernel](https://triton-distributed.readthedocs.io/en/latest/kernels/nvidia/ep_all2all_fused.html)。
