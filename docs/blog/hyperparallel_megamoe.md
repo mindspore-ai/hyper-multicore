@@ -12,7 +12,7 @@
 
 MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>
 
-在 910C 的 BF16 路由专家训练对照中，MegaMoE 的 Push 与 Pull 均与仓库的原生 MoE 实现达到 **bitwise 对齐**。对照在相同输入、路由、初始权重和数值配置下，以 EP8 分别运行 4 步。每步在所有 rank 上逐字节比较前向输出、输入梯度、路由概率梯度、两组专家权重梯度，以及 AdamW 更新后的 BF16 参数、FP32 主权重和优化器状态。<sup>[\[11\]](#ref11)</sup>
+在 910C 的 BF16 路由专家训练对照中，MegaMoE 的前向输出、反向梯度和参数更新均与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
 
 ![Multicore多核并行框架与MegaMoE总览](assets/hyperparallel_megamoe/multicore_overview.png)
 
