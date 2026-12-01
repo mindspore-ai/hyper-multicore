@@ -402,12 +402,15 @@ flowchart TB
 | `SHMEM_UID_SOCK_IFNAME` | CANN自动选择 | 子组UID bootstrap使用的Host网卡，所有group成员必须可达 |
 | `HYPER_MULTICORE_SHMEM_TIMEOUT_SEC` | 120 | Runtime超时秒数 |
 | `HYPER_MULTICORE_SHMEM_DATA_ENGINE` | `ascend950` 为 `mte_udma`，`ascend910b`、`ascend910_93` 为 `mte` | 数据搬移引擎。两种后端都支持 `mte`，只有 `ascend950` 支持 `mte_udma`。 |
+| `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | `ascend950` 的 `mte_udma` 为 `4`，其余为 `1` | UDMA QP 数，仅接受 `1`、`2`、`4`；大于 `1` 要求 `ascend950` 和 `mte_udma`。 |
 | `SHMEM_LOG_LEVEL` | `ERROR` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
 | `SHMEM_LOG_TO_STDOUT` | `0` | `1`输出到stdout且不落盘；其他值使用文件sink |
 | `SHMEM_LOG_PATH` | `${HOME}/shmem/log` | CANN及HP SHMEM日志的统一落盘目录 |
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
-沿用已初始化的 SHMEM 引擎。`mte_udma` 的 UDMA QP 数固定为 1，算子的具体传输路径由设备代码决定。
+沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 默认分配 4 个 UDMA QP，其他配置为 1 个；可通过上述变量覆盖。
+`debug_state()["config"]["udma_qp_count"]` 返回本生命周期配置。分配多个 QP 不会自动改变算子的传输路径，
+具体使用哪些 QP 由设备代码决定。
 
 CANN和HP日志共用SHMEM原生sink，由它统一补充时间戳、级别、TID和PID，并负责级别过滤、stdout选择及文件
 轮转。原始CANN正文保持`[SHM_SHMEM file:line]`格式；HP正文使用
@@ -435,6 +438,8 @@ CANN `aclshmem`具有以下安全属性：
 ## 8. 构建与制品
 
 SDK 锁定 CANN SHMEM `v1.8.0`，保留 runtime 符号加载和私有日志接口补丁。
+`ascend950` 的私有 SDK 启用 multi-link 构建支持并关闭 relay，以支持显式选择多个 UDMA QP；
+该架构的 `mte_udma` 默认运行时 QP 数为 `4`，MTE 为 `1`。修改原生默认值或构建选项后须重建制品。
 
 SHMEM没有独立对外构建开关。根 `bash build.sh` 必须构建 Torch Multicore 及其必需的 SHMEM，
 任一组件失败则停止产包。内部 `shmem/build.sh` 准备 SDK/ops；Runtime 和 Torch binding 由统一构建控制器按框架与架构编译、测试和加载校验。

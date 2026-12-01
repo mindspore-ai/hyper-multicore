@@ -83,6 +83,12 @@ class MegaMoeTuningOptions:
         dispatch_split: Dispatch tile rows in forward and backward; a positive
             integer multiple of 128, excluding bool.
         combine_split: Combine tile rows, with the same constraints as dispatch.
+        udma_dual_qp: Stripe nonlocal UDMA payloads over QP0 and QP1. Requires
+            Ascend950 and SHMEM initialized with at least two UDMA QPs. ``None``
+            enables it when the active runtime meets these requirements.
+        pair_peer_puts: Submit matching token-only PUTs to two peers before
+            waiting. Requires udma_dual_qp; each peer retains its original credit.
+            ``None`` follows the effective dual-QP setting.
         scheduler: Optional per-instance math scheduling and lowering options.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
@@ -98,3 +104,5 @@ class MegaMoeTuningOptions:
     scheduler: MegaMoeSchedulerOptions | None = None
     expert_placement: BasePlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
+    udma_dual_qp: bool | None = None
+    pair_peer_puts: bool | None = None

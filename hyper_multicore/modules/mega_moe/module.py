@@ -88,6 +88,14 @@ def _resolve_activation_parameters(
     return activation_parameters
 
 
+def _validate_transport_options(tuning: MegaMoeTuningOptions) -> None:
+    for name in ('udma_dual_qp', 'pair_peer_puts'):
+        if getattr(tuning, name) is not None and not isinstance(getattr(tuning, name), bool):
+            raise TypeError(f'{name} must be a boolean or None')
+    if tuning.pair_peer_puts and tuning.udma_dual_qp is False:
+        raise ValueError('pair_peer_puts requires udma_dual_qp')
+
+
 def _resolve_expert_options(precision, activation, numerics_options, tuning_options):
     """Validate options that bind numerical semantics and scheduling for the module."""
     if numerics_options is not None and not isinstance(numerics_options, MegaMoeNumericsOptions):
@@ -104,6 +112,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
     if numerics.shared_expert_add_order not in ("routed_first", "shared_first"):
         raise ValueError("shared_expert_add_order must be routed_first or shared_first")
+    _validate_transport_options(tuning)
     scheduler = validate_schedule_options(tuning.scheduler)
     _validate_precision_schedule(precision, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
@@ -247,6 +256,8 @@ class MegaMoeExperts(MulticoreModule):
             "precision": precision,
             **placement_options,
             "transport_engine": requested_transport(),
+            "udma_dual_qp": tuning.udma_dual_qp,
+            "pair_peer_puts": tuning.pair_peer_puts,
             "ready_depth": scheduler.queue_ready_lookahead,
             "schedule_policy": scheduler.policy or "auto",
             "batch_experts": bool(scheduler.batch_experts),
