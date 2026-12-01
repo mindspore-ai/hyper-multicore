@@ -449,8 +449,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
 | `dispatch_split` | `128` | 正反向 dispatch 的通信分片行数，须为 `128` 的正整数倍。 |
 | `combine_split` | `128` | 正反向 combine 的通信分片行数，须为 `128` 的正整数倍。 |
-| `udma_dual_qp` | `False` | `ascend950` 的 UDMA 远端传输使用 QP0 和 QP1；须先配置至少两个 UDMA QP。 |
-| `pair_peer_puts` | `False` | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；要求 `udma_dual_qp=True`。 |
+| `udma_dual_qp` | `None`（自动） | `ascend950` 且运行时为 UDMA、QP 数至少为 2 时开启；显式 `False` 关闭，显式 `True` 要求满足上述条件。 |
+| `pair_peer_puts` | `None`（跟随双 QP） | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；可显式关闭，开启要求双 QP 生效。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -482,8 +482,10 @@ experts = MegaMoeExperts(
 
 ### UDMA 双 QP 与成对 PUT
 
-在 `ascend950` 上，可选择以下实验性传输策略。先按[构建指南](build.md)重建原生制品；
-所有 rank 在首次初始化 SHMEM 前使用相同的配置：
+在 `ascend950` 上，新构建的 SHMEM 默认使用 `mte_udma` 和 4 个 QP，MegaMoE 自动开启双 QP 与成对 PUT。
+其他硬件、MTE 路径或显式配置单 QP 时，自动模式保持单 QP、独立 PUT。
+先按[构建指南](build.md)重建原生制品；旧原生包的默认 QP 数仍为 1。
+也可以在所有 rank 首次初始化 SHMEM 前显式设置：
 
 ```bash
 export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
@@ -493,7 +495,8 @@ export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=4
 ```python
 from hyper_multicore.experimental import MegaMoeTuningOptions
 
-tuning = MegaMoeTuningOptions(udma_dual_qp=True, pair_peer_puts=True)
+# 默认不需要传 tuning_options；对照实验可显式关闭两项优化。
+tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 # 构造 MegaMoeExperts 时传入 tuning_options=tuning。
 ```
 
@@ -505,7 +508,8 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=True, pair_peer_puts=True)
 
 携带概率或概率梯度的 PUT、运行时行分片以及无法配对的任务保留独立传输，
 双 QP 开关仍作用于其 token 数据；附加标量在发布完成计数前按原路径完成。
-默认配置继续使用单 QP；调整 QP 数需要重新初始化 SHMEM。
+自动模式以实际运行时配置为准；显式要求双 QP 但运行时不满足时会报错。
+调整 QP 数需要重新初始化 SHMEM。此处默认值不改变 dispatch 模式、分块、设备侧路由或共享专家配置。
 不同消息大小和拓扑的收益须实测，开启双 QP 不保证加速。
 
 ### 调度选项

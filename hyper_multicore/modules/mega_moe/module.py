@@ -90,9 +90,9 @@ def _resolve_activation_parameters(
 
 def _validate_transport_options(tuning: MegaMoeTuningOptions) -> None:
     for name in ('udma_dual_qp', 'pair_peer_puts'):
-        if not isinstance(getattr(tuning, name), bool):
-            raise TypeError(f'{name} must be a boolean')
-    if tuning.pair_peer_puts and not tuning.udma_dual_qp:
+        if getattr(tuning, name) is not None and not isinstance(getattr(tuning, name), bool):
+            raise TypeError(f'{name} must be a boolean or None')
+    if tuning.pair_peer_puts and tuning.udma_dual_qp is False:
         raise ValueError('pair_peer_puts requires udma_dual_qp')
 
 

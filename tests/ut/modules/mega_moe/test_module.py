@@ -1050,22 +1050,42 @@ class TestMegaMoeExperts(unittest.TestCase):
         tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
         spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, None, 0, 32,
                            architecture=3510, transport_engine=None)
-        for data_engine, expected in (("mte", "mte"), ("mte_udma", "udma")):
-            with self.subTest(data_engine=data_engine):
+        cases = (
+            (3510, "mte_udma", 4, {}, True, True),
+            (3510, "mte_udma", 2, {}, True, True),
+            (3510, "mte_udma", 1, {}, False, False),
+            (3510, "mte", 1, {}, False, False),
+            (2201, "mte", 1, {}, False, False),
+            (3510, "mte_udma", 4, {"udma_dual_qp": False}, False, False),
+            (3510, "mte_udma", 4, {"pair_peer_puts": False}, True, False),
+            (3510, "mte_udma", 4, {"udma_dual_qp": True, "pair_peer_puts": True}, True, True),
+        )
+        for architecture, data_engine, qps, options, dual, pair in cases:
+            with self.subTest(architecture=architecture, engine=data_engine, qps=qps, options=options):
+                layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                                       tuning_options=MegaMoeTuningOptions(**options))
+                self.addCleanup(layer.close)
+                specification = layer._resource_group.specification
+                bound = replace(spec, architecture=architecture,
+                                udma_dual_qp=options.get("udma_dual_qp", False),
+                                pair_peer_puts=options.get("pair_peer_puts", False))
+                expected = "udma" if data_engine == "mte_udma" else "mte"
                 manager = Mock(root_group=None)
                 manager.workspace_spec.side_effect = lambda _, current=manager: current.bind.call_args.args[1]
-                state = {"config": {"data_engine": data_engine}}
+                state = {"config": {"data_engine": data_engine, "udma_qp_count": qps}}
                 with (
-                    patch.object(common_resources, "bind_mega_moe_spec", return_value=spec),
+                    patch.object(common_resources, "bind_mega_moe_spec", return_value=bound),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
                     patch.object(common_resources.shmem, "debug_state", return_value=state),
                     patch.object(common_transport, "require_queue_backend") as require_queue,
                     patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
                 ):
                     resources = bf16_resources.BF16Resources(
-                        {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+                        specification, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
                     )
-                build_plan.assert_called_once_with(replace(spec, transport_engine=expected), tensor.device)
+                effective = replace(bound, transport_engine=expected, udma_dual_qp=dual, pair_peer_puts=pair)
+                build_plan.assert_called_once_with(effective, tensor.device)
+                self.assertEqual(resources.spec, effective)
                 self.assertEqual(resources.workspace.transport_engine, expected)
                 self.assertEqual(require_queue.call_count, int(expected == "udma"))
 

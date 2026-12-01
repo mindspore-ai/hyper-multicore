@@ -40,6 +40,12 @@ void test_data_engine_configuration() {
     const auto config = LoadConfigFromEnvironment();
     check(config.ok(), "valid configuration was rejected");
     check(config.value().data_engine == entry.expected, "wrong data engine");
+#ifdef HP_SHMEM_ASCEND950
+    const uint32_t expected_qps = entry.expected == DataEngine::MteUdma ? 4U : 1U;
+#else
+    const uint32_t expected_qps = 1U;
+#endif
+    check(config.value().udma_qp_count == expected_qps, "wrong engine-dependent QP default");
   }
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "udma", 1);
   const auto invalid_engine = LoadConfigFromEnvironment();
@@ -50,7 +56,12 @@ void test_data_engine_configuration() {
 void test_udma_qp_configuration() {
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma", 1);
   unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
-  check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "default QP count changed");
+#ifdef HP_SHMEM_ASCEND950
+  constexpr uint32_t default_qps = 4;
+#else
+  constexpr uint32_t default_qps = 1;
+#endif
+  check(LoadConfigFromEnvironment().value().udma_qp_count == default_qps, "wrong default QP count");
   for (const auto *value : {"1", "2", "4"}) {
     setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", value, 1);
     const auto config = LoadConfigFromEnvironment();
@@ -66,6 +77,7 @@ void test_udma_qp_configuration() {
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte", 1);
   check(!LoadConfigFromEnvironment().ok(), "multi-QP accepted on MTE-only runtime");
   unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+  check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "MTE default must use one QP");
 }
 
 }  // namespace
