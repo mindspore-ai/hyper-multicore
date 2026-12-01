@@ -1,5 +1,6 @@
 """MoE scheduling policies; task mathematics, transport and runtime remain separate."""
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -7,13 +8,18 @@ from pathlib import Path
 from types import MappingProxyType
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import TaskAiCoreType, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
-from hyper_multicore.scheduler.worker_queues import install_worker_queues
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT, install_worker_queues
+from .spec import SharedBackwardStage, SharedForwardStage
 from .transport import TRANSPORT_TASKS, transport_queues
 
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
+_SHARED_EXPERT_STAGES = {
+    'forward': frozenset(stage.value for stage in SharedForwardStage),
+    'backward': frozenset(stage.value for stage in SharedBackwardStage),
+}
 
 
 def validate_schedule_options(options):
@@ -32,6 +38,30 @@ def validate_schedule_options(options):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
     return options
+
+
+def resolve_shared_stage_endpoints(
+    options: MegaMoeSchedulerOptions, *, has_shared_expert: bool,
+) -> tuple[str | None, str | None]:
+    """Validate and snapshot the forward and backward endpoints."""
+    priority = options.prioritize_shared
+    if priority is None:
+        return None, None
+    if not isinstance(priority, Mapping):
+        raise TypeError("prioritize_shared must map 'forward' or 'backward' to a shared expert stage")
+    if priority and not has_shared_expert:
+        raise ValueError("prioritize_shared requires an enabled MXFP8 shared expert")
+    endpoints = {}
+    for direction, endpoint in priority.items():
+        if not isinstance(direction, str) or direction not in _SHARED_EXPERT_STAGES:
+            raise ValueError(f"Unknown prioritize_shared direction {direction!r}. Use 'forward' or 'backward'.")
+        stages = _SHARED_EXPERT_STAGES[direction]
+        if not isinstance(endpoint, str) or endpoint not in stages:
+            raise ValueError(
+                f"Invalid prioritize_shared {direction} stage {endpoint!r}. Expected one of {sorted(stages)}."
+            )
+        endpoints[direction] = endpoint
+    return endpoints.get('forward'), endpoints.get('backward')
 
 
 @dataclass(frozen=True)
@@ -141,7 +171,7 @@ def describe_schedule_policy(name):
             'architecture': 'arch35'}
 
 
-def configure_expert_queues(cfg, graph, spec, *, forward):
+def configure_expert_queues(cfg, graph, spec, *, forward, shared_tasks=(), shared_candidates=()):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
@@ -153,9 +183,18 @@ def configure_expert_queues(cfg, graph, spec, *, forward):
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
-    result = install_worker_queues(cfg, cubes, vectors, cube_ready_depth=spec.ready_depth or 0,
-                                   vector_ready_depths=[(spec.ready_depth or 0) if i % 2 == 0 else 0
-                                                        for i in range(2 * stages.cores)])
+    for task_id in shared_tasks:
+        task = cfg.all_tasks[task_id]
+        lane = task.task_index % spec.num_cube_cores
+        on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
+        queue = cubes[lane] if on_cube else vectors[2 * lane]
+        queue.append(task_id)
+    depth = spec.ready_depth or 0
+    result = install_worker_queues(
+        cfg, cubes, vectors, cube_ready_depth=depth,
+        vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],
+        candidate_tasks=shared_candidates,
+    )
     result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
                             'phase': 'forward' if forward else 'backward',
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
@@ -165,16 +204,21 @@ def configure_expert_queues(cfg, graph, spec, *, forward):
 
 def explain_schedule(cfg):
     """Export static queues and actual dependencies without device reads or logging."""
-    if cfg.queue_layout != 2:
+    if cfg.queue_layout not in (EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT):
         return {'layout': 'implicit'}
     cubes = cfg.num_workers // 2
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
         indices = cfg.cube_task_indices if worker < cubes else cfg.vector_task_indices
         tasks = [int(tid) for tid in indices[queue.begin:queue.end:queue.stride]]
-        queues.append({'kind': 'aic' if worker < cubes else 'aiv',
-                       'worker': worker if worker < cubes else worker - cubes,
-                       'queue_ready_lookahead': queue.ready_depth, 'tasks': tasks})
+        entry = {'kind': 'aic' if worker < cubes else 'aiv',
+                 'worker': worker if worker < cubes else worker - cubes,
+                 'queue_ready_lookahead': queue.ready_depth, 'tasks': tasks}
+        if cfg.queue_layout == SPLIT_QUEUE_LAYOUT:
+            split = cfg.worker_queue_splits[worker] - queue.begin
+            if split < len(tasks):
+                entry['candidate_tasks'] = tasks[split:]
+        queues.append(entry)
     ids = [tid for queue in queues for tid in queue['tasks']]
     result = {'layout': 'explicit', 'schedule': getattr(cfg, 'schedule_info', {}), 'queues': queues,
             'tasks': {tid: {'type': int(cfg.all_tasks[tid].task_type),

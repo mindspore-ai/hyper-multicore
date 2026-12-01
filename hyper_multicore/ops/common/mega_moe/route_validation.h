@@ -16,7 +16,7 @@ struct ExactRouteValidation {
     __aicore__ inline void DestinationTotal(int64_t) const {}
 };
 
-// Only the explicitly enabled no-D2H entry constructs this policy. Every
+// Only the explicitly enabled bounded routing entry constructs this policy. Every
 // source and destination is checked by its existing metadata owner block;
 // dependent expert work waits for the complete metadata kernel.
 struct BoundedRouteValidation {
@@ -25,8 +25,10 @@ struct BoundedRouteValidation {
     int32_t topk;
 
     __aicore__ inline void Source(LocalTensor<int32_t> counts, int64_t base) const {
+        // Bits 0–4 describe routed participation, bits 12–13 shared weight gradients.
+        constexpr int32_t participationMask = 0x1f | (3 << 12);
         const int32_t mask = counts.GetValue(2);
-        if (mask < 0 || mask >= 32 || counts.GetValue(base) != 0 ||
+        if ((mask & ~participationMask) != 0 || counts.GetValue(base) != 0 ||
             counts.GetValue(base + 1) != tokens || counts.GetValue(base + 2) != mask) AscendC::Trap();
     }
     __aicore__ inline void Count(int32_t n, int32_t hidden) const {

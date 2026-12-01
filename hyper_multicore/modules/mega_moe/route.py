@@ -118,6 +118,7 @@ class PreparedTopKRoute:
     checkpoint_record: Any = field(default=None, repr=False, compare=False)
     tensor_dump: bool = False
     forward_preparation: Any = field(default=None, repr=False, compare=False)
+    shared_tilings: Any = field(default=None, repr=False, compare=False)
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -711,11 +712,21 @@ _TENSOR_DUMP_MASK = 1 << 6
 _INVALID_COUNTS_MASK = 1 << 9
 _CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
-_INVALID_ROUTE_INPUT_MASK = _INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK
+
+
+_SHARED_TILING_ERROR_MASK = 1 << 16
+_INVALID_ROUTE_INPUT_MASK = (_INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK)
+
+
+class _SharedTilingError(ValueError):
+    """A shared tiling failed on an EP rank before route publication."""
 
 
 def _reject_invalid_route_inputs(flags: list[int]) -> None:
     """Reject input errors reported by any participant in the route exchange."""
+    failed = [rank for rank, flag in enumerate(flags) if flag & _SHARED_TILING_ERROR_MASK]
+    if failed:
+        raise _SharedTilingError(f"Shared expert tiling failed on EP ranks {failed}")
     if any(flag & _INVALID_WEIGHT_MASK for flag in flags):
         raise ValueError("expert weights do not match the bound layout on all EP ranks")
     if any(flag & _INVALID_TOPK_MASK for flag in flags):
@@ -1220,6 +1231,9 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             gathered, work = _start_dynamic_gather(payload, spec)
             if work is not None:
                 work.wait()  # Orders HCCL on this stream; never consumes counts on Host.
+            if spec.shared_intermediate_size is not None:
+                # Converge tiling errors before preparing a local plan or launching the bounded kernel.
+                _validate_route_flags(gathered[:, :3].tolist())
             views = multicore_ops.bounded_route(
                 gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
                 capacity, tokens, spec.top_k)

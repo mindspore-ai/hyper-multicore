@@ -81,7 +81,7 @@ int main() {
   auto launch = at::zeros({592}, runtime.options());
   using Version = int64_t();
   TORCH_CHECK(c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mega_moe_mxfp8_abi_version", "")
-              .typed<Version>().call() == 4);
+              .typed<Version>().call() == 5);
   for (const auto* name : {"hyper_multicore::mega_moe_mxfp8", "hyper_multicore::mega_moe_mxfp8_grad"}) {
     auto invoke = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Launch>();
     auto base = at::ones({7, 8}, at::TensorOptions().dtype(at::kBFloat16));

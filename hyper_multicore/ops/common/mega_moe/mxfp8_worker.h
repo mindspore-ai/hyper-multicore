@@ -10,9 +10,12 @@
 #include "common/mega_moe/transport_task.h"
 #ifdef __DAV_CUBE__
 #include "common/mega_moe/adapters/arch35/gmm/mxfp8_worker.h"
+#include "common/mega_moe/adapters/arch35/bmm/mxfp8_worker.h"
 #else
 #include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
 #endif
+
+#include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
 
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
@@ -35,7 +38,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 10: break;
 #ifdef __DAV_CUBE__
       case 142: MulticoreMx::ExecuteMxGmmTask(task, input_list, launch); break;
+      case static_cast<uint32_t>(TaskType::TASK_MX_BMM):
+        MulticoreMx::ExecuteMxBmmTask(task, input_list, launch); break;
+      case static_cast<uint32_t>(TaskType::TASK_MX_BMM_PARTIAL):
+        MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
 #else
+      case static_cast<uint32_t>(TaskType::TASK_MX_BMM_REDUCE):
+        MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
       case 143:
       case 145:
       case 146:

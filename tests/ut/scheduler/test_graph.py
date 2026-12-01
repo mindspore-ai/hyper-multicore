@@ -59,3 +59,15 @@ class TestComputeGraph(unittest.TestCase):
         graph.add_op(node, alias=node.name)
         self.assertIs(graph.get_op(node.name), node)
         self.assertEqual(len(graph.topological_sort()), 1)
+
+    def test_insertion_preference_respects_dependencies_and_detects_cycles(self):
+        """An earlier node can pass ready work only after its dependencies are met."""
+        graph = ComputeGraph(prefer_insertion_order=True)
+        for name in ("first", "second", "dependency", "independent"):
+            graph.add_op(self._node(name))
+        graph.add_edge("dependency", "first").add_edge("first", "second")
+        self.assertEqual([node.name for node in graph.topological_sort()],
+                         ["dependency", "first", "second", "independent"])
+        graph.add_edge("second", "dependency")
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            graph.topological_sort()
