@@ -95,6 +95,20 @@ def test_mega_moe_native_bitwise(
     )
 
 
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+@pytest.mark.parametrize("dispatch_mode", ["push", "pull"])
+def test_mega_moe_mxfp8_shared_streamk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dispatch_mode: str) -> None:
+    """Check dynamic shared Stream-K against independent CANN under both transports."""
+    monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", dispatch_mode)
+    result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_shared_streamk", 2,
+                                    "_test_mega_moe_pangu_mxfp8_bitwise.py", heap_bytes=256 * 1024 * 1024)
+    statuses = {rank["status"] for rank in result["ranks"]}
+    if statuses == {"unsupported"}:
+        pytest.skip("shared MXFP8 Stream-K requires Ascend950")
+    assert statuses == {"passed"}
+
+
 def _prepare_torch_multicore_test_environment() -> None:
     """Activate multicore and require a payload built for the Torch framework."""
     prepare_multicore_test_environment()

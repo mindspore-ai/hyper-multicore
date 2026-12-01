@@ -20,6 +20,8 @@ __all__ = ["MegaMoeExperts"]
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -46,7 +48,8 @@ from .spec import (
     _device_route_capacity_factor,
 )
 from .transport import requested_transport
-from .schedule import validate_schedule_options
+from .schedule import resolve_shared_stage_endpoints, validate_schedule_options
+
 
 
 class _InvalidExpertWeights(ValueError):
@@ -99,6 +102,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     if numerics.partial_weight_grad_dtype not in (None, "native", "float32"):
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
+    if numerics.shared_expert_add_order not in ("routed_first", "shared_first"):
+        raise ValueError("shared_expert_add_order must be routed_first or shared_first")
     scheduler = validate_schedule_options(tuning.scheduler)
     _validate_precision_schedule(precision, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
@@ -169,6 +174,7 @@ class MegaMoeExperts(MulticoreModule):
         activation: SwiGLUParameters | SiTUGLUParameters | None = None,
         numerics_options: MegaMoeNumericsOptions | None = None,
         tuning_options: MegaMoeTuningOptions | None = None,
+        shared_intermediate_size: int | None = None,
     ) -> None:
         """Initialize a parameterless lazy execution owner.
 
@@ -191,12 +197,23 @@ class MegaMoeExperts(MulticoreModule):
                 Options are validated and copied into the instance configuration;
                 An expert_placement planner enables A3 BF16 MTE Push or Pull on a
                 multi-rank EP group. Pull requires a wheel with runtime-row GET support.
+            shared_intermediate_size: Width of the local MXFP8 shared expert after activation.
+                None selects routed-only execution.
 
         Numerical choices and tuning options are fixed for this instance.
         Construct another executor to change them.
         """
         numerics, tuning, scheduler, activation_parameters = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options,
+        )
+        if shared_intermediate_size is not None:
+            if precision != "mxfp8":
+                raise ValueError("The shared expert requires MXFP8 precision")
+            if (type(shared_intermediate_size) is not int
+                    or shared_intermediate_size <= 0 or shared_intermediate_size % 64):
+                raise ValueError("shared_intermediate_size must be a positive multiple of 64")
+        shared_stage_endpoints = resolve_shared_stage_endpoints(
+            scheduler, has_shared_expert=shared_intermediate_size is not None,
         )
         planner = tuning.expert_placement
         if planner is not None and not isinstance(planner, BasePlanner):
@@ -215,6 +232,9 @@ class MegaMoeExperts(MulticoreModule):
             "num_experts": num_experts,
             "top_k": top_k,
             "partial_weight_grad_dtype": numerics.partial_weight_grad_dtype,
+            "shared_intermediate_size": shared_intermediate_size,
+            "shared_expert_add_order": numerics.shared_expert_add_order,
+            "shared_stage_endpoints": shared_stage_endpoints,
             "activation_parameters": activation_parameters,
             "apply_probs_before_fc2": numerics.apply_probs_before_fc2,
             "ep_size": ep_size,
@@ -255,6 +275,7 @@ class MegaMoeExperts(MulticoreModule):
         self.nograd_no_clone = True
         self.hidden_size = specification["hidden_size"]
         self.intermediate_size = specification["intermediate_size"]
+        self.shared_intermediate_size = specification["shared_intermediate_size"]
         self.num_experts = specification["num_experts"]
         self.top_k = specification["top_k"]
         self.ep_size = specification["ep_size"]
@@ -459,12 +480,21 @@ class MegaMoeExperts(MulticoreModule):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_weights: tuple,
+        shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, bool]:
         """Defer rank-local weight errors until the binding or route collective."""
         try:
-            return self._validate_forward_inputs(
+            hidden_flat = self._validate_forward_inputs(
                 hidden_states, topk_ids, topk_weights, expert_weights,
-            ), False
+            )
+            if (self.shared_intermediate_size is None) != (shared_expert_weights is None):
+                raise _InvalidExpertWeights("shared_expert_weights and shared_intermediate_size must be specified together")
+            if shared_expert_weights is not None:
+                try:
+                    self._backend.validate_shared_weights(self, shared_expert_weights, hidden_flat)
+                except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+                    raise _InvalidExpertWeights(str(error)) from error
+            return hidden_flat, False
         except (_InvalidExpertWeights, _InvalidExpertWeightType):
             if self.ep_size == 1:
                 raise
@@ -483,6 +513,7 @@ class MegaMoeExperts(MulticoreModule):
         *,
         expert_weights: tuple[torch.Tensor, torch.Tensor],
         tokens_per_expert: torch.Tensor | None = None,
+        shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -496,6 +527,7 @@ class MegaMoeExperts(MulticoreModule):
                 contiguous. MXFP8 accepts EIO roots with packed column data and
                 scales for forward, and packed row data and scales for backward.
             tokens_per_expert: Trusted exact global-expert histogram; skips histogram recomputation.
+            shared_expert_weights: Current local Dense MXFP8 root weights in EOI order.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
@@ -503,9 +535,13 @@ class MegaMoeExperts(MulticoreModule):
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
-                                      tokens_per_expert, expert_weights) as (hidden_flat, resources, route):
+                                      tokens_per_expert, expert_weights, shared_expert_weights) as (
+                                          hidden_flat, resources, route):
+            shared = {} if shared_expert_weights is None else {"shared_expert_weights": shared_expert_weights}
+            if route.shared_tilings is not None:
+                shared["shared_tilings"] = route.shared_tilings
             return self._backend.forward(
-                self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route,
+                self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route, **shared,
             )
 
     def forward_fx(
@@ -524,19 +560,39 @@ class MegaMoeExperts(MulticoreModule):
         return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
 
     @contextmanager
-    def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, weights):
+    def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, weights,
+                            shared_expert_weights=None):
         """Validate inputs and yield the prepared route with its execution resources."""
         hidden_flat, weight_error = self._prepare_forward_inputs(
-            hidden_states, topk_ids, topk_weights, weights,
+            hidden_states, topk_ids, topk_weights, weights, shared_expert_weights,
         )
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("MegaMoe push heap growth and dynamic tokens do not support graph capture")
         resources = self._get_execution_resources(hidden_flat)
+        shared = {} if shared_expert_weights is None else {"shared_expert_weights": shared_expert_weights}
+        shared_tilings = None
+        tiling_error = None
+        if shared and not weight_error:
+            with_backward = torch.is_grad_enabled() and any(
+                tensor.requires_grad for tensor in (hidden_states, topk_weights, *weights, *shared_expert_weights)
+            )
+            try:
+                shared_tilings = self._backend.prepare_shared_tilings(
+                    resources.spec, hidden_flat.shape[0], hidden_flat.device, with_backward=with_backward,
+                )
+            except ValueError as error:
+                if self.ep_size == 1:
+                    raise
+                tiling_error = error
+        prepare_execution = None
+        if shared_tilings is not None and resources.spec.device_route_capacity_factor is not None:
+            prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
-            weight_error=weight_error, planner=self._planner,
+            weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,
+            prepare_execution=prepare_execution, **shared,
         ) as route:
-            yield hidden_flat, resources, route
+            yield hidden_flat, resources, replace(route, shared_tilings=shared_tilings)
 
     def _create_execution_resources(
         self,

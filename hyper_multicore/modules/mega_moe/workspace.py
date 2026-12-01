@@ -30,12 +30,11 @@ from hyper_multicore import _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
     event_workspace_bytes,
-    mega_moe_event_capacity,
 )
 from hyper_multicore.shmem import _lifecycle
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _resolve_receive_capacity
+from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout
 
 
 def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
@@ -67,12 +66,14 @@ def _workspace_allocation_specs(
     num_experts: int,
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
-    compute_stages: int = 3,
+    precision: str = 'bf16',
+    shared_intermediate_size: int | None = None,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
     data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
-    event_bytes = event_workspace_bytes(ep_size, num_experts, compute_stages)
+    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_bytes = event_workspace_bytes(ep_size, event_capacity)
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
@@ -109,9 +110,10 @@ def _spec_workspace_bytes(
         hidden_size=specification["hidden_size"],
         ep_size=specification["ep_size"],
         num_experts=_workspace_event_experts(specification),
-        compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        precision=specification.get("precision", "bf16"),
+        shared_intermediate_size=specification.get("shared_intermediate_size"),
     )
     return sum(spec.dtype.itemsize * math.prod(spec.shape) + spec.alignment_bytes - 1 for _, spec in allocations)
 
@@ -192,7 +194,8 @@ class MegaMoeWorkspace:
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
             num_experts=self.event_experts or spec.num_experts,
-            compute_stages=6 if precision == "mxfp8" else 3,
+            precision=precision,
+            shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
         )
@@ -272,9 +275,11 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        event_capacity, _ = expert_event_layout(
+            self.event_experts or spec.num_experts, spec.ep_size,
+            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+        )
+        self.event_counter_bytes = event_capacity * 4
         self.forward_ready_initialized = False
         self.backward_ready_initialized = False
 
@@ -356,9 +361,11 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        event_capacity, _ = expert_event_layout(
+            self.event_experts or spec.num_experts, spec.ep_size,
+            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+        )
+        self.event_counter_bytes = event_capacity * 4
         created = []
         try:
             for field_name, allocation in allocations:
