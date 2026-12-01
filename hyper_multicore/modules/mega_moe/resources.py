@@ -125,6 +125,13 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
+                # Resolve automatic defaults from the active runtime before compiling plans.
+                if specification.get("udma_dual_qp", False) is None:
+                    enabled = (self.spec.architecture == 3510 and transport == "udma"
+                               and shmem.debug_state()["config"]["udma_qp_count"] >= 2)
+                    self.spec = replace(self.spec, udma_dual_qp=enabled)
+                if specification.get("pair_peer_puts", False) is None:
+                    self.spec = replace(self.spec, pair_peer_puts=self.spec.udma_dual_qp)
                 if self.spec.udma_dual_qp:
                     config = shmem.debug_state()["config"]
                     if transport != "udma" or config["udma_qp_count"] < 2:

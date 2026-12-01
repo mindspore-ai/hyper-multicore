@@ -87,8 +87,11 @@ std::optional<std::string> ReadEnvironment(std::string_view name) {
   return std::string(value);
 }
 
-Result<uint32_t> ParseUdmaQpCount(const std::optional<std::string> &input) {
-  if (!input.has_value()) return Result<uint32_t>::Success(1U);
+Result<uint32_t> ParseUdmaQpCount(const std::optional<std::string> &input, DataEngine engine) {
+  if (!input.has_value()) {
+    const bool multi_qp = kBackendNpuArch == kArch35NpuArch && engine == DataEngine::MteUdma;
+    return Result<uint32_t>::Success(multi_qp ? 4U : 1U);
+  }
   auto count = ParsePositiveUnsigned<uint32_t>(*input, kUdmaQpCountEnv);
   if (!count.ok()) return count;
   if (!IsValidUdmaQpCount(count.value())) {
@@ -130,7 +133,7 @@ Result<Config> ParseConfig(const ConfigInput &input) {
     config.data_engine = engine == "mte_udma" ? DataEngine::MteUdma : DataEngine::Mte;
   }
 
-  auto count = ParseUdmaQpCount(input.udma_qp_count);
+  auto count = ParseUdmaQpCount(input.udma_qp_count, config.data_engine);
   if (!count.ok()) return Result<Config>::Failure(count.error());
   config.udma_qp_count = count.value();
   if (config.udma_qp_count != 1 && config.data_engine != DataEngine::MteUdma) {

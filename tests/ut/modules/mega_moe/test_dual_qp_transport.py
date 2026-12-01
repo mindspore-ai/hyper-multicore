@@ -153,7 +153,7 @@ def test_probability_payload_keeps_independent_transfer(forward):
 
 
 @pytest.mark.parametrize('options,error', [
-    (MegaMoeTuningOptions(pair_peer_puts=True), ValueError),
+    (MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=True), ValueError),
     (MegaMoeTuningOptions(udma_dual_qp=1), TypeError),
     (MegaMoeTuningOptions(pair_peer_puts='yes'), TypeError),
 ])
