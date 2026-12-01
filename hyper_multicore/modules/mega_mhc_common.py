@@ -19,14 +19,19 @@ from __future__ import annotations
 import torch
 
 from hyper_multicore._core_spec import CoreSpec
+from hyper_multicore._device import device_ub_bytes
 
 
 MHC_STREAMS = 4
 MHC_MAPPINGS = MHC_STREAMS * MHC_STREAMS + 2 * MHC_STREAMS
 MHC_SINKHORN_ITERS = 20
+MHC_HIDDEN_ALIGNMENT = 128
 # The forward RMSNorm normal path has a fixed 12,288-element UB allocation.
 MHC_FORWARD_MAX_HIDDEN_SIZE = 12288
-MHC_GRAD_MAX_HIDDEN_SIZE = 5760
+MHC_RMS_GRAD_DOUBLE_BUFFER_ELEMENTS = 5760
+# Mirror the native single-buffer layout: five FP32 rows and a 16-element FP32 rstd queue.
+_MHC_RMS_GRAD_UB_BYTES_PER_CHANNEL = 5 * 4
+_MHC_RMS_GRAD_RSTD_UB_BYTES = 16 * 4
 MHC_GRAD_MIN_TOKENS = 40
 
 MegaMhcOutputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -97,25 +102,24 @@ def validate_mega_mhc_inputs(
         raise ValueError(f"initial HyperMegaMhc requires num_iters={MHC_SINKHORN_ITERS}, got {num_iters}.")
 
 
-def validate_mega_mhc_hidden_size(hidden_size: int, *, need_backward: bool) -> None:
-    """Reject hidden dimensions outside the selected native execution contract.
-
-    Args:
-        hidden_size: Hidden dimension of each residual stream.
-        need_backward: Whether the matching native backward must be supported.
-    """
+def validate_mega_mhc_hidden_size(hidden_size: int) -> None:
+    """Validate the width contract shared by forward and training."""
     if not isinstance(hidden_size, int) or isinstance(hidden_size, bool) or hidden_size <= 0:
         raise ValueError(f"hidden_size must be a positive integer, got {hidden_size!r}.")
-    if hidden_size % 128:
-        raise ValueError(f"hidden_size must be divisible by 128, got {hidden_size}.")
-    if need_backward and hidden_size > MHC_GRAD_MAX_HIDDEN_SIZE:
-        raise ValueError(
-            f"HyperMegaMhc training requires hidden_size <= {MHC_GRAD_MAX_HIDDEN_SIZE}, got {hidden_size}."
-        )
+    if hidden_size % MHC_HIDDEN_ALIGNMENT:
+        raise ValueError(f"hidden_size must be divisible by {MHC_HIDDEN_ALIGNMENT}, got {hidden_size}.")
     if hidden_size > MHC_FORWARD_MAX_HIDDEN_SIZE:
         raise ValueError(
             f"HyperMegaMhc forward requires hidden_size <= {MHC_FORWARD_MAX_HIDDEN_SIZE}, got {hidden_size}."
         )
+
+
+def training_hidden_limit(ub_bytes: int) -> int:
+    """Return the aligned width that fits the single-buffer RMSNormGrad task and the forward limit."""
+    available_bytes = max(0, ub_bytes - _MHC_RMS_GRAD_RSTD_UB_BYTES)
+    max_channels = available_bytes // _MHC_RMS_GRAD_UB_BYTES_PER_CHANNEL
+    aligned_channels = max_channels // MHC_HIDDEN_ALIGNMENT * MHC_HIDDEN_ALIGNMENT
+    return min(aligned_channels, MHC_FORWARD_MAX_HIDDEN_SIZE)
 
 
 def validate_mega_mhc_tensor(
@@ -179,7 +183,8 @@ def validate_mega_mhc_native_inputs(
         previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix,
         phi, alpha, bias, norm_weight, num_iters,
     )
-    validate_mega_mhc_hidden_size(residual.shape[-1], need_backward=need_backward)
+    hidden_size = residual.shape[-1]
+    validate_mega_mhc_hidden_size(hidden_size)
     if not isinstance(token_tile, int) or isinstance(token_tile, bool) or token_tile <= 0:
         raise ValueError(f"token_tile must be a positive integer, got {token_tile!r}.")
     if residual.numel() == 0:
@@ -199,6 +204,17 @@ def validate_mega_mhc_native_inputs(
     }
     for name, (value, dtype) in inputs.items():
         validate_mega_mhc_tensor(name, value, tuple(value.shape), dtype, residual.device)
+    if need_backward and hidden_size > MHC_RMS_GRAD_DOUBLE_BUFFER_ELEMENTS:
+        device_index = residual.device.index
+        if device_index is None:
+            device_index = torch.npu.current_device()
+        ub_bytes = device_ub_bytes(device_index)
+        max_hidden_size = training_hidden_limit(ub_bytes)
+        if hidden_size > max_hidden_size:
+            raise ValueError(
+                f"HyperMegaMhc training requires hidden_size <= {max_hidden_size} on NPU {device_index} "
+                f"with {ub_bytes} UB bytes, got {hidden_size}."
+            )
 
 
 def validate_mega_mhc_core_spec(core_spec: CoreSpec) -> None:

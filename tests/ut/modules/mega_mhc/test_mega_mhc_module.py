@@ -126,8 +126,9 @@ class TestMegaMhc(unittest.TestCase):
             MegaMhc(127)
         with self.assertRaisesRegex(ValueError, "num_iters=20"):
             MegaMhc(128, num_iters=2)
-        with self.assertRaisesRegex(ValueError, "hidden_size <= 5760"):
-            MegaMhc(7168)
+        self.assertEqual(MegaMhc(12288).norm_weight.shape, (12288,))
+        with self.assertRaisesRegex(ValueError, "hidden_size <= 12288"):
+            MegaMhc(12416)
         for token_tile in (0, -1, 1.5, True):
             with self.subTest(token_tile=token_tile), self.assertRaisesRegex(ValueError, "token_tile"):
                 MegaMhc(128, token_tile=token_tile)

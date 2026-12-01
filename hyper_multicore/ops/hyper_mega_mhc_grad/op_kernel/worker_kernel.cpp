@@ -5,6 +5,7 @@
 
 /*! \file worker_kernel.cpp */
 #include "kernel_operator.h"
+#include "common/mega_mhc_limits.h"
 #include "hyper_mega_mhc_grad_task_tiling.h"
 #include "mhc_post_backward/mhc_post_backward_arch22.h"
 #include "mhc_pre_sinkhorn_backward/arch22/mhc_pre_grad_kernel.h"
@@ -33,7 +34,6 @@ using HyperMegaMhcGradLaunchTilingData = RuntimeLaunchTiling<MhcPreSinkhornBackw
 
 namespace {
 constexpr int64_t WORKSPACE_ALIGNMENT = 512;
-constexpr uint32_t RMS_BF16_BUFFER_SIZE = 5760;
 constexpr uint32_t RMS_BF16_DATA_TYPE = 2;
 constexpr int64_t ZERO_COPY_ELEMENTS = 256;
 
@@ -87,7 +87,7 @@ __aicore__ inline WorkspaceAddresses ResolveWorkspace(GM_ADDR workspace,
 
 __aicore__ inline RmsNormGradTilingData MakeRmsGradTaskTiling(const MhcPreSinkhornBackwardArch22TilingData *tiling,
                                                               uint32_t taskCount) {
-  uint32_t ubFactor = RMS_BF16_BUFFER_SIZE / tiling->c;
+  uint32_t ubFactor = MegaMhcLimits::RMS_GRAD_DOUBLE_BUFFER_ELEMENTS / tiling->c;
   ubFactor = ubFactor == 0 ? 1 : ubFactor;
 
   RmsNormGradTilingData result = {};
@@ -231,12 +231,14 @@ class KernelWorker
       }
       WorkspaceAddresses addresses = ResolveWorkspace(input_list[WORKSPACE_IDX], tiling);
       RmsNormGradTilingData rmsTiling = MakeRmsGradTaskTiling(tiling, tile.count);
+      // A wide row needs all five FP32 vectors but only one slot per queue.
+      const uint8_t bufferCount = tiling->c > MegaMhcLimits::RMS_GRAD_DOUBLE_BUFFER_ELEMENTS ? 1 : BUFFER_NUM_DB;
       int64_t activationOffset = tile.offset * tiling->c * sizeof(DTYPE_X);
       int64_t rstdOffset = tile.offset * sizeof(float);
       RmsNormGradSplitNHighPrecision<DTYPE_X, DTYPE_NORM_WEIGHT> rmsGrad;
       rmsGrad.InitTask(input_list[0] + activationOffset, input_list[13] + activationOffset, input_list[14] + rstdOffset,
                        input_list[15], addresses.gradHin + activationOffset, input_list[32], &rmsTiling,
-                       input_list[WORKSPACE_IDX]);
+                       input_list[WORKSPACE_IDX], bufferCount);
       rmsGrad.Process();
       rmsGrad.DestroyTaskPipe();
     }

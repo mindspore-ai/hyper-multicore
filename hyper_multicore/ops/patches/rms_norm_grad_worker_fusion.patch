@@ -1,5 +1,5 @@
 diff --git a/norm/rms_norm_grad/op_kernel/rms_norm_grad_split_n_high_precision.h b/norm/rms_norm_grad/op_kernel/rms_norm_grad_split_n_high_precision.h
-index 271a212..59f8ab1 100644
+index 271a212..0854afb 100644
 --- a/norm/rms_norm_grad/op_kernel/rms_norm_grad_split_n_high_precision.h
 +++ b/norm/rms_norm_grad/op_kernel/rms_norm_grad_split_n_high_precision.h
 @@ -27,6 +27,28 @@ public:
@@ -8,16 +8,16 @@ index 271a212..59f8ab1 100644
          const RmsNormGradTilingData* tiling, GM_ADDR usrWorkspace)
 +    {
 +        blockIdx_ = GetBlockIdx();
-+        InitImpl(dy, x, rstd, gamma, dx, dgamma, tiling, usrWorkspace);
++        InitImpl(dy, x, rstd, gamma, dx, dgamma, tiling, usrWorkspace, BUFFER_NUM_DB);
 +    }
 +
 +    __aicore__ inline void InitTask(
 +        GM_ADDR dy, GM_ADDR x, GM_ADDR rstd, GM_ADDR gamma, GM_ADDR dx, GM_ADDR dgamma,
-+        const RmsNormGradTilingData* tiling, GM_ADDR usrWorkspace)
++        const RmsNormGradTilingData* tiling, GM_ADDR usrWorkspace, uint8_t bufferCount)
 +    {
 +        taskMode_ = true;
 +        blockIdx_ = 0;
-+        InitImpl(dy, x, rstd, gamma, dx, dgamma, tiling, usrWorkspace);
++        InitImpl(dy, x, rstd, gamma, dx, dgamma, tiling, usrWorkspace, bufferCount);
 +    }
 +
 +    __aicore__ inline void DestroyTaskPipe()
@@ -27,13 +27,14 @@ index 271a212..59f8ab1 100644
 +
 +    __aicore__ inline void InitImpl(
 +        GM_ADDR dy, GM_ADDR x, GM_ADDR rstd, GM_ADDR gamma, GM_ADDR dx, GM_ADDR dgamma,
-+        const RmsNormGradTilingData* tiling, GM_ADDR usrWorkspace)
++        const RmsNormGradTilingData* tiling, GM_ADDR usrWorkspace, uint8_t bufferCount)
      {
          InitVar(tiling);
          InitInputGmBuffer(dy, x, rstd, gamma, blockDim_, coreCalcTail_);
 @@ -33,16 +55,20 @@ public:
          InitOutputGmBuffer(dx, dgamma);
-         InitInputQue();
+-        InitInputQue();
++        InitInputQue(bufferCount);
          InitOutputQue();
  #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 220)
          InitTmpBuffer();
@@ -121,6 +122,20 @@ index 271a212..59f8ab1 100644
                  InitOutput<float>(dgammaGm_, colVal_, 0);
              }
          }
+@@ -124,11 +152,11 @@ public:
+ 
+-    __aicore__ inline void InitInputQue()
++    __aicore__ inline void InitInputQue(uint8_t bufferCount)
+     {
+         ubFactorAlign_ = (ubFactor_ * colValAlign_) > (blockDim_ * COL_TEMPLATE) ? (ubFactor_ * colValAlign_) : (blockDim_ * COL_TEMPLATE);
+         rstdLen_ = (ubFactor_ + alignLen_ - 1) / alignLen_ * alignLen_;
+         bufferLenSize_ = ubFactorAlign_ * sizeof(float);
+-        bufferNum_ = BUFFER_NUM_DB;
++        bufferNum_ = bufferCount;
+         pipe.InitBuffer(inQueDY_, bufferNum_, bufferLenSize_);
+         pipe.InitBuffer(inQueX_, bufferNum_, bufferLenSize_);
+         pipe.InitBuffer(inQueRstd_, bufferNum_, rstdLen_ * sizeof(float));
+         pipe.InitBuffer(inQueGamma_, 1, colValAlign_ * sizeof(float));
 @@ -164,7 +183,7 @@ public:
                  SubProcess(ubCalcLoop_ - 1, ubCalcTail_, gammaLocal, dgammaLocal);
              }
@@ -130,6 +145,16 @@ index 271a212..59f8ab1 100644
                  for (uint32_t i = 0; i < (ubCalcTail_ == 0 ? ubCalcLoop_ : ubCalcLoop_ - 1); i++) {
                      SubProcess(i, ubCalcNum, gammaLocal, dgammaLocal);
                  }
+@@ -252,7 +280,8 @@ public:
+         LocalTensor<float> rstd = inQueRstd_.AllocTensor<float>();
+         LocalTensor<T_DY> xLocal = inQueX_.AllocTensor<T_DY>();
+         LocalTensor<T_DY> dy = inQueDY_.AllocTensor<T_DY>();
+-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 220)
++#if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 220) || \
++    (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+         DataCopyExtParams dataCopyParamsRstd{1, (uint32_t)(calcLen * sizeof(float)), 0, 0, 0};
+         DataCopyPadExtParams<float> padParamsRstd{true, 0, 0, 0};
+ 
 @@ -342,7 +361,7 @@ public:
 
      __aicore__ inline void AddDgamma()

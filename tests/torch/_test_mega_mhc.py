@@ -12,22 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""NPU worker for cached-plan isolation across concurrent mHC invocations."""
+"""NPU workers for MegaMhc training and cached-plan isolation."""
 
 import os
 
 import torch
 import torch_npu  # noqa: F401  # pylint: disable=unused-import
 
-from hyper_multicore.modules.mega_mhc.function import _hyper_mega_mhc_forward
+from hyper_multicore._device import device_ub_bytes
+from hyper_multicore.modules.mega_mhc.function import _hyper_mega_mhc_forward, hyper_mega_mhc
+from hyper_multicore.modules.mega_mhc_common import training_hidden_limit
 from hyper_multicore.modules.mega_mhc_grad.function import hyper_mega_mhc_grad
+from tests.common.multicore.mega_mhc_golden import torch_mega_mhc
 
 
-def _make_case(seed: int) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """Make two reproducible, distinct cases that share an LRU plan key."""
+def _make_case(
+    seed: int, *, tokens: int = 256, hidden: int = 512,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Create reproducible inputs and upstream gradients for one mHC boundary."""
     torch.manual_seed(seed)
     device = torch.device("npu", torch.npu.current_device())
-    tokens, hidden = 256, 512
     inputs = (
         torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16),
         torch.randn(tokens, 4, hidden, device=device, dtype=torch.bfloat16),
@@ -48,6 +52,31 @@ def _run_case(inputs: tuple[torch.Tensor, ...], gradients: tuple[torch.Tensor, .
     outputs, cache = _hyper_mega_mhc_forward(*inputs, need_backward=True)
     grad_outputs = hyper_mega_mhc_grad(*gradients, *inputs, cache)
     return (*outputs, *grad_outputs)
+
+
+def test_wide_training_matches_reference() -> None:
+    """Exercise the wide-row backward path and a tail tile through public autograd."""
+    device_index = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.npu.set_device(device_index)
+    tokens = max(64, torch.npu.get_device_limit(device_index)["vector_core_num"]) + 1
+    max_hidden = training_hidden_limit(device_ub_bytes(device_index))
+    for hidden in (5760, 5888, 8192, max_hidden):
+        print(f"MegaMhc training parity: H={hidden}, T={tokens}", flush=True)
+        inputs, upstream = _make_case(17, tokens=tokens, hidden=hidden)
+        inputs = tuple(value.requires_grad_() for value in inputs)
+        actual = hyper_mega_mhc(*inputs)
+        reference = torch_mega_mhc(*inputs)
+        for value, expected in zip(actual, reference, strict=True):
+            torch.testing.assert_close(value, expected, rtol=2e-2, atol=2e-2)
+
+        actual_gradients = torch.autograd.grad(actual, inputs, grad_outputs=upstream)
+        reference_gradients = torch.autograd.grad(reference, inputs, grad_outputs=upstream)
+        for index, (value, expected) in enumerate(zip(actual_gradients, reference_gradients, strict=True)):
+            value = value.float().flatten()
+            expected = expected.float().flatten()
+            relative_l2 = (value - expected).norm() / expected.norm()
+            cosine = torch.nn.functional.cosine_similarity(value, expected, dim=0)  # pylint: disable=not-callable
+            assert relative_l2 <= 2e-2 and cosine >= 0.999, (hidden, index, relative_l2.item(), cosine.item())
 
 
 def test_same_shape_multistream_forward_backward() -> None:

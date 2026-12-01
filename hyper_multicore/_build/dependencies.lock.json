@@ -51,8 +51,8 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/rms_norm_grad_worker_fusion.patch",
-                "sha256": "0d6eacd29418c897cd3ac42bd4b62eb331912a62a36fa506a4df80f6fffd1ce2",
-                "purpose": "add task-local RMSNormGrad execution without shared-workspace initialization, explicit pipe cleanup and Ascend950 BF16 output packing"
+                "sha256": "c3f710ba8e111dabf7192d440456aa61df6d58c18eb07fc8301af78713dcafc6",
+                "purpose": "add task-local RMSNormGrad execution, wide-row single buffering, explicit pipe cleanup and Ascend950 padded copies and BF16 output packing"
               },
               {
                 "path": "hyper_multicore/ops/patches/swiglu_grad_logical_worker.patch",
