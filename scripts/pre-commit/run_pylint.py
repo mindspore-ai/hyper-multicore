@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Run pylint for pre-commit on staged Python files."""
+"""Run project and Jenkins Pylint rules on the selected Python files."""
 
 from __future__ import annotations
 
@@ -52,9 +52,21 @@ def main() -> int:
         return 0
 
     repo_root = _repo_root()
-    command = ["pylint", f"--rcfile={repo_root / '.pylintrc'}"] + files
-    result = subprocess.run(command, cwd=repo_root, check=False)
-    return result.returncode
+    pylint = [sys.executable, "-m", "pylint"]
+    project_command = pylint + [f"--rcfile={repo_root / '.pylintrc'}"]
+    project_status = subprocess.run(project_command + files, cwd=repo_root, check=False).returncode
+
+    gate_command = pylint + [
+        f"--rcfile={Path(__file__).resolve().with_name('pylintrc.gate')}",
+        "--py-version=3.9",
+        "--persistent=no",
+        "--output-format=parseable",
+    ]
+    gate_status = 0
+    for file_name in files:
+        result = subprocess.run(gate_command + [file_name], cwd=repo_root, check=False)
+        gate_status = gate_status or result.returncode
+    return project_status or gate_status
 
 
 if __name__ == "__main__":
