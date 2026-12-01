@@ -63,8 +63,9 @@ def test_allocator_uses_legacy_ub_query_only_when_packaged_capacity_is_missing()
     counts.device = SimpleNamespace(type="npu", index=3)
     native = Mock()
 
-    def legacy_query(_attribute: int, value: Array, _length: int) -> int:
+    def legacy_query(attribute: int, value: Array, length: int) -> int:
         """Return the byte count in the same string buffer as the CANN API."""
+        del attribute, length
         value.value = b"196608"
         return 0
 
