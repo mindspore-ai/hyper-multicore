@@ -229,9 +229,9 @@ python scripts/check_repository.py
 ```
 
 pre-commit 运行 Pylint、Lizard 和 Markdownlint，工具范围、版本及参数以
-[hook 配置](../.pre-commit-config.yaml)为准。Pylint 先运行仓库的 `.pylintrc`，再用
-[MindSpore 门禁规则快照](../scripts/pre-commit/pylintrc.gate)按 Python 3.9 目标逐个检查选中的文件。
-用 `pre-commit run pylint --files <Python 文件>` 单独执行这两轮检查。门禁规则更新时，同步更新仓库中的快照。
+[hook 配置](../.pre-commit-config.yaml)为准。Pylint 使用仓库的 [`.pylintrc`](../.pylintrc) 逐个检查选中的文件。
+这个配置采用 MindSpore 门禁规则及 Python 3.9 检查目标，并加载 HyperMulticore 专项检查。
+门禁规则更新时，同步修改 `.pylintrc`。
 准备兼容的 Node.js/npm 后，安装 pre-commit 并检查本次修改的文件；以下文件名仅为示例：
 
 ```bash

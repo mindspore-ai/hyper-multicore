@@ -52,21 +52,12 @@ def main() -> int:
         return 0
 
     repo_root = _repo_root()
-    pylint = [sys.executable, "-m", "pylint"]
-    project_command = pylint + [f"--rcfile={repo_root / '.pylintrc'}"]
-    project_status = subprocess.run(project_command + files, cwd=repo_root, check=False).returncode
-
-    gate_command = pylint + [
-        f"--rcfile={Path(__file__).resolve().with_name('pylintrc.gate')}",
-        "--py-version=3.9",
-        "--persistent=no",
-        "--output-format=parseable",
-    ]
-    gate_status = 0
+    command = [sys.executable, "-m", "pylint", f"--rcfile={repo_root / '.pylintrc'}"]
+    status = 0
     for file_name in files:
-        result = subprocess.run(gate_command + [file_name], cwd=repo_root, check=False)
-        gate_status = gate_status or result.returncode
-    return project_status or gate_status
+        result = subprocess.run(command + [file_name], cwd=repo_root, check=False)
+        status = status or result.returncode
+    return status
 
 
 if __name__ == "__main__":
