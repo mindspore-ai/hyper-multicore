@@ -20,7 +20,7 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -56,6 +56,31 @@ from tests.common.mark_utils import arg_mark
 class TestMegaMoeRoute(unittest.TestCase):
     """Validate trusted Router counts and bounded capacity without hardware."""
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_packed_route_requires_a_known_capacity_and_scratch_fit(self) -> None:
+        """Keep the generic route available for unknown devices and preserve the scratch limit."""
+        spec = replace(self._spec(ep_size=2), num_experts=16, hidden_size=1)
+        wire = torch.arange(32, dtype=torch.int32).reshape(2, 16)
+        counts, received = wire[0], wire[:, :8].contiguous()
+        expected = _compute_route_metadata(counts, wire, received, spec, 128)
+        packed = (torch.zeros(136, dtype=torch.int64), torch.zeros(64, dtype=torch.int32))
+        for capacity in (None, 764, 768):
+            with (
+                self.subTest(capacity=capacity),
+                patch.object(torch.Tensor, "device", new_callable=PropertyMock,
+                             return_value=SimpleNamespace(type="npu", index=0)),
+                patch.object(route_module, "device_ub_bytes", return_value=capacity),
+                patch.object(route_module.multicore_ops, "route_offsets", return_value=packed) as native,
+            ):
+                actual = _compute_route_metadata(counts, wire, received, spec, 128)
+            if capacity == 768:
+                native.assert_called_once_with(wire, spec.rank_id, capacity, spec.hidden_size)
+            else:
+                native.assert_not_called()
+                self.assertEqual(actual.expert_capacity, expected.expert_capacity)
+                torch.testing.assert_close(actual.dispatch_src_off, expected.dispatch_src_off, rtol=0, atol=0)
+                torch.testing.assert_close(actual.group_list, expected.group_list, rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
