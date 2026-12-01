@@ -87,12 +87,10 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 | `start_cycle`、`end_cycle`、`core_entry_cycle` | 原始设备计数与 worker 入口计数 |
 
 先检查顶层 `megaKernelCycleTrace`：当前 `schemaVersion` 为 1，`invocationCount` 和 `recordCount`
-应与实际采集相符，`droppedRecordCount` 应为 0，并逐项检查 `warnings`。`invocations` 提供每次调用的
-kernel、direction、rank、device、时间锚点及记录数。记录丢失或对齐告警尚未解释清楚时，时间线不足以支持
-完整的调度结论。
+应与实际采集相符，`droppedRecordCount` 应为 0。若存在 dropped records 或 `warnings`，需先排查原因。
+`invocations` 提供每次调用的 kernel、direction、rank、device、时间锚点及记录数。
 
-采集会增加执行和显存开销。时间线适合解释内部行为，性能比较应另行关闭诊断，按
-[测试指南](../tests/README.md)使用相同输入与数值配置测量。
+采集会增加执行和显存开销；性能对比请关闭诊断，按[测试指南](../tests/README.md)测量。
 
 ### 采集配置
 
@@ -105,7 +103,7 @@ kernel、direction、rank、device、时间锚点及记录数。记录丢失或�
 | `detailed_task_names` | `False` | 改为包含 owner/task 的展示名，如 `Expert3_GMM1_task72`；不改变原始 ID |
 | `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
 
-接口不接受 rank、device、cycle 频率或 RuntimeConfig；这些信息由实际调用确定。降低
+rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。降低
 `max_pending_calls` 可以减少待回读 buffer 的占用，但会更频繁地同步；它不能修复 dropped records。
 
 ## 采集张量快照
@@ -176,10 +174,8 @@ print(l1_dumper.last_manifest_paths)
 | `core_types`、`core_ids` | L1 | trace 的 `core_type`、`block_id`；类型为 `AIC` / `AIV` |
 | `io` | L1 | `input`、`output` 或二者的集合；省略时默认两者 |
 
-可以先用一次小范围 L0 或 Profiler 采集确认名称，再配置 L1。图中的 tensor 有名称并不意味着它在所有
-task 上都能安全采样；远端地址、协作累加或非连续存储等限制见下文的支持表。task ID 和阶段内索引对应
-当前诊断执行配置，改变输入、调度或实现后应重新确认，不应作为跨版本标识保存。
-部分路径会在诊断配置中重映射 task ID，应取本次采集输出的值，而非普通配置中的序号。
+可以先用一次小范围 L0 或 Profiler 采集确认名称，再配置 L1。L1 仅支持各组件已适配的安全端口（见下文支持表）。
+task ID 和阶段内索引对应当前诊断执行配置，改变输入、调度或实现后应重新确认（部分路径会在诊断配置中重映射 task ID，以本次采集输出为准）。
 
 ### 读取快照与 manifest
 
@@ -204,7 +200,7 @@ for session in (dumper, l1_dumper):
                     print(item["name"], item["capturePhase"], tensor.shape, tensor.dtype)
 ```
 
-只加载可信的采集文件。当前 manifest 的 `schemaVersion` 为 4；以下字段用于解释结果：
+当前 manifest 的 `schemaVersion` 为 4；以下字段用于解释结果：
 
 | 位置 / 字段 | 含义 |
 | --- | --- |
@@ -218,8 +214,7 @@ for session in (dumper, l1_dumper):
 | L1 的 `storedShape`、`fullBytes`、`storedBytes`、`truncated` | 实际保存形状、完整及保存字节数、是否截断；截断时不能直接 reshape 为 `actualShape` |
 | L1 的 `sourceOffsetBytes`、`note` | 所选视图相对源 Tensor 的字节偏移，以及组件补充的解释 |
 
-L1 的每个 task 另有 `task.json`，manifest 中的 `metadataFile` 指向它。目录只是浏览入口，比较结果应依据
-manifest 中的调用、task、worker 和端口身份，不能把同名 stage 下的多个文件当作同一个时刻的全量状态。
+L1 的每个 task 另有 `task.json`，manifest 中的 `metadataFile` 指向它。比较结果时以 manifest 中的调用、task、worker 和端口标识为准。
 
 ## 控制采集窗口
 
@@ -303,7 +298,6 @@ capture.export_chrome_trace(f"./traces/rank{dist.get_rank()}_moe.json")
 外层 trace 若包含内部采集窗口之前的预热或其他同名调用，需要通过 `kernel_index` 指向本窗口对应的
 第一次调用，或让外层采集范围与内部窗口一致。下面假设外层记录了基本示例中恰好一次预热和一次正式
 Route，因此使用 `kernel_index=1` 跳过预热；若外层只记录正式采集，应使用 `0`。
-其他程序应根据实际匹配到的调用顺序确定起点，不能仅凭文件来自同一次运行判断配对正确。
 
 ```python
 from hyper_multicore.diagnostics import profiler
@@ -323,10 +317,9 @@ print(merged["megaKernelTraceMerge"])
 默认只选择设备 kernel；`allow_host_wrapper=True` 才允许 Host wrapper 的近似对齐。
 
 融合按 invocation 顺序匹配外层 kernel，保持内部区间的持续时间与相对时间，再平移到外层时间轴；
-它不是独立时钟的精确校准。多 rank 结果应逐 rank/device 融合，不混用不同运行或设备的数据。
-自动名称匹配失败时可能按时长降级选择；显式 `kernel_pattern` 未命中则直接失败。
+多 rank 结果应按 rank/device 分别融合。自动名称匹配失败时可能按时长降级选择；显式 `kernel_pattern` 未命中则直接失败。
 
-检查结果中的 `megaKernelTraceMerge`，不能只看是否成功写文件：
+通过返回结果中的 `megaKernelTraceMerge` 核对对齐质量：
 
 | 字段 | 用途 |
 | --- | --- |
@@ -364,7 +357,7 @@ MXFP8 重计算执行正向算子，因此 `direction` 本身不能区分普通 
 | 时间线零散或启动有大空洞 | 是否使用业务等价 shape、完成真实 warmup，以及必要的同步与 rank barrier |
 | 未知 SoC | 当前 device name 是否有已知 system counter 频率映射；不要猜测频率换算 |
 | dropped records | 记录容量由当前队列计算；需核对配置与设备执行是否一致，不能通过 `max_pending_calls` 修复 |
-| L1 缺少筛选或不支持端口 | 检查必需筛选及组件支持范围；L0 能读取不等于 L1 能安全采集 |
+| L1 缺少筛选或不支持端口 | 检查必需筛选及组件 L1 支持范围 |
 | L1 超预算 / CPU 内存增长 | 分别减少单次 L1 对象或缩短窗口；L1 设备预算不约束窗口 CPU 总量 |
 | 输出窗口已存在 | 使用新目录；保留旧结果，不自动覆盖或续写 |
 | 硬链接失败 | L0 输出文件系统需支持同目录树内硬链接 |

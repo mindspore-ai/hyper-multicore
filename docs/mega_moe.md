@@ -87,11 +87,8 @@ MegaMoE 不接受 TP 大小参数。
 | --- | --- | --- |
 | `MegaMoeExperts` | 配置模型尺寸和 EP 组，执行专家前反向并管理执行资源 | 公开稳定 API；专家参数由调用方持有，每次 forward 传入。 |
 | `MegaMoeNumericsOptions` | 配置路由概率的应用位置及 partial dW 精度 | 公开稳定 API；通过 `numerics_options=` 传入，按来源模型选择数值语义。 |
-| `MegaMoeTuningOptions` | 配置通信模式、容量、分片和可选调度 | 公开实验 API；通过 `tuning_options=` 传入。字段、可选值及默认执行策略不保证跨版本兼容，升级时须重新验证。 |
+| `MegaMoeTuningOptions` | 配置通信模式、容量、分片和可选调度 | 公开实验 API；通过 `tuning_options=` 传入，字段与默认策略可能随版本调整。 |
 | `MegaMoeSchedulerOptions` | 配置数学任务顺序、就绪扫描和 lowering | 公开实验 API；作为 `MegaMoeTuningOptions(scheduler=...)` 传入。 |
-
-实验 API 同样校验参数和支持范围；API 稳定性不等于跨硬件或跨版本逐 bit 数值一致。
-概率与 clamp 的位置由调用方明确选择，调度器不会自动改变这些数值语义。
 
 构造 `MegaMoeExperts` 时指定模型尺寸和执行选项；构造本身不创建专家参数或分配通信 workspace。
 
@@ -132,8 +129,7 @@ MegaMoE 不接受 TP 大小参数。
 
 BF16 的两个本地权重须采用相同布局：EIO 为 `([E/EP, H, 2I], [E/EP, I, H])`，
 EOI 为 `([E/EP, 2I, H], [E/EP, H, I])`。首次使用时依据两组形状自动识别并绑定布局；
-同一资源组和对应 EP rank 后续须保持相同布局。形状不能证明方阵是否被错误转置，
-gate/up 顺序、SwiGLU 定义、clamp 位置和概率应用位置仍须由调用方与来源模型对齐。
+同一资源组和对应 EP rank 后续须保持相同布局。gate/up 顺序、权重布局及数值选项需与来源模型对齐。
 EIO 非连续权重每次执行时转换为连续存储，梯度回到原参数；EOI 须连续，native 直接读取。
 执行器不拥有参数或优化器状态；FSDP 应在参数所属模块的 forward 内传入当前 unshard 权重。
 
@@ -163,18 +159,15 @@ output = experts(
 | 诊断 | task profiler 与适配范围内的 tensor dump | task profiler；不支持 tensor dump |
 | `dispatch_mode` | `push` / `pull` | `push` / `pull` |
 
-BF16 在上述三种芯片的公开前端均校验 H/I 为正整数，没有统一的 H/I 对齐倍数或上限校验。
-这不意味着任意正整数尺寸均可执行：前反向还使用目标架构的 GMM、SwiGLU 及相应 tiling 路径，
-当前尚未提供完整的尺寸支持表。基本示例使用 H=512、I=128；其他模型尺寸需按目标架构和权重布局验证，
-不能套用 MXFP8 的 64 对齐条件作为 BF16 支持保证。
-尺寸如何进入计算适配见[精度后端与计算适配](design/mega_moe_design.md#精度后端与计算适配)，
-设备验证方式见[测试指南](../tests/README.md#npu-用例执行)。
+BF16 要求 H、I 为正整数，实际可执行范围还受目标架构的 GMM、SwiGLU tiling 约束；
+基本示例使用 H=512、I=128，接入其他尺寸时需在目标硬件上验证。
+计算适配见[精度后端与计算适配](design/mega_moe_design.md#精度后端与计算适配)，
+设备验证见[测试指南](../tests/README.md#npu-用例执行)。
 
 ### MXFP8 权重约定
 
-`expert_weights` 传入两个原始 Tensor root，可以是 `torch.nn.Parameter` 或符合该约定的 Tensor 子类，
-不能用普通字典或临时包装对象替代。root 代表模型持有的逻辑权重，并通过属性提供当前阶段的物理量化存储；
-仅将 BF16 Tensor 转换 dtype 不会自动满足这个约定。
+`expert_weights` 需传入两个 Tensor root（如 `torch.nn.Parameter` 或自定义 Tensor 子类），
+并通过下表属性提供当前阶段的物理量化存储。
 
 设本地专家数 `e=E/EP`。对任一权重，记逻辑形状为 `[e,M,N]`：
 
@@ -192,9 +185,8 @@ M 和 N 必须均为 64 的倍数。root 上的物理字段按以下布局解释
 | `row_data` | `torch.float8_e4m3fn` | `[e,M,N]` | 反向 |
 | `row_scale` | `torch.uint8`，物理 E8M0 编码 | `[e,M,N/64,2]` | 反向 |
 
-当前阶段所需的物理 Tensor 必须连续，元素数量能按表中形状建立视图，并与 root、输入位于同一 NPU；
-执行器不会通过隐式复制修复存储。scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元素量化块。
-行向和列向数据分别与各自的 scale 配套，不能用同一份量化结果任意替代两种方向。
+当前阶段所需的物理 Tensor 须连续、元素数匹配表中视图形状，并与 root、输入位于同一 NPU。
+scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元素量化块；行向与列向数据各自配套对应的 scale。
 
 前向需要当前的 `col_data/col_scale`，反向只需要当前的 `row_data/row_scale`。
 如果反向期间执行前向重算，重算时仍需提供 col 方向数据。
@@ -215,9 +207,7 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 调度可选项见 [MegaMoeSchedulerOptions](#调度选项)。完整构建、回放及免编译部署见
 [A5 构建指南](build.md#ascend950-megamoe-源码构建)。
 
-两种后端均支持无梯度执行及输入、权重和路由概率的梯度计算，精度选项不改变专家参数的归属。
-具体诊断能力与采集方式见[诊断指南](diagnostics.md)。验证时分别检查实际精度、架构、Push/Pull 和采集模式；
-某一种组合的结果不代表其他组合已通过。
+两种后端均支持无梯度执行及输入、权重和路由概率的梯度计算；具体诊断能力与采集方式见[诊断指南](diagnostics.md)。
 
 ## 数值配置
 
@@ -287,14 +277,9 @@ activation_bf16 = activation.to(torch.bfloat16)
 fc2_input = (activation_bf16.float() * probability.float()).to(torch.bfloat16)
 ```
 
-`probability` 在此示意中按专家行广播。把概率直接融合进尚未舍入的 FP32 激活，再只转换一次，
-会改变这个数值契约。FC2 前后乘概率即使在实数运算中等价，BF16 路径的舍入也可能不同。
-默认的 `None`、`False`、`False` 表示不截断、FC2 后加权；需要其他语义时须显式设置，
-并同时检查输出、输入梯度、权重梯度和路由概率梯度。
-
-裁剪梯度在等号边界保留：gate 在裁剪变量不大于 `L` 时传递梯度，up 在
-`-L <= u <= L` 时传递梯度；越过边界后相应分支梯度为零。SiLU 前模式的 gate
-裁剪变量为 `g`，SiLU 后模式为 `SiLU(g)`。跨实现验收需同时核对这些边界和规约顺序。
+`probability` 在此按专家行广播。BF16 路径保留这两处舍入，因此 FC2 前后乘概率的舍入结果可能不同。
+裁剪梯度在边界处保留：gate 在裁剪变量不大于 `L` 时传递梯度（SiLU 前为 `g`，SiLU 后为 `SiLU(g)`），
+up 在 `-L <= u <= L` 时传递梯度；越过边界后相应分支梯度为零。
 
 公开的 `partial_weight_grad_dtype` 控制专家权重 partial dW 的写出精度。
 最终 `.grad` 仍由叶子参数 dtype、autograd 和外层的分布式梯度归并决定。
@@ -359,11 +344,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 
 #### 自动清理
 
-标准 `dist.destroy_process_group()` 及其提前导入的函数别名会在相关通信组销毁前尝试回收资源，无需额外适配。
-不支持的 Torch 版本在 native 资源创建前报错。直接调用底层 HCCL/C++ 销毁接口不在此 Python 适配范围内。
-所有 rank 正常退出时自动尝试回收资源。
-这些边界仍要求所有 rank 同序进入且没有在途调用/待反向图。异常、Ctrl+C、kill 或通信故障
-不承诺安全或及时退出；SIGKILL 无法执行退出钩子。
+调用 `dist.destroy_process_group()` 或所有 rank 正常退出时，会自动尝试回收资源（要求所有 rank 同序进入且无在途调用或待反向图）。
+直接调用底层 HCCL/C++ 销毁接口前需先显式关闭。
 
 #### 显式关闭与失败处理
 
@@ -395,9 +377,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 
 push 初始接收容量按 `ceil(min(initial_capacity_factor, EP) × 预留 source token 数 × top_k)`
 计算后向上对齐到 `128` 行，`EP` 为 `ep_group` 的成员数；首次绑定的预留 source token 数为 `128`。
-两个容量因子不接受布尔值。
 动态 token 调用中，pull 的 source 容量仍由内部按 `1.25` 增长；显式 heap 预算不足以支持几何扩容时，
-运行时会尝试只满足本次最小需求，仍不足则报错。不同策略的性能取决于实际负载，须分别测量。
+运行时会尝试只满足本次最小需求，仍不足则报错。
 
 ```python
 import torch.distributed as dist
@@ -447,8 +428,8 @@ A2、A3 的 Compact Vector 窗口内部默认值为 `256`，通过 `None` 选择
   依次处理多个专家，并相应调整依赖事件计数。各专家权重不变，减少调度开销，
   但取消逐专家流水重排，可能降低通算和 Cube/Vector 重叠程度。可与 Compact、Nominal 组合使用。
 
-三项配置均只适用于 A2、A3 的 BF16 路径。Compact 与 Nominal 还受上表所列 Push、
-中间维度及 lowering 条件约束；应根据实际负载测试调优，不能假定启用后必然提速。
+三项配置仅适用于 A2、A3 的 BF16 路径，可结合实际负载测试选择；Compact 与 Nominal 还受上表所列 Push、
+中间维度及 lowering 条件约束。
 
 例如，在 A5 上为 BF16 或 MXFP8 使用同一个调度配置：
 
@@ -481,9 +462,6 @@ tuning = MegaMoeTuningOptions(
 A5 的具名策略和数学窗口对 MTE 与 UDMA 都生效。
 
 ## 模型接入
-
-具体模型及 TP/SP/CP/EP/FSDP 适配器与集成测试由使用本包的各下游项目维护。
-本仓只提供独立组件及其公共接口，不包含模型 YAML 或下游训练入口，也不依赖下游来完成测试。
 
 `MegaMoeExperts` 不创建或转换专家参数。已有模型应在参数持有模块的 forward 内传入当前本地专家权重；
 若 gate/up 分开保存，模型侧需按正确顺序合并或调整参数布局，并处理对应的 checkpoint 与优化器状态。

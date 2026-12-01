@@ -370,7 +370,7 @@ pip 按当前 Python 和平台选择精确框架 wheel，再解析必要依赖�
 环境键包含框架版本、主要安装源、venv 补充依赖、Python 和 CPU 架构。
 存储位置、展示 ID、额外索引和参考 CANN 不参与环境键。
 `ready.json` 记录环境请求、安装来源和实际安装版本。
-传递依赖由 pip 解析，因此该配置不等同于全部传递依赖的锁定文件或完整离线重装快照。
+传递依赖由 pip 解析，该配置不锁定全部传递依赖。
 
 ### 构建流程
 
@@ -413,7 +413,7 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 每架构只编译一次 vendor kernel，按 SoC 生成注册信息；每组框架编译一份 Torch 库及所选架构的 SHMEM binding。
 `--jobs` 是全局编译任务预算；SDK/ops 和单组框架适配库使用完整预算，多个框架或设备架构并行时共享预算。
 框架任务预算按执行槽分配，最终制品清单按矩阵配置顺序排列。
-具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。该预算不是全部系统线程或内存的硬限制。
+具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。
 
 ### 工作区与源码入口
 

@@ -80,9 +80,8 @@ if K > 1:
 routing_weights = weights * routed_scaling_factor
 ```
 
-`top_k=1` 时不执行所选权重归一化，保留该专家评分再乘倍率；`top_k>1` 时先归一化再缩放。
-因此不能把 K=1 理解成无论评分如何都返回倍率本身。correction bias 可以改变选中的专家，
-但不会直接增加该专家的返回权重。
+`top_k=1` 时不做归一化，直接返回 `scores * routed_scaling_factor`；`top_k>1` 时先沿专家维归一化再缩放。
+correction bias 仅影响 TopK 选择，不改变选中专家的原始评分权重。
 
 ## 视觉路由
 
@@ -112,7 +111,7 @@ loss 可以经 `logits` 或 `routing_weights` 回传到输入和投影权重。�
 correction bias 不通过这条选择路径获得梯度；native 路径也显式 detach 了 bias。
 如模型需要更新 correction bias，应保留原模型相应的更新方法。
 
-以下片段沿用基本示例，演示路由权重参与一阶反向；实际训练由网络 loss 决定梯度：
+以下片段沿用基本示例，演示路由权重参与一阶反向：
 
 ```python
 loss = routing_weights.square().mean()
@@ -125,8 +124,7 @@ print(hidden_states.grad.shape, gate.weight.grad.shape)
 | NPU、非空输入、`sqrtsoftplus` | Torch 投影 + native Route/RouteGrad | native Route 仅支持一阶求导，不支持继续对 RouteGrad 求导 |
 | `softmax`、`sigmoid`，或非 NPU、空输入 | Torch 实现 | 由所用 Torch 运算的 autograd 支持决定；TopK 索引仍是离散选择 |
 
-投影 MatMul 由 Torch 和 CANN 选型。路径选择保持评分函数的定义，native 路径的求导限制不应推广到所有 Torch 路径。
-诊断配置和采集方法见[诊断指南](diagnostics.md)。
+投影 MatMul 由 Torch/CANN 选型。诊断配置和采集方法见[诊断指南](diagnostics.md)。
 
 ## 模型接入
 
