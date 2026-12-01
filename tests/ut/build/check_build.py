@@ -108,12 +108,12 @@ class BuildChecks(unittest.TestCase):
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
 
     def test_arch22_does_not_acquire_the_arch35_mxfp8_revision(self):
-        """Keep arch22 builds usable with only their locked common ops-nn checkout."""
+        """Keep arch22 builds usable with their required ops-nn revisions."""
         ops_nn = DEPENDENCIES.load_dependency_locks()["ops_nn"]
         for architectures, expected in (
-            ({"arch22"}, {"common"}),
-            ({"arch35"}, {"common", "mxfp8"}),
-            ({"arch22", "arch35"}, {"common", "mxfp8"}),
+            ({"arch22"}, {"common", "situ"}),
+            ({"arch35"}, {"common", "situ", "mxfp8"}),
+            ({"arch22", "arch35"}, {"common", "situ", "mxfp8"}),
         ):
             with self.subTest(architectures=architectures):
                 self.assertEqual(set(DEPENDENCIES.dependency_revisions(ops_nn, architectures=frozenset(architectures))),
