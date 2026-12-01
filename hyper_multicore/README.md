@@ -25,6 +25,8 @@ from hyper_multicore.diagnostics import dump, profiler
 
 使用 native 路径前需准备 CANN 并安装或构建、激活匹配的 payload，具体步骤见[构建与安装](../docs/build.md)。
 设备、形状、精度与分布式要求见各特性文档；SHMEM 由需要通信的实现内部使用，不提供独立用户接口。
+多层 MegaMoE 模型接入时，兼容的串行专家执行器需要在首次 forward 前显式调用
+`MegaMoeExperts.share_execution_resources(...)` 以复用 workspace，见[资源共享与关闭](../docs/mega_moe.md#资源共享与关闭)。
 
 ## 接口稳定性
 

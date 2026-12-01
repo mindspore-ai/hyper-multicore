@@ -40,7 +40,8 @@ dispatch → up_proj → SwiGLU → down_proj → combine
 ## 基本用法
 
 Torch 模型通过 `MegaMoeExperts` 执行 Router 选出的专家。`precision="bf16"` 为默认后端，
-支持 `ascend910b`、`ascend910_93`（`arch22`）和 `ascend950`（`arch35`）。`precision="mxfp8"` 支持 `ascend950`。两种后端
+支持 A2、A3 和 A5。`precision="mxfp8"` 支持 A5。产品系列、芯片型号及 SoC 构建目标见
+[SoC 选择](build.md#soc-选择)。两种后端
 使用相同的 forward 参数。先按[构建与交付](build.md)激活 CANN 和 native payload。
 
 以下是两卡 EP 的调用片段。业务进程需先选定当前 NPU、初始化 HCCL 进程组，
@@ -73,6 +74,9 @@ output = experts(hidden_states, topk_ids, topk_weights, expert_weights=(gate_up_
 EP 大小从 `ep_group` 推导。独立单 rank 可省略 `ep_group`，
 已初始化的多 rank 作业必须显式传入，包括使用单成员 EP 子组的情况。
 MegaMoE 不接受 TP 大小参数。
+
+**多层模型接入时，请在兼容的串行 MoE 层首次 forward 前显式调用 `MegaMoeExperts.share_execution_resources(...)`。**
+单层示例不需要共享；整网接入见[资源共享与关闭](#资源共享与关闭)。
 跨节点网卡选择及组内关闭要求见 [SHMEM 生命周期](shmem.md)。
 
 ## 接口说明
@@ -149,17 +153,17 @@ output = experts(
 
 | 配置 | BF16 | MXFP8 |
 |---|---|---|
-| `precision` | `"bf16"`，默认 | `"mxfp8"`，`arch35` |
+| `precision` | `"bf16"`，默认 | `"mxfp8"`，A5 |
 | `hidden_states` | BF16 | BF16；dispatch 后量化 |
 | token 规格 | 按调用自动管理 | 按调用自动管理 |
 | 权重 | 模型持有，每次 forward 传入 `expert_weights`；EIO/EOI | 模型持有的外部 MX root；EIO |
 | H / I | 正整数；尺寸支持范围见下文 | 均须为 64 的正整数倍 |
 | 激活与概率位置 | 支持 SiLU 前后裁剪、FC2 前或后加权 | 支持 SiLU 前裁剪、FC2 后加权 |
-| 调度选择 | arch22 支持 compact、nominal 和专家批处理；arch35 使用逐专家 dense | arch35 逐专家 dense；拒绝 compact、nominal 和 batching |
+| 调度选择 | A2、A3 支持 compact、nominal 和专家批处理；A5 使用逐专家 dense | A5 逐专家 dense；拒绝 compact、nominal 和 batching |
 | 诊断 | task profiler 与适配范围内的 tensor dump | task profiler；不支持 tensor dump |
 | `dispatch_mode` | `push` / `pull` | `push` / `pull` |
 
-BF16 在 `arch22`、`arch35` 的公开前端均校验 H/I 为正整数，没有统一的 H/I 对齐倍数或上限校验。
+BF16 在上述三种芯片的公开前端均校验 H/I 为正整数，没有统一的 H/I 对齐倍数或上限校验。
 这不意味着任意正整数尺寸均可执行：前反向还使用目标架构的 GMM、SwiGLU 及相应 tiling 路径，
 当前尚未提供完整的尺寸支持表。基本示例使用 H=512、I=128；其他模型尺寸需按目标架构和权重布局验证，
 不能套用 MXFP8 的 64 对齐条件作为 BF16 支持保证。
@@ -198,18 +202,18 @@ M 和 N 必须均为 64 的倍数。root 上的物理字段按以下布局解释
 调用方负责量化并提供这些字段。FSDP 等参数管理机制应在前向、反向各自的 gather 完成后，
 将当前物理字段更新到同一个原始 root 上；执行器保留 root，并在反向重新读取字段，
 不保存临时 view 来替代当前权重。权重准备的完整回放入口见
-[ascend950 独立回放](build.md#独立回放与队列诊断)。
+[A5 独立回放](build.md#独立回放与队列诊断)。
 
 ### 通信与诊断支持
 
-`ascend950` 的 SHMEM 默认启用 `mte_udma`，BF16 和 MXFP8 的专家通信随之使用 UDMA。
+A5 的 SHMEM 默认启用 `mte_udma`，BF16 和 MXFP8 的专家通信随之使用 UDMA。
 如需强制使用 MTE，在各 rank 启动前设置 `HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte`。
-`arch22` 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
+A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 `push` / `pull` 独立选择分发方向。堆预算和日志也沿用
 [SHMEM 配置](shmem.md#6-配置与日志)。
 
 调度可选项见 [MegaMoeSchedulerOptions](#调度选项)。完整构建、回放及免编译部署见
-[ascend950 构建指南](build.md#ascend950-megamoe-源码构建)。
+[A5 构建指南](build.md#ascend950-megamoe-源码构建)。
 
 两种后端均支持无梯度执行及输入、权重和路由概率的梯度计算，精度选项不改变专家参数的归属。
 具体诊断能力与采集方式见[诊断指南](diagnostics.md)。验证时分别检查实际精度、架构、Push/Pull 和采集模式；
@@ -332,14 +336,17 @@ d_a = BF16(FP32(d_fc2_input) * p)
 
 ### 资源共享与关闭
 
-相同配置的串行层可在首次 forward 前共享 workspace，各层参数、梯度和待反向激活仍独立：
+**多层模型接入时，兼容且串行执行的 MoE 层需要在任意一层首次 forward 前显式调用
+`MegaMoeExperts.share_execution_resources(...)`，以复用执行 workspace。** 资源共享不会自动按层合并；
+未调用时各层独立持有执行资源，通信缓冲等 workspace 可能随层数累积。共享不改变各层参数、梯度和待反向激活的独立性。
 
-下面是模型内串行层的共享调用片段，`model` 由应用提供：
+下面是模型逐层替换完成后、首次 forward 前的共享调用片段，假设 `model` 中各层均为兼容的 MoE 层：
 
 ```python
 MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in model.layers)
 ```
 
+单层独立执行无需调用此接口；混合 dense/MoE 层或配置不同的模型应只收集兼容的串行执行器，分组调用。
 共享资源只允许串行提交；跨 stream 时调用方须建立输入 tensor 的依赖，不支持并发线程调用。
 共享组内的层必须具有相同的具体类型、规范化有效配置和权重布局；各 EP rank 对应层也须一致。
 配置比较使用规范化后的字段值，不依赖 `MegaMoeNumericsOptions` 或 `MegaMoeTuningOptions`
@@ -418,7 +425,7 @@ experts = MegaMoeExperts(
 省略 `scheduler` 或传入空对象都使用设备和精度对应的默认策略。
 各 EP rank 上同一层的配置须一致。
 
-| 参数 | 可选值 | BF16 · `arch22` | BF16 / MXFP8 · `arch35`（`ascend950`） |
+| 参数 | 可选值 | BF16 · A2 / A3 | BF16 / MXFP8 · A5 |
 | --- | --- | --- | --- |
 | `policy` | `None`（默认）、`"two_expert_pipeline"`、`"builder_order"` | 用 `None`，由 lowering 选择队列。指定策略名会报错。 | `None` 等同 `"two_expert_pipeline"`，交错相邻专家的数学阶段。`"builder_order"` 保留建图时的数学任务相对顺序。两者保持相同的任务覆盖、核归属和通信队列。 |
 | `queue_ready_lookahead` | `None`（默认）、整数 `0`、`1`、`8` | compact 的窗口只作用于 Vector 队列，`None` 保留默认 `256`，Cube 始终 FIFO。dense 使用 FIFO，接受 `None` 或 `0`。 | `None` 等同 `0`。窗口作用于 Cube 和数学 Vector 队列，通信 Vector 始终 FIFO。 |
@@ -427,11 +434,23 @@ experts = MegaMoeExperts(
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
-`256` 是 `arch22` compact 的内部默认值，使用 `None` 选择。窗口按单个 worker 队列中的任务槽计数，
-参与执行的 AIV 核数由设备规格和任务放置决定。compact 使用持久 lane 遍历运行时有效分片，
-`nominal_schedule` 调整参与分片的 lane 数，所有有效行仍会处理。
+窗口按单个 worker 队列中的任务槽计数，参与执行的 AIV 核数由设备规格和任务放置决定。
+A2、A3 的 Compact Vector 窗口内部默认值为 `256`，通过 `None` 选择。
 
-例如，在 `ascend950` 上为 BF16 或 MXFP8 使用同一个调度配置：
+三项任务粒度优化的作用如下：
+
+- **Compact（紧凑调度）**：将通信和激活任务的固定分片描述符压缩为有限数量的持久 lane，
+  由设备循环处理运行时有效分片。减少任务描述符、队列遍历和依赖管理开销，不减少有效计算量。
+- **Nominal（标称负载调度）**：在 Compact 基础上按均分行数估计限制 lane 数，并免除四倍压缩倍率门槛。
+  实际 token 数仍由路由决定，所有有效行仍会处理；负载不均时可能限制热点专家的并行度。
+- **专家批处理（Expert Batching）**：同一 GMM 阶段只保留每个 Cube lane 的批处理任务，
+  依次处理多个专家，并相应调整依赖事件计数。各专家权重不变，减少调度开销，
+  但取消逐专家流水重排，可能降低通算和 Cube/Vector 重叠程度。可与 Compact、Nominal 组合使用。
+
+三项配置均只适用于 A2、A3 的 BF16 路径。Compact 与 Nominal 还受上表所列 Push、
+中间维度及 lowering 条件约束；应根据实际负载测试调优，不能假定启用后必然提速。
+
+例如，在 A5 上为 BF16 或 MXFP8 使用同一个调度配置：
 
 ```python
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
@@ -443,7 +462,7 @@ tuning = MegaMoeTuningOptions(
 # 构造 MegaMoeExperts 时传入 tuning_options=tuning。
 ```
 
-在 `arch22` 上明确要求 BF16 Push 使用 compact 批处理和 8 槽 Vector 扫描：
+在 A2、A3 上明确要求 BF16 Push 使用 compact 批处理和 8 槽 Vector 扫描：
 
 ```python
 tuning = MegaMoeTuningOptions(
@@ -458,8 +477,8 @@ tuning = MegaMoeTuningOptions(
 
 构造阶段校验参数类型和值，并拒绝 MXFP8 的 compact、nominal 和 batching 请求。
 设备绑定及构图阶段校验架构和实际分桶。显式请求 compact 或非零 Vector 窗口时，
-若某个分桶只能使用 dense，会报错。`arch22` 使用策略名也会在构图时报错。
-`arch35` 的具名策略和数学窗口对 MTE 与 UDMA 都生效。
+若某个分桶只能使用 dense，会报错。A2、A3 使用策略名也会在构图时报错。
+A5 的具名策略和数学窗口对 MTE 与 UDMA 都生效。
 
 ## 模型接入
 
