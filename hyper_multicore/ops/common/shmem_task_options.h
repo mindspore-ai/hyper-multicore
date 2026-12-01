@@ -12,6 +12,9 @@ enum class ShmemTaskPartition : uint32_t {
   RUNTIME_ROWS = 2,
 };
 enum class ShmemTransferEngine : uint32_t { MTE = 0, UDMA = 16 };
+enum class ShmemTransferOptions : uint32_t { SINGLE = 0, DUAL_QP = 32, PAIR_LEADER = 64, PAIR_FOLLOWER = 128 };
+inline __aicore__ bool UsesDualQp(const TaskDesc &task) { return (task.extra_value_1 & 32U) != 0; }
+inline __aicore__ uint32_t GetShmemPairRole(const TaskDesc &task) { return task.extra_value_1 & 192U; }
 inline __aicore__ ShmemTransferEngine GetShmemTransferEngine(const TaskDesc &task) {
   return static_cast<ShmemTransferEngine>(task.extra_value_1 & 16U);
 }

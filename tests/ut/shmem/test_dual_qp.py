@@ -1,0 +1,132 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Compile actual request batching against a recording transport test double.
+
+These CPU tests prove coverage, staging ownership and post/quiet ordering. They
+cannot prove device DMA completion, hardware performance or CANN compilation.
+"""
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+STUB = r'''
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+#define __aicore__
+#define __ubuf__
+#define GM_ADDR uint8_t*
+#define ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE 256
+namespace AscendC {
+enum class TPosition { VECOUT };
+inline void Trap() { throw std::runtime_error("Trap"); }
+struct Tensor { uint8_t* p; uint8_t* GetPhyAddr() { return p; } };
+template<TPosition P> struct TBuf {
+  std::vector<uint8_t> data;
+  template<typename T> Tensor Get() { return {data.data()}; }
+};
+struct TPipe {
+  template<TPosition P> void InitBuffer(TBuf<P>& b, uint32_t bytes) { b.data.resize(bytes); }
+};
+}
+struct Operation { uint8_t* dst; uint8_t* src; uint8_t* scratch; uint32_t bytes; int peer; uint32_t qp; };
+inline std::vector<Operation> pending;
+inline std::vector<Operation> completed;
+inline uint32_t configured_qps=4;
+inline int max_pending=0;
+inline void post(uint8_t* dst,uint8_t* src,uint8_t* scratch,uint32_t bytes,int peer,uint32_t qp) {
+  if (std::any_of(pending.begin(),pending.end(),[&](auto& x){ return x.scratch==scratch; }))
+    throw std::runtime_error("Live staging slot reused");
+  pending.push_back({dst,src,scratch,bytes,peer,qp});
+  max_pending=std::max(max_pending,static_cast<int>(pending.size()));
+}
+template<typename T> void aclshmemx_udma_qp_get_nbi(
+    uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int) { post(d,s,u,n,p,q); }
+template<typename T> void aclshmemx_udma_qp_put_nbi(
+    uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int) { post(d,s,u,n,p,q); }
+inline void aclshmemx_udma_qp_quiet(int peer,uint32_t qp) {
+  for (auto i=pending.begin();i!=pending.end();) {
+    if (i->peer==peer && i->qp==qp) { completed.push_back(*i); i=pending.erase(i); }
+    else ++i;
+  }
+}
+namespace hyper_multicore::shmem::data_plane {
+inline uint32_t udma_qp_count() { return configured_qps; }
+inline int my_pe() { return 0; }
+}
+'''
+PROGRAM = r'''
+#define __NPU_ARCH__ 3510
+#include "data_plane/dual_qp_rma.h"
+#include <iostream>
+using namespace hyper_multicore::shmem::data_plane;
+void check(bool value) { if(!value) throw std::runtime_error("assertion failed"); }
+int main() {
+  // Addresses are recorded, not dereferenced: exercise multi-batch transfers
+  // without allocating GiB of test data or making out-of-range memory accesses.
+  auto* base=reinterpret_cast<uint8_t*>(uint64_t{0x1000000000});
+  for (uint64_t n : {0ULL,1ULL,31ULL,511ULL,512ULL,513ULL,896ULL*1024,
+                     (1ULL<<28)-1,1ULL<<28,(1ULL<<28)+513,3ULL*(1ULL<<28)+1}) {
+    for (uint32_t first_empty=0;first_empty<2;++first_empty) {
+      UdmaByteRequest requests[2]{{base,base,n,1},{base,base,first_empty?0:n/2+1,2}};
+      completed.clear();max_pending=0;
+      put_peer_pair_complete(requests);
+      check(pending.empty());
+      for (const auto& r:requests) {
+        uint64_t cursor=0;
+        for(const auto& op:completed) if(op.peer==r.peer) {
+          check(op.dst==r.destination+cursor && op.src==r.source+cursor);
+          check(op.bytes>0 && op.qp<2 && op.bytes<=(1U<<28));
+          cursor+=op.bytes;
+        }
+        check(cursor==r.bytes);
+      }
+      if(n>=1024 && !first_empty) check(max_pending==4);
+    }
+    completed.clear();
+    transfer_dual_qp_complete<true,uint8_t>(base,base,n,1);
+    uint64_t bytes=0;for(const auto& op:completed) bytes+=op.bytes;
+    check(bytes==n && pending.empty());
+  }
+  configured_qps=1;
+  bool rejected=false;
+  try { transfer_dual_qp_complete<true,uint8_t>(base,base,1024,1); }
+  catch(const std::runtime_error&) { rejected=true; }
+  check(rejected);
+  std::cout<<"dual-QP batching and completion contract PASS\n";
+}
+'''
+
+
+def test_actual_dual_qp_request_batching(tmp_path):
+    """Exact byte coverage and no live UB reuse, including empty and >256MiB tails."""
+    compiler = shutil.which('g++')
+    if compiler is None:
+        pytest.skip('g++ required for native transport protocol replay')
+    stub = tmp_path / 'data_plane'
+    stub.mkdir()
+    (stub / 'rma.h').write_text(STUB, encoding='utf-8')
+    source = tmp_path / 'test.cpp'
+    source.write_text(PROGRAM, encoding='utf-8')
+    output = tmp_path / 'test'
+    subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(tmp_path),
+                    '-I', str(ROOT / 'hyper_multicore/shmem/ccsrc'), str(source), '-o', str(output)], check=True)
+    subprocess.run([str(output)], check=True, timeout=15)

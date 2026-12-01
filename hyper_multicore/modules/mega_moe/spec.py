@@ -108,6 +108,8 @@ class MegaMoeSpec:
     architecture: int = 2201
     precision: str = "bf16"
     transport_engine: str | None = "mte"
+    udma_dual_qp: bool = False
+    pair_peer_puts: bool = False
     ready_depth: int | None = None
     schedule_policy: str = "auto"
     lowering: str = "auto"
@@ -281,6 +283,10 @@ def bind_mega_moe_spec(
     if transport_engine == "udma" and architecture != 3510:
         raise ValueError("UDMA expert transport requires arch35")
 
+    if specification.get("udma_dual_qp", False) and architecture != 3510:
+        raise ValueError("Dual-QP expert transport requires arch35")
+    if specification.get("udma_dual_qp", False) and transport_engine == "mte":
+        raise ValueError("Dual-QP expert transport requires UDMA")
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
     initial_capacity_factor = specification["initial_capacity_factor"]
@@ -318,6 +324,8 @@ def bind_mega_moe_spec(
         architecture=architecture,
         precision=specification.get("precision", "bf16"),
         transport_engine=transport_engine,
+        udma_dual_qp=specification.get("udma_dual_qp") or False,
+        pair_peer_puts=specification.get("pair_peer_puts") or False,
         ready_depth=specification.get("ready_depth"),
         schedule_policy=specification.get("schedule_policy", "auto"),
         lowering=specification.get("lowering", "auto"),
