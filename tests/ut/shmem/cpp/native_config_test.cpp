@@ -47,14 +47,37 @@ void test_data_engine_configuration() {
   check(invalid_engine.error().error_code == ErrorCode::InvalidConfig, "wrong engine error category");
 }
 
+void test_udma_qp_configuration() {
+  setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma", 1);
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+  check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "default QP count changed");
+  for (const auto *value : {"1", "2", "4"}) {
+    setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", value, 1);
+    const auto config = LoadConfigFromEnvironment();
+    check(config.ok(), "valid QP count rejected");
+    check(config.value().udma_qp_count == static_cast<uint32_t>(std::atoi(value)), "wrong QP count");
+  }
+  for (const auto *value : {"", "0", "3", "-1", "2x", "4294967296"}) {
+    setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", value, 1);
+    const auto config = LoadConfigFromEnvironment();
+    check(!config.ok() && config.error().error_code == ErrorCode::InvalidConfig, "invalid QP count accepted");
+  }
+  setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2", 1);
+  setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte", 1);
+  check(!LoadConfigFromEnvironment().ok(), "multi-QP accepted on MTE-only runtime");
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+}
+
 }  // namespace
 
 int main() {
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
   unsetenv("HYPER_MULTICORE_SHMEM_HEAP_SIZE");
   unsetenv("HYPER_MULTICORE_SHMEM_TIMEOUT_SEC");
   unsetenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT");
   try {
     test_data_engine_configuration();
+    test_udma_qp_configuration();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -2,6 +2,8 @@
  * Licensed under the Apache License, Version 2.0. */
 #pragma once
 #include "data_plane/rma.h"
+#include "data_plane/dual_qp_rma.h"
+#include "common/mega_moe/paired_put.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/task_options.h"
 #include "common/mega_moe/probability_workspace.h"
@@ -32,6 +34,22 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
   }
 }
 
+template <typename T>
+__aicore__ inline void CompleteTokenPayload(const MulticoreRuntime::TaskDesc &task, GM_ADDR dst, GM_ADDR src,
+                                         int64_t count, int32_t peer, plane::TransferEngine engine, bool pull) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  if (MulticoreRuntime::UsesDualQp(task) && peer != plane::my_pe()) {
+    if (engine != plane::TransferEngine::Udma) AscendC::Trap();
+    if (pull) plane::transfer_dual_qp_complete<true, T>(dst, src, count, peer);
+    else plane::transfer_dual_qp_complete<false, T>(dst, src, count, peer);
+  } else
+#endif
+  {
+    if (pull) plane::get_complete<T>(dst, src, count, peer, engine);
+    else plane::put_complete<T>(dst, src, count, peer, engine);
+  }
+}
+
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
@@ -47,6 +65,16 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   if (peer >= ep) AscendC::Trap();
   const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
+  if (MulticoreRuntime::GetShmemPairRole(task)) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    CompletePairedPut<T>(task, inputs, ep, experts, hidden);
+    plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
+                  1, plane::SignalOp::Add, peer);
+    return;
+#else
+    AscendC::Trap();
+#endif
+  }
   auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[task.inputs[3].input_position]);
   const int64_t total = sizes[task.inputs[3].base_ptr_offset];
   if (total < 0) AscendC::Trap();
@@ -66,8 +94,7 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
         static_cast<uint64_t>(destination) > limit - first) AscendC::Trap();
     auto dst = inputs[task.outputs[0].input_position] + (destination + first) * sizeof(T);
     auto src = inputs[task.inputs[1].input_position] + (source + first) * sizeof(T);
-    if (pull) plane::get_complete<T>(dst, src, count, peer, engine);
-    else plane::put_complete<T>(dst, src, count, peer, engine);
+    CompleteTokenPayload<T>(task, dst, src, count, peer, engine, pull);
     // Finish every payload before the original data credit. The RMA provider
     // supplies complete semantics even when token and scalar engines differ.
     TransferProbability(task, inputs, first, count, source, destination, hidden, peer, engine, pull);

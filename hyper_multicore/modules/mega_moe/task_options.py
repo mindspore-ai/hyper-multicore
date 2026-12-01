@@ -17,7 +17,7 @@ from enum import IntEnum
 from typing import Any
 
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
-from hyper_multicore.tasks.alltoall import ShmemTaskPartition, ShmemTransferEngine
+from hyper_multicore.tasks.alltoall import ShmemTaskPartition, ShmemTransferEngine, ShmemTransferOptions
 from hyper_multicore.scheduler.config import ACTIVATION_TASKS, SITU_TASKS, TaskType
 from hyper_multicore.tasks.activation import SwiGluClampPosition, ActivationTaskIteration
 from .probability_abi import PROBABILITY_POSITION_BACKWARD, PROBABILITY_POSITION_FORWARD, ProbabilityLayout
@@ -39,7 +39,9 @@ class MegaMoeTransportPayload(IntEnum):
 _ACTIVATION_MASK = int(ActivationTaskIteration.PERSISTENT_LANES | SwiGluClampPosition.AFTER_SILU
                        | MegaMoeActivationWeighting.BEFORE_FC2)
 _TRANSPORT_MASK = int(ShmemTaskPartition.RUNTIME_ROWS | MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES
-                      | MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS | ShmemTransferEngine.UDMA)
+                      | MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS | ShmemTransferEngine.UDMA
+                      | ShmemTransferOptions.DUAL_QP | ShmemTransferOptions.PAIR_LEADER
+                      | ShmemTransferOptions.PAIR_FOLLOWER)
 _GMM_MODES = frozenset(GroupedMatmulTaskMode)
 _ACTIVATION_PORT = {TaskType.TASK_SWI_GLU: PROBABILITY_POSITION_FORWARD,
                     TaskType.TASK_SWI_GLU_GRAD: PROBABILITY_POSITION_BACKWARD,
@@ -79,7 +81,17 @@ def _activation_options(task: Any) -> bool:
 def _transport_options(task: Any) -> bool:
     if task.extra_value_1 & ~_TRANSPORT_MASK:
         raise ValueError(f"invalid transport flags {task.extra_value_1:#x}")
+    pair_mask = int(ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER)
+    role = task.extra_value_1 & pair_mask
+    dual = bool(task.extra_value_1 & ShmemTransferOptions.DUAL_QP)
+    if dual and not task.extra_value_1 & ShmemTransferEngine.UDMA:
+        raise ValueError('Dual-QP task requires UDMA')
     payload = transport_payload(task)
+    if role:
+        if (role == pair_mask or not dual or task.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL
+                or payload != MegaMoeTransportPayload.TOKENS or task.extra_value_1 & ShmemTaskPartition.RUNTIME_ROWS
+                or task.extra_value_0 >= task.task_split_num or task.extra_value_0 == task.task_index):
+            raise ValueError('Invalid paired-PUT role, partner or payload')
     if (task.task_type == TaskType.TASK_SHMEM_GET_MEM
             and payload == MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS):
         raise ValueError("GET cannot return probability gradients")

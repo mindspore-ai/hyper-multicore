@@ -449,6 +449,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
 | `dispatch_split` | `128` | 正反向 dispatch 的通信分片行数，须为 `128` 的正整数倍。 |
 | `combine_split` | `128` | 正反向 combine 的通信分片行数，须为 `128` 的正整数倍。 |
+| `udma_dual_qp` | `False` | `ascend950` 的 UDMA 远端传输使用 QP0 和 QP1；须先配置至少两个 UDMA QP。 |
+| `pair_peer_puts` | `False` | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；要求 `udma_dual_qp=True`。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -477,6 +479,34 @@ experts = MegaMoeExperts(
 同一个 EP 组的对应层必须使用一致的有效配置，同一个 workspace 不能切换通信模式。
 参数、checkpoint 与优化器状态由外层模型管理，接入方式见
 [Checkpoint 与参数归属](../examples/README.md#checkpoint与参数归属)。
+
+### UDMA 双 QP 与成对 PUT
+
+在 `ascend950` 上，可选择以下实验性传输策略。先按[构建指南](build.md)重建原生制品；
+所有 rank 在首次初始化 SHMEM 前使用相同的配置：
+
+```bash
+export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
+export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=4
+```
+
+```python
+from hyper_multicore.experimental import MegaMoeTuningOptions
+
+tuning = MegaMoeTuningOptions(udma_dual_qp=True, pair_peer_puts=True)
+# 构造 MegaMoeExperts 时传入 tuning_options=tuning。
+```
+
+双 QP 路径在前向、重计算和反向中对远端 token GET/PUT 使用 QP0、QP1，按约 3:1 分配字节，
+分界向上对齐到 512 字节并截断到实际长度；短消息可能只使用 QP0。
+成对 PUT 只合并同一个 FIFO owner 中、就绪条件相同且 tile 相同的两个不同 peer，
+两份数据全部完成后，各原始任务仍在自己的位置发布原来的完成计数，包括空片和尾片。
+它不会改变专家路由、计算任务或依赖阈值，也不会将多个 peer 交给不同 worker 共同操作。
+
+携带概率或概率梯度的 PUT、运行时行分片以及无法配对的任务保留独立传输，
+双 QP 开关仍作用于其 token 数据；附加标量在发布完成计数前按原路径完成。
+默认配置继续使用单 QP；调整 QP 数需要重新初始化 SHMEM。
+不同消息大小和拓扑的收益须实测，开启双 QP 不保证加速。
 
 ### 调度选项
 
