@@ -45,8 +45,7 @@ import-origin and package-integrity checks, see [installation and verification](
 ### Run the two-NPU MoE example
 
 The [minimal MoE example](examples/mega_moe_minimal.py) requires two available NPUs and a working HCCL environment.
-Follow the [example setup](examples/README.md#运行单层-moe-示例) to obtain the script from the same version as your wheel.
-Run it from a directory outside the source checkout containing only that script; adjust device IDs `0,1` for your environment:
+Follow the [example setup](examples/README.md#运行单层-moe-示例) to place the script outside the source checkout; adjust device IDs `0,1` for your environment:
 
 ```bash
 (
@@ -57,8 +56,8 @@ Run it from a directory outside the source checkout containing only that script;
 ```
 
 The example runs forward, backward and communication, and checks outputs and gradients.
-On success, rank 0 prints JSON containing the run configuration and timings. This validates basic execution;
-see the [test guide](tests/README.md) for accuracy and performance validation.
+On success, rank 0 prints JSON containing the run configuration and timings.
+For full accuracy and performance validation, see the [test guide](tests/README.md).
 
 For single-NPU usage, start with [MegaGate](docs/mega_gate.md#基本用法) or [MegaMHC](docs/mega_mhc.md#基本用法).
 
@@ -70,6 +69,7 @@ For single-NPU usage, start with [MegaGate](docs/mega_gate.md#基本用法) or [
 | Prepare the environment, build and install | [Build guide](docs/build.md) |
 | Integrate existing models and preserve parameters | [Model integration and examples](examples/README.md) |
 | Understand framework responsibilities and execution | [Architecture](docs/architecture.md) |
+| Read about multicore parallelism and compute-communication fusion | [HyperMulticore technical blog](docs/blog/hyper_multicore.md) |
 | Capture timelines and inspect tensor values | [Diagnostics](docs/diagnostics.md) |
 | Prepare a development environment, run tests and static checks | [Test guide](tests/README.md) |
 

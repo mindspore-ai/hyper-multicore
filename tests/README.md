@@ -15,8 +15,7 @@
 | 多个测试共用的参考实现、golden 和启动工具 | [common/multicore/](common/multicore/) |
 
 独立小网络示例的 CPU 接线与训练检查位于 `ut/examples/`，对应 [examples](../examples/README.md)。
-真实模型、训练配方或下游并行框架的集成测试由对应消费方维护。本目录测试应能独立运行，
-不依赖 HyperParallel 或外部模型工程。
+本目录测试独立运行，不依赖 HyperParallel 或外部模型工程。
 
 ### 目录约定
 
@@ -51,8 +50,7 @@ python -m pip install pytest
 python -m pip install --no-deps --no-build-isolation -e .
 ```
 
-CPU 单测不需要分配 NPU 卡；Torch 适配层的导入检查仍使用当前框架环境。
-环境中安装了 torch-npu 时，先激活配套 CANN，让 Torch 导入后端时能够加载 `libhccl.so` 等库；不占用 NPU 卡不代表无需这些动态库。
+CPU 单测不需要分配 NPU 卡；若环境中安装了 torch-npu，需先激活配套 CANN 以便加载 `libhccl.so` 等动态库。
 C++ runtime ABI reader 检查需要支持 C++17 的 G++。示例模型检查需要配套的 `examples/` 源码。
 构建源码检查单独执行，不要求安装态 UT 具备 native 源码、CMake 配置或仓库检查脚本。
 支持从仓库根目录或 `tests/` 启动，例如：
@@ -126,7 +124,7 @@ python tests/ut/build/check_build.py
 python -m pytest tests/ut/test_native_loading.py tests/ut/test_loader.py -q
 ```
 
-构建检查不由 pytest 自动收集，执行普通 UT 不能替代上面的独立命令。
+`check_build.py` 不由 pytest 自动收集，需通过上述独立命令执行。
 
 SHMEM Runtime 配置解析和设备身份检查由 native 构建中的 CTest 执行，不需要运行设备通信。
 可在已配置并编译测试目标的 SHMEM 构建目录中定向执行：
@@ -136,7 +134,6 @@ ctest --test-dir /path/to/shmem-build -R '^shmem_(config|device_identity)$' --ou
 ```
 
 安装态加载用例使用自包含的 payload 夹具，不要求具备 C++ 源码、CMake 文件或仓库检查脚本。
-实际 native 编译、框架兼容性和设备数值使用对应的构建或设备验收验证。
 
 ### NPU 用例执行
 
@@ -157,15 +154,14 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 MoE 基础精度、`test_mega_moe_fx_training` 和 `test_mega_moe_numerical_modes` 用例需要 2 卡，
 Router、subgroup、group-list 和计时 smoke 需要 4 卡，
 自动 token 用例需要 8 卡，包含变长/空 rank、容量增长及保留图回归。SHMEM 的设备 guard 用例虽然只有一个 worker，也需要两张可见卡。
-`allcards` 标记不等于固定需要 8 卡，实际数量以 launcher 的 `num_proc`/`num_devices` 为准。
+`allcards` 标记的实际卡数以各 launcher 的 `num_proc`/`num_devices` 为准。
 
 `test_mega_moe_native_bitwise` 是需要源码中 `examples/` 的 8 卡 level1 用例，
 直接对照 `examples.moe.experts.NativeExperts`。测试图只包含 routed experts，
 不含 attention、norm 或 shared expert；Torch/NPU 确定性关闭，HCCL 确定性环境变量清除。
 push/pull 分别运行 4 步，使用 E64、top-k 8、4096 tokens/rank、H=5120、I=1792、B0、无 clamp。
 每步先检查 Native A/A，再对输出、dX、路由概率梯度和两组专家权重梯度进行完整逐字节比较，
-随后检查相同 FP32 master AdamW 的权重、状态以及回写的 BF16 参数。
-任一 rank 不一致即失败，不使用误差容限；此用例不代表任意形状或整网训练的 bitwise 保证。
+随后检查相同 FP32 master AdamW 的权重、状态以及回写的 BF16 参数；任一 rank 出现逐字节差异即失败（仅覆盖该固定配置）。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
@@ -201,9 +197,7 @@ python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_numerical_modes -v 
 分别搭配不 clamp、SiLU 前 clamp、SiLU 后 clamp，使用 `numerics_options=` 传给执行器。
 每种配置分别执行普通 forward/backward 和 non-reentrant checkpoint，检查输出、输入梯度、
 路由概率梯度及两组专家权重梯度，并确认 checkpoint 实际触发重算。
-六种配置中分配 push/pull 和 EIO/EOI 覆盖，不表示这些维度的完整笛卡尔积。
-输入包含 `gate=0.625, limit=0.5` 的位置判别值、up clamp 边界、选中概率为零及冷专家。
-该入口的收集或 CPU 检查只能验证测试接线；数值结果须以匹配 native payload 的真实两卡运行日志为准。
+六种配置中穿插覆盖 push/pull 和 EIO/EOI；输入包含 `gate=0.625, limit=0.5` 的位置判别值、up clamp 边界、选中概率为零及冷专家。
 
 ### 组件或完整套件
 
@@ -283,7 +277,7 @@ NPU 用例失败时，按下面顺序定位。
 - **环境或加载失败**：检查是否激活了 CANN 和目标 payload，是否混用了源码及安装包，
   以及错误中的 Python/Torch/PTA/CANN ABI 信息。
 - **一直显示 `waiting for devices`**：当前用例在等待设备锁；显示 `acquired devices` 后才开始 worker。
-  默认 1200 秒超时包含锁等待。锁只协调使用同一临时目录的本用户测试，不代表外部任务未占用设备。
+  默认 1200 秒超时包含锁等待。设备锁仅协调使用同一临时目录的本用户测试，不检测外部任务占用。
 - **worker 非零退出或断言失败**：按失败节点找到各 rank 的 stderr/stdout，查看最先出现的 traceback、
   数值断言或设备错误。pytest 的 `CalledProcessError` 通常只是外层转报。
 
@@ -311,12 +305,10 @@ find logs -type f \( -name stdout.log -o -name stderr.log \) -print
 export HP_MEGA_MOE_EVIDENCE_DIR="$PWD/logs/moe-results"
 ```
 
-该变量只控制使用它的 MoE 用例输出，不是 Gate/MHC/SHMEM 或全部 rank 日志的统一目录。
-未设置时，这些 MoE 输出通常位于 pytest 的 `tmp_path`。归档日志存放在对应结果目录的
-`worker_logs/` 下；每次运行使用不同结果目录，便于区分输出。
+该变量仅控制支持它的 MoE 用例结果目录；未设置时，这些输出通常位于 pytest 的 `tmp_path`。
+归档日志存放在对应结果目录的 `worker_logs/` 下；每次运行使用不同结果目录，便于区分输出。
 
-判断通过应同时检查 pytest 结果和所需 worker/rank 是否完整执行。skip、超时、进程崩溃或
-缺失结果都不算通过；计时 smoke 通过只说明其断言满足，不代表性能达到某个发布门槛。
+核对通过结果时需同时确认 pytest 与各 rank 均正常完成；计时 smoke 仅验证执行链路，不作为性能基准。
 
 ## 多框架制品回归
 
@@ -324,4 +316,3 @@ export HP_MEGA_MOE_EVIDENCE_DIR="$PWD/logs/moe-results"
 每组 CPU 从源码根目录运行完整 `tests/ut`；NPU 按上文复制完整 `tests/` 到源码外，使用安装态制品串行运行完整 `tests/torch`。
 测试结果包括实际收集数量、退出码、JUnit 和 worker 日志。
 默认单分支 wheel 另在实际构建环境完整回归，确认默认入口和功能保持可用。
-验证环境差异和结果分别记录；构建矩阵描述构建输入，运行兼容性通过对应环境中的测试检查。
