@@ -69,7 +69,7 @@ BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
 [反向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/tiling_tables.py)
 按任务分块选择模板并填入尺寸；它们不是完整的模型尺寸支持矩阵。
-950 还通过相应计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，
+A5 还通过相应计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，
 不能仅凭公共前端的正整数校验推断两种架构支持完全相同的尺寸集合。
 
 两种精度共用公开调用入口、外部参数持有方式、路由准备、资源生命周期及传输机制，
@@ -152,7 +152,7 @@ BF16 的图传播根据 `SplitSpec` 和上游张量的分块信息决定任务�
 worker 的队列选择、依赖等待和完成发布见[运行时模型](../architecture.md#运行时模型)。
 normal、profile 和支持 L1 dump 的路径复用队列执行逻辑；采集开销仍可能改变运行中实际观察到的就绪顺序。
 
-910B、910C 的 BF16 路径支持三项任务粒度优化，前两项在队列编排前生效：
+A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排前生效：
 
 - Compact 将通信与激活的固定分片任务改为持久 lane，lane 数受 worker 数和分片容量约束，
   在设备端按实际有效行遍历分片。非 Nominal 路径需要预计描述符至少压缩四倍。
@@ -163,7 +163,7 @@ normal、profile 和支持 L1 dump 的路径复用队列执行逻辑；采集开
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-950 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
+A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
