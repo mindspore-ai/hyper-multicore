@@ -237,7 +237,7 @@ Put、Get和Signal均为stream入队语义，返回不表示远端消费已经�
 Runtime初始化时冻结当前NPU设备。`empty`、`barrier`、`signal`、`wait_signal`以及实际发射设备任务的非零
 `put`、`get`和`all_gather`会拒绝其他设备的stream。零字节Put、Get和AllGather完成本地参数校验后不发射任务。
 
-后端兼容性按 CANN 查询的 NPU 架构判断。`ascend910b`、`ascend910_93` 为 `2201`（`arch22`），`ascend950` 为 `3510`（`arch35`）。
+后端兼容性按 CANN 查询的 NPU 架构判断。`ascend910b`、`ascend910_93` 为 `2201`，`ascend950` 为 `3510`。
 `device_soc_name`保留`aclrtGetSocName()`返回的完整型号原文。
 
 ### 3.5 诊断

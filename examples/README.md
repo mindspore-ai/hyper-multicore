@@ -90,6 +90,19 @@ class RoutedExperts(torch.nn.Module):
 未指定组仅适用于独立单 rank，分布式进程不会自动猜成 WORLD。token 容量由实际输入维护，无需上限或模式开关；
 首次接入可省略 `tokens_per_expert`；复用 Router 的计数时，它须是当前本 rank、按全局专家编号的精确 `[E]` histogram。
 
+**整网接入时，完成 MoE 层替换后，需要在兼容的串行执行器首次 forward 前显式配置资源共享。**
+例如，假设模型各层均为兼容的 MoE 层：
+
+```python
+MegaMoeExperts.share_execution_resources(
+    layer.mlp.experts.executor for layer in model.layers
+)
+```
+
+未配置共享时，各层独立持有 workspace，可能使通信缓冲等执行资源随层数累积。
+混合 dense/MoE 层或配置不同的模型需按兼容的串行执行器分组调用；单层示例无需共享。
+具体限制见[资源共享与关闭](../docs/mega_moe.md#资源共享与关闭)。
+
 示例中的模块应在 FSDP 包装和优化器创建前安装，调用时经过该模块的 `__call__`，使 FSDP hook
 先 unshard 参数；EP DTensor 由模型 adapter 在此时取出本地专家片段。执行器按两组权重形状自动识别
 EIO/EOI，契约见[输入与权重](../docs/mega_moe.md#输入与权重)。如果原模型的 gate/up 是两个
@@ -153,7 +166,8 @@ gate/up 动量按相同次序转置拼接，down 动量转置，gate/up step 必
 
 EP checkpoint 按组内 rank 顺序解释，避免框架和 adapter 重复应用 EP。
 dense FSDP 与专家 EP 可共用设备；owner 独占的专家排除在 dense FSDP 外，有专家副本时仅在同一 owner 副本组分片。
-共享 workspace 只适用于首次 forward 前配置兼容的串行层，不共享参数，也不消除各 autograd 图的普通 HBM 激活。
+共享 workspace 需显式调用 `MegaMoeExperts.share_execution_resources(...)`，只适用于首次 forward 前配置兼容的串行层，
+不共享参数，也不消除各 autograd 图的普通 HBM 激活。
 
 梯度归一化由目标 loss 决定：纯 EP16、无专家副本、目标为16个来源 loss 均值时，owner 专家 dW 只平均一次；
 累积、token 加权及专家副本须重新推导，dense/Router/shared expert 沿用各自归约规则，clip 按唯一参数计数。

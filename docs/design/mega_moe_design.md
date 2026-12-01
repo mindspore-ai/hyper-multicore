@@ -69,7 +69,7 @@ BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
 [反向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/tiling_tables.py)
 按任务分块选择模板并填入尺寸；它们不是完整的模型尺寸支持矩阵。
-`arch35` 还通过相应计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，
+950 还通过相应计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，
 不能仅凭公共前端的正整数校验推断两种架构支持完全相同的尺寸集合。
 
 两种精度共用公开调用入口、外部参数持有方式、路由准备、资源生命周期及传输机制，
@@ -152,8 +152,18 @@ BF16 的图传播根据 `SplitSpec` 和上游张量的分块信息决定任务�
 worker 的队列选择、依赖等待和完成发布见[运行时模型](../architecture.md#运行时模型)。
 normal、profile 和支持 L1 dump 的路径复用队列执行逻辑；采集开销仍可能改变运行中实际观察到的就绪顺序。
 
-arch22 BF16 支持 compact、nominal 和专家批处理；compact 的粒度变化先于队列编排。
-arch35 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
+910B、910C 的 BF16 路径支持三项任务粒度优化，前两项在队列编排前生效：
+
+- Compact 将通信与激活的固定分片任务改为持久 lane，lane 数受 worker 数和分片容量约束，
+  在设备端按实际有效行遍历分片。非 Nominal 路径需要预计描述符至少压缩四倍。
+- Nominal 进一步以名义均分行数对应的分片数限制 lane，并跳过压缩倍率判定；
+  该估计仅影响执行并行度，不改变实际路由或有效工作范围。
+- 专家批处理在队列编排时合并同一 GMM 阶段的逐专家 Cube 任务，保留每个 Cube lane 的批处理任务，
+  重映射消费者依赖并调整完成事件的生产者计数。该模式不使用逐专家流水重排，
+  但与 Compact 的 Vector 就绪扫描兼容。
+
+实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
+950 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
@@ -271,7 +281,8 @@ BF16 缓存考虑 token 桶和 partial dW 精度；MXFP8 按覆盖范围与接�
 同一 stream 的后续使用依靠顺序关系，其他 stream 使用前等待该 stream event；归还租约不表示设备已经完成，也不释放存储。
 关闭时资源管理检查活跃调用与仍需存储的反向图，并完成设备同步、跨 rank 协调和物理回收。
 这些机制由[组件 workspace](../../hyper_multicore/modules/mega_moe/workspace.py)维护，SHMEM 不解释专家容量公式。
-资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
+兼容的串行层须在首次执行前显式调用 `MegaMoeExperts.share_execution_resources(...)` 才会归入同一执行资源组；
+否则各层独立持有 workspace。资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
 物理重建见 [SHMEM restart](../shmem.md#runtime-restart)。
 
 ### 自动回收与清理接入

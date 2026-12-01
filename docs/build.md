@@ -124,11 +124,11 @@ bash build.sh --all --jobs 24
 
 默认包含所有支持的 SoC。使用 `--soc-list` 选择目标。
 
-| 芯片型号 / 构建目标 | 内核架构 |
+| 芯片型号 | SoC 构建目标 |
 | --- | --- |
-| `ascend910b` | `arch22` |
-| `ascend910_93` | `arch22` |
-| `ascend950` | `arch35` |
+| 910B | `ascend910b` |
+| 910C | `ascend910_93` |
+| 950 | `ascend950` |
 
 ```bash
 # 构建 ascend910b 和 ascend910_93。
@@ -305,7 +305,7 @@ vendor 位于 `lib/vendors/`，SHMEM 资源位于 `shmem/lib/<arch>/`。
 源码构建将正反向 kernel 放入同一个 `hyper_multicore_nn` vendor，连同匹配构建环境的框架适配库
 进入 wheel 或本地 native payload。Torch adapter 是通过 `torch.ops.load_library()` 加载的普通共享库。
 每个 `adapters/<ID>/` 包含一份 Torch 库和 `shmem/<arch>/` 下的 binding。
-vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。`ascend910b`、`ascend910_93` 共用 `arch22`，`ascend950` 使用 `arch35`。
+vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。910B、910C 共用一套内核后端，950 使用独立后端。
 CANN 注册和查找索引按所选 SoC 保存，并指向对应架构的 kernel。
 
 首次使用 SHMEM 时，查询可见逻辑设备 0 的 NPU 架构，按绝对路径加载一套后端，不创建 NPU 上下文。
@@ -429,7 +429,7 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 | vendor 缓存 | `build/native/vendor-cache/<CPU架构>-<设备架构>/` |
 
 框架工作区格式为 `variants/<PythonABI>-<架构>-pt<Torch版本>-pta<TorchNpu版本>-abi<0或1>/`。
-SDK/ops、vendor 和 binding 的子工作区按 `arch22/arch35` 隔离。
+SDK/ops、vendor 和 binding 的子工作区按设备架构隔离。
 成功构建后保留工作区中的编译参数和中间文件，SDK 工作区仅重建当前选择的设备架构。
 
 | 实现入口 | 职责 |
@@ -447,7 +447,7 @@ SDK/ops、vendor 和 binding 的子工作区按 `arch22/arch35` 隔离。
 
 ## ascend950 MegaMoE 源码构建
 
-`ascend950` 使用 `arch35`。构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
+针对 `ascend950`，构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
 获取 ops-nn、ops-transformer、ops-tensor 和 SHMEM，在隔离目录应用适配补丁。
 在已准备好的 Python、Torch、TorchNpu 和 CANN 环境中执行：
 

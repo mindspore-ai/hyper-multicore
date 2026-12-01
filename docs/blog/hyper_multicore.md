@@ -10,7 +10,7 @@
 
 昇腾 AI Core 提供了分工明确的 Cube 与 Vector 资源。Cube 擅长矩阵乘加，Vector 承担向量计算，并配合数据搬运完成设备侧通信。这为通信、矩阵计算和向量计算的并行执行提供了硬件基础。我们设计了 **HyperMulticore 多核并行编程框架**，通过 MegaMoE 实现专家训练前后向的细粒度流水。项目还提供 MegaGate 与 MegaMHC，分别用于专家路由和多流残差连接。HyperMulticore 已独立开源，提供 Ascend 多核算子与 PyTorch 运行时，供上层训练框架通过公共接口接入。
 
-MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）使用 `arch22` 的 BF16 后端。950（`ascend950`）使用 `arch35`，支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>MegaMoE 能与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
+MegaMoE 支持在昇腾 **910B、910C 和 950** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。910B（`ascend910b`）和 910C（`ascend910_93`）支持 BF16；950（`ascend950`）支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>MegaMoE 能与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
 
 ![HyperMulticore 多核并行框架与 MegaMoE 总览](assets/hyper_multicore/multicore_overview.png)
 
@@ -52,7 +52,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 图4　以 EP4 Push 为例，示意 RATR 如何按来源 rank 循环错开目标 peer。图中的轮次表示一种排队方式，实际传输时序取决于队列分配、数据依赖、负载和互联。
 
-多个来源在同一时段访问同一个目标 rank 时，流量集中可能使接收和后续计算形成长尾。生成基础通信队列时，Rank 感知任务重排（Rank-Aware Tile Reordering，RATR）按本地 rank 对目标 peer 顺序作循环偏移，按专家和通信分片交错排列 Dispatch 和 Combine 各自的传输任务。`arch35` 的 BF16 与 MXFP8 路径还会给每个远端 peer 分配固定的通信 Worker，并按 FIFO 执行其队列。任务重排只调整传输顺序。热点专家接收的 token 数由路由决定，仍可通过专家放置优化计算负载。<sup>[\[3\]](#ref3)</sup>
+多个来源在同一时段访问同一个目标 rank 时，流量集中可能使接收和后续计算形成长尾。生成基础通信队列时，Rank 感知任务重排（Rank-Aware Tile Reordering，RATR）按本地 rank 对目标 peer 顺序作循环偏移，按专家和通信分片交错排列 Dispatch 和 Combine 各自的传输任务。950 的 BF16 与 MXFP8 路径还会给每个远端 peer 分配固定的通信 Worker，并按 FIFO 执行其队列。任务重排只调整传输顺序。热点专家接收的 token 数由路由决定，仍可通过专家放置优化计算负载。<sup>[\[3\]](#ref3)</sup>
 
 ### 3.3 反向：将通算融合扩展到完整训练流程
 
@@ -66,7 +66,17 @@ MoE 训练的反向要计算输入梯度、gate/up 与 down 权重梯度，以�
 
 默认在 FC2 后加权时，来源 token 的输出梯度按各条路由概率分配给专家，概率梯度由返回的专家结果和来源输出梯度得到。BF16 也可按模型语义在 FC2 前加权，此时概率梯度由专家侧的未加权激活与 FC2 输入梯度计算，再沿路由返回。两种方式都按原路由映射汇总输入梯度，并通过自动微分把输入、专家权重与路由概率的梯度接回模型。梯度归约和优化器更新由外层训练框架负责。<sup>[\[4\]](#ref4)</sup>
 
-### 3.4 模型接入
+### 3.4 动态负载下的任务调度优化
+
+MoE 的专家负载随路由变化。若始终按容量上界为每个通信和激活分片建立任务描述符，实际 token 较少时仍要承担任务遍历和依赖管理的开销。面向 910B、910C 的 BF16 路径，MegaMoE 提供三种针对任务粒度的优化：
+
+- **Compact（紧凑调度）**：将 Dispatch、Combine 和激活及其反向的固定分片任务压缩为有限数量的持久 lane，由设备根据实际有效行循环处理分片，减少静态任务描述符及调度开销。默认自动选择时要求 Push 分发、专家中间维度小于 2048，且相关描述符预计至少压缩四倍。
+- **Nominal（标称负载调度）**：在 Compact 基础上，根据均分负载估计进一步限制 lane 数，并跳过四倍压缩倍率门槛。实际处理范围仍由运行时路由决定，不截断或丢弃 token；热点专家较多时，较少的 lane 可能限制并行度。
+- **专家批处理（Expert Batching）**：把同一 GMM 阶段的逐专家 Cube 任务合并成批处理，每个专家仍使用自己的权重。该方式减少调度和依赖事件开销，但取消逐专家流水重排，可能减少通信、Cube 与 Vector 的重叠机会；可与 Compact、Nominal 组合使用。
+
+三种方式分别优化通信与激活任务数量、持久 lane 并行度和 GMM 调度粒度，不减少有效数学计算量。950 的 BF16 与 MXFP8 路径采用逐专家 dense，默认使用相邻专家交错调度，不支持上述三项配置。应按实际负载和模型尺寸测试后选择，具体条件见[调度选项](../mega_moe.md#调度选项)。<sup>[\[3\]](#ref3)</sup>
+
+### 3.5 模型接入
 
 完成 HyperMulticore 安装并激活配套 native 环境后，模型通过 `MegaMoeExperts` 执行 Router 选中的专家。执行器用隐藏维度、专家中间维度、全局专家数和 TopK 固定配置，由 `ep_group` 推导专家并行组大小。外层模型仍持有专家参数、Router、辅助 loss 和共享专家。以下 BF16 片段在 eager 模式下使用已初始化的 HCCL EP 组，输入和本 rank 专家权重位于同一 NPU。Router 的专家编号与概率按展平后的 token 顺序排列，形状为 `[T, K]`。<sup>[\[5\]](#ref5)</sup>
 
@@ -94,7 +104,19 @@ output = routed_output + shared_expert(hidden_states)
 
 原模型权重满足布局约定时，可以保留原参数和 checkpoint 键。BF16 的 gate/up 与 down 权重由模型组织为 EIO 或 EOI 布局。FSDP 场景下，在参数 unshard 后传入本 rank 的有效权重。需要对齐模型的 SwiGLU 裁剪和概率位置时，可在构造执行器时配置 `activation` 与 `numerics_options`。950 上的 MXFP8 路径使用同一接口，模型传入 EIO 布局的原始权重张量，并提供前向使用的列向量化数据与 scale、反向使用的行向量化数据与 scale。<sup>[\[5\]](#ref5)</sup>
 
-实际训练中的输入长度与专家负载会变化。执行器按实际输入维护 token 容量并复用缓存计划，计算中间数据按本 rank 接收量分配。Push 接收区容量不足时，运行时按约定协调扩容。使用相同配置、串行执行的 MoE 层可在首次调用前共享 workspace，各层仍保有自己的参数、梯度和待反向激活。接入时应核对输出、输入梯度、路由梯度、权重梯度及单步更新，再比较执行效率。<sup>[\[5\]](#ref5)</sup>
+实际训练中的输入长度与专家负载会变化。执行器按实际输入维护 token 容量并复用缓存计划，计算中间数据按本 rank 接收量分配。Push 接收区容量不足时，运行时按约定协调扩容。
+
+**多层模型接入时，对于配置、权重布局一致且串行执行的 MoE 层，需要在任意一层首次 forward 前显式调用 `MegaMoeExperts.share_execution_resources(...)`，让各层复用同一执行 workspace。** 否则各层分别持有执行资源，通信缓冲等 workspace 可能随层数增加而累积，影响整网显存收益。各层仍保有自己的参数、梯度和待反向激活；共享不适用于并发执行的层。调用方法见[资源共享与关闭](../mega_moe.md#资源共享与关闭)。
+
+接入时应核对输出、输入梯度、路由梯度、权重梯度及单步更新，再比较执行效率。<sup>[\[5\]](#ref5)</sup>
+
+例如，模型逐层替换完毕后、首次 forward 前（假设各层均为兼容的 MoE 层）：
+
+```python
+MegaMoeExperts.share_execution_resources(
+    layer.mlp.experts.executor for layer in model.layers
+)
+```
 
 ## 04 MegaGate与MegaMHC
 
@@ -160,9 +182,9 @@ HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行�
 
 1. <a name="ref1"></a>[HyperMulticore 系统架构](../architecture.md)、[Python 接口与稳定性](../../hyper_multicore/README.md)。
 2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)。
-3. <a name="ref3"></a>[通信与队列调度](../design/mega_moe_design.md#队列与通信进展)、[RATR 任务重排](../../hyper_multicore/scheduler/scheduler.py)、[通信 Worker 队列](../../hyper_multicore/modules/mega_moe/transport.py)。
+3. <a name="ref3"></a>[通信与队列调度](../design/mega_moe_design.md#队列与通信进展)、[RATR 任务重排](../../hyper_multicore/scheduler/scheduler.py)、[通信 Worker 队列](../../hyper_multicore/modules/mega_moe/transport.py)、[任务压缩与专家批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
 4. <a name="ref4"></a>[BF16 反向设计](../design/mega_moe_design.md#bf16-反向)、[FC2 前加权的反向计算](../mega_moe.md#fc2-前加权的反向计算)。
-5. <a name="ref5"></a>[训练接入与权重迁移](../../examples/README.md#moe只替换路由专家执行)、[双卡前反向示例](../../examples/mega_moe_minimal.py)、[MXFP8 权重约定](../mega_moe.md#mxfp8-权重约定)。
+5. <a name="ref5"></a>[训练接入与权重迁移](../../examples/README.md#moe只替换路由专家执行)、[双卡前反向示例](../../examples/mega_moe_minimal.py)、[MXFP8 权重约定](../mega_moe.md#mxfp8-权重约定)、[资源共享与关闭](../mega_moe.md#资源共享与关闭)。
 6. <a name="ref6"></a>[内部 Profiler 与外层 Trace 融合](../diagnostics.md#与外层-trace-融合)。
 7. <a name="ref7"></a>[MegaMoE 精度支持](../mega_moe.md#精度支持)、[SoC 构建目标](../build.md#soc-选择)、[CANN 芯片标识示例](https://gitcode.com/cann/cann-learning-hub/blob/master/tutorials/ascendc_operator_development/04_matmul_basic/04.04_chapter_test.ipynb)。
 8. <a name="ref8"></a>[MegaGate 路由语义与训练路径](../mega_gate.md)。
