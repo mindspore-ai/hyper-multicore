@@ -297,12 +297,12 @@ class TestMegaMoeExperts(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
     def test_expert_options_participate_in_rank_consensus(self) -> None:
-        """Reject a rank using different numerical options or shared scheduling endpoints."""
+        """Reject a rank using different numerical options or scheduling settings."""
         resources = mega_moe_module._MegaMoeExecutionResources.__new__(mega_moe_module._MegaMoeExecutionResources)
         resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EOI", architecture=2201)
         specification = {"local_num_tokens": 128, "auto_tokens": True, "expert_weight_layout": "EOI",
                          "activation_parameters": SwiGLUParameters(clamp_limit=0.5), "apply_probs_before_fc2": False,
-                         "shared_stage_endpoints": ("up", None)}
+                         "shared_stage_endpoints": ("up", None), "compute_split": 256}
 
         def capture(output: list, manifest: Any, *, peer_manifest: list, **_kwargs: Any) -> None:
             """Record the independently normalized peer manifest."""
@@ -316,7 +316,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         for field, value in (("activation_parameters", SwiGLUParameters(clamp_limit=7.0)),
                              ("activation_parameters", SwiGLUParameters(clamp_limit=0.5, clamp_after_silu=True)),
                              ("apply_probs_before_fc2", True),
-                             ("shared_stage_endpoints", ("up", "da"))):
+                             ("shared_stage_endpoints", ("up", "da")),
+                             ("compute_split", 512)):
             peer_manifest = []
             with patch.object(mega_moe_module.dist, "all_gather_object",
                               side_effect=partial(capture, peer_manifest=peer_manifest)):

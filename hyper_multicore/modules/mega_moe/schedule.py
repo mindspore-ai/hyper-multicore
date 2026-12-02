@@ -16,6 +16,7 @@ from .transport import TRANSPORT_TASKS, transport_queues
 
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
+TOKEN_WAVE = 'token_wave'
 _SHARED_EXPERT_STAGES = {
     'forward': frozenset(stage.value for stage in SharedForwardStage),
     'backward': frozenset(stage.value for stage in SharedBackwardStage),
@@ -38,6 +39,26 @@ def validate_schedule_options(options):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
     return options
+
+
+def resolve_compute_split(tuning, scheduler, precision):
+    """Resolve the row granularity before the execution configuration is shared."""
+    split = tuning.compute_split
+    if scheduler.policy != TOKEN_WAVE:
+        if split is not None:
+            raise ValueError('compute_split requires MegaMoE policy="token_wave"')
+        return None
+    if precision != 'mxfp8' or tuning.dispatch_mode != 'pull':
+        raise ValueError('token_wave requires MXFP8 Pull')
+    if scheduler.queue_ready_lookahead is not None or scheduler.lowering != 'auto':
+        raise ValueError('token_wave requires queue_ready_lookahead=None and lowering="auto"')
+    if (tuning.dispatch_split, tuning.combine_split) != (128, 128):
+        raise ValueError('token_wave requires dispatch_split=128 and combine_split=128')
+    if split is None:
+        return 256
+    if type(split) is not int or split not in (256, 512):
+        raise ValueError('token_wave compute_split must be 256 or 512')
+    return split
 
 
 def resolve_shared_stage_endpoints(
@@ -165,11 +186,14 @@ _POLICIES = {TWO_EXPERT_PIPELINE: _two_expert_pipeline, BUILDER_ORDER: _builder_
 
 def list_schedule_policies():
     """List the supported explicit scheduling policies."""
-    return tuple(_POLICIES)
+    return (*_POLICIES, TOKEN_WAVE)
 
 
 def describe_schedule_policy(name):
     """Describe the requested scheduling policy."""
+    if name == TOKEN_WAVE:
+        return {'name': name, 'precision': ['mxfp8'], 'phases': ['forward', 'backward'],
+                'queue_ready_lookahead': [None], 'transport_fifo': True, 'architecture': 'arch35'}
     if name not in _POLICIES:
         raise ValueError(f'Unknown MegaMoE schedule policy {name!r}; available: {list_schedule_policies()}')
     return {'name': name, 'precision': ['bf16', 'mxfp8'], 'phases': ['forward', 'backward'],
@@ -209,12 +233,16 @@ def configure_expert_queues(cfg, graph, spec, *, forward, shared_tasks=(), share
 
 
 def explain_schedule(cfg):
-    """Export static queues and actual dependencies without device reads or logging."""
+    """Export static execution queues and identify any device-scheduled math templates."""
     if cfg.queue_layout not in (EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT):
         return {'layout': 'implicit'}
     cubes = cfg.num_workers // 2
+    schedule = getattr(cfg, 'schedule_info', {})
+    token_wave = schedule.get('policy') == TOKEN_WAVE
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
+        if token_wave and (worker < cubes or (worker - cubes) % 2 == 0):
+            continue
         indices = cfg.cube_task_indices if worker < cubes else cfg.vector_task_indices
         tasks = [int(tid) for tid in indices[queue.begin:queue.end:queue.stride]]
         entry = {'kind': 'aic' if worker < cubes else 'aiv',
@@ -225,11 +253,18 @@ def explain_schedule(cfg):
             if split < len(tasks):
                 entry['candidate_tasks'] = tasks[split:]
         queues.append(entry)
-    ids = [tid for queue in queues for tid in queue['tasks']]
-    result = {'layout': 'explicit', 'schedule': getattr(cfg, 'schedule_info', {}), 'queues': queues,
-            'tasks': {tid: {'type': int(cfg.all_tasks[tid].task_type),
-                            'dependent_event': int(cfg.all_tasks[tid].dependent_event),
-                            'trigger_event': int(cfg.all_tasks[tid].trigger_event)} for tid in ids},
+    tasks = {}
+    for tid in (tid for queue in queues for tid in queue['tasks']):
+        task = cfg.all_tasks[tid]
+        entry = {'type': int(task.task_type), 'dependent_event': int(task.dependent_event),
+                 'trigger_event': int(task.trigger_event)}
+        if token_wave and task.task_type == TaskType.TASK_SHMEM_GET_MEM:
+            entry = {'type': int(task.task_type), 'completion': 'tile_rows'}
+        elif token_wave and task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+            entry.pop('dependent_event')
+            entry['readiness'] = 'last_gmm_tiles'
+        tasks[tid] = entry
+    result = {'layout': 'explicit', 'schedule': schedule, 'queues': queues, 'tasks': tasks,
             'event_triggers': list(cfg.all_event_num_triggers[:cfg.event_capacity])}
     result['plan_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     result['runtime_sha256'] = hashlib.sha256(serialize_runtime_config(cfg)).hexdigest()

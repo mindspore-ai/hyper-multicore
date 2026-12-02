@@ -125,9 +125,26 @@ trace 中查看独立的权重预取 kernel；训练的 dW 归并在融合反向
 | `on_trace_ready` | `None` | 每个窗口完成后调用 `callback(capture)` |
 | `detailed_task_names` | `False` | 改为包含 owner/task 的展示名，如 `Expert3_GMM1_task72`；不改变原始 ID |
 | `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
+| `granularity` | `"task"` | `"task"` 为逐 task 采集，`"wave"` 为支持路径的稀疏采集 |
 
 rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。降低
 `max_pending_calls` 可以减少待回读 buffer 的占用，但会更频繁地同步；它不能修复 dropped records。
+
+启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `granularity="wave"`。每个活跃 AIC 对每个
+wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。独立导出的时间线按 AIC、AIV0 和 AIV1
+分轨。AIV 在观察到 Tile 的最后一个
+FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
+稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
+在 `wave` 窗口中，这些调用正常计算，采集摘要 `unsupportedWaveCalls` 列出跳过的 kernel。
+使用与源码配套的原生制品时，Token Wave 的逐 task 记录保留专家模板 `task_id`，用 `tile_id` 和
+`m_block_in_tile` 区分实际 Cube 行块。
+
+```python
+with profiler.mega_kernel_profile(granularity="wave") as capture:
+    train_step()
+
+capture.export_chrome_trace(f"traces/rank{rank}.json")
+```
 
 ## 采集张量快照
 

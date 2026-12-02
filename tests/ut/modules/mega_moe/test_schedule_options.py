@@ -40,10 +40,37 @@ from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
 def test_only_implemented_policies_are_available():
     """Expose only the implemented scheduling policies."""
-    assert list_schedule_policies() == ('two_expert_pipeline', 'builder_order')
+    assert list_schedule_policies() == ('two_expert_pipeline', 'builder_order', 'token_wave')
     assert describe_schedule_policy('two_expert_pipeline')['transport_fifo']
     with pytest.raises(ValueError, match='Unknown'):
         validate_schedule_options(MegaMoeSchedulerOptions(policy='half16'))
+
+
+@pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])
+def test_token_wave_normalizes_compute_split(split, expected):
+    layer = MegaMoeExperts(
+        hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6, precision='mxfp8',
+        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', compute_split=split,
+                                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
+    )
+    try:
+        assert layer._resource_group.specification['compute_split'] == expected
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('tuning, match', [
+    (MegaMoeTuningOptions(compute_split=256), 'requires MegaMoE policy'),
+    (MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(policy='token_wave')), 'requires MXFP8 Pull'),
+    (MegaMoeTuningOptions(dispatch_mode='pull', compute_split=384,
+                          scheduler=MegaMoeSchedulerOptions(policy='token_wave')), '256 or 512'),
+    (MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+        policy='token_wave', queue_ready_lookahead=0)), 'queue_ready_lookahead=None'),
+])
+def test_token_wave_rejects_incompatible_tuning(tuning, match):
+    with pytest.raises(ValueError, match=match):
+        MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                       precision='mxfp8', tuning_options=tuning)
 
 
 def test_only_explicit_options_apply(monkeypatch):

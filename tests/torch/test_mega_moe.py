@@ -109,6 +109,24 @@ def test_mega_moe_mxfp8_shared_streamk(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert statuses == {"passed"}
 
 
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+@pytest.mark.parametrize("qp_count", [4, 1])
+def test_mega_moe_mxfp8_token_wave(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, qp_count: int) -> None:
+    """Compare wave and task traces across changing EP8 input lengths."""
+    monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "pull")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", str(qp_count))
+    monkeypatch.setenv("HYPER_MULTICORE_MX_GMM_TILE", "t6")
+    monkeypatch.setenv("HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE", "0")
+    result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_token_wave", 8,
+                                    "_test_mega_moe_pangu_mxfp8_bitwise.py")
+    statuses = {rank["status"] for rank in result["ranks"]}
+    if statuses == {"unsupported"}:
+        pytest.skip("MXFP8 token wave requires Ascend950")
+    assert statuses == {"passed"}
+
+
 def _prepare_torch_multicore_test_environment() -> None:
     """Activate multicore and require a payload built for the Torch framework."""
     prepare_multicore_test_environment()

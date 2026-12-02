@@ -202,8 +202,8 @@ class _MegaMoeExecutionResources:
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
             self.spec.schedule_policy, self.spec.lowering,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
-            self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens, self.spec.auto_tokens,
-            self.spec.device_route_capacity_factor,
+            self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
+            self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.device_route_capacity_factor,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -239,7 +239,7 @@ class _MegaMoeExecutionResources:
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints",
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
-                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts", "ready_depth", "schedule_policy", "lowering",
+                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts", "ready_depth", "schedule_policy", "lowering", "compute_split",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,

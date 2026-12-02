@@ -120,6 +120,7 @@ class MegaMoeSpec:
     shared_expert_add_order: str = "routed_first"
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
+    compute_split: int | None = None
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -337,4 +338,5 @@ def bind_mega_moe_spec(
         shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
+        compute_split=specification.get("compute_split"),
     )

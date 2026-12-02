@@ -49,7 +49,7 @@ from .spec import (
 )
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
-from .schedule import resolve_shared_stage_endpoints, validate_schedule_options
+from .schedule import resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
 
 
 
@@ -217,6 +217,9 @@ class MegaMoeExperts(MulticoreModule):
         numerics, tuning, scheduler, activation_parameters = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options,
         )
+        compute_split = resolve_compute_split(tuning, scheduler, precision)
+        if compute_split is not None and shared_intermediate_size is not None:
+            raise ValueError('token_wave requires routed-only execution')
         if shared_intermediate_size is not None:
             if precision != "mxfp8":
                 raise ValueError("The shared expert requires MXFP8 precision")
@@ -238,6 +241,8 @@ class MegaMoeExperts(MulticoreModule):
         recompute = MegaMoeRecomputeOptions() if recompute_options is None else recompute_options
         if not isinstance(recompute, MegaMoeRecomputeOptions):
             raise TypeError('recompute_options must be MegaMoeRecomputeOptions or None')
+        if compute_split is not None and (numerics.apply_probs_before_fc2 or recompute.permute or recompute.activation):
+            raise ValueError('token_wave requires post-FC2 probability weighting and no selective recomputation')
         if precision != 'mxfp8' and any((recompute.permute, recompute.activation, recompute.shared_activation)):
             raise ValueError('Selective MegaMoE recomputation requires MXFP8')
         if recompute.shared_activation and shared_intermediate_size is None:
@@ -263,6 +268,7 @@ class MegaMoeExperts(MulticoreModule):
             "capacity_growth_factor": tuning.capacity_growth_factor,
             "dispatch_split": tuning.dispatch_split,
             "combine_split": tuning.combine_split,
+            "compute_split": compute_split,
             "precision": precision,
             **placement_options,
             "transport_engine": requested_transport(),
