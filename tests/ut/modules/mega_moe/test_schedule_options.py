@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
-from hyper_multicore import MegaMoeExperts
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
@@ -72,6 +72,18 @@ def test_token_wave_rejects_incompatible_tuning(tuning, match):
     with pytest.raises(ValueError, match=match):
         MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
                        precision='mxfp8', tuning_options=tuning)
+
+
+@pytest.mark.parametrize('options', [
+    {'numerics_options': MegaMoeNumericsOptions(apply_probs_before_fc2=True)},
+    {'recompute_options': MegaMoeRecomputeOptions(permute=True)},
+    {'recompute_options': MegaMoeRecomputeOptions(activation=True)},
+])
+def test_token_wave_rejects_unimplemented_mxfp8_execution_combinations(options):
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
+    with pytest.raises(ValueError, match='token_wave requires post-FC2'):
+        MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                       precision='mxfp8', tuning_options=tuning, **options)
 
 
 def test_only_explicit_options_apply(monkeypatch):

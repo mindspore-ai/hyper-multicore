@@ -47,8 +47,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     WaitForDeviceReady(handshake);
     CycleTraceRecorder recorder;
     const auto mode = getDiagnosticMode(runtimeConfigPtr);
-    const bool sparse = mode == DiagnosticMode::WAVE_PROFILE;
-    if (mode == DiagnosticMode::PROFILE || sparse) {
+    const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
+    if (mode == DeviceDiagnosticMode::CYCLE_PROFILE || sparse) {
       recorder.Init(worker_id_, input_list[DIAGNOSTIC_IDX], getAicProfileRecordCapacity(runtimeConfigPtr),
                     getAivProfileRecordCapacity(runtimeConfigPtr), getCubeWorkerCapacity(runtimeConfigPtr), sparse);
       trace_ = &recorder;

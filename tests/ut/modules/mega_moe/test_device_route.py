@@ -99,11 +99,17 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
         route.prepare_topk_route(tensor, object(), object(), spec, None, workspace, select_placement=placement)
 
 
-@pytest.mark.parametrize('growth', [False, True])
-@pytest.mark.parametrize('fail', [False, True])
-def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth):
-    """Order steady permutation before metadata and validate before collective growth."""
-    spec = replace(specification(), device_route_capacity_factor=1.0)
+@pytest.mark.parametrize('fail,growth,feature', [
+    (False, False, None), (False, True, None), (True, False, None), (True, True, None),
+    (False, False, 'wave'), (False, True, 'wave'), (False, False, 'shared'), (False, False, 'invalid_shared'),
+])
+def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth, feature):
+    """Overlap steady permutation with count exchange and order scratch with metadata."""
+    wave = feature == 'wave'
+    invalid_shared = feature == 'invalid_shared'
+    shared = feature in ('shared', 'invalid_shared')
+    spec = replace(specification(), device_route_capacity_factor=1.0,
+                   shared_intermediate_size=64 if shared else None)
     events = []
     work = Mock()
     work.wait.side_effect = lambda: events.append('gather_wait')
@@ -121,6 +127,19 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
               'combine_target_off', 'combine_size', 'group_list')
     views = [getattr(metadata.for_kernel(unit), name) for unit in (1, spec.hidden_size) for name in fields]
     prepared = object()
+    launch_scratch = Mock() if wave else None
+    shared_buffers = object() if feature == 'shared' else None
+
+    def _prepare_local(tokens):
+        assert tokens == 128
+        if wave:
+            assert not events
+            return 256, None
+        assert events == ['gather_wait', 'metadata']
+        events.append('shared')
+        return 0, shared_buffers
+
+    prepare_local = Mock(side_effect=_prepare_local) if wave or shared_buffers is not None else None
     def _prepare(*args):
         assert args == (128, 128, tensor)
         events.append('prepare')
@@ -128,11 +147,12 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
     def _permute(*_):
         events.append('permute')
         return tensor, tensor
-    def _bind(*_):
+    def _bind(*_, **options):
+        assert options == ({'scratch_bytes': 256} if wave else {})
         events.append('metadata')
         if fail:
             raise RuntimeError('native launch failed')
-        return views
+        return [*views, launch_scratch] if wave else views
     def _prepare_workspace(*_):
         events.append('workspace')
     with (patch.object(route.torch.npu, 'current_stream', return_value=caller),
@@ -151,17 +171,33 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
                 _prepare_bounded_route(
                     tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
                 )
+        elif invalid_shared:
+            with pytest.raises(RuntimeError, match='rejected local expert preparation'):
+                _prepare_bounded_route(
+                    tensor, tensor, tensor, spec, None, workspace, route._SHARED_TILING_ERROR_MASK,
+                    _prepare_workspace, _prepare,
+                )
         else:
             result = _prepare_bounded_route(
                 tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
+                prepare_local=prepare_local,
             )
             assert result.forward_preparation is prepared
+            assert result.launch_scratch is launch_scratch
+            assert result.local_preparation is shared_buffers
             assert result.metadata.expert_capacity == 128
             torch.testing.assert_close(result.metadata.group_list, torch.tensor([4, 6]))
-    if growth:
+            if wave:
+                prepare_local.assert_called_once_with(128)
+                launch_scratch.record_stream.assert_called_once_with(caller)
+    if growth or shared:
         expected = ['gather_wait', 'metadata']
-        if not fail:
-            expected.extend(['validate', 'workspace', 'permute', 'prepare'])
+        if (growth and not fail) or invalid_shared:
+            expected.append('validate')
+        if shared_buffers is not None:
+            expected.append('shared')
+        if not fail and not invalid_shared:
+            expected.extend(['workspace', 'permute', 'prepare'])
         expected.append('join')
     else:
         expected = ['workspace', 'permute', 'gather_wait', 'metadata']
