@@ -387,3 +387,83 @@ def test_repeated_metadata_launches():
                                               capacity, tokens, topk)
             torch.npu.synchronize()
             assert value[0].device == device
+
+
+def test_mxfp8_selective_recompute():
+    """EP2 replay parity with zero scores, cold groups, pending contexts and fresh axes."""
+    from hyper_multicore import MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+    from tests.torch._test_mega_moe_pangu_mxfp8_bitwise import _weight_root, _quantize
+
+    local_rank = int(os.environ['LOCAL_RANK'])
+    torch.npu.set_device(local_rank)
+    if query_npu_arch(local_rank) != 3510:
+        raise RuntimeError('MXFP8 selective replay requires Ascend950')
+    dist.init_process_group('hccl')
+    start_shmem_lifetime()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    device = torch.device('npu', local_rank)
+    torch.manual_seed(61202 + rank)
+    h, width, local, topk = 512, 128, 4, 2
+    roots = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                  for shape in ((local, h, 2 * width), (local, width, h)))
+    shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                   for shape in ((2 * width, h), (h, width)))
+    physical = [_quantize(root.detach().to(torch.bfloat16)) for root in (*roots, *shared)]
+
+    def axes():
+        for root, data in zip((*roots, *shared), physical):
+            root.row_data, root.row_scale, root.col_data, root.col_scale = (value.clone() for value in data)
+
+    fixtures = []
+    for tokens, cold in ((128, False), (193, True)):
+        hidden = torch.randn(tokens, h, dtype=torch.bfloat16, device=device) * 0.1
+        ids = _balanced_ids(tokens, topk, world, local * world, rank * 13)
+        if cold:
+            ids = (ids // local) * local + ids % topk
+        counts = torch.bincount(ids.flatten(), minlength=local * world).to(device=device, dtype=torch.int32)
+        probs = torch.rand(tokens, topk, device=device)
+        probs[::3, 0] = 0
+        fixtures.append((hidden, ids.to(device=device, dtype=torch.int32), probs,
+                         torch.randn_like(hidden) * 0.01, counts))
+
+    def invoke(module, fixture):
+        hidden, ids, probs, dy, counts = fixture
+        hidden, probs = hidden.detach().clone().requires_grad_(), probs.detach().clone().requires_grad_()
+        axes()
+        output = module(hidden, ids, probs, tokens_per_expert=counts,
+                        expert_weights=roots, shared_expert_weights=shared)
+        return output, hidden, probs, dy
+
+    def gradients(invocation):
+        output, hidden, probs, dy = invocation
+        axes()
+        return (output.detach(), *torch.autograd.grad(output, (hidden, probs, *roots, *shared), dy))
+
+    reports = []
+    try:
+        for mode in ('pull', 'push'):
+            for weighted in (False, True):
+                options = dict(hidden_size=h, intermediate_size=width, num_experts=local * world, top_k=topk,
+                               precision='mxfp8', ep_group=dist.group.WORLD, shared_intermediate_size=width,
+                               numerics_options=MegaMoeNumericsOptions(
+                                   apply_probs_before_fc2=weighted, partial_weight_grad_dtype='float32'),
+                               tuning_options=MegaMoeTuningOptions(dispatch_mode=mode))
+                baseline = MegaMoeExperts(**options)
+                candidate = MegaMoeExperts(**options, recompute_options=MegaMoeRecomputeOptions(
+                    permute=True, activation=True, shared_full=True))
+                try:
+                    expected = [gradients(invoke(baseline, fixture)) for fixture in fixtures]
+                    pending = [invoke(candidate, fixture) for fixture in fixtures]
+                    for index in (1, 0):
+                        actual = gradients(pending[index])
+                        for found, want in zip(actual, expected[index]):
+                            torch.testing.assert_close(found, want, rtol=3e-5, atol=1e-5)
+                            if found.numel():
+                                assert bool(found.isfinite().all().item())
+                    reports.append({'mode': mode, 'before_fc2': weighted, 'pending_replay': True, 'passed': True})
+                finally:
+                    candidate.close()
+                    baseline.close()
+        write_evidence({'rank': rank, 'mxfp8_selective_recompute': reports})
+    finally:
+        dist.destroy_process_group()

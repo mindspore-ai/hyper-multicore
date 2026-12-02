@@ -1,0 +1,88 @@
+--- a/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
++++ b/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
+@@ -186,6 +186,7 @@
+     GlobalTensor<uint8_t> mxScaleGm2_;
+ 
+     // base varible
++    bool writeRowOutput_ = true;
+     int64_t logicalBlockIndex_ = -1;
+     int64_t blockIdx_ = 0;
+     // 当前
+@@ -1838,7 +1839,9 @@
+         static_cast<uint32_t>(0)};
+ 
+     LocalTensor<uint8_t> y1Local = outQueue1.template DeQue<uint8_t>();
+-    DataCopyPad(yGm1_[YOffset], y1Local, yCopyOutParams);
++    if (writeRowOutput_) {
++        DataCopyPad(yGm1_[YOffset], y1Local, yCopyOutParams);
++    }
+     outQueue1.FreeTensor(y1Local);
+ 
+     LocalTensor<uint8_t> y2Local = outQueue2.template DeQue<uint8_t>();
+@@ -1846,7 +1849,9 @@
+     outQueue2.FreeTensor(y2Local);
+ 
+     LocalTensor<uint8_t> mxScale1Local = mxScaleQueue1.template DeQue<uint8_t>();
+-    DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++    if (writeRowOutput_) {
++        DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++    }
+     mxScaleQueue1.FreeTensor(mxScale1Local);
+ 
+     LocalTensor<uint8_t> mxScale2Local = mxScaleQueue2.template DeQue<uint8_t>();
+@@ -1865,8 +1870,11 @@
+     InitParams();
+ 
+     xGm1_.SetGlobalBuffer((__gm__ xDtype*)(x));
+-    yGm1_.SetGlobalBuffer((__gm__ uint8_t*)(y1));
+-    mxScaleGm1_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale1));
++    writeRowOutput_ = y1 != nullptr;
++    if (writeRowOutput_) {
++        yGm1_.SetGlobalBuffer((__gm__ uint8_t*)(y1));
++        mxScaleGm1_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale1));
++    }
+     yGm2_.SetGlobalBuffer((__gm__ uint8_t*)(y2));
+     mxScaleGm2_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale2));
+ 
+--- a/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
++++ b/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
+@@ -287,6 +287,7 @@
+     GlobalTensor<xDtype> yOriginGm_;
+ 
+     // base variables
++    bool writeRowOutput_ = true;
+     int64_t logicalBlockIndex_ = -1;
+     int64_t blockIdx_ = 0;
+     bool packed384_ = false;
+@@ -366,8 +367,11 @@
+         groupIndexGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+     }
+     xGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+-    yGm1_.SetGlobalBuffer((__gm__ uint8_t*)(y1));
+-    mxScaleGm1_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale1));
++    writeRowOutput_ = y1 != nullptr;
++    if (writeRowOutput_) {
++        yGm1_.SetGlobalBuffer((__gm__ uint8_t*)(y1));
++        mxScaleGm1_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale1));
++    }
+     if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {
+         yGm2_.SetGlobalBuffer((__gm__ uint8_t*)(y2));
+         mxScaleGm2_.SetGlobalBuffer((__gm__ uint8_t*)(mxScale2));
+@@ -1555,11 +1559,15 @@
+     }
+ 
+     LocalTensor<uint8_t> y1Local = outQueue1_.template DeQue<uint8_t>();
+-    DataCopyPad(yGm1_[yOffset], y1Local, yCopyOutParams);
++    if (writeRowOutput_) {
++        DataCopyPad(yGm1_[yOffset], y1Local, yCopyOutParams);
++    }
+     outQueue1_.FreeTensor(y1Local);
+ 
+     LocalTensor<uint8_t> mxScale1Local = mxScaleQueue1_.template DeQue<uint8_t>();
+-    DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++    if (writeRowOutput_) {
++        DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++    }
+     mxScaleQueue1_.FreeTensor(mxScale1Local);
+ 
+     if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {

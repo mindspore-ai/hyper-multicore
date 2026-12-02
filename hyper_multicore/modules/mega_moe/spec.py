@@ -30,6 +30,7 @@ from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .numerics import SiTUGLUParameters, SwiGLUParameters
+from .recompute import MegaMoeRecomputeOptions
 
 
 _COMMUNICATION_SPLIT = 128
@@ -49,6 +50,7 @@ class SharedBackwardStage(str, Enum):
     """Stage names used by the backward shared graph and scheduler options."""
 
     QUANT_DY = 'quant_dy'
+    RESTORE_ACTIVATION = 'restore_activation'
     DW2 = 'dw2'
     DA = 'da'
     SWIGLU_GRAD_QUANT = 'swiglu_grad_quant'
@@ -66,7 +68,7 @@ def expert_event_layout(
     """Return the capacity and the shared event cursor for either direction."""
     if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
         raise ValueError("num_experts must be positive and divisible by ep_size")
-    compute_stages = 6 if precision == 'mxfp8' else 3
+    compute_stages = 7 if precision == 'mxfp8' else 3
     # Route and compute events, followed by termination and separate ready/completion atomic writes.
     routed_slots = num_experts + compute_stages * (num_experts // ep_size) + 4 + 2 * ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
@@ -117,6 +119,7 @@ class MegaMoeSpec:
     shared_intermediate_size: int | None = None
     shared_expert_add_order: str = "routed_first"
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
+    recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -333,4 +336,5 @@ def bind_mega_moe_spec(
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
+        recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
     )
