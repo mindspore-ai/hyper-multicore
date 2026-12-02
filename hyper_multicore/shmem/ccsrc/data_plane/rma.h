@@ -163,6 +163,9 @@ __aicore__ inline void get_pipelined(GM_ADDR destination, GM_ADDR source, int64_
   }
   AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
   AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+  // Completion is consumed by scalar credit and signal operations.
+  AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+  AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
 /**
