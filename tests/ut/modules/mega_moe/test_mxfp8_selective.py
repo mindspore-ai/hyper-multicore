@@ -1,0 +1,262 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Weighted MX task ABI and selective replay dependency checks (no device execution)."""
+from dataclasses import replace
+from itertools import product
+from pathlib import Path
+import struct
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
+from hyper_multicore.modules.mega_moe.route import RouteMetadata
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
+from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.tasks.quantization_mxfp8 import MxQuantDescriptor, MX_SWIGLU_TASK
+from tests.common.native_sources import native_source
+
+
+def _spec(**kwargs):
+    return MegaMoeSpec(128, 512, 128, 8, 2, None, 512, 2, None, 0, 4,
+                       precision='mxfp8', architecture=3510, dispatch_mode='pull', **kwargs)
+
+
+def test_selective_options_validate_before_resource_allocation():
+    with pytest.raises(TypeError):
+        MegaMoeRecomputeOptions(activation=1)
+    with pytest.raises(ValueError, match='requires MXFP8'):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
+                       recompute_options=MegaMoeRecomputeOptions(activation=True))
+    with pytest.raises(ValueError, match='requires a fused shared'):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
+                       recompute_options=MegaMoeRecomputeOptions(shared_full=True))
+    assert MegaMoeRecomputeOptions(shared_full=True).shared_activation
+
+
+@pytest.mark.parametrize('weighted,recompute,mode', product((False, True), (False, True), ('push', 'pull')))
+def test_backward_restore_precedes_dw2_with_original_probability_completion(weighted, recompute, mode):
+    spec = replace(_spec(apply_probs_before_fc2=weighted), dispatch_mode=mode,
+                   recompute=MegaMoeRecomputeOptions(activation=recompute))
+    graph = build_mxfp8_runtime(spec, forward=False)
+    assert bool(serialize_runtime_config(graph.config))
+    names = [node.name for node in graph.graph.topological_sort()]
+    assert ('restore_activation' in names) == recompute
+    if recompute:
+        assert names.index('quant_dy') < names.index('restore_activation') < names.index('dw2')
+    for record in struct.iter_unpack('<IHH10I2Q', graph.quant_descriptors):
+        assert record[1] == 3
+        kind, packed_ports, stride = record[9], record[-2], record[-1]
+        if weighted and kind != 143:
+            assert packed_ports == 33 | (34 << 32)
+            assert stride == spec.ep_size * spec.routed_slots
+        else:
+            assert packed_ports == stride == 0
+    assert graph.buffer_count == 33 + 2 * weighted
+    if recompute:
+        restored = graph.graph.get_op('restore_activation')
+        assert [operand.param_position for operand in restored.outputs] == [5, 24]
+    for task in graph.config.all_tasks[:graph.config.task_num]:
+        assert max(task.num_inputs, task.num_outputs) <= 4
+
+
+@pytest.mark.parametrize('weighted,mode', product((False, True), ('push', 'pull')))
+def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode):
+    spec = replace(_spec(apply_probs_before_fc2=weighted), dispatch_mode=mode)
+    runtime = build_input_recompute_runtime(spec)
+    cfg = runtime.config
+    assert bool(serialize_runtime_config(cfg))
+    assert not cfg.task_index_num[0]
+    assert {task.task_type for task in cfg.all_tasks[:cfg.task_num]} <= {105, 141, 143}
+    assert [op.name for op in runtime.graph.topological_sort()] == ['dispatch', 'quant_x']
+    assert [operand.param_position for operand in runtime.graph.get_op('quant_x').outputs] == [18, 19]
+    for task in cfg.all_tasks[:cfg.task_num]:
+        if task.task_type == 143:
+            assert task.num_outputs == 2
+            assert [task.outputs[i].input_position for i in range(2)] == [18, 19]
+    completion = cfg.all_tasks[cfg.task_num].dependent_event
+    assert cfg.all_event_num_triggers[completion] == 2 * spec.num_cube_cores * spec.local_experts
+    queues = cfg.worker_queues[spec.num_cube_cores:]
+    for worker, queue in enumerate(queues):
+        tasks = [cfg.all_tasks[i] for i in cfg.vector_task_indices[queue.begin:queue.end]]
+        assert not (worker % 2 and any(t.task_type == 143 for t in tasks))
+        for index, task in enumerate(tasks):
+            if task.task_type == TaskType.TASK_TERMINATE:
+                assert index == len(tasks) - 1
+
+
+def test_weighted_quant_descriptor_agrees_with_native_reader(tmp_path):
+    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_quant_descriptor.h'), tmp_path)
+    descriptor = MxQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK,
+                                   probability_position=27, origin_position=28, probability_stride=1024)
+    (tmp_path / 'record.bin').write_bytes(descriptor.serialize())
+    (tmp_path / 'reader.cpp').write_text('''
+#include "mx_quant_descriptor.h"
+#include <fstream>
+int main(int argc, char** argv) {
+  MulticoreMx::MxQuantDescriptor r{};
+  std::ifstream(argv[1], std::ios::binary).read(reinterpret_cast<char*>(&r), sizeof(r));
+  if (!MulticoreMx::IsMxQuantDescriptorValid(r) || r.probability_position != 27 ||
+      r.origin_position != 28 || r.probability_stride != 1024) return 1;
+  r.version = 2;
+  return MulticoreMx::IsMxQuantDescriptorValid(r) ? 2 : 0;
+}
+''')
+    binary = tmp_path / 'reader'
+    subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(tmp_path / 'reader.cpp'),
+                    '-o', str(binary)], check=True)
+    subprocess.run([str(binary), str(tmp_path / 'record.bin')], check=True)
+
+
+@pytest.mark.parametrize('permute,activation', product((False, True), repeat=2))
+def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, activation, monkeypatch):
+    """Inspect actual invocation state without treating a mocked kernel as numeric evidence."""
+
+    spec = replace(_spec(recompute=MegaMoeRecomputeOptions(permute=permute, activation=activation)),
+                   local_num_tokens=2)
+    hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
+    routed = hidden.repeat_interleave(spec.top_k, dim=0)
+    workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
+                                prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
+    offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
+    sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
+    route_metadata = RouteMetadata(offsets, offsets, sizes, offsets, offsets, sizes,
+                                   torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
+    route = SimpleNamespace(metadata=route_metadata, routed_tokens=routed,
+                            unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None)
+    weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
+    adapter = execution.MXFP8Execution(resources)
+    monkeypatch.setattr(adapter, '_launch', Mock())
+    monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute', lambda *a, **k: hidden.clone())
+    state = adapter.forward(hidden, route, torch.full((2, 2), .5), weight, weight, True)
+    x, x_scale, act, act_scale, up = state.saved_tensors[:5]
+    if permute:
+        assert x.data_ptr() == hidden.data_ptr() and not x_scale.numel()
+    else:
+        assert x.dtype == torch.float8_e4m3fn and x_scale.numel()
+    assert bool(act.numel()) == (not activation)
+    assert bool(act_scale.numel()) == (not activation)
+    assert up.shape == (128, 2 * spec.intermediate_size)
+
+
+def test_input_recompute_preserves_shared_workspace_generation_offset():
+    """Persistent ready generations start after the complete workspace counter region."""
+    spec = replace(_spec(), num_experts=224, shared_intermediate_size=128)
+    capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size)
+    plain_capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'mxfp8', None)
+    assert capacity != plain_capacity
+    runtime = build_input_recompute_runtime(spec)
+    assert runtime.config.event_capacity == capacity
+    assert not runtime.shared_buffer_names
+
+
+def test_mismatched_recompute_is_rejected_before_ep_kernel_submission(monkeypatch):
+    """Different replay launch counts must converge as a configuration error, not hang."""
+
+    resource = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resource.spec = _spec()
+
+    def _gather(outputs, manifest, **_kwargs):
+        outputs[0] = manifest
+        local = manifest[-1][0]
+        other = (*local[:-1], MegaMoeRecomputeOptions(permute=True))
+        outputs[1] = (*manifest[:-1], (other,))
+
+    monkeypatch.setattr(resources_module.dist, 'all_gather_object', _gather)
+    with pytest.raises(ValueError, match='differ across EP ranks'):
+        resource._validate_distributed_configuration(({'recompute': MegaMoeRecomputeOptions()},))
+
+
+def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
+    """Constructor choices must reach the physical plan, not stop at frontend metadata."""
+
+    options = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=True)
+    layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
+                           precision='mxfp8', shared_intermediate_size=128, recompute_options=options)
+    try:
+        monkeypatch.setattr(spec_module.torch, 'device', lambda _: SimpleNamespace(type='npu', index=0))
+        monkeypatch.setattr(spec_module, 'get_device_core_spec', lambda _: SimpleNamespace(num_cube_cores=32))
+        monkeypatch.setattr(spec_module, 'query_npu_arch', lambda _: 3510)
+        monkeypatch.setattr(spec_module.dist, 'is_initialized', lambda: False)
+        bound = spec_module.bind_mega_moe_spec(layer._resource_group.specification,
+                                              SimpleNamespace(device='npu:0', dtype=torch.bfloat16))
+        assert bound.recompute is options
+    finally:
+        layer.close()
+
+
+def test_input_replay_binds_only_column_storage(monkeypatch):
+
+    spec = _spec()
+    hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
+    runtime = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=torch.empty(0), quant=torch.empty(0))
+    workspace = SimpleNamespace(source_buffer=torch.empty((4, spec.hidden_size), dtype=torch.bfloat16),
+                                prepare_event_counters=Mock(return_value=torch.empty(1)))
+    adapter = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
+    launch = Mock()
+    monkeypatch.setattr(adapter, '_launch', launch)
+    monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_from_mapping_out', Mock())
+    monkeypatch.setattr(execution, '_row_buffers', Mock(side_effect=AssertionError('unused row allocation')))
+    columns, scale = execution._column_buffers(4, spec.hidden_size, spec.local_experts, hidden.device)
+    route = (torch.empty(1),) * 3
+    adapter._restore_input(hidden, torch.ones((2, 2)), torch.arange(4), torch.tensor([4]),
+                           4, columns, scale, route, SimpleNamespace(spec=spec, input_recompute=runtime))
+    buffers = launch.call_args.args[0]
+    assert buffers[16].numel() == buffers[17].numel() == 0
+    assert buffers[18] is columns and buffers[19] is scale
+
+
+@pytest.mark.parametrize('shared', (False, True))
+def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch):
+
+    spec = replace(_spec(), shared_intermediate_size=128 if shared else None,
+                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared))
+    hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
+    empty = torch.empty(0)
+    saved = (hidden, empty, empty, empty, torch.zeros((4, 2 * spec.intermediate_size)), empty,
+             torch.ones((2, 2)), torch.arange(4), *(torch.empty(0) for _ in range(7)))
+    if shared:
+        saved += (empty, hidden, empty, empty, empty, empty)
+    workspace = SimpleNamespace(claim=Mock(), release=Mock())
+    adapter = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
+    seen = []
+    monkeypatch.setattr(adapter, '_restore_input', lambda *args: seen.append('input_replay'))
+    def _shared_replay(*_args):
+        seen.append('shared_fc1_replay')
+        return empty, empty, empty
+    monkeypatch.setattr(execution, '_replay_shared_up', _shared_replay)
+    class StopAfterReplay(Exception):
+        pass
+    def _allocate_gradients(*_args):
+        seen.append('_allocate_gradients')
+        raise StopAfterReplay
+    monkeypatch.setattr(execution, '_quantized_buffers', _allocate_gradients)
+    meta = SimpleNamespace(plan=SimpleNamespace(spec=spec))
+    with pytest.raises(StopAfterReplay):
+        adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
+    assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
+    workspace.claim.assert_called_once()
+    workspace.release.assert_called_once()

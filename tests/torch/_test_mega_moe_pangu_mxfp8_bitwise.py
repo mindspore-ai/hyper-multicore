@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 
@@ -136,20 +136,47 @@ def _native_shared(x, dy, shared, grad_dtype, *, include_no_grad=False):
     return result
 
 
-def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *, include_no_grad=False):
+def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
+                   include_no_grad=False, apply_probs_before_fc2=False):
     # EP1 still exercises PanGu's token permutation and probability-weighted combine.
     group = counts.cumsum(0)
     w1, w2 = map(_weight_data, weights)
     dispatched, order = torch_npu.npu_moe_token_permute(x, ids)
     input_mx = _quantize(dispatched, group)
     up = _matmul(input_mx, w1, "NN", group=group)
-    activation = _swiglu(up, group)
+    probability, origin = None, None
+    if apply_probs_before_fc2:
+        probability = torch.empty(probs.numel(), dtype=probs.dtype, device=x.device)
+        probability.scatter_(0, order.long(), probs.reshape(-1))
+        result = torch.ops.cann_ops_nn.swiglu_group_quant_with_dual_axis(
+            up, weight=probability, group_index=group, dst_type=292,
+            quant_mode=1, clamp_limit=-1.0, output_origin=True,
+        )
+        activation, origin = _packed(result), result[4]
+    else:
+        activation = _swiglu(up, group)
     down = _matmul(activation, w2, "NN", group=group)
-    output = torch_npu.npu_moe_token_unpermute(down, order, probs, False, x.shape)
-    dy_tokens, dp = torch_npu.npu_moe_token_unpermute_grad(down, dy, order, probs, False, x.shape)
+    if apply_probs_before_fc2:
+        from hyper_multicore.torch import ops as utilities
+        output = utilities.moe_token_permute_grad(down, order, x.shape[0], probs.shape[1])
+        dy_tokens = torch.empty_like(dispatched)
+        scratch_probability = torch.empty_like(probability)
+        utilities.moe_token_permute_from_mapping_out(dy, order, probs, dy_tokens, scratch_probability)
+        dp = None
+    else:
+        output = torch_npu.npu_moe_token_unpermute(down, order, probs, False, x.shape)
+        dy_tokens, dp = torch_npu.npu_moe_token_unpermute_grad(down, dy, order, probs, False, x.shape)
     dy_mx = _quantize(dy_tokens, group)
     da = _matmul(dy_mx, w2, "NT", group=group)
-    du = _swiglu_grad(up, da, group)
+    if apply_probs_before_fc2:
+        result = torch.ops.cann_ops_nn.swiglu_backward_group_quant_with_dual_axis(
+            da, up, weight=probability, y_origin=origin, group_index=group,
+            clamp_limit=-1.0, quant_mode=1, dst_type=36,
+        )
+        du = _packed(result)
+        dp = result[4].index_select(0, order.long()).reshape_as(probs)
+    else:
+        du = _swiglu_grad(up, da, group)
     dx_tokens = _matmul(du, w1, "NT", group=group)
     result = {
         "output": output,
@@ -228,6 +255,8 @@ def _run(args):
     x = sample((tokens, hidden), 0.25)
     dy = sample((tokens, hidden), 0.125)
     probs = torch.randn((tokens, top_k), generator=rng).softmax(-1).to(device)
+    if args.apply_probs_before_fc2:
+        probs[::3, 0] = 0
     ids = (torch.arange(tokens)[:, None] + torch.arange(top_k)) % experts
     counts = torch.bincount(ids.flatten(), minlength=experts).to(device)
     ids = ids.to(device=device, dtype=torch.int32)
@@ -240,7 +269,10 @@ def _run(args):
     for name in _SHARED_NAMES:
         native_shared[name] = native_shared[name].float()
     if not streamk_case:
-        routed_native = _native_routed(x, ids, probs, dy, counts, routed_roots, grad_dtype, include_no_grad=swiglu_case)
+        routed_native = _native_routed(
+            x, ids, probs, dy, counts, routed_roots, grad_dtype, include_no_grad=swiglu_case,
+            apply_probs_before_fc2=args.apply_probs_before_fc2,
+        )
         native = _combine_paths(routed_native, native_shared)
     priority = {
         "tail": None,
@@ -251,7 +283,14 @@ def _run(args):
     options = dict(
         hidden_size=hidden, intermediate_size=width, num_experts=experts, top_k=top_k,
         precision="mxfp8",
-        numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype=args.partial_weight_grad_dtype),
+        numerics_options=MegaMoeNumericsOptions(
+            partial_weight_grad_dtype=args.partial_weight_grad_dtype,
+            apply_probs_before_fc2=args.apply_probs_before_fc2,
+        ),
+        recompute_options=MegaMoeRecomputeOptions(
+            permute=args.recompute_permute, activation=args.recompute_activation,
+            shared_full=args.recompute_shared_full,
+        ),
     )
     transport = dict(dispatch_mode="pull", dispatch_split=4096, combine_split=4096)
     if args.case != "pangu":
@@ -278,11 +317,24 @@ def _run(args):
     }
     verdict = "megamoe_fused_shared_vs_native" if args.case == "pangu" else "megamoe_fused_shared_vs_split"
     results = comparisons[verdict]
+    numerical_passed = all(item["bitwise"] for item in results)
+    if args.allow_fp32_reduction_roundoff:
+        actual, expected = pairs[verdict]
+        for name, reference in expected.items():
+            value = actual[name]
+            tolerance = 3e-5 if value.dtype == torch.float32 else 0
+            torch.testing.assert_close(value, reference, rtol=tolerance,
+                                       atol=1e-5 if tolerance else 0, msg=name)
+        numerical_passed = True
 
     report = {
         "device": device_name, "seed": 5587, "ep": 1, "tokens": tokens,
         "hidden": hidden, "intermediate": width, "experts": experts, "top_k": top_k,
         "partial_weight_grad_dtype": args.partial_weight_grad_dtype, "schedule": args.schedule,
+        "before_fc2": args.apply_probs_before_fc2, "permute_recompute": args.recompute_permute,
+        "activation_recompute": args.recompute_activation, "shared_full_recompute": args.recompute_shared_full,
+        "numerical_passed": numerical_passed,
+        "fp32_reduction_tolerance": [3e-5, 1e-5] if args.allow_fp32_reduction_roundoff else [0, 0],
         "bitwise": all(item["bitwise"] for item in results),
         "tensors": results,
     }
@@ -295,7 +347,7 @@ def _run(args):
     print(encoded, flush=True)
     if args.output is not None:
         args.output.write_text(encoded + "\n", encoding="utf-8")
-    return 0 if report["bitwise"] else 1
+    return 0 if report["numerical_passed"] else 1
 
 
 def _streamk_routes(tokens, rank, device):
@@ -397,9 +449,36 @@ def test_mxfp8_shared_streamk():
         dist.destroy_process_group()
 
 
+def test_mxfp8_selective_oracle():
+    """Compare pre-FC2 and selective replay with independent CANN operation composition."""
+    from types import SimpleNamespace
+    from tests.common.multicore._mega_moe_utils import write_evidence
+    reports = []
+    for weighted, permute, activation, shared in (
+        (False, False, False, False), (True, False, False, False),
+        (False, True, True, True), (True, True, True, True),
+    ):
+        args = SimpleNamespace(case="pangu", device=0, tokens=128, partial_weight_grad_dtype='float32',
+                               schedule='all', lookahead=8, output=None,
+                               apply_probs_before_fc2=weighted, recompute_permute=permute,
+                               recompute_activation=activation, recompute_shared_full=shared,
+                               allow_fp32_reduction_roundoff=True)
+        code = _run(args)
+        if code:
+            raise AssertionError(f'MX selective CANN oracle mismatch: {vars(args)}')
+        reports.append({'before_fc2': weighted, 'permute': permute, 'activation': activation,
+                        'shared_full': shared, 'passed': True})
+    write_evidence({'mxfp8_selective_oracle': reports})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=("pangu", "shared-swiglu", "shared-streamk"), default="pangu")
+    parser.add_argument('--allow-fp32-reduction-roundoff', action='store_true')
+    parser.add_argument('--apply-probs-before-fc2', action='store_true')
+    parser.add_argument('--recompute-permute', action='store_true')
+    parser.add_argument('--recompute-activation', action='store_true')
+    parser.add_argument('--recompute-shared-full', action='store_true')
     parser.add_argument("--device", type=int, default=0, help="Visible Ascend950 device index.")
     parser.add_argument("--tokens", type=int)
     parser.add_argument("--partial-weight-grad-dtype", choices=("native", "float32"), default="float32")
@@ -407,6 +486,9 @@ def main():
     parser.add_argument("--lookahead", type=int)
     parser.add_argument("--output", type=Path, help="Optional path for the JSON result.")
     args = parser.parse_args()
+    if args.case != "pangu" and any((args.apply_probs_before_fc2, args.recompute_permute,
+                                     args.recompute_activation, args.recompute_shared_full)):
+        parser.error("probability migration and selective replay use --case pangu")
     if args.case != "pangu" and (args.tokens is not None or args.partial_weight_grad_dtype != "float32"):
         parser.error("shared regression cases use fixed token counts and FP32 partial weight gradients")
     if args.tokens is None:
