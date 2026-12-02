@@ -19,7 +19,7 @@ from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import (TaskSplitValue,
     init_task_split_value, configure_ready_handshake, validate_runtime_config)
-from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec
+from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec, TensorEffect
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
@@ -30,6 +30,8 @@ from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
 from ...spec import MegaMoeSpec, expert_event_layout
+from .probability import probability_positions, declare_mx_probability_transport
+from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
 from ...schedule import configure_expert_queues
 
@@ -98,7 +100,7 @@ def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward
 def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     """Define logical buffer positions for the selected MX graph direction."""
     h, width, rows, experts = spec.hidden_size, spec.intermediate_size, spec.routed_slots, spec.local_experts
-    count = 27 if forward else 33
+    count = (27 if forward else 33) + (2 if spec.apply_probs_before_fc2 else 0)
     result = {index: TensorSpec(f'buffer_{index}', [rows, h], index, dtype_size=1) for index in range(count)}
     ordinary = ({0: h, 2: h, 7: 2 * width, 11: h, 12: h} if forward
                 else {0: h, 2: h, 6: h, 8: width, 9: 2 * width, 12: h, 13: h, 18: 2 * width})
@@ -119,11 +121,16 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     result[0].is_dynamic = True
     payload = 11 if forward else 12
     result[payload].is_dynamic, result[payload].tensor_type = True, 1
+    if spec.apply_probs_before_fc2:
+        position, origin = probability_positions(forward)
+        result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
+        result[origin].shape, result[origin].dtype_size = [rows, width], 2
     return result
 
 
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
+    include_shared: bool = True,
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     activation_parameters = spec.activation_parameters
@@ -131,8 +138,9 @@ def build_mxfp8_runtime(
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
-                           compute_stages=4 if forward else 6, dispatch_mode=spec.dispatch_mode)
-    has_shared_expert = spec.shared_intermediate_size is not None
+                           compute_stages=4 if forward else (7 if spec.recompute.activation else 6),
+                           dispatch_mode=spec.dispatch_mode)
+    has_shared_expert = include_shared and spec.shared_intermediate_size is not None
     head_only = (spec.ready_depth or 0) <= 1
     # Keep routed descriptors before shared descriptors when both branches are ready.
     graph = ComputeGraph(prefer_insertion_order=has_shared_expert)
@@ -147,6 +155,9 @@ def build_mxfp8_runtime(
             fill = Mxfp8QuantFillConfig(kind, columns, vectors, first, quants)
         else:
             fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, clamp_bits)
+        if spec.apply_probs_before_fc2 and kind != MX_QUANT_TASK:
+            fill.probability_position, fill.origin_position = probability_positions(forward)
+            fill.probability_stride = probability_stride(spec)
         _add_compute(graph, name, specs, inputs + [glist, qtable], outputs, fill, vectors,
                      {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                       MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind])
@@ -163,14 +174,32 @@ def build_mxfp8_runtime(
         routed_order = ['dispatch', 'quant_x', 'up', 'swiglu_quant', 'down', 'combine']
     else:
         _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
+        if spec.recompute.activation:
+            _quant('restore_activation', MX_SWIGLU_TASK, width, [9], [5, 24])
         _gmm('dw2', 'TN', (width, h, capacity), [5, 22], 6, (24, 23))
         _gmm('da', 'NT', (capacity, width, h), [20, 7], 8, (21, 25))
         _quant('swiglu_grad_quant', MX_SWIGLU_GRAD_TASK, 2 * width, [9, 8], [10, 26, 27, 28])
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29))
-        routed_order = ['dispatch', 'quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
+        routed_order = ['dispatch', 'quant_dy']
+        if spec.recompute.activation:
+            routed_order.append('restore_activation')
+        routed_order += ['dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
     for left, right in zip(routed_order, routed_order[1:]):
         graph.add_edge(left, right)
+    if spec.apply_probs_before_fc2:
+        declare_mx_probability_transport(graph, spec, forward=forward)
+        position, origin = probability_positions(forward)
+        for name in (('swiglu_quant',) if forward else
+                     (('restore_activation', 'swiglu_grad_quant') if spec.recompute.activation else
+                      ('swiglu_grad_quant',))):
+            is_gradient = name == 'swiglu_grad_quant'
+            graph.get_op(name).tensor_effects = (
+                TensorEffect(specs[position], ('received_p',),
+                             ('received_dp',) if is_gradient else ()),
+                TensorEffect(specs[origin], ('unweighted_activation',) if is_gradient else (),
+                             () if is_gradient else ('unweighted_activation',)),
+            )
     shared_buffers, bmms, shared_scratch_bytes = (), [], 0
     if has_shared_expert:
         shared_buffers, shared_candidate_ops, shared_scratch_bytes = add_shared_expert(

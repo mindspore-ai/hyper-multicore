@@ -39,14 +39,19 @@ class _ExecutionMetadata:
     probs_dtype: torch.dtype
 
 
+def _row_buffers(rows, columns, device):
+    return (torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((rows, columns // 64, 2), dtype=torch.uint8, device=device))
+
+
+def _column_buffers(rows, columns, experts, device):
+    return (torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device))
+
+
 def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
     """Allocate both data axes and preserve grouped packed-column padding."""
-    return (
-        torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((rows, columns // 64, 2), dtype=torch.uint8, device=device),
-        torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device),
-    )
+    return (*_row_buffers(rows, columns, device), *_column_buffers(rows, columns, experts, device))
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,24 @@ def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2):
     }
 
 
+def _replay_shared_up(hidden, weight, width):
+    """Recreate Dense FC1 inputs with the current FSDP forward axis."""
+    source = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+    if not source.shape[0]:
+        column, scale = _column_buffers(0, source.shape[1], 1, source.device)
+        return column, scale, source.new_empty((0, 2 * width))
+    row, row_scale, column, column_scale = torch_npu.npu_dynamic_mx_quant_with_dual_axis(
+        source, dst_type=torch.float8_e4m3fn, scale_alg=1)
+    gate_up = torch_npu.npu_quant_matmul(
+        row, weight.row_data.reshape(2 * width, source.shape[1]).transpose(-1, -2),
+        weight.row_scale.reshape(2 * width, source.shape[1] // 64, 2).transpose(-2, -3),
+        pertoken_scale=row_scale, output_dtype=torch.bfloat16,
+        scale_dtype=torch_npu.float8_e8m0fnu, pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        group_sizes=[1, 1, 32],
+    )
+    return column, column_scale.view(torch.uint8), gate_up
+
+
 class MXFP8Execution:
     """Own one autograd invocation's orchestration while borrowing serial resources."""
 
@@ -130,14 +153,16 @@ class MXFP8Execution:
         self.shared_tilings = shared_tilings
         self._profile_scope = None
 
-    def _launch(self, buffers, runtime, events, plan, direction="forward"):
+    def _launch(self, buffers, runtime, events, plan, direction="forward", *, capture_phase=None):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
         if mx_profile_capture_enabled():
             scope = current_mx_profile_scope() or self._profile_scope
-            if direction == 'forward':
+            if capture_phase is not None and scope is not None:
+                scope = {**scope, 'phase': capture_phase}
+            elif direction == 'forward':
                 self._profile_scope = scope
             elif scope is not None:
                 scope = {**scope, 'phase': 'backward'}
@@ -167,11 +192,15 @@ class MXFP8Execution:
             events = None
         else:
             plan, (prepared, events) = route.forward_preparation
+        # Scalar planes must use this invocation's plan stride, including older/dynamic plans.
+        spec = plan.spec
         dispatch_buffer = prepared.dispatch
         source_buffer = workspace.source_buffer if pull else route.routed_tokens
         x_row, x_scale, x_col, x_col_scale = prepared.x
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
+        origin = None
+        probabilities = probs.float().contiguous()
         if not pull:
             workspace.claim()
         try:
@@ -184,6 +213,12 @@ class MXFP8Execution:
                 x_row, x_scale, x_col, x_col_scale, a_scale, a_col, a_col_scale,
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
+            if spec.apply_probs_before_fc2:
+                origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
+                if probs.numel():
+                    torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),
+                                                    route.unpermute_mapping.view(-1, 1), probabilities.reshape(-1))
+                buffers.extend((workspace.probabilities(spec).planes, origin))
             shared = None
             if shared_weights is not None:
                 shared = _shared_forward_buffers(hidden, spec.shared_intermediate_size, *shared_weights,
@@ -197,13 +232,23 @@ class MXFP8Execution:
                 events = workspace.prepare_event_counters(forward=True)
             self._launch(buffers, plan.forward, events, plan)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
-            if retain_backward or not self.nograd_no_clone:
+            if (retain_backward or not self.nograd_no_clone) and not spec.apply_probs_before_fc2:
                 expert_output = expert_output.clone()
-            probabilities = probs.float().contiguous()
-            output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
+            output = (multicore_ops.moe_token_permute_grad(
+                expert_output, route.unpermute_mapping, hidden.numel() // spec.hidden_size, spec.top_k)
+                if spec.apply_probs_before_fc2 else
+                torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities))
+            if spec.apply_probs_before_fc2:
+                # Probability gradients come from pre-FC2 activations, not the down projection.
+                expert_output = hidden.new_empty(0)
             if (self.nograd_no_clone and not retain_backward
                     and output.untyped_storage().data_ptr() == workspace.routed_buffer.untyped_storage().data_ptr()):
                 raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')
+            if retain_backward and spec.recompute.permute:
+                x_col, x_col_scale = hidden, hidden.new_empty(0, dtype=torch.uint8)
+            if retain_backward and spec.recompute.activation:
+                a_col = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
+                a_col_scale = hidden.new_empty(0, dtype=torch.uint8)
             saved = ((x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probabilities,
                       route.unpermute_mapping, metadata.group_list, kernel_metadata.dispatch_target_off,
                       kernel_metadata.dispatch_src_off, kernel_metadata.dispatch_size,
@@ -214,9 +259,18 @@ class MXFP8Execution:
                 output = (output + shared_output if spec.shared_expert_add_order == 'routed_first'
                           else shared_output + output)
                 if retain_backward:
+                    if spec.recompute.shared_activation:
+                        shared['activation_col'] = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
+                        shared['activation_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
+                    if spec.recompute.shared_full:
+                        shared['x_col'] = hidden
+                        shared['x_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
+                        shared['gate_up'] = hidden.new_empty(0)
                     saved += tuple(shared[name] for name in (
                         'group', 'x_col', 'x_col_scale', 'activation_col', 'activation_col_scale', 'gate_up',
                     ))
+            if retain_backward and origin is not None:
+                saved += (hidden.new_empty(0) if spec.recompute.activation else origin,)
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,
                 _ExecutionMetadata(plan, tuple(hidden.shape), route.routed_tokens.shape[0], probs.dtype),
@@ -226,9 +280,34 @@ class MXFP8Execution:
             if not pull:
                 workspace.release()
 
+    def _restore_input(self, hidden, probs, mapping, group, capacity, x_col, x_scale, route, plan):
+        workspace, spec = self.resources.workspace, plan.spec
+        runtime = plan.input_recompute
+        placeholder = hidden.new_empty(0)
+        buffers = [placeholder] * runtime.host.buffer_count
+        source = (workspace.source_buffer[:probs.numel()] if spec.dispatch_mode == 'pull' else
+                  hidden.new_empty((probs.numel(), spec.hidden_size)))
+        staged_probs = (workspace.probabilities(spec).slice(probs.numel()) if spec.apply_probs_before_fc2
+                        else probs.new_empty(probs.numel()))
+        if probs.numel():
+            multicore_ops.moe_token_permute_from_mapping_out(
+                hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, staged_probs)
+        dispatch = (hidden.new_empty((capacity, spec.hidden_size)) if spec.dispatch_mode == 'pull'
+                    else workspace.expert_buffer)
+        buffers[0:5] = [dispatch, route[0], workspace.source_buffer if spec.dispatch_mode == 'pull' else source,
+                        route[1], route[2]]
+        buffers[6] = group
+        buffers[18:20] = [x_col, x_scale]
+        buffers[25:27] = [runtime.gmm, runtime.quant]
+        if spec.apply_probs_before_fc2:
+            buffers[27] = workspace.probabilities(spec).planes
+        events = workspace.prepare_event_counters(forward=True)
+        self._launch(buffers, runtime, events, plan, direction='forward', capture_phase='backward')
+
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
-                 shared_weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight] | None = None
+                 shared_weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight] | None = None,
+                 *, shared_forward_weight1: MXFP8PhysicalWeight | None = None
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                             tuple[torch.Tensor, torch.Tensor] | None]:
         """Run the backward graph on the saved route and current weights."""
@@ -237,26 +316,47 @@ class MXFP8Execution:
         (x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probs, mapping, group_list,
          dispatch_target, dispatch_source, dispatch_size, combine_target, combine_source, combine_size,
          *shared_saved) = saved
-        capacity = x_col.shape[0]
-        dy_row, dy_scale, dy_col, dy_col_scale = _quantized_buffers(
-            capacity, spec.hidden_size, spec.local_experts, device)
-        du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
-            capacity, 2 * spec.intermediate_size, spec.local_experts, device)
-        pull = spec.dispatch_mode == 'pull'
-        source = (workspace.source_buffer[:metadata.source_rows] if pull else
-                  torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device))
-        dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-                    if pull else workspace.expert_buffer)
-        grad_probs = torch.empty_like(probs)
-        da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-        dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-        partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
-        dw1 = torch.zeros(weight1.logical_shape, dtype=partial_dtype, device=device)
-        dw2 = torch.zeros(weight2.logical_shape, dtype=partial_dtype, device=device)
+        origin = shared_saved.pop() if spec.apply_probs_before_fc2 else None
+        capacity = up.shape[0]
+        original_hidden = x_col if spec.recompute.permute else None
         workspace.claim()
         try:
+            # Submit replay first so its temporaries can retire before later gradient allocations.
+            if original_hidden is not None:
+                x_col, x_col_scale = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+                self._restore_input(original_hidden, probs, mapping, group_list, capacity, x_col, x_col_scale,
+                                    (dispatch_target, dispatch_source, dispatch_size), plan)
+            if shared_weights is not None and spec.recompute.shared_full:
+                sx, scale, gate_up = _replay_shared_up(shared_saved[1], shared_forward_weight1,
+                                                      spec.shared_intermediate_size)
+                shared_saved[1], shared_saved[2], shared_saved[5] = sx, scale, gate_up
+            if spec.recompute.activation:
+                a_col, a_col_scale = _column_buffers(
+                    capacity, spec.intermediate_size, spec.local_experts, device)
+                if spec.apply_probs_before_fc2:
+                    origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
+            dy_row, dy_scale, dy_col, dy_col_scale = _quantized_buffers(
+                capacity, spec.hidden_size, spec.local_experts, device)
+            du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
+                capacity, 2 * spec.intermediate_size, spec.local_experts, device)
+            pull = spec.dispatch_mode == 'pull'
+            source = (workspace.source_buffer[:metadata.source_rows] if pull else
+                      torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device))
+            dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
+                        if pull else workspace.expert_buffer)
+            grad_probs = torch.empty_like(probs)
+            da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
+            dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
+            partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
+            dw1 = torch.zeros(weight1.logical_shape, dtype=partial_dtype, device=device)
+            dw2 = torch.zeros(weight2.logical_shape, dtype=partial_dtype, device=device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
-            multicore_ops.mega_moe_unpermute_grad_out(expert_output, dy, mapping, probs, source, grad_probs)
+            if spec.apply_probs_before_fc2:
+                if metadata.source_rows:
+                    multicore_ops.moe_token_permute_from_mapping_out(
+                        dy, mapping, probs, source, workspace.probabilities(spec).slice(metadata.source_rows))
+            else:
+                multicore_ops.mega_moe_unpermute_grad_out(expert_output, dy, mapping, probs, source, grad_probs)
             buffers = [
                 dispatch, dispatch_target, workspace.source_buffer if pull else source,
                 dispatch_source, dispatch_size,
@@ -266,11 +366,16 @@ class MXFP8Execution:
                 a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
                 plan.backward.gmm, plan.backward.quant,
             ]
+            if spec.apply_probs_before_fc2:
+                buffers.extend((workspace.probabilities(spec).planes, origin))
             shared = None
             if shared_weights is not None:
                 shared = _shared_backward_buffers(
                     dy, spec.shared_intermediate_size, partial_dtype, shared_saved, *shared_weights,
                 )
+                if spec.recompute.shared_activation:
+                    shared['activation_col'], shared['activation_col_scale'] = _column_buffers(
+                        dy.shape[0], spec.shared_intermediate_size, 1, device)
                 shared['bmm'] = plan.backward.bmm
                 if plan.backward.host.shared_scratch_bytes:
                     shared['bmm_scratch'] = torch.empty(plan.backward.host.shared_scratch_bytes,
@@ -282,6 +387,9 @@ class MXFP8Execution:
                 workspace.routed_buffer[:metadata.source_rows], mapping,
                 gradient.numel() // spec.hidden_size, spec.top_k,
             )
+            if spec.apply_probs_before_fc2:
+                returned = workspace.probabilities(spec).slice(metadata.source_rows, gradient=True)
+                grad_probs = returned.index_select(0, mapping.long()).reshape_as(probs)
             shared_grads = None
             if shared is not None:
                 grad_hidden = grad_hidden + shared['dx']

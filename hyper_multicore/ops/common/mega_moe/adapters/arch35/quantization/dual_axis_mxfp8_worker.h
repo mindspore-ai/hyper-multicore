@@ -6,6 +6,7 @@
 #include "kernel_operator.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/contracts/mx_quant_descriptor.h"
+#include "common/mega_moe/probability_workspace.h"
 #define HYPER_MULTICORE_MX_LOGICAL_VECTOR
 #ifndef TPL_SCALE_ALG_0
 #define TPL_SCALE_ALG_0 0
@@ -24,7 +25,7 @@ __aicore__ inline int64_t MxQuantCeil(int64_t value, int64_t block) {
 template <bool Clamp>
 __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
                                       GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
-                                      GM_ADDR column, GM_ADDR column_scale) {
+                                      GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability, GM_ADDR origin) {
   const int64_t width = r.columns;
   SwigluGroupQuantMxTilingData tiling{};
   tiling.usedCoreNum = r.worker_count;
@@ -36,16 +37,18 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
   tiling.dimNTail = (width - 1) % SwigluGroupQuantMx::ONCE_ROW_LEN + 1;
   SwigluGroupQuantMx::SwigluGroupQuantMxKernel<
     bfloat16_t, fp8_e4m3fn_t, TPL_MODE_ROTATE, AscendC::RoundMode::CAST_RINT, 1,
-    TPL_NO_GROUP_INDEX, Clamp, Clamp>
-    op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, Clamp ? MX_HAS_CLAMP : 0U, 2U, r.worker_index);
-  op.Init(source, nullptr, nullptr, row, row_scale, column, column_scale, nullptr);
+    TPL_NO_GROUP_INDEX, true, Clamp>
+    op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, (Clamp ? MX_HAS_CLAMP : 0U) | (probability ? MX_HAS_WEIGHT | MX_OUTPUT_ORIGIN : 0U),
+       2U, r.worker_index);
+  op.Init(source, probability, nullptr, row, row_scale, column, column_scale, origin);
   op.Process();
 }
 
-template <bool Clamp>
+template <bool Clamp, bool Weighted = false>
 __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
                                           GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
-                                          GM_ADDR column, GM_ADDR column_scale) {
+                                          GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability = nullptr,
+                                          GM_ADDR origin = nullptr, GM_ADDR grad_probability = nullptr) {
   SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
   tiling.usedCoreNum = r.worker_count;
   tiling.totalRows = count;
@@ -59,10 +62,14 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
   tiling.nTiles = MxQuantCeil(tiling.dimN, tiling.tileN);
   tiling.alpha = 1.0f;
   tiling.clampLimit = r.clamp_limit;
+  // A single-token reduction keeps per-worker scratch bounded and avoids cross-worker atomics.
+  tiling.gradWeightTileH = 128;
+  tiling.gradWeightTileTokens = 1;
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
-    bfloat16_t, fp8_e4m3fn_t, half, TPL_MODE_ROTATE, false, false, Clamp>
+    bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
     op(&tiling, &pipe, r.worker_index);
-  op.Init(source, gradient, nullptr, nullptr, nullptr, nullptr, nullptr, row, row_scale, column, column_scale);
+  op.Init(source, gradient, probability, origin, nullptr, nullptr, grad_probability,
+          row, row_scale, column, column_scale);
   op.Process();
 }
 
@@ -89,19 +96,26 @@ __aicore__ inline void ExecuteDenseMxSwiGLUGrad(const MxQuantDescriptor& r, Asce
 
 __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                          GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale,
-                                         int64_t expert_start, int64_t row_begin, int64_t count) {
+                                         int64_t expert_start, int64_t row_begin, int64_t count,
+                                         GM_ADDR probability = nullptr, GM_ADDR origin = nullptr,
+                                         GM_ADDR grad_probability = nullptr) {
   if (count == 0) return;
   const int64_t start = expert_start + row_begin;
   const int64_t width = r.columns;
   const int64_t source_width = r.task_type == MX_SWIGLU_TASK ? 2 * width : width;
   source += start * source_width * sizeof(bfloat16_t);
-  row += start * width;
+  if (row) row += start * width;
   column += start * width;
-  row_scale += start * (width / 32);
+  if (row_scale) row_scale += start * (width / 32);
   column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
 #if (__NPU_ARCH__ == 3510)
   const int64_t overflow_mode = AscendC::GetCtrlSpr<60, 60>();
 #endif
+  if (probability) {
+    probability += start * sizeof(float);
+    grad_probability += start * sizeof(float);
+    origin += start * (r.task_type == MX_SWIGLU_TASK ? width : width / 2) * sizeof(bfloat16_t);
+  }
   AscendC::TPipe pipe;
   if (r.task_type == MX_QUANT_TASK) {
     DynamicMxQuantWithDualAxisTilingData tiling{};
@@ -133,14 +147,21 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
     op.Process();
   } else if (r.task_type == MX_SWIGLU_TASK) {
     if (r.clamp_limit > 0.0f) {
-      ExecuteMxSwiGLU<true>(r, pipe, count, source, row, row_scale, column, column_scale);
+      ExecuteMxSwiGLU<true>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
     } else {
-      ExecuteMxSwiGLU<false>(r, pipe, count, source, row, row_scale, column, column_scale);
+      ExecuteMxSwiGLU<false>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
     }
   } else {
     gradient += start * (width / 2) * sizeof(bfloat16_t);
     if (r.dense_swiglu_grad) {
       ExecuteDenseMxSwiGLUGrad(r, pipe, count, source, gradient, row, row_scale, column, column_scale);
+    } else if (probability) {
+      if (r.clamp_limit > 0.0f)
+        ExecuteMxSwiGLUGrad<true, true>(r, pipe, count, source, gradient, row, row_scale, column, column_scale,
+                                      probability, origin, grad_probability);
+      else
+        ExecuteMxSwiGLUGrad<false, true>(r, pipe, count, source, gradient, row, row_scale, column, column_scale,
+                                       probability, origin, grad_probability);
     } else if (r.clamp_limit > 0.0f) {
       ExecuteMxSwiGLUGrad<true>(r, pipe, count, source, gradient, row, row_scale, column, column_scale);
     } else {
@@ -154,17 +175,32 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 
 __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                      GM_ADDR group_list, GM_ADDR row, GM_ADDR row_scale,
-                                     GM_ADDR column, GM_ADDR column_scale) {
+                                     GM_ADDR column, GM_ADDR column_scale,
+                                     GM_ADDR probability = nullptr, GM_ADDR origin = nullptr,
+                                     GM_ADDR grad_probability = nullptr, uint64_t origin_rows = 0) {
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
   const int64_t start = r.expert_index == 0 ? 0 : groups.GetValue(r.expert_index - 1);
-  const int64_t count = groups.GetValue(r.expert_index) - start;
-  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, start, 0, count);
+  const int64_t end = groups.GetValue(r.expert_index);
+  const int64_t count = end - start;
+  if (probability && (start < 0 || count < 0 || static_cast<uint64_t>(end) > origin_rows ||
+                      static_cast<uint64_t>(end) > r.probability_stride)) {
+    AscendC::Trap();
+    return;
+  }
+  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, start, 0, count, probability, origin, grad_probability);
 }
 
-__aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list) {
+__aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,
+                                        const __gm__ MxLaunchDescriptor* launch) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
+  // Two-output restoration keeps only packed column data and scale. Gradient tasks need both axes.
+  const bool column_only = task.num_outputs == 2;
+  if ((task.num_outputs != 4 && !column_only) || (backward && column_only)) {
+    AscendC::Trap();
+    return;
+  }
   const uint32_t group_slot = backward ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;
   records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
@@ -177,11 +213,32 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     AscendC::Trap();
     return;
   }
+  GM_ADDR probability = nullptr;
+  GM_ADDR origin = nullptr;
+  GM_ADDR grad_probability = nullptr;
+  if (record.probability_position) {
+    const uint32_t p = record.probability_position, y = record.origin_position;
+    const int64_t origin_width = backward ? record.columns / 2 : record.columns;
+    if (p >= launch->buffer_count || y >= launch->buffer_count ||
+        record.probability_stride > launch->buffer_bytes[p] / (4 * sizeof(float)) ||
+        launch->buffer_bytes[y] / (origin_width * sizeof(bfloat16_t)) == 0) {
+      AscendC::Trap();
+      return;
+    }
+    const auto stride = record.probability_stride;
+    probability = MulticoreRuntime::ProbabilityPlane(input_list[p], stride, 1);
+    grad_probability = MulticoreRuntime::ProbabilityPlane(input_list[p], stride, 2);
+    origin = input_list[y];
+  }
   ExecuteMxQuant(record, input_list[task.inputs[0].input_position],
     backward ? input_list[task.inputs[1].input_position] : nullptr,
-    input_list[task.inputs[group_slot].input_position], input_list[task.outputs[0].input_position],
-    input_list[task.outputs[1].input_position], input_list[task.outputs[2].input_position],
-    input_list[task.outputs[3].input_position]);
+    input_list[task.inputs[group_slot].input_position],
+    column_only ? nullptr : input_list[task.outputs[0].input_position],
+    column_only ? nullptr : input_list[task.outputs[1].input_position],
+    input_list[task.outputs[column_only ? 0 : 2].input_position],
+    input_list[task.outputs[column_only ? 1 : 3].input_position], probability, origin, grad_probability,
+    probability ? launch->buffer_bytes[record.origin_position] /
+                  ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0);
 }
 }  // namespace MulticoreMx
 #endif
