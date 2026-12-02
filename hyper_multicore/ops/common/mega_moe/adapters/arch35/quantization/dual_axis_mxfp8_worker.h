@@ -214,7 +214,7 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
   const uint32_t group_slot = backward ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;
   records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
-    inputs[task.inputs[group_slot + 1].input_position]));
+    input_list[task.inputs[group_slot + 1].input_position]));
   MxQuantDescriptor record;
   auto values = reinterpret_cast<uint64_t*>(&record);
   for (uint32_t index = 0; index < sizeof(record) / sizeof(uint64_t); ++index)
