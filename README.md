@@ -40,8 +40,7 @@ source "$(command -v hyper_multicore_set_env.bash)"
 ### 运行双卡 MoE 示例
 
 [最小 MoE 示例](examples/mega_moe_minimal.py)需要两张可用 NPU 和可工作的 HCCL 环境。
-按[示例运行说明](examples/README.md#运行单层-moe-示例)准备与 wheel 同版本的脚本，
-在仅放置该脚本的源码外目录执行；设备编号 `0,1` 按实际环境调整：
+按[示例运行说明](examples/README.md#运行单层-moe-示例)将脚本放到源码仓外目录执行；设备编号 `0,1` 按实际环境调整：
 
 ```bash
 (
@@ -51,8 +50,8 @@ source "$(command -v hyper_multicore_set_env.bash)"
 )
 ```
 
-示例完成前向、反向和通信，并检查输出及梯度。成功时，rank 0 输出包含运行配置和耗时的 JSON。
-这用于基础运行验证；精度与性能验证见[测试指南](tests/README.md)。
+示例运行前反向与通信并检查输出及梯度，成功时 rank 0 输出运行配置与耗时 JSON。
+完整的精度与性能测试见[测试指南](tests/README.md)。
 
 单卡调用可从 [MegaGate](docs/mega_gate.md#基本用法) 或 [MegaMHC](docs/mega_mhc.md#基本用法) 开始。
 

@@ -125,7 +125,7 @@ SHMEM知道Tensor的shape、dtype、alignment及字节范围，但不知道其�
 - plan缓存只能复用与当前规格匹配的调度描述；重建后使用的物理Tensor由workspace重新绑定，不将旧地址视为稳定标识。
 
 通信任务的具体调度见[MegaMoE 调度设计](design/mega_moe_design.md#队列与通信进展)，SHMEM完成语义见第3节。控制面检查位于Host调用边界，
-设备通信任务不逐次经过Host检查；普通执行的正确性独立于诊断采集。
+设备通信任务不逐次经过Host检查。
 
 架构图展示主要调用关系。MegaMoe部分设备代码还直接访问CANN设备状态，这些调用与私有SDK版本存在耦合。
 CANN Adapter负责上游机制适配，业务worker负责通信任务及协议。
@@ -143,8 +143,7 @@ workspace的集体关闭及部分释放重试要求已绑定HeapManager；缺失
 通用ResourceManager的资源回收与自动清理仍使用`_automatic`的注册Root适配。
 
 HeapManager的Configuration/LayoutAgreement使用自身Root交换业务配置，并拥有单rank配置`ValueError`契约，
-SHMEM阶段使用acquire时的Root收敛物理结果。distributed未初始化时，共享交换返回本地结果；该结果不证明
-Runtime健康，生命周期状态变化由SHMEM前置校验判定。
+SHMEM阶段使用acquire时的Root收敛物理结果。distributed未初始化时，共享交换返回本地结果，生命周期状态变化仍由SHMEM前置校验判定。
 
 ## 2. Runtime模型与生命周期
 
@@ -184,8 +183,7 @@ finally:
 NPU为当前设备。所有Root rank必须按一致顺序关闭，再销毁HCCL ProcessGroup。
 
 - 关闭前置条件的纯校验失败会保留最后一个引用，调用方修正Allocation或设备选择后可以重试`release()`。
-- Native初始化失败不产生引用。能否重新尝试还取决于设备、Root通信及上游初始化后的状态；
-  Python允许再次调用不等于保证任意初始化失败后可安全重试。
+- Native初始化失败不产生引用；能否安全重试取决于设备、Root通信及上游初始化后的状态。
 - 干净关闭后，同一进程可以再次`acquire()`开启新生命周期；heap配置在新生命周期首次获取时重新生效。
 
 关闭和restart的Runtime失效判定遵循[失败与恢复合同](#44-失败与恢复合同)。
@@ -280,8 +278,7 @@ SDK bootstrap是全局状态，必须先finalize旧Runtime，再获取fresh uniq
 HCCL ProcessGroup，只在Root成员间collective，不要求无关WORLD成员参与。
 
 restart包含7次stage结果收敛和1次bootstrap ID广播。每个阶段具有明确的失败归属和计时范围，阶段间的结果
-收敛保证各rank进入下一本地操作前完成状态对齐。收敛次数描述本实现的执行成本，不属于公开接口合同。
-`all_gather_object`与barrier具有不同的执行成本，同步次数不构成性能等价关系。
+收敛保证各rank进入下一本地操作前完成状态对齐。
 
 restart的前置条件为：
 
@@ -351,10 +348,9 @@ SHMEM生命周期依据明确的状态和异常类别判定恢复行为。CANN/N
 | 物理restart成功后的MegaMoe本地验证失败 | 本地HeapManager进入failed，不绑定workspace、不发布layout、capacity、heap size、epoch或growth record |
 | MegaMoe本地绑定失败 | 本地HeapManager进入failed，部分workspace字段可能已改变，业务状态不再继续发布 |
 
-旧Allocation尚未释放只说明本次操作尚未破坏物理资源，不能单独证明Runtime健康。业务验证和绑定没有额外的
+即使旧Allocation尚未释放，仍需结合SHMEM健康状态判断是否可重试。业务验证和绑定没有额外的
 collective，不保证其他rank同步失败或尚未发布状态；两者失败均属于作业级不可恢复错误。失败rank保留直接cause，
 不得继续训练、单rank释放或回滚新Allocation，异常必须传播给launcher以终止其余rank并重启作业。
-vendor collective阻塞或进程退出依赖通信库及launcher超时。
 
 ```mermaid
 flowchart TB
@@ -382,7 +378,7 @@ flowchart TB
 - **Pull**：发送方把数据写入自己的对称槽并通知接收方；接收方`wait_signal`后通过`get`拉取。该模式适合
   发送方复用同一buffer多轮发布的场景。
 
-单边通信省去对端配对的接收调用，但不改变物理链路带宽，也不自动提供跨PE完成关系。
+单边通信省去对端配对的接收调用，跨PE完成关系仍需通过Signal或Barrier显式建立。
 
 ### 5.2 协议约束
 

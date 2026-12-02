@@ -40,7 +40,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 ![MegaMoE前向通算与Cube/Vector流水](assets/hyper_multicore/forward_pipeline.png)
 
-图3　相同阶段工作量假设下的执行排布。专家组A的矩阵计算可与组B的分发重叠，A的激活可与B的矩阵计算重叠，A的结果回传也可与B的后续计算重叠。两条结束虚线标出各自完成位置，间隔表示流水带来的执行时间缩短，仅为机制示意。
+图3　相同阶段工作量假设下的执行排布。专家组A的矩阵计算可与组B的分发重叠，A的激活可与B的矩阵计算重叠，A的结果回传也可与B的后续计算重叠。两条结束虚线标出各自完成位置，间隔示意流水带来的执行时间缩短。
 
 例如，专家组 A 的输入就绪后，Cube 开始其 gate/up 投影，Vector 继续处理组 B 的 Dispatch。A 的投影完成后，Vector 执行 A 的 SwiGLU，此时 Cube 转去计算 B 的投影。随后 A 的 down 投影可与 B 的激活重叠，A 的 Combine 也可与 B 的 down 投影重叠。更细的通信分片可以让部分数据更早到达，也会增加任务与信号开销。通信与激活都使用 Vector，通信排队过多还可能推迟 SwiGLU。后续 GMM 由执行计划中对应数据块的依赖计数决定何时就绪。<sup>[\[2\]](#ref2)</sup>
 
@@ -50,7 +50,7 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 ![RATR通信顺序与热点接收示意](assets/hyper_multicore/rank_aware_reordering.png)
 
-图4　以 EP4 Push 为例，示意 RATR 如何按来源 rank 循环错开目标 peer。图中的轮次表示一种排队方式，实际传输时序取决于队列分配、数据依赖、负载和互联。
+图4　以 EP4 Push 为例，示意 RATR 按来源 rank 循环错开目标 peer 的排队方式。
 
 多个来源在同一时段访问同一个目标 rank 时，流量集中可能使接收和后续计算形成长尾。生成基础通信队列时，Rank 感知任务重排（Rank-Aware Tile Reordering，RATR）按本地 rank 对目标 peer 顺序作循环偏移，按专家和通信分片交错排列 Dispatch 和 Combine 各自的传输任务。A5 的 BF16 与 MXFP8 路径还会给每个远端 peer 分配固定的通信 Worker，并按 FIFO 执行其队列。任务重排只调整传输顺序。热点专家接收的 token 数由路由决定，仍可通过专家放置优化计算负载。<sup>[\[3\]](#ref3)</sup>
 
@@ -74,7 +74,7 @@ MoE 的专家负载随路由变化。若始终按容量上界为每个通信和�
 - **Nominal（标称负载调度）**：在 Compact 基础上，根据均分负载估计进一步限制 lane 数，并跳过四倍压缩倍率门槛。实际处理范围仍由运行时路由决定，不截断或丢弃 token；热点专家较多时，较少的 lane 可能限制并行度。
 - **专家批处理（Expert Batching）**：把同一 GMM 阶段的逐专家 Cube 任务合并成批处理，每个专家仍使用自己的权重。该方式减少调度和依赖事件开销，但取消逐专家流水重排，可能减少通信、Cube 与 Vector 的重叠机会；可与 Compact、Nominal 组合使用。
 
-三种方式分别优化通信与激活任务数量、持久 lane 并行度和 GMM 调度粒度，不减少有效数学计算量。A5 的 BF16 与 MXFP8 路径采用逐专家 dense，默认使用相邻专家交错调度，不支持上述三项配置。应按实际负载和模型尺寸测试后选择，具体条件见[调度选项](../mega_moe.md#调度选项)。<sup>[\[3\]](#ref3)</sup>
+三种方式分别优化任务数量、持久 lane 数量与 GMM 调度粒度，可结合实际负载和模型尺寸选择。A5 的 BF16 与 MXFP8 路径采用逐专家 dense，默认使用相邻专家交错调度，不支持上述三项配置，具体条件见[调度选项](../mega_moe.md#调度选项)。<sup>[\[3\]](#ref3)</sup>
 
 ### 3.5 模型接入
 
@@ -106,9 +106,7 @@ output = routed_output + shared_expert(hidden_states)
 
 实际训练中的输入长度与专家负载会变化。执行器按实际输入维护 token 容量并复用缓存计划，计算中间数据按本 rank 接收量分配。Push 接收区容量不足时，运行时按约定协调扩容。
 
-**多层模型接入时，对于配置、权重布局一致且串行执行的 MoE 层，需要在任意一层首次 forward 前显式调用 `MegaMoeExperts.share_execution_resources(...)`，让各层复用同一执行 workspace。** 否则各层分别持有执行资源，通信缓冲等 workspace 可能随层数增加而累积，影响整网显存收益。各层仍保有自己的参数、梯度和待反向激活；共享不适用于并发执行的层。调用方法见[资源共享与关闭](../mega_moe.md#资源共享与关闭)。
-
-接入时应核对输出、输入梯度、路由梯度、权重梯度及单步更新，再比较执行效率。<sup>[\[5\]](#ref5)</sup>
+**多层模型接入时，对于配置、权重布局一致且串行执行的 MoE 层，需要在任意一层首次 forward 前显式调用 `MegaMoeExperts.share_execution_resources(...)`，让各层复用同一执行 workspace。** 否则各层分别持有执行资源，通信缓冲等 workspace 可能随层数增加而累积，影响整网显存收益。各层仍保有自己的参数、梯度和待反向激活；共享不适用于并发执行的层。调用方法见[资源共享与关闭](../mega_moe.md#资源共享与关闭)。<sup>[\[5\]](#ref5)</sup>
 
 例如，模型逐层替换完毕后、首次 forward 前（假设各层均为兼容的 MoE 层）：
 
@@ -178,7 +176,7 @@ HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行�
 
 ## 参考资料
 
-接口、平台与执行机制按 HyperMulticore `master` 的 `d1149472` 核对。配图与性能数据采用新版原稿。图中的任务时间线为机制示意。
+接口、平台与执行机制按 HyperMulticore `master` 的 `d1149472` 核对；文中任务时间线为机制示意。
 
 1. <a name="ref1"></a>[HyperMulticore 系统架构](../architecture.md)、[Python 接口与稳定性](../../hyper_multicore/README.md)。
 2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)。

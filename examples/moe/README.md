@@ -1,7 +1,7 @@
 # MoE Transformer：普通残差连接与路由专家
 
-本例只包含 Router、路由专家和共享专家，attention/FFN 使用普通 pre-norm 残差连接，模型中没有 mHC。
-它是随机权重文本网络，用于比较相同架构下普通 EP 与 MegaMoe/MegaGate 的完整训练 step，不对应已发布模型。
+本例只包含 Router、路由专家和共享专家，attention/FFN 使用普通 pre-norm 残差连接，不包含 mHC。
+它是使用随机权重的最小文本 MoE 网络，用于比较相同架构下普通 EP 与 MegaMoE/MegaGate 的完整训练 step。
 四流 mHC 的独立 dense 模型见[另一个示例](../mhc/README.md)，两者不相互导入。
 
 ## 文件职责
@@ -14,7 +14,7 @@
 | [benchmark.py](benchmark.py) | 等初始参数、输出/梯度/更新对照与完整 optimizer-step 计时 |
 | [run_benchmark.sh](run_benchmark.sh) | 环境、安装态/源码态运行和可配置 rank 数的 torchrun 启动 |
 
-公共组件接入从[示例导航](../README.md)开始，不需要采用本例的网络结构。
+公共组件接入从[示例导航](../README.md)开始。
 
 ## 运行
 
@@ -59,8 +59,7 @@ bash examples/moe/run_benchmark.sh \
 
 该命令启动16个 rank，使用 E96、每 rank 6个专家、TopK8。
 未设置 `ASCEND_RT_VISIBLE_DEVICES` 时，脚本按 `NPROC_PER_NODE` 生成 `0,...,15`；
-若已设置，保留用户指定的设备顺序，并检查设备 ID 唯一且数量不少于本机进程数。
-逻辑 NPU 数须至少为16；不能在8个逻辑 NPU 上通过重复设备 ID 启动 EP16。
+若已设置，保留用户指定的设备顺序，并检查设备 ID 唯一且数量不少于本机进程数（本机至少需要 16 张逻辑 NPU）。
 本例使用 `MegaMoeExperts` 的默认执行策略。JSON 的 `topology` 应为 `world_size=16, tp=1, ep=16`。
 用户调优使用公开实验性的 `MegaMoeTuningOptions`，字段及约束见
 [调优配置](../../docs/mega_moe.md#公开实验性调优配置)。
@@ -98,8 +97,7 @@ benchmark 的目标 loss 为各来源 rank 本地 loss 的均值：dense 梯度�
 普通 EP 基线在源端分发和结果合并时使用 `npu_moe_token_permute/unpermute`；all-to-all 接收后的 BF16
 token 也使用这对算子在 rank 顺序与本地专家顺序之间重排，并根据接收计数生成每行的本地专家 ID。
 CPU、空接收、不支持该算子的数据类型和超出算子索引上限的接收保留普通 Torch 重排路径。
-不存在切换到共同 mHC 后再做精度对照的流程；JSON 也不含 mHC 的实现或验证范围。
-复制梯度的验证步不作为稳态计时，性能顺序为 common → mega；需固定源/制品和负载，排除外部设备进程。
+复制梯度的验证步不作为稳态计时，性能顺序为 common → mega；正式对比需固定源码/制品与负载。
 
 CPU 接线测试位于 [test_moe_model.py](../../tests/ut/examples/moe/test_moe_model.py)，
 覆盖普通残差、Router、专家梯度/更新和导入隔离。组件边界、动态 token 与 SHMEM 生命周期仍由
