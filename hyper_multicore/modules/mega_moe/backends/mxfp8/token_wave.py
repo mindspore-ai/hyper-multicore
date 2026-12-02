@@ -16,6 +16,11 @@ _FIX_SLOTS = 4
 _TILE_EVENTS = 5
 
 
+def _tile_capacity(receive_capacity: int, local_experts: int, compute_split: int) -> int:
+    active = min(receive_capacity, local_experts)
+    return active + (receive_capacity - active) // compute_split
+
+
 def validate_token_wave_device(spec: MegaMoeSpec) -> None:
     """Validate the first-use device and transport selected by the EP group."""
     if (spec.architecture, spec.num_cube_cores, spec.ep_size, spec.transport_engine) != (3510, 32, 8, 'udma'):
@@ -34,8 +39,7 @@ def serialize_token_wave_plan(
     base_m = MX_GMM_TILES[TOKEN_WAVE_GMM_TILE][0]
     # Each nonempty expert can contribute one partial tile. Distribute one
     # row to each such expert first, then start a new tile every split rows.
-    active = min(receive_capacity, local_experts)
-    tile_capacity = active + (receive_capacity - active) // compute_split
+    tile_capacity = _tile_capacity(receive_capacity, local_experts, compute_split)
     # The four Combine-path tasks occupy the first slots. Forward has no weight gradients.
     starts = stage_tasks + (0xFFFFFFFF,) * (6 - len(stage_tasks))
     return _WAVE_PLAN.pack(_PLAN_MAGIC, _PLAN_VERSION, compute_split, base_m, tile_capacity, 0, *starts)
@@ -43,7 +47,16 @@ def serialize_token_wave_plan(
 
 def token_wave_storage_bytes(descriptor: bytes, local_experts: int, cubes: int) -> int:
     """Size the invocation storage described by WaveStorage in mx_token_wave.h."""
-    tile_capacity = _WAVE_PLAN.unpack(descriptor)[4]
+    return _storage_bytes(_WAVE_PLAN.unpack(descriptor)[4], local_experts, cubes)
+
+
+def token_wave_route_scratch_bytes(spec: MegaMoeSpec, receive_capacity: int) -> int:
+    """Size forward scratch before the bounded metadata kernel has run."""
+    tiles = _tile_capacity(receive_capacity, spec.local_experts, spec.compute_split)
+    return _storage_bytes(tiles, spec.local_experts, spec.num_cube_cores)
+
+
+def _storage_bytes(tile_capacity: int, local_experts: int, cubes: int) -> int:
     groups = 2 * (tile_capacity + local_experts)
     words = (1 + local_experts + tile_capacity * _TILE_EVENTS
              + (groups + 1) * (_WAVE_GROUPS + 1) + 2 * cubes * _FIX_SLOTS

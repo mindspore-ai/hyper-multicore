@@ -138,8 +138,13 @@ def test_bounded_metadata():
                                    num_cube_cores=24, auto_tokens=True, dispatch_mode='pull',
                                    device_route_capacity_factor=1.0)
                 capacity = _device_route_capacity(spec, tokens)
+                scratch_bytes = 16388 if ep == 8 and changed else 0
                 views = ops.bounded_route(payload, rank, device_ub_bytes(device.index), 5120,
-                                          capacity, tokens, topk)
+                                          capacity, tokens, topk, scratch_bytes=scratch_bytes)
+                if scratch_bytes:
+                    scratch = views.pop()
+                    assert scratch.shape == (scratch_bytes,) and scratch.dtype == torch.uint8
+                    assert not torch.count_nonzero(scratch).item()
                 elements = RouteMetadata(*views[7:], capacity)
                 actual = RouteMetadata(*views[:7], capacity, _elements=(5120, elements))
                 expected = _compute_route_metadata(counts[rank], counts, None, spec, capacity)

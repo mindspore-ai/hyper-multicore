@@ -20,7 +20,7 @@ from typing import Any
 import torch
 
 from ...route import PreparedTopKRoute
-from .weights import MXFP8ExpertWeightBinding
+from .weights import MXFP8ExpertWeightBinding, MXFP8SharedForwardWeights
 
 
 @dataclass(frozen=True)
@@ -49,21 +49,17 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         grad_enabled: bool,
         shared_root1: torch.Tensor | None,
         shared_root2: torch.Tensor | None,
+        shared_weights: MXFP8SharedForwardWeights | None,
     ) -> torch.Tensor:
         """Run the MX graph and retain this invocation when gradients are required."""
         ctx.weight1 = MXFP8ExpertWeightBinding(root1, shapes[0])
         ctx.weight2 = MXFP8ExpertWeightBinding(root2, shapes[1])
-        ctx.shared_weights = None
-        shared_weights = None
-        if shared_root1 is not None:
-            shared_w1 = MXFP8ExpertWeightBinding(shared_root1, (1, *shared_root1.shape), forward_axis="row")
-            shared_w2 = MXFP8ExpertWeightBinding(shared_root2, (1, *shared_root2.shape), forward_axis="row")
-            ctx.shared_weights = shared_w1, shared_w2
-            shared_weights = shared_w1.resolve('forward'), shared_w2.resolve('forward')
+        del shared_root1, shared_root2  # Explicit tensor inputs carry the shared weight gradients.
+        ctx.shared_weights = shared_weights.bindings if shared_weights is not None else None
         retain_backward = grad_enabled and any(ctx.needs_input_grad)
         state = execution.forward(
             hidden, route, probs, ctx.weight1.resolve('forward'), ctx.weight2.resolve('forward'),
-            retain_backward, shared_weights,
+            retain_backward, shared_weights.physical if shared_weights is not None else None,
         )
         ctx.execution = execution
         ctx.execution_metadata = state.metadata
@@ -101,7 +97,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         # pylint: disable-next=protected-access
         if ctx.workspace is not None and not torch._C._autograd._get_current_graph_task_keep_graph():
             ctx.workspace.release_graph(ctx)
-        return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2
+        return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2, None
 
 
 def execute_mxfp8_experts(
@@ -113,14 +109,15 @@ def execute_mxfp8_experts(
     shapes: tuple[tuple[int, int, int], tuple[int, int, int]],
     execution: Any,
     *,
-    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    shared_weights: MXFP8SharedForwardWeights | None = None,
 ) -> torch.Tensor:
     """Keep root identity across phases and expose physical execution to autograd.
 
-    Each phase resolves the axis consumed by its routed and shared GEMMs.
+    Pass checked shared forward views without retaining them for backward.
     Keep the trainable roots as explicit autograd inputs.
     """
+    shared_roots = tuple(binding.root for binding in shared_weights.bindings) if shared_weights else (None, None)
     return _MXFP8ExpertsFunction.apply(
         hidden, root1, root2, route, probs, shapes, execution, torch.is_grad_enabled(),
-        *(shared_expert_weights or (None, None)),
+        *shared_roots, shared_weights,
     )

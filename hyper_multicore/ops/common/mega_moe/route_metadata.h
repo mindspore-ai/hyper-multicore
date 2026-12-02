@@ -273,7 +273,7 @@ template <bool Summarize, typename Validation>
 __global__ __aicore__ void HMC_UTILITY(Metadata)(GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes,
     int32_t p, int32_t e, int32_t rank, int32_t hidden, int32_t stride, int32_t group,
     int32_t programs, int32_t bytes, int32_t row_stride, int32_t header,
-    Validation validation, GM_ADDR summary = nullptr) {
+    Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
@@ -295,6 +295,18 @@ __global__ __aicore__ void HMC_UTILITY(Metadata)(GM_ADDR input, GM_ADDR offsets,
         BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation);
     } else {
         BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation);
+    }
+    if (zero_bytes > 0) {
+        // Reuse the metadata UB after its final store. Each block owns disjoint 32-byte lines.
+        const int32_t words = zero_bytes / sizeof(int32_t);
+        const int32_t chunk = bytes < 1024 ? bytes / 32 * 8 : 256;
+        AscendC::Duplicate(memory, 0, chunk);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (int64_t start = static_cast<int64_t>(block) * chunk; start < words;
+             start += static_cast<int64_t>(2 * programs) * chunk) {
+            const int32_t left = words - start;
+            Store(zero_storage + start * sizeof(int32_t), memory, left < chunk ? left : chunk);
+        }
     }
 }
 }  // namespace hyper_multicore::moe_route

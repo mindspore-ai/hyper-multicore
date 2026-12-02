@@ -60,7 +60,8 @@ def test_early_forward_preparation_preserves_the_pull_lease(capacity_factor):
     """Pass early preparation only to device routing and keep the lease through execution."""
     prepared = Mock()
     resources = SimpleNamespace(
-        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, device_route_capacity_factor=capacity_factor),
+        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, device_route_capacity_factor=capacity_factor,
+                             compute_split=None),
         workspace=Mock(), prepare_auto_workspace=Mock(), prepare_forward=Mock(return_value=prepared), placement=None,
     )
     hidden, weights = torch.ones(1, 64), (torch.ones(1), torch.ones(1))
@@ -94,7 +95,7 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     workspace = Mock(route_cache=OrderedDict(), route_header_cache=OrderedDict())
     resources = SimpleNamespace(spec=spec, workspace=workspace, prepare_auto_workspace=Mock(), placement=None)
     layer = SimpleNamespace(
-        ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, False)),
+        ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, False, None)),
         _get_execution_resources=Mock(return_value=resources),
         _backend=SimpleNamespace(prepare_shared_tilings=backend.prepare_shared_tilings, forward=Mock()),
     )
@@ -212,8 +213,8 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
     ]
 
 
-@pytest.mark.parametrize('early', [False, True])
-def test_mx_forward_consumes_current_invocation_preparation(early):
+@pytest.mark.parametrize('early, wave', [(False, False), (True, False), (True, True)])
+def test_mx_forward_consumes_current_invocation_preparation(early, wave):
     """Default and budget launches bind this invocation's operands and events."""
     hidden = torch.zeros(2, 64, dtype=torch.bfloat16)
     spec = MegaMoeSpec(2, 64, 128, 2, 1, None, 128, 1, None, 0, 32,
@@ -226,14 +227,17 @@ def test_mx_forward_consumes_current_invocation_preparation(early):
     events = torch.zeros(32)
     metadata = Mock(expert_capacity=128, plan_tokens=2)
     metadata.for_kernel.return_value = metadata
+    wave_scratch = torch.zeros(32, dtype=torch.uint8) if wave else None
     route = SimpleNamespace(metadata=metadata, routed_tokens=hidden, unpermute_mapping=torch.arange(2),
-                            forward_preparation=(plan, (prepared, events)) if early else None)
+                            forward_preparation=(plan, (prepared, events)) if early else None,
+                            launch_scratch=wave_scratch)
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     adapter = execution.MXFP8Execution(resources)
     with (patch.object(adapter, '_launch') as launch,
           patch.object(execution.torch_npu, 'npu_moe_token_unpermute', return_value=hidden.clone())):
         adapter.forward(hidden, route, torch.ones(2, 1), weight, weight, True)
     buffers, _, found_events, found_plan = launch.call_args.args
+    assert launch.call_args.kwargs.get('wave_scratch') is wave_scratch
     assert found_plan is plan
     assert buffers[2] is workspace.source_buffer
     if early:

@@ -83,19 +83,23 @@ def _shared_quant_buffers(name, rows, columns, device):
             for key, shape, dtype in shared_quantized_layout(name, rows, columns)}
 
 
-def _shared_forward_buffers(hidden, width, weight1, weight2, *, group):
+def prepare_shared_forward_buffers(hidden, width, scratch_bytes, *, bounded=False):
+    """Allocate this call's shared states before their physical weight binding."""
     h, device = hidden.shape[-1], hidden.device
     source = hidden.reshape(-1, h).contiguous()
     rows = source.shape[0]
-    return {
-        'group': group,
-        'w1': weight1.row_data, 'w1_scale': weight1.row_scale,
-        'w2': weight2.row_data, 'w2_scale': weight2.row_scale,
-        'x': source, 'gate_up': torch.empty((rows, 2 * width), dtype=torch.bfloat16, device=device),
-        'output': torch.empty_like(source),
-        **_shared_quant_buffers('x', rows, h, device),
-        **_shared_quant_buffers('activation', rows, width, device),
-    }
+    layout = (
+        ('gate_up', (rows, 2 * width), torch.bfloat16),
+        ('output', (rows, h), source.dtype),
+        *shared_quantized_layout('x', rows, h),
+        *shared_quantized_layout('activation', rows, width),
+    )
+    if scratch_bytes:
+        layout += (('bmm_scratch', (scratch_bytes,), torch.uint8),)
+    names, shapes, dtypes = zip(*layout)
+    buffers = (multicore_ops.mx_shared_forward_buffers(source, shapes, dtypes) if bounded else
+               (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in zip(shapes, dtypes)))
+    return {'x': source, **dict(zip(names, buffers))}
 
 
 def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2):
@@ -153,15 +157,16 @@ class MXFP8Execution:
         self.shared_tilings = shared_tilings
         self._profile_scope = None
 
-    def _launch(self, buffers, runtime, events, plan, direction="forward", *, capture_phase=None):
+    def _launch(self, buffers, runtime, events, plan, direction="forward", *, capture_phase=None, wave_scratch=None):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
         profile = mx_profile_capture_enabled()
         if runtime.wave is not None:
-            scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
-            buffers.extend((runtime.wave, scratch))
+            if wave_scratch is None:
+                wave_scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
+            buffers.extend((runtime.wave, wave_scratch))
         if profile:
             scope = current_mx_profile_scope() or self._profile_scope
             if capture_phase is not None and scope is not None:
@@ -225,16 +230,20 @@ class MXFP8Execution:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
             shared = None
             if shared_weights is not None:
-                shared = _shared_forward_buffers(hidden, spec.shared_intermediate_size, *shared_weights,
-                                                 group=plan.forward.shared_group)
-                shared['bmm'] = plan.forward.bmm
-                if plan.forward.host.shared_scratch_bytes:
-                    shared['bmm_scratch'] = torch.empty(plan.forward.host.shared_scratch_bytes,
-                                                       dtype=torch.uint8, device=device)
+                shared = route.local_preparation
+                if shared is None:
+                    shared = prepare_shared_forward_buffers(
+                        hidden, spec.shared_intermediate_size, plan.forward.host.shared_scratch_bytes)
+                w1, w2 = shared_weights
+                shared.update(group=plan.forward.shared_group, bmm=plan.forward.bmm,
+                              w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
                 buffers.extend(shared[name] for name in plan.forward.host.shared_buffer_names)
             if events is None:
                 events = workspace.prepare_event_counters(forward=True)
-            self._launch(buffers, plan.forward, events, plan)
+            if route.launch_scratch is None:
+                self._launch(buffers, plan.forward, events, plan)
+            else:
+                self._launch(buffers, plan.forward, events, plan, wave_scratch=route.launch_scratch)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
             if (retain_backward or not self.nograd_no_clone) and not spec.apply_probs_before_fc2:
                 expert_output = expert_output.clone()

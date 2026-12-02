@@ -28,15 +28,15 @@ from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
 from ...resources import _MegaMoeExecutionResources
 from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
-from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers
+from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
-from .token_wave import token_wave_storage_bytes, validate_token_wave_device
+from .token_wave import token_wave_route_scratch_bytes, token_wave_storage_bytes, validate_token_wave_device
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
 from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
-from .weights import MXFP8ExpertWeightBinding
+from .weights import MXFP8ExpertWeightBinding, MXFP8SharedForwardWeights
 
 
 if TYPE_CHECKING:
@@ -136,6 +136,15 @@ class Resources(_MegaMoeExecutionResources):
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
 
+    def prepare_bounded_local(self, hidden: torch.Tensor, tokens: int,
+                              shared_tilings: SharedMatmulTilings | None) -> tuple[int, Any]:
+        """Prepare feature-specific storage without waiting for the count exchange."""
+        if self.spec.compute_split is not None:
+            capacity = min(self.spec.ep_size * tokens * self.spec.top_k, (1 << 32) - 1)
+            return token_wave_route_scratch_bytes(self.spec, capacity), None
+        scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
+        return 0, prepare_shared_forward_buffers(hidden, self.spec.shared_intermediate_size, scratch_bytes, bounded=True)
+
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
         shared_tilings: SharedMatmulTilings | None = None,
@@ -183,24 +192,30 @@ def validate_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.
             raise ValueError("MX physical weights and hidden states must share a device")
 
 
-def validate_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
-                            hidden: torch.Tensor) -> None:
-    """Check the local Dense weights in their original output-by-input layout."""
+def prepare_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
+                           hidden: torch.Tensor) -> MXFP8SharedForwardWeights:
+    """Check and borrow the current Dense forward views before route agreement."""
     h, width = module.hidden_size, module.shared_intermediate_size
     weight1, weight2 = weights
-    for root, shape in ((weight1, (2 * width, h)), (weight2, (h, width))):
+
+    def bind(root, shape):
         if not isinstance(root, torch.Tensor) or tuple(root.shape) != shape:
             raise ValueError(f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}")
         if root.device != hidden.device:
             raise ValueError("MX shared expert weights and hidden states must share a device")
-        MXFP8ExpertWeightBinding(root, (1, *shape), forward_axis="row").resolve("forward")
+        binding = MXFP8ExpertWeightBinding(root, (1, *shape), forward_axis="row")
+        return binding, binding.resolve("forward")
+
+    first, first_physical = bind(weight1, (2 * width, h))
+    second, second_physical = bind(weight2, (h, width))
+    return MXFP8SharedForwardWeights((first, second), (first_physical, second_physical))
 
 
 def forward(
     module: MegaMoeExperts, hidden_states: torch.Tensor, hidden_flat: torch.Tensor,
     topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor],
     resources: Resources, route: PreparedTopKRoute, *,
-    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    shared_weights: MXFP8SharedForwardWeights | None = None,
     shared_tilings: SharedMatmulTilings | None = None,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
@@ -210,6 +225,6 @@ def forward(
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
                                shared_tilings=shared_tilings)
     args = (hidden_states, *weights, route, topk_weights, shapes, execution)
-    if shared_expert_weights is None:
+    if shared_weights is None:
         return execute_mxfp8_experts(*args)
-    return execute_mxfp8_experts(*args, shared_expert_weights=shared_expert_weights)
+    return execute_mxfp8_experts(*args, shared_weights=shared_weights)
