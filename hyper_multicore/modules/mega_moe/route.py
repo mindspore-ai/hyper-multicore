@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.distributed as dist
 
+from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
@@ -315,12 +316,11 @@ def _compute_route_metadata(
 ) -> RouteMetadata:
     """Build exact element offsets without padding or route truncation."""
     if counts_by_source.device.type == "npu" and counts_by_source.dtype == torch.int32:
-        from hyper_multicore._device import device_ub_bytes  # pylint: disable=import-outside-toplevel
         ub = device_ub_bytes(counts_by_source.device.index)
         e,p,local = spec.num_experts,spec.ep_size,spec.local_experts
         stride=(e+31)//32*32
         span = (p - 1) * counts_by_source.stride(0) + e
-        if (counts_by_source.stride(1) == 1 and counts_by_source.stride(0) >= e
+        if (ub is not None and counts_by_source.stride(1) == 1 and counts_by_source.stride(0) >= e
                 and ((span+7)//8*8+3*stride+2*((local+7)//8*8))*4 <= ub//4*3):
             off,sz=multicore_ops.route_offsets(counts_by_source, spec.rank_id, ub, spec.hidden_size)
             pull = spec.dispatch_mode == "pull"

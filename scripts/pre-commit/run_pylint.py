@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Run pylint for pre-commit on staged Python files."""
+"""Run project and Jenkins Pylint rules on the selected Python files."""
 
 from __future__ import annotations
 
@@ -52,9 +52,12 @@ def main() -> int:
         return 0
 
     repo_root = _repo_root()
-    command = ["pylint", f"--rcfile={repo_root / '.pylintrc'}"] + files
-    result = subprocess.run(command, cwd=repo_root, check=False)
-    return result.returncode
+    command = [sys.executable, "-m", "pylint", f"--rcfile={repo_root / '.pylintrc'}"]
+    status = 0
+    for file_name in files:
+        result = subprocess.run(command + [file_name], cwd=repo_root, check=False)
+        status = status or result.returncode
+    return status
 
 
 if __name__ == "__main__":

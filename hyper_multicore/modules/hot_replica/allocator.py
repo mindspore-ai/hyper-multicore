@@ -23,11 +23,9 @@ import sys
 from types import ModuleType
 
 import torch
+from hyper_multicore._device import require_device_ub_bytes as _device_ub_bytes
 from hyper_multicore._loader import validate_native_compatibility
 from hyper_multicore._native_manifest import SHMEM_DEPENDENCIES
-
-# Public enum from CANN's acl/acl_platform.h; the capacity itself is queried.
-from hyper_multicore._device import device_ub_bytes as _device_ub_bytes
 
 
 def native_library_path(filename: str) -> Path:
@@ -81,7 +79,7 @@ def load_allocator() -> ModuleType:
 
 
 def allocate_experts(counts: torch.Tensor, capacity: int) -> list[torch.Tensor]:
-    """Run expert placement with the current device's CANN-reported UB budget."""
+    """Run expert placement with the current device's UB budget."""
     if counts.device.type != "npu":
         raise ValueError("HotReplica placement requires counts on an Ascend NPU")
     return load_allocator().allocate(counts, capacity, _device_ub_bytes(counts.device.index))

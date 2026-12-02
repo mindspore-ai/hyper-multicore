@@ -7,6 +7,7 @@ repos:
         language: python
         additional_dependencies:
           - pylint==3.3.7
+          - astroid==3.3.11
         types:
           - python
         require_serial: true

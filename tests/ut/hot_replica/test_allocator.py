@@ -14,11 +14,14 @@
 # ============================================================================
 """CPU contracts for native HotReplica allocator loading and device UB forwarding."""
 
-from types import ModuleType
+from contextlib import nullcontext
+from ctypes import Array
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from hyper_multicore import _device
 from hyper_multicore.modules.hot_replica import allocator
 from tests.common.mark_utils import arg_mark
 
@@ -51,3 +54,36 @@ def test_allocator_cache_preserves_native_entry_and_forwards_ub() -> None:
         assert original_allocate.call_args_list[1].args == (counts, 256, 191 * 1024)
     finally:
         allocator.load_allocator.cache_clear()
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_allocator_uses_legacy_ub_query_only_when_packaged_capacity_is_missing() -> None:
+    """HotReplica can still obtain a required budget with older native metadata."""
+    counts = Mock(spec=torch.Tensor)
+    counts.device = SimpleNamespace(type="npu", index=3)
+    native = Mock()
+
+    def legacy_query(attribute: int, value: Array, length: int) -> int:
+        """Return the byte count in the same string buffer as the CANN API."""
+        del attribute, length
+        value.value = b"196608"
+        return 0
+
+    _device.require_device_ub_bytes.cache_clear()
+    try:
+        with (
+            patch.object(allocator, "load_allocator", return_value=native),
+            patch.object(_device, "device_ub_bytes", side_effect=[196608, None]),
+            patch.object(_device, "_platform_query", return_value=legacy_query) as platform_query,
+            patch.object(torch, "npu", SimpleNamespace(device=nullcontext), create=True),
+        ):
+            allocator.allocate_experts(counts, 128)
+            platform_query.assert_not_called()
+            _device.require_device_ub_bytes.cache_clear()
+            allocator.allocate_experts(counts, 256)
+            platform_query.assert_called_once_with()
+            assert [call.args for call in native.allocate.call_args_list] == [
+                (counts, 128, 196608), (counts, 256, 196608),
+            ]
+    finally:
+        _device.require_device_ub_bytes.cache_clear()
