@@ -18,6 +18,7 @@
 # pylint: disable=protected-access
 from dataclasses import replace
 import json
+import struct
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -267,3 +268,67 @@ def test_builder_order_preserves_task_owners_events_and_transport(precision, mod
             changed |= first['tasks'] != second['tasks']
         assert serialize_runtime_config(right)
     assert changed
+
+
+@pytest.mark.parametrize('policy,local_experts', [
+    ('auto', 1), ('two_expert_pipeline', 3), ('builder_order', 3), ('token_wave', 3),
+])
+def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_experts):
+    """Release Combine per expert and gate whole-expert dW on rank-local dX completion."""
+    spec = MegaMoeSpec(512, 7168, 3072, 8 * local_experts, 2, None, 2048, 8, None, 1, 32,
+                       precision='mxfp8', dispatch_mode='pull', architecture=3510, transport_engine='udma',
+                       schedule_policy=policy, compute_split=256 if policy == 'token_wave' else None)
+    runtime = build_mxfp8_runtime(spec, forward=False)
+    cfg = runtime.config
+    plan = explain_schedule(cfg)
+    stages = plan['schedule']['template_stages' if runtime.wave_descriptor else 'stages']
+
+    def task_id(stage, expert, lane=0):
+        start, count = stages[stage]
+        return start + expert * (count // local_experts) + lane
+
+    producers = [('quant_input', 'da'), ('activation_grad', 'dx')]
+    if runtime.wave_descriptor:
+        producers.extend((('quant_input', 'dw_down'), ('activation_grad', 'dw_up')))
+    for expert in range(local_experts):
+        for producer, consumer in producers:
+            event = cfg.all_tasks[task_id(producer, expert)].trigger_event
+            assert all(cfg.all_tasks[task_id(consumer, expert, lane)].dependent_event == event
+                       for lane in range(spec.num_cube_cores))
+
+    for tid, task in plan['tasks'].items():
+        if task['type'] == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+            put = cfg.all_tasks[tid]
+            expert = put.inputs[0].base_ptr_offset % local_experts
+            assert put.dependent_event == cfg.all_tasks[task_id('dx', expert)].trigger_event
+
+    if runtime.wave_descriptor:
+        roles = ('quant_input', 'da', 'activation_grad', 'dx', 'dw_down', 'dw_up')
+        assert struct.unpack('<12I', runtime.wave_descriptor)[6:] == tuple(stages[role][0] for role in roles)
+        return
+
+    joins = [cfg.all_tasks[tid] for tid, task in plan['tasks'].items()
+             if task['type'] == TaskType.TASK_BEGIN_TASK_GRAPH]
+    assert [task.dependent_event for task in joins] == [cfg.all_tasks[task_id('dx', expert)].trigger_event
+                                                        for expert in range(local_experts)]
+    join_event = joins[0].trigger_event
+    assert all(task.trigger_event == join_event for task in joins)
+    assert cfg.all_event_num_triggers[join_event] == local_experts
+
+    expected = []
+    if policy == 'builder_order':
+        expected.extend((stage, expert) for stage in ('da', 'dx')
+                        for expert in range(local_experts))
+    else:
+        expected.append(('da', 0))
+        for expert in range(local_experts):
+            if expert + 1 < local_experts:
+                expected.append(('da', expert + 1))
+            expected.append(('dx', expert))
+    for stage in ('dw_down', 'dw_up'):
+        for expert in range(local_experts):
+            expected.append((stage, expert))
+            assert all(cfg.all_tasks[task_id(stage, expert, lane)].dependent_event == join_event
+                       for lane in range(spec.num_cube_cores))
+    for lane, queue in enumerate(plan['queues'][:spec.num_cube_cores]):
+        assert queue['tasks'] == [task_id(stage, expert, lane) for stage, expert in expected]

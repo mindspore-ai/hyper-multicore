@@ -3,6 +3,7 @@ import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -89,13 +90,14 @@ def resolve_shared_stage_endpoints(
 class ExpertStages:
     """Bind logical math roles to existing task ranges, without changing the DAG."""
     ranges: dict
-    cubes: tuple
+    front_cubes: tuple
+    tail_cubes: tuple
+    deferred_cubes: tuple
     vectors: tuple
     cores: int
     experts: int
-    forward: bool
-    original_cubes: tuple
-    original_vectors: tuple
+    builder_cubes: tuple
+    builder_vectors: tuple
 
     def tasks(self, role, expert, lane):
         """Return the tasks for an expert stage and worker."""
@@ -106,7 +108,7 @@ class ExpertStages:
         return range(begin + expert * width + lane, begin + (expert + 1) * width, self.cores)
 
 
-def _expert_stages(graph, spec, forward, cfg):
+def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
     """Identify which expert and math stage own each scheduled task."""
     # These are mathematical roles, not descriptor ports or physical worker IDs.
     if spec.precision == 'bf16':
@@ -118,10 +120,14 @@ def _expert_stages(graph, spec, forward, cfg):
         aliases = {'activation': 'swiglu_quant', 'dw_down': 'dw2', 'dw_up': 'dw1',
                    'quant_input': 'quant_x' if forward else 'quant_dy', 'activation_grad': 'swiglu_grad_quant'}
     cubes = ('up', 'down') if forward else ('dw_down', 'da', 'dx', 'dw_up')
+    front = 1 if forward else 2
+    tail = len(cubes)
+    if cube_path:
+        cube_roles = {aliases.get(role, role): role for role in cubes}
+        cubes = tuple(cube_roles[op] for op in (*cube_path, *deferred_cubes))
+        front, tail = 1, len(cube_path)
     vectors = ('activation',) if forward else ('activation_grad',)
     if spec.precision == 'mxfp8':
-        if not forward:
-            cubes = ('dw_down', 'da', 'dw_up', 'dx')
         restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
         vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0
@@ -139,9 +145,14 @@ def _expert_stages(graph, spec, forward, cfg):
                     queues[(tid - begin) % width % spec.num_cube_cores].append(int(tid))
                     break
         return tuple(tuple(queue) for queue in queues)
-    return ExpertStages(MappingProxyType(ranges), cubes, vectors, spec.num_cube_cores,
-                        spec.local_experts, forward,
-                        project(cfg.cube_task_indices[:cfg.task_index_num[0]], cubes),
+    cube_indices = cfg.cube_task_indices[:cfg.task_index_num[0]]
+    if cube_path:
+        # The routed plan supplies the stage order; tasks within each stage keep their builder order.
+        cube_ranges = (ranges[role] for role in cubes)
+        cube_indices = chain.from_iterable(range(begin, begin + count) for begin, count in cube_ranges)
+    return ExpertStages(MappingProxyType(ranges), cubes[:front], cubes[front:tail], cubes[tail:], vectors,
+                        spec.num_cube_cores, spec.local_experts,
+                        project(cube_indices, cubes),
                         project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors))
 
 
@@ -149,15 +160,17 @@ def _two_expert_pipeline(stages):
     """Interleave adjacent experts; leave task coverage and dependencies intact."""
     cubes = [[] for _ in range(stages.cores)]
     vectors = [[] for _ in range(2 * stages.cores)]
-    front = 1 if stages.forward else 2
     for lane in range(stages.cores):
         for expert in range(stages.experts + 1):
             if expert < stages.experts:
-                for role in stages.cubes[:front]:
+                for role in stages.front_cubes:
                     cubes[lane].extend(stages.tasks(role, expert, lane))
             if expert:
-                for role in stages.cubes[front:]:
+                for role in stages.tail_cubes:
                     cubes[lane].extend(stages.tasks(role, expert - 1, lane))
+        for role in stages.deferred_cubes:
+            for expert in range(stages.experts):
+                cubes[lane].extend(stages.tasks(role, expert, lane))
         if len(stages.vectors) > 2:
             for expert in range(stages.experts):
                 for role in stages.vectors:
@@ -173,11 +186,11 @@ def _two_expert_pipeline(stages):
 
 
 def _builder_order(stages):
-    """Keep builder math order on the shared fixed owners; communication owner queues remain fixed."""
+    """Traverse the builder's stage ranges on the fixed math owners."""
     vectors = [[] for _ in range(2 * stages.cores)]
-    for lane, queue in enumerate(stages.original_vectors):
+    for lane, queue in enumerate(stages.builder_vectors):
         vectors[2 * lane] = list(queue)
-    return [list(queue) for queue in stages.original_cubes], vectors
+    return [list(queue) for queue in stages.builder_cubes], vectors
 
 
 # Add implemented policies here; no placeholder strategies or dynamic plugins.
@@ -201,11 +214,12 @@ def describe_schedule_policy(name):
             'architecture': 'arch35'}
 
 
-def configure_expert_queues(cfg, graph, spec, *, forward, shared_tasks=(), shared_candidates=()):
+def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
+                          shared_candidates=()):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
-    stages = _expert_stages(graph, spec, forward, cfg)
+    stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
     describe_schedule_policy(spec.schedule_policy)
     cubes, math = _POLICIES[spec.schedule_policy](stages)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
@@ -213,7 +227,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, shared_tasks=(), share
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
-    for task_id in shared_tasks:
+    for task_id in tail_tasks:
         task = cfg.all_tasks[task_id]
         lane = task.task_index % spec.num_cube_cores
         on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE

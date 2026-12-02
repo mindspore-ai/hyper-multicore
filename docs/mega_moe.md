@@ -532,7 +532,7 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 
 | 参数 | 可选值 | BF16 · A2 / A3 | BF16 / MXFP8 · A5 |
 | --- | --- | --- | --- |
-| `policy` | `None`（默认）、`"two_expert_pipeline"`、`"builder_order"`、`"token_wave"` | 用 `None`，由 lowering 选择队列。指定策略名会报错。 | `None` 等同 `"two_expert_pipeline"`，交错相邻专家的数学阶段。`"builder_order"` 保留建图时的数学任务相对顺序。`"token_wave"` 启用 MXFP8 行块流水。 |
+| `policy` | `None`（默认）、`"two_expert_pipeline"`、`"builder_order"`、`"token_wave"` | 用 `None`，由 lowering 选择队列。指定策略名会报错。 | `None` 等同 `"two_expert_pipeline"`，交错相邻专家的数学阶段。`"builder_order"` 按 Host 计划的阶段顺序遍历数学任务。`"token_wave"` 启用 MXFP8 行块流水。 |
 | `queue_ready_lookahead` | `None`（默认）、整数 `0`、`1`、`8` | compact 的窗口只作用于 Vector 队列，`None` 保留默认 `256`，Cube 始终 FIFO。dense 使用 FIFO，接受 `None` 或 `0`。 | 默认等同 `0`。窗口作用于 Cube 和数学 Vector 的主队列。MXFP8 插空候选独立于窗口，通信 Vector 始终 FIFO。 |
 | `batch_experts` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 将每个 GMM 阶段的逐专家描述符合并为批处理，取消逐专家流水重排。dense 与 compact 均可用，compact 保留 Vector 就绪扫描。[融合副本](hot_replica.md#与-megamoe-配置的关系)使用逐专家任务，以便独立预取各投影的权重。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
@@ -607,6 +607,11 @@ tuning = MegaMoeTuningOptions(
 设备绑定及构图阶段校验架构和实际分桶。显式请求 compact 或非零 Vector 窗口时，
 若某个分桶只能使用 dense，会报错。A2、A3 使用策略名也会在构图时报错。
 A5 的 `builder_order`、`two_expert_pipeline` 和数学窗口适用于 MTE 与 UDMA。
+
+MXFP8 路由反向在相应 `dX` 写回后发起 Combine。`dW2`、`dW1` 按整专家归约并纳入反向完成条件。
+`builder_order` 逐阶段遍历本 rank 的专家，`two_expert_pipeline` 交错下一专家的 `dA` 和上一专家的 `dX`。
+这两种策略都在本 rank 的全部专家完成 `dX` 后启动权重梯度，各专家的 Combine 仍可独立启动。
+`token_wave` 在设备就绪窗口里优先选择 `dA`、`dX` Wave，也可以在行块等待期间执行已就绪的权重梯度。
 
 在 `ascend950` 上，MegaMoE 的 Push 和 Pull 使用相同的默认依赖轮询间隔，Cube 为 10 微秒、Vector 为
 30 微秒，适用于 EP 入口就绪等待及未指定任务级间隔的依赖等待。
