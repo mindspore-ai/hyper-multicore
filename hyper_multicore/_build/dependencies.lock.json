@@ -253,7 +253,7 @@
         "patches": [
           {
             "path": "hyper_multicore/ops/patches/blaze_gmm_logical_workers.patch",
-            "sha256": "76cd743f4ce1f41cdde5ae1ba8953a32d2535f58f64dcaaa6a56821bd3fd9f36",
+            "sha256": "5b724d1773a2d9f9f87e79c6f21959cb5b269585ece0c7b10c48cf0cf7a0e8f1",
             "purpose": "BF16 and MXFP8 GMM task-local entry and logical-worker binding for arch35; standard mathematics unchanged",
             "architectures": [
               "arch35"

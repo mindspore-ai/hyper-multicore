@@ -34,7 +34,8 @@ def test_one_frontend_dispatches_without_owning_external_weights(precision):
             result = layer(hidden, ids, probs, tokens_per_expert=counts, expert_weights=roots)
             assert result is forward.return_value
             prepare.assert_called_once_with(flat, ids, probs, counts, roots, resources,
-                                            weight_error=False, tiling_error=None, planner=None, prepare_execution=None)
+                                            weight_error=False, tiling_error=None, planner=None,
+                                            prepare_execution=None, prepare_local=None)
             forward.assert_called_once_with(layer, hidden, flat, ids, probs, roots, resources, route)
         assert not layer.state_dict()
     finally:

@@ -25,13 +25,17 @@ from hyper_multicore.torch.ops import _load_native
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 7
+_MXFP8_ABI_VERSION = 9
 
 
 @lru_cache(maxsize=1)
-def require_mxfp8_backend() -> None:
+def mxfp8_backend_version() -> int:
     _load_native()
-    version = torch.ops.hyper_multicore.mega_moe_mxfp8_abi_version()
+    return torch.ops.hyper_multicore.mega_moe_mxfp8_abi_version()
+
+
+def require_mxfp8_backend() -> None:
+    version = mxfp8_backend_version()
     if version != _MXFP8_ABI_VERSION:
         raise RuntimeError(f'MXFP8 MegaMoE adapter ABI mismatch (expected {_MXFP8_ABI_VERSION}, found {version}). '
                            'Rebuild the local multicore component.')
@@ -45,6 +49,7 @@ def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tenso
         rank=spec.rank_id, ep=spec.ep_size, experts=spec.num_experts, hidden=spec.hidden_size,
         local_tokens=spec.local_num_tokens, cube_count=spec.num_cube_cores,
         runtime_bytes=runtime.numel(), event_bytes=events.numel(),
+        wave_buffer=len(buffers) - 2 if spec.compute_split is not None else 0,
     )
 
 
@@ -55,7 +60,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
     geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
-                spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel())
+                spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
+                len(buffers) - 2 if spec.compute_split is not None else 0)
     key = (runtime.device, sizes, geometry)
     cached = None if cache is None else cache.get(key)
     stream = torch.npu.current_stream(runtime.device) if runtime.device.type == 'npu' else None
@@ -69,7 +75,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         return tensor
     metadata = serialize_mx_launch_metadata(
         sizes, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
-        local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7])
+        local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
+        wave_buffer=geometry[8])
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
     if cache is not None:
         ready = None

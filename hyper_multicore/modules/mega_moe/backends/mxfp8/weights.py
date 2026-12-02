@@ -88,3 +88,11 @@ class MXFP8ExpertWeightBinding:
         if axis == 'col':
             return MXFP8PhysicalWeight(self.logical_shape, col_data=data, col_scale=scale)
         return MXFP8PhysicalWeight(self.logical_shape, row_data=data, row_scale=scale)
+
+
+@dataclass(frozen=True)
+class MXFP8SharedForwardWeights:
+    """Borrow the checked forward views and keep their root bindings for backward."""
+
+    bindings: tuple[MXFP8ExpertWeightBinding, MXFP8ExpertWeightBinding]
+    physical: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight]

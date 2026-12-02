@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
@@ -60,6 +60,7 @@ def prepare_expert_invocation(
     tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
+    prepare_local: Callable[[int], tuple[int, Any]] | None = None,
 ) -> Iterator[PreparedTopKRoute]:
     """Converge preflight errors on the existing route collective before physical binding.
 
@@ -110,6 +111,10 @@ def prepare_expert_invocation(
             options["prepare_workspace"] = prepare_workspace
             if resources.spec.device_route_capacity_factor is not None:
                 options["prepare_execution"] = prepare_execution or resources.prepare_forward
+                if resources.spec.compute_split is not None and prepare_local is None:
+                    prepare_local = partial(resources.prepare_bounded_local, hidden, shared_tilings=None)
+                if prepare_local is not None:
+                    options["prepare_local"] = prepare_local
         elif pull:
             with torch.inference_mode(False):
                 resources.workspace.ensure(resources.spec, hidden.dtype, hidden.device)

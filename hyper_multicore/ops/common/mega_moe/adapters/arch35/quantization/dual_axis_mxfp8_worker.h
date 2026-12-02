@@ -176,8 +176,9 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                      GM_ADDR group_list, GM_ADDR row, GM_ADDR row_scale,
                                      GM_ADDR column, GM_ADDR column_scale,
-                                     GM_ADDR probability = nullptr, GM_ADDR origin = nullptr,
-                                     GM_ADDR grad_probability = nullptr, uint64_t origin_rows = 0) {
+                                     int64_t row_begin, int64_t row_count,
+                                     GM_ADDR probability, GM_ADDR origin,
+                                     GM_ADDR grad_probability, uint64_t origin_rows) {
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -189,11 +190,20 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
     AscendC::Trap();
     return;
   }
-  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale, start, 0, count, probability, origin, grad_probability);
+  if (row_count == -1 && row_begin == 0) {
+    row_count = count;
+  } else if (row_begin < 0 || row_count < 0 || row_begin > count || row_count > count - row_begin ||
+             row_begin % 64 != 0 || (row_count % 64 != 0 && row_count != count - row_begin)) {
+    AscendC::Trap();
+    return;
+  }
+  ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale,
+                      start, row_begin, row_count, probability, origin, grad_probability);
 }
 
 __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,
-                                        const __gm__ MxLaunchDescriptor* launch) {
+                                        const __gm__ MxLaunchDescriptor* launch,
+                                        int64_t row_begin = 0, int64_t row_count = -1) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
   // Two-output restoration keeps only packed column data and scale. Gradient tasks need both axes.
   const bool column_only = task.num_outputs == 2;
@@ -236,7 +246,8 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     column_only ? nullptr : input_list[task.outputs[0].input_position],
     column_only ? nullptr : input_list[task.outputs[1].input_position],
     input_list[task.outputs[column_only ? 0 : 2].input_position],
-    input_list[task.outputs[column_only ? 1 : 3].input_position], probability, origin, grad_probability,
+    input_list[task.outputs[column_only ? 1 : 3].input_position], row_begin, row_count,
+    probability, origin, grad_probability,
     probability ? launch->buffer_bytes[record.origin_position] /
                   ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0);
 }

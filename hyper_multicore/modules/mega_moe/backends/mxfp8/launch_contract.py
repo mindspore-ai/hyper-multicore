@@ -11,14 +11,14 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         'rank', 'ep', 'experts', 'hidden', 'local_tokens', 'cube_count',
     )] + [('runtime_bytes', ctypes.c_uint64), ('event_bytes', ctypes.c_uint64)] + [
         ('magic', ctypes.c_uint32), ('version', ctypes.c_uint32),
-        ('buffer_count', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+        ('buffer_count', ctypes.c_uint32), ('wave_buffer', ctypes.c_uint32),
         ('buffer_bytes', ctypes.c_uint64 * MAX_GRAPH_BUFFERS),
     ]
 
 
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
-    local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int,
+    local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -33,7 +33,8 @@ def serialize_mx_launch_metadata(
     for name, value in fields.items():
         setattr(record, name, value)
     record.magic = 0x4D584C47
-    record.version, record.reserved = 1, 0
+    record.version = 2 if wave_buffer else 1
+    record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size

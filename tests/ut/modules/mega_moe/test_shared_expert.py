@@ -490,7 +490,16 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad',
                         lambda output, mapping, rows, top_k: output.clone())
 
-    y = execute_mxfp8_experts(h, *routed, route, probs, shapes, runner, shared_expert_weights=shared)
+    layer = SimpleNamespace(hidden_size=64, shared_intermediate_size=128)
+    prepared_weights = backend.prepare_shared_weights(layer, shared, h)
+    resolve = backend.MXFP8ExpertWeightBinding.resolve
+
+    def resolve_current(binding, phase):
+        assert phase != 'forward' or binding.forward_axis != 'row'
+        return resolve(binding, phase)
+
+    monkeypatch.setattr(backend.MXFP8ExpertWeightBinding, 'resolve', resolve_current)
+    y = execute_mxfp8_experts(h, *routed, route, probs, shapes, runner, shared_weights=prepared_weights)
     torch.testing.assert_close(y, torch.full_like(h, 7))
     for root, col_data in zip(shared, fresh_col_data):
         root.row_data = root.row_scale = None
@@ -511,8 +520,8 @@ def test_shared_expert_public_configuration_and_weight_shapes():
     layer = MegaMoeExperts(**sizes, precision='mxfp8', shared_intermediate_size=256)
     try:
         hidden = torch.empty(1, 64, dtype=torch.bfloat16)
-        backend.validate_shared_weights(layer, (_root((512, 64)), _root((64, 256))), hidden)
+        backend.prepare_shared_weights(layer, (_root((512, 64)), _root((64, 256))), hidden)
         with pytest.raises(ValueError, match='Dense roots'):
-            backend.validate_shared_weights(layer, (_root((64, 512)), _root((64, 256))), hidden)
+            backend.prepare_shared_weights(layer, (_root((64, 512)), _root((64, 256))), hidden)
     finally:
         layer.close()

@@ -23,6 +23,7 @@ import inspect
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -30,6 +31,8 @@ from unittest.mock import patch
 from hyper_multicore.diagnostics.common.session import _reset_active_session_for_test
 from hyper_multicore.diagnostics import DiagnosticAction, schedule
 from hyper_multicore.diagnostics.profiler import api as torch_profiler
+from hyper_multicore.diagnostics.profiler.cycle_trace import _thread_metadata_events
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import token_wave_track
 from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments
 from hyper_multicore.diagnostics.common.session import _get_active_session
 from hyper_multicore.torch import ops as multicore_adapter
@@ -177,6 +180,29 @@ def test_invocation_tags_survive_trace_export():
     event = next(event for event in trace.trace_events if event["ph"] == "X")
     assert event["args"]["phase"] == "backward"
     assert event["args"]["direction"] == "backward"
+
+
+def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
+    ordinary = LaunchArguments(object(), None, None, None)
+    runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")
+    context = SimpleNamespace(runtime=runtime, ordinary_arguments=lambda: ordinary)
+    with torch_profiler.mega_kernel_profile(granularity="wave") as profiler:
+        assert profiler.prepare_call(context).runtime_config is ordinary.runtime_config
+    result = profiler.export_chrome_trace(tmp_path / "trace.json")
+    assert result["megaKernelCycleTrace"]["unsupportedWaveCalls"] == {"WholeExpert": 1}
+    assert result["traceEvents"] == []
+
+    accumulator = torch_profiler._TraceAccumulator(0)
+    for workers in (((1, 0), (2, 5)), ((1, 1), (2, 0), (2, 1), (2, 5))):
+        records = [dict(core_type=core, block_id=block) for core, block in workers]
+        events = _thread_metadata_events(0, 0, "TokenWave", records, profile_track=token_wave_track)
+        accumulator._append_events(events, None, 0)  # Metadata needs no invocation context.
+    names = {event["tid"]: event["args"]["name"] for event in accumulator.trace_events
+             if event["name"] == "thread_name"}
+    order = {names[event["tid"]]: event["args"]["sort_index"] for event in accumulator.trace_events
+             if event["name"] == "thread_sort_index"}
+    assert len(set(order.values())) == len(order)
+    assert sorted(order, key=order.get) == ["AIC/0", "AIC/1", "AIV0/0", "AIV1/0", "AIV1/2"]
 
 
 class _FakeNpu:

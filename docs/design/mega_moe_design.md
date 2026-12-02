@@ -197,6 +197,17 @@ A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排
 A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
+MXFP8 Token Wave 复用专家任务描述符作为数学模板，设备根据每次调用的专家实际行数生成 Tile。
+AIV1 执行静态通信队列。完成 GET 后按与各计算 Tile 相交的行数发布信用，PUT 等待其覆盖的 Tile 写回。
+AIC0 按就绪情况发布 Wave。AIV0 和 AIV1 通过各自的 FIX ring 观察 GMM 写回，最后一个块完成后才发布
+Tile 的后继就绪。最后一次 GET 和首阶段 GMM 的最后一次 FIX 信用分别置位。两张位图按调用的 Tile 容量分配，
+AIV0 从中读取窗口内的就绪 Tile，优先执行激活量化。每个 AIV 排空配对的 ring 后发布全局完成信用。
+反向 AIC 在 `dW1`、`dW2` 结束后才关闭
+ring，权重梯度仍进入整次 kernel 的完成条件。
+
+在整个 Wave 的 M 块均完整时，Cube 复用同一 Blaze batch。只要该 Wave 含短尾，整个 Wave 都走通用 GMM。
+`explain_schedule()` 的 Token Wave 输出列出实际消费的 AIV1 队列、数学模板范围和有效计算分片。
+
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
 传输任务，并按本地 rank 错开目标顺序。它调整队列索引，不改变数学计算，用于缓解多源并发写入同一 peer 造成的拥塞；当前实现见
 [revise_task_queue](../../hyper_multicore/scheduler/scheduler.py)。
