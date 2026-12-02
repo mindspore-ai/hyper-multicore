@@ -101,10 +101,12 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
 
 @pytest.mark.parametrize('growth', [False, True])
 @pytest.mark.parametrize('fail', [False, True])
-def test_bounded_route_joins_device_stream_without_host_readback(fail, growth):
-    """Join device metadata work before launching experts."""
+def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth):
+    """Order steady permutation before metadata and validate before collective growth."""
     spec = replace(specification(), device_route_capacity_factor=1.0)
     events = []
+    work = Mock()
+    work.wait.side_effect = lambda: events.append('gather_wait')
     caller = SimpleNamespace(wait_stream=lambda stream: events.append('join'))
     side = SimpleNamespace(wait_stream=lambda stream: None,
                            synchronize=lambda: events.append('validate'))
@@ -120,7 +122,6 @@ def test_bounded_route_joins_device_stream_without_host_readback(fail, growth):
     views = [getattr(metadata.for_kernel(unit), name) for unit in (1, spec.hidden_size) for name in fields]
     prepared = object()
     def _prepare(*args):
-        assert events[-2:] == ['workspace', 'permute']
         assert args == (128, 128, tensor)
         events.append('prepare')
         return prepared
@@ -128,7 +129,6 @@ def test_bounded_route_joins_device_stream_without_host_readback(fail, growth):
         events.append('permute')
         return tensor, tensor
     def _bind(*_):
-        assert not events
         events.append('metadata')
         if fail:
             raise RuntimeError('native launch failed')
@@ -138,7 +138,7 @@ def test_bounded_route_joins_device_stream_without_host_readback(fail, growth):
     with (patch.object(route.torch.npu, 'current_stream', return_value=caller),
           patch.object(route.torch.npu, 'stream', return_value=nullcontext()),
           patch.object(route, '_dynamic_route_payload', return_value=(counts, object(), False)),
-          patch.object(route, '_start_dynamic_gather', return_value=(counts, Mock())),
+          patch.object(route, '_start_dynamic_gather', return_value=(counts, work)),
           patch.object(route.multicore_ops, 'bounded_route', side_effect=_bind),
           patch('hyper_multicore._device.device_ub_bytes', return_value=192*1024),
           patch.object(route, '_permute_dynamic_pull', side_effect=_permute),
@@ -158,9 +158,13 @@ def test_bounded_route_joins_device_stream_without_host_readback(fail, growth):
             assert result.forward_preparation is prepared
             assert result.metadata.expert_capacity == 128
             torch.testing.assert_close(result.metadata.group_list, torch.tensor([4, 6]))
-    expected = ['metadata']
-    if not fail:
-        if growth:
-            expected.append('validate')
-        expected.extend(['workspace', 'permute', 'prepare'])
-    assert events == [*expected, 'join']
+    if growth:
+        expected = ['gather_wait', 'metadata']
+        if not fail:
+            expected.extend(['validate', 'workspace', 'permute', 'prepare'])
+        expected.append('join')
+    else:
+        expected = ['workspace', 'permute', 'gather_wait', 'metadata']
+        if not fail:
+            expected.append('prepare')
+    assert events == expected

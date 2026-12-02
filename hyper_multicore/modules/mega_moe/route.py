@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any
@@ -1057,6 +1058,24 @@ def _prepare_dynamic_route(
         permuted, counts, summary, host_rows, metadata, work, gathered, spec, workspace, hidden_states.device, tokens)
 
 
+@contextmanager
+def _bounded_route_side_stream(workspace: MegaMoeWorkspace, caller: Any, device: Any,
+                               inputs: tuple[torch.Tensor | None, ...]) -> Iterator[Any]:
+    """Retain inputs on the preparation stream and join it even on failure."""
+    stream = workspace.route_preparation_stream
+    if stream is None:
+        stream = torch.npu.Stream(device=device)
+        workspace.route_preparation_stream = stream
+    stream.wait_stream(caller)
+    for tensor in inputs:
+        if tensor is not None:
+            tensor.record_stream(stream)
+    try:
+        yield stream
+    finally:
+        caller.wait_stream(stream)
+
+
 def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
@@ -1075,40 +1094,41 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     capacity = _device_route_capacity(spec, tokens)
     plan_tokens = max(128, _align_capacity(tokens))
     caller = torch.npu.current_stream(hidden.device)
-    stream = workspace.route_preparation_stream
-    if stream is None:
-        stream = torch.npu.Stream(device=hidden.device)
-        workspace.route_preparation_stream = stream
-    stream.wait_stream(caller)
-    for tensor in (hidden, ids, flat_ids, supplied_counts):
-        if tensor is not None:
-            tensor.record_stream(stream)
-    try:
+    source = workspace.source_buffer
+    needs_growth = source is None or source.shape[0] < plan_tokens * spec.top_k
+    single_stream = spec.ep_size > 1 and not needs_growth
+    stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
+        workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts),
+    ))
+    with stream_scope as stream:
         with torch.npu.stream(stream):
             counts, payload, _ = _dynamic_route_payload(
                 hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=stream)
             gathered, work = _start_dynamic_gather(payload, spec)
-            if work is not None:
-                work.wait()  # Orders HCCL on this stream; never consumes counts on Host.
+            try:
+                if single_stream:
+                    # HCCL depends on the packed counts. Let it run while this stream
+                    # permutes into the existing source buffer under its lease.
+                    prepare_workspace(plan_tokens, capacity)
+                    permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
+            finally:
+                if work is not None:
+                    work.wait()  # Metadata must see the completed count exchange.
             views = multicore_ops.bounded_route(
                 gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
                 capacity, tokens, spec.top_k)
-        source = workspace.source_buffer
-        if source is None or source.shape[0] < plan_tokens * spec.top_k:
-            # Check the group contract before a rank enters collective SHMEM
-            # growth. Unequal token counts can make only some ranks need growth.
-            # The steady path joins the side stream on Device.
-            stream.synchronize()
-        prepare_workspace(plan_tokens, capacity)
-        # Counts and metadata depend on the indices, not the reordered input.
-        permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
+        if not single_stream:
+            if needs_growth:
+                # Unequal token counts can make only some ranks need collective growth.
+                stream.synchronize()
+            prepare_workspace(plan_tokens, capacity)
+            permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
         prepared = (None if prepare_execution is None else
                     prepare_execution(plan_tokens, capacity, permuted[0]))
-    finally:
-        caller.wait_stream(stream)
-    # All views share two packed allocations; register each owner only once.
-    for buffer in (views[0], views[2], counts):
-        buffer.record_stream(caller)
+    # All metadata views share two allocations. Register each owner once.
+    views[0].record_stream(caller)
+    views[2].record_stream(caller)
+    counts.record_stream(caller)
     geometry = (capacity, tokens, plan_tokens)
     elements = (None if spec.hidden_size == 1 else
                 (spec.hidden_size, RouteMetadata(*views[7:], *geometry)))
