@@ -324,7 +324,7 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
         dense_stages = ('shared_dw2', 'shared_da', 'shared_dw1', 'shared_dx')
         for task in stages['shared_swiglu_grad_quant']:
             offset = 64 * task.extra_value_0 + 44
-            assert struct.unpack_from('<I', program.quant_descriptors, offset) == (int(clamp_limit is None),)
+            assert struct.unpack_from('<I', program.quant_descriptors, offset) == (0,)
     for index, name in enumerate(dense_stages):
         tasks = stages[name]
         assert program.graph.get_op(name).op_type is OpType.BMM

@@ -149,10 +149,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
 
     def quant(name, kind, columns, inputs, outputs, after=None):
         fill = (Mxfp8QuantFillConfig(kind, columns, cubes, False, quants) if kind == MX_QUANT_TASK
-                else Mxfp8SwiGLUFillConfig(
-                    kind, columns, cubes, False, quants, clamp_bits,
-                    dense_swiglu_grad=kind == MX_SWIGLU_GRAD_TASK and clamp_bits == 0,
-                ))
+                else Mxfp8SwiGLUFillConfig(kind, columns, cubes, False, quants, clamp_bits))
         op_type = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                    MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind]
         return stage(name, op_type, (*inputs, group, quant_table), outputs, fill, after)
