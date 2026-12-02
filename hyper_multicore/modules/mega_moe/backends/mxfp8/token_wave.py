@@ -28,7 +28,7 @@ def validate_token_wave_device(spec: MegaMoeSpec) -> None:
 
 def serialize_token_wave_plan(
     *, receive_capacity: int, local_experts: int, compute_split: int,
-    task_starts: dict[str, int], forward: bool,
+    stage_tasks: tuple[int, ...],
 ) -> bytes:
     """Reserve enough tile IDs for all routes admitted by the Pull capacity."""
     base_m = MX_GMM_TILES[TOKEN_WAVE_GMM_TILE][0]
@@ -36,11 +36,8 @@ def serialize_token_wave_plan(
     # row to each such expert first, then start a new tile every split rows.
     active = min(receive_capacity, local_experts)
     tile_capacity = active + (receive_capacity - active) // compute_split
-    stages = ('quant_x', 'up', 'swiglu_quant', 'down') if forward else (
-        'quant_dy', 'da', 'swiglu_grad_quant', 'dx', 'dw2', 'dw1')
-    starts = [task_starts[stage] for stage in stages]
-    if forward:
-        starts.extend((0xFFFFFFFF, 0xFFFFFFFF))
+    # The four Combine-path tasks occupy the first slots. Forward has no weight gradients.
+    starts = stage_tasks + (0xFFFFFFFF,) * (6 - len(stage_tasks))
     return _WAVE_PLAN.pack(_PLAN_MAGIC, _PLAN_VERSION, compute_split, base_m, tile_capacity, 0, *starts)
 
 
