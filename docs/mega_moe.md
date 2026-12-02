@@ -221,8 +221,8 @@ Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，A
 运行环境需要提供 `tbe.common.utils.op_tiling` 和与 worker 兼容的 tiling。
 推理校验前向各阶段，带梯度的调用在路由前一并校验反向。若 tiling 失败，出错 rank 的异常
 包含共享专家阶段、布局和矩阵形状。多卡运行时，EP 组各 rank 都会收到失败类别和出错 rank。
-普通 SwiGLU 的共享专家反向量化复用 CANN Dense 算子，沿用其浮点运算顺序。
-启用 clamp 时，共享专家反向继续使用支持 clamp 的 GroupQuant 算子。
+共享专家反向量化沿用 PanGu Native 的 CANN `SwigluBackwardGroupQuantWithDualAxis`
+运算顺序，按本地 token 执行无分组索引的特化。启用 clamp 时使用该算子的 clamp 特化。
 
 默认在同一个 kernel 内，每个 AIV0 完成本核路由任务后接着执行共享 QuantX。
 共享 BMM1 等待所有 QuantX 任务和本地路由 GEMM 完成，AIV1 并行发送剩余 Combine。
@@ -235,20 +235,28 @@ Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，A
 #### 单卡逐 bit 回放
 
 在 Ascend950 上使用兼容的 CANN 9.2、PyTorch、TorchNPU 环境和 `cann_ops_nn` Torch 扩展，
-在源码根目录构建并激活该版本的 native payload。该扩展需注册 grouped dual-axis
-量化及 SwiGLU 前向和反向 dual-axis 量化算子。
+在源码根目录构建并激活该版本的 native payload。该扩展提供 grouped dual-axis 量化和
+SwiGLU 前后向双轴量化算子。4K SwiGLU 专项还使用 SwiGLU 行向量化。
 
 ```bash
 source /path/to/cann/set_env.sh
 bash hyper_multicore/build.sh --soc-list ascend950 --jobs 16
 source build/native/payload/hyper_multicore/lib/set_env.bash
 python -m tests.torch._test_mega_moe_pangu_mxfp8_bitwise --output shared-bitwise.json
+python -m tests.torch._test_mega_moe_pangu_mxfp8_bitwise --case shared-swiglu --output shared-swiglu.json
+python -m tests.torch._test_mega_moe_pangu_mxfp8_bitwise --case shared-streamk --output shared-streamk.json
 ```
 
-用例用相同的输入、路由和权重，通过 PanGu MXFP8 配方使用的 CANN 算子独立计算路由与共享结果，
-逐 bit 比较 MegaMoE 融合路径的输出、输入梯度、路由概率梯度以及路由和共享权重梯度。
-可用 `--tokens`、`--partial-weight-grad-dtype` 和 `--schedule` 切换回放形状、梯度精度和共享调度。
-该用例的验证范围为单卡专家计算与梯度。
+- 默认 `pangu` 使用 4096 token、hidden 3584、中间维度 1280 和 FP32 partial dW，
+  对照融合共享与全 Native 的训练输出和梯度。可通过 `--tokens` 和
+  `--partial-weight-grad-dtype` 调整 token 数与梯度精度。
+- `shared-swiglu` 使用 4096 token、hidden 7168、中间维度 2560 和 FP32 partial dW，
+  逐 bit 检查无梯度前向、训练前向和各项梯度。以融合共享对比 MegaMoE 路由加 Native 共享的
+  结果判定通过，同时输出与全 Native 的对照供定位。
+- `shared-streamk` 使用 255 token、hidden 11008、路由中间维度 1280、共享中间维度 2048
+  和 FP32 partial dW。以融合对拆分的逐 bit 一致性和 `up`、`da` 的 partial/归并任务为验收条件。
+
+三个场景都支持 `--schedule` 和 `--lookahead`。这些回放覆盖单卡专家计算与梯度。
 
 ### 通信与诊断支持
 
