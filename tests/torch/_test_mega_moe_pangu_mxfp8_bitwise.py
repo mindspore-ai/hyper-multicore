@@ -471,6 +471,85 @@ def test_mxfp8_selective_oracle():
     write_evidence({'mxfp8_selective_oracle': reports})
 
 
+def test_mxfp8_token_wave():
+    """Keep exact outputs and gradients across grow, shrink, and empty-source calls."""
+    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
+    from tests.common.multicore._mega_moe_utils import write_evidence
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("npu", local_rank)
+    torch.npu.set_device(local_rank)
+    dist.init_process_group("hccl", device_id=device)
+    try:
+        rank, ep = dist.get_rank(), dist.get_world_size()
+        assert ep == 8
+        if not torch.npu.get_device_name(local_rank).startswith("Ascend950"):
+            write_evidence({"rank": rank, "status": "unsupported"})
+            return
+        torch.npu.manual_seed(5587 + rank)
+        h, width = 7168, 3072
+        dual_qp = int(os.environ["HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"]) > 1
+        roots = tuple(_weight_root(torch.randn(shape, dtype=torch.bfloat16, device=device).mul_(0.02), torch.float32)
+                      for shape in ((2, h, 2 * width), (2, width, h)))
+        inputs = []
+        for step, tokens in enumerate((512, 896 - rank * 71, 0 if rank == ep - 1 else 129 + rank * 3)):
+            x = torch.randn(tokens, h, dtype=torch.bfloat16, device=device).mul_(0.2).requires_grad_()
+            dy = torch.randn_like(x).mul_(0.1)
+            probs = torch.rand(tokens, 2, device=device).requires_grad_()
+            sequence = torch.arange(tokens * 2) + rank
+            # Balanced experts, two ragged experts, then an empty expert and source rank.
+            if step == 0:
+                ids = sequence % (2 * ep)
+            else:
+                ids = 2 * (sequence % ep)
+                if step == 1:
+                    ids += ((sequence // ep + rank) % 3 == 0).long()
+            ids = ids.reshape(-1, 2)
+            counts = torch.bincount(ids.flatten(), minlength=2 * ep)
+            inputs.append((x, ids.to(device=device, dtype=torch.int32), probs, dy, counts.to(device)))
+
+        expected = []
+        for split in ((None, 256, 512) if dual_qp else (None, 512)):
+            scheduler = MegaMoeSchedulerOptions(policy="token_wave") if split is not None else None
+            layer = MegaMoeExperts(
+                hidden_size=h, intermediate_size=width, num_experts=2 * ep, top_k=2, precision="mxfp8",
+                ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(
+                    dispatch_mode="pull", scheduler=scheduler, compute_split=split, udma_dual_qp=dual_qp),
+            )
+            try:
+                for step, args in enumerate(inputs):
+                    granularity = "wave" if dual_qp else "task"
+                    capture = mega_kernel_profile(granularity=granularity) if split and step == 1 else nullcontext()
+                    with capture as trace:
+                        result = _outputs_and_grads(layer, *args, roots)
+                    if split is None:
+                        expected.append(tuple(tensor.detach().cpu() for tensor in result))
+                    else:
+                        checks = [compare_bytes(name, actual, baseline) for name, actual, baseline in
+                                  zip(_OUTPUT_NAMES[:5], result, expected[step], strict=True)]
+                        assert all(check["bitwise"] for check in checks), (rank, split, step, checks)
+                    if trace is not None:
+                        trace_path = (Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"]).parent /
+                                      f"{granularity}{split}-rank{rank}.json")
+                        data = trace.export_chrome_trace(trace_path)
+                        assert data["megaKernelCycleTrace"]["droppedRecordCount"] == 0
+                        events = [event["args"] for event in data["traceEvents"] if event["ph"] == "X"]
+                        for direction in ("forward", "backward"):
+                            phase = [args for args in events if args["direction"] == direction]
+                            if dual_qp:
+                                kinds = {"submit", "fix_observed"}
+                                if direction == "backward":
+                                    kinds.add("complete")
+                                assert kinds <= {args.get("end_kind") for args in phase}
+                            else:
+                                assert {args["m_block_in_tile"] for args in phase if "m_block_in_tile" in args} == {0, 1}
+            finally:
+                layer.close()
+        write_evidence({"rank": rank, "status": "passed"})
+    finally:
+        dist.destroy_process_group()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=("pangu", "shared-swiglu", "shared-streamk"), default="pangu")

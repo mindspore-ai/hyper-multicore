@@ -14,10 +14,12 @@
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
 from dataclasses import dataclass, replace
+from hashlib import sha256
+from itertools import chain
 from typing import Any
 
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (TaskSplitValue,
+from hyper_multicore.scheduler.config import (TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
     init_task_split_value, configure_ready_handshake, validate_runtime_config)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec, TensorEffect
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -28,12 +30,13 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
-from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
+from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
 from .probability import probability_positions, declare_mx_probability_transport
 from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
-from ...schedule import configure_expert_queues
+from .token_wave import TOKEN_WAVE_GMM_TILE, serialize_token_wave_plan
+from ...schedule import BUILDER_ORDER, configure_expert_queues
 
 
 @dataclass
@@ -60,6 +63,7 @@ class MXFP8Runtime:
     shared_buffer_names: tuple[str, ...] = ()
     shared_scratch_bytes: int = 0
     shared_rows: int | None = None
+    wave_descriptor: bytes = b""
 
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
@@ -128,11 +132,41 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     return result
 
 
+def _combine_path(predecessors: dict[str, str]) -> tuple[str, ...]:
+    """Return the compute stages that produce the routed Combine payload."""
+    path = []
+    stage = predecessors['combine']
+    while stage != 'dispatch':
+        path.append(stage)
+        stage = predecessors[stage]
+    return tuple(reversed(path))
+
+
+def _fill_dx_join(cfg, values, count, dx_event_base):
+    """Join all local expert dX events for the weight-gradient queues."""
+    # Terminate uses all_event_num + 1 and the ready handshake starts at +3.
+    event = values.all_event_num + 2
+    begin = values.pre_task_num
+    for expert in range(count):
+        task = TaskDescC()
+        task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
+        task.task_aicore_type = TaskAiCoreType.TASK_AICORE_VECTOR
+        task.task_index, task.task_split_num, task.task_split_value = expert, count, 1
+        task.dependent_event, task.trigger_event = dx_event_base + expert + 1, event
+        cfg.all_tasks[begin + expert] = task
+        cfg.vector_task_indices[values.pre_vector_task_num + expert] = begin + expert
+    cfg.all_event_num_triggers[event] = count
+    cfg.task_index_num[1] += count
+    advance_tsv_vector_only(values, count)
+    return event, range(begin, begin + count)
+
+
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
     include_shared: bool = True,
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
+    wave_rows = spec.compute_split
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
@@ -147,7 +181,7 @@ def build_mxfp8_runtime(
     specs, gmms, quants = _buffer_specs(spec, forward), [], []
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
-    vectors = 2 * cubes
+    vectors = 2 * cubes if wave_rows is None else cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
 
     def _quant(name, kind, columns, inputs, outputs, first=False):
@@ -164,14 +198,16 @@ def build_mxfp8_runtime(
 
     def _gmm(name, layout, dims, inputs, output, scales):
         _add_compute(graph, name, specs, inputs + [glist, gtable], [output],
-                     Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms), cubes)
+                     Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms,
+                                       tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None), cubes)
 
     if forward:
         _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17, 18, 19], first=True)
         _gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23))
         _quant('swiglu_quant', MX_SWIGLU_TASK, width, [7], [8, 20, 21, 22])
         _gmm('down', 'NN', (capacity, h, width), [8, 9], 11, (20, 24))
-        routed_order = ['dispatch', 'quant_x', 'up', 'swiglu_quant', 'down', 'combine']
+        predecessors = {'quant_x': 'dispatch', 'up': 'quant_x', 'swiglu_quant': 'up',
+                        'down': 'swiglu_quant', 'combine': 'down'}
     else:
         _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
         if spec.recompute.activation:
@@ -181,12 +217,20 @@ def build_mxfp8_runtime(
         _quant('swiglu_grad_quant', MX_SWIGLU_GRAD_TASK, 2 * width, [9, 8], [10, 26, 27, 28])
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29))
-        routed_order = ['dispatch', 'quant_dy']
+        input_ready = 'restore_activation' if spec.recompute.activation else 'quant_dy'
+        predecessors = {'quant_dy': 'dispatch', 'dw2': input_ready, 'da': input_ready,
+                        'swiglu_grad_quant': 'da', 'dw1': 'swiglu_grad_quant',
+                        'dx': 'swiglu_grad_quant', 'combine': 'dx'}
         if spec.recompute.activation:
-            routed_order.append('restore_activation')
-        routed_order += ['dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx', 'combine']
-    for left, right in zip(routed_order, routed_order[1:]):
-        graph.add_edge(left, right)
+            predecessors['restore_activation'] = 'quant_dy'
+    for stage, predecessor in predecessors.items():
+        graph.add_edge(predecessor, stage)
+    routed_names = {'dispatch', *predecessors}
+    if not forward and wave_rows is None:
+        split = SplitSpec(None, task_num_fn=lambda tsv: tsv.single_rank_expert_num)
+        join = OperatorNode('routed_dx_done', OpType.BARRIER, [], [], [], 1, split, -1, None)
+        graph.add_op(join).add_edge(predecessors['combine'], join)
+        routed_names.add(join.name)
     if spec.apply_probs_before_fc2:
         declare_mx_probability_transport(graph, spec, forward=forward)
         position, origin = probability_positions(forward)
@@ -208,9 +252,11 @@ def build_mxfp8_runtime(
         )
     graph.propagate_splits(values)
     ops = graph.topological_sort()
-    routed_names = set(routed_order)
     routed_ops = [op for op in ops if op.name in routed_names]
     shared_ops = [op for op in ops if op.name not in routed_names]
+    combine_path = _combine_path(predecessors)
+    weight_stages = tuple(op.name for op in routed_ops if op.op_type == OpType.GMM and op.name not in combine_path)
+    cube_path = tuple(stage for stage in combine_path if graph.get_op(stage).op_type == OpType.GMM)
     task_count = sum(op.task_num for op in ops)
     event_capacity, shared_event_start = expert_event_layout(
         spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size,
@@ -218,16 +264,34 @@ def build_mxfp8_runtime(
     cfg = allocate_runtime_config(task_count + 1, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
     values.rank_id = spec.rank_id
+    task_starts = {}
+    event_bases = {}
+    dx_join_tasks = range(0)
     for op in routed_ops:
+        task_starts[op.name] = values.pre_task_num
+        if op.op_type == OpType.BARRIER:
+            dx_event_base = event_bases[op.predecessors[0].name]
+            dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, dx_event_base)
+            continue
+        if op.predecessors:
+            values.pre_pre_event_num = event_bases[op.predecessors[0].name]
+        event_bases[op.name] = values.pre_event_num
         op.fill_config.fill(cfg, op, values)
     combine = graph.get_op('combine')
+    if dx_join_tasks:
+        for stage in weight_stages:
+            start = task_starts[stage]
+            for task_id in range(start, start + graph.get_op(stage).task_num):
+                # The all-dX join implies both quantization inputs are ready.
+                cfg.all_tasks[task_id].dependent_event = dx_join
     shared_tasks = range(0)
     shared_candidates: set[int] = set()
     terminate_values = values
     if shared_ops:
         # Combine consumes these per-expert events in all cases. The shared
         # join also consumes them when the main queue can skip its head.
-        routed_events = range(values.pre_pre_event_num - spec.local_experts + 1, values.pre_pre_event_num + 1)
+        output_event_base = event_bases[predecessors['combine']]
+        routed_events = range(output_event_base + 1, output_event_base + spec.local_experts + 1)
         shared_tasks, vector_count, shared_candidates = fill_shared_expert(
             cfg, values, shared_ops, routed_events, shared_event_start,
             head_only=head_only, candidate_ops=shared_candidate_ops,
@@ -242,11 +306,26 @@ def build_mxfp8_runtime(
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     validate_runtime_config(cfg, values, cubes)
-    cfg = configure_expert_queues(
-        cfg, graph, spec, forward=forward, shared_tasks=shared_tasks, shared_candidates=shared_candidates,
-    )
+    # The wave worker reuses the transport queues and the expert task templates.
+    queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
+    cfg = configure_expert_queues(cfg, graph, queue_spec, forward=forward, cube_path=cube_path,
+                                  deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
+                                  shared_candidates=shared_candidates)
+    wave_descriptor = b""
+    if wave_rows is not None:
+        # Each vector worker drains its paired Cube's FIX ring before completing.
+        cfg.all_event_num_triggers[cfg.completion_event] = 2 * cubes
+        wave_descriptor = serialize_token_wave_plan(
+            receive_capacity=capacity, local_experts=spec.local_experts, compute_split=wave_rows,
+            stage_tasks=tuple(task_starts[stage] for stage in (*combine_path, *weight_stages)),
+        )
+        cfg.schedule_info.update(policy=spec.schedule_policy, compute_split=wave_rows,
+                                 wave_descriptor_sha256=sha256(wave_descriptor).hexdigest(),
+                                 template_stages=cfg.schedule_info.pop('stages'))
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
+    qp_count = 2 if spec.udma_dual_qp else 1
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
                         serialize_mx_quant_descriptors(quants), len(specs) + len(shared_buffers),
-                        b"".join(bmms), f'{spec.schedule_policy}/QP1', native_operator, shared_buffers,
-                        shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None)
+                        b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
+                        shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
+                        wave_descriptor=wave_descriptor)

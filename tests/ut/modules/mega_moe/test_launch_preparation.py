@@ -83,3 +83,18 @@ def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds():
             [torch.ones(64)], runtime, events, replace(spec, local_num_tokens=8192), cache=cache,
         )
         assert changed is not first and serialize.call_count == 3
+
+
+def test_launch_cache_distinguishes_wave_metadata():
+    """Use each launch format even when all operand sizes match."""
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64), torch.empty(48, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)]
+    spec = specification()
+    baseline = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
+    wave_spec = replace(spec, compute_split=256)
+    wave = prepare_mxfp8_launch(buffers, runtime, events, wave_spec, cache=cache)
+    assert wave is prepare_mxfp8_launch(buffers, runtime, events, wave_spec, cache=cache)
+    assert wave is not baseline
+    record = MxLaunchDescriptor.from_buffer_copy(wave.numpy().tobytes())
+    assert (record.version, record.wave_buffer) == (2, 1)

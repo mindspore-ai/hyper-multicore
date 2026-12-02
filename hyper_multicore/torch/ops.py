@@ -1072,10 +1072,20 @@ def prepare_route(payload: torch.Tensor, rank: int, ub_bytes: int,
 
 
 def bounded_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
-                  capacity: int, tokens: int, topk: int) -> list[torch.Tensor]:
-    """Validate counts and bind per-call row/element views in one native entry."""
+                  capacity: int, tokens: int, topk: int, *, scratch_bytes: int = 0) -> list[torch.Tensor]:
+    """Bind row/element metadata and append zeroed scratch when requested."""
     _load_native()
+    if scratch_bytes:
+        return torch.ops.hyper_multicore.bounded_route(
+            payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, scratch_bytes)
     return torch.ops.hyper_multicore.bounded_route(payload, rank, ub_bytes, hidden_size, capacity, tokens, topk)
+
+
+def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...], ...],
+                              dtypes: tuple[torch.dtype, ...]) -> list[torch.Tensor]:
+    """Allocate shared activations from one invocation's graph layout."""
+    _load_native()
+    return torch.ops.hyper_multicore.mx_shared_forward_buffers(like, shapes, dtypes)
 
 
 def bf16_forward_buffers(like: torch.Tensor, rows: int, intermediate: int,

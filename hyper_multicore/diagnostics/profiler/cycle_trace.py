@@ -18,8 +18,8 @@ from __future__ import annotations
 
 __all__ = []
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import Enum
 import struct
 from typing import Any
@@ -56,6 +56,10 @@ INVALID_OWNER_ID = 0xFFFFFFFF
 NO_TASK_ID = 0xFFFFFFFF
 TASK_TYPE_DESC_BASE = 0x20000
 GRAPH_STAGE_DESC_BASE = 0x30000
+WAVE_SUBMIT_DESC = 0x10020
+WAVE_FIX_DESC = 0x10021
+WAVE_COMPLETE_DESC = 0x10022
+TILE_BLOCK_DESC = 0x10023
 # GetSystemCycle uses the fixed system counter, not the variable AI Core clock.
 _SYSTEM_COUNTER_FREQUENCY_MHZ = {
     "ascend910b": 50.0,
@@ -164,6 +168,8 @@ class _CycleTraceConfig:
     stage_names: Mapping[int, str]
     soc_name: str
     task_stage_names: Mapping[int, str] | None = None
+    wave_capture: bool = False
+    profile_track: Callable[[int, int], tuple[str, int]] | None = None
     cube_slot_count: int = CUBE_SLOT_COUNT
 
 
@@ -389,7 +395,7 @@ def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any) -> 
 class _PreparedProfileRuntime:
     """Own profiling-specific preparation and trace decoding for one runtime."""
 
-    def __init__(self, runtime: PreparedDiagnosticRuntime) -> None:
+    def __init__(self, runtime: PreparedDiagnosticRuntime, *, granularity: str = "task") -> None:
         """Build only profiling-owned metadata, layout and Device configuration."""
         profile_runtime_config = runtime.copy_diagnostic_runtime_config()
         self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata)
@@ -401,12 +407,28 @@ class _PreparedProfileRuntime:
             runtime.spec.profile_extra_aic_records_per_task, runtime.spec.profile_extra_aiv_records_per_worker,
         )
         self._layout = _configure_profile_layout(profile_runtime_config, self._metadata)
+        self._wave_capture = granularity == "wave"
+        self._profile_track = runtime.spec.profile_track if self._wave_capture else None
+        floors = runtime.spec.profile_record_floors or {}
+        if granularity in floors:
+            aic, aiv = floors[granularity]
+            aic = max(aic, self._layout.aic_required_records)
+            aiv = max(aiv, self._layout.aiv_required_records)
+            self._layout = replace(
+                self._layout, aic_required_records=aic, aiv_required_records=aiv,
+                aic_record_capacity=_round_up_record_capacity(aic),
+                aiv_record_capacity=_round_up_record_capacity(aiv),
+            )
+            profile_runtime_config.aic_profile_record_capacity = self._layout.aic_record_capacity
+            profile_runtime_config.aiv_profile_record_capacity = self._layout.aiv_record_capacity
         self._rank = runtime.rank
         self._device_id = runtime.device_id
         self._profile_runtime_config = profile_runtime_config
         self._runtime_config_tensor = runtime.runtime_config_tensor
         self._device = getattr(runtime.runtime_config_tensor, "device", None)
-        profile_runtime_config.diagnostic_mode = DeviceDiagnosticMode.CYCLE_PROFILE
+        profile_runtime_config.diagnostic_mode = (
+            DeviceDiagnosticMode.WAVE_PROFILE if self._wave_capture else DeviceDiagnosticMode.CYCLE_PROFILE
+        )
         self._profile_runtime_config_tensor = runtime.tensor_from_config(profile_runtime_config)
 
     @property
@@ -479,6 +501,8 @@ class _PreparedProfileRuntime:
                 stage_names=self._metadata.stage_names,
                 soc_name=soc_name,
                 task_stage_names=self._metadata.task_stage_names,
+                wave_capture=self._wave_capture,
+                profile_track=self._profile_track,
                 cube_slot_count=self._layout.cube_slot_count,
             ),
             aic_record_capacity=self._layout.aic_record_capacity,
@@ -583,7 +607,9 @@ def _event_name(
     task_stage_names: Mapping[int, str],
 ) -> str:
     """Build a stage-only or detailed task name while retaining raw IDs in event args."""
-    if desc_id in stage_names:
+    if desc_id == TILE_BLOCK_DESC:
+        stage_name = task_stage_names.get(task_id, "Compute")
+    elif desc_id in stage_names:
         stage_name = stage_names[desc_id]
     elif TASK_TYPE_DESC_BASE <= desc_id < GRAPH_STAGE_DESC_BASE:
         task_type = desc_id - TASK_TYPE_DESC_BASE
@@ -717,7 +743,7 @@ def _decode_profile_slot(
         reserved,
     )
     if record_count == 0:
-        return [], None, dropped_count
+        return [], entry_cycle or None, dropped_count
     return (
         _decode_slot_records(
             raw_buffer,
@@ -738,6 +764,8 @@ def _decode_cycle_records(
     aic_record_capacity: int,
     aiv_record_capacity: int,
     cube_slot_count: int = CUBE_SLOT_COUNT,
+    *,
+    include_idle_entry: bool = False,
 ) -> tuple[list[dict[str, int]], list[int], int]:
     """Decode all initialized AIC/AIV slots and aggregate drop counters."""
     raw_records = []
@@ -746,7 +774,7 @@ def _decode_cycle_records(
     for slot, layout in enumerate(_profile_slot_layouts(aic_record_capacity, aiv_record_capacity, cube_slot_count)):
         records, entry_cycle, dropped_count = _decode_profile_slot(raw_buffer, slot, layout)
         dropped_records += dropped_count
-        if entry_cycle is not None:
+        if entry_cycle is not None and (records or include_idle_entry):
             active_entry_cycles.append(entry_cycle)
         raw_records.extend(records)
     return raw_records, active_entry_cycles, dropped_records
@@ -757,6 +785,8 @@ def _thread_metadata_events(
     device_id: int,
     kernel_name: str,
     raw_records: list[dict[str, int]],
+    *,
+    profile_track: Callable[[int, int], tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build process and thread metadata for all cores that emitted records."""
     trace_events = [
@@ -768,9 +798,14 @@ def _thread_metadata_events(
             "args": {"name": f"{kernel_name} rank {rank} device {device_id}"},
         }
     ]
-    used_threads = sorted({(record["core_type"], record["block_id"]) for record in raw_records})
-    for sort_index, (core_type, block_id) in enumerate(used_threads):
+    used_threads = {(record["core_type"], record["block_id"]) for record in raw_records}
+    tracks = []
+    for core_type, block_id in used_threads:
         thread_id = _thread_id(core_type, block_id)
+        name, sort_index = (profile_track(core_type, block_id) if profile_track else
+                            (f"{CORE_TYPE_NAMES[core_type]}/{block_id}", thread_id))
+        tracks.append((sort_index, thread_id, name))
+    for sort_index, thread_id, name in sorted(tracks):
         trace_events.extend(
             [
                 {
@@ -778,7 +813,7 @@ def _thread_metadata_events(
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"name": f"{CORE_TYPE_NAMES[core_type]}/{block_id}"},
+                    "args": {"name": name},
                 },
                 {
                     "name": "thread_sort_index",
@@ -807,6 +842,9 @@ def _duration_trace_event(
     """Convert one raw cycle record into a Chrome Trace duration event."""
     desc_id = record["desc_id"]
     task_id = record["task_id"]
+    stage_index = record["stage_task_index"]
+    if desc_id == TILE_BLOCK_DESC:
+        stage_index, m_block = divmod(stage_index, 2)
     args = {
         "rank": rank,
         "device_id": device_id,
@@ -814,8 +852,8 @@ def _duration_trace_event(
         "block_id": record["block_id"],
         "task_id": task_id,
         "desc_id": desc_id,
-        "stage_task_index": record["stage_task_index"],
-        "task_number": record["stage_task_index"] + 1,
+        "stage_task_index": stage_index,
+        "task_number": stage_index + 1,
         "start_cycle": record["start_cycle"],
         "end_cycle": record["end_cycle"],
         "core_entry_cycle": record["entry_cycle"],
@@ -828,17 +866,25 @@ def _duration_trace_event(
         args["task_type"] = desc_id - TASK_TYPE_DESC_BASE
     if record["owner_id"] != INVALID_OWNER_ID:
         args["owner_id"] = record["owner_id"]
+    name = _event_name(
+        desc_id, task_id, stage_index, record["owner_id"], detailed_task_names,
+        owner_label, stage_names, task_stage_names,
+    )
+    if desc_id == TILE_BLOCK_DESC:
+        args.update(tile_id=stage_index, m_block_in_tile=m_block)
+    elif desc_id in (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, WAVE_COMPLETE_DESC):
+        stage = task_stage_names.get(task_id, "Compute")
+        for key in ("task_id", "stage_task_index", "task_number", "owner_id"):
+            args.pop(key, None)
+        if desc_id != WAVE_FIX_DESC:
+            args.update(wave_id=record["stage_task_index"], group_count=record["owner_id"],
+                        end_kind="submit" if desc_id == WAVE_SUBMIT_DESC else "complete")
+            name = f"{stage} wave"
+        else:
+            args.update(tile_id=record["stage_task_index"], end_kind="fix_observed")
+            name = f"{stage} FIX"
     return {
-        "name": _event_name(
-            desc_id,
-            task_id,
-            record["stage_task_index"],
-            record["owner_id"],
-            detailed_task_names,
-            owner_label,
-            stage_names,
-            task_stage_names,
-        ),
+        "name": name,
         "cat": "MegaKernelInternal",
         "ph": "X",
         "pid": rank,
@@ -875,8 +921,9 @@ def _parse_cycle_buffer(
         aic_record_capacity,
         aiv_record_capacity,
         config.cube_slot_count,
+        include_idle_entry=config.wave_capture,
     )
-    if not raw_records:
+    if not raw_records and not (config.wave_capture and active_entry_cycles):
         raise ValueError(
             "MegaKernel cycle profile buffer contains no records; verify that the current profiler schedule is active "
             "and that the profiled operator completed"
@@ -885,7 +932,8 @@ def _parse_cycle_buffer(
         min(active_entry_cycles) if active_entry_cycles else min(record["start_cycle"] for record in raw_records)
     )
     resolved_device_id = config.rank if config.device_id is None else config.device_id
-    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records)
+    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records,
+                                           profile_track=config.profile_track)
     for record in sorted(
         raw_records,
         key=lambda item: (item["start_cycle"], item["core_type"], item["block_id"]),

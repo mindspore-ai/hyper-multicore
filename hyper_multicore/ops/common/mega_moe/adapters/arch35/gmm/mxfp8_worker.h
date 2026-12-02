@@ -5,6 +5,7 @@
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_gmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
+#include "common/mega_moe/contracts/mx_token_wave.h"
 #include "mxfp8_resource_policy.h"
 #include "common/mega_moe/gmm_logical_workers.h"
 #include "common/mega_moe/adapters/arch35/mx_matrix.h"
@@ -13,37 +14,73 @@
 
 namespace MulticoreMx {
 
+struct MxGmmBuffers {
+  GM_ADDR x;
+  GM_ADDR w;
+  GM_ADDR x_scale;
+  GM_ADDR w_scale;
+  GM_ADDR y;
+};
+
 template <class LayoutA, class LayoutB, class Output>
-__aicore__ inline void ExecuteMxGmmMatrix(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
-                                        GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
-  using Blaze::Gemm::GroupedMatmulWithScaleMx;
-  using Blaze::Gemm::KernelGroupedMmadWithScaleMx;
-  namespace Block = Blaze::Gemm::Block;
+struct MxGmmMath {
   using RowMajor = asc::te::nd_ext_layout_ptn;
-  using Policy = GroupedMatmulWithScaleMx<0, false, KernelGroupedMmadWithScaleMx>;
-  using Mmad = Block::BlockMmad<Policy, fp8_e4m3fn_t, LayoutA, fp8_e4m3fn_t, LayoutB,
+  using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0, false, Blaze::Gemm::KernelGroupedMmadWithScaleMx>;
+  using Mmad = Blaze::Gemm::Block::BlockMmad<Policy, fp8_e4m3fn_t, LayoutA, fp8_e4m3fn_t, LayoutB,
                                 Output, RowMajor, float, RowMajor>;
   using Shape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
   using MxKernel = Blaze::Gemm::Kernel::GemmUniversal<Shape, Mmad, Blaze::Epilogue::Block::BlockEpilogueEmpty,
-                                        Block::BlockSchedulerGmmSwatWithTailSplit>;
-  const auto resource = SelectMxGmmResources(r);
-  if (resource.l1_bytes > 524288) AscendC::Trap();
-  typename MxKernel::GMMTiling t{1, r.m, r.n, r.k, r.base_m, r.base_n, r.base_k,
-      r.k_al1, r.k_bl1, resource.scale_k, resource.scale_k, 0, static_cast<uint8_t>(r.db_l0c),
-      resource.stages, static_cast<int8_t>(r.layout == static_cast<uint32_t>(MxLayout::TN) ? 2 : 0), 0, 1};
-  typename MxKernel::Params params{{r.m, r.n, r.k, 1}, {x, w, y, nullptr, xs, ws}, {}, nullptr, t};
-  // Preserve the original task-local pipe and drain before publishing task completion.
-  AscendC::TPipe pipe;
-  MxKernel kernel;
-  const uint32_t expert = r.group_list_offset / sizeof(int64_t);
+                                        Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit>;
+
+  __aicore__ static inline typename MxKernel::Params Params(const MxGmmDescriptor &r, MxGmmBuffers buffers) {
+    const auto resource = SelectMxGmmResources(r);
+    if (resource.l1_bytes > 524288) AscendC::Trap();
+    typename MxKernel::GMMTiling t{1, r.m, r.n, r.k, r.base_m, r.base_n, r.base_k,
+        r.k_al1, r.k_bl1, resource.scale_k, resource.scale_k, 0, static_cast<uint8_t>(r.db_l0c),
+        resource.stages, static_cast<int8_t>(r.layout == static_cast<uint32_t>(MxLayout::TN) ? 2 : 0), 0, 1};
+    return {{r.m, r.n, r.k, 1}, {buffers.x, buffers.w, buffers.y, nullptr, buffers.x_scale, buffers.w_scale},
+            {}, nullptr, t};
+  }
+
   struct Mapping {
     uint32_t expert;
     __aicore__ inline uint32_t operator()(uint32_t lane, uint32_t cores, uint64_t blocks) const {
       return Mmad::TRANS_A ? MulticoreGmm::RotateLogicalCube(lane, expert, blocks, cores) : lane;
     }
   };
-  kernel.RunSingleProblem(params, r.cube_index, r.cube_count, Mapping{expert});
+};
+
+template <class LayoutA, class LayoutB, class Output>
+__aicore__ inline void ExecuteMxGmmMatrix(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
+                                        GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
+  using Math = MxGmmMath<LayoutA, LayoutB, Output>;
+  AscendC::TPipe pipe;
+  typename Math::MxKernel kernel;
+  const uint32_t expert = r.group_list_offset / sizeof(int64_t);
+  kernel.RunSingleProblem(Math::Params(r, {x, w, xs, ws, y}), r.cube_index, r.cube_count,
+                          typename Math::Mapping{expert});
 }
+
+template <class LayoutB>
+class MxGmmTileBatch {
+  using Math = MxGmmMath<asc::te::nd_ext_layout_ptn, LayoutB, bfloat16_t>;
+
+ public:
+  // A wave binds one stage and uses this object only for full M blocks.
+  __aicore__ inline void Run(const MxGmmDescriptor &r, MxGmmBuffers buffers) {
+    const auto params = Math::Params(r, buffers);
+    if (started_) {
+      kernel_.RunNextSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
+    } else {
+      kernel_.RunSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
+      started_ = true;
+    }
+  }
+
+ private:
+  typename Math::MxKernel kernel_;
+  bool started_ = false;
+};
 
 template <class Output>
 __aicore__ inline void ExecuteMxGmmLayout(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
@@ -111,8 +148,17 @@ __aicore__ inline MxGmmDescriptor LoadMxGmmDescriptor(const __gm__ MxGmmDescript
 }
 
 template <class Task>
-__aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
-                                       const __gm__ MxLaunchDescriptor* launch) {
+__aicore__ inline MxGmmBuffers GetMxGmmBuffers(const Task& task, const MxGmmDescriptor& r, GM_ADDR* inputs) {
+  return {inputs[task.inputs[0].input_position] + r.x_offset,
+          inputs[task.inputs[1].input_position] + r.w_offset,
+          inputs[r.x_scale_position] + r.x_scale_offset,
+          inputs[r.w_scale_position] + r.w_scale_offset,
+          inputs[task.outputs[0].input_position] + r.y_offset};
+}
+
+template <class Task>
+__aicore__ inline MxGmmDescriptor LoadMxGmmTask(const Task& task, GM_ADDR* inputs,
+                                               const __gm__ MxLaunchDescriptor* launch) {
   CheckMxRange(static_cast<uint64_t>(task.extra_value_0) * sizeof(MxGmmDescriptor),
                sizeof(MxGmmDescriptor), launch->buffer_bytes[task.inputs[3].input_position]);
   auto table = reinterpret_cast<__gm__ MxGmmDescriptor*>(inputs[task.inputs[3].input_position]);
@@ -121,6 +167,25 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
       r.w_scale_position >= launch->buffer_count || (r.flags & ~MX_GMM_DYNAMIC_GROUP) != 0) {
     AscendC::Trap();
   }
+  return r;
+}
+
+template <class Task>
+__aicore__ inline void CheckMxGmmBuffers(const Task& task, const MxGmmDescriptor& r,
+                                         const __gm__ MxLaunchDescriptor* launch) {
+  const uint64_t m = r.m, n = r.n, k = r.k;
+  const uint64_t output_bytes = r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4;
+  CheckMxRange(r.x_offset, m * k, launch->buffer_bytes[task.inputs[0].input_position]);
+  CheckMxRange(r.w_offset, n * k, launch->buffer_bytes[task.inputs[1].input_position]);
+  CheckMxRange(r.y_offset, m * n * output_bytes, launch->buffer_bytes[task.outputs[0].input_position]);
+  CheckMxRange(r.x_scale_offset, m * ((k + 63) / 64) * 2, launch->buffer_bytes[r.x_scale_position]);
+  CheckMxRange(r.w_scale_offset, n * ((k + 63) / 64) * 2, launch->buffer_bytes[r.w_scale_position]);
+}
+
+template <class Task>
+__aicore__ inline MxGmmDescriptor ResolveMxGmmTask(const Task& task, GM_ADDR* inputs,
+                                                 const __gm__ MxLaunchDescriptor* launch) {
+  auto r = LoadMxGmmTask(task, inputs, launch);
   if (r.flags & MX_GMM_DYNAMIC_GROUP) {
     CheckMxRange(r.group_list_offset, sizeof(int64_t),
                  launch->buffer_bytes[task.inputs[2].input_position]);
@@ -132,18 +197,54 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
     if (end < start || end - start > maximum) AscendC::Trap();
     ResolveMxGmmGroup(r, start, end);
   }
-  const uint64_t m = r.m, n = r.n, k = r.k;
-  const uint64_t output_bytes = r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4;
-  CheckMxRange(r.x_offset, m * k, launch->buffer_bytes[task.inputs[0].input_position]);
-  CheckMxRange(r.w_offset, n * k, launch->buffer_bytes[task.inputs[1].input_position]);
-  CheckMxRange(r.y_offset, m * n * output_bytes, launch->buffer_bytes[task.outputs[0].input_position]);
-  CheckMxRange(r.x_scale_offset, m * ((k + 63) / 64) * 2, launch->buffer_bytes[r.x_scale_position]);
-  CheckMxRange(r.w_scale_offset, n * ((k + 63) / 64) * 2, launch->buffer_bytes[r.w_scale_position]);
-  ExecuteMxGmm(r, inputs[task.inputs[0].input_position] + r.x_offset,
-               inputs[task.inputs[1].input_position] + r.w_offset,
-               inputs[r.x_scale_position] + r.x_scale_offset,
-               inputs[r.w_scale_position] + r.w_scale_offset,
-               inputs[task.outputs[0].input_position] + r.y_offset);
+  CheckMxGmmBuffers(task, r, launch);
+  return r;
+}
+
+struct MxGmmRowBinding {
+  MxGmmDescriptor geometry;
+  MxGmmBuffers roots;
+  uint64_t expert_weight_bytes;
+  uint32_t columns;
+
+  __aicore__ inline MxGmmBuffers Slice(uint32_t expert, uint32_t row) const {
+    const uint64_t x = static_cast<uint64_t>(row) * geometry.k;
+    const uint64_t w = expert * expert_weight_bytes;
+    const uint64_t y = static_cast<uint64_t>(row) * geometry.n * sizeof(bfloat16_t);
+    return {roots.x + x, roots.w + w, roots.x_scale + x / 32, roots.w_scale + w / 32, roots.y + y};
+  }
+};
+
+template <class Task>
+__aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* inputs,
+                                              const __gm__ MxLaunchDescriptor* launch,
+                                              uint32_t group_slot, uint32_t base_m, uint32_t rows,
+                                              uint32_t experts, MxLayout layout) {
+  if (task.inputs[2].input_position != group_slot) AscendC::Trap();
+  const auto r = LoadMxGmmTask(task, inputs, launch);
+  const uint32_t columns = PartitionCount(r.n, r.base_n);
+  if (r.flags != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
+      r.group_list_offset != 0 || r.base_m != base_m || r.k == 0 || r.k % 64 != 0 ||
+      r.cube_count != launch->cube_count || columns > r.cube_count ||
+      r.x_offset || r.w_offset || r.y_offset || r.x_scale_offset || r.w_scale_offset ||
+      r.output_dtype != static_cast<uint32_t>(MxOutput::BF16)) AscendC::Trap();
+  // Expert zero binds packed storage. Validate the full spans before deriving addresses.
+  const uint64_t weights = static_cast<uint64_t>(r.n) * r.k;
+  const uint64_t output_row = static_cast<uint64_t>(r.n) * sizeof(bfloat16_t);
+  if (rows > launch->buffer_bytes[task.inputs[0].input_position] / r.k ||
+      rows > launch->buffer_bytes[r.x_scale_position] / (r.k / 32) ||
+      rows > launch->buffer_bytes[task.outputs[0].input_position] / output_row ||
+      experts > launch->buffer_bytes[task.inputs[1].input_position] / weights ||
+      experts > launch->buffer_bytes[r.w_scale_position] / (weights / 32)) AscendC::Trap();
+  return {r, GetMxGmmBuffers(task, r, inputs), weights, columns};
+}
+
+template <class Task>
+__aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
+                                       const __gm__ MxLaunchDescriptor* launch) {
+  const auto r = ResolveMxGmmTask(task, inputs, launch);
+  const auto buffers = GetMxGmmBuffers(task, r, inputs);
+  ExecuteMxGmm(r, buffers.x, buffers.w, buffers.x_scale, buffers.w_scale, buffers.y);
 }
 }  // namespace MulticoreMx
 #endif

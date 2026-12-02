@@ -129,9 +129,11 @@ extern "C" void HmcLaunchRoutePreparation_arch2201(unsigned, void*, uint8_t*, ui
 extern "C" void HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t);
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, int32_t);
 extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t);
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, int32_t);
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
 using RouteBuffers = std::tuple<at::Tensor, at::Tensor>;
@@ -199,23 +201,30 @@ PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, 
   return {std::get<0>(buffers), std::get<1>(buffers), summary};
 }
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
-    int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk) {
+    int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3);
   TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
               tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= g.experts &&
               tokens <= INT32_MAX / topk, "invalid device route capacity or input bound");
+  TORCH_CHECK(scratch_bytes >= 0 && scratch_bytes <= INT32_MAX && scratch_bytes % 4 == 0,
+              "invalid route scratch size");
+  at::Tensor scratch;
+  if (scratch_bytes) {
+    scratch = at::empty({scratch_bytes}, payload.options().dtype(at::kByte));
+  }
   auto buffers = BuildRouteMetadata(payload, g, "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),
                                 HMC_UTILITY_ARCH35(HmcLaunchBoundedRoute));
     launch(2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
            static_cast<uint8_t*>(sizes.data_ptr()), g.peers, g.experts, rank, g.stride, g.group,
-           g.programs, g.bytes, g.row_stride, hidden_size, capacity, tokens, topk);
+           g.programs, g.bytes, g.row_stride, hidden_size, capacity, tokens, topk,
+           scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
   });
   const auto& offsets = std::get<0>(buffers);
   const auto& sizes = std::get<1>(buffers);
   std::vector<at::Tensor> views;
-  views.reserve(g.copies * 7);
+  views.reserve(g.copies * 7 + (scratch_bytes != 0));
   for (int64_t unit = 0; unit < g.copies; ++unit) {
     const auto off = unit * (4 * g.stride + g.local), len = unit * 2 * g.stride;
     // Pull ABI: dispatch source/target/length, combine source/target/length, groups.
@@ -227,7 +236,19 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     views.push_back(views[unit * 7 + 2]);
     views.push_back(offsets.narrow(0, off + 4 * g.stride, g.local));
   }
+  if (scratch_bytes) views.push_back(scratch);
   return views;
+}
+std::vector<at::Tensor> MxSharedForwardBuffers(const at::Tensor& like,
+    const std::vector<std::vector<int64_t>>& shapes, const std::vector<at::ScalarType>& dtypes) {
+  TORCH_CHECK(shapes.size() == dtypes.size(), "shared forward buffers require one dtype per shape");
+  const auto options = like.options();
+  std::vector<at::Tensor> buffers;
+  buffers.reserve(shapes.size());
+  for (size_t i = 0; i < shapes.size(); ++i) {
+    buffers.push_back(at::empty(shapes[i], options.dtype(dtypes[i])));
+  }
+  return buffers;
 }
 std::vector<at::Tensor> Bf16ForwardBuffers(const at::Tensor& like, int64_t rows,
                                          int64_t intermediate, bool include_dispatch) {
@@ -265,7 +286,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("route_offsets(Tensor counts, int rank, int ub, int hidden_size=1) -> (Tensor, Tensor)");
   m.def("prepare_route(Tensor payload, int rank, int ub, int hidden_size) -> (Tensor, Tensor, Tensor)");
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
-        "int capacity, int tokens, int topk) -> Tensor[]");
+        "int capacity, int tokens, int topk, int scratch_bytes=0) -> Tensor[]");
+  m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
         "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None) -> Tensor[]");
@@ -274,6 +296,7 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
   m.impl("prepare_route", PrepareRoute);
   m.impl("bounded_route", BoundedRoute);
+  m.impl("mx_shared_forward_buffers", MxSharedForwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }

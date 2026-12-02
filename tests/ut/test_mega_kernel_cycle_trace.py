@@ -22,12 +22,14 @@ from hyper_multicore.diagnostics.profiler.cycle_trace import (
     GRAPH_STAGE_DESC_BASE,
     INVALID_OWNER_ID,
     PROFILE_RECORD,
+    TILE_BLOCK_DESC,
     TASK_TYPE_NAMES,
     _CycleTraceConfig,
     _parse_cycle_buffer,
     _profile_buffer_bytes_for_capacities,
 )
 from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import token_wave_track
 
 
 _AIC_CAPACITY = 16
@@ -85,6 +87,8 @@ def _profile_buffer(
 def _parse(
     buffer: bytes, *, detailed_task_names: bool = False, aiv_capacity: int = _AIV_CAPACITY,
     cube_slot_count: int = CUBE_SLOT_COUNT,
+    wave_capture: bool = False,
+    profile_track=None,
 ) -> dict:
     return _parse_cycle_buffer(
         buffer,
@@ -99,6 +103,8 @@ def _parse(
             soc_name="Ascend910B3",
             task_stage_names={9: "GMM1"},
             cube_slot_count=cube_slot_count,
+            wave_capture=wave_capture,
+            profile_track=profile_track,
         ),
         aic_record_capacity=_AIC_CAPACITY,
         aiv_record_capacity=aiv_capacity,
@@ -107,6 +113,40 @@ def _parse(
 
 class TestMegaKernelCycleTrace(unittest.TestCase):
     """Validate schema, timing, naming, fallback, and corruption checks."""
+
+    def test_wave_records_expose_submission_and_fix_without_synthetic_task_ids(self):
+        submit = _profile_buffer(desc_id=0x10020, owner_id=3)
+        fix = _profile_buffer(core_type=2, block_id=5, desc_id=0x10021)
+        offset = _slot_offset(2, 5)
+        submit[offset:] = fix[offset:]
+        trace = _parse(submit, detailed_task_names=True, wave_capture=True, profile_track=token_wave_track)
+        events = {event["name"]: event["args"] for event in trace["traceEvents"] if event["ph"] == "X"}
+        self.assertEqual(events["GMM1 wave"]["wave_id"], 2)
+        self.assertEqual(events["GMM1 wave"]["group_count"], 3)
+        self.assertEqual(events["GMM1 wave"]["end_kind"], "submit")
+        self.assertNotIn("task_id", events["GMM1 wave"])
+        self.assertEqual(events["GMM1 FIX"]["tile_id"], 2)
+        self.assertEqual(events["GMM1 FIX"]["end_kind"], "fix_observed")
+        names = {event["args"]["name"] for event in trace["traceEvents"] if event["name"] == "thread_name"}
+        self.assertEqual(names, {"AIC/0", "AIV1/2"})
+
+    def test_512_row_task_trace_distinguishes_m_blocks(self):
+        buffer = _profile_buffer(desc_id=TILE_BLOCK_DESC, owner_id=16)
+        CORE_HEADER.pack_into(buffer, 0, 100, 2, 0, 1, 0, _AIC_CAPACITY, 0)
+        PROFILE_RECORD.pack_into(buffer, CORE_HEADER.size + PROFILE_RECORD.size,
+                                 165, 181, TILE_BLOCK_DESC, 9, 3, 16)
+        events = [event for event in _parse(buffer)["traceEvents"] if event["ph"] == "X"]
+        self.assertEqual([(event["name"], event["args"]["task_id"], event["args"]["tile_id"],
+                           event["args"]["m_block_in_tile"]) for event in events],
+                         [("GMM1", 9, 1, 0), ("GMM1", 9, 1, 1)])
+
+    def test_empty_wave_capture_uses_worker_entry_cycle(self):
+        buffer = _profile_buffer()
+        CORE_HEADER.pack_into(buffer, 0, 100, 0, 0, 1, 0, _AIC_CAPACITY, 0)
+        trace = _parse(buffer, wave_capture=True)
+        self.assertEqual(trace["megaKernelCycleTrace"]["anchorCycle"], 100)
+        self.assertEqual(trace["megaKernelCycleTrace"]["recordCount"], 0)
+        self.assertFalse(any(event["ph"] == "X" for event in trace["traceEvents"]))
 
     def test_parse_converts_cycles_and_preserves_raw_identifiers(self):
         """Convert 50 MHz cycles to microseconds and keep raw record fields."""

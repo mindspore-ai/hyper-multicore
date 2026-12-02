@@ -28,7 +28,7 @@ from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
-from hyper_multicore.modules.mega_moe.route import RouteMetadata
+from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
@@ -145,8 +145,9 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
     route_metadata = RouteMetadata(offsets, offsets, sizes, offsets, offsets, sizes,
                                    torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
-    route = SimpleNamespace(metadata=route_metadata, routed_tokens=routed,
-                            unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None)
+    route = PreparedTopKRoute(metadata=route_metadata, routed_tokens=routed,
+                              unpermute_mapping=torch.arange(4, dtype=torch.int32),
+                              tokens_per_expert=sizes, received_counts=sizes.reshape(spec.ep_size, -1))
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     adapter = execution.MXFP8Execution(resources)
     monkeypatch.setattr(adapter, '_launch', Mock())
