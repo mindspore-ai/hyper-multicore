@@ -159,7 +159,7 @@ def test_mx_clamp_descriptor(forward, activation_task, clamp_limit):
     expected_tasks = {activation_task, MX_QUANT_TASK}
     assert {record[9] for record in records} == expected_tasks
     for record in records:
-        assert record[1] == 2
+        assert record[1] == 3
         expected = (clamp_limit or 0.0) if record[9] == activation_task else 0.0
         assert record[11] == expected
 
@@ -216,10 +216,11 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
 def test_mx_forward_consumes_current_invocation_preparation(early):
     """Default and budget launches bind this invocation's operands and events."""
     hidden = torch.zeros(2, 64, dtype=torch.bfloat16)
-    spec = SimpleNamespace(dispatch_mode='pull', hidden_size=64, intermediate_size=128, local_experts=2)
+    spec = MegaMoeSpec(2, 64, 128, 2, 1, None, 128, 1, None, 0, 32,
+                       dispatch_mode='pull', precision='mxfp8')
     workspace = SimpleNamespace(source_buffer=torch.empty(8, 64), routed_buffer=torch.zeros(4, 64),
                                 prepare_event_counters=Mock(return_value=torch.zeros(16)))
-    plan = SimpleNamespace(forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     prepared = _prepare_forward_buffers(resources, 128, hidden)
     events = torch.zeros(32)

@@ -63,3 +63,16 @@ def test_mxfp8_bounded_training(monkeypatch, tmp_path):
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_repeated_metadata_launches():
     run_multicore_case(_WORKER, 'test_repeated_metadata_launches', num_proc=1, timeout=240)
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+def test_mxfp8_selective_recompute(monkeypatch, tmp_path):
+    monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(tmp_path / 'mx-selective.json'))
+    run_multicore_case(_WORKER, 'test_mxfp8_selective_recompute', num_proc=2, timeout=900)
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+def test_mxfp8_selective_oracle(monkeypatch, tmp_path):
+    monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(tmp_path / 'mx-selective-oracle.json'))
+    worker = str(Path(__file__).with_name('_test_mega_moe_pangu_mxfp8_bitwise.py'))
+    run_multicore_case(worker, 'test_mxfp8_selective_oracle', num_proc=1, timeout=900)

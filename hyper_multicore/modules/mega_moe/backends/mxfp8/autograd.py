@@ -84,8 +84,12 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         if ctx.shared_weights is not None:
             shared_w1, shared_w2 = ctx.shared_weights
             shared_weights = shared_w1.resolve('backward'), shared_w2.resolve('backward')
+        replay = {}
+        if ctx.shared_weights is not None and ctx.execution.resources.spec.recompute.shared_full:
+            # FSDP must rematerialize this phase's forward axis; no gathered view survives forward.
+            replay['shared_forward_weight1'] = ctx.shared_weights[0].resolve('forward')
         dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
-            gradient, ctx.saved_tensors, ctx.execution_metadata, weight1, weight2, shared_weights,
+            gradient, ctx.saved_tensors, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
         )
         dw_shared1, dw_shared2 = None, None
         if shared_grads is not None:

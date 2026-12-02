@@ -111,9 +111,17 @@ def environment_identity() -> dict:
 
 def write_evidence(result: dict) -> None:
     """Persist every rank's acceptance data and the software identity."""
-    rank_results = [None] * dist.get_world_size()
-    dist.all_gather_object(rank_results, result)
-    if dist.get_rank() == 0:
+    if dist.is_initialized():
+        rank_results = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_results, result)
+        writer = dist.get_rank() == 0
+    else:
+        # Standalone EP1 numerical replays intentionally do not create an HCCL group.
+        if int(os.environ.get("WORLD_SIZE", "1")) != 1 or int(os.environ.get("RANK", "0")) != 0:
+            raise RuntimeError("Multi-rank evidence requires an initialized process group")
+        rank_results = [result]
+        writer = True
+    if writer:
         path = Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"])
         path.parent.mkdir(parents=True, exist_ok=True)
         evidence = {"environment": environment_identity(), "ranks": rank_results}

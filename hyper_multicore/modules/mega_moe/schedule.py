@@ -101,7 +101,8 @@ def _expert_stages(graph, spec, forward, cfg):
     if spec.precision == 'mxfp8':
         if not forward:
             cubes = ('dw_down', 'da', 'dw_up', 'dx')
-        vectors = ('quant_input', *vectors)
+        restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
+        vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0
     for op in graph.topological_sort():
         offsets[op.name] = (offset, op.task_num)
@@ -136,6 +137,11 @@ def _two_expert_pipeline(stages):
             if expert:
                 for role in stages.cubes[front:]:
                     cubes[lane].extend(stages.tasks(role, expert - 1, lane))
+        if len(stages.vectors) > 2:
+            for expert in range(stages.experts):
+                for role in stages.vectors:
+                    vectors[2 * lane].extend(stages.tasks(role, expert, lane))
+            continue
         if len(stages.vectors) == 2:
             vectors[2 * lane].extend(stages.tasks(stages.vectors[0], 0, lane))
         for expert in range(stages.experts):

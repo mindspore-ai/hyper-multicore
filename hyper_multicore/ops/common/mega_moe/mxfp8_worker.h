@@ -48,7 +48,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case 143:
       case 145:
       case 146:
-        MulticoreMx::ExecuteMxQuantTask(task, input_list); break;
+        MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
       case 105:
       case 141: MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list,
                                                         input_list[TILING_IDX], input_list[EVENT_IDX]); break;

@@ -31,6 +31,7 @@ from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
+from .recompute import build_input_recompute_runtime
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
 from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
@@ -81,6 +82,7 @@ class _MXFP8Plan:
     spec: object
     forward: _DeviceRuntime
     backward: _DeviceRuntime | None = None
+    input_recompute: _DeviceRuntime | None = None
 
 
 class Resources(_MegaMoeExecutionResources):
@@ -152,6 +154,8 @@ class Resources(_MegaMoeExecutionResources):
             plan = _MXFP8Plan(spec, build(True))
         if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
             plan = replace(plan, backward=build(False))
+        if spec.recompute.permute and plan.input_recompute is None:
+            plan = replace(plan, input_recompute=_device_runtime(build_input_recompute_runtime(spec), device, spec))
         self._plans[key] = plan
         self._plans.move_to_end(key)
         while len(self._plans) > 4:

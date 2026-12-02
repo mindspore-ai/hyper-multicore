@@ -109,6 +109,8 @@ def _add_backward_stages(spec, rows, buffer, quant, gradients):
     dw1 = buffer('dw1', (2 * width, h), grad_bytes)
     dw2 = buffer('dw2', (h, width), grad_bytes)
     quant_dy = quant(Backward.QUANT_DY, MX_QUANT_TASK, h, (source,), dy)
+    if spec.recompute.shared_activation:
+        quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy)
     da_done = gradients((Backward.DW2, dy[2:], a_col, dw2), (Backward.DA, dy[:2], w2, da), quant_dy)
     swiglu = quant(Backward.SWIGLU_GRAD_QUANT, MX_SWIGLU_GRAD_TASK, 2 * width, (gate_up, da), du, da_done)
     gradients((Backward.DW1, du[2:], x_col, dw1), (Backward.DX, du[:2], w1, dx), swiglu)
@@ -124,6 +126,8 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
     buffers = {}
 
     def buffer(name, shape, dtype_size=2):
+        if name in buffers:
+            return buffers[name]
         operand = TensorSpec(f'shared_{name}', list(shape), len(tensors) + len(buffers), dtype_size=dtype_size)
         buffers[name] = operand
         return operand
