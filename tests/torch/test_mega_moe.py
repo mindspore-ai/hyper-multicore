@@ -99,7 +99,7 @@ def test_mega_moe_native_bitwise(
           card_mark="allcards", essential_mark="unessential")
 @pytest.mark.parametrize("dispatch_mode", ["push", "pull"])
 def test_mega_moe_mxfp8_shared_streamk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dispatch_mode: str) -> None:
-    """Check dynamic shared Stream-K against independent CANN under both transports."""
+    """Check shared Stream-K scheduling, empty ranks and recovery under both transports."""
     monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", dispatch_mode)
     result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_shared_streamk", 2,
                                     "_test_mega_moe_pangu_mxfp8_bitwise.py", heap_bytes=256 * 1024 * 1024)
