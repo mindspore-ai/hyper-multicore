@@ -21,6 +21,7 @@ import pytest
 from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -45,6 +46,33 @@ def _specification(ep=64, rank=0, mode='pull', tokens=4096, split=4096):
 
 def _vector_queues(cfg):
     return [q['tasks'] for q in explain_schedule(cfg)['queues'] if q['kind'] == 'aiv']
+
+
+@pytest.mark.parametrize('forward', [True, False])
+def test_token_wave_dual_qp_preserves_fragment_ownership(forward):
+    spec = replace(_specification(ep=8, tokens=3584, split=128), intermediate_size=3072,
+                   compute_split=256, schedule_policy='token_wave')
+    plan = build_mxfp8_runtime(spec, forward=forward)
+    cfg = plan.config
+    vectors = _vector_queues(cfg)
+    validate_transport_owners(cfg, spec, vectors)
+    assert plan.transport_schedule == 'token_wave/QP2'
+    for queue in vectors:
+        for tid in queue:
+            task = cfg.all_tasks[tid]
+            if task.task_type in (TaskType.TASK_SHMEM_GET_MEM, TaskType.TASK_SHMEM_PUT_MEM_SIGNAL):
+                assert task.extra_value_1 & ShmemTransferOptions.DUAL_QP
+                assert not task.extra_value_1 & PAIR_MASK
+
+
+@pytest.mark.parametrize('version', [7, 8, 9])
+def test_mxfp8_requires_matching_native_abi(monkeypatch, version):
+    monkeypatch.setattr(launch, 'mxfp8_backend_version', lambda: version)
+    if version == 9:
+        launch.require_mxfp8_backend()
+    else:
+        with pytest.raises(RuntimeError, match='adapter ABI mismatch'):
+            launch.require_mxfp8_backend()
 
 
 def _payload_credit_replay(cfg, original, vectors):

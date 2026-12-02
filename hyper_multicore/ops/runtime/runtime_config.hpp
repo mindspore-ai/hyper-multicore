@@ -53,6 +53,7 @@ enum class DeviceDiagnosticMode : uint32_t {
   DISABLED = 0,
   CYCLE_PROFILE = 1,
   TASK_TENSOR_DUMP = 2,
+  WAVE_PROFILE = 3,
 };
 
 enum class TaskAiCoreType : uint32_t {

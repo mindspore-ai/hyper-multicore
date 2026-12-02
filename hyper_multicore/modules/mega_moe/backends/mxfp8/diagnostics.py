@@ -23,6 +23,8 @@ from typing import Any, Callable, Sequence
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
+from .token_wave import token_wave_profile_records
+
 _SCOPE = ContextVar('mx_profile_scope', default=None)
 
 
@@ -92,6 +94,13 @@ def mx_profile_capture_enabled() -> bool:
     return True
 
 
+def token_wave_track(core_type: int, block_id: int) -> tuple[str, int]:
+    """Place Cube lanes before the two Vector workers paired with each Cube."""
+    if core_type == 1:
+        return f"AIC/{block_id}", block_id
+    return f"AIV{block_id % 2}/{block_id // 2}", (1 + block_id % 2) * 32 + block_id // 2
+
+
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     """Create the profiler binding for this native graph."""
     return prepare_mega_kernel_diagnostics(
@@ -99,6 +108,9 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         rank=spec.rank_id, owner_label='Expert', owner_resolver=resolve_mx_profile_owner,
         owner_context=MxProfileOwnerContext(spec), execution_mode='event_driven',
         vector_worker_stride=1,
+        profile_record_floors=token_wave_profile_records(host.wave_descriptor, spec.local_experts)
+        if host.wave_descriptor else None,
+        profile_track=token_wave_track if host.wave_descriptor else None,
     )
 
 

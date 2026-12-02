@@ -28,6 +28,7 @@ class MegaMoeSchedulerOptions:
     Args:
         policy: On arch35, ``None`` uses ``"two_expert_pipeline"`` to interleave
             neighboring experts. ``"builder_order"`` keeps the builder's math order.
+            ``"token_wave"`` selects row-tiled MXFP8 Pull execution in both directions.
             On arch22, use ``None`` to let lowering choose the schedule.
         queue_ready_lookahead: ``0`` runs FIFO, ``1`` checks only the head, and
             ``8`` selects the first ready task within eight slots. ``None`` uses
@@ -90,6 +91,8 @@ class MegaMoeTuningOptions:
             waiting. Requires udma_dual_qp; each peer retains its original credit.
             ``None`` follows the effective dual-QP setting.
         scheduler: Optional per-instance math scheduling and lowering options.
+        compute_split: Token rows per compute tile. ``"token_wave"`` accepts 256
+            or 512 and selects 256 when omitted. Other policies require None.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
@@ -106,3 +109,4 @@ class MegaMoeTuningOptions:
     replica_bank: Literal["shared", "dedicated"] = "shared"
     udma_dual_qp: bool | None = None
     pair_peer_puts: bool | None = None
+    compute_split: int | None = None

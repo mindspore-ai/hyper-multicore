@@ -32,6 +32,7 @@ from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
+from .token_wave import token_wave_storage_bytes, validate_token_wave_device
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
 from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
@@ -58,6 +59,8 @@ class _DeviceRuntime:
     host: object
     spec: object
     shared_group: torch.Tensor | None
+    wave: torch.Tensor | None = None
+    wave_scratch_bytes: int = 0
 
     @cached_property
     def diagnostics(self) -> Any:
@@ -70,11 +73,14 @@ def _device_runtime(host, device, spec):
     if host.shared_rows is not None:
         with torch.inference_mode(False):
             shared_group = torch.full((1,), host.shared_rows, dtype=torch.int64, device=device)
+    wave = _device_bytes(host.wave_descriptor, device) if host.wave_descriptor else None
+    scratch = token_wave_storage_bytes(host.wave_descriptor, spec.local_experts, spec.num_cube_cores) \
+        if wave is not None else 0
     return _DeviceRuntime(_device_bytes(serialize_runtime_config(host.config), device),
                           _device_bytes(host.gmm_descriptors, device),
                           _device_bytes(host.quant_descriptors, device),
                           _device_bytes(host.bmm_descriptors, device) if host.bmm_descriptors else None,
-                          host.config.event_capacity, host, spec, shared_group)
+                          host.config.event_capacity, host, spec, shared_group, wave, scratch)
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,8 @@ class Resources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require arch35")
+        if self.spec.compute_split is not None:
+            validate_token_wave_device(self.spec)
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)

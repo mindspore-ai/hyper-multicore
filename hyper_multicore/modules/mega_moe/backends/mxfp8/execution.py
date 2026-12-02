@@ -158,7 +158,11 @@ class MXFP8Execution:
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
-        if mx_profile_capture_enabled():
+        profile = mx_profile_capture_enabled()
+        if runtime.wave is not None:
+            scratch = torch.zeros(runtime.wave_scratch_bytes, dtype=torch.uint8, device=runtime.runtime.device)
+            buffers.extend((runtime.wave, scratch))
+        if profile:
             scope = current_mx_profile_scope() or self._profile_scope
             if capture_phase is not None and scope is not None:
                 scope = {**scope, 'phase': capture_phase}

@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+#ifndef MULTICORE_MEGA_MOE_MX_TOKEN_WAVE_STATE_H
+#define MULTICORE_MEGA_MOE_MX_TOKEN_WAVE_STATE_H
+
+#include "kernel_operator.h"
+#include "common/mega_moe/contracts/mx_token_wave.h"
+#include "runtime/cycle_trace_recorder.h"
+
+namespace MulticoreMx {
+
+struct TokenTile {
+  uint32_t expert;
+  uint32_t expert_start;
+  RowRange rows;
+};
+
+class TokenWaveState {
+ public:
+  __aicore__ inline TokenWaveState(const TokenWavePlan &plan, __gm__ uint32_t *storage,
+                                  __gm__ int64_t *group_list, uint32_t experts, uint32_t cubes)
+      : plan(plan), experts(experts), storage_(storage), group_list_(group_list),
+        layout_(WaveStorage(plan.tile_capacity, experts, cubes)), cubes_(cubes) {}
+
+  __aicore__ inline void Init(bool publisher) {
+    uint32_t regular_tiles = 0;
+    if (publisher) {
+      uint32_t prefix = 0;
+      int64_t start = 0;
+      for (uint32_t expert = 0; expert < experts; ++expert) {
+        const int64_t end = group_list_[expert];
+        if (end < start || end > UINT32_MAX) AscendC::Trap();
+        const uint32_t rows = static_cast<uint32_t>(end - start);
+        const auto ids = ExpertTileIds({static_cast<uint32_t>(start), static_cast<uint32_t>(end)},
+                                       plan.compute_rows, prefix);
+        const uint32_t count = ids.end - ids.begin;
+        if (expert == 0 && rows % plan.compute_rows == 0) regular_tiles = count;
+        if (rows != regular_tiles * plan.compute_rows) regular_tiles = 0;
+        prefix = ids.end;
+        if (prefix > plan.tile_capacity) AscendC::Trap();
+        AscendC::WriteGmByPassDCache(storage_ + layout_.expert_ends + expert, prefix + 1);
+        start = end;
+      }
+      AscendC::WriteGmByPassDCache(storage_, regular_tiles + 1);
+    } else {
+      uint32_t ready;
+      do {
+        ready = AscendC::ReadGmByPassDCache(storage_);
+      } while (ready == 0);
+      regular_tiles = ready - 1;
+    }
+    tiles_per_expert_ = regular_tiles;
+    tiles = ExpertTiles(experts - 1).end;
+  }
+
+  __aicore__ inline RowRange ExpertRows(uint32_t expert) const {
+    if (tiles_per_expert_ != 0) {
+      const uint32_t stride = tiles_per_expert_ * plan.compute_rows;
+      return {expert * stride, (expert + 1) * stride};
+    }
+    return {expert == 0 ? 0U : static_cast<uint32_t>(group_list_[expert - 1]),
+            static_cast<uint32_t>(group_list_[expert])};
+  }
+
+  __aicore__ inline PartitionRange ExpertTiles(uint32_t expert) const {
+    if (tiles_per_expert_ != 0) return {expert * tiles_per_expert_, (expert + 1) * tiles_per_expert_};
+    return {expert == 0 ? 0U : ExpertEnd(expert - 1), ExpertEnd(expert)};
+  }
+
+  __aicore__ inline TokenTile Tile(uint32_t id) const {
+    if (tiles_per_expert_ != 0) {
+      const uint32_t expert = id / tiles_per_expert_;
+      return {expert, expert * tiles_per_expert_ * plan.compute_rows,
+              {id * plan.compute_rows, (id + 1) * plan.compute_rows}};
+    }
+    uint32_t expert = 0;
+    auto ids = ExpertTiles(expert);
+    while (id >= ids.end && expert + 1 < experts) ids = ExpertTiles(++expert);
+    const auto rows = ExpertRows(expert);
+    return {expert, rows.begin, RowPartition(rows, plan.compute_rows, id - ids.begin)};
+  }
+
+  __aicore__ inline uint32_t Read(uint32_t tile, TileEvent event) const {
+    return AscendC::ReadGmByPassDCache(Event(tile, event));
+  }
+
+  __aicore__ inline uint32_t Credit(uint32_t tile, TileEvent event, uint32_t amount = 1) const {
+    return AscendC::AtomicAdd<int32_t>(
+        reinterpret_cast<__gm__ int32_t *>(Event(tile, event)), static_cast<int32_t>(amount));
+  }
+
+  __aicore__ inline void MarkQuantInputReady(uint32_t tile, QuantInput input) const {
+    // Only the credit that reaches the completion threshold adds this bit.
+    AscendC::AtomicAdd<uint32_t>(ReadyBitmap(input) + tile / 32, 1U << (tile % 32));
+  }
+
+  __aicore__ inline uint32_t ReadyQuantInputs(uint32_t head, uint32_t width, QuantInput input) const {
+    const auto word = ReadyBitmap(input) + head / 32;
+    const uint32_t shift = head % 32;
+    const uint32_t first = AscendC::ReadGmByPassDCache(word);
+    const uint32_t second = shift + width > 32 ? AscendC::ReadGmByPassDCache(word + 1) : 0;
+    return ReadyBitmapWindow(first, second, shift, width);
+  }
+
+  __aicore__ inline void Publish(uint32_t index, const WavePacket &packet) const {
+    auto dst = Packets() + index;
+    uint32_t header = WaveHeader(packet.stage, packet.size);
+    if (packet.size != UINT32_MAX) {
+      const uint32_t packed = PackedWave(packet);
+      if (packed != 0) {
+        header = packed;
+      } else {
+        for (uint32_t i = 0; i < packet.size; ++i)
+          AscendC::WriteGmByPassDCache(dst->groups + i, packet.groups[i] + 1);
+      }
+    }
+    AscendC::WriteGmByPassDCache(&dst->header, header);
+  }
+
+  __aicore__ inline WavePacket ReadWave(uint32_t index) const {
+    auto src = Packets() + index;
+    uint32_t header;
+    do {
+      header = AscendC::ReadGmByPassDCache(&src->header);
+    } while (header == 0);
+    if (header == UINT32_MAX) return {0, {}, UINT32_MAX};
+    if (header & MX_TOKEN_WAVE_PACKED) return UnpackWave(header);
+    WavePacket packet{header >> 2, {}, header & 3};
+    for (uint32_t i = 0; i < packet.size; ++i) {
+      uint32_t group;
+      do {
+        group = AscendC::ReadGmByPassDCache(src->groups + i);
+      } while (group == 0);
+      packet.groups[i] = group - 1;
+    }
+    return packet;
+  }
+
+  __aicore__ inline __gm__ uint32_t *FixRing(uint32_t stage, uint32_t lane) const {
+    return storage_ + layout_.fix_rings + (stage * cubes_ + lane) * MX_TOKEN_WAVE_FIX_SLOTS;
+  }
+
+  const TokenWavePlan &plan;
+  const uint32_t experts;
+  uint32_t tiles = 0;
+
+ private:
+  __aicore__ inline uint32_t ExpertEnd(uint32_t expert) const {
+    const auto word = storage_ + layout_.expert_ends + expert;
+    uint32_t end;
+    do {
+      end = AscendC::ReadGmByPassDCache(word);
+    } while (end == 0);
+    return end - 1;
+  }
+
+  __aicore__ inline __gm__ uint32_t *Event(uint32_t tile, TileEvent event) const {
+    return storage_ + layout_.tile_events + tile * MX_TOKEN_WAVE_TILE_EVENTS + static_cast<uint32_t>(event);
+  }
+
+  __aicore__ inline __gm__ uint32_t *ReadyBitmap(QuantInput input) const {
+    return storage_ + layout_.ready_bitmaps + static_cast<uint32_t>(input) * ReadyBitmapWords(plan.tile_capacity);
+  }
+
+  __aicore__ inline __gm__ WaveSlot *Packets() const {
+    return reinterpret_cast<__gm__ WaveSlot *>(storage_ + layout_.waves);
+  }
+
+  __gm__ uint32_t *storage_;
+  __gm__ int64_t *group_list_;
+  TokenWaveStorage layout_;
+  uint32_t cubes_;
+  // The publisher derives this stride from the current routes. Zero uses the expert prefix.
+  uint32_t tiles_per_expert_ = 0;
+};
+
+// Each AIC has one SPSC ring for each of its two vector consumers. GM carries
+// the tile ID. Only the FIX flag authorizes the consumer to credit the write.
+class TokenWaveFixRing {
+ public:
+  __aicore__ inline TokenWaveFixRing(TokenWaveState &state, WaveStage stage, uint32_t lane,
+                                    MulticoreRuntime::CycleTraceRecorder *trace = nullptr, uint32_t columns = 0)
+      : state_(state), slots_(state.FixRing(static_cast<uint32_t>(stage), lane)), stage_(stage),
+        trace_(trace), columns_(columns) {}
+
+#ifdef __DAV_CUBE__
+  __aicore__ inline void Submit(uint32_t tile) {
+    WaitForFreeSlot();
+    const uint16_t target = stage_ == WaveStage::LAST_GMM ? 16 : 0;
+    AscendC::CrossCoreSetFlag<4, PIPE_FIX>(target | (8 + slot_));
+    AscendC::WriteGmByPassDCache(slots_ + slot_, tile + 1);
+    Advance();
+  }
+
+  __aicore__ inline void Finish() {
+    WaitForFreeSlot();
+    AscendC::WriteGmByPassDCache(slots_ + slot_, UINT32_MAX);
+  }
+#else
+  __aicore__ inline bool Poll() {
+    if (finished_) return false;
+    const uint32_t message = AscendC::ReadGmByPassDCache(slots_ + slot_);
+    if (message == 0) return false;
+    if (message == UINT32_MAX) {
+      finished_ = true;
+    } else {
+      AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + slot_);
+      const bool first = stage_ == WaveStage::FIRST_GMM;
+      const auto done = state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM) + 1;
+      if ((first || trace_ != nullptr) && (done == columns_ || done == 2 * columns_)) {
+        const auto rows = state_.Tile(message - 1).rows;
+        if (done == PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) {
+          if (first) state_.MarkQuantInputReady(message - 1, QuantInput::FIRST_GMM);
+          if (trace_ != nullptr) {
+            const uint64_t at = trace_->Stamp();
+            trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX,
+                                 first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task,
+                                 message - 1, UINT32_MAX, at, at);
+          }
+        }
+      }
+    }
+    AscendC::WriteGmByPassDCache(slots_ + slot_, uint32_t(0));
+    Advance();
+    return true;
+  }
+
+  __aicore__ inline void Drain() {
+    while (!finished_) Poll();
+  }
+#endif
+
+ private:
+#ifdef __DAV_CUBE__
+  __aicore__ inline void WaitForFreeSlot() {
+    while (AscendC::ReadGmByPassDCache(slots_ + slot_) != 0) {}
+  }
+#endif
+  __aicore__ inline void Advance() { slot_ = (slot_ + 1) % MX_TOKEN_WAVE_FIX_SLOTS; }
+
+  TokenWaveState &state_;
+  __gm__ uint32_t *slots_;
+  WaveStage stage_;
+  MulticoreRuntime::CycleTraceRecorder *trace_;
+  uint32_t columns_;
+  uint32_t slot_ = 0;
+  bool finished_ = false;
+};
+
+}  // namespace MulticoreMx
+#endif
