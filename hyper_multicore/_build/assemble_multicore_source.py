@@ -43,8 +43,14 @@ _OPS_NN_PATHS = (
     "index/linear_index/op_host/op_api",
 )
 _CLIPPED_SWIGLU_FILES = {
-    "clipped_swiglu": ("clipped_swiglu.hpp",),
-    "clipped_swiglu_grad": ("clipped_swiglu_grad.h", "clipped_swiglu_grad_base.h"),
+    "arch22": {
+        "clipped_swiglu": ("clipped_swiglu.hpp",),
+        "clipped_swiglu_grad": ("clipped_swiglu_grad.h", "clipped_swiglu_grad_base.h"),
+    },
+    "arch35": {
+        "clipped_swiglu": ("arch35/clipped_swiglu_kernel.h", "arch35/clipped_swiglu_tiling_data.h"),
+        "clipped_swiglu_grad": ("arch35/clipped_swiglu_grad_kernel.h", "clipped_swiglu_grad_base.h"),
+    },
 }
 _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel",)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
@@ -161,8 +167,8 @@ def main() -> int:
         for name in ("situ_glu", "situ_glu_grad"):
             (kernel / name).mkdir()
             shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
-    if args.architecture == "arch22":
-        _compose_clipped_swiglu(source_root, ops_nn_source, nn_revisions["clipped_swiglu"], work_dir)
+    nn_clipped_swiglu = nn_revisions["clipped_swiglu"]
+    _compose_clipped_swiglu(source_root, ops_nn_source, nn_clipped_swiglu, work_dir, args.architecture)
     if ops_tensor_source is not None:
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
@@ -174,6 +180,7 @@ def main() -> int:
         _apply_locked_adapters(mxfp8_copy, nn_mxfp8, architecture="arch35")
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
+            "ops_nn_clipped_swiglu": nn_clipped_swiglu,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
@@ -181,20 +188,25 @@ def main() -> int:
 
 
 def _compose_clipped_swiglu(source_root: Path, ops_nn: Path, revision: dict[str, Any],
-                            work_dir: Path) -> None:
-    """Adapt the CANN ClippedSwiglu kernels for arch22 task-local execution."""
+                            work_dir: Path, architecture: str) -> None:
+    """Adapt the locked ClippedSwiglu sources for task-local execution."""
     verify_git_dependency(revision, ops_nn, dependency_name="ops_nn.clipped_swiglu")
     source = work_dir / "adapter-inputs" / "ops-nn-clipped-swiglu"
-    paths = tuple(f"activation/{op}/op_kernel/{name}"
-                  for op, names in _CLIPPED_SWIGLU_FILES.items() for name in names)
+    paths = sorted({f"activation/{op}/op_kernel/{name}"
+                    for files in _CLIPPED_SWIGLU_FILES.values() for op, names in files.items() for name in names})
     _export_git_tree(ops_nn, source, revision["commit"], paths)
-    _apply_locked_adapters(source, revision, architecture="arch22")
-    for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
-        kernel = source_root / operator / "op_kernel"
-        for op, names in _CLIPPED_SWIGLU_FILES.items():
-            (kernel / op).mkdir()
+    _apply_locked_adapters(source, revision, architecture=architecture)
+
+    targets = (source_root / "arch35",) if architecture == "arch35" else (
+        source_root / "hyper_mega_moe" / "op_kernel",
+        source_root / "hyper_mega_moe_grad" / "op_kernel",
+    )
+    for target in targets:
+        for op, names in _CLIPPED_SWIGLU_FILES[architecture].items():
             for name in names:
-                shutil.copy2(source / "activation" / op / "op_kernel" / name, kernel / op)
+                destination = target / op / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source / "activation" / op / "op_kernel" / name, destination)
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,

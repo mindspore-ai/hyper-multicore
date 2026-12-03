@@ -5,17 +5,21 @@
 #ifndef HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_CLIPPED_SWIGLU_H_
 #define HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_CLIPPED_SWIGLU_H_
 
-#if (!defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510) && !defined(__DAV_C220_CUBE__)
+#if !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
 #define HMC_CLIPPED_SWIGLU_WORKER
-// The CANN classes consume local tiling records for contiguous gate-first rows.
-struct ClippedSwigluTilingData {
-  int64_t coreNumAll, dimBatchSize, dim2H, isLongH, isGroup, isInterleaved;
-  float gluAlpha, gluLimit, gluBias;
-  int64_t ubMaxPair, groupNum;
-};
+// Both CANN gradient workers consume this record for contiguous gate-first rows.
 struct ClippedSwigluGradTilingData {
   int64_t coreNumAll, dimBatchSize, dim2H, isLongH;
   float alpha, limit, bias;
+  int64_t ubMaxPair, groupNum;
+};
+
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#include "adapters/arch35/swiglu/clipped_swiglu_worker.h"
+#else
+struct ClippedSwigluTilingData {
+  int64_t coreNumAll, dimBatchSize, dim2H, isLongH, isGroup, isInterleaved;
+  float gluAlpha, gluLimit, gluBias;
   int64_t ubMaxPair, groupNum;
 };
 
@@ -45,5 +49,6 @@ __aicore__ inline void RunClippedSwiGlu(GM_ADDR input, GM_ADDR gradient, GM_ADDR
   AscendC::PipeBarrier<PIPE_ALL>();
 }
 }  // namespace MulticoreRuntime
+#endif
 #endif
 #endif  // HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_CLIPPED_SWIGLU_H_

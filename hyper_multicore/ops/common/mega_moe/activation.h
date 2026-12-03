@@ -74,29 +74,49 @@ __aicore__ inline float GetSwiGluClampLimit(const TaskDesc &task) {
   return DecodeActivationParameter(task.extra_value_0);
 }
 
-__aicore__ inline bool UseClippedSwiGlu(const TaskDesc &task) {
+enum class MoeActivationKind { SWIGLU, CLIPPED_SWIGLU, SITU_GLU };
+
+__aicore__ inline MoeActivationKind GetMoeActivationKind(const TaskDesc &task) {
+  if (IsSituGluTask(task)) return MoeActivationKind::SITU_GLU;
 #ifdef HMC_CLIPPED_SWIGLU_WORKER
-  return AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value &&
-         !IsSituGluTask(task) && GetSwiGluClampLimit(task) > 0.0f;
-#else
-  return false;
+  if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
+    if (GetSwiGluClampLimit(task) > 0.0f) return MoeActivationKind::CLIPPED_SWIGLU;
+  }
 #endif
+  return MoeActivationKind::SWIGLU;
 }
 
-__aicore__ inline void RunMoeActivationForward(const TaskDesc &task, GM_ADDR input, GM_ADDR output, int64_t rows,
-                                               int64_t width, GM_ADDR tiling, const SituParameters &params) {
-  if (IsSituGluTask(task)) {
-    RunSiTUGlu<false>(input, nullptr, output, rows, width, params);
-    return;
+__aicore__ inline float GetLegacySwiGluClampLimit(const TaskDesc &task) {
+  // The native FP16 entry still uses the original kernel for clamped tasks.
+  if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
+    return 0.0f;
+  }
+  return GetSwiGluClampLimit(task);
+}
+
+template <bool Backward>
+__aicore__ inline bool RunSpecializedMoeActivation(MoeActivationKind kind, const TaskDesc &task,
+                                                  GM_ADDR input, GM_ADDR gradient, GM_ADDR output,
+                                                  int64_t rows, int64_t width, const SituParameters &params) {
+  if (kind == MoeActivationKind::SITU_GLU) {
+    RunSiTUGlu<Backward>(input, gradient, output, rows, width, params);
+    return true;
   }
 #ifdef HMC_CLIPPED_SWIGLU_WORKER
-  if (UseClippedSwiGlu(task)) {
-    RunClippedSwiGlu<false>(input, nullptr, output, rows, width, GetSwiGluClampLimit(task),
-                           GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
-    return;
+  if (kind == MoeActivationKind::CLIPPED_SWIGLU) {
+    RunClippedSwiGlu<Backward>(input, gradient, output, rows, width, GetSwiGluClampLimit(task),
+                              GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+    return true;
   }
 #endif
-  swi_glu(input, output, nullptr, tiling, GetSwiGluClampLimit(task),
+  return false;
+}
+
+__aicore__ inline void RunMoeActivationForward(MoeActivationKind kind, const TaskDesc &task,
+                                               GM_ADDR input, GM_ADDR output, int64_t rows, int64_t width,
+                                               GM_ADDR tiling, const SituParameters &params) {
+  if (RunSpecializedMoeActivation<false>(kind, task, input, nullptr, output, rows, width, params)) return;
+  swi_glu(input, output, nullptr, tiling, GetLegacySwiGluClampLimit(task),
           GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
 }
 

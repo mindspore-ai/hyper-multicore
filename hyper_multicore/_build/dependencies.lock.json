@@ -96,13 +96,17 @@
             "git_archive_tar_sha256_compat": [
               "c60a1b0926704fb7f6a2c34b4ae9b4d192f8f6ceced02e66ad96cf7a94721ec4"
             ],
-            "architectures": ["arch22"],
             "resolution": "CANN 9.2.0 ClippedSwiglu and ClippedSwigluGrad vector implementations",
             "patches": [
               {
                 "path": "hyper_multicore/ops/patches/clipped_swiglu_worker.patch",
-                "sha256": "6d54abb6f3e5f49be02e157c52e6454dbcc73831871730db2d0ab0ffc8895b0a",
-                "purpose": "adapt ClippedSwiglu to logical workers and implement post-SiLU clamp"
+                "sha256": "b22fc9a4c67f61b0d1e547a59e1a9b5644e368a0faed6d728aeeb175baa35cd0",
+                "purpose": "adapt ClippedSwiglu and ClippedSwigluGrad to task-local workers"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/clipped_swiglu_after_silu.patch",
+                "sha256": "c1ad96bde886e5f36e9cd3838c595d0c5cea922ac2d9e37290fc0a6c161373a9",
+                "purpose": "supply post-SiLU forward on arch22 and backward on arch22 and arch35"
               }
             ]
           },

@@ -108,11 +108,16 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 | 路由 metadata | 独立辅助 kernel 生成 row/element 描述符，并有标准张量操作 fallback |
 | saved mapping 搬运 | 独立辅助 kernel 复用前向映射，展开 token 并重排概率 |
 | BF16 概率数学 | 在对应激活 task 内执行 |
-| BF16 SwiGLU 裁剪 | 适配锁定计算源码及相应 fusion、clamp 补丁 |
+| BF16 SwiGLU 裁剪 | 前向、重算和反向共用裁剪模式选择，按架构接入锁定的 CANN ClippedSwiglu |
 
 辅助 kernel 由 Host 调用，不属于融合 kernel 内的 task；其实现入口见
 [MoE utilities](../../hyper_multicore/ops/common/mega_moe/utilities.asc)。依赖 revision、补丁与目标架构由
 [构建指南](../build.md)及依赖锁维护。
+
+BF16 无裁剪使用普通 SwiGLU 与 SwiGLUGrad。启用裁剪时，arch22 和 arch35 的 SiLU 前模式
+沿用各自 CANN ClippedSwiglu 的前向与反向运算顺序。SiLU 后模式使用 arch35 的官方 V2 前向，
+由 [after 数学补丁](../../hyper_multicore/ops/patches/clipped_swiglu_after_silu.patch)补齐 arch22 前向和两种架构的反向。
+反向以与前向相同的 FP32 SiLU 值计算 gate 的裁剪掩码和 up 梯度。
 
 BF16 与 MXFP8 均接入任务 profiler，MXFP8 当前拒绝 tensor dump 捕获；
 BF16 dump 的支持范围由其端口与视图适配决定。具体采集方法和限制见[诊断指南](../diagnostics.md)。

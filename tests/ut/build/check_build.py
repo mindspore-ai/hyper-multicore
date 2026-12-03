@@ -113,7 +113,7 @@ class BuildChecks(unittest.TestCase):
         ops_nn = DEPENDENCIES.load_dependency_locks()["ops_nn"]
         for architectures, expected in (
             ({"arch22"}, {"common", "situ", "clipped_swiglu"}),
-            ({"arch35"}, {"common", "situ", "mxfp8"}),
+            ({"arch35"}, {"common", "situ", "mxfp8", "clipped_swiglu"}),
             ({"arch22", "arch35"}, {"common", "situ", "mxfp8", "clipped_swiglu"}),
         ):
             with self.subTest(architectures=architectures):
