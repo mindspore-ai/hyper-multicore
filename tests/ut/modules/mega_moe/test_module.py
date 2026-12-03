@@ -317,6 +317,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                              ("activation_parameters", SwiGLUParameters(clamp_limit=0.5, clamp_after_silu=True)),
                              ("apply_probs_before_fc2", True),
                              ("shared_stage_endpoints", ("up", "da")),
+                             ("prioritize_routed", True),
                              ("compute_split", 512)):
             peer_manifest = []
             with patch.object(mega_moe_module.dist, "all_gather_object",

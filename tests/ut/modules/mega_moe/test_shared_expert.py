@@ -23,7 +23,6 @@ from hyper_multicore.scheduler.config import (
     ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, MIN_EVENT_CAPACITY, READY_CACHE_LINE_BYTES, TaskAiCoreType, TaskType,
 )
 from hyper_multicore.scheduler.graph import OpType
-from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT
 from hyper_multicore.tasks import bmm_mxfp8
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, make_mx_bmm_tiling
 
@@ -188,13 +187,14 @@ def _queues_by_stage(program):
     labels = [(op.name, lane) for op in program.graph.topological_sort() for lane in range(op.task_num)]
     labels.append(('terminate', 0))
     for worker in explain_schedule(program.config)['queues']:
+        candidates = worker.get('candidate_tasks', []) + worker.get('fifo_candidate_tasks', [])
         yield (worker, [labels[task] for task in worker['tasks']],
-               [labels[task] for task in worker.get('candidate_tasks', ())])
+               [labels[task] for task in candidates])
 
 
 def _paired_queues(program, baseline):
     """Compare transport once and expose queue order without task ID renumbering."""
-    for (worker, tasks, candidates), (old, original, _) in zip(
+    for (worker, tasks, candidates), (old, original, original_candidates) in zip(
         _queues_by_stage(program), _queues_by_stage(baseline), strict=True,
     ):
         kind, lane = worker['kind'], worker['worker']
@@ -205,11 +205,12 @@ def _paired_queues(program, baseline):
             assert [bytes(program.config.all_tasks[i]) for i in worker['tasks']] == [
                 bytes(baseline.config.all_tasks[i]) for i in old['tasks']
             ]
-        yield worker, tasks, candidates, original
+        yield worker, tasks, candidates, original, original_candidates
 
 
-def _assert_tail_join(spec, cfg, join, routed_tail, first_tail, previous=()):
+def _assert_tail_join(spec, program, join, routed_tail, first_tail, previous=()):
     """Check the aggregate credit at the first tail task."""
+    cfg = program.config
     head_only = (spec.ready_depth or 0) <= 1
     event = join[0].trigger_event
     assert {task.trigger_event for task in join} == {event}
@@ -220,7 +221,16 @@ def _assert_tail_join(spec, cfg, join, routed_tail, first_tail, previous=()):
 
     kind = TaskAiCoreType.TASK_AICORE_CUBE if head_only else TaskAiCoreType.TASK_AICORE_VECTOR
     dependencies = {EVENT_INVALID_ID} if head_only else {task.trigger_event for task in routed_tail}
-    assert len(join) == (spec.num_cube_cores if head_only else spec.local_experts)
+    if any(op.name == 'routed_cube_done' for op in program.graph.topological_sort()):
+        done = program.graph.get_op('routed_cube_done')
+        assert {op.name for op in done.predecessors} == {'dx', 'dw1', 'dw2'}
+        stages = _tasks_by_stage(program)
+        credits = stages[done.name] + stages['dw1'] + stages['dw2']
+        assert {task.dependent_event for task in stages[done.name]} == dependencies
+        dependencies = {task.trigger_event for task in credits}
+        assert len(dependencies) == 1
+        assert cfg.all_event_num_triggers[next(iter(dependencies))] == len(credits)
+    assert len(join) == (spec.num_cube_cores if head_only else len(dependencies))
     assert {task.task_aicore_type for task in join} == {kind}
     assert {task.dependent_event for task in join} == dependencies
 
@@ -301,7 +311,6 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
     program = _shared_runtime(spec, forward, 65)
     routed = build_mxfp8_runtime(replace(spec, shared_intermediate_size=None), forward=forward)
     cfg = program.config
-    assert cfg.queue_layout == EXPLICIT_QUEUE_LAYOUT
     assert (cfg.event_capacity > MIN_EVENT_CAPACITY) == (ep == 1)
     event_bytes = cfg.event_capacity * 4 + (2 * (ep + 1) * READY_CACHE_LINE_BYTES if ep > 1 else 0)
     owner = workspace.MegaMoeWorkspace(shared=False)
@@ -343,13 +352,13 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
     head_only = (lookahead or 0) <= 1
     if head_only:
         assert {task.dependent_event for task in entry} == {EVENT_INVALID_ID}
-        _assert_tail_join(spec, cfg, join, last_routed, stages[dense_stages[0]], entry)
+        _assert_tail_join(spec, program, join, last_routed, stages[dense_stages[0]], entry)
     else:
-        _assert_tail_join(spec, cfg, join, last_routed, entry)
-    for worker, tasks, candidates, original in _paired_queues(program, routed):
-        assert tasks[:len(original)] == original and not candidates
-        tail = tasks[len(original):]
-        assert all(name.startswith('shared_') for name, _ in tail)
+        _assert_tail_join(spec, program, join, last_routed, entry)
+    for worker, tasks, candidates, original, original_candidates in _paired_queues(program, routed):
+        tail = [task for task in tasks if task[0].startswith('shared_')]
+        assert [task for task in tasks if not task[0].startswith('shared_')] == original
+        assert candidates == original_candidates
         if head_only and worker['kind'] == 'aic':
             assert tail == [(name, worker['worker']) for name in ('shared_ready', *dense_stages)]
         elif head_only and tail:
@@ -389,14 +398,13 @@ def test_shared_gap_fill_keeps_data_edges_routed_precedence_and_transport(
     else:
         cube_stages = (1, 3) if forward else (1, 2, 4, 5)
         join_stage = next(index for index in cube_stages if index >= prefix_size) if head_only else prefix_size
-        _assert_tail_join(spec, cfg, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
+        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
     assert cfg.event_capacity == baseline.config.event_capacity
-    assert cfg.queue_layout == SPLIT_QUEUE_LAYOUT
 
     early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
-    for worker, current, candidates, original in _paired_queues(program, baseline):
-        assert candidates == [task for task in original if task[0] in early_stages]
-        primary = [task for task in original if task[0] not in early_stages and task[0] != 'shared_ready']
+    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
+        assert candidates == original_candidates + [task for task in original if task[0] in early_stages]
+        primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
         assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
         kind, lane = worker['kind'], worker['worker']
         if head_only and join and kind == 'aic':

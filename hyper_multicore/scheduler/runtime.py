@@ -30,9 +30,7 @@ from hyper_multicore.scheduler.config import (
     TaskDescC,
 )
 
-from hyper_multicore.scheduler.worker_queues import (
-    EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT, serialize_worker_queues,
-)
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUTS, serialize_worker_queues
 
 RUNTIME_HEADER_BYTES = ctypes.sizeof(RuntimeConfigC)
 TASK_DESC_SIZE = ctypes.sizeof(TaskDescC)
@@ -208,7 +206,7 @@ def serialize_runtime_config(cfg: RuntimeConfigC) -> bytes:
     expected = runtime_config_serialized_size(capacity, event_capacity, local_experts, cfg.num_workers)
     layout = type(cfg)
     address = ctypes.addressof(cfg)
-    explicit = cfg.queue_layout in (EXPLICIT_QUEUE_LAYOUT, SPLIT_QUEUE_LAYOUT)
+    explicit = cfg.queue_layout in EXPLICIT_QUEUE_LAYOUTS
     prefix = struct.pack(
         "<12I16x",
         cfg.task_num,

@@ -74,7 +74,7 @@ def expert_event_layout(
     if precision == 'mxfp8':
         # A fused input replay has an independent Dispatch counter per expert.
         # Keep this geometry identical in forward, replay and backward launches.
-        routed_slots += num_experts + ATOMIC_ADD_VALUE_LEN
+        routed_slots += num_experts + num_experts // ep_size + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
     shared_slots = _SHARED_EXPERT_EVENTS + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
     capacity = align_event_capacity(routed_slots + shared_slots)
@@ -126,6 +126,7 @@ class MegaMoeSpec:
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
     compute_split: int | None = None
     fuse_backward_epilogue: bool = False
+    prioritize_routed: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -345,4 +346,5 @@ def bind_mega_moe_spec(
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
         compute_split=specification.get("compute_split"),
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
+        prioritize_routed=specification.get("prioritize_routed", False),
     )

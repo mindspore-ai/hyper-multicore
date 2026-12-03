@@ -19,8 +19,8 @@ from itertools import chain
 from typing import Any
 
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
-    init_task_split_value, configure_ready_handshake, validate_runtime_config)
+from hyper_multicore.scheduler.config import (EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
+    event_pair, init_task_split_value, configure_ready_handshake, validate_runtime_config)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec, TensorEffect
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
@@ -144,7 +144,7 @@ def _combine_path(predecessors: dict[str, str]) -> tuple[str, ...]:
 
 
 def _fill_dx_join(cfg, values, count, dx_event_base):
-    """Join all local expert dX events for the weight-gradient queues."""
+    """Publish one completion credit per routed dX expert."""
     # Terminate uses all_event_num + 1 and the ready handshake starts at +3.
     event = values.all_event_num + 2
     begin = values.pre_task_num
@@ -177,6 +177,8 @@ def build_mxfp8_runtime(
                            compute_stages=4 if forward else (7 if spec.recompute.activation else 6),
                            dispatch_mode=spec.dispatch_mode)
     has_shared_expert = include_shared and spec.shared_intermediate_size is not None
+    overlap_weights = not forward and spec.prioritize_routed
+    independent_activation = overlap_weights and spec.recompute.activation
     head_only = (spec.ready_depth or 0) <= 1
     # Keep routed descriptors before shared descriptors when both branches are ready.
     graph = ComputeGraph(prefer_insertion_order=has_shared_expert)
@@ -213,25 +215,37 @@ def build_mxfp8_runtime(
     else:
         _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
         if spec.recompute.activation:
-            _quant('restore_activation', MX_SWIGLU_TASK, width, [9], [5, 24])
+            _quant('restore_activation', MX_SWIGLU_TASK, width, [9], [5, 24],
+                   first=independent_activation and spec.apply_probs_before_fc2)
         _gmm('dw2', 'TN', (width, h, capacity), [5, 22], 6, (24, 23))
         _gmm('da', 'NT', (capacity, width, h), [20, 7], 8, (21, 25))
         _quant('swiglu_grad_quant', MX_SWIGLU_GRAD_TASK, 2 * width, [9, 8], [10, 26, 27, 28])
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29))
         input_ready = 'restore_activation' if spec.recompute.activation else 'quant_dy'
-        predecessors = {'quant_dy': 'dispatch', 'dw2': input_ready, 'da': input_ready,
+        predecessors = {'quant_dy': 'dispatch', 'dw2': input_ready,
+                        'da': 'quant_dy' if independent_activation else input_ready,
                         'swiglu_grad_quant': 'da', 'dw1': 'swiglu_grad_quant',
                         'dx': 'swiglu_grad_quant', 'combine': 'dx'}
         if spec.recompute.activation:
-            predecessors['restore_activation'] = 'quant_dy'
+            if not independent_activation or spec.apply_probs_before_fc2:
+                predecessors['restore_activation'] = 'dispatch' if independent_activation else 'quant_dy'
     for stage, predecessor in predecessors.items():
         graph.add_edge(predecessor, stage)
     routed_names = {'dispatch', *predecessors}
+    if independent_activation:
+        routed_names.add('restore_activation')
+        graph.add_edge('quant_dy', 'dw2')
+        if spec.apply_probs_before_fc2:
+            graph.add_edge('restore_activation', 'swiglu_grad_quant')
     if not forward and wave_rows is None:
         split = SplitSpec(None, task_num_fn=lambda tsv: tsv.single_rank_expert_num)
-        join = OperatorNode('routed_dx_done', OpType.BARRIER, [], [], [], 1, split, -1, None)
-        graph.add_op(join).add_edge(predecessors['combine'], join)
+        join_name = 'routed_cube_done' if overlap_weights else 'routed_dx_done'
+        join = OperatorNode(join_name, OpType.BARRIER, [], [], [], 1, split, -1, None)
+        graph.add_op(join).add_edge('dx', join)
+        if overlap_weights:
+            for stage in ('dw1', 'dw2'):
+                graph.add_edge(stage, join)
         routed_names.add(join.name)
     if spec.apply_probs_before_fc2:
         declare_mx_probability_transport(graph, spec, forward=forward)
@@ -276,29 +290,49 @@ def build_mxfp8_runtime(
     for op in routed_ops:
         task_starts[op.name] = values.pre_task_num
         if op.op_type == OpType.BARRIER:
-            dx_event_base = event_bases[op.predecessors[0].name]
-            dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, dx_event_base)
+            dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, event_bases['dx'])
             continue
         if op.predecessors:
             values.pre_pre_event_num = event_bases[op.predecessors[0].name]
         event_bases[op.name] = values.pre_event_num
         op.fill_config.fill(cfg, op, values)
+        if independent_activation and op.name == 'restore_activation' and not op.predecessors:
+            for tid in range(task_starts[op.name], values.pre_task_num):
+                cfg.all_tasks[tid].dependent_event = EVENT_INVALID_ID
+        if len(op.predecessors) == 2:
+            workers = op.task_num // spec.local_experts
+            second_base = event_bases[op.predecessors[1].name] + 1
+            for expert in range(spec.local_experts):
+                start = task_starts[op.name] + expert * workers
+                task = cfg.all_tasks[start]
+                ready = event_pair(cfg, task.trigger_event, task.dependent_event, second_base + expert)
+                for tid in range(start, start + workers):
+                    cfg.all_tasks[tid].dependent_event = ready
     combine = graph.get_op('combine')
+    weight_candidates = set()
     if dx_join_tasks:
         for stage in weight_stages:
             start = task_starts[stage]
-            for task_id in range(start, start + graph.get_op(stage).task_num):
-                # The all-dX join implies both quantization inputs are ready.
-                cfg.all_tasks[task_id].dependent_event = dx_join
+            tasks = range(start, start + graph.get_op(stage).task_num)
+            if overlap_weights:
+                weight_candidates.update(tasks)
+                # Keep the shared tail behind all routed Cube work.
+                for task_id in tasks:
+                    cfg.all_tasks[task_id].trigger_event = dx_join
+                cfg.all_event_num_triggers[dx_join] += len(tasks)
+            else:
+                for task_id in tasks:
+                    cfg.all_tasks[task_id].dependent_event = dx_join
     shared_tasks = range(0)
     shared_candidates: set[int] = set()
     terminate_values = values
     shared_events = {}
     if shared_ops:
-        # Combine consumes these per-expert events in all cases. The shared
-        # join also consumes them when the main queue can skip its head.
+        # Combine consumes per-expert events. With lookahead, the backward
+        # Cube join also aggregates dX and both weight-gradient completions.
         output_event_base = event_bases[predecessors['combine']]
-        routed_events = range(output_event_base + 1, output_event_base + spec.local_experts + 1)
+        routed_events = ((dx_join,) if overlap_weights else
+                         range(output_event_base + 1, output_event_base + spec.local_experts + 1))
         shared_tasks, vector_count, shared_candidates, shared_events = fill_shared_expert(
             cfg, values, shared_ops, routed_events, shared_event_start,
             head_only=head_only, candidate_ops=shared_candidate_ops,
@@ -310,6 +344,7 @@ def build_mxfp8_runtime(
         shared_slots = {name: len(specs) + i for i, name in enumerate(shared_buffers)}
         vector_epilogue, buffer_count, epilogue_ops = append_epilogue_tasks(
             cfg, terminate_values, buffer_count, event_bases, shared_events, shared_slots, spec,
+            routed_weight_event=dx_join if overlap_weights else None,
         )
         terminate_values = replace(terminate_values, pre_task_num=vector_epilogue.stop)
     add_terminate(cfg, terminate_values, combine.task_num)
@@ -329,7 +364,8 @@ def build_mxfp8_runtime(
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
     cfg = configure_expert_queues(cfg, graph, queue_spec, forward=forward, cube_path=cube_path,
                                   deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
-                                  shared_candidates=shared_candidates, vector_epilogue=vector_epilogue)
+                                  shared_candidates=shared_candidates, weight_candidates=weight_candidates,
+                                  vector_epilogue=vector_epilogue)
     wave_descriptor = b""
     if wave_rows is not None:
         # Each vector worker drains its paired Cube's FIX ring before completing.
