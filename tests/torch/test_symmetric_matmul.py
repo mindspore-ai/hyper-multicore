@@ -26,6 +26,7 @@ from tests.common.multicore._test_env import multicore_adapter_is_available, pre
 
 
 def _run_case(case: str, *, close_k_shift: bool = True) -> None:
+    """Launch one NPU worker with the requested matmul K-shift setting."""
     prepare_multicore_test_environment()
     if not multicore_adapter_is_available():
         raise RuntimeError("Symmetric matmul ST requires a payload built with bash build.sh")
