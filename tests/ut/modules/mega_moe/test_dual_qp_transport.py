@@ -65,10 +65,12 @@ def test_token_wave_dual_qp_preserves_fragment_ownership(forward):
                 assert not task.extra_value_1 & PAIR_MASK
 
 
-@pytest.mark.parametrize('version', [8, 9, 10])
-def test_mxfp8_requires_matching_native_abi(monkeypatch, version):
+@pytest.mark.parametrize('offset', [-1, 0, 1])
+def test_mxfp8_requires_matching_native_abi(monkeypatch, offset):
+    expected = launch._MXFP8_ABI_VERSION
+    version = expected + offset
     monkeypatch.setattr(launch, 'mxfp8_backend_version', lambda: version)
-    if version == 10:
+    if version == expected:
         launch.require_mxfp8_backend()
     else:
         with pytest.raises(RuntimeError, match='adapter ABI mismatch'):

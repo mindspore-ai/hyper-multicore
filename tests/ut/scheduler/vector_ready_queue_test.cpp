@@ -56,9 +56,32 @@ void CheckCandidates(uint32_t depth) {
   MulticoreRuntime::RunWorkerQueue(only_candidates, 0, 2, 1, depth, 0);
   assert((only_candidates.executed == std::vector<uint32_t>{0, 1}));
   assert(only_candidates.waited == std::vector<uint32_t>{0});
+
+  CandidateQueue priority{{false, false, true}, {}, {}};
+  MulticoreRuntime::RunWorkerQueue(priority, 0, 3, 1, depth, 1, 2);
+  assert((priority.executed == std::vector<uint32_t>{2, 0, 1}));
+  assert(priority.waited == std::vector<uint32_t>{0});
+}
+
+void CheckCandidateFifo() {
+  CandidateQueue priority{{true, true, true, true, true, true}, {}, {}};
+  MulticoreRuntime::RunWorkerQueue(priority, 0, 6, 1, 8, 1, 1, 2);
+  assert((priority.executed == std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+  assert(priority.waited.empty());
+
+  CandidateQueue blocked_fifo{{false, true, true, true, false, true}, {}, {}};
+  MulticoreRuntime::RunWorkerQueue(blocked_fifo, 0, 6, 1, 8, 1, 1, 2);
+  assert((blocked_fifo.executed == std::vector<uint32_t>{1, 2, 3, 0, 4, 5}));
+  assert(blocked_fifo.waited == std::vector<uint32_t>{0});
+
+  CandidateQueue blocked_windows{{false, false, true}, {}, {}};
+  MulticoreRuntime::RunWorkerQueue(blocked_windows, 0, 3, 1, 8, 1, 1, 1);
+  assert((blocked_windows.executed == std::vector<uint32_t>{2, 0, 1}));
+  assert(blocked_windows.waited == std::vector<uint32_t>{0});
 }
 
 int main() {
+  CheckCandidateFifo();
   for (uint32_t depth : {0U, 1U, 8U, 32U, 256U}) {
   CheckCandidates(depth);
   for (uint32_t tasks : {0U, 1U, 255U, 256U, 257U, 18001U}) {

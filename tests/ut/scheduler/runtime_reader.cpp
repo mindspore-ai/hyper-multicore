@@ -135,6 +135,20 @@ extern "C" bool bind_vector_task_queue(uint8_t *image, uint64_t bytes, uint32_t 
   return reader.BindQueue(0, image, bytes, stage_count, nullptr, 0);
 }
 
+extern "C" void read_priority_dependencies(uint8_t *image, uint32_t worker, uint32_t task_id, uint32_t *result) {
+  Runtime::TaskDesc task;
+  Runtime::getTaskDesc(image, &task, task_id);
+  const auto *pair = Runtime::getEventPair(image, task.dependent_event & ~Runtime::EVENT_PAIR_FLAG);
+  result[0] = Runtime::getQueueLayout(image);
+  result[1] = Runtime::getWorkerQueueField(image, worker, 0);
+  result[2] = Runtime::getWorkerQueueField(image, worker, 1);
+  result[3] = task.dependent_event;
+  result[4] = pair->first_event;
+  result[5] = pair->second_event;
+  result[6] = result[0] == Runtime::FIFO_CANDIDATE_WORKER_QUEUES
+      ? Runtime::getWorkerQueueField(image, worker, 2) : Runtime::getWorkerQueue(image, worker).end;
+}
+
 extern "C" void read_layout(uint8_t *image, uint32_t *result) {
   result[0] = Runtime::getAllEventNumTriggersOffset();
   result[1] = Runtime::getAllTasksOffset(image);

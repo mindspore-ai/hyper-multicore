@@ -198,7 +198,7 @@ class _MegaMoeExecutionResources:
             self.spec.receive_capacity, self.spec.ep_size, self.spec.dispatch_mode,
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
-            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth,
+            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
             self.spec.schedule_policy, self.spec.lowering,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
@@ -239,7 +239,8 @@ class _MegaMoeExecutionResources:
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints",
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
-                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts", "ready_depth", "schedule_policy", "lowering", "compute_split",
+                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
+                  "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
