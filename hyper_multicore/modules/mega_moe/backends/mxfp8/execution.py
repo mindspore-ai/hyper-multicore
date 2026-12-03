@@ -1,4 +1,17 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Orchestrate native MX expert graphs without retaining gathered weight views."""
 
 from dataclasses import dataclass
@@ -14,6 +27,7 @@ from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .weights import MXFP8PhysicalWeight
+from ...checkpoint_hooks import can_elide_checkpoint_forward_copies
 from ...route import PreparedTopKRoute
 
 
@@ -39,6 +53,7 @@ class MXFP8Execution:
     """Own one autograd invocation's orchestration while borrowing serial resources."""
 
     def __init__(self, resources: Any, *, nograd_no_clone: bool = True) -> None:
+        """Bind execution resources and whether non-retaining paths skip output clones."""
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
         self._profile_scope = None
@@ -96,14 +111,21 @@ class MXFP8Execution:
             ]
             events = workspace.prepare_event_counters(forward=True)
             self._launch(buffers, plan.forward, events, plan)
+            skip_first_save = self.nograd_no_clone and retain_backward and can_elide_checkpoint_forward_copies()
+            clone_output = not self.nograd_no_clone or (retain_backward and not skip_first_save)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
-            if retain_backward or not self.nograd_no_clone:
+            if clone_output:
                 expert_output = expert_output.clone()
             probabilities = probs.float().contiguous()
-            output = torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities)
-            if (self.nograd_no_clone and not retain_backward
-                    and output.untyped_storage().data_ptr() == workspace.routed_buffer.untyped_storage().data_ptr()):
-                raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')
+            if route.routed_tokens.shape[0]:
+                output = torch_npu.npu_moe_token_unpermute(
+                    expert_output, route.unpermute_mapping, probs=probabilities)
+                if (not clone_output
+                        and output.untyped_storage().data_ptr()
+                        == workspace.routed_buffer.untyped_storage().data_ptr()):
+                    raise RuntimeError('MX unpermute output must not alias shared routed storage.')
+            else:
+                output = expert_output.new_empty((0, spec.hidden_size))
             saved = ((x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probabilities,
                       route.unpermute_mapping, metadata.group_list, metadata.dispatch_target_off,
                       metadata.dispatch_src_off, metadata.dispatch_size, metadata.combine_target_off,

@@ -744,7 +744,6 @@ class TestMegaMoeExperts(unittest.TestCase):
             unpermute_mapping=object(), maximum_received_slots=512
         )
         resources.plan_for_tokens.return_value = resources.plan
-        expert_output = object()
 
         with (
             patch.object(
@@ -756,11 +755,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                 common_invocation, "prepare_topk_route", return_value=route
             ) as mock_prepare,
             patch.object(
-                bf16_execution, "execute_mega_moe_with_permutation", return_value=expert_output
+                bf16_execution, "execute_mega_moe_with_permutation", return_value=expected
             ) as mock_execute,
-            patch.object(
-                bf16_execution, "restore_topk_output", return_value=expected
-            ) as mock_restore,
         ):
             actual = experts(
                 hidden_states,
@@ -786,11 +782,8 @@ class TestMegaMoeExperts(unittest.TestCase):
             route,
             resources.plan,
             resources.workspace,
-            topk_weights=None,
+            topk_weights=topk_weights,
             workspace_claimed=False,
-        )
-        mock_restore.assert_called_once_with(
-            expert_output, route.unpermute_mapping, topk_weights
         )
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
@@ -831,7 +824,6 @@ class TestMegaMoeExperts(unittest.TestCase):
             patch.object(experts, "_get_execution_resources", return_value=resources),
             patch.object(common_invocation, "prepare_topk_route", side_effect=_prepare) as mock_prepare,
             patch.object(bf16_execution, "execute_mega_moe_with_permutation", return_value=hidden) as mock_execute,
-            patch.object(bf16_execution, "restore_topk_output") as mock_restore,
         ):
             expert_weights = (torch.empty(4, 16, 16, dtype=torch.bfloat16),
                               torch.empty(4, 8, 16, dtype=torch.bfloat16))
@@ -841,7 +833,6 @@ class TestMegaMoeExperts(unittest.TestCase):
         self.assertIs(mock_execute.call_args.kwargs["topk_weights"], weights)
         self.assertTrue(mock_execute.call_args.kwargs["workspace_claimed"])
         workspace.release.assert_called_once_with()
-        mock_restore.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -869,14 +860,12 @@ class TestMegaMoeExperts(unittest.TestCase):
             patch.object(experts, "_get_execution_resources", return_value=resources),
             patch.object(common_invocation, "prepare_topk_route", return_value=route),
             patch.object(bf16_execution, "execute_mega_moe_with_permutation", return_value=hidden) as execute,
-            patch.object(bf16_execution, "restore_topk_output") as restore,
         ):
             actual = experts(hidden, ids, probabilities, expert_weights=expert_weights)
         torch.testing.assert_close(actual, hidden)
         self.assertIs(execute.call_args.kwargs["topk_weights"], probabilities)
         self.assertFalse(execute.call_args.kwargs["workspace_claimed"])
         resources.ensure_capacity.assert_called_once_with(4)
-        restore.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
