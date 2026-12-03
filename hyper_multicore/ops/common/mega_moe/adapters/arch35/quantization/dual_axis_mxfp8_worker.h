@@ -62,9 +62,14 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
   tiling.nTiles = MxQuantCeil(tiling.dimN, tiling.tileN);
   tiling.alpha = 1.0f;
   tiling.clampLimit = r.clamp_limit;
-  // A single-token reduction keeps per-worker scratch bounded and avoids cross-worker atomics.
-  tiling.gradWeightTileH = 128;
-  tiling.gradWeightTileTokens = 1;
+  // Match the CANN provider's queue-bounded probability-gradient tiling.
+  // A full row avoids per-chunk Vector-to-Scalar reduction synchronization.
+  // If a row exceeds the input queue, keep one token per batch: the provider's
+  // multi-chunk fallback has one scalar accumulator, not one per token.
+  const int64_t half_tile = tiling.tileM * tiling.tileN;
+  tiling.gradWeightTileH = tiling.dimN < half_tile ? tiling.dimN : half_tile;
+  const int64_t batch_tokens = half_tile / tiling.gradWeightTileH;
+  tiling.gradWeightTileTokens = batch_tokens < tiling.tileM ? batch_tokens : tiling.tileM;
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
     bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
     op(&tiling, &pipe, r.worker_index);

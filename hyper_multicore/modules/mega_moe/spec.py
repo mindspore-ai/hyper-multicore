@@ -71,6 +71,10 @@ def expert_event_layout(
     compute_stages = 7 if precision == 'mxfp8' else 3
     # Route and compute events, followed by termination and separate ready/completion atomic writes.
     routed_slots = num_experts + compute_stages * (num_experts // ep_size) + 4 + 2 * ATOMIC_ADD_VALUE_LEN
+    if precision == 'mxfp8':
+        # A fused input replay has an independent Dispatch counter per expert.
+        # Keep this geometry identical in forward, replay and backward launches.
+        routed_slots += num_experts + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
     shared_slots = _SHARED_EXPERT_EVENTS + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
     capacity = align_event_capacity(routed_slots + shared_slots)
