@@ -171,16 +171,15 @@ def _two_expert_pipeline(stages):
         for role in stages.deferred_cubes:
             for expert in range(stages.experts):
                 cubes[lane].extend(stages.tasks(role, expert, lane))
-        if len(stages.vectors) > 2:
-            for expert in range(stages.experts):
-                for role in stages.vectors:
-                    vectors[2 * lane].extend(stages.tasks(role, expert, lane))
-            continue
-        if len(stages.vectors) == 2:
-            vectors[2 * lane].extend(stages.tasks(stages.vectors[0], 0, lane))
+        # Prepare the next expert before finishing this expert's activation
+        # gradient, including the optional activation restoration stage.
+        preparation = stages.vectors[:-1]
+        for role in preparation:
+            vectors[2 * lane].extend(stages.tasks(role, 0, lane))
         for expert in range(stages.experts):
-            if len(stages.vectors) == 2 and expert + 1 < stages.experts:
-                vectors[2 * lane].extend(stages.tasks(stages.vectors[0], expert + 1, lane))
+            if expert + 1 < stages.experts:
+                for role in preparation:
+                    vectors[2 * lane].extend(stages.tasks(role, expert + 1, lane))
             vectors[2 * lane].extend(stages.tasks(stages.vectors[-1], expert, lane))
     return cubes, vectors
 

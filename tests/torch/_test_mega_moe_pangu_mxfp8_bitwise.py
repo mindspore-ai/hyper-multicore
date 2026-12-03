@@ -4,7 +4,7 @@
 import argparse
 import json
 import os
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -20,6 +20,27 @@ from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningO
 _ROUTED_NAMES = ("output", "dx", "dprobs", "routed_dw1", "routed_dw2")
 _SHARED_NAMES = ("shared_dw1", "shared_dw2")
 _OUTPUT_NAMES = _ROUTED_NAMES + _SHARED_NAMES
+
+
+@contextmanager
+def _poison_routed_weight_gradients(enabled, roots):
+    """Detect incomplete writes without relying on zeroed allocator pages."""
+    if not enabled:
+        yield []
+        return
+    allocate = torch.empty
+    shapes = {tuple(root.shape) for root in roots}
+    allocations = []
+    def _poisoned(*args, **kwargs):
+        value = allocate(*args, **kwargs)
+        if tuple(value.shape) in shapes and value.dtype in (torch.float32, torch.bfloat16):
+            value.fill_(float('nan'))
+            allocations.append(tuple(value.shape))
+        return value
+    with patch('torch.empty', side_effect=_poisoned):
+        yield allocations
+    if len(allocations) != len(roots):
+        raise AssertionError(f'Expected {len(roots)} poisoned routed gradients, got {allocations}')
 
 
 def compare_bytes(name, actual, expected):
@@ -238,7 +259,7 @@ def _run(args):
 
     device = torch.device("npu", args.device)
     bf16, fp32 = torch.bfloat16, torch.float32
-    tokens, experts = args.tokens, 8
+    tokens, experts = args.tokens, 8 + args.cold_experts
     hidden, width, shared_width, top_k = {
         "pangu": (3584, 1280, 1280, 8),
         "shared-swiglu": (7168, 2560, 2560, 8),
@@ -257,7 +278,7 @@ def _run(args):
     probs = torch.randn((tokens, top_k), generator=rng).softmax(-1).to(device)
     if args.apply_probs_before_fc2:
         probs[::3, 0] = 0
-    ids = (torch.arange(tokens)[:, None] + torch.arange(top_k)) % experts
+    ids = (torch.arange(tokens)[:, None] + torch.arange(top_k)) % (experts - args.cold_experts)
     counts = torch.bincount(ids.flatten(), minlength=experts).to(device)
     ids = ids.to(device=device, dtype=torch.int32)
 
@@ -302,7 +323,9 @@ def _run(args):
     fused_layer = MegaMoeExperts(**options, shared_intermediate_size=shared_width,
                                 tuning_options=MegaMoeTuningOptions(**transport, scheduler=scheduler))
     with closing(fused_layer), (mega_kernel_profile() if streamk_case else nullcontext()) as trace:
-        fused = _run_megamoe(fused_layer, x, ids, probs, dy, counts, routed_roots, shared, include_no_grad=swiglu_case)
+        with _poison_routed_weight_gradients(args.poison_weight_gradients, routed_roots) as poisoned:
+            fused = _run_megamoe(fused_layer, x, ids, probs, dy, counts, routed_roots, shared,
+                                 include_no_grad=swiglu_case)
 
     pairs = {}
     if not streamk_case:
@@ -328,6 +351,7 @@ def _run(args):
         numerical_passed = True
 
     report = {
+        "poisoned_weight_gradients": len(poisoned), "cold_experts": args.cold_experts,
         "device": device_name, "seed": 5587, "ep": 1, "tokens": tokens,
         "hidden": hidden, "intermediate": width, "experts": experts, "top_k": top_k,
         "partial_weight_grad_dtype": args.partial_weight_grad_dtype, "schedule": args.schedule,
@@ -462,7 +486,8 @@ def test_mxfp8_selective_oracle():
                                schedule='all', lookahead=8, output=None,
                                apply_probs_before_fc2=weighted, recompute_permute=permute,
                                recompute_activation=activation, recompute_shared_full=shared,
-                               allow_fp32_reduction_roundoff=True)
+                               allow_fp32_reduction_roundoff=True,
+                               cold_experts=0, poison_weight_gradients=False)
         code = _run(args)
         if code:
             raise AssertionError(f'MX selective CANN oracle mismatch: {vars(args)}')
@@ -552,6 +577,8 @@ def test_mxfp8_token_wave():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--poison-weight-gradients', action='store_true')
+    parser.add_argument('--cold-experts', type=int, choices=(0, 8), default=0)
     parser.add_argument("--case", choices=("pangu", "shared-swiglu", "shared-streamk"), default="pangu")
     parser.add_argument('--allow-fp32-reduction-roundoff', action='store_true')
     parser.add_argument('--apply-probs-before-fc2', action='store_true')
@@ -565,6 +592,8 @@ def main():
     parser.add_argument("--lookahead", type=int)
     parser.add_argument("--output", type=Path, help="Optional path for the JSON result.")
     args = parser.parse_args()
+    if args.case != "pangu" and any((args.cold_experts, args.poison_weight_gradients)):
+        parser.error("cold/poison regression uses --case pangu")
     if args.case != "pangu" and any((args.apply_probs_before_fc2, args.recompute_permute,
                                      args.recompute_activation, args.recompute_shared_full)):
         parser.error("probability migration and selective replay use --case pangu")
