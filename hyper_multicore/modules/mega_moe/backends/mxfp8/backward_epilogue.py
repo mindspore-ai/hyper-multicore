@@ -14,7 +14,7 @@
 # ============================================================================
 """Lower rank-local MXFP8 gradient output tasks."""
 from hyper_multicore.scheduler.config import (
-    EVENT_INVALID_ID, RuntimeConfigC, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
+    EVENT_INVALID_ID, RuntimeConfigC, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType, event_pair,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, SplitSpec, TensorSpec
 from ...spec import MegaMoeSpec
@@ -22,7 +22,8 @@ from ...spec import MegaMoeSpec
 
 def append_epilogue_tasks(
     cfg: RuntimeConfigC, values: TaskSplitValue, buffer_count: int, events: dict[str, int],
-    shared_events: dict[str, int], shared_slots: dict[str, int], spec: MegaMoeSpec,
+    shared_events: dict[str, int], shared_slots: dict[str, int], spec: MegaMoeSpec, *,
+    routed_weight_event: int | None = None,
 ) -> tuple[range, int, list[OperatorNode]]:
     """Queue output tasks behind the exact producers of their inputs."""
     start = index = values.pre_task_num
@@ -65,13 +66,14 @@ def append_epilogue_tasks(
     inputs = [TensorSpec("routed_dx", [spec.routed_slots, hidden], 13, dtype_size=2),
               TensorSpec("token_restore_indices", [spec.routed_slots], mapping, dtype_size=4)]
     combine_done = values.all_event_num
-    dependency, extra_event = combine_done, EVENT_INVALID_ID
+    dependency = combine_done
     if shared_dx is not None:
         inputs.append(TensorSpec("shared_dx", [spec.local_num_tokens, hidden], shared_dx, dtype_size=2))
-        dependency, extra_event = _shared_event("shared_dx"), combine_done
+        # The ready window must see both prerequisites before selecting the restore.
+        dependency = event_pair(cfg, combine_done, _shared_event("shared_dx"), combine_done)
     output = TensorSpec("token_dx", [spec.local_num_tokens, hidden], dx, dtype_size=2)
     _append("backward_restore_dx", TaskType.TASK_MX_RESTORE_DX, inputs, output,
-           dependency, extra_event, 1, spec.top_k, spec.num_cube_cores)
+           dependency, EVENT_INVALID_ID, 1, spec.top_k, spec.num_cube_cores)
 
     if spec.partial_weight_grad_dtype == "float32":
         return range(start, index), dx + 1, operators
@@ -80,6 +82,8 @@ def append_epilogue_tasks(
         source, name, shape = writes[weight_index]
         if name.startswith("shared_"):
             producer_event, count = _shared_event(name), 1
+        elif routed_weight_event is not None:
+            producer_event, count = routed_weight_event, 1
         else:
             producer_event, count = events[name] + 1, spec.local_experts
         inputs = [TensorSpec(name + "_bf16", list(shape), source, dtype_size=2),

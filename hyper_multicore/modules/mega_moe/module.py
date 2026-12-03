@@ -278,6 +278,10 @@ class MegaMoeExperts(MulticoreModule):
             "udma_dual_qp": tuning.udma_dual_qp,
             "pair_peer_puts": tuning.pair_peer_puts,
             "ready_depth": scheduler.queue_ready_lookahead,
+            "prioritize_routed": (
+                scheduler.prioritize_routed and precision == "mxfp8" and tuning.dispatch_mode == "pull"
+                and recompute.permute and scheduler.queue_ready_lookahead == 8
+            ),
             "schedule_policy": scheduler.policy or "auto",
             "batch_experts": bool(scheduler.batch_experts),
             "nominal_schedule": bool(scheduler.nominal_schedule),

@@ -48,12 +48,14 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import (
     build_forward_graph,
 )
 from hyper_multicore.scheduler.config import (
+    EVENT_PAIR_FLAG,
     MIN_CUBE_WORKER_CAPACITY,
     RuntimeConfigC,
     TaskDescC,
     TaskSplitValue,
     TaskType,
     configure_ready_handshake,
+    event_pair,
     event_workspace_bytes,
 )
 from hyper_multicore.scheduler.runtime import (
@@ -64,6 +66,9 @@ from hyper_multicore.scheduler.runtime import (
     runtime_config_task_capacity,
     runtime_cube_worker_capacity,
     serialize_runtime_config,
+)
+from hyper_multicore.scheduler.worker_queues import (
+    FIFO_CANDIDATE_QUEUE_LAYOUT, MAX_READY_LOOKAHEAD, PRIORITY_QUEUE_LAYOUT, install_worker_queues,
 )
 from tests.common.mark_utils import arg_mark
 
@@ -232,6 +237,10 @@ class TestRuntimeCppReader(unittest.TestCase):
         cls.reader.read_ready_event.restype = ctypes.c_uint32
         cls.reader.read_protocol_profile.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.read_task.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        cls.reader.read_priority_dependencies.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        cls.reader.read_priority_dependencies.restype = None
         cls.reader.read_layout.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.group_list_offset.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         cls.reader.group_list_offset.restype = ctypes.c_uint32
@@ -410,6 +419,39 @@ class TestRuntimeCppReader(unittest.TestCase):
                     cfg = allocate_runtime_config(tasks, events, experts)
                     cfg.task_num = tasks
                     self._round_trip(cfg)
+
+    def test_priority_queue_and_event_pair_round_trip(self) -> None:
+        cfg = allocate_runtime_config(4, num_workers=2)
+        cfg.task_num = 4
+        cfg.task_index_num[:2] = [2, 2]
+        cfg.cube_task_indices[:2] = [0, 1]
+        cfg.vector_task_indices[:2] = [2, 3]
+        cfg.all_tasks[2].dependent_event = event_pair(cfg, 7, 2, 5)
+        depths = (1, 3, 1)
+        events = event_workspace_bytes(1, cfg.event_capacity)
+        for layout, fifo_candidates, split, fifo_begin in (
+            (PRIORITY_QUEUE_LAYOUT, (), 1, 2), (FIFO_CANDIDATE_QUEUE_LAYOUT, {3}, 0, 1),
+        ):
+            with self.subTest(layout=layout):
+                queued = install_worker_queues(cfg, [[0, 1]], [[2, 3], []], candidate_tasks={1, 2},
+                                               candidate_depths=depths, fifo_candidates=fifo_candidates)
+                image = serialize_runtime_config(queued)
+                buffer = ctypes.create_string_buffer(image)
+                self.assertTrue(self.reader.valid_runtime(buffer, len(image), events))
+                values = (ctypes.c_uint32 * 7)()
+                self.reader.read_priority_dependencies(buffer, 1, 2, values)
+                self.assertEqual(tuple(values), (layout, split, 3, EVENT_PAIR_FLAG | 7, 2, 5, fifo_begin))
+                self.assertFalse(self.reader.valid_runtime(buffer, len(image) - 1, events))
+                word = ctypes.sizeof(ctypes.c_uint32)
+                depths_end = len(image) - (len(depths) * word if fifo_candidates else 0)
+                vector_depth = depths_end - (len(depths) - 1) * word
+                invalid = [(vector_depth, 0), (vector_depth, MAX_READY_LOOKAHEAD + 1)]
+                if fifo_candidates:
+                    invalid.extend([(depths_end, 0), (depths_end + word, 3)])
+                for offset, value in invalid:
+                    buffer = ctypes.create_string_buffer(image)
+                    struct.pack_into('<I', buffer, offset, value)
+                    self.assertFalse(self.reader.valid_runtime(buffer, len(image), events))
 
     def test_group_lists_own_complete_cache_lines_within_existing_storage(self) -> None:
         """Prevent adjacent workers' full-line writebacks from corrupting expert counts."""

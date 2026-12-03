@@ -193,9 +193,23 @@ class KernelWorkerBase {
     if (dependent == EVENT_INVALID_ID) {
       return true;
     }
-    if (dependent >= runtime_event_capacity) {
-      AscendC::Trap();
+    if (dependent & EVENT_PAIR_FLAG) {
+      const auto pair = LoadEventPair(dependent);
+      return IsEventReady(pair->first_event) && IsEventReady(pair->second_event);
     }
+    return IsEventReady(dependent);
+  }
+
+  __aicore__ inline __gm__ EventDesc *LoadEventPair(uint32_t dependent) {
+    const uint32_t index = dependent & ~EVENT_PAIR_FLAG;
+    if (index >= runtime_event_capacity) AscendC::Trap();
+    const auto pair = getEventPair(runtimeConfigPtr, index);
+    if (pair->first_event >= runtime_event_capacity || pair->second_event >= runtime_event_capacity) AscendC::Trap();
+    return pair;
+  }
+
+  __aicore__ inline bool IsEventReady(uint32_t dependent) {
+    if (dependent >= runtime_event_capacity) AscendC::Trap();
     DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
       all_event_counters[dependent]);
     return all_event_counters.GetValue(dependent) >= all_event_num_triggers.GetValue(dependent);
@@ -245,10 +259,15 @@ class KernelWorkerBase {
 #endif
     const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
     ReadyExecution execution{*this, mode, recorder, view};
-    const uint32_t split = getQueueLayout(this->runtimeConfigPtr) == SPLIT_WORKER_QUEUES
-        ? getWorkerQueueSplit(this->runtimeConfigPtr, index)
+    const uint32_t layout = getQueueLayout(this->runtimeConfigPtr);
+    const uint32_t split = layout >= SPLIT_WORKER_QUEUES
+        ? getWorkerQueueField(this->runtimeConfigPtr, index, 0)
         : view.end;
-    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split);
+    const uint32_t candidate_depth = layout >= PRIORITY_WORKER_QUEUES
+        ? getWorkerQueueField(this->runtimeConfigPtr, index, 1) : 1;
+    const uint32_t fifo_count = layout == FIFO_CANDIDATE_WORKER_QUEUES
+        ? view.end - getWorkerQueueField(this->runtimeConfigPtr, index, 2) : 0;
+    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split, candidate_depth, fifo_count);
   }
 
   __aicore__ inline bool LoadReadyHandshakeMeta(ReadyHandshakeMeta *meta) {
@@ -365,7 +384,8 @@ class KernelWorkerBase {
       AscendC::Trap();
     }
     getTaskDesc(this->runtimeConfigPtr, &task_desc, task_id);
-    if ((task_desc.dependent_event != EVENT_INVALID_ID && task_desc.dependent_event >= runtime_event_capacity) ||
+    if ((task_desc.dependent_event != EVENT_INVALID_ID &&
+         (task_desc.dependent_event & ~EVENT_PAIR_FLAG) >= runtime_event_capacity) ||
         (task_desc.trigger_event != EVENT_INVALID_ID &&
          static_cast<uint64_t>(task_desc.trigger_event) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity)) {
       AscendC::Trap();
@@ -412,6 +432,20 @@ class KernelWorkerBase {
   }
 
   __aicore__ inline void WaitForDependency(uint32_t event_index, uint32_t poll_interval_us = 0) {
+    uint32_t next = EVENT_INVALID_ID;
+    if (event_index & EVENT_PAIR_FLAG) {
+      const auto pair = LoadEventPair(event_index);
+      event_index = pair->first_event;
+      next = pair->second_event;
+    }
+    while (event_index != EVENT_INVALID_ID) {
+      WaitForEvent(event_index, poll_interval_us);
+      event_index = next;
+      next = EVENT_INVALID_ID;
+    }
+  }
+
+  __aicore__ inline void WaitForEvent(uint32_t event_index, uint32_t poll_interval_us) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 #ifdef HMC_RUNTIME_CUBE
     constexpr uint32_t default_poll_interval_us = InvocationProtocol::CUBE_DEPENDENCY_POLL_INTERVAL_US;

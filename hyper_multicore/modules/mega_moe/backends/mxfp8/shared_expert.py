@@ -199,10 +199,12 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
     # Head-only queues already put tail Vector stages behind their routed work.
     join = next((op for op in (cube_ops if head_only else ops) if op.name not in candidate_ops), None)
     if join is not None:
-        ready_split = SplitSpec(None, lambda values: cubes if head_only else values.single_rank_expert_num)
+        routed_join = not forward and spec.prioritize_routed
+        ready_split = SplitSpec(None, lambda values: cubes if head_only else
+                                1 if routed_join else values.single_rank_expert_num)
         ready = OperatorNode('shared_ready', OpType.BARRIER, [], [], [], 1, ready_split, -1, None)
         graph.add_op(ready)
-        graph.add_edge('down' if forward else 'dx', ready)
+        graph.add_edge('routed_cube_done' if routed_join else ('down' if forward else 'dx'), ready)
         graph.add_edge(ready, join)
     for op in ops:
         graph.add_op(op)

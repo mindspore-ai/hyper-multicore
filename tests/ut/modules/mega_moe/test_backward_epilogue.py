@@ -27,7 +27,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MAX_
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 
 
@@ -55,7 +55,14 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
     writes = [task for task in tasks if task.task_type == TaskType.TASK_MX_WRITE_WEIGHT_GRAD]
     assert len(restore) == spec.num_cube_cores
     assert len(writes) == (0 if fp32 else cfg.num_workers * (4 if shared else 2))
-    assert all((task.extra_value_0 if shared else task.dependent_event) == combine.trigger_event for task in restore)
+    for task in restore:
+        assert task.extra_value_0 == EVENT_INVALID_ID
+        if shared:
+            assert task.dependent_event == (EVENT_PAIR_FLAG | combine.trigger_event)
+            pair = cfg.all_events[combine.trigger_event]
+            assert pair.first_event != pair.second_event == combine.trigger_event
+        else:
+            assert task.dependent_event == combine.trigger_event
     assert buffer_count <= MAX_GRAPH_BUFFERS
     if shared and not fp32:
         assert buffer_count > 64
@@ -65,11 +72,13 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("ep_size", [1, 8])
 @pytest.mark.parametrize("fp32", [False, True])
-def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32):
+@pytest.mark.parametrize("prioritize_routed", [False, True])
+def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, prioritize_routed):
     cubes = 32 if ep_size == 8 else 4
     spec = MegaMoeSpec(
         128, 512, 128, ep_size * 4, 2, None, ep_size * 256, ep_size, None, 0, cubes,
-        precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=1,
+        precision="mxfp8", architecture=3510, dispatch_mode="pull",
+        ready_depth=8 if prioritize_routed else 1, prioritize_routed=prioritize_routed,
         partial_weight_grad_dtype="float32" if fp32 else None,
         shared_intermediate_size=128 if shared else None,
         shared_stage_endpoints=("down", "dx") if shared else (None, None), fuse_backward_epilogue=True,
@@ -79,6 +88,13 @@ def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32):
     cfg = plan.config
     restore, writes = _assert_output_dependencies(cfg, spec, plan.buffer_count, shared, fp32)
     _assert_worker_placement_and_bindings(cfg, plan.buffer_count, restore + writes)
+    if prioritize_routed and not fp32:
+        join = next(task.trigger_event for task in cfg.all_tasks[:cfg.task_num]
+                    if task.task_type == TaskType.TASK_BEGIN_TASK_GRAPH)
+        routed_writes = [task for task in writes if task.inputs[0].input_position in (6, 18)]
+        assert len(routed_writes) == 2 * cfg.num_workers
+        assert all((task.dependent_event, task.extra_value_0, task.extra_value_1) == (join, join, 1)
+                   for task in routed_writes)
     validate_mega_kernel_diagnostic_contract(plan.graph, cfg, RUNTIME_INPUT_COUNT)
     assert serialize_runtime_config(cfg)
 

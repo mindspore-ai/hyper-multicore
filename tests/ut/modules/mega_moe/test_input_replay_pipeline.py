@@ -30,15 +30,23 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepar
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
 from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocations
-from hyper_multicore.scheduler.config import EVENT_INVALID_ID, ATOMIC_ADD_VALUE_LEN, TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
-from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
+from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
+
+
+def _dependencies(cfg, task):
+    event = task.dependent_event
+    if event == EVENT_INVALID_ID:
+        return ()
+    if event & EVENT_PAIR_FLAG:
+        pair = cfg.all_events[event & ~EVENT_PAIR_FLAG]
+        return pair.first_event, pair.second_event
+    return (event,)
 
 
 def _dependencies_ready(cfg, task, counts):
-    events = [task.dependent_event]
-    if task.task_type == TaskType.TASK_MX_RESTORE_DX:
-        events.append(task.extra_value_0)
+    events = list(_dependencies(cfg, task))
     if task.task_type == TaskType.TASK_MX_WRITE_WEIGHT_GRAD:
         events.extend(range(task.extra_value_0 + 1, task.extra_value_0 + task.extra_value_1))
     return all(event == EVENT_INVALID_ID or counts[event] >= cfg.all_event_num_triggers[event] for event in events)
@@ -49,18 +57,20 @@ def _drain(cfg):
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
         ids = cfg.cube_task_indices if worker < cfg.num_workers // 2 else cfg.vector_task_indices
-        primary_end = cfg.worker_queue_splits[worker] if cfg.queue_layout == SPLIT_QUEUE_LAYOUT else queue.end
-        primary = list(ids[queue.begin:primary_end:queue.stride])
-        candidate = list(ids[primary_end:queue.end:queue.stride])
-        queues.append((primary, candidate, max(1, queue.ready_depth)))
+        split, fifo_begin = worker_queue_bounds(cfg, worker)
+        primary = list(ids[queue.begin:split:queue.stride])
+        candidates = list(ids[split:fifo_begin])
+        fifo = list(ids[fifo_begin:queue.end])
+        candidate_depth = cfg.worker_candidate_depths[worker] if cfg.worker_candidate_depths else 1
+        queues.append(((primary, max(1, queue.ready_depth)), (candidates, candidate_depth), (fifo, 1)))
     counts = Counter()
-    left = sum(len(a) + len(b) for a, b, _ in queues)
+    left = sum(len(pending) for queue in queues for pending, _ in queue)
     while left:
         progress = False
-        for primary, candidates, depth in queues:
-            while primary and primary[0] is None:
-                primary.pop(0)
-            for pending, window in ((primary, depth), (candidates, 1)):
+        for queue in queues:
+            for pending, window in queue:
+                while pending and pending[0] is None:
+                    pending.pop(0)
                 selected = None
                 for tid in pending[:window]:
                     if tid is None:
@@ -70,10 +80,7 @@ def _drain(cfg):
                         break
                 if selected is None:
                     continue
-                if pending is primary:
-                    pending[pending.index(selected)] = None
-                else:
-                    pending.remove(selected)
+                pending[pending.index(selected)] = None
                 event = cfg.all_tasks[selected].trigger_event
                 if event != EVENT_INVALID_ID:
                     counts[event] += 1
@@ -83,14 +90,17 @@ def _drain(cfg):
         assert progress, f'{left} tasks cannot become ready'
 
 
-@pytest.mark.parametrize('ep,rank,activation,weighted,shared,depth', [
-    (ep, rank, activation, weighted, shared, depth)
+@pytest.mark.parametrize('depth,prioritize_routed', [(0, False), (8, False), (8, True)])
+@pytest.mark.parametrize('ep,rank,activation,weighted,shared', [
+    (ep, rank, activation, weighted, shared)
     for ep, rank in ((1, 0), (2, 0), (8, 7), (64, 63))
-    for activation, weighted, shared, depth in product((False, True), (False, True), (False, True), (0, 8))
+    for activation, weighted, shared in product((False, True), repeat=3)
 ])
-def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activation, weighted, shared, depth):
+def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activation, weighted, shared, depth,
+                                                              prioritize_routed):
     spec = MegaMoeSpec(128, 512, 128, ep * 4, 2, None, ep * 256, ep, None, rank, 4,
         precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=depth,
+        prioritize_routed=prioritize_routed,
         apply_probs_before_fc2=weighted, shared_intermediate_size=128 if shared else None,
         shared_stage_endpoints=('down', 'dx') if shared else (None, None),
         recompute=MegaMoeRecomputeOptions(permute=True, activation=activation))
@@ -104,18 +114,31 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
     assert merged.buffer_count == baseline.buffer_count <= 64
     assert cfg.event_capacity == baseline.config.event_capacity
     _, shared_start = expert_event_layout(spec.num_experts, ep, 'mxfp8', spec.shared_intermediate_size)
-    for stage in ('dw2', 'da', 'swiglu_grad_quant', 'combine'):
+    for stage in ('dw2', 'da', 'swiglu_grad_quant') + (() if prioritize_routed else ('combine',)):
         for tid, old in zip(ranges[stage], old_ranges[stage]):
             assert bytes(cfg.all_tasks[tid]) == bytes(baseline.config.all_tasks[old])
     for expert in range(spec.local_experts):
         dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
         grad = cfg.all_tasks[ranges['swiglu_grad_quant'].start + expert * 2 * spec.num_cube_cores]
+        if prioritize_routed and activation:
+            da = cfg.all_tasks[ranges['da'].start + expert * spec.num_cube_cores]
+            dw2 = cfg.all_tasks[ranges['dw2'].start + expert * spec.num_cube_cores]
+            quant_dy, restored = (cfg.all_tasks[ranges[stage].start + expert * 2 * spec.num_cube_cores]
+                                  for stage in ('quant_dy', 'restore_activation'))
+            assert _dependencies(cfg, da) == (quant_dy.trigger_event,)
+            assert set(_dependencies(cfg, dw2)) == {quant_dy.trigger_event, restored.trigger_event}
+            assert _dependencies(cfg, grad) == ((da.trigger_event, restored.trigger_event)
+                                                if weighted else (da.trigger_event,))
         assert dx.dependent_event == grad.trigger_event
-        assert cfg.all_event_num_triggers[dx.trigger_event] == 3 * spec.num_cube_cores
+        assert cfg.all_event_num_triggers[dx.trigger_event] == (1 if prioritize_routed else 3) * spec.num_cube_cores
         assert cfg.all_event_num_triggers[dx.dependent_event] == 2 * spec.num_cube_cores
         for worker in range(2 * spec.num_cube_cores):
             task = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + worker]
-            assert task.trigger_event == dx.trigger_event
+            if prioritize_routed:
+                dw1 = cfg.all_tasks[ranges['dw1'].start + expert * spec.num_cube_cores]
+                assert _dependencies(cfg, dw1) == (grad.trigger_event, task.trigger_event)
+            else:
+                assert task.trigger_event == dx.trigger_event
     # Combine waits only for dX and replay readers, never for the deferred dW1.
     combine_pieces = len(ranges['combine']) // spec.num_experts
     for tid in ranges['combine']:
@@ -123,13 +146,39 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
         expert = (task.task_index // combine_pieces) % spec.local_experts
         dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
         assert task.outputs[0].input_position == 13
-        assert task.dependent_event == dx.trigger_event
-    join_tasks = [cfg.all_tasks[tid] for tid in ranges['routed_dx_done']]
+        if prioritize_routed:
+            restore = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores]
+            assert _dependencies(cfg, task) == (dx.trigger_event, restore.dependent_event)
+        else:
+            assert task.dependent_event == dx.trigger_event
+    join_name = 'routed_cube_done' if prioritize_routed else 'routed_dx_done'
+    join_tasks = [cfg.all_tasks[tid] for tid in ranges[join_name]]
     assert [task.dependent_event for task in join_tasks] == [
         cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores].trigger_event
         for expert in range(spec.local_experts)]
-    for stage in ('dw1', 'dw2'):
-        assert all(cfg.all_tasks[tid].dependent_event == join_tasks[0].trigger_event for tid in ranges[stage])
+    weights = set(ranges['dw1']).union(ranges['dw2'])
+    if prioritize_routed:
+        assert all(cfg.all_tasks[tid].trigger_event == join_tasks[0].trigger_event for tid in weights)
+        for lane, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
+            split = cfg.worker_queue_splits[lane]
+            assert weights.isdisjoint(cfg.cube_task_indices[queue.begin:split])
+            assert len(weights.intersection(cfg.cube_task_indices[split:queue.end])) == 2 * spec.local_experts
+        restore_quant = set(ranges['restore_input_quant'])
+        for worker in range(spec.num_cube_cores, len(cfg.worker_queues), 2):
+            queue = cfg.worker_queues[worker]
+            split = cfg.worker_queue_splits[worker]
+            assert restore_quant.isdisjoint(cfg.vector_task_indices[queue.begin:split])
+            assert len(restore_quant.intersection(cfg.vector_task_indices[split:queue.end])) == 2 * spec.local_experts
+    else:
+        assert all(cfg.all_tasks[tid].dependent_event == join_tasks[0].trigger_event for tid in weights)
+    transport_stages = ('dispatch', 'restore_input_dispatch', 'combine')
+    for worker in range(spec.num_cube_cores + 1, len(cfg.worker_queues), 2):
+        queue = cfg.worker_queues[worker]
+        if cfg.queue_layout >= SPLIT_QUEUE_LAYOUT:
+            assert cfg.worker_queue_splits[worker] == queue.end
+        order = [stage for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
+                 for stage, name in enumerate(transport_stages) if tid in ranges[name]]
+        assert order == sorted(order)
     for tid in ranges['restore_input_dispatch']:
         task = cfg.all_tasks[tid]
         assert task.task_type == TaskType.TASK_SHMEM_GET_MEM
@@ -153,7 +202,8 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
 
 
 @pytest.mark.parametrize("shared,fp32", product((False, True), repeat=2))
-def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32):
+@pytest.mark.parametrize("prioritize_routed", [False, True])
+def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, prioritize_routed):
     """Preserve replay reads, Combine writes, and the local token-gradient read."""
     recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared)
     layer = MegaMoeExperts(
@@ -163,8 +213,8 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32):
     )
     layer.close()
     spec = MegaMoeSpec(128, 512, 128, 32, 2, None, 2048, 8, None, 7, 32,
-                       precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=1,
-                       apply_probs_before_fc2=True, shared_intermediate_size=128 if shared else None,
+                       precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=8 if prioritize_routed else 1,
+                       prioritize_routed=prioritize_routed, apply_probs_before_fc2=True, shared_intermediate_size=128 if shared else None,
                        shared_stage_endpoints=("down", "dx") if shared else (None, None),
                        partial_weight_grad_dtype="float32" if fp32 else None,
                        recompute=recompute, fuse_backward_epilogue=True)
@@ -181,7 +231,7 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32):
     for tid in ranges["backward_restore_dx"]:
         task = cfg.all_tasks[tid]
         assert task.inputs[0].input_position == combine.outputs[0].input_position
-        assert (task.extra_value_0 if shared else task.dependent_event) == combine.trigger_event
+        assert combine.trigger_event in _dependencies(cfg, task)
     _drain(cfg)
 
 
@@ -198,7 +248,7 @@ def test_input_replay_does_not_add_a_symmetric_allocation():
 @pytest.mark.parametrize('ep,split', [(2, 32), (8, 64), (64, 128)])
 def test_receive_reuse_with_multiple_transport_pieces_does_not_deadlock(ep, split):
     spec = MegaMoeSpec(256, 512, 128, ep * 4, 2, None, ep * 512, ep, None, ep - 1, 4,
-        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
         dispatch_split=split, apply_probs_before_fc2=True,
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     original = build_mxfp8_runtime(spec, forward=False)
@@ -213,10 +263,63 @@ def test_receive_reuse_with_multiple_transport_pieces_does_not_deadlock(ep, spli
     _drain(cfg)
 
 
+@pytest.mark.parametrize('endpoint,vector_stages,cube_fifo_stages,producer', [
+    ('da', ('shared_quant_dy',), ('shared_dw2', 'shared_da'), None),
+    ('dx', ('shared_quant_dy', 'shared_swiglu_grad_quant'), ('shared_dw2', 'shared_dw1', 'shared_dx'), 'shared_da'),
+])
+def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, vector_stages, cube_fifo_stages,
+                                                                    producer):
+    spec = MegaMoeSpec(128, 512, 128, 2, 2, None, 512, 1, None, 0, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        shared_intermediate_size=128, shared_stage_endpoints=(None, endpoint),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
+    original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(original, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    worker = spec.num_cube_cores
+    split, fifo_begin = worker_queue_bounds(cfg, worker)
+    replay = cfg.vector_task_indices[split:fifo_begin]
+    shared = cfg.vector_task_indices[fifo_begin:cfg.worker_queues[worker].end]
+    assert len(replay) == 2 * spec.local_experts
+    assert all(tid in ranges['restore_input_quant'] for tid in replay)
+    assert cfg.worker_candidate_depths[worker] == 1
+    for tid, stage in zip(shared, vector_stages, strict=True):
+        assert tid in ranges[stage]
+    cube_split, cube_fifo_begin = worker_queue_bounds(cfg, 0)
+    weights = cfg.cube_task_indices[cube_split:cube_fifo_begin]
+    if producer:
+        first, *weights = weights
+        assert first in ranges[producer]
+        assert cfg.all_tasks[first].trigger_event == cfg.all_tasks[shared[-1]].dependent_event
+    assert len(weights) == 2 * spec.local_experts
+    assert all(tid in ranges['dw1'] or tid in ranges['dw2'] for tid in weights)
+    shared_cube = cfg.cube_task_indices[cube_fifo_begin:cfg.worker_queues[0].end]
+    for tid, stage in zip(shared_cube, cube_fifo_stages, strict=True):
+        assert tid in ranges[stage]
+    _drain(cfg)
+
+
+@pytest.mark.parametrize('experts', [129, 130])
+def test_weight_candidates_beyond_window_can_be_scheduled(experts):
+    spec = MegaMoeSpec(128, 512, 128, experts, 2, None, experts * 128, 1, None, 0, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    merged = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg = merged.config
+    for worker, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
+        split = cfg.worker_queue_splits[worker]
+        assert queue.end - split == 2 * experts
+        assert cfg.worker_candidate_depths[worker] == MAX_READY_LOOKAHEAD
+        last = cfg.cube_task_indices[queue.end - 1]
+        assert last in _ranges(merged.graph)['dw1'] or last in _ranges(merged.graph)['dw2']
+    _drain(cfg)
+
+
 @pytest.mark.parametrize('ep,rank', [(8, i) for i in range(8)] + [(64, 0), (64, 63)])
 def test_target_eight_local_expert_queues_complete(ep, rank):
     spec = MegaMoeSpec(4096, 7168, 2560, ep * 8, 8, None, ep * 32768, ep, None, rank, 32,
-        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
         dispatch_split=4096, combine_split=4096, apply_probs_before_fc2=True,
         transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True,
         device_route_capacity_factor=1.0,

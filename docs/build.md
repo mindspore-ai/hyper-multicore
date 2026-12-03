@@ -490,5 +490,7 @@ python -m hyper_multicore.modules.mega_moe.schedule compare plan-left.json plan-
 ```
 
 对已有 host runtime config 调用 `explain_schedule(cfg)` 并保存 JSON，可用 `compare`
-检查任务、依赖、每核队列和指纹。队列有候选任务时，`candidate_tasks` 列出分界之后的任务。
+检查任务、依赖、每核队列和指纹。`candidate_tasks` 和 `fifo_candidate_tasks` 分别列出窗口候选和
+FIFO 候选。在 MegaMoE 中，这两段对应路由候选和共享候选。
+任务同时等待两个事件时，`dependent_events` 列出实际的两个事件编号，并参与 `plan_sha256` 的计算。
 计划导出不读取设备张量。

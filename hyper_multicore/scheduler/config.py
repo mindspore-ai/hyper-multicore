@@ -198,14 +198,23 @@ class TaskDescC(ctypes.Structure):
 
 
 class EventDescC(ctypes.Structure):
-    """Serialized event operation descriptor."""
+    """Both counters required by a tagged task dependency."""
 
     _fields_ = [
-        ("event_type",    ctypes.c_uint32),
-        ("num_triggers",  ctypes.c_uint32),
-        ("first_task_id", ctypes.c_uint32),
-        ("last_task_id",  ctypes.c_uint32),
+        ("first_event", ctypes.c_uint32),
+        ("second_event", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
     ]
+
+
+EVENT_PAIR_FLAG = 1 << 31
+
+
+def event_pair(cfg, slot: int, first: int, second: int) -> int:
+    """Bind two independent counter prerequisites without adding a relay task."""
+    pair = cfg.all_events[slot]
+    pair.first_event, pair.second_event = first, second
+    return EVENT_PAIR_FLAG | slot
 
 
 class DynamicDataC(ctypes.Structure):
@@ -432,10 +441,12 @@ def _validate_runtime_task_queues(cfg: RuntimeConfigC, event_capacity: int) -> N
             if task_id < 0 or task_id >= len(cfg.all_tasks):
                 raise ValueError(f"invalid runtime task id {task_id}")
             task = cfg.all_tasks[task_id]
-            dependency_out_of_range = (
-                task.dependent_event != 0xFFFFFFFF
-                and task.dependent_event >= event_capacity
-            )
+            dependent = task.dependent_event
+            dependency_out_of_range = (dependent != EVENT_INVALID_ID and
+                                       (dependent & ~EVENT_PAIR_FLAG) >= event_capacity)
+            if dependent != EVENT_INVALID_ID and dependent & EVENT_PAIR_FLAG and not dependency_out_of_range:
+                pair = cfg.all_events[dependent & ~EVENT_PAIR_FLAG]
+                dependency_out_of_range = max(pair.first_event, pair.second_event) >= event_capacity
             trigger_out_of_range = (task.trigger_event != EVENT_INVALID_ID
                                     and task.trigger_event + ATOMIC_ADD_VALUE_LEN > event_capacity)
             if dependency_out_of_range or trigger_out_of_range:
