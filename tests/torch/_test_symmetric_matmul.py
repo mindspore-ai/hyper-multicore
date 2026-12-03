@@ -22,7 +22,7 @@ from hyper_multicore.torch.ops import newton_schulz_step, symm_gemm
 
 
 @torch.no_grad()
-def test_ascendc_symmetric_matmul() -> None:
+def _check_symmetric_matmul() -> None:
     """Compare the queued product to native matmul and check off-diagonal mirror bits."""
     torch.manual_seed(42)
     torch_npu.npu.set_device(0)
@@ -51,7 +51,7 @@ def test_ascendc_symmetric_matmul() -> None:
 
 
 @torch.no_grad()
-def test_ascendc_fused_ns_step() -> None:
+def _check_fused_ns_step() -> None:
     """Compare queued fused steps with standalone SYMM GEMM and Torch writebacks."""
     torch.manual_seed(42)
     torch_npu.npu.set_device(0)
@@ -145,7 +145,7 @@ def _check_fused_ns_multistream() -> None:
 
 
 @torch.no_grad()
-def test_ascendc_asym5() -> None:
+def _check_asym5() -> None:
     """Follow HyperParallel asym5 with separate BF16 states and workspaces."""
     torch.manual_seed(42)
     torch_npu.npu.set_device(0)
@@ -179,3 +179,10 @@ def test_ascendc_asym5() -> None:
             # Independent BF16 products and five rounded updates can diverge near zero.
             # Bound each matrix's normwise error to two BF16 epsilons.
             assert rel_l2 <= 2 * torch.finfo(torch.bfloat16).eps, (shape, step, rel_l2, max_abs)
+
+
+@pytest.mark.parametrize("check", [_check_symmetric_matmul, _check_fused_ns_step, _check_asym5],
+                         ids=["gram-square", "fused-step", "asym5"])
+def test_symmetric_operators(check) -> None:
+    """Run each check as a separate pytest item in the same initialized NPU worker."""
+    check()

@@ -8,6 +8,7 @@
 
 | 类型 | 放置位置 |
 | --- | --- |
+| Symmetric GEMM、Fused Newton–Schulz 多流和五轮 asym5 数值对照 | [单卡测试入口](torch/test_symmetric_matmul.py)，level0 关闭 matmul K-shift，level1 在默认 matmul 环境复测 asym5 |
 | MegaMoE、MegaGate、MegaMHC 的 native 正反向、梯度、动态输入及多 stream 行为 | [torch/](torch/) 中对应组件的 launcher/worker |
 | SHMEM 实际设备上的分配、通信、同步和生命周期 | [torch/shmem/](torch/shmem/) |
 | 需要真实 kernel 执行的 profiling、tensor dump 和计时 smoke | [torch/](torch/) 中对应诊断或性能用例 |
