@@ -267,14 +267,11 @@ __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, Me
     }
 }
 
-// Compiling both architectures into one adapter requires distinct host
-// registration symbols as well as distinct device entry names.
 template <bool Summarize, typename Validation>
-__global__ __aicore__ void HMC_UTILITY(Metadata)(GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes,
+__aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes,
     int32_t p, int32_t e, int32_t rank, int32_t hidden, int32_t stride, int32_t group,
     int32_t programs, int32_t bytes, int32_t row_stride, int32_t header,
     Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
     pipe.InitBuffer(buffer, bytes);

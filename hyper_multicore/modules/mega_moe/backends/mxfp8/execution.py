@@ -209,7 +209,6 @@ class MXFP8Execution:
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
         origin = None
-        probabilities = probs.float().contiguous()
         if not pull:
             workspace.claim()
         try:
@@ -223,6 +222,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             if spec.apply_probs_before_fc2:
+                probabilities = probs.float().contiguous()
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
                 if probs.numel():
                     torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),
@@ -245,15 +245,17 @@ class MXFP8Execution:
             else:
                 self._launch(buffers, plan.forward, events, plan, wave_scratch=route.launch_scratch)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
-            if (retain_backward or not self.nograd_no_clone) and not spec.apply_probs_before_fc2:
-                expert_output = expert_output.clone()
-            output = (multicore_ops.moe_token_permute_grad(
-                expert_output, route.unpermute_mapping, hidden.numel() // spec.hidden_size, spec.top_k)
-                if spec.apply_probs_before_fc2 else
-                torch_npu.npu_moe_token_unpermute(expert_output, route.unpermute_mapping, probs=probabilities))
             if spec.apply_probs_before_fc2:
+                output = multicore_ops.moe_token_permute_grad(
+                    expert_output, route.unpermute_mapping, hidden.numel() // spec.hidden_size, spec.top_k)
                 # Probability gradients come from pre-FC2 activations, not the down projection.
                 expert_output = hidden.new_empty(0)
+            else:
+                if retain_backward or not self.nograd_no_clone:
+                    expert_output = expert_output.clone()
+                probabilities = probs.float().contiguous()
+                output = torch_npu.npu_moe_token_unpermute(
+                    expert_output, route.unpermute_mapping, probs=probabilities)
             if (self.nograd_no_clone and not retain_backward
                     and output.untyped_storage().data_ptr() == workspace.routed_buffer.untyped_storage().data_ptr()):
                 raise RuntimeError('No-grad MX unpermute output must not alias shared routed storage.')

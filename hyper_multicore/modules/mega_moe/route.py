@@ -1242,7 +1242,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     caller = torch.npu.current_stream(hidden.device)
     source = workspace.source_buffer
     needs_growth = source is None or source.shape[0] < plan_tokens * spec.top_k
-    single_stream = spec.ep_size > 1 and not needs_growth and spec.shared_intermediate_size is None
+    invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
+    single_stream = spec.ep_size > 1 and not needs_growth and not invalid_preparation
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts),
     ))
@@ -1273,17 +1274,16 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 launch_scratch = views.pop()
             else:
                 views, launch_scratch = multicore_ops.bounded_route(*args), None
-        if autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK):
+        if invalid_preparation:
             # Converge invalid participation on the device before preparing local expert operands.
             stream.synchronize()
             raise RuntimeError("MegaMoE device route rejected local expert preparation")
+        if needs_growth:
+            # Unequal token counts can make only some ranks need collective growth.
+            stream.synchronize()
+        if prepare_shared:
+            _, local = prepare_local(plan_tokens)
         if not single_stream:
-            if needs_growth:
-                # Unequal token counts can make only some ranks need collective growth.
-                stream.synchronize()
-            if prepare_shared:
-                # Allocate on the caller stream while the route stream builds metadata.
-                _, local = prepare_local(plan_tokens)
             prepare_workspace(plan_tokens, capacity)
             permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
         prepared = (None if prepare_execution is None else
