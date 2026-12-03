@@ -232,6 +232,8 @@ M 和 N 必须均为 64 的倍数。root 上的物理字段按以下布局解释
 
 SiTUGLU 使用 BF16，专家中间维度须为 16 的倍数。启用的 beta 及其倒数须落在 FP32 正常数范围内。
 
+A2/A3 的 BF16 clamp 使用 CANN 9.2 ClippedSwiglu 前反向内核。SiLU 后裁剪复用同一内核，按 SiLU 输出计算 gate 掩码。
+
 MXFP8 使用 CANN 9.2 SwiGLU GroupQuant 前反向。通过
 `SwiGLUParameters(clamp_limit=7.0)` 启用 SiLU 前裁剪，SiLU 后裁剪和 FC2 前概率加权限于 BF16。
 

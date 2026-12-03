@@ -87,6 +87,25 @@
               "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a"
             ]
           },
+          "clipped_swiglu": {
+            "version": "v9.2.0",
+            "tag_object": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
+            "commit": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
+            "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
+            "git_archive_tar_sha256": "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a",
+            "git_archive_tar_sha256_compat": [
+              "c60a1b0926704fb7f6a2c34b4ae9b4d192f8f6ceced02e66ad96cf7a94721ec4"
+            ],
+            "architectures": ["arch22"],
+            "resolution": "CANN 9.2.0 ClippedSwiglu and ClippedSwigluGrad vector implementations",
+            "patches": [
+              {
+                "path": "hyper_multicore/ops/patches/clipped_swiglu_worker.patch",
+                "sha256": "6d54abb6f3e5f49be02e157c52e6454dbcc73831871730db2d0ab0ffc8895b0a",
+                "purpose": "adapt ClippedSwiglu to logical workers and implement post-SiLU clamp"
+              }
+            ]
+          },
           "situ": {
             "commit": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
             "git_archive_tar_sha256": "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a",

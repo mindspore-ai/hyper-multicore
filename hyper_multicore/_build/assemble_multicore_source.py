@@ -42,6 +42,10 @@ _OPS_NN_PATHS = (
     "norm/rms_norm_grad/op_kernel",
     "index/linear_index/op_host/op_api",
 )
+_CLIPPED_SWIGLU_FILES = {
+    "clipped_swiglu": ("clipped_swiglu.hpp",),
+    "clipped_swiglu_grad": ("clipped_swiglu_grad.h", "clipped_swiglu_grad_base.h"),
+}
 _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel",)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
@@ -157,6 +161,8 @@ def main() -> int:
         for name in ("situ_glu", "situ_glu_grad"):
             (kernel / name).mkdir()
             shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
+    if args.architecture == "arch22":
+        _compose_clipped_swiglu(source_root, ops_nn_source, nn_revisions["clipped_swiglu"], work_dir)
     if ops_tensor_source is not None:
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
@@ -172,6 +178,23 @@ def main() -> int:
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
+
+
+def _compose_clipped_swiglu(source_root: Path, ops_nn: Path, revision: dict[str, Any],
+                            work_dir: Path) -> None:
+    """Adapt the CANN ClippedSwiglu kernels for arch22 task-local execution."""
+    verify_git_dependency(revision, ops_nn, dependency_name="ops_nn.clipped_swiglu")
+    source = work_dir / "adapter-inputs" / "ops-nn-clipped-swiglu"
+    paths = tuple(f"activation/{op}/op_kernel/{name}"
+                  for op, names in _CLIPPED_SWIGLU_FILES.items() for name in names)
+    _export_git_tree(ops_nn, source, revision["commit"], paths)
+    _apply_locked_adapters(source, revision, architecture="arch22")
+    for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
+        kernel = source_root / operator / "op_kernel"
+        for op, names in _CLIPPED_SWIGLU_FILES.items():
+            (kernel / op).mkdir()
+            for name in names:
+                shutil.copy2(source / "activation" / op / "op_kernel" / name, kernel / op)
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,

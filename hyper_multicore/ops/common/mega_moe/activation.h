@@ -7,6 +7,7 @@
 
 // The source assembler supplies the locked SwiGLU implementation at this path.
 #include "../../swi_glu/swi_glu.cpp"  // NOLINT(build/include)
+#include "clipped_swiglu.h"
 #include "situ_glu.h"
 #include "task_options.h"
 
@@ -73,14 +74,30 @@ __aicore__ inline float GetSwiGluClampLimit(const TaskDesc &task) {
   return DecodeActivationParameter(task.extra_value_0);
 }
 
+__aicore__ inline bool UseClippedSwiGlu(const TaskDesc &task) {
+#ifdef HMC_CLIPPED_SWIGLU_WORKER
+  return AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value &&
+         !IsSituGluTask(task) && GetSwiGluClampLimit(task) > 0.0f;
+#else
+  return false;
+#endif
+}
+
 __aicore__ inline void RunMoeActivationForward(const TaskDesc &task, GM_ADDR input, GM_ADDR output, int64_t rows,
                                                int64_t width, GM_ADDR tiling, const SituParameters &params) {
   if (IsSituGluTask(task)) {
     RunSiTUGlu<false>(input, nullptr, output, rows, width, params);
-  } else {
-    swi_glu(input, output, nullptr, tiling, GetSwiGluClampLimit(task),
-            GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+    return;
   }
+#ifdef HMC_CLIPPED_SWIGLU_WORKER
+  if (UseClippedSwiGlu(task)) {
+    RunClippedSwiGlu<false>(input, nullptr, output, rows, width, GetSwiGluClampLimit(task),
+                           GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+    return;
+  }
+#endif
+  swi_glu(input, output, nullptr, tiling, GetSwiGluClampLimit(task),
+          GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
 }
 
 }  // namespace MulticoreRuntime
