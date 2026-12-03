@@ -112,9 +112,9 @@ class BuildChecks(unittest.TestCase):
         """Keep arch22 builds usable with their required ops-nn revisions."""
         ops_nn = DEPENDENCIES.load_dependency_locks()["ops_nn"]
         for architectures, expected in (
-            ({"arch22"}, {"common", "situ", "clipped_swiglu"}),
-            ({"arch35"}, {"common", "situ", "mxfp8", "clipped_swiglu"}),
-            ({"arch22", "arch35"}, {"common", "situ", "mxfp8", "clipped_swiglu"}),
+            ({"arch22"}, {"common", "activations"}),
+            ({"arch35"}, {"common", "activations", "mxfp8"}),
+            ({"arch22", "arch35"}, {"common", "activations", "mxfp8"}),
         ):
             with self.subTest(architectures=architectures):
                 self.assertEqual(set(DEPENDENCIES.dependency_revisions(ops_nn, architectures=frozenset(architectures))),

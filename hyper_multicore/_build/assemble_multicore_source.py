@@ -112,7 +112,8 @@ def main() -> int:
 
     nn_common = nn_revisions["common"]
     verify_git_dependency(nn_common, ops_nn_source, dependency_name="ops_nn.common")
-    verify_git_dependency(nn_revisions["situ"], ops_nn_source, dependency_name="ops_nn.situ")
+    activations = nn_revisions["activations"]
+    verify_git_dependency(activations, ops_nn_source, dependency_name="ops_nn.activations")
     verify_git_dependency(
         transformer_revisions["gmm"],
         ops_transformer_source,
@@ -127,7 +128,7 @@ def main() -> int:
         verify_git_dependency(lock["ops_tensor"], ops_tensor_source, dependency_name="ops_tensor")
 
     ops_nn_copy = work_dir / "adapter-inputs" / "ops-nn"
-    situ_copy = work_dir / "adapter-inputs" / "ops-nn-situ"
+    activation_copy = work_dir / "adapter-inputs" / "ops-nn-activations"
     transformer_copy = work_dir / "adapter-inputs" / "ops-transformer"
     transformer_mhc_copy = work_dir / "adapter-inputs" / "ops-transformer-mhc"
     _export_git_tree(
@@ -148,9 +149,10 @@ def main() -> int:
         transformer_revisions["mhc"]["commit"],
         _OPS_TRANSFORMER_MHC_PATHS,
     )
-    situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
-    _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
-    _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
+    activation_paths = tuple(f"activation/{name}/op_kernel" for name in
+                             ("situ_glu", "situ_glu_grad", "clipped_swiglu", "clipped_swiglu_grad"))
+    _export_git_tree(ops_nn_source, activation_copy, activations["commit"], activation_paths)
+    _apply_locked_adapters(activation_copy, activations, architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
     _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"])
     _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
@@ -162,14 +164,13 @@ def main() -> int:
         transformer_copy,
         transformer_mhc_copy,
     )
+    task_activations = {"situ_glu": ("situ_glu.hpp",), "situ_glu_grad": ("situ_glu_grad.hpp",)}
+    if args.architecture == "arch22":
+        task_activations.update(_CLIPPED_SWIGLU_FILES["arch22"])
     for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
-        kernel = source_root / operator / "op_kernel"
-        for name in ("situ_glu", "situ_glu_grad"):
-            (kernel / name).mkdir()
-            shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
-    nn_clipped_swiglu = nn_revisions["clipped_swiglu"]
-    _compose_clipped_swiglu(source_root, ops_nn_source, nn_clipped_swiglu, work_dir, args.architecture)
+        _copy_activation_headers(activation_copy, source_root / operator / "op_kernel", task_activations)
     if ops_tensor_source is not None:
+        _copy_activation_headers(activation_copy, source_root / "arch35", _CLIPPED_SWIGLU_FILES["arch35"])
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
@@ -180,33 +181,20 @@ def main() -> int:
         _apply_locked_adapters(mxfp8_copy, nn_mxfp8, architecture="arch35")
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
-            "ops_nn_clipped_swiglu": nn_clipped_swiglu,
+            "ops_nn_activations": activations,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
 
 
-def _compose_clipped_swiglu(source_root: Path, ops_nn: Path, revision: dict[str, Any],
-                            work_dir: Path, architecture: str) -> None:
-    """Adapt the locked ClippedSwiglu sources for task-local execution."""
-    verify_git_dependency(revision, ops_nn, dependency_name="ops_nn.clipped_swiglu")
-    source = work_dir / "adapter-inputs" / "ops-nn-clipped-swiglu"
-    paths = sorted({f"activation/{op}/op_kernel/{name}"
-                    for files in _CLIPPED_SWIGLU_FILES.values() for op, names in files.items() for name in names})
-    _export_git_tree(ops_nn, source, revision["commit"], paths)
-    _apply_locked_adapters(source, revision, architecture=architecture)
-
-    targets = (source_root / "arch35",) if architecture == "arch35" else (
-        source_root / "hyper_mega_moe" / "op_kernel",
-        source_root / "hyper_mega_moe_grad" / "op_kernel",
-    )
-    for target in targets:
-        for op, names in _CLIPPED_SWIGLU_FILES[architecture].items():
-            for name in names:
-                destination = target / op / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source / "activation" / op / "op_kernel" / name, destination)
+def _copy_activation_headers(source: Path, target: Path, headers: dict[str, tuple[str, ...]]) -> None:
+    """Stage only the upstream headers consumed by MegaMoE tasks."""
+    for operator, names in headers.items():
+        for name in names:
+            destination = target / operator / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / "activation" / operator / "op_kernel" / name, destination)
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,

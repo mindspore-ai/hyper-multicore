@@ -2,188 +2,79 @@ diff --git a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h 
 index 6c39563..a46f09a 100644
 --- a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h
 +++ b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h
-@@ -19,8 +19,6 @@
- #include "kernel_operator.h"
- #include "op_kernel/math_util.h"
+@@ -21,4 +21,2 @@
  #include "op_kernel/platform_util.h"
 -#include "kernel_tiling/kernel_tiling.h"
 -#include "clipped_swiglu_tiling_key.h"
  #include "clipped_swiglu_tiling_data.h"
- 
- namespace ClippedSwigluOp {
-@@ -132,7 +130,7 @@ template <typename T, bool isInterleaved, bool isGroup, uint64_t clampMode>
- __aicore__ inline void ClippedSwigluKernel<T, isInterleaved, isGroup, clampMode>::Init(GM_ADDR x, GM_ADDR groupIndex,
-                                                                                        GM_ADDR y)
+@@ -134,3 +132,3 @@ __aicore__ inline void ClippedSwigluKernel<T, isInterleaved, isGroup, clampMode>
  {
 -    blockIdx_ = GetBlockIdx();
 +    blockIdx_ = 0;
      realCoreNum_ = tiling_->realCoreNum;
-     dimH_ = tiling_->dimH;
-     hBlockFactor_ = dimH_;
 diff --git a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
 index 8af8b66..29df69d 100644
 --- a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
 +++ b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
-@@ -16,8 +16,6 @@
- #ifndef CLIPPED_SWIGLU_TILING_DATA_H
- #define CLIPPED_SWIGLU_TILING_DATA_H
+@@ -18,4 +18,2 @@
  
 -#include "kernel_tiling/kernel_tiling.h"
 -
  struct ClippedSwigluArch35TilingData {
-     int64_t realCoreNum;
-     int64_t dimBatchSize;
 diff --git a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
-index cd68980..dc47972 100644
+index cd68980..f323033 100644
 --- a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
 +++ b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
-@@ -15,7 +15,7 @@
- #ifndef OPP_CLIPPED_SWIGLU_HPP
- #define OPP_CLIPPED_SWIGLU_HPP
+@@ -17,3 +17,2 @@
  #include "kernel_operator.h"
 -#include "kernel_tiling/kernel_tiling.h"
-+#include <type_traits>
  
- namespace ClippedSwigluOps {
- using namespace AscendC;
-@@ -57,7 +57,7 @@ protected:
-     TBuf<TPosition::VECCALC> tmpBuf1_;
-     TBuf<TPosition::VECCALC> tmpBuf2_;
+@@ -59,3 +58,3 @@ protected:
  
 -    uint32_t blockIdx_ = GetBlockIdx();
 +    uint32_t blockIdx_ = 0;
      uint32_t usedCoreNum_ = 0;
-     int64_t realBatchSize_ = 0; // 用于计算的BatchSize数
-     int64_t blockOffset_ = 0;   // 输入x的核间切分偏移量（单位：个元素，例如1个float元素）
-@@ -217,27 +217,26 @@ __aicore__ inline void ClippedSwigluBase<inType>::ProcessSingleLoop(int64_t xOff
-     CopyIn(xOffset);
-     LocalTensor<inType> xDTypeLocal = xQueue_.DeQue<inType>();
-     LocalTensor<float> xFloatLocal = xDTypeLocal.template ReinterpretCast<float>();
--#if (ORIG_DTYPE_X != DT_FLOAT)
--    if (tl_->isInterleaved == 0) {
--        Cast(xFloatLocal, xDTypeLocal[xLocalOffset1_], RoundMode::CAST_NONE, calPairNum_);
--        PipeBarrier<PIPE_V>();
--        Cast(xFloatLocal[xQueSpace_ / sizeof(float) / SWI_FACTOR], xDTypeLocal[xLocalOffset1_ + xLocalOffset2_],
--             RoundMode::CAST_NONE, calPairNum_);
--    } else {
--        Cast(xFloatLocal, xDTypeLocal[xLocalOffset1_], RoundMode::CAST_NONE, calPairNum_ * SWI_FACTOR);
-+    if constexpr (!std::is_same_v<inType, float>) {
-+        if (tl_->isInterleaved == 0) {
-+            Cast(xFloatLocal, xDTypeLocal[xLocalOffset1_], RoundMode::CAST_NONE, calPairNum_);
-+            PipeBarrier<PIPE_V>();
-+            Cast(xFloatLocal[xQueSpace_ / sizeof(float) / SWI_FACTOR], xDTypeLocal[xLocalOffset1_ + xLocalOffset2_],
-+                 RoundMode::CAST_NONE, calPairNum_);
-+        } else {
-+            Cast(xFloatLocal, xDTypeLocal[xLocalOffset1_], RoundMode::CAST_NONE, calPairNum_ * SWI_FACTOR);
-+        }
-     }
--
--#endif
-     LocalTensor<float> tmpUbF32 = tmpBuf1_.Get<float>(); // 用于装A\B矩阵
-     LocalTensor<float> yFloatLocal = yQueue_.AllocTensor<float>();
-     Compute(xFloatLocal, tmpUbF32, yFloatLocal);
-     LocalTensor<inType> yDTypeLocal = yFloatLocal.template ReinterpretCast<inType>();
--#if (ORIG_DTYPE_X == DT_BF16)
--    Cast(yDTypeLocal, yFloatLocal, RoundMode::CAST_RINT, calPairNum_);
--#endif
--#if (ORIG_DTYPE_X == DT_FLOAT16)
--    Cast(yDTypeLocal, yFloatLocal, RoundMode::CAST_NONE, calPairNum_);
--#endif
-+    if constexpr (std::is_same_v<inType, bfloat16_t>) {
-+        Cast(yDTypeLocal, yFloatLocal, RoundMode::CAST_RINT, calPairNum_);
-+    }
-+    if constexpr (std::is_same_v<inType, half>) {
-+        Cast(yDTypeLocal, yFloatLocal, RoundMode::CAST_NONE, calPairNum_);
-+    }
-     yQueue_.EnQue<inType>(yDTypeLocal);
-     CopyOut(yOffset);
- }
-@@ -245,14 +244,14 @@ __aicore__ inline void ClippedSwigluBase<inType>::ProcessSingleLoop(int64_t xOff
- template <typename inType>
- __aicore__ inline void ClippedSwigluBase<inType>::CopyIn(int64_t xOffset)
- {
--#if (ORIG_DTYPE_X != DT_FLOAT) // 16位的数据DataCopy的时候放在buffer的后面一半，防止后续Cast出错
--    xLocalOffset1_ = xQueSpace_ / SWI_FACTOR / static_cast<int64_t>(sizeof(bfloat16_t));
--    xLocalOffset2_ = xLocalOffset1_ / SWI_FACTOR;
--#endif
--#if (ORIG_DTYPE_X == DT_FLOAT)
--    xLocalOffset1_ = 0;
--    xLocalOffset2_ = xQueSpace_ / static_cast<int64_t>(sizeof(float)) / SWI_FACTOR;
--#endif
-+    if constexpr (!std::is_same_v<inType, float>) {
-+        xLocalOffset1_ = xQueSpace_ / SWI_FACTOR / static_cast<int64_t>(sizeof(bfloat16_t));
-+        xLocalOffset2_ = xLocalOffset1_ / SWI_FACTOR;
-+    }
-+    if constexpr (std::is_same_v<inType, float>) {
-+        xLocalOffset1_ = 0;
-+        xLocalOffset2_ = xQueSpace_ / static_cast<int64_t>(sizeof(float)) / SWI_FACTOR;
-+    }
-     LocalTensor<inType> xDTypeLocal = xQueue_.AllocTensor<inType>();
-     if (tl_->isInterleaved == 0 && tl_->isLongH == 0) {
-         CopyInHalfShortH(xDTypeLocal, xOffset);
 diff --git a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
 index a56854c..7220124 100644
 --- a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
 +++ b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
-@@ -26,7 +26,6 @@
- #include "kernel_operator.h"
- #include "op_kernel/math_util.h"
+@@ -28,3 +28,2 @@
  #include "op_kernel/platform_util.h"
 -#include "kernel_tiling/kernel_tiling.h"
  #include "../clipped_swiglu_grad_base.h"
- 
- namespace ClippedSwigluGradArch35Op {
 diff --git a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
 index 418bddf..472c7c8 100644
 --- a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
 +++ b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
-@@ -34,7 +34,6 @@
- #ifndef OPP_CLIPPED_SWIGLU_GRAD_H
- #define OPP_CLIPPED_SWIGLU_GRAD_H
+@@ -36,3 +36,2 @@
  #include "kernel_operator.h"
 -#include "kernel_tiling/kernel_tiling.h"
  #include "clipped_swiglu_grad_base.h"
- 
- namespace ClippedSwigluGradOps {
 diff --git a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
 index 8a0d68d..2885141 100644
 --- a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
 +++ b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
-@@ -19,7 +19,7 @@
- #ifndef OPP_CLIPPED_SWIGLU_GRAD_BASE_H
- #define OPP_CLIPPED_SWIGLU_GRAD_BASE_H
+@@ -21,3 +21,3 @@
  #include "kernel_operator.h"
 -#include "kernel_tiling/kernel_tiling.h"
 +#include <type_traits>
  
- namespace ClippedSwigluGradOps {
- using namespace AscendC;
-@@ -33,7 +33,7 @@ constexpr static int64_t BLOCK_ELEM = BLOCK_SIZE / sizeof(float);
- template <typename T, bool isInterleaved, bool isGroup, typename Derived>
- class ClippedSwigluGradSchedBase {
+@@ -35,3 +35,3 @@ class ClippedSwigluGradSchedBase {
  public:
 -    __aicore__ inline void Process();
 +    __aicore__ inline void ProcessWorker();
  
- protected:
-     __aicore__ inline ClippedSwigluGradSchedBase(const ClippedSwigluGradTilingData* tilingData, TPipe* pipe)
-@@ -68,7 +68,7 @@ protected:
-     TQue<QuePosition::VECOUT, 1> dxQueue_;
-     TBuf<TPosition::VECCALC> zeroBuf_;
+@@ -70,3 +70,3 @@ protected:
  
 -    uint32_t blockIdx_ = GetBlockIdx();
 +    uint32_t blockIdx_ = 0;
      uint32_t usedCoreNum_ = 0;
-     int64_t realBatchSize_ = 0;
-     int64_t blockOffset_ = 0;
-@@ -121,23 +121,11 @@ __aicore__ inline int64_t ClippedSwigluGradSchedBase<T, isInterleaved, isGroup,
- }
- 
+@@ -123,3 +123,3 @@ __aicore__ inline int64_t ClippedSwigluGradSchedBase<T, isInterleaved, isGroup,
  template <typename T, bool isInterleaved, bool isGroup, typename Derived>
 -__aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Derived>::Process()
 +__aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Derived>::ProcessWorker()
  {
-     ComputeRealBatchSize();
+@@ -127,15 +127,3 @@ __aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Der
      CalTilingParam();
 -
 -    if (blockIdx_ < usedCoreNum_) {
@@ -200,5 +91,3 @@ index 8a0d68d..2885141 100644
 -    }
 +    ProcessMainLoop();
  }
- 
- template <typename T, bool isInterleaved, bool isGroup, typename Derived>

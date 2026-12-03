@@ -114,7 +114,8 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 [MoE utilities](../../hyper_multicore/ops/common/mega_moe/utilities.asc)。依赖 revision、补丁与目标架构由
 [构建指南](../build.md)及依赖锁维护。
 
-BF16 无裁剪使用普通 SwiGLU 与 SwiGLUGrad。启用裁剪时，arch22 和 arch35 的 SiLU 前模式
+无裁剪使用普通 SwiGLU 与 SwiGLUGrad。原生 FP16 和 BF16 启用裁剪时共用 ClippedSwiglu 入口，
+arch22 和 arch35 的 SiLU 前模式
 沿用各自 CANN ClippedSwiglu 的前向与反向运算顺序。SiLU 后模式使用 arch35 的官方 V2 前向，
 由 [after 数学补丁](../../hyper_multicore/ops/patches/clipped_swiglu_after_silu.patch)补齐 arch22 前向和两种架构的反向。
 反向以与前向相同的 FP32 SiLU 值计算 gate 的裁剪掩码和 up 梯度。

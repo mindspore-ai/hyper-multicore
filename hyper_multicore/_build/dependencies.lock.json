@@ -40,11 +40,6 @@
                 "purpose": "expose the selected SwiGLU and SwiGLUGrad kernels as inline HyperMegaMoe building blocks"
               },
               {
-                "path": "hyper_multicore/ops/patches/swi_glu_clamp.patch",
-                "sha256": "b8c29dfa3b3f819a21441aaa62de466a6c159c1d09f14dd4085ca89c07cd2a7f",
-                "purpose": "add optional pre/post-SiLU clipping and dynamic tail bounds"
-              },
-              {
                 "path": "hyper_multicore/ops/patches/rms_norm_worker_fusion.patch",
                 "sha256": "d1751299e120709f3a625af9b6d606c1696059fbb55c99ed01788765f1840004",
                 "purpose": "add a logical token-block RMSNorm entry point and non-atomic Ascend950 backward-cache writes"
@@ -87,36 +82,23 @@
               "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a"
             ]
           },
-          "clipped_swiglu": {
-            "version": "v9.2.0",
-            "tag_object": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
+          "activations": {
             "commit": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
-            "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
             "git_archive_tar_sha256": "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a",
             "git_archive_tar_sha256_compat": [
               "c60a1b0926704fb7f6a2c34b4ae9b4d192f8f6ceced02e66ad96cf7a94721ec4"
             ],
-            "resolution": "CANN 9.2.0 ClippedSwiglu and ClippedSwigluGrad vector implementations",
             "patches": [
               {
                 "path": "hyper_multicore/ops/patches/clipped_swiglu_worker.patch",
-                "sha256": "b22fc9a4c67f61b0d1e547a59e1a9b5644e368a0faed6d728aeeb175baa35cd0",
+                "sha256": "dd5f9d9c44eeb871241ec6d296091ec685241890a45d0c48b8ae7c01e892e908",
                 "purpose": "adapt ClippedSwiglu and ClippedSwigluGrad to task-local workers"
               },
               {
                 "path": "hyper_multicore/ops/patches/clipped_swiglu_after_silu.patch",
-                "sha256": "c1ad96bde886e5f36e9cd3838c595d0c5cea922ac2d9e37290fc0a6c161373a9",
+                "sha256": "1901d869663e827039befa0f7c7a025399714f3ff548a9bb983bda898d7ee890",
                 "purpose": "supply post-SiLU forward on arch22 and backward on arch22 and arch35"
-              }
-            ]
-          },
-          "situ": {
-            "commit": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
-            "git_archive_tar_sha256": "3bfbed7169eb2844f5ff80d830e4ea7cee4ab35b036159421280d9b62670287a",
-            "git_archive_tar_sha256_compat": [
-              "c60a1b0926704fb7f6a2c34b4ae9b4d192f8f6ceced02e66ad96cf7a94721ec4"
-            ],
-            "patches": [
+              },
               {
                 "path": "hyper_multicore/ops/patches/situ_glu_logical_worker.patch",
                 "purpose": "supply a task-local logical worker without changing standard SiTUGLU forward/backward mathematics",
@@ -131,7 +113,7 @@
                 ]
               }
             ],
-            "resolution": "independent pinned SiTUGLU source; existing SwiGLU and MXFP8 revisions are unchanged",
+            "resolution": "CANN 9.2.0 SiTUGLU and ClippedSwiglu device sources",
             "tag_object": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
             "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
             "version": "v9.2.0"

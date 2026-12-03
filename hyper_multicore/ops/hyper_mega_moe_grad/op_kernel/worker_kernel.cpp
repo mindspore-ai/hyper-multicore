@@ -129,13 +129,12 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
   }
 
   __aicore__ inline void ExecuteActivationGrad(const TaskDesc &task) {
-    const auto kind = GetMoeActivationKind(task);
-    if (kind != MoeActivationKind::SITU_GLU && !task.inputs[0].dynamic_shape && !task.outputs[0].dynamic_shape) return;
+    if (!IsSituGluTask(task) && !task.inputs[0].dynamic_shape && !task.outputs[0].dynamic_shape) return;
     const auto range = GetActivationRows(task, task.inputs[0], input_list, this->runtimeConfigPtr);
     for (int64_t row = range.first; row < range.end; row += range.stride) {
       const int64_t rows = range.end - row < task.task_split_value ? range.end - row : task.task_split_value;
       GM_ADDR tiling = input_list[task.tiling_data_position] + task.tiling_data_offset;
-      if (kind == MoeActivationKind::SWIGLU && rows < task.task_split_value) {
+      if (!IsSituGluTask(task) && !UseClippedSwiGlu(task) && rows < task.task_split_value) {
         tiling = input_list[task.tiling_data_position] + 80 * (AscendC::GetBlockIdx() + 1);
         auto *tail = reinterpret_cast<__gm__ SwiGluTilingData *>(tiling);
         tail->rowLen = rows;
@@ -143,15 +142,15 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
         cacheWriteThrough(tiling + SWIGLU_DYNAMIC_FIELDS_OFFSET, SWIGLU_DYNAMIC_FIELDS_BYTES);
         PipeBarrier<PIPE_ALL>();
       }
-      RunActivationTile(kind, task, row, rows, ActivationOperand(input_list, task.inputs[0], row),
+      RunActivationTile(task, row, rows, ActivationOperand(input_list, task.inputs[0], row),
                         ActivationOperand(input_list, task.inputs[1], row),
                         ActivationOperand(input_list, task.outputs[0], row), tiling);
     }
   }
 
-  __aicore__ inline void RunActivationTile(MoeActivationKind kind, const TaskDesc &task, int64_t row, int64_t rows,
+  __aicore__ inline void RunActivationTile(const TaskDesc &task, int64_t row, int64_t rows,
                                            GM_ADDR gradient, GM_ADDR input, GM_ADDR output, GM_ADDR tiling) {
-    const auto params = kind == MoeActivationKind::SITU_GLU ? ReadSituParameters(tiling) : SituParameters{};
+    const auto params = IsSituGluTask(task) ? ReadSituParameters(tiling) : SituParameters{};
     if (GetMegaMoeActivationWeighting(task) == MegaMoeActivationWeighting::BEFORE_FC2) {
       const auto &aux = task.outputs[task.num_outputs - 1];
       const int64_t width = task.inputs[0].dim[1];
@@ -159,7 +158,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
                                                                        task.task_split_value * width *
                                                                        sizeof(DTYPE_DISPATCH_TARGET);
       // Recompute only a worker tile, not a per-graph activation tensor.
-      RunMoeActivationForward(kind, task, input, activation, rows, width, tiling, params);
+      RunMoeActivationForward(task, input, activation, rows, width, tiling, params);
       {
         RoutingProbabilityTile<DTYPE_DISPATCH_TARGET> operation;
         operation.Backward(
@@ -170,8 +169,17 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
                 row * sizeof(float), rows, width);
       }
     }
-    if (RunSpecializedMoeActivation<true>(kind, task, input, gradient, output, rows,
-                                          task.inputs[0].dim[1], params)) return;
+    if (IsSituGluTask(task)) {
+      RunSiTUGlu<true>(input, gradient, output, rows, task.inputs[0].dim[1], params);
+      return;
+    }
+#ifdef HMC_CLIPPED_SWIGLU_WORKER
+    if (UseClippedSwiGlu(task)) {
+      RunClippedSwiGlu<true>(input, gradient, output, rows, task.inputs[0].dim[1], GetSwiGluClampLimit(task),
+                            GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+      return;
+    }
+#endif
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(__DAV_CUBE__)
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       if (task.inputs[1].dim[1] % 64 == 0) {
@@ -180,8 +188,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       }
     }
 #endif
-    swi_glu_grad(gradient, input, output, input_list[SWIGLU_GRAD_WORKSPACE_IDX], tiling,
-                 GetLegacySwiGluClampLimit(task), GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+    swi_glu_grad(gradient, input, output, input_list[SWIGLU_GRAD_WORKSPACE_IDX], tiling);
   }
 
   __aicore__ inline void PrepareGroupedMatmulList(

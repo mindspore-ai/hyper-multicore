@@ -114,12 +114,11 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
   }
 
   __aicore__ inline void ExecuteActivation(const TaskDesc &task) {
-    const auto kind = GetMoeActivationKind(task);
     const auto range = GetActivationRows(task, task.outputs[0], input_list, this->runtimeConfigPtr);
     for (int64_t row = range.first; row < range.end; row += range.stride) {
       const int64_t rows = range.end - row < task.task_split_value ? range.end - row : task.task_split_value;
       GM_ADDR tiling = input_list[task.tiling_data_position] + task.tiling_data_offset;
-      if (kind == MoeActivationKind::SWIGLU && rows < task.task_split_value) {
+      if (!IsSituGluTask(task) && !UseClippedSwiGlu(task) && rows < task.task_split_value) {
         tiling = input_list[task.tiling_data_position] + 80 * (AscendC::GetBlockIdx() + 1);
         auto *tail = reinterpret_cast<__gm__ SwiGluTilingData *>(tiling);
         tail->rowLen = rows;
@@ -127,15 +126,15 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
         cacheWriteThrough(tiling + SWIGLU_DYNAMIC_FIELDS_OFFSET, SWIGLU_DYNAMIC_FIELDS_BYTES);
         PipeBarrier<PIPE_ALL>();
       }
-      RunActivationTile(kind, task, row, rows, ActivationOperand(input_list, task.inputs[0], row),
+      RunActivationTile(task, row, rows, ActivationOperand(input_list, task.inputs[0], row),
                         ActivationOperand(input_list, task.outputs[0], row), tiling);
     }
   }
 
-  __aicore__ inline void RunActivationTile(MoeActivationKind kind, const TaskDesc &task, int64_t row, int64_t rows,
+  __aicore__ inline void RunActivationTile(const TaskDesc &task, int64_t row, int64_t rows,
                                            GM_ADDR input, GM_ADDR output, GM_ADDR tiling) {
-    const auto params = kind == MoeActivationKind::SITU_GLU ? ReadSituParameters(tiling) : SituParameters{};
-    RunMoeActivationForward(kind, task, input, output, rows, task.outputs[0].dim[1], tiling, params);
+    const auto params = IsSituGluTask(task) ? ReadSituParameters(tiling) : SituParameters{};
+    RunMoeActivationForward(task, input, output, rows, task.outputs[0].dim[1], tiling, params);
     if (GetMegaMoeActivationWeighting(task) == MegaMoeActivationWeighting::BEFORE_FC2) {
       const auto &aux = task.outputs[task.num_outputs - 1];
       RoutingProbabilityTile<DTYPE_DISPATCH_TARGET> operation;
