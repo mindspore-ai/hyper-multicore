@@ -32,6 +32,7 @@ from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetad
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
+from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantDescriptor, MX_SWIGLU_TASK
@@ -91,10 +92,15 @@ def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode)
     assert {task.task_type for task in cfg.all_tasks[:cfg.task_num]} <= {105, 141, 143}
     assert [op.name for op in runtime.graph.topological_sort()] == ['dispatch', 'quant_x']
     assert [operand.param_position for operand in runtime.graph.get_op('quant_x').outputs] == [18, 19]
+    assert runtime.buffer_count == 27
+    assert not runtime.graph.get_op('dispatch').tensor_effects
     for task in cfg.all_tasks[:cfg.task_num]:
         if task.task_type == 143:
             assert task.num_outputs == 2
             assert [task.outputs[i].input_position for i in range(2)] == [18, 19]
+        else:
+            assert transport_payload(task) == MegaMoeTransportPayload.TOKENS
+            assert task.num_outputs == 1
     completion = cfg.all_tasks[cfg.task_num].dependent_event
     assert cfg.all_event_num_triggers[completion] == 2 * spec.num_cube_cores * spec.local_experts
     queues = cfg.worker_queues[spec.num_cube_cores:]
@@ -209,9 +215,10 @@ def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
         layer.close()
 
 
-def test_input_replay_binds_only_column_storage(monkeypatch):
+@pytest.mark.parametrize('weighted', (False, True))
+def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
 
-    spec = _spec()
+    spec = _spec(apply_probs_before_fc2=weighted)
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     runtime = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=torch.empty(0), quant=torch.empty(0))
     workspace = SimpleNamespace(source_buffer=torch.empty((4, spec.hidden_size), dtype=torch.bfloat16),
@@ -233,7 +240,7 @@ def test_input_replay_binds_only_column_storage(monkeypatch):
 @pytest.mark.parametrize('shared', (False, True))
 def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch):
 
-    spec = replace(_spec(), shared_intermediate_size=128 if shared else None,
+    spec = replace(_spec(), dispatch_mode='push', shared_intermediate_size=128 if shared else None,
                    recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared))
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     empty = torch.empty(0)
@@ -261,3 +268,66 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
     workspace.claim.assert_called_once()
     workspace.release.assert_called_once()
+
+
+@pytest.mark.parametrize('weighted,dtype,strided',
+                         product((False, True), (torch.float32, torch.bfloat16), (False, True)))
+def test_probability_conversion_follows_its_first_consumer(weighted, dtype, strided, monkeypatch):
+    """A post-FC2 probability copy must not block core launch; pre-FC2 needs it."""
+    spec = replace(_spec(apply_probs_before_fc2=weighted), local_num_tokens=2)
+    hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
+    routed = hidden.repeat_interleave(spec.top_k, dim=0)
+    planes = torch.empty((4,), dtype=torch.float32)
+    probability_buffer = SimpleNamespace(planes=planes, slice=lambda count: planes[:count])
+    workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
+                                probabilities=lambda _: probability_buffer,
+                                prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
+    offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
+    sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
+    metadata = RouteMetadata(offsets, offsets, sizes, offsets, offsets, sizes,
+                             torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
+    route = SimpleNamespace(metadata=metadata, routed_tokens=routed,
+                            unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None,
+                            launch_scratch=None)
+    weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
+    probabilities = torch.tensor([[.25, .75], [.5, .5]], dtype=dtype)
+    if strided:
+        probabilities = probabilities.t()
+    expected = probabilities.float().contiguous()
+    history = []
+    original_float = torch.Tensor.float
+
+    def _convert(tensor, *args, **kwargs):
+        if tensor is probabilities:
+            history.append('convert')
+        return original_float(tensor, *args, **kwargs)
+
+    def _scatter(destination, _mapping, values):
+        history.append('scatter')
+        assert values.dtype == torch.float32 and values.is_contiguous()
+        torch.testing.assert_close(values, expected.reshape(-1))
+        return destination.copy_(values)
+
+    def _unpermute(*_args, **kwargs):
+        history.append('unpermute')
+        if not weighted:
+            torch.testing.assert_close(kwargs['probs'], expected)
+            assert kwargs['probs'].is_contiguous()
+        return hidden.clone()
+
+    adapter = execution.MXFP8Execution(resources)
+    monkeypatch.setattr(torch.Tensor, 'float', _convert)
+    monkeypatch.setattr(adapter, '_launch', lambda *args: history.append('core'))
+    monkeypatch.setattr(execution.torch_npu, 'npu_scatter_nd_update_', _scatter, raising=False)
+    monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute', _unpermute)
+    monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad', _unpermute)
+    state = adapter.forward(hidden, route, probabilities, weight, weight, True)
+    if weighted:
+        assert history.index('convert') < history.index('scatter') < history.index('core')
+    else:
+        assert history.index('core') < history.index('convert') < history.index('unpermute')
+    torch.testing.assert_close(state.saved_tensors[6], expected)
+    assert state.saved_tensors[6].is_contiguous()
+    assert state.metadata.probs_dtype == dtype

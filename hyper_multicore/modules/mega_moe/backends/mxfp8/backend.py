@@ -33,6 +33,7 @@ from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
 from .token_wave import token_wave_route_scratch_bytes, token_wave_storage_bytes, validate_token_wave_device
+from .input_pipeline import fuse_input_replay
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
 from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
@@ -164,14 +165,16 @@ class Resources(_MegaMoeExecutionResources):
         spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
 
         def build(forward):
-            return _device_runtime(build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings),
-                                   device, spec)
+            host = build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings)
+            if not forward and spec.recompute.permute and spec.dispatch_mode == 'pull':
+                host = fuse_input_replay(host, spec)
+            return _device_runtime(host, device, spec)
 
         if plan is None:
             plan = _MXFP8Plan(spec, build(True))
         if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
             plan = replace(plan, backward=build(False))
-        if spec.recompute.permute and plan.input_recompute is None:
+        if spec.recompute.permute and spec.dispatch_mode != 'pull' and plan.input_recompute is None:
             plan = replace(plan, input_recompute=_device_runtime(build_input_recompute_runtime(spec), device, spec))
         self._plans[key] = plan
         self._plans.move_to_end(key)

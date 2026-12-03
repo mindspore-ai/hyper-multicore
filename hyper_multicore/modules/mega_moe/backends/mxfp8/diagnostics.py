@@ -57,7 +57,7 @@ def resolve_mx_profile_owner(operator: Any, task: Any, context: MxProfileOwnerCo
         return None
     spec = context.spec
     base = spec.rank_id * spec.local_experts
-    if operator.name in ('dispatch', 'combine'):
+    if operator.name in ('dispatch', 'combine', 'restore_input_dispatch'):
         tasks_per_expert, remainder = divmod(task.task_split_num, spec.num_experts)
         if remainder or not tasks_per_expert:
             raise ValueError('MX transport profiling requires a whole task count per global expert.')
