@@ -101,7 +101,8 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
 
 @pytest.mark.parametrize('fail,growth,feature', [
     (False, False, None), (False, True, None), (True, False, None), (True, True, None),
-    (False, False, 'wave'), (False, True, 'wave'), (False, False, 'shared'), (False, False, 'invalid_shared'),
+    (False, False, 'wave'), (False, True, 'wave'),
+    (False, False, 'shared'), (False, True, 'shared'), (True, False, 'shared'), (False, False, 'invalid_shared'),
 ])
 def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth, feature):
     """Overlap steady permutation with count exchange and order scratch with metadata."""
@@ -135,7 +136,6 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
         if wave:
             assert not events
             return 256, None
-        assert events == ['gather_wait', 'metadata']
         events.append('shared')
         return 0, shared_buffers
 
@@ -156,7 +156,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
     def _prepare_workspace(*_):
         events.append('workspace')
     with (patch.object(route.torch.npu, 'current_stream', return_value=caller),
-          patch.object(route.torch.npu, 'stream', return_value=nullcontext()),
+          patch.object(route.torch.npu, 'stream', return_value=nullcontext()) as stream_scope,
           patch.object(route, '_dynamic_route_payload', return_value=(counts, object(), False)),
           patch.object(route, '_start_dynamic_gather', return_value=(counts, work)),
           patch.object(route.multicore_ops, 'bounded_route', side_effect=_bind),
@@ -170,6 +170,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
             with pytest.raises(RuntimeError, match='native launch'):
                 _prepare_bounded_route(
                     tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
+                    prepare_local=prepare_local,
                 )
         elif invalid_shared:
             with pytest.raises(RuntimeError, match='rejected local expert preparation'):
@@ -190,17 +191,21 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
             if wave:
                 prepare_local.assert_called_once_with(128)
                 launch_scratch.record_stream.assert_called_once_with(caller)
-    if growth or shared:
+    if growth or invalid_shared:
+        stream_scope.assert_called_once_with(side)
         expected = ['gather_wait', 'metadata']
-        if (growth and not fail) or invalid_shared:
+        if not fail:
             expected.append('validate')
-        if shared_buffers is not None:
-            expected.append('shared')
-        if not fail and not invalid_shared:
-            expected.extend(['workspace', 'permute', 'prepare'])
+            if shared_buffers is not None:
+                expected.append('shared')
+            if not invalid_shared:
+                expected.extend(['workspace', 'permute', 'prepare'])
         expected.append('join')
     else:
+        stream_scope.assert_called_once_with(caller)
         expected = ['workspace', 'permute', 'gather_wait', 'metadata']
         if not fail:
+            if shared_buffers is not None:
+                expected.append('shared')
             expected.append('prepare')
     assert events == expected
