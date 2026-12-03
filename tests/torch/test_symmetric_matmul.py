@@ -18,17 +18,23 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from tests.common.mark_utils import arg_mark
 from tests.common.multicore._case_launcher import run_multicore_case
 from tests.common.multicore._test_env import multicore_adapter_is_available, prepare_multicore_test_environment
 
 
-def _run_case(case: str) -> None:
+def _run_case(case: str, *, close_k_shift: bool = True) -> None:
     prepare_multicore_test_environment()
     if not multicore_adapter_is_available():
         raise RuntimeError("Symmetric matmul ST requires a payload built with bash build.sh")
     worker = str(Path(__file__).with_name("_test_symmetric_matmul.py"))
-    with patch.dict(os.environ, {"CLOSE_MATMUL_K_SHIFT": "1", "TASK_QUEUE_ENABLE": "1"}):
+    with patch.dict(os.environ, {"TASK_QUEUE_ENABLE": "1"}):
+        if close_k_shift:
+            os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
+        else:
+            os.environ.pop("CLOSE_MATMUL_K_SHIFT", None)
         run_multicore_case(worker, case, num_proc=1)
 
 
@@ -48,3 +54,11 @@ def test_ascendc_symmetric_matmul() -> None:
 def test_ascendc_fused_ns_step() -> None:
     """Exercise fused Newton–Schulz on Ascend A2, A3, and A5."""
     _run_case("test_ascendc_fused_ns_step")
+
+
+@pytest.mark.parametrize("close_k_shift", [False, True], ids=["default-matmul", "no-k-shift"])
+@arg_mark(plat_marks=["platform_ascend", "platform_ascend910b"], level_mark="level1",
+          card_mark="onecard", essential_mark="essential")
+def test_ascendc_asym5(close_k_shift: bool) -> None:
+    """Compare five independent native and fused iterates in a fresh worker per matmul mode."""
+    _run_case("test_ascendc_asym5", close_k_shift=close_k_shift)

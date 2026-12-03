@@ -170,10 +170,10 @@ class VectorEpilogue {
 };
 }  // namespace
 
-extern "C"
+// The global phase barriers require all Cube blocks to be scheduled together.
+extern "C" __schedmode__(1)
 #ifdef HMC_ASCEND_950
-  // The global phase barriers require all Cube blocks to be scheduled together.
-  __schedmode__(1) __global__ __mix__(1, 2) void HMC_NS_SYMBOL(HmcFusedNsStep, HMC_NS_SUFFIX)(
+  __global__ __mix__(1, 2) void HMC_NS_SYMBOL(HmcFusedNsStep, HMC_NS_SUFFIX)(
 #else
   __global__ __aicore__ void HMC_NS_SYMBOL(HmcFusedNsStep, HMC_NS_SUFFIX)(
 #endif

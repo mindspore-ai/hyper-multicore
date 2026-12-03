@@ -84,8 +84,7 @@ def test_ascendc_fused_ns_step() -> None:
                 expected_input.copy_(x)
     stream.synchronize()
     _check_fused_ns_workspace_reuse()
-    if device_name.startswith("ascend950"):
-        _check_fused_ns_multistream()
+    _check_fused_ns_multistream()
 
 
 def _check_fused_ns_workspace_reuse() -> None:
@@ -123,14 +122,60 @@ def _check_fused_ns_workspace_reuse() -> None:
 
 
 def _check_fused_ns_multistream() -> None:
-    """Queue two full-core launches before waiting for either stream."""
-    results = []
+    """Interleave full-core launches on two streams before waiting for either."""
+    pending = []
     for stream in (torch.npu.Stream(), torch.npu.Stream()):
         with torch.npu.stream(stream):
             x = torch.randn((12, 576, 640), dtype=torch.bfloat16, device="npu") / 1024
+            x.diagonal(dim1=-2, dim2=-1).fill_(1.)
             gram = x.new_empty((12, 576, 576))
-            out = newton_schulz_step(x, 1., 0., 0., gram=gram, poly=torch.empty_like(gram), out=torch.empty_like(x))
-            results.append((stream, x, out))
-    for stream, x, out in results:
+            pending.append((stream, x, gram, torch.empty_like(gram), torch.empty_like(x), torch.empty_like(x)))
+    for _ in range(4):
+        for stream, x, gram, poly, identity, update in pending:
+            with torch.npu.stream(stream):
+                newton_schulz_step(x, 1., 0., 0., gram=gram, poly=poly, out=identity)
+                newton_schulz_step(x, 1.5, -0.5, 0.25, gram=gram, poly=poly, out=update)
+    for stream, x, _, _, identity, update in pending:
         stream.synchronize()
-        torch.testing.assert_close(out, x, rtol=0, atol=0)
+        with torch.npu.stream(stream):
+            torch.testing.assert_close(identity, x, rtol=0, atol=0)
+            gram = x @ x.mT
+            poly = -0.5 * gram + 0.25 * (gram @ gram)
+            torch.testing.assert_close(update, 1.5 * x + poly @ x, rtol=0.016, atol=4e-5)
+
+
+@torch.no_grad()
+def test_ascendc_asym5() -> None:
+    """Follow HyperParallel asym5 with separate BF16 states and workspaces."""
+    torch.manual_seed(42)
+    torch_npu.npu.set_device(0)
+    coefficients = ((4.0848, -6.8946, 2.9270), (3.9505, -6.3029, 2.6377),
+                    (3.7418, -5.5913, 2.3037), (2.8769, -3.1427, 1.2046),
+                    (2.8366, -3.0525, 1.2012))
+    for shape in ((2, 320, 448), (640, 4096)):
+        x = torch.randn(shape, device="npu", dtype=torch.bfloat16)
+        x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-10)
+        ref = x.clone()
+        gram = x.new_empty((*shape[:-1], shape[-2]))
+        poly = torch.empty_like(gram)
+        out = torch.empty_like(x)
+        ref_gram = torch.empty_like(gram)
+        ref_poly = torch.empty_like(poly)
+        ref_update = torch.empty_like(x)
+        for step, (a, b, c) in enumerate(coefficients, start=1):
+            torch.matmul(ref, ref.mT, out=ref_gram)
+            torch.matmul(ref_gram, ref_gram, out=ref_poly)
+            ref_gram.mul_(b).add_(ref_poly.mul_(c))
+            torch.matmul(ref_gram, ref, out=ref_update)
+            ref.mul_(a).add_(ref_update)
+
+            newton_schulz_step(x, a, b, c, gram=gram, poly=poly, out=out)
+            x, out = out, x
+            expected = ref.float()
+            delta = x.float() - expected
+            rel_l2 = (delta.norm(dim=(-2, -1)) / expected.norm(dim=(-2, -1))).max().item()
+            max_abs = delta.abs().max().item()
+            print(f"asym5 {shape=} {step=} {rel_l2=:.6g} {max_abs=:.6g}")
+            # Independent BF16 products and five rounded updates can diverge near zero.
+            # Bound each matrix's normwise error to two BF16 epsilons.
+            assert rel_l2 <= 2 * torch.finfo(torch.bfloat16).eps, (shape, step, rel_l2, max_abs)
