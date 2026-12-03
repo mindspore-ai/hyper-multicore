@@ -26,7 +26,9 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 from packaging.version import Version
 from packaging.utils import canonicalize_name
 from ._bootstrap import load_module
@@ -45,6 +47,11 @@ _VENDOR_OPERATORS = (
     "hyper_mega_mhc_grad",
     "hyper_mega_gate_route",
     "hyper_mega_gate_route_grad",
+)
+_ARCH22_VENDOR_OPERATORS = (
+    "hyper_mega_kda",
+    "hyper_mega_kda_grad",
+    "hyper_mega_kda_decode",
 )
 
 
@@ -119,7 +126,7 @@ def _source_identity(root: Path) -> dict:
 
 
 @contextmanager
-def identity_phase(timings, name):
+def identity_phase(timings: dict[str, float], name: str) -> Iterator[None]:
     """Diagnostic timings never enter artifact fingerprints."""
     started = time.monotonic()
     try:
@@ -136,7 +143,14 @@ def verify_package_versions(expected: dict, timings: dict) -> None:
             raise RuntimeError(f"Framework environment changed: {actual!r} != {expected!r}")
 
 
-def build_identity(root: Path, soc_list: str, *, source=None, timings=None, expected_versions=None) -> dict:
+def build_identity(
+    root: Path,
+    soc_list: str,
+    *,
+    source: dict[str, Any] | None = None,
+    timings: dict[str, float] | None = None,
+    expected_versions: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Record the installed framework and actual build inputs without cache certification."""
     timings = {} if timings is None else timings
     if sys.version_info[:2] < (3, 10):
@@ -168,7 +182,15 @@ def cann_identity(cann_root: Path) -> dict:
     }
 
 
-def identity_metadata(root, soc_list, torch, torch_version, pta_version, source):
+def identity_metadata(
+    root: Path,
+    soc_list: str,
+    torch: Any,
+    torch_version: str,
+    pta_version: str,
+    source: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the core artifact identity metadata dictionary."""
     return {
         "schema_version": 1,
         "component_version": COMPONENT_VERSION,
@@ -252,7 +274,12 @@ def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) 
     for soc in soc_list:
         indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
         required = [*host_libraries, vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
-        for operator in _VENDOR_OPERATORS:
+        operators = (
+            (*_VENDOR_OPERATORS, *_ARCH22_VENDOR_OPERATORS)
+            if SOC_ARCHITECTURES[soc] == "arch22"
+            else _VENDOR_OPERATORS
+        )
+        for operator in operators:
             index = vendor / f"kernel/config/{soc}/{operator}.json"
             required.append(index)
             indexes.append(index)
@@ -342,7 +369,7 @@ def main() -> None:
         validate_payload(args.output, json.loads((args.output / "build_info.json").read_text(encoding="utf-8")))
 
 
-def installed_packages():
+def installed_packages() -> list[dict[str, str]]:
     """Observe actual distributions for provenance, without enforcing a dependency lock."""
     return sorted([{"name": canonicalize_name(d.metadata["Name"]), "version": d.version}
                    for d in metadata.distributions() if d.metadata["Name"]], key=lambda p: (p["name"], p["version"]))
