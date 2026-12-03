@@ -16,13 +16,11 @@ constexpr uint32_t kRouteStageCount = 10;
 
 class RoutePipelineWorker : public MulticoreRuntime::AivPipelineWorkerBase<RoutePipelineWorker> {
  public:
-  __aicore__ inline void Init(uint32_t worker_id, __gm__ uint8_t *runtime_config, GM_ADDR diagnostic_buffer,
-                              __gm__ float *logits, __gm__ float *text_bias, __gm__ float *vision_bias,
+  __aicore__ inline void Init(__gm__ float *logits, __gm__ float *text_bias, __gm__ float *vision_bias,
                               __gm__ bool *image_mask, __gm__ float *routing_weights, __gm__ int64_t *expert_indices,
                               __gm__ float *route_scores, __gm__ float *selected_scores,
                               __gm__ float *normalization_denominator, GM_ADDR user_workspace,
                               const HyperMegaGateRouteTilingData &tiling_data, uint64_t first_row, uint32_t row_count) {
-    MulticoreRuntime::AivPipelineWorkerBase<RoutePipelineWorker>::Init(worker_id, runtime_config, diagnostic_buffer);
     route_.Init(logits, text_bias, vision_bias, image_mask, tiling_data.useVisionBias != 0, routing_weights,
                 expert_indices, route_scores, selected_scores, normalization_denominator, user_workspace,
                 tiling_data.expertCount, tiling_data.topK, tiling_data.routedScalingFactor, tiling_data.batchRows,
@@ -94,25 +92,13 @@ extern "C" __global__ __aicore__ void hyper_mega_gate_route(GM_ADDR logits, GM_A
   GET_TILING_DATA(tiling_data, tiling);
   const uint32_t worker_id = GetBlockIdx();
   auto *runtime = reinterpret_cast<__gm__ uint8_t *>(runtime_config);
-  const uint32_t task_capacity = MulticoreRuntime::getRuntimeTaskCapacity(runtime);
-  const uint64_t required_runtime_bytes = static_cast<uint64_t>(MulticoreRuntime::getVectorTaskIndexsOffset(runtime)) +
-                                          static_cast<uint64_t>(task_capacity) * sizeof(int32_t);
-  const uint64_t required_profile_bytes =
-    static_cast<uint64_t>(MulticoreRuntime::getCubeWorkerCapacity(runtime)) *
-      (sizeof(MulticoreRuntime::CycleTraceCoreHeader) +
-       MulticoreRuntime::getAicProfileRecordCapacity(runtime) * sizeof(MulticoreRuntime::CycleTraceRecord)) +
-    static_cast<uint64_t>(2 * MulticoreRuntime::getCubeWorkerCapacity(runtime)) *
-      (sizeof(MulticoreRuntime::CycleTraceCoreHeader) +
-       MulticoreRuntime::getAivProfileRecordCapacity(runtime) * sizeof(MulticoreRuntime::CycleTraceRecord));
-  if (tiling_data.activeAivWorkerCount == 0 || worker_id >= tiling_data.activeAivWorkerCount ||
+  RoutePipelineWorker worker;
+  if (worker_id >= tiling_data.activeAivWorkerCount ||
       tiling_data.activeAivWorkerCount > tiling_data.aivWorkerSlotCapacity ||
-      tiling_data.activeAivWorkerCount > MulticoreRuntime::getNumWorkers(runtime) ||
-      tiling_data.stageCount != kRouteStageCount || MulticoreRuntime::getTaskNum(runtime) != kRouteStageCount ||
-      MulticoreRuntime::getTaskIndexNumByTaskType(runtime, MulticoreRuntime::TaskAiCoreType::TASK_AICORE_VECTOR) !=
-        static_cast<int32_t>(kRouteStageCount) ||
-      required_runtime_bytes > tiling_data.runtimeConfigBytes ||
-      (MulticoreRuntime::isCycleProfileEnabled(runtime) &&
-       required_profile_bytes > tiling_data.diagnosticBufferBytes)) {
+      tiling_data.stageCount != kRouteStageCount ||
+      !worker.BindQueue(worker_id, runtime, tiling_data.runtimeConfigBytes, kRouteStageCount, diagnostic_buffer,
+                        tiling_data.diagnosticBufferBytes) ||
+      tiling_data.activeAivWorkerCount > MulticoreRuntime::getNumWorkers(runtime)) {
     Trap();
   }
 
@@ -127,12 +113,10 @@ extern "C" __global__ __aicore__ void hyper_mega_gate_route(GM_ADDR logits, GM_A
     Trap();
   }
 
-  RoutePipelineWorker worker;
-  worker.Init(worker_id, runtime, diagnostic_buffer, reinterpret_cast<__gm__ float *>(logits),
-              reinterpret_cast<__gm__ float *>(text_bias), reinterpret_cast<__gm__ float *>(vision_bias),
-              reinterpret_cast<__gm__ bool *>(image_mask), reinterpret_cast<__gm__ float *>(routing_weights),
-              reinterpret_cast<__gm__ int64_t *>(expert_indices), reinterpret_cast<__gm__ float *>(route_scores),
-              reinterpret_cast<__gm__ float *>(selected_scores),
+  worker.Init(reinterpret_cast<__gm__ float *>(logits), reinterpret_cast<__gm__ float *>(text_bias),
+              reinterpret_cast<__gm__ float *>(vision_bias), reinterpret_cast<__gm__ bool *>(image_mask),
+              reinterpret_cast<__gm__ float *>(routing_weights), reinterpret_cast<__gm__ int64_t *>(expert_indices),
+              reinterpret_cast<__gm__ float *>(route_scores), reinterpret_cast<__gm__ float *>(selected_scores),
               reinterpret_cast<__gm__ float *>(normalization_denominator), user_workspace, tiling_data, first_row,
               row_count);
   worker.Process();

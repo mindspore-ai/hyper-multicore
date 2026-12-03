@@ -212,11 +212,13 @@ class TestRuntimeCppReader(unittest.TestCase):
             raise unittest.SkipTest("g++ is required for the runtime C++ ABI test")
         with tempfile.TemporaryDirectory(prefix="hp-runtime-reader-") as directory:
             library = Path(directory) / "runtime_reader.so"
+            (Path(directory) / "kernel_operator.h").write_text("#pragma once\n", encoding="utf-8")
             # CI unpacks tests separately from the installed package and its headers.
             include_root = Path(hyper_multicore.__file__).resolve().parent.parent
             subprocess.run([
                 compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                "-I", str(include_root), str(Path(__file__).with_name("runtime_reader.cpp")), "-o", str(library),
+                "-I", directory, "-I", str(include_root),
+                str(Path(__file__).with_name("runtime_reader.cpp")), "-o", str(library),
             ], check=True)
             cls.reader = ctypes.CDLL(str(library))
         cls.reader.valid_runtime.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
@@ -232,6 +234,10 @@ class TestRuntimeCppReader(unittest.TestCase):
         cls.reader.read_layout.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.group_list_offset.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         cls.reader.group_list_offset.restype = ctypes.c_uint32
+        cls.reader.vector_task_indexs_end.argtypes = [ctypes.c_void_p]
+        cls.reader.vector_task_indexs_end.restype = ctypes.c_uint64
+        cls.reader.bind_vector_task_queue.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
+        cls.reader.bind_vector_task_queue.restype = ctypes.c_bool
         cls.reader.append_runtime_bounds.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int64, ctypes.c_int64,
         ]
@@ -462,6 +468,56 @@ class TestRuntimeCppReader(unittest.TestCase):
                 struct.pack_into("<I", invalid, offset, value)
                 self.assertFalse(self.reader.valid_runtime(
                     ctypes.create_string_buffer(bytes(invalid)), len(invalid), 4096,
+                ))
+
+    def test_vector_task_indexs_end_covers_vector_task_ids(self) -> None:
+        """Wide layout arithmetic equals the 32-bit readers and never wraps."""
+        for tasks, events in ((1, 1024), (17, 1024), (25601, 2048)):
+            cfg = allocate_runtime_config(tasks, events)
+            cfg.task_num = tasks
+            cfg.task_index_num[1] = tasks
+            for task_id in range(tasks):
+                cfg.vector_task_indices[task_id] = task_id
+            data = serialize_runtime_config(cfg)
+            buffer = ctypes.create_string_buffer(data)
+            offsets = (ctypes.c_uint32 * 12)()
+            self.reader.read_layout(buffer, offsets)
+            with self.subTest(tasks=tasks, events=events):
+                self.assertEqual(self.reader.vector_task_indexs_end(buffer), offsets[6])
+                self.assertEqual(offsets[6] - offsets[5], 4 * cfg.task_capacity)
+                self.assertLessEqual(offsets[6], len(data))
+        good = bytearray(serialize_runtime_config(allocate_runtime_config(17)))
+        for offset in (8, 12):  # task_capacity, event_capacity
+            for value in (1 << 28, 1 << 30, 0xFFFFFFFF):
+                damaged = bytearray(good)
+                struct.pack_into("<I", damaged, offset, value)
+                with self.subTest(offset=offset, value=value):
+                    end = self.reader.vector_task_indexs_end(ctypes.create_string_buffer(bytes(damaged)))
+                    self.assertGreaterEqual(end, 1 << 32)
+
+    def test_vector_queue_binding_rejects_truncated_spans_and_invalid_stage_counts(self) -> None:
+        """Exercise the production binding, including counts that agree but exceed capacity."""
+        config = allocate_runtime_config(2)
+        config.task_num = 2
+        config.task_index_num[1] = 2
+        config.vector_task_indices[0] = 1
+        config.vector_task_indices[1] = 0
+        data = serialize_runtime_config(config)
+        image = ctypes.create_string_buffer(data)
+        queue_end = self.reader.vector_task_indexs_end(image)
+        self.assertTrue(self.reader.bind_vector_task_queue(image, queue_end, 2))
+        self.assertFalse(self.reader.bind_vector_task_queue(image, queue_end - 1, 2))
+        self.assertFalse(self.reader.bind_vector_task_queue(image, RUNTIME_HEADER_BYTES - 1, 2))
+
+        header_count = RuntimeConfigC.task_num.offset
+        vector_count = type(config).task_index_num.offset + ctypes.sizeof(ctypes.c_int32)
+        for stages, tasks, vector_tasks in ((2, 1, 2), (2, 2, 1), (config.task_capacity + 1,) * 3):
+            invalid = bytearray(data)
+            struct.pack_into("<I", invalid, header_count, tasks)
+            struct.pack_into("<I", invalid, vector_count, vector_tasks)
+            with self.subTest(stages=stages, tasks=tasks, vector_tasks=vector_tasks):
+                self.assertFalse(self.reader.bind_vector_task_queue(
+                    ctypes.create_string_buffer(bytes(invalid)), queue_end, stages,
                 ))
 
     def test_header_padding_has_no_format_semantics(self) -> None:

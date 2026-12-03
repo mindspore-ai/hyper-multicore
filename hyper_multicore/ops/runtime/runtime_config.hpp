@@ -14,6 +14,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "runtime_storage_bounds.h"
+
 namespace MulticoreRuntime {
 
 constexpr uint32_t MAX_TENSOR_DIMS = 4;
@@ -221,9 +223,11 @@ __aicore__ inline WorkerQueue getWorkerQueue(__gm__ uint8_t *tiling, uint32_t wo
   return {r->begin, r->end, r->ready_depth, r->stride, r->wait_mode, r->poll_interval_us};
 }
 
-static_assert(sizeof(RuntimeHeader) == 64);
+static_assert(sizeof(RuntimeHeader) == RUNTIME_HEADER_BYTES);
 static_assert(sizeof(TensorDesc) == 64);
 static_assert(sizeof(TaskDesc) == 576);
+static_assert(alignof(RuntimeHeader) == RUNTIME_BUFFER_ALIGNMENT);
+static_assert(alignof(TaskDesc) == RUNTIME_BUFFER_ALIGNMENT);
 
 __aicore__ inline uint32_t getTaskNum(__gm__ uint8_t *tiling) { return (*(__gm__ uint32_t *)(tiling)); }
 
@@ -396,6 +400,17 @@ __aicore__ inline uint32_t getVectorTaskIndexsOffset(__gm__ uint8_t *tiling) {
 
 __aicore__ inline uint32_t getMixTaskIndexsOffset(__gm__ uint8_t *tiling) {
   return getVectorTaskIndexsOffset(tiling) + getRuntimeTaskCapacity(tiling) * INT32_T_SIZE;
+}
+
+// Byte offset one past the vector task index array, the last runtime byte a
+// vector worker reads. Call once the buffer holds the complete header. Wide
+// arithmetic keeps hostile header capacities from wrapping into a small,
+// in-bounds offset.
+__aicore__ inline uint64_t getVectorTaskIndexsEnd(__gm__ uint8_t *tiling) {
+  const uint64_t capacity = getRuntimeTaskCapacity(tiling);
+  const uint64_t events = getRuntimeEventCapacity(tiling);
+  return sizeof(RuntimeHeader) + events * (INT32_T_SIZE + sizeof(EventDesc)) +
+         capacity * (sizeof(TaskDesc) + 2 * INT32_T_SIZE) + 4 * INT32_T_SIZE;
 }
 
 __aicore__ inline uint32_t getDynamicDataOffset(__gm__ uint8_t *tiling) {

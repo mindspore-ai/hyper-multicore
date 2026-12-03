@@ -10,9 +10,11 @@
 #include <cmath>
 
 #include "aclnn_kernels/common/op_error_check.h"
+#include "common/mega_gate/op_host/launch_buffer.h"
 #include "hyper_mega_gate_route.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
+#include "runtime/runtime_storage_bounds.h"
 
 namespace {
 
@@ -22,11 +24,6 @@ bool HasShape(const aclTensor *tensor, int64_t rows, int64_t columns) {
 }
 
 bool IsFp32(const aclTensor *tensor) { return tensor != nullptr && tensor->GetDataType() == op::DataType::DT_FLOAT; }
-
-bool IsRuntimeResource(const aclTensor *tensor) {
-  return tensor != nullptr && tensor->GetViewShape().GetDimNum() == 1 &&
-         tensor->GetDataType() == op::DataType::DT_UINT8;
-}
 
 bool IsBias(const aclTensor *tensor, int64_t expert_count) {
   return tensor != nullptr && tensor->GetViewShape().GetDimNum() == 1 &&
@@ -71,14 +68,21 @@ aclnnStatus aclnnHyperMegaGateRouteGetWorkspaceSize(const aclTensor *logits, con
   CHECK_RET(tokens > 0 && expert_count > 0 && top_k > 0 && top_k <= expert_count &&
               std::isfinite(routed_scaling_factor) && IsFp32(logits) && IsBias(text_bias, expert_count) &&
               IsBias(vision_bias, expert_count) && IsImageMask(image_mask, use_vision_bias ? tokens : 1) &&
-              IsRuntimeResource(runtime_config) && IsRuntimeResource(diagnostic_buffer) &&
               AreOutputsValid(routing_weights, expert_indices, route_scores, selected_scores, normalization_denominator,
                               tokens, expert_count, top_k),
             ACLNN_ERR_PARAM_INVALID);
 
   auto unique_executor = CREATE_EXECUTOR();
   auto *executor_ptr = unique_executor.get();
-  CHECK_RET(executor_ptr != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
+  if (executor_ptr == nullptr) {
+    return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+  }
+  CHECK_RET_CODE(l0op::PrepareMegaGateLaunchBuffer(runtime_config, MulticoreRuntime::RUNTIME_HEADER_BYTES,
+                                                 MulticoreRuntime::RUNTIME_BUFFER_ALIGNMENT, *executor_ptr),
+                 "Invalid MegaGate runtime_config");
+  CHECK_RET_CODE(l0op::PrepareMegaGateLaunchBuffer(diagnostic_buffer, 1,
+                                                 MulticoreRuntime::DIAGNOSTIC_BUFFER_ALIGNMENT, *executor_ptr),
+                 "Invalid MegaGate diagnostic_buffer");
   const auto outputs =
     l0op::HyperMegaGateRoute(logits, text_bias, vision_bias, image_mask, runtime_config, diagnostic_buffer,
                              routing_weights, expert_indices, route_scores, selected_scores, normalization_denominator,

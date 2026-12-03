@@ -9,9 +9,11 @@
 #include <cmath>
 
 #include "aclnn_kernels/common/op_error_check.h"
+#include "common/mega_gate/op_host/launch_buffer.h"
 #include "hyper_mega_gate_route_grad.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
+#include "runtime/runtime_storage_bounds.h"
 
 namespace {
 
@@ -21,11 +23,6 @@ bool HasShape(const aclTensor *tensor, int64_t rows, int64_t columns) {
 }
 
 bool IsFp32(const aclTensor *tensor) { return tensor != nullptr && tensor->GetDataType() == op::DataType::DT_FLOAT; }
-
-bool IsRuntimeResource(const aclTensor *tensor) {
-  return tensor != nullptr && tensor->GetViewShape().GetDimNum() == 1 &&
-         tensor->GetDataType() == op::DataType::DT_UINT8;
-}
 
 bool AreTypesValid(const aclTensor *logits, const aclTensor *route_scores, const aclTensor *selected_scores,
                    const aclTensor *normalization_denominator, const aclTensor *expert_indices,
@@ -55,7 +52,6 @@ aclnnStatus aclnnHyperMegaGateRouteGradGetWorkspaceSize(
               HasShape(route_scores, tokens, expert_count) && HasShape(selected_scores, tokens, top_k) &&
               HasShape(normalization_denominator, tokens, 1) && HasShape(expert_indices, tokens, top_k) &&
               HasShape(grad_routing_weights, tokens, top_k) && HasShape(grad_logits, tokens, expert_count) &&
-              IsRuntimeResource(runtime_config) && IsRuntimeResource(diagnostic_buffer) &&
               std::isfinite(routed_scaling_factor),
             ACLNN_ERR_PARAM_INVALID);
   CHECK_RET(AreTypesValid(logits, route_scores, selected_scores, normalization_denominator, expert_indices,
@@ -63,7 +59,15 @@ aclnnStatus aclnnHyperMegaGateRouteGradGetWorkspaceSize(
             ACLNN_ERR_PARAM_INVALID);
   auto unique_executor = CREATE_EXECUTOR();
   auto *executor_ptr = unique_executor.get();
-  CHECK_RET(executor_ptr != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
+  if (executor_ptr == nullptr) {
+    return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+  }
+  CHECK_RET_CODE(l0op::PrepareMegaGateLaunchBuffer(runtime_config, MulticoreRuntime::RUNTIME_HEADER_BYTES,
+                                                 MulticoreRuntime::RUNTIME_BUFFER_ALIGNMENT, *executor_ptr),
+                 "Invalid MegaGate runtime_config");
+  CHECK_RET_CODE(l0op::PrepareMegaGateLaunchBuffer(diagnostic_buffer, 0,
+                                                 MulticoreRuntime::DIAGNOSTIC_BUFFER_ALIGNMENT, *executor_ptr),
+                 "Invalid MegaGate diagnostic_buffer");
   const auto *result = l0op::HyperMegaGateRouteGrad(
     logits, route_scores, selected_scores, normalization_denominator, expert_indices, grad_routing_weights,
     runtime_config, diagnostic_buffer, top_k, static_cast<float>(routed_scaling_factor), grad_logits, executor_ptr);
