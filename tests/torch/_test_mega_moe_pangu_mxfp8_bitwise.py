@@ -31,13 +31,13 @@ def _poison_routed_weight_gradients(enabled, roots):
     allocate = torch.empty
     shapes = {tuple(root.shape) for root in roots}
     allocations = []
-    def poisoned(*args, **kwargs):
+    def _poisoned(*args, **kwargs):
         value = allocate(*args, **kwargs)
         if tuple(value.shape) in shapes and value.dtype in (torch.float32, torch.bfloat16):
             value.fill_(float('nan'))
             allocations.append(tuple(value.shape))
         return value
-    with patch('torch.empty', side_effect=poisoned):
+    with patch('torch.empty', side_effect=_poisoned):
         yield allocations
     if len(allocations) != len(roots):
         raise AssertionError(f'Expected {len(roots)} poisoned routed gradients, got {allocations}')
@@ -324,7 +324,8 @@ def _run(args):
                                 tuning_options=MegaMoeTuningOptions(**transport, scheduler=scheduler))
     with closing(fused_layer), (mega_kernel_profile() if streamk_case else nullcontext()) as trace:
         with _poison_routed_weight_gradients(args.poison_weight_gradients, routed_roots) as poisoned:
-            fused = _run_megamoe(fused_layer, x, ids, probs, dy, counts, routed_roots, shared, include_no_grad=swiglu_case)
+            fused = _run_megamoe(fused_layer, x, ids, probs, dy, counts, routed_roots, shared,
+                                 include_no_grad=swiglu_case)
 
     pairs = {}
     if not streamk_case:
@@ -591,7 +592,7 @@ def main():
     parser.add_argument("--lookahead", type=int)
     parser.add_argument("--output", type=Path, help="Optional path for the JSON result.")
     args = parser.parse_args()
-    if args.case != "pangu" and (args.cold_experts or args.poison_weight_gradients):
+    if args.case != "pangu" and any((args.cold_experts, args.poison_weight_gradients)):
         parser.error("cold/poison regression uses --case pangu")
     if args.case != "pangu" and any((args.apply_probs_before_fc2, args.recompute_permute,
                                      args.recompute_activation, args.recompute_shared_full)):

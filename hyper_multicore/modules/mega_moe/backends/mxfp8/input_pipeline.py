@@ -1,4 +1,17 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Join input replay with backward at dW1 without serializing earlier Cube work."""
 from collections import Counter
 from copy import copy
@@ -9,6 +22,8 @@ from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, SPLIT_QUEUE_LAYOUT
 from ...transport import validate_transport_owners
+from ...spec import MegaMoeSpec
+from .graph import MXFP8Runtime
 from .recompute import build_input_recompute_runtime
 
 
@@ -20,7 +35,7 @@ def _ranges(graph):
     return result
 
 
-def fuse_input_replay(backward, spec):
+def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Reuse existing tasks, one launch handshake, and explicit dy-read/dX joins.
 
     Input replay uses the Combine destination as a source. Each source/expert
@@ -48,12 +63,12 @@ def fuse_input_replay(backward, spec):
         node = copy(op)
         node.name = names[op.name]
         node.predecessors, node.successors = [], []
-        def remap(operand):
+        def _remap(operand):
             mapped = copy(operand)
             mapped.param_position = ports[operand.param_position]
             mapped.name = 'input_replay_' + operand.name
             return mapped
-        node.inputs, node.outputs = list(map(remap, op.inputs)), list(map(remap, op.outputs))
+        node.inputs, node.outputs = list(map(_remap, op.inputs)), list(map(_remap, op.outputs))
         node.param_positions = [operand.param_position for operand in (*node.inputs, *node.outputs)]
         graph.add_op(node)
     graph.add_edge('quant_dy', 'restore_input_dispatch')

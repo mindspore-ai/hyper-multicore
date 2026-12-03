@@ -350,8 +350,6 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
 @pytest.mark.parametrize('mode', ['push', 'pull'])
 def test_selective_pipeline_prepares_next_expert_without_changing_work(lookahead, mode):
     """Replay must preserve transport/credits and feed the next expert's Cube work."""
-    from hyper_multicore import MegaMoeRecomputeOptions
-
     spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 8, None, 0, 32,
                        precision='mxfp8', dispatch_mode=mode, architecture=3510,
                        transport_engine='udma', ready_depth=lookahead,
@@ -369,12 +367,11 @@ def test_selective_pipeline_prepares_next_expert_without_changing_work(lookahead
     stages = candidate['schedule']['stages']
     queue = next(q['tasks'] for q in candidate['queues'] if q['kind'] == 'aiv' and q['worker'] == 0)
 
-    def positions(role, expert):
+    def _positions(role, expert):
         start, total = stages[role]
         width = total // spec.local_experts
         return [i for i, task in enumerate(queue) if start + expert * width <= task < start + (expert + 1) * width]
 
     for expert in range(spec.local_experts - 1):
-        prepared = positions('quant_input', expert + 1) + positions('restore_activation', expert + 1)
-        assert prepared and max(prepared) < min(positions('activation_grad', expert))
-
+        prepared = _positions('quant_input', expert + 1) + _positions('restore_activation', expert + 1)
+        assert prepared and max(prepared) < min(_positions('activation_grad', expert))
