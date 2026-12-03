@@ -18,7 +18,7 @@ from __future__ import annotations
 
 __all__ = ["MegaMoeExperts"]
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -218,6 +218,8 @@ class MegaMoeExperts(MulticoreModule):
             precision, activation, numerics_options, tuning_options,
         )
         compute_split = resolve_compute_split(tuning, scheduler, precision)
+        if tuning.fuse_backward_epilogue and (precision != "mxfp8" or compute_split is not None):
+            raise ValueError("Fused backward epilogue requires non-wave MXFP8")
         if compute_split is not None and shared_intermediate_size is not None:
             raise ValueError('token_wave requires routed-only execution')
         if shared_intermediate_size is not None:
@@ -269,6 +271,7 @@ class MegaMoeExperts(MulticoreModule):
             "dispatch_split": tuning.dispatch_split,
             "combine_split": tuning.combine_split,
             "compute_split": compute_split,
+            "fuse_backward_epilogue": tuning.fuse_backward_epilogue,
             "precision": precision,
             **placement_options,
             "transport_engine": requested_transport(),
@@ -542,6 +545,7 @@ class MegaMoeExperts(MulticoreModule):
         expert_weights: tuple[torch.Tensor, torch.Tensor],
         tokens_per_expert: torch.Tensor | None = None,
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+        weight_grad_buffers: Callable | None = None,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -556,18 +560,25 @@ class MegaMoeExperts(MulticoreModule):
                 scales for forward, and packed row data and scales for backward.
             tokens_per_expert: Trusted exact global-expert histogram; skips histogram recomputation.
             shared_expert_weights: Current local Dense MXFP8 root weights in EOI order.
+            weight_grad_buffers: Optional backward callback returning FP32 destination tensors,
+                a bitmask of destinations to accumulate into, and a completion callback.
+                FP32 partial dW writes directly into the destinations and requires a zero bitmask.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
+        if weight_grad_buffers is not None and not self._resource_group.specification["fuse_backward_epilogue"]:
+            raise ValueError("Weight gradient destinations require the fused MXFP8 backward epilogue")
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights) as (
                                           hidden_flat, resources, route):
             shared = {} if route.shared_weights is None else {"shared_weights": route.shared_weights}
             if route.shared_tilings is not None:
                 shared["shared_tilings"] = route.shared_tilings
+            if weight_grad_buffers is not None:
+                shared["weight_grad_buffers"] = weight_grad_buffers
             return self._backend.forward(
                 self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route, **shared,
             )

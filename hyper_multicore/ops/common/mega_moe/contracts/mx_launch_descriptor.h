@@ -6,14 +6,14 @@
 namespace MulticoreMx {
 constexpr uint32_t MX_LAUNCH_MAGIC = 0x4D584C47;
 constexpr uint32_t MX_LAUNCH_VERSION = 1;
-constexpr uint32_t MX_BUFFER_LIMIT = 64;
+constexpr uint32_t MX_BUFFER_LIMIT = 72;
 struct MxLaunchDescriptor {
   int64_t rank, ep, experts, hidden, local_tokens, cube_count;
   uint64_t runtime_bytes, event_bytes;
   uint32_t magic, version, buffer_count, wave_buffer;
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
 };
-static_assert(sizeof(MxLaunchDescriptor) == 592, "MX launch descriptor size mismatch");
+static_assert(sizeof(MxLaunchDescriptor) == 656, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 #ifdef __NPU_ARCH__
 __aicore__ inline

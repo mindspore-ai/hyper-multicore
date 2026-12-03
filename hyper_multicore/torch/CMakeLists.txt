@@ -97,6 +97,7 @@ target_compile_definitions(hyper_multicore_torch PRIVATE
     CURRENT_VERSION=${TORCH_OP_PLUGIN_VERSION})
 target_include_directories(hyper_multicore_torch PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ops
     ${Python3_INCLUDE_DIRS}
     ${TORCH_INCLUDE_ROOT}
     ${TORCH_INCLUDE_ROOT}/torch/csrc/api/include

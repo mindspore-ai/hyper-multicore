@@ -102,11 +102,16 @@ def prepare_shared_forward_buffers(hidden, width, scratch_bytes, *, bounded=Fals
     return {'x': source, **dict(zip(names, buffers))}
 
 
-def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2):
+def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2, destinations=()):
     rows, h = dy.shape
     device = dy.device
     group, x_col, x_scale, a_col, a_scale, gate_up = saved
-    if rows:
+    if destinations:
+        dw1, dw2 = destinations[0].view(2 * width, h), destinations[1].view(h, width)
+        if not rows:
+            dw1.zero_()
+            dw2.zero_()
+    elif rows:
         dw1 = torch.empty((2 * width, h), dtype=dtype, device=device)
         dw2 = torch.empty((h, width), dtype=dtype, device=device)
     else:
@@ -321,7 +326,8 @@ class MXFP8Execution:
     def backward(self, gradient: torch.Tensor, saved: tuple[torch.Tensor, ...], metadata: _ExecutionMetadata,
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
                  shared_weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight] | None = None,
-                 *, shared_forward_weight1: MXFP8PhysicalWeight | None = None
+                 *, shared_forward_weight1: MXFP8PhysicalWeight | None = None,
+                 weight_grad_destinations: tuple[torch.Tensor, ...] = (), accumulate_mask: int = 0
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                             tuple[torch.Tensor, torch.Tensor] | None]:
         """Run the backward graph on the saved route and current weights."""
@@ -370,10 +376,16 @@ class MXFP8Execution:
             da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
             dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
-            # TN tasks overwrite every output tile (non-atomic Blaze policy).
-            # Empty experts are explicitly zeroed by ExecuteMxGmm on device.
-            dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
-            dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
+            direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
+            # TN tasks overwrite every output tile, including empty experts.
+            if direct:
+                if accumulate_mask:
+                    raise ValueError("FP32 gradient destinations require overwrite mode")
+                dw1 = direct[0].view(weight1.logical_shape)
+                dw2 = direct[1].view(weight2.logical_shape)
+            else:
+                dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
+                dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
             if spec.apply_probs_before_fc2:
                 if metadata.source_rows:
@@ -396,6 +408,7 @@ class MXFP8Execution:
             if shared_weights is not None:
                 shared = _shared_backward_buffers(
                     dy, spec.shared_intermediate_size, partial_dtype, shared_saved, *shared_weights,
+                    destinations=direct[2:],
                 )
                 if spec.recompute.shared_activation:
                     shared['activation_col'], shared['activation_col_scale'] = _column_buffers(
@@ -405,18 +418,29 @@ class MXFP8Execution:
                     shared['bmm_scratch'] = torch.empty(plan.backward.host.shared_scratch_bytes,
                                                        dtype=torch.uint8, device=device)
                 buffers.extend(shared[name] for name in plan.backward.host.shared_buffer_names)
+            if spec.fuse_backward_epilogue:
+                grad_hidden = torch.empty_like(dy)
+                buffers.extend((mapping, grad_hidden))
+                if partial_dtype == torch.bfloat16:
+                    absent = dy.new_empty(0)
+                    targets = weight_grad_destinations or ((absent,) * (4 if shared is not None else 2))
+                    mask = (torch.tensor(accumulate_mask, dtype=torch.int32, device=device)
+                            if weight_grad_destinations else absent)
+                    buffers.extend((mask, *targets))
             events = workspace.prepare_event_counters(forward=False)
             self._launch(buffers, plan.backward, events, plan, direction="backward")
-            grad_hidden = multicore_ops.moe_token_permute_grad(
-                workspace.routed_buffer[:metadata.source_rows], mapping,
-                gradient.numel() // spec.hidden_size, spec.top_k,
-            )
+            if not spec.fuse_backward_epilogue:
+                grad_hidden = multicore_ops.moe_token_permute_grad(
+                    workspace.routed_buffer[:metadata.source_rows], mapping,
+                    gradient.numel() // spec.hidden_size, spec.top_k,
+                )
             if spec.apply_probs_before_fc2:
                 returned = workspace.probabilities(spec).slice(metadata.source_rows, gradient=True)
                 grad_probs = returned.index_select(0, mapping.long()).reshape_as(probs)
             shared_grads = None
             if shared is not None:
-                grad_hidden = grad_hidden + shared['dx']
+                if not spec.fuse_backward_epilogue:
+                    grad_hidden = grad_hidden + shared['dx']
                 shared_grads = shared['dw1'], shared['dw2']
             return (grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype),
                     dw1, dw2, shared_grads)

@@ -1,0 +1,70 @@
+diff --git a/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h b/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
+index 91a634b..4f7a0f6 100644
+--- a/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
++++ b/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
+@@ -31,7 +31,7 @@ public:
+ 
+     __aicore__ inline void Init(
+         GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs, GM_ADDR unpermuted_tokens,
+-        const MoeTokenPermuteGradTilingData* __restrict tiling_data);
++        const MoeTokenPermuteGradTilingData* __restrict tiling_data, int64_t logical_block_idx);
+     __aicore__ inline void Process();
+ 
+ protected:
+@@ -77,7 +77,7 @@ protected:
+ template <typename T1, typename T2, typename T3, bool PROBS>
+ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
+     GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs, GM_ADDR unpermuted_tokens,
+-    const MoeTokenPermuteGradTilingData* __restrict tiling_data)
++    const MoeTokenPermuteGradTilingData* __restrict tiling_data, int64_t logical_block_idx)
+ {
+     ASSERT(GetBlockNum() != 0 && "block dim can not be zero!");
+     // row_input
+@@ -96,7 +96,7 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
+     this->tokens_splited_remain = tiling_data->tokens_splited_remain;
+ 
+     // 处理token_by_core尾块
+-    if (this->tokens_core_remain > 0 && GetBlockIdx() < this->tokens_core_remain) {
++    if (this->tokens_core_remain > 0 && logical_block_idx < this->tokens_core_remain) {
+         this->tokens_core_length += 1;
+         this->tokens_splited_remain += 1;
+     }
+@@ -108,14 +108,14 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
+ 
+     int64_t block_offset;
+     if (this->tokens_core_remain > 0) {
+-        if (GetBlockIdx() < this->tokens_core_remain) {
+-            block_offset = block_length * GetBlockIdx();
++        if (logical_block_idx < this->tokens_core_remain) {
++            block_offset = block_length * logical_block_idx;
+         } else {
+             block_offset = (block_length + this->top_k) * this->tokens_core_remain +
+-                           block_length * (GetBlockIdx() - this->tokens_core_remain);
++                           block_length * (logical_block_idx - this->tokens_core_remain);
+         }
+     } else {
+-        block_offset = block_length * GetBlockIdx();
++        block_offset = block_length * logical_block_idx;
+     }
+ 
+     this->tokensGM.SetGlobalBuffer((__gm__ T1*)permuted_tokens);
+@@ -123,15 +123,15 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
+ 
+     int64_t out_block_offset;
+     if (this->tokens_core_remain > 0) {
+-        if (GetBlockIdx() < this->tokens_core_remain) {
+-            out_block_offset = this->tokens_core_length * GetBlockIdx() * hidden_size;
++        if (logical_block_idx < this->tokens_core_remain) {
++            out_block_offset = this->tokens_core_length * logical_block_idx * hidden_size;
+         } else {
+             out_block_offset = (this->tokens_core_length + 1) * this->tokens_core_remain +
+-                               this->tokens_core_length * (GetBlockIdx() - this->tokens_core_remain);
++                               this->tokens_core_length * (logical_block_idx - this->tokens_core_remain);
+             out_block_offset *= this->hidden_size;
+         }
+     } else {
+-        out_block_offset = this->tokens_core_length * GetBlockIdx() * hidden_size;
++        out_block_offset = this->tokens_core_length * logical_block_idx * hidden_size;
+     }
+ 
+     this->outGM.SetGlobalBuffer(

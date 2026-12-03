@@ -159,6 +159,11 @@
                 "architectures": [
                   "arch22"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/moe_token_permute_grad_logical_worker.patch",
+                "sha256": "5eb72eaaa2af1dd90d0424bf75d8d2923e1675bfc9479004b39ed20c2a8701f7",
+                "purpose": "take the logical vector worker index when restoring token gradients inside a megakernel"
               }
             ],
             "upgrade_policy": "a version change must rebase the adapter and pass the full multicore kernel matrix"

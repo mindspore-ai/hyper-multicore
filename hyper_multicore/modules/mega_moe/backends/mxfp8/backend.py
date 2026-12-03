@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -220,6 +221,7 @@ def forward(
     resources: Resources, route: PreparedTopKRoute, *,
     shared_weights: MXFP8SharedForwardWeights | None = None,
     shared_tilings: SharedMatmulTilings | None = None,
+    weight_grad_buffers: Callable | None = None,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
@@ -228,6 +230,9 @@ def forward(
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
                                shared_tilings=shared_tilings)
     args = (hidden_states, *weights, route, topk_weights, shapes, execution)
-    if shared_weights is None:
-        return execute_mxfp8_experts(*args)
-    return execute_mxfp8_experts(*args, shared_weights=shared_weights)
+    extras = {}
+    if shared_weights is not None:
+        extras["shared_weights"] = shared_weights
+    if weight_grad_buffers is not None:
+        extras["weight_grad_buffers"] = weight_grad_buffers
+    return execute_mxfp8_experts(*args, **extras)

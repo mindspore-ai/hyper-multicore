@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
+from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
 from .token_wave import token_wave_profile_records
 
 _SCOPE = ContextVar('mx_profile_scope', default=None)
@@ -53,7 +54,7 @@ class MxProfileOwnerContext:
 
 def resolve_mx_profile_owner(operator: Any, task: Any, context: MxProfileOwnerContext) -> int | None:
     """Map the profiled native task to its global expert."""
-    if operator.name.startswith("shared_"):
+    if operator.name.startswith(("shared_", "backward_")):
         return None
     spec = context.spec
     base = spec.rank_id * spec.local_experts
@@ -78,10 +79,10 @@ def resolve_mx_profile_owner(operator: Any, task: Any, context: MxProfileOwnerCo
 
 def mx_profile_bindings(buffers: Sequence[Any], runtime: Any, events: Any) -> list[Any]:
     """Expand the logical operand list for the profiler."""
-    if not 1 <= len(buffers) <= 64:
-        raise ValueError('MX profiling requires 1..64 business buffers.')
+    if not 1 <= len(buffers) <= MAX_GRAPH_BUFFERS:
+        raise ValueError(f'MX profiling requires 1..{MAX_GRAPH_BUFFERS} business buffers.')
     # This is the expanded device input_list, not the compact Torch TensorList ABI.
-    return list(buffers) + [None] * (64 - len(buffers)) + [runtime, events, None, None]
+    return list(buffers) + [None] * (MAX_GRAPH_BUFFERS - len(buffers)) + [runtime, events, None, None]
 
 
 def mx_profile_capture_enabled() -> bool:
@@ -104,7 +105,7 @@ def token_wave_track(core_type: int, block_id: int) -> tuple[str, int]:
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     """Create the profiler binding for this native graph."""
     return prepare_mega_kernel_diagnostics(
-        host.graph, host.config, kernel_name=host.native_operator, parameter_count=68, device=device,
+        host.graph, host.config, kernel_name=host.native_operator, parameter_count=RUNTIME_INPUT_COUNT, device=device,
         rank=spec.rank_id, owner_label='Expert', owner_resolver=resolve_mx_profile_owner,
         owner_context=MxProfileOwnerContext(spec), execution_mode='event_driven',
         vector_worker_stride=1,

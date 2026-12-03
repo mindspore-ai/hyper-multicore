@@ -20,10 +20,12 @@ from itertools import product
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeRecomputeOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay, _ranges
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
@@ -31,6 +33,15 @@ from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocati
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
+
+
+def _dependencies_ready(cfg, task, counts):
+    events = [task.dependent_event]
+    if task.task_type == TaskType.TASK_MX_RESTORE_DX:
+        events.append(task.extra_value_0)
+    if task.task_type == TaskType.TASK_MX_WRITE_WEIGHT_GRAD:
+        events.extend(range(task.extra_value_0 + 1, task.extra_value_0 + task.extra_value_1))
+    return all(event == EVENT_INVALID_ID or counts[event] >= cfg.all_event_num_triggers[event] for event in events)
 
 
 def _drain(cfg):
@@ -54,8 +65,7 @@ def _drain(cfg):
                 for tid in pending[:window]:
                     if tid is None:
                         continue
-                    event = cfg.all_tasks[tid].dependent_event
-                    if event == EVENT_INVALID_ID or counts[event] >= cfg.all_event_num_triggers[event]:
+                    if _dependencies_ready(cfg, cfg.all_tasks[tid], counts):
                         selected = tid
                         break
                 if selected is None:
@@ -139,6 +149,39 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
                        and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
             if restore:
                 assert gradients and max(gradients) < min(restore)
+    _drain(cfg)
+
+
+@pytest.mark.parametrize("shared,fp32", product((False, True), repeat=2))
+def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32):
+    """Preserve replay reads, Combine writes, and the local token-gradient read."""
+    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared)
+    layer = MegaMoeExperts(
+        hidden_size=512, intermediate_size=128, num_experts=32, top_k=2, precision="mxfp8",
+        shared_intermediate_size=128 if shared else None, recompute_options=recompute,
+        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull", fuse_backward_epilogue=True),
+    )
+    layer.close()
+    spec = MegaMoeSpec(128, 512, 128, 32, 2, None, 2048, 8, None, 7, 32,
+                       precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=1,
+                       apply_probs_before_fc2=True, shared_intermediate_size=128 if shared else None,
+                       shared_stage_endpoints=("down", "dx") if shared else (None, None),
+                       partial_weight_grad_dtype="float32" if fp32 else None,
+                       recompute=recompute, fuse_backward_epilogue=True)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True) if shared else None
+    main_graph = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(main_graph, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
+    assert merged.buffer_count == main_graph.buffer_count
+    assert serialize_runtime_config(cfg)
+    combine = cfg.all_tasks[ranges["combine"].start]
+    replay = cfg.all_tasks[ranges["restore_input_dispatch"].start]
+    assert replay.inputs[1].input_position == combine.outputs[0].input_position
+    for tid in ranges["backward_restore_dx"]:
+        task = cfg.all_tasks[tid]
+        assert task.inputs[0].input_position == combine.outputs[0].input_position
+        assert (task.extra_value_0 if shared else task.dependent_event) == combine.trigger_event
     _drain(cfg)
 
 

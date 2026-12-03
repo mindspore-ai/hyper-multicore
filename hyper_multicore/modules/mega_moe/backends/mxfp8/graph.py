@@ -32,6 +32,7 @@ from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
+from .backward_epilogue import append_epilogue_tasks, describe_epilogue
 from .probability import probability_positions, declare_mx_probability_transport
 from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
@@ -167,6 +168,7 @@ def build_mxfp8_runtime(
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     wave_rows = spec.compute_split
+    epilogue = spec.fuse_backward_epilogue and not forward
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
@@ -258,6 +260,10 @@ def build_mxfp8_runtime(
     weight_stages = tuple(op.name for op in routed_ops if op.op_type == OpType.GMM and op.name not in combine_path)
     cube_path = tuple(stage for stage in combine_path if graph.get_op(stage).op_type == OpType.GMM)
     task_count = sum(op.task_num for op in ops)
+    if epilogue:
+        task_count += cubes
+        if spec.partial_weight_grad_dtype != "float32":
+            task_count += 2 * cubes * (4 if has_shared_expert else 2)
     event_capacity, shared_event_start = expert_event_layout(
         spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size,
     )
@@ -287,20 +293,33 @@ def build_mxfp8_runtime(
     shared_tasks = range(0)
     shared_candidates: set[int] = set()
     terminate_values = values
+    shared_events = {}
     if shared_ops:
         # Combine consumes these per-expert events in all cases. The shared
         # join also consumes them when the main queue can skip its head.
         output_event_base = event_bases[predecessors['combine']]
         routed_events = range(output_event_base + 1, output_event_base + spec.local_experts + 1)
-        shared_tasks, vector_count, shared_candidates = fill_shared_expert(
+        shared_tasks, vector_count, shared_candidates, shared_events = fill_shared_expert(
             cfg, values, shared_ops, routed_events, shared_event_start,
             head_only=head_only, candidate_ops=shared_candidate_ops,
         )
         terminate_values = replace(values, pre_task_num=shared_tasks.stop, pre_vector_task_num=vector_count)
+    vector_epilogue = ()
+    buffer_count = len(specs) + len(shared_buffers)
+    if epilogue:
+        shared_slots = {name: len(specs) + i for i, name in enumerate(shared_buffers)}
+        vector_epilogue, buffer_count, epilogue_ops = append_epilogue_tasks(
+            cfg, terminate_values, buffer_count, event_bases, shared_events, shared_slots, spec,
+        )
+        terminate_values = replace(terminate_values, pre_task_num=vector_epilogue.stop)
     add_terminate(cfg, terminate_values, combine.task_num)
     middle_vectors = sum(op.task_num for op in routed_ops
                          if op.op_type in (OpType.QUANTIZE, OpType.SWIGLU_QUANT, OpType.SWIGLU_GRAD_QUANT))
     revise_task_queue(cfg, values, graph.get_op('dispatch').task_num, middle_vectors, combine.task_num)
+    if vector_epilogue:
+        start = cfg.task_index_num[1]
+        cfg.vector_task_indices[start:start + len(vector_epilogue)] = list(vector_epilogue)
+        cfg.task_index_num[1] += len(vector_epilogue)
     add_dynamic_data(cfg, values, glist)
     cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
@@ -310,7 +329,7 @@ def build_mxfp8_runtime(
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
     cfg = configure_expert_queues(cfg, graph, queue_spec, forward=forward, cube_path=cube_path,
                                   deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
-                                  shared_candidates=shared_candidates)
+                                  shared_candidates=shared_candidates, vector_epilogue=vector_epilogue)
     wave_descriptor = b""
     if wave_rows is not None:
         # Each vector worker drains its paired Cube's FIX ring before completing.
@@ -322,10 +341,12 @@ def build_mxfp8_runtime(
         cfg.schedule_info.update(policy=spec.schedule_policy, compute_split=wave_rows,
                                  wave_descriptor_sha256=sha256(wave_descriptor).hexdigest(),
                                  template_stages=cfg.schedule_info.pop('stages'))
+    if epilogue:
+        describe_epilogue(graph, epilogue_ops)
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     qp_count = 2 if spec.udma_dual_qp else 1
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
-                        serialize_mx_quant_descriptors(quants), len(specs) + len(shared_buffers),
+                        serialize_mx_quant_descriptors(quants), buffer_count,
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
                         wave_descriptor=wave_descriptor)
