@@ -17,10 +17,10 @@ from collections import Counter
 from copy import copy
 from dataclasses import replace
 
-from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType
+from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
-from hyper_multicore.scheduler.worker_queues import install_worker_queues, SPLIT_QUEUE_LAYOUT
+from hyper_multicore.scheduler.worker_queues import install_worker_queues, worker_queue_bounds
 from ...transport import validate_transport_owners
 from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime
@@ -36,17 +36,15 @@ def _ranges(graph):
 
 
 def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Reuse existing tasks, one launch handshake, and explicit dy-read/dX joins.
+    """Fuse input replay with independent weight and Combine readiness.
 
-    Input replay uses the Combine destination as a source. Each source/expert
-    region has exactly one reader: its owning expert rank. That expert must
-    finish replay quantization before returning dX into the same region.
-    The BF16 dy receive buffer is reused only after its dual-axis quantization.
-    dA and dX remain independent of replay. Preserve the routed-dX join that
-    defers weight gradients until the Combine producers have completed.
+    The complete GET releases the aliased source for Combine. Input quantization
+    reads the local copy and independently prepares dW1. Reuse the BF16 dY receive
+    buffer after QuantDy has consumed it.
     """
     replay = build_input_recompute_runtime(spec)
     old, restore = backward.config, replay.config
+    overlap = spec.prioritize_routed
     source_port, dispatch_port = 13, 0  # Existing routed/Combine destination and dY receive ports.
     ports = {0: dispatch_port, 1: 1, 2: source_port, 3: 3, 4: 4,
              6: 19, 18: 17, 19: 30, 26: 32}
@@ -74,8 +72,9 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     graph.add_edge('quant_dy', 'restore_input_dispatch')
     graph.add_edge('restore_input_dispatch', 'restore_input_quant')
     graph.add_edge('restore_input_quant', 'dw1')
-    graph.add_edge('restore_input_quant', 'combine')
-    graph.add_edge('restore_input_quant', 'routed_dx_done')
+    graph.add_edge('restore_input_dispatch' if overlap else 'restore_input_quant', 'combine')
+    if not overlap:
+        graph.add_edge('restore_input_quant', 'routed_dx_done')
     ranges = _ranges(graph)
     back_ranges, input_ranges = _ranges(backward.graph), _ranges(replay.graph)
     main_ids = {before: after for name, ids in back_ranges.items() for before, after in zip(ids, ranges[name])}
@@ -88,6 +87,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     cfg.task_num = end
     cfg.dynamic_data = old.dynamic_data
     cfg.all_event_num_triggers[:] = old.all_event_num_triggers[:]
+    cfg.all_events[:] = old.all_events[:]
     cfg.atomic_add_values[:] = old.atomic_add_values[:]
     for before, after in main_ids.items():
         cfg.all_tasks[after] = old.all_tasks[before]
@@ -100,12 +100,28 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     for expert in range(spec.num_experts):
         cfg.all_event_num_triggers[dispatch_base + expert] = restore.all_event_num_triggers[expert + 1]
     dx = back_ranges['dx']
-    joins = [old.all_tasks[dx.start + expert * spec.num_cube_cores].trigger_event
-             for expert in range(spec.local_experts)]
-    for event in joins:
-        # Combine may overwrite the replay source after both dX and the input
-        # quantization readers finish. The existing all-dX join also gates dW1.
-        cfg.all_event_num_triggers[event] += 2 * spec.num_cube_cores
+    dx_events = [old.all_tasks[dx.start + expert * spec.num_cube_cores].trigger_event
+                 for expert in range(spec.local_experts)]
+    quant_events = dx_events
+    if overlap:
+        quant_base = dispatch_base + spec.num_experts
+        quant_events = range(quant_base, quant_base + spec.local_experts)
+        for expert, quant_event in enumerate(quant_events):
+            cfg.all_event_num_triggers[quant_event] = 2 * spec.num_cube_cores
+            start = ranges['dw1'].start + expert * spec.num_cube_cores
+            grad_ready = cfg.all_tasks[start].dependent_event
+            ready = event_pair(cfg, quant_event, grad_ready, quant_event)
+            for tid in range(start, start + spec.num_cube_cores):
+                cfg.all_tasks[tid].dependent_event = ready
+        get_base = dispatch_base + spec.rank_id * spec.local_experts
+        combine_events = {event: event_pair(cfg, event, event, get_base + expert)
+                          for expert, event in enumerate(dx_events)}
+        for tid in ranges['combine']:
+            task = cfg.all_tasks[tid]
+            task.dependent_event = combine_events[task.dependent_event]
+    else:
+        for event in dx_events:
+            cfg.all_event_num_triggers[event] += 2 * spec.num_cube_cores
     quant_offset = len(backward.quant_descriptors) // 64
     dy_ready = [old.all_tasks[back_ranges['quant_dy'].start + expert * 2 * spec.num_cube_cores].trigger_event
                 for expert in range(spec.local_experts)]
@@ -114,9 +130,9 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
         task = TaskDescC.from_buffer_copy(bytes(restore.all_tasks[before]))
         for descriptor in (*task.inputs[:task.num_inputs], *task.outputs[:task.num_outputs]):
             descriptor.input_position = ports[descriptor.input_position]
-        if task.task_type == 143:
+        if task.task_type == TaskType.TASK_MX_QUANT:
             task.dependent_event = dispatch_base + task.dependent_event - 1
-            task.trigger_event = joins[task.task_index // (2 * spec.num_cube_cores)]
+            task.trigger_event = quant_events[task.task_index // (2 * spec.num_cube_cores)]
             task.extra_value_0 += quant_offset
         else:
             # All BF16 dy readers of this local expert must finish before reuse.
@@ -124,18 +140,20 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
             task.trigger_event = dispatch_base + task.trigger_event - 1
         cfg.all_tasks[after] = task
 
-    cubes, vectors, candidates = [], [], set()
+    cubes, vectors = [], []
+    candidates, shared_candidates = set(), set()
     input_by_index = {cfg.all_tasks[tid].task_index: tid for tid in ranges['restore_input_dispatch']}
     for worker, queue in enumerate(old.worker_queues):
         indices = old.cube_task_indices if worker < spec.num_cube_cores else old.vector_task_indices
         before = list(indices[queue.begin:queue.end:queue.stride])
         tasks = []
+        replay_quant = []
         grad_left = Counter(old.all_tasks[tid].task_index // (2 * spec.num_cube_cores)
                             for tid in before if tid in back_ranges['swiglu_grad_quant'])
-        # Submit every dy GET before any replay GET on the same FIFO owner.
-        # Otherwise replay could wait for QuantDy while blocking its missing dy.
         input_transfers = [input_by_index[old.all_tasks[tid].task_index] for tid in before
                            if old.all_tasks[tid].task_type == TaskType.TASK_SHMEM_GET_MEM]
+        # Submit dY GETs first to unblock QuantDy, then replay GETs to feed
+        # dW1 before returning dX on the same transport owner.
         replay_enqueued = False
         for tid in before:
             current = old.all_tasks[tid]
@@ -151,12 +169,21 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
                     # dX can occupy Cube while X columns are restored on Vector.
                     lane = (worker - spec.num_cube_cores) // 2
                     start = ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + lane
-                    tasks.extend((start, start + spec.num_cube_cores))
+                    quant_tasks = (start, start + spec.num_cube_cores)
+                    if overlap:
+                        # Input columns feed dW1. Keep the AIV0 main window
+                        # available for dY and SwiGLU gradient quantization.
+                        replay_quant.extend(quant_tasks)
+                    else:
+                        tasks.extend(quant_tasks)
         if not replay_enqueued:
             tasks.extend(input_transfers)
+        split, fifo_begin = worker_queue_bounds(old, worker)
+        candidates.update(main_ids[tid] for tid in indices[split:fifo_begin])
+        shared_candidates.update(main_ids[tid] for tid in indices[fifo_begin:queue.end])
+        tasks.extend(replay_quant)
+        candidates.update(replay_quant)
         (cubes if worker < spec.num_cube_cores else vectors).append(tasks)
-        if old.queue_layout == SPLIT_QUEUE_LAYOUT:
-            candidates.update(main_ids[tid] for tid in indices[old.worker_queue_splits[worker]:queue.end])
     for kind, queues in enumerate((cubes, vectors)):
         flat = [tid for queue in queues for tid in queue]
         target = cfg.cube_task_indices if kind == 0 else cfg.vector_task_indices
@@ -166,7 +193,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     cfg = install_worker_queues(cfg, cubes, vectors,
         cube_ready_depth=old.worker_queues[0].ready_depth,
         vector_ready_depths=[queue.ready_depth for queue in old.worker_queues[spec.num_cube_cores:]],
-        candidate_tasks=candidates)
+        candidate_tasks=candidates, candidate_depths=old.worker_candidate_depths, fifo_candidates=shared_candidates)
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
     return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count,
                    quant_descriptors=backward.quant_descriptors + replay.quant_descriptors)

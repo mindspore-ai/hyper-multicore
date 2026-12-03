@@ -553,6 +553,7 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
 | `prioritize_shared` | `None`（默认），或从 `"forward"` / `"backward"` 到阶段名的映射 | 使用默认值或空映射。 | 启用 MXFP8 共享专家时，可按[共享专家阶段](#共享专家调度)配置各方向的优先调度终点。 |
+| `prioritize_routed` | `True`（默认）、`False` | 使用 `True`。 | [反向路由优化](#反向路由调度)在 MXFP8 Pull 输入重算且窗口为 `8` 时生效。配置 `False` 可关闭。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
 窗口按单个 worker 队列中的任务槽计数，参与执行的 AIV 核数由设备规格和任务放置决定。
@@ -625,7 +626,7 @@ A5 的 `builder_order`、`two_expert_pipeline` 和数学窗口适用于 MTE 与 
 
 MXFP8 路由反向在相应 `dX` 写回后发起 Combine。`dW2`、`dW1` 按整专家归约并纳入反向完成条件。
 `builder_order` 逐阶段遍历本 rank 的专家，`two_expert_pipeline` 交错下一专家的 `dA` 和上一专家的 `dX`。
-这两种策略都在本 rank 的全部专家完成 `dX` 后启动权重梯度，各专家的 Combine 仍可独立启动。
+逐专家调度默认将权重梯度排在本 rank 的路由 `dX` 之后。开启 `prioritize_routed` 后，Cube 在主窗口内没有就绪任务时可选择输入就绪的权重梯度。
 `token_wave` 在设备就绪窗口里优先选择 `dA`、`dX` Wave，也可以在行块等待期间执行已就绪的权重梯度。
 
 在 `ascend950` 上，MegaMoE 的 Push 和 Pull 使用相同的默认依赖轮询间隔，Cube 为 10 微秒、Vector 为
@@ -635,14 +636,15 @@ MXFP8 路由反向在相应 `dX` 写回后发起 Combine。`dW2`、`dW1` 按整�
 
 在 `ascend950` 上，给启用 `shared_intermediate_size` 的 MXFP8 `MegaMoeExperts` 实例
 传入 `prioritize_shared`，即可分别指定前向和反向最后一个允许提前调度的共享专家阶段。
-相应方向从入口到指定阶段（含该阶段）的任务进入共享候选队列。配置在构造时读取，各 EP rank 应使用一致的配置。
+相应方向从入口到指定阶段（含该阶段）的任务可参与提前调度。配置在构造时读取，各 EP rank 应使用一致的配置。
 
 - 省略某个方向，该方向的所有阶段使用尾部调度。省略整个字段、传入 `None` 或空映射时，两个方向
   都使用尾部调度。默认窗口及显式窗口 `0/1` 下，尾部阶段排在本核路由任务及前序共享任务之后，
   并等待共享数据依赖。首个采用尾部调度的共享 Cube 阶段还要等待本 rank 全部路由 Cube 任务完成。
-- worker 在主队列的检查范围内找不到就绪任务时，才检查下一个共享候选。候选任务依然等待各自的数据依赖。
+- worker 依次检查主窗口、候选窗口和共享候选队首。候选任务依然等待各自的数据依赖。
 - 窗口 `8` 使用逐专家事件汇合。首个采用尾部调度的阶段同时等待共享数据依赖和本 rank 的路由
-  计算完成（前向 `down`，反向 `dx`）。AIV1 独立推进 Combine。
+  完成事件。前向等待 `down`，反向默认等待 `dx`。开启 `prioritize_routed` 后，反向还要等待路由
+  `dw1`、`dw2`。AIV1 独立推进 Combine。
 
 阶段名沿用 MegaMoE 内部命名。表中顺序用于确定各方向的候选前缀。
 
@@ -688,15 +690,46 @@ Stream-K 时，这一组仍先执行权重梯度。
 检查范围内的就绪任务为准。窄窗口下，即使后面的路由任务已经就绪，worker 也可能先选中共享候选。
 **窗口只检查队首时，建议省略 `prioritize_shared`，尤其是需要保证路由任务及时为 Combine 供数的场景。**
 
+同时启用 `prioritize_routed` 时，候选窗口可以包含为 AIV0 提前供数的共享 Cube 任务。两项配置可独立使用。
+哪些共享任务可参与仍由 `prioritize_shared` 的阶段前缀决定。
+
 共享任务一旦启动，会占用该计算核直至完成。此后就绪的路由任务仍需等待，即使使用较宽的窗口也会
 出现这种情况。Dispatch 和 Combine 由 AIV1 按 FIFO 推进，路由计算延后可能推迟依赖其输出的 Combine
 启动或收尾。窗口大小和候选阶段的收益取决于路由分布、共享计算耗时及通信进度。按实际负载比较整层耗时
 和末条有效远端 Combine 的完成时刻，再选择配置。
 
-两边都未就绪时，计算 worker 每隔约 10 微秒重查，可能错过更短的空档。主队列持续有就绪任务时，共享候选
+各段都未就绪时，计算 worker 每隔约 10 微秒重查，可能错过更短的空档。路由持续有就绪任务时，共享候选
 可能等到路由段结束。非空映射要求启用共享专家。方向键错误或阶段名不属于该方向时，
 构造 `MegaMoeExperts` 会报 `ValueError`。
-实际生成共享候选的配置要求使用支持 worker 队列布局 3 的 native 产物。
+实际生成共享候选的配置要求 native 产物支持相应的 worker 队列布局。两类候选同时存在时使用布局 5。
+
+### 反向路由调度
+
+在 `ascend950` 的 MXFP8 逐专家调度中，`prioritize_routed` 默认允许反向路由优化。
+实际生效需要同时使用 Pull 分发、输入重算（`permute=True`）和窗口 `8`，覆盖仅输入重算与双项重算。
+各 EP rank 使用相同配置。
+
+```python
+tuning = MegaMoeTuningOptions(
+    dispatch_mode="pull",
+    scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=8),
+)
+recompute = MegaMoeRecomputeOptions(permute=True)
+```
+
+其他组合按关闭路径编排。需要在符合生效条件的场景中关闭优化时，设置 `prioritize_routed=False`。
+关闭时，窗口仍用于主队列扫描，路由权重梯度等待本 rank 的路由 `dX` 完成。
+开启后，Cube 先检查主窗口内的 `dA/dX`，再用就绪的路由 `dW1/dW2` 填空。Pull 输入重算时，
+AIV0 还可以用输入恢复量化填空，Combine 等待路由 `dX` 和对应的恢复 GET 完成。路由候选阶段由内部编排决定。
+开启融合反向收尾时，BF16 partial 路由权重梯度在本 rank 的路由 Cube 汇合后回写。
+
+仅启用路由激活重算（`MegaMoeRecomputeOptions(activation=True, permute=False)`）时，路由优先可能增加整步耗时，
+因此该组合按关闭路径编排。
+
+`prioritize_shared` 可以同时设置，也可以省略。两项配置同时启用且主窗口无就绪任务时，已就绪的共享 Cube
+任务如果直接为候选范围内的共享 AIV0 任务供数，可以先于路由权重梯度执行。例如，共享 `dA` 可先产出
+SwiGLU 梯度量化所需的输入，再让路由 `dW1/dW2` 与 AIV0 量化重叠。其余共享 Cube 候选按队首推进。
+Pull 输入恢复量化在 AIV0 上优先于共享候选。
 
 ## 模型接入
 
@@ -753,7 +786,7 @@ recompute = MegaMoeRecomputeOptions(
 这些选项只用于 MXFP8；共享选项要求开启融合共享专家。整模块 checkpoint 仍由外层框架负责，
 不应为了打开选择性重算而同时重复开启相同范围的整模块重算。
 
-本分支使用 MX native ABI 10 和量化描述版本 3，必须配套重新构建 native payload；旧 ABI 会明确拒绝加载。
+本分支使用 MX native ABI 11 和量化描述版本 3，必须配套重新构建 native payload；旧 ABI 会明确拒绝加载。
 
 恢复 FC1 输入、路由和共享专家激活时，量化 task 只输出列轴数据与 scale，不分配或写回无消费者的行轴 HBM 缓冲。
 这保留 CANN 原有列轴数值及 UB 队列处理，尚未省去内部行轴量化计算。共享整 MLP 的 FC1 重放仍需行轴输入。

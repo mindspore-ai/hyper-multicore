@@ -34,7 +34,7 @@ from hyper_multicore.modules.mega_moe.schedule import (
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources as bf16
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import EVENT_PAIR_FLAG, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
@@ -159,6 +159,38 @@ def test_unsupported_lookahead_rejected(value):
         validate_schedule_options(MegaMoeSchedulerOptions(queue_ready_lookahead=value))
 
 
+def test_routed_priority_validates_the_switch():
+    with pytest.raises(TypeError, match='prioritize_routed must be a boolean'):
+        validate_schedule_options(MegaMoeSchedulerOptions(prioritize_routed='on'))
+
+
+@pytest.mark.parametrize('precision,dispatch_mode,lookahead,permute,activation,overrides,expected', [
+    pytest.param('mxfp8', 'pull', 8, True, False, {}, True, id='input-replay'),
+    pytest.param('mxfp8', 'pull', 8, True, True, {}, True, id='both-replays'),
+    pytest.param('mxfp8', 'pull', 8, False, True, {}, False, id='activation-only'),
+    pytest.param('mxfp8', 'pull', 8, False, False, {}, False, id='no-replay'),
+    pytest.param('mxfp8', 'pull', 8, True, True, dict(prioritize_routed=False), False, id='explicit-off'),
+    pytest.param('mxfp8', 'pull', None, True, False, {}, False, id='default-window'),
+    pytest.param('mxfp8', 'pull', 1, True, False, {}, False, id='head-only-window'),
+    pytest.param('mxfp8', 'push', 8, True, False, {}, False, id='push'),
+    pytest.param('bf16', 'pull', 8, False, False, {}, False, id='bf16'),
+])
+def test_routed_priority_is_effective_for_mxfp8_pull_input_replay(
+    precision, dispatch_mode, lookahead, permute, activation, overrides, expected,
+):
+    scheduler = MegaMoeSchedulerOptions(queue_ready_lookahead=lookahead, **overrides)
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2, precision=precision,
+        recompute_options=MegaMoeRecomputeOptions(activation=activation, permute=permute),
+        tuning_options=MegaMoeTuningOptions(dispatch_mode=dispatch_mode, scheduler=scheduler),
+    )
+    try:
+        assert layer._resource_group.specification['prioritize_routed'] is expected
+        assert layer._resource_group.specification['ready_depth'] == lookahead
+    finally:
+        layer.close()
+
+
 @pytest.mark.parametrize('options', [MegaMoeSchedulerOptions(lowering='compact'),
                                     MegaMoeSchedulerOptions(batch_experts=True),
                                     MegaMoeSchedulerOptions(nominal_schedule=True)])
@@ -243,12 +275,30 @@ def test_explain_is_read_only_and_profile_uses_same_queues(with_candidates):
     assert ordinary['plan_sha256'] == profiled['plan_sha256']
     assert ordinary['runtime_sha256'] != profiled['runtime_sha256']
     assert json.loads(json.dumps(profiled))['layout'] == 'explicit'
-    assert any(queue.get('candidate_tasks') for queue in profiled['queues']) == with_candidates
+    assert any(queue.get('fifo_candidate_tasks') for queue in profiled['queues']) == with_candidates
     # Every odd communication-owner queue remains FIFO, even with math ready selection.
     assert all(queue['queue_ready_lookahead'] == 0 for queue in profiled['queues']
                if queue['kind'] == 'aiv' and queue['worker'] % 2)
     alternative = build_mxfp8_runtime(replace(spec, ready_depth=1), forward=True, shared_tilings=tilings)
     assert ordinary['queues'] != explain_schedule(alternative.config)['queues']
+
+
+def test_explain_exports_both_dependencies_and_hashes_their_values():
+    spec = MegaMoeSpec(512, 512, 128, 8, 2, None, 8192, 2, None, 0, 4,
+                       architecture=3510, ready_depth=8, precision='mxfp8', dispatch_mode='pull',
+                       recompute=MegaMoeRecomputeOptions(activation=True), prioritize_routed=True)
+    cfg = build_mxfp8_runtime(spec, forward=False).config
+    before = explain_schedule(cfg)
+    tid = next(tid for tid, task in before['tasks'].items() if 'dependent_events' in task)
+    pair = cfg.all_events[cfg.all_tasks[tid].dependent_event & ~EVENT_PAIR_FLAG]
+    first, second = pair.first_event, pair.second_event
+    assert first != second
+    assert before['tasks'][tid]['dependent_events'] == [first, second]
+    pair.second_event = first
+    after = explain_schedule(cfg)
+    assert after['tasks'][tid]['dependent_events'] == [first, first]
+    assert after['queues'] == before['queues']
+    assert after['plan_sha256'] != before['plan_sha256']
 
 
 @pytest.mark.parametrize('precision,mode', [('bf16', 'push'), ('bf16', 'pull'),

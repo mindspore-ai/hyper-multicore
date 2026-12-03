@@ -21,6 +21,7 @@ import subprocess
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _MXFP8_ABI_VERSION
 from tests.common.native_sources import MXFP8_DESCRIPTOR_STUB, native_source, torch_link_flags
 
 
@@ -87,7 +88,7 @@ int main() {
   auto launch = at::zeros({656}, runtime.options());
   using Version = int64_t();
   TORCH_CHECK(c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mega_moe_mxfp8_abi_version", "")
-              .typed<Version>().call() == 10);
+              .typed<Version>().call() == EXPECTED_MXFP8_ABI_VERSION);
   for (const auto* name : {"hyper_multicore::mega_moe_mxfp8", "hyper_multicore::mega_moe_mxfp8_grad"}) {
     auto invoke = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Launch>();
     auto base = at::ones({7, 8}, at::TensorOptions().dtype(at::kBFloat16));
@@ -118,6 +119,7 @@ int main() {
     cpp_standard = "c++20" if int(standard[1]) >= 202002 else "c++17"
     command = [compiler, f"-std={cpp_standard}", "-O0",
                f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
+               f"-DEXPECTED_MXFP8_ABI_VERSION={_MXFP8_ABI_VERSION}",
                "-I", str(tmp_path), "-I", str(torch_root / "include"),
                "-I", str(torch_root / "include/torch/csrc/api/include"), str(program), str(source),
                *torch_link_flags(torch_root), "-o", str(binary)]
