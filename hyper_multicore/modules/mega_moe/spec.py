@@ -62,6 +62,7 @@ class MegaMoeSpec:
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False
+    swiglu_hf_bf16: bool = False
     architecture: int = 2201
     precision: str = "bf16"
     transport_engine: str | None = "mte"
@@ -241,6 +242,7 @@ def bind_mega_moe_spec(
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        swiglu_hf_bf16=specification.get("swiglu_hf_bf16", False),
         architecture=architecture,
         precision=specification.get("precision", "bf16"),
         transport_engine=transport_engine,

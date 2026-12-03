@@ -21,6 +21,9 @@ __aicore__ inline ShmemTaskPartition GetShmemTaskPartition(const TaskDesc &task)
 __aicore__ inline SwiGluClampPosition GetSwiGluClampPosition(const TaskDesc &task) {
   return static_cast<SwiGluClampPosition>(task.extra_value_1 & 1U);
 }
+__aicore__ inline bool GetSwiGluHfBf16(const TaskDesc &task) {
+  return (task.extra_value_1 & static_cast<uint32_t>(SwiGluPrecision::HF_BF16)) != 0;
+}
 
 enum class MegaMoeActivationWeighting : uint32_t { UNWEIGHTED = 0, BEFORE_FC2 = 4 };
 enum class MegaMoeTransportPayload : uint32_t {
@@ -62,9 +65,11 @@ __aicore__ inline bool IsSituGluTask(const TaskDesc &task) {
 __aicore__ inline bool IsActivationTaskOptionsValid(const TaskDesc &task, uint32_t probability_position) {
   constexpr uint32_t allowed = static_cast<uint32_t>(SwiGluTaskIteration::PERSISTENT_LANES) |
       static_cast<uint32_t>(SwiGluClampPosition::AFTER_SILU) |
-      static_cast<uint32_t>(MegaMoeActivationWeighting::BEFORE_FC2);
+      static_cast<uint32_t>(MegaMoeActivationWeighting::BEFORE_FC2) |
+      static_cast<uint32_t>(SwiGluPrecision::HF_BF16);
   if ((task.extra_value_1 & ~allowed) != 0) return false;
   if ((GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU) && task.extra_value_0 == 0) return false;
+  if (GetSwiGluHfBf16(task) && (IsSituGluTask(task) || task.extra_value_0 != 0)) return false;
   const bool weighted = GetMegaMoeActivationWeighting(task) == MegaMoeActivationWeighting::BEFORE_FC2;
   if (IsSituGluTask(task) && (task.extra_value_0 != 0 || (task.extra_value_1 & 1U) != 0)) return false;
   const bool forward = task.task_type == TaskType::TASK_SWI_GLU || task.task_type == TaskType::TASK_SITU_GLU;

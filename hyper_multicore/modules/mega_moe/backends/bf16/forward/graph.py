@@ -99,7 +99,8 @@ def _build_fwd_tensor_specs(
 
 
 def _build_fwd_ops(tsv, specs, *, dispatch_sv, up_proj_sv, swiglu_sv,
-                   down_proj_sv, combine_sv, num_cube_cores, activation_parameters):
+                   down_proj_sv, combine_sv, num_cube_cores, activation_parameters,
+                   swiglu_hf_bf16=False):
     """Create all OperatorNode objects for the forward graph."""
     (target, target_offset, src, src_offset, size_d,
      up_proj_weight, up_proj_glist, up_proj_y, swiglu_out,
@@ -139,6 +140,7 @@ def _build_fwd_ops(tsv, specs, *, dispatch_sv, up_proj_sv, swiglu_sv,
         inputs=[up_proj_y], outputs=[swiglu_out],
         param_positions=[7, 8], split_value=swiglu_sv,
         tiling_position=_TILING_POS_SWIGLU,
+        swiglu_hf_bf16=swiglu_hf_bf16,
     )
     down_proj = OperatorNode(
         name="down_proj", op_type=OpType.GMM,
@@ -180,6 +182,7 @@ def build_forward_graph(tsv: TaskSplitValue, *,
                         num_cube_cores:    int = DEFAULT_CORE_SPEC.num_cube_cores,
                         activation_parameters: SwiGLUParameters | SiTUGLUParameters | None = None,
                         expert_weight_layout: str = "EIO",
+                        swiglu_hf_bf16: bool = False,
                         apply_probs_before_fc2: bool = False) -> ComputeGraph:
     """Build the MoE-FFN forward DAG: dispatch -> up_proj -> activation -> down_proj -> combine.
 
@@ -217,6 +220,7 @@ def build_forward_graph(tsv: TaskSplitValue, *,
         dispatch_sv=dispatch_sv, up_proj_sv=up_proj_sv, swiglu_sv=swiglu_sv,
         down_proj_sv=down_proj_sv, combine_sv=combine_sv, num_cube_cores=num_cube_cores,
         activation_parameters=SwiGLUParameters() if activation_parameters is None else activation_parameters,
+        swiglu_hf_bf16=swiglu_hf_bf16,
     )
     graph = ComputeGraph()
     graph.task_validator = validate_task_options

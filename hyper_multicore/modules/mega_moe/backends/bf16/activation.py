@@ -29,10 +29,12 @@ from .forward.tiling_tables import get_swiglu_tiling_bytes
 def build_activation_node(
     activation_parameters: SwiGLUParameters | SiTUGLUParameters, *, backward: bool,
     inputs: list[TensorSpec], outputs: list[TensorSpec], param_positions: list[int],
-    split_value: int, tiling_position: int,
+    split_value: int, tiling_position: int, swiglu_hf_bf16: bool = False,
 ) -> OperatorNode:
     """Build the concrete BF16 operator node for the selected activation."""
     if isinstance(activation_parameters, SiTUGLUParameters):
+        if swiglu_hf_bf16:
+            raise ValueError("swiglu_hf_bf16 cannot be combined with SiTUGLU")
         kind = OpType.SITU_GLU_GRAD if backward else OpType.SITU_GLU
         label = "SiTUGLU"
         fill_config = ActivationFillConfig()
@@ -42,6 +44,7 @@ def build_activation_node(
         fill_config = ActivationFillConfig(
             clamp_limit=activation_parameters.clamp_limit,
             clamp_after_activation=activation_parameters.clamp_after_silu,
+            hf_bf16=swiglu_hf_bf16,
         )
     return OperatorNode(
         name=kind.value, op_type=kind, diagnostic_name=label + ("Grad" if backward else ""),

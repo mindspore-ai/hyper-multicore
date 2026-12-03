@@ -79,7 +79,8 @@ __aicore__ inline void RunMoeActivationForward(const TaskDesc &task, GM_ADDR inp
     RunSiTUGlu<false>(input, nullptr, output, rows, width, params);
   } else {
     swi_glu(input, output, nullptr, tiling, GetSwiGluClampLimit(task),
-            GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+            GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU,
+            GetSwiGluHfBf16(task));
   }
 }
 

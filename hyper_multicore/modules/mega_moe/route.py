@@ -1026,6 +1026,28 @@ class _EmptyTopKOutput(torch.autograd.Function):  # pylint: disable=abstract-met
         return grad_experts, grad_probabilities
 
 
+class _WeightedTopKOutput(torch.autograd.Function):
+    """Use the explicit ACLNN backward on PTA builds with incomplete Top-K gradients."""
+
+    @staticmethod
+    def forward(ctx, expert_output, mapping, probabilities):
+        ctx.save_for_backward(expert_output, mapping, probabilities)
+        return load_torch_npu().npu_moe_token_unpermute(
+            expert_output, mapping, probs=probabilities)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        expert_output, mapping, probabilities = ctx.saved_tensors
+        grad_experts = torch.empty_like(expert_output)
+        grad_probabilities = torch.empty_like(probabilities)
+        multicore_ops.mega_moe_unpermute_grad_out(
+            expert_output, grad_output, mapping, probabilities,
+            grad_experts, grad_probabilities)
+        return (grad_experts if ctx.needs_input_grad[0] else None, None,
+                grad_probabilities if ctx.needs_input_grad[2] else None)
+
+
 def restore_topk_output(
     expert_output: torch.Tensor,
     unpermute_mapping: torch.Tensor,
@@ -1044,8 +1066,8 @@ def restore_topk_output(
     if topk_weights.shape[0] == 0:
         # Keep both the expert backward and the empty routing-weight gradient connected.
         return _EmptyTopKOutput.apply(expert_output, topk_weights)
+    probabilities = topk_weights.float().contiguous()
+    if torch.is_grad_enabled() and (expert_output.requires_grad or probabilities.requires_grad):
+        return _WeightedTopKOutput.apply(expert_output, unpermute_mapping, probabilities)
     return load_torch_npu().npu_moe_token_unpermute(
-        expert_output,
-        unpermute_mapping,
-        probs=topk_weights.float().contiguous(),
-    )
+        expert_output, unpermute_mapping, probs=probabilities)
