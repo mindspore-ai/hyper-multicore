@@ -344,3 +344,37 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
                        for lane in range(spec.num_cube_cores))
     for lane, queue in enumerate(plan['queues'][:spec.num_cube_cores]):
         assert queue['tasks'] == [task_id(stage, expert, lane) for stage, expert in expected]
+
+
+@pytest.mark.parametrize('lookahead', [0, 1, 8])
+@pytest.mark.parametrize('mode', ['push', 'pull'])
+def test_selective_pipeline_prepares_next_expert_without_changing_work(lookahead, mode):
+    """Replay must preserve transport/credits and feed the next expert's Cube work."""
+    from hyper_multicore import MegaMoeRecomputeOptions
+
+    spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 8, None, 0, 32,
+                       precision='mxfp8', dispatch_mode=mode, architecture=3510,
+                       transport_engine='udma', ready_depth=lookahead,
+                       dispatch_split=512, combine_split=512,
+                       recompute=MegaMoeRecomputeOptions(activation=True))
+    candidate = explain_schedule(build_mxfp8_runtime(spec, forward=False).config)
+    original = explain_schedule(build_mxfp8_runtime(
+        replace(spec, schedule_policy='builder_order'), forward=False).config)
+    assert candidate['tasks'] == original['tasks']
+    assert candidate['event_triggers'] == original['event_triggers']
+    for before, after in zip(original['queues'], candidate['queues']):
+        assert sorted(before['tasks']) == sorted(after['tasks'])
+        if before['kind'] == 'aiv' and before['worker'] % 2:
+            assert before == after
+    stages = candidate['schedule']['stages']
+    queue = next(q['tasks'] for q in candidate['queues'] if q['kind'] == 'aiv' and q['worker'] == 0)
+
+    def positions(role, expert):
+        start, total = stages[role]
+        width = total // spec.local_experts
+        return [i for i, task in enumerate(queue) if start + expert * width <= task < start + (expert + 1) * width]
+
+    for expert in range(spec.local_experts - 1):
+        prepared = positions('quant_input', expert + 1) + positions('restore_activation', expert + 1)
+        assert prepared and max(prepared) < min(positions('activation_grad', expert))
+

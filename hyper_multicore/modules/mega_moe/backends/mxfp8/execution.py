@@ -302,8 +302,9 @@ class MXFP8Execution:
         buffers = [placeholder] * runtime.host.buffer_count
         source = (workspace.source_buffer[:probs.numel()] if spec.dispatch_mode == 'pull' else
                   hidden.new_empty((probs.numel(), spec.hidden_size)))
-        staged_probs = (workspace.probabilities(spec).slice(probs.numel()) if spec.apply_probs_before_fc2
-                        else probs.new_empty(probs.numel()))
+        # The permutation utility also writes scalar output; keep it local since
+        # input restoration has no probability consumer or scalar transport.
+        staged_probs = probs.new_empty(probs.numel())
         if probs.numel():
             multicore_ops.moe_token_permute_from_mapping_out(
                 hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs, source, staged_probs)
@@ -314,8 +315,6 @@ class MXFP8Execution:
         buffers[6] = group
         buffers[18:20] = [x_col, x_scale]
         buffers[25:27] = [runtime.gmm, runtime.quant]
-        if spec.apply_probs_before_fc2:
-            buffers[27] = workspace.probabilities(spec).planes
         events = workspace.prepare_event_counters(forward=True)
         self._launch(buffers, runtime, events, plan, direction='forward', capture_phase='backward')
 
@@ -336,11 +335,19 @@ class MXFP8Execution:
         original_hidden = x_col if spec.recompute.permute else None
         workspace.claim()
         try:
-            # Submit replay first so its temporaries can retire before later gradient allocations.
+            # Pull replay joins dW1 inside the main graph. Push keeps its separate
+            # launch so restoration temporaries retire before gradient allocations.
             if original_hidden is not None:
                 x_col, x_col_scale = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
-                self._restore_input(original_hidden, probs, mapping, group_list, capacity, x_col, x_col_scale,
-                                    (dispatch_target, dispatch_source, dispatch_size), plan)
+                if spec.dispatch_mode == 'pull':
+                    replay_source = workspace.routed_buffer
+                    if probs.numel():
+                        multicore_ops.moe_token_permute_from_mapping_out(
+                            original_hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs,
+                            replay_source[:probs.numel()], probs.new_empty(probs.numel()))
+                else:
+                    self._restore_input(original_hidden, probs, mapping, group_list, capacity, x_col, x_col_scale,
+                                        (dispatch_target, dispatch_source, dispatch_size), plan)
             if shared_weights is not None and spec.recompute.shared_full:
                 sx, scale, gate_up = _replay_shared_up(shared_saved[1], shared_forward_weight1,
                                                       spec.shared_intermediate_size)
@@ -363,8 +370,10 @@ class MXFP8Execution:
             da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
             dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
-            dw1 = torch.zeros(weight1.logical_shape, dtype=partial_dtype, device=device)
-            dw2 = torch.zeros(weight2.logical_shape, dtype=partial_dtype, device=device)
+            # TN tasks overwrite every output tile (non-atomic Blaze policy).
+            # Empty experts are explicitly zeroed by ExecuteMxGmm on device.
+            dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
+            dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
             if spec.apply_probs_before_fc2:
                 if metadata.source_rows:
