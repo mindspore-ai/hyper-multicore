@@ -54,6 +54,20 @@ def run_multicore_case(
     file_name: str, case_name: str, num_proc: int = 1, timeout: float = 1200,
     *, num_devices: int | None = None, device_timeout: float | None = None,
 ) -> None:
+    """Run a torchrun case within its assigned physical NPU set and deadline."""
+    if num_proc < 1:
+        raise ValueError("num_proc must be positive")
+    device_count = num_proc if num_devices is None else num_devices
+    if device_count < num_proc:
+        raise ValueError("num_devices must cover every worker")
+    command = [sys.executable, "-m", "tests.common.multicore._case_launcher", file_name, case_name, str(num_proc)]
+    run_device_command(command, case_name, device_count=device_count, timeout=timeout, device_timeout=device_timeout)
+
+
+def run_device_command(
+    command: list[str], case_name: str, *, device_count: int = 1, timeout: float = 1200,
+    device_timeout: float | None = None,
+) -> None:
     """Reserve physical NPUs before starting the bounded worker process group.
 
     Device indices follow the inherited ASCEND_RT_VISIBLE_DEVICES allocation.
@@ -61,18 +75,14 @@ def run_multicore_case(
     Lock waiting shares the case deadline by default. If device_timeout is
     set, the worker gets its full timeout after all devices are acquired.
     """
-    if num_proc < 1:
-        raise ValueError("num_proc must be positive")
-    device_count = num_proc if num_devices is None else num_devices
-    if device_count < num_proc:
-        raise ValueError("num_devices must cover every worker")
+    if device_count < 1:
+        raise ValueError("device_count must be positive")
     if timeout is None or timeout <= 0:
         raise ValueError("timeout must be positive and bounded")
     lease_timeout = timeout if device_timeout is None else device_timeout
     if lease_timeout <= 0:
         raise ValueError("device_timeout must be positive")
     env, devices = _worker_environment(device_count)
-    command = [sys.executable, "-m", "tests.common.multicore._case_launcher", file_name, case_name, str(num_proc)]
     started = time.monotonic()
     print(f"Multicore {case_name}: waiting for devices={devices}", flush=True)
     with ExitStack() as locks:

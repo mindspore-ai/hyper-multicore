@@ -16,36 +16,28 @@
 
 import os
 from pathlib import Path
-from unittest.mock import patch
+import subprocess
+import sys
 
 from tests.common.mark_utils import arg_mark
-from tests.common.multicore._case_launcher import run_multicore_case
+from tests.common.multicore._case_launcher import run_device_command
 from tests.common.multicore._test_env import multicore_adapter_is_available, prepare_multicore_test_environment
-
-
-def _run_case(case: str, *, close_k_shift: bool = True) -> None:
-    """Launch one NPU worker with the requested matmul K-shift setting."""
-    prepare_multicore_test_environment()
-    if not multicore_adapter_is_available():
-        raise RuntimeError("Symmetric matmul ST requires a payload built with bash build.sh")
-    worker = str(Path(__file__).with_name("_test_symmetric_matmul.py"))
-    with patch.dict(os.environ, {"TASK_QUEUE_ENABLE": "1"}):
-        if close_k_shift:
-            os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
-        else:
-            os.environ.pop("CLOSE_MATMUL_K_SHIFT", None)
-        run_multicore_case(worker, case, num_proc=1)
 
 
 @arg_mark(plat_marks=["platform_ascend", "platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
 def test_ascendc_symmetric_matmul() -> None:
-    """Check Gram, square, fused steps and five asym5 rounds with K-shift disabled."""
-    _run_case("test_symmetric_operators")
+    """Check symmetric GEMM and fused NS in two fresh matmul environments on one leased NPU."""
+    prepare_multicore_test_environment()
+    if not multicore_adapter_is_available():
+        raise RuntimeError("Symmetric matmul ST requires a payload built with bash build.sh")
+    run_device_command([sys.executable, str(Path(__file__).resolve())], "symmetric_matmul")
 
 
-@arg_mark(plat_marks=["platform_ascend", "platform_ascend910b"], level_mark="level1",
-          card_mark="onecard", essential_mark="essential")
-def test_ascendc_asym5_default_matmul() -> None:
-    """Check five asym5 rounds in a fresh process with the default matmul environment."""
-    _run_case("test_symmetric_operators[asym5]", close_k_shift=False)
+if __name__ == "__main__":
+    worker = Path(__file__).resolve().with_name("_test_symmetric_matmul.py")
+    node = f"{worker}::test_symmetric_operators"
+    env = dict(os.environ, TASK_QUEUE_ENABLE="1", CLOSE_MATMUL_K_SHIFT="1")
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-s", node], env=env, check=True)
+    del env["CLOSE_MATMUL_K_SHIFT"]
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-s", f"{node}[asym5]"], env=env, check=True)
