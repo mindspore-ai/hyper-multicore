@@ -41,7 +41,7 @@ void test_data_engine_configuration() {
     check(config.ok(), "valid configuration was rejected");
     check(config.value().data_engine == entry.expected, "wrong data engine");
 #ifdef HP_SHMEM_ASCEND950
-    const uint32_t expected_qps = entry.expected == DataEngine::MteUdma ? 4U : 1U;
+    const uint32_t expected_qps = entry.expected == DataEngine::MteUdma ? 2U : 1U;
 #else
     const uint32_t expected_qps = 1U;
 #endif
@@ -57,7 +57,7 @@ void test_udma_qp_configuration() {
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma", 1);
   unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
 #ifdef HP_SHMEM_ASCEND950
-  constexpr uint32_t default_qps = 4;
+  constexpr uint32_t default_qps = 2;
 #else
   constexpr uint32_t default_qps = 1;
 #endif

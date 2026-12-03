@@ -494,14 +494,14 @@ experts = MegaMoeExperts(
 
 ### UDMA 双 QP 与成对 PUT
 
-在 `ascend950` 上，新构建的 SHMEM 默认使用 `mte_udma` 和 4 个 QP，MegaMoE 自动开启双 QP 与成对 PUT。
+在 `ascend950` 上，新构建的 SHMEM 默认使用 `mte_udma` 和 2 个 QP，MegaMoE 自动开启双 QP 与成对 PUT。
 其他硬件、MTE 路径或显式配置单 QP 时，自动模式保持单 QP、独立 PUT。
-先按[构建指南](build.md)重建原生制品；旧原生包的默认 QP 数仍为 1。
+按[构建指南](build.md)重建原生制品以使用当前默认值。
 也可以在所有 rank 首次初始化 SHMEM 前显式设置：
 
 ```bash
 export HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma
-export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=4
+export HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=2
 ```
 
 ```python

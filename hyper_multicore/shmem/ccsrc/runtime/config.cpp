@@ -90,7 +90,7 @@ std::optional<std::string> ReadEnvironment(std::string_view name) {
 Result<uint32_t> ParseUdmaQpCount(const std::optional<std::string> &input, DataEngine engine) {
   if (!input.has_value()) {
     const bool multi_qp = kBackendNpuArch == kArch35NpuArch && engine == DataEngine::MteUdma;
-    return Result<uint32_t>::Success(multi_qp ? 4U : 1U);
+    return Result<uint32_t>::Success(multi_qp ? 2U : 1U);
   }
   auto count = ParsePositiveUnsigned<uint32_t>(*input, kUdmaQpCountEnv);
   if (!count.ok()) return count;
