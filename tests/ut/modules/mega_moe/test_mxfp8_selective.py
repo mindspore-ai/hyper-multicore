@@ -270,7 +270,8 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
     workspace.release.assert_called_once()
 
 
-@pytest.mark.parametrize('weighted,dtype,strided', product((False, True), (torch.float32, torch.bfloat16), (False, True)))
+@pytest.mark.parametrize('weighted,dtype,strided',
+                         product((False, True), (torch.float32, torch.bfloat16), (False, True)))
 def test_probability_conversion_follows_its_first_consumer(weighted, dtype, strided, monkeypatch):
     """A post-FC2 probability copy must not block core launch; pre-FC2 needs it."""
     spec = replace(_spec(apply_probs_before_fc2=weighted), local_num_tokens=2)
@@ -288,7 +289,8 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     metadata = RouteMetadata(offsets, offsets, sizes, offsets, offsets, sizes,
                              torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
     route = SimpleNamespace(metadata=metadata, routed_tokens=routed,
-                            unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None, launch_scratch=None)
+                            unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None,
+                            launch_scratch=None)
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     probabilities = torch.tensor([[.25, .75], [.5, .5]], dtype=dtype)
     if strided:
@@ -297,18 +299,18 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     history = []
     original_float = torch.Tensor.float
 
-    def convert(tensor, *args, **kwargs):
+    def _convert(tensor, *args, **kwargs):
         if tensor is probabilities:
             history.append('convert')
         return original_float(tensor, *args, **kwargs)
 
-    def scatter(destination, mapping, values):
+    def _scatter(destination, _mapping, values):
         history.append('scatter')
         assert values.dtype == torch.float32 and values.is_contiguous()
         torch.testing.assert_close(values, expected.reshape(-1))
         return destination.copy_(values)
 
-    def unpermute(*args, **kwargs):
+    def _unpermute(*_args, **kwargs):
         history.append('unpermute')
         if not weighted:
             torch.testing.assert_close(kwargs['probs'], expected)
@@ -316,11 +318,11 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
         return hidden.clone()
 
     adapter = execution.MXFP8Execution(resources)
-    monkeypatch.setattr(torch.Tensor, 'float', convert)
+    monkeypatch.setattr(torch.Tensor, 'float', _convert)
     monkeypatch.setattr(adapter, '_launch', lambda *args: history.append('core'))
-    monkeypatch.setattr(execution.torch_npu, 'npu_scatter_nd_update_', scatter, raising=False)
-    monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute', unpermute)
-    monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad', unpermute)
+    monkeypatch.setattr(execution.torch_npu, 'npu_scatter_nd_update_', _scatter, raising=False)
+    monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute', _unpermute)
+    monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad', _unpermute)
     state = adapter.forward(hidden, route, probabilities, weight, weight, True)
     if weighted:
         assert history.index('convert') < history.index('scatter') < history.index('core')

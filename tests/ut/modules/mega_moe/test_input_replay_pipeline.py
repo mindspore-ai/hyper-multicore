@@ -1,10 +1,24 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Input replay coverage, dW1 join, FIFO liveness, and launch ABI contracts."""
 from collections import Counter
 from dataclasses import replace
 from itertools import product
 
 import pytest
+import torch
 
 from hyper_multicore import MegaMoeRecomputeOptions
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
@@ -12,11 +26,11 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_ru
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay, _ranges
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
+from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
 from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocations
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
-import torch
 
 
 def _drain(cfg):
@@ -132,7 +146,8 @@ def test_input_replay_does_not_add_a_symmetric_allocation():
     spec = MegaMoeSpec(4096, 7168, 2560, 64, 8, None, 262144, 8, None, 0, 32,
         precision='mxfp8', architecture=3510, dispatch_mode='pull',
         recompute=MegaMoeRecomputeOptions(permute=True))
-    before = dict(_bound_workspace_allocations(replace(spec, recompute=MegaMoeRecomputeOptions()), torch.bfloat16, 32768))
+    before = dict(_bound_workspace_allocations(
+        replace(spec, recompute=MegaMoeRecomputeOptions()), torch.bfloat16, 32768))
     after = dict(_bound_workspace_allocations(spec, torch.bfloat16, 32768))
     assert after == before
 
@@ -173,7 +188,6 @@ def test_target_eight_local_expert_queues_complete(ep, rank):
 
 @pytest.mark.parametrize('ep', [2, 8, 64])
 def test_replay_reader_and_combine_writer_own_the_same_disjoint_source_regions(ep):
-    from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
     generator = torch.Generator().manual_seed(61203)
     counts = torch.randint(0, 19, (ep, ep * 8), generator=generator, dtype=torch.int32)
     counts[:, ::5] = 0
