@@ -243,7 +243,7 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
             candidates.update(range(task_start, local.pre_task_num))
 
     if ready is None:
-        return range(start, local.pre_task_num), local.pre_vector_task_num, candidates
+        return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events
 
     # In a head-only queue, each Cube reaches this task after finishing routed work.
     if head_only:
@@ -264,4 +264,4 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
         indices[offset + lane] = start + lane
     cfg.task_index_num[0 if head_only else 1] += ready_count
     cfg.all_event_num_triggers[join_event] += ready_count
-    return range(start, local.pre_task_num), local.pre_vector_task_num, candidates
+    return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events

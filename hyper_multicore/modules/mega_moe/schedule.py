@@ -214,7 +214,7 @@ def describe_schedule_policy(name):
 
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
-                          shared_candidates=()):
+                          shared_candidates=(), vector_epilogue=()):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
@@ -232,6 +232,10 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
         on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
         queue = cubes[lane] if on_cube else vectors[2 * lane]
         queue.append(task_id)
+    for task_id in vector_epilogue:
+        task = cfg.all_tasks[task_id]
+        lane = 2 * task.task_index if task.task_type == TaskType.TASK_MX_RESTORE_DX else task.task_index
+        vectors[lane].append(task_id)
     depth = spec.ready_depth or 0
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=depth,

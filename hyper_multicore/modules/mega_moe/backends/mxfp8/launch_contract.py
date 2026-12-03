@@ -2,7 +2,8 @@
 """MoE byte-list launch bounds; independent of the GMM task contract."""
 import ctypes
 from collections.abc import Sequence
-MAX_GRAPH_BUFFERS = 64
+MAX_GRAPH_BUFFERS = 72
+RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
 
 class MxLaunchDescriptor(ctypes.LittleEndianStructure):
     """Launch bounds and the rank/topology prefix consumed by SHMEM workers."""
@@ -22,7 +23,7 @@ def serialize_mx_launch_metadata(
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
-        raise ValueError('MXFP8 MoE launch requires 1..64 nonnegative byte-buffer sizes')
+        raise ValueError(f'MXFP8 MoE launch requires 1..{MAX_GRAPH_BUFFERS} nonnegative byte-buffer sizes')
     if min(ep, experts, hidden, local_tokens, cube_count, runtime_bytes, event_bytes) <= 0:
         raise ValueError('MX launch topology and runtime bounds must be positive')
     if experts % ep or rank < 0:

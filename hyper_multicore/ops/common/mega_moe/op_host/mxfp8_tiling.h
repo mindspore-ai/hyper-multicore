@@ -1,12 +1,13 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 #pragma once
+#include "../contracts/mx_launch_descriptor.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 namespace optiling::mega_moe_mxfp8_detail {
 template <class TilingData>
 inline ge::graphStatus Tiling(gert::TilingContext* context) {
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
-  if (count == nullptr || *count <= 0 || *count > 64) return ge::GRAPH_FAILED;
+  if (count == nullptr || *count <= 0 || *count > MulticoreMx::MX_BUFFER_LIMIT) return ge::GRAPH_FAILED;
   platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
   uint32_t cores = platform.GetCoreNumAic();
   if (cores == 0) return ge::GRAPH_FAILED;

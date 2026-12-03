@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 #pragma once
+#include "../contracts/mx_launch_descriptor.h"
 #include "register/op_def_registry.h"
 #include "register/op_impl_registry.h"
 namespace ops {
@@ -23,7 +24,7 @@ class MegaMoeMxfp8Schema : public OpDef {
 namespace mega_moe_mxfp8_detail {
 inline ge::graphStatus InferShape(gert::InferShapeContext* context) {
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
-  if (count == nullptr || *count <= 0 || *count > 64) return ge::GRAPH_FAILED;
+  if (count == nullptr || *count <= 0 || *count > MulticoreMx::MX_BUFFER_LIMIT) return ge::GRAPH_FAILED;
   for (int64_t i = 0; i < *count; ++i) {
     *context->GetOutputShape(i) = *context->GetDynamicInputShape(0, i);
   }
@@ -31,7 +32,7 @@ inline ge::graphStatus InferShape(gert::InferShapeContext* context) {
 }
 inline ge::graphStatus InferType(gert::InferDataTypeContext* context) {
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
-  if (count == nullptr || *count <= 0 || *count > 64) return ge::GRAPH_FAILED;
+  if (count == nullptr || *count <= 0 || *count > MulticoreMx::MX_BUFFER_LIMIT) return ge::GRAPH_FAILED;
   for (int64_t i = 0; i < *count; ++i) context->SetOutputDataType(i, ge::DT_UINT8);
   return ge::GRAPH_SUCCESS;
 }

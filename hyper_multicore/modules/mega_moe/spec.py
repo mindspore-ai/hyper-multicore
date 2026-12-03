@@ -125,6 +125,7 @@ class MegaMoeSpec:
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
     compute_split: int | None = None
+    fuse_backward_epilogue: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -343,4 +344,5 @@ def bind_mega_moe_spec(
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
         compute_split=specification.get("compute_split"),
+        fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
     )

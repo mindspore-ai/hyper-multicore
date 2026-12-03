@@ -366,7 +366,8 @@ class KernelWorkerBase {
     }
     getTaskDesc(this->runtimeConfigPtr, &task_desc, task_id);
     if ((task_desc.dependent_event != EVENT_INVALID_ID && task_desc.dependent_event >= runtime_event_capacity) ||
-        static_cast<uint64_t>(task_desc.trigger_event) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) {
+        (task_desc.trigger_event != EVENT_INVALID_ID &&
+         static_cast<uint64_t>(task_desc.trigger_event) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity)) {
       AscendC::Trap();
     }
   }
@@ -400,7 +401,7 @@ class KernelWorkerBase {
       PipeBarrier<PIPE_ALL>();
       CaptureTaskTensors(task_id, TASK_DUMP_PHASE_AFTER);
     }
-    if (task_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) {
+    if (task_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL && task_desc.trigger_event != EVENT_INVALID_ID) {
       const uint64_t start = profile ? recorder.Now() : 0;
       TriggerEvent(task_desc.trigger_event);
       if (profile) {

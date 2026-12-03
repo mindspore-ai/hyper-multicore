@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+#include "../contracts/mx_launch_descriptor.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_def.h"
@@ -24,7 +25,7 @@ aclnnStatus HYPER_MX_WORKSPACE_API(
   OP_CHECK_COMM_INPUT(workspaceSize, executor);
   HYPER_MX_EXPAND(L2_DFX_PHASE_1, HYPER_MX_API, DFX_IN(buffers, runtime, events, diagnostic, launch, count),
                  DFX_OUT(outputs));
-  CHECK_RET(buffers != nullptr && outputs != nullptr && count > 0 && count <= 64, ACLNN_ERR_PARAM_INVALID);
+  CHECK_RET(buffers != nullptr && outputs != nullptr && count > 0 && count <= MulticoreMx::MX_BUFFER_LIMIT, ACLNN_ERR_PARAM_INVALID);
   auto unique_executor = CREATE_EXECUTOR();
   CHECK_RET(unique_executor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
   auto result = l0op::HYPER_MX_OP(buffers, runtime, events, diagnostic, launch,

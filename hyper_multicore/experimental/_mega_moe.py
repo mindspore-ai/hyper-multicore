@@ -110,3 +110,4 @@ class MegaMoeTuningOptions:
     udma_dual_qp: bool | None = None
     pair_peer_puts: bool | None = None
     compute_split: int | None = None
+    fuse_backward_epilogue: bool = False

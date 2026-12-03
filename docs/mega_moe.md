@@ -234,6 +234,20 @@ Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，A
 `"shared_first"` 将共享输出放在最后一次加法的左侧。
 调用者在整个 EP 组内使用一致的共享配置和梯度参与方式。
 
+#### MXFP8 反向梯度输出
+
+在 Ascend950 上，可以通过 `MegaMoeTuningOptions(fuse_backward_epilogue=True)`
+将输入梯度恢复到 token 顺序，并在启用共享专家时将两路输入梯度相加。输入梯度恢复由计算 AIV 执行。
+这一选项要求关闭 Token Wave，可与选择性重算同时使用。
+
+训练框架可额外传入 `weight_grad_buffers` 回调。每次反向时，回调接收当次的权重 root，
+依次为路由专家 gate/up、down，再加启用时的共享专家 gate/up、down。回调返回
+`(destinations, accumulate_mask, commit)`。每个目标 Tensor 应与其 root 同形、同设备且连续，
+使用 FP32 且无需梯度。默认 BF16 partial dW 保留原有舍入，由 AIV 转换后写入目标，
+位掩码逐项指定覆盖或累加，最低位对应第一个目标。启用 `partial_weight_grad_dtype="float32"`
+时，GMM/BMM 直接覆盖写入当前 FP32 目标，位掩码须为零。该模式保留 FP32 写出精度。
+反向提交后调用 `commit()` 将结果交给训练框架。框架负责在当前设备流上消费并管理目标缓冲的生命周期。
+
 #### 单卡逐 bit 回放
 
 在 Ascend950 上使用兼容的 CANN 9.2、PyTorch、TorchNPU 环境和 `cann_ops_nn` Torch 扩展，
@@ -739,7 +753,7 @@ recompute = MegaMoeRecomputeOptions(
 这些选项只用于 MXFP8；共享选项要求开启融合共享专家。整模块 checkpoint 仍由外层框架负责，
 不应为了打开选择性重算而同时重复开启相同范围的整模块重算。
 
-本分支使用 MX native ABI 9 和量化描述版本 3，必须配套重新构建 native payload；旧 ABI 会明确拒绝加载。
+本分支使用 MX native ABI 10 和量化描述版本 3，必须配套重新构建 native payload；旧 ABI 会明确拒绝加载。
 
 恢复 FC1 输入、路由和共享专家激活时，量化 task 只输出列轴数据与 scale，不分配或写回无消费者的行轴 HBM 缓冲。
 这保留 CANN 原有列轴数值及 UB 队列处理，尚未省去内部行轴量化计算。共享整 MLP 的 FC1 重放仍需行轴输入。

@@ -48,6 +48,12 @@ void Capture(const ByteBuffers&, const at::Tensor&, const at::Tensor&,
     byte_header = native_source(Path("hyper_multicore/torch/csrc/mxfp8_byte_tensor_list.h"), tmp_path)
     shutil.copy2(byte_header, tmp_path / "csrc/mxfp8_byte_tensor_list.h")
     source = native_source(Path("hyper_multicore/torch/csrc/mega_moe_mxfp8.cpp"), tmp_path)
+    contract = Path("hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h")
+    contract_source = native_source(contract, tmp_path)
+    contract_target = tmp_path / "common/mega_moe/contracts/mx_launch_descriptor.h"
+    contract_target.parent.mkdir(parents=True, exist_ok=True)
+    if contract_target != contract_source:
+        shutil.copy2(contract_source, contract_target)
     program = tmp_path / "aliases.cpp"
     program.write_text('''
 #include <ATen/ATen.h>
@@ -78,10 +84,10 @@ void Capture(const ByteBuffers& buffers, const at::Tensor&, const at::Tensor&, c
 int main() {
   using Launch = void(at::TensorList, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&);
   auto runtime = at::zeros({64}, at::TensorOptions().dtype(at::kByte));
-  auto launch = at::zeros({592}, runtime.options());
+  auto launch = at::zeros({656}, runtime.options());
   using Version = int64_t();
   TORCH_CHECK(c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mega_moe_mxfp8_abi_version", "")
-              .typed<Version>().call() == 9);
+              .typed<Version>().call() == 10);
   for (const auto* name : {"hyper_multicore::mega_moe_mxfp8", "hyper_multicore::mega_moe_mxfp8_grad"}) {
     auto invoke = c10::Dispatcher::singleton().findSchemaOrThrow(name, "").typed<Launch>();
     auto base = at::ones({7, 8}, at::TensorOptions().dtype(at::kBFloat16));

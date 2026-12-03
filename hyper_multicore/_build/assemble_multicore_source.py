@@ -42,7 +42,8 @@ _OPS_NN_PATHS = (
     "norm/rms_norm_grad/op_kernel",
     "index/linear_index/op_host/op_api",
 )
-_OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel",)
+_PERMUTE_GRAD = "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
+_OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel", _PERMUTE_GRAD)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
 _MX_SWIGLU = "swiglu_group_quant_with_dual_axis"
@@ -316,6 +317,8 @@ def _compose_hyper_multicore_ops(
     """Compose HP operator code with selected adapted upstream kernel sources."""
     shutil.copytree(_MULTICORE_OPS / "runtime", source_root / "runtime")
     shutil.copytree(_MULTICORE_OPS / "common", source_root / "common")
+    shutil.copy2(transformer_copy / _PERMUTE_GRAD,
+                 source_root / "common" / "mega_moe" / "adapters" / "arch35" / "moe_token_permute_grad.h")
     shmem_root = source_root / "shmem"
     shmem_root.mkdir(parents=True)
     (shmem_root / "cann").mkdir()

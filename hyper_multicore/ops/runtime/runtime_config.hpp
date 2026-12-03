@@ -117,6 +117,8 @@ enum class TaskType : uint32_t {
   TASK_MX_BMM = 152,
   TASK_MX_BMM_PARTIAL = 153,
   TASK_MX_BMM_REDUCE = 154,
+  TASK_MX_RESTORE_DX = 150,
+  TASK_MX_WRITE_WEIGHT_GRAD = 151,
 };
 
 enum class EventType : uint32_t {

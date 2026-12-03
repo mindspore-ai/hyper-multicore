@@ -14,6 +14,7 @@
 #include "common/mega_moe/adapters/arch35/bmm/mxfp8_worker.h"
 #else
 #include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
+#include "common/mega_moe/adapters/arch35/backward_epilogue.h"
 #endif
 
 #include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
@@ -24,9 +25,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                            RuntimeStorageBoundsPolicy::NATIVE_TILING,
                                            MulticoreMoE::InvocationProtocol> {
  public:
-  static constexpr uint32_t EVENT_IDX = 65;
-  static constexpr uint32_t DIAGNOSTIC_IDX = 66;
-  static constexpr uint32_t TILING_IDX = 67;
+  static constexpr uint32_t EVENT_IDX = MulticoreMx::MX_BUFFER_LIMIT + 1;
+  static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
+  static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
   template <bool Backward>
   __aicore__ inline void ProcessTokenWave(const MulticoreMx::TokenWavePlan &plan, GM_ADDR scratch) {
@@ -80,6 +81,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case TaskType::TASK_MX_BMM_PARTIAL:
         MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
 #else
+      case TaskType::TASK_MX_RESTORE_DX: RestoreInputGradient(task, launch); break;
+      case TaskType::TASK_MX_WRITE_WEIGHT_GRAD: WriteWeightGradient(task, launch); break;
       case TaskType::TASK_MX_BMM_REDUCE:
         MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
       case TaskType::TASK_MX_QUANT:
@@ -96,6 +99,32 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 
  private:
+#ifndef __DAV_CUBE__
+  __aicore__ inline void RestoreInputGradient(
+      const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    if (task.extra_value_0 != EVENT_INVALID_ID) WaitForDependency(task.extra_value_0);
+    MulticoreMx::RestoreTokenGradient(task, input_list, launch);
+  }
+
+  __aicore__ inline void WriteWeightGradient(
+      const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    const auto target = task.outputs[0].input_position;
+    if (launch->buffer_bytes[target] == 0) return;
+    for (uint32_t offset = 1; offset < task.extra_value_1; ++offset) {
+      WaitForDependency(task.extra_value_0 + offset);
+    }
+    const auto mask_slot = task.inputs[1].input_position;
+    const uint32_t mask = *reinterpret_cast<__gm__ uint32_t *>(input_list[mask_slot]);
+    auto destination = input_list[target];
+    MulticoreMx::TransformGradient<float>(
+        input_list[task.inputs[0].input_position], destination,
+        (mask & task.task_split_value) ? destination : nullptr,
+        static_cast<uint64_t>(task.task_index) * MulticoreMx::kGradChunk,
+        launch->buffer_bytes[target] / sizeof(float),
+        static_cast<uint64_t>(task.task_split_num) * MulticoreMx::kGradChunk);
+  }
+#endif
+
   using WaveState = MulticoreMx::TokenWaveState;
   using WaveStage = MulticoreMx::WaveStage;
   using TileEvent = MulticoreMx::TileEvent;
@@ -475,23 +504,23 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   const bool wave = launch->version == 2 && launch->wave_buffer != 0;
   if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
       (!wave && (launch->version != 1 || launch->wave_buffer != 0)) ||
-      launch->buffer_count == 0 || launch->buffer_count > 64 ||
+      launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
   const uint64_t offset = words[0];
   if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();
   auto pointers = words + offset / sizeof(uint64_t);
-  GM_ADDR inputs[68] = {};
+  GM_ADDR inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX + 1] = {};
   for (uint32_t i = 0; i < launch->buffer_count; ++i) {
     if (!MulticoreMx::IsMxByteVectorShapeValid(words[1 + 2 * i], words[2 + 2 * i], launch->buffer_bytes[i]))
       AscendC::Trap();
     inputs[i] = reinterpret_cast<GM_ADDR>(pointers[i]);
   }
-  inputs[64] = runtime;
-  inputs[65] = events;
-  inputs[66] = diagnostic;
-  inputs[67] = launch_metadata;
+  inputs[MulticoreMx::MX_BUFFER_LIMIT] = runtime;
+  inputs[MulticoreRuntime::MxTaskWorker::EVENT_IDX] = events;
+  inputs[MulticoreRuntime::MxTaskWorker::DIAGNOSTIC_IDX] = diagnostic;
+  inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX] = launch_metadata;
   MulticoreRuntime::MxTaskWorker worker;
   worker.Init(AscendC::GetBlockIdx(), runtime, inputs);
   if (wave) {

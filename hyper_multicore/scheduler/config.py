@@ -116,6 +116,9 @@ class TaskType(IntEnum):
     TASK_MX_BMM                    = 152
     TASK_MX_BMM_PARTIAL            = 153
     TASK_MX_BMM_REDUCE             = 154
+    TASK_MX_RESTORE_DX             = 150
+    TASK_MX_WRITE_WEIGHT_GRAD      = 151
+
 
 
 SITU_TASKS = (TaskType.TASK_SITU_GLU, TaskType.TASK_SITU_GLU_GRAD)
@@ -433,7 +436,8 @@ def _validate_runtime_task_queues(cfg: RuntimeConfigC, event_capacity: int) -> N
                 task.dependent_event != 0xFFFFFFFF
                 and task.dependent_event >= event_capacity
             )
-            trigger_out_of_range = task.trigger_event + ATOMIC_ADD_VALUE_LEN > event_capacity
+            trigger_out_of_range = (task.trigger_event != EVENT_INVALID_ID
+                                    and task.trigger_event + ATOMIC_ADD_VALUE_LEN > event_capacity)
             if dependency_out_of_range or trigger_out_of_range:
                 raise ValueError(
                     f"task {task_id} references an event outside allocated capacity {event_capacity}"
