@@ -7,7 +7,6 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore import shmem
-from hyper_multicore.shmem._api import _put_sdma
 
 
 class _Completion:
@@ -20,10 +19,9 @@ class _Completion:
 
 
 class _OwnerPut:
-    def __init__(self, group, inbox, put):
+    def __init__(self, group, inbox):
         self.group = group
         self.inbox = inbox
-        self.put = put
         self.slot = 0
         self.stream = torch.npu.Stream(device=inbox.device)
         self.arrival = torch.zeros(1, dtype=torch.int32, device=inbox.device)
@@ -55,7 +53,7 @@ class _OwnerPut:
                 if peer == plan.rank:
                     target.copy_(local)
                 else:
-                    self.put(target, local, peer)
+                    shmem.put(target, local, peer)
             # The scalar rendezvous includes the preceding puts on every producer's stream.
             dist.all_reduce(self.arrival, group=self.group, async_op=True).wait()
             received.copy_(inbox[:received.numel()])
@@ -74,8 +72,8 @@ def owner_put_workspace(plans, heap_size_bytes, data_engine):
     capacity = max(max(p.widths) * p.size for p in plans)
     configurations = [None] * plans[0].size
     dist.all_gather_object(configurations, (capacity, data_engine), group=group)
-    if len(set(configurations)) != 1 or data_engine not in ("mte", "sdma"):
-        raise ValueError("SHMEM members must agree on the Muon inbox capacity and engine (mte or sdma)")
+    if len(set(configurations)) != 1 or data_engine != "mte":
+        raise ValueError("SHMEM members must agree on the Muon inbox capacity and use the mte engine")
     shmem.acquire(group, heap_size_bytes=heap_size_bytes)
     try:
         inbox = shmem.empty(2, capacity, dtype=torch.bfloat16)
@@ -83,7 +81,7 @@ def owner_put_workspace(plans, heap_size_bytes, data_engine):
         shmem.release()
         raise
     try:
-        transport = _OwnerPut(group, inbox, shmem.put if data_engine == "mte" else _put_sdma)
+        transport = _OwnerPut(group, inbox)
         shmem.host_barrier()
         try:
             yield transport

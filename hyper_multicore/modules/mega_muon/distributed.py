@@ -198,7 +198,7 @@ class DistributedMegaMuon:
     @contextmanager
     def one_sided(cls, plans: Sequence[MuonShardPlan], *, heap_size_bytes: int | None = None,
                   data_engine: str = "mte"):
-        """Use SHMEM puts on one ordered root. The sdma engine requires mapped peer addresses."""
+        """Use SHMEM puts on one ordered root with the MTE data engine."""
         from .one_sided import owner_put_workspace
 
         with owner_put_workspace(plans, heap_size_bytes, data_engine) as transport:

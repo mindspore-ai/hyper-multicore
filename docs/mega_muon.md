@@ -41,7 +41,7 @@ pipeline.finish()
 并在回调返回后释放它。动量状态和梯度使用独立的 FP32 存储。
 
 在支持 [SHMEM](shmem.md) 的组上，还可以用 `DistributedMegaMuon.one_sided(plans)` 上下文限域创建
-对称 inbox。所有组员使用同样的 inbox 容量及数据引擎。SDMA 路径需要可映射的 peer 地址。
+对称 inbox。所有组员使用同样的 inbox 容量，并通过 SHMEM 的 MTE 路径交换。
 
 ## Newton–Schulz 与写回
 

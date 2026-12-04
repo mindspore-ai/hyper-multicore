@@ -39,7 +39,7 @@ def test_distributed_mega_muon_peer_puts() -> None:
         with pytest.raises(ValueError, match="engine"):
             with DistributedMegaMuon.one_sided(plans, data_engine="invalid"):
                 pass
-        for engine in ("hccl", "paired", "mte", "sdma"):
+        for engine in ("hccl", "paired", "mte"):
             result = []
             if engine == "paired":
                 plans = [MuonShardPlan(group, shapes, [(step + i // 2) % size for i in range(3)],
