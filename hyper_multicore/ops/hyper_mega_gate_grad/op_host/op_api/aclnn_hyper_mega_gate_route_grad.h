@@ -22,14 +22,18 @@ extern "C" {
  * logits and route_scores are FP32 [tokens, experts]; selected_scores,
  * grad_routing_weights and INT64 expert_indices are [tokens, top_k];
  * normalization_denominator is FP32 [tokens, 1]. runtime_config and
- * diagnostic_buffer are borrowed contiguous UINT8 vectors on the same device.
+ * diagnostic_buffer are borrowed contiguous ND UINT8 views on the same device.
+ * The runtime view must hold the complete runtime header and start at a 4-byte
+ * aligned address. A nonempty diagnostic view must start at a 64-byte aligned
+ * address. An empty diagnostic view is valid when diagnostics are disabled.
  * grad_logits is caller-owned contiguous FP32 [tokens, experts] storage.
  *
  * @param top_k Number of selected experts in [1, experts].
  * @param routed_scaling_factor Finite scale used by the forward Route.
  * @param workspaceSize Receives the required temporary workspace in bytes.
  * @param executor Receives the prepared executor on success.
- * @return ACLNN_SUCCESS on success, or an ACLNN parameter/executor error.
+ * @return ACLNN_SUCCESS on success, ACLNN_ERR_PARAM_INVALID for an invalid
+ * resource view, or another ACLNN parameter/executor error.
  */
 ACLNN_API aclnnStatus aclnnHyperMegaGateRouteGradGetWorkspaceSize(
   const aclTensor *logits, const aclTensor *route_scores, const aclTensor *selected_scores,

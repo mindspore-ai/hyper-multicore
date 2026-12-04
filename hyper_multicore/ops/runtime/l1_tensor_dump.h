@@ -12,6 +12,7 @@
 #define MULTICORE_SCHEDULER_L1_TENSOR_DUMP_H
 
 #include "kernel_operator.h"
+#include "runtime_storage_bounds.h"
 
 namespace MulticoreRuntime {
 
@@ -51,31 +52,56 @@ struct L1DumpRecord {
 };
 
 static_assert(sizeof(L1DumpHeader) == 32, "L1DumpHeader ABI must remain 32 bytes");
-static_assert(sizeof(L1DumpRecord) == 64, "L1DumpRecord ABI must remain one 64-byte data-cache line");
+static_assert(sizeof(L1DumpRecord) == DIAGNOSTIC_BUFFER_ALIGNMENT,
+              "L1DumpRecord ABI must remain one 64-byte data-cache line");
 
-__aicore__ inline void CaptureL1TaskTensors(GM_ADDR buffer, GM_ADDR *parameters, uint32_t task_id, uint32_t phase,
-                                            uint32_t worker_id) {
-  __gm__ uint8_t *dump_buffer = (__gm__ uint8_t *)(buffer);
+__aicore__ inline bool ReadL1DumpHeader(GM_ADDR buffer, uint64_t buffer_bytes, L1DumpHeader &header) {
+  const bool has_buffer_bounds = buffer_bytes != UINT64_MAX;
+  if (has_buffer_bounds && (buffer == nullptr || buffer_bytes < sizeof(L1DumpHeader) ||
+                            reinterpret_cast<uint64_t>(buffer) % DIAGNOSTIC_BUFFER_ALIGNMENT != 0)) {
+    AscendC::Trap();
+    return false;
+  }
   GlobalTensor<uint32_t> header_words;
-  header_words.SetGlobalBuffer((__gm__ uint32_t *)(dump_buffer), sizeof(L1DumpHeader) / sizeof(uint32_t));
+  header_words.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(buffer), sizeof(L1DumpHeader) / sizeof(uint32_t));
   DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(header_words[0]);
   PipeBarrier<PIPE_ALL>();
   if (header_words.GetValue(0) != L1_DUMP_MAGIC || header_words.GetValue(1) != L1_DUMP_VERSION ||
       header_words.GetValue(2) == 0) {
+    return false;
+  }
+  header.record_count = header_words.GetValue(3);
+  header.record_stride = header_words.GetValue(4);
+  header.records_offset = header_words.GetValue(5);
+  header.payload_offset = header_words.GetValue(6);
+  header.total_bytes = header_words.GetValue(7);
+  const uint64_t records_end =
+    static_cast<uint64_t>(header.records_offset) + static_cast<uint64_t>(header.record_count) * header.record_stride;
+  if (header.record_count > L1_DUMP_MAX_RECORDS || header.record_stride != sizeof(L1DumpRecord) ||
+      header.records_offset < sizeof(L1DumpHeader) ||
+      (has_buffer_bounds && header.records_offset % DIAGNOSTIC_BUFFER_ALIGNMENT != 0) ||
+      records_end > header.payload_offset || header.payload_offset > header.total_bytes ||
+      header.total_bytes > buffer_bytes) {
+    AscendC::Trap();
+    return false;
+  }
+  return true;
+}
+
+/**
+ * @brief Capture the selected task tensors into the borrowed diagnostic view.
+ * @param buffer_bytes Writable view length in bytes from buffer. The caller
+ * supplies source tensor addresses valid for the selected records.
+ */
+__aicore__ inline void CaptureL1TaskTensors(GM_ADDR buffer, GM_ADDR *parameters, uint32_t task_id, uint32_t phase,
+                                            uint32_t worker_id, uint64_t buffer_bytes) {
+  L1DumpHeader header{};
+  if (!ReadL1DumpHeader(buffer, buffer_bytes, header)) {
     return;
   }
-  uint32_t record_count = header_words.GetValue(3);
-  uint32_t record_stride = header_words.GetValue(4);
-  uint32_t records_offset = header_words.GetValue(5);
-  uint32_t payload_offset = header_words.GetValue(6);
-  uint32_t total_bytes = header_words.GetValue(7);
-  uint64_t records_end = static_cast<uint64_t>(records_offset) + static_cast<uint64_t>(record_count) * record_stride;
-  if (record_count > L1_DUMP_MAX_RECORDS || record_stride != sizeof(L1DumpRecord) ||
-      records_offset < sizeof(L1DumpHeader) || records_end > payload_offset || payload_offset > total_bytes) {
-    AscendC::Trap();
-  }
-  for (uint32_t record_index = 0; record_index < record_count; ++record_index) {
-    __gm__ uint8_t *record_address = dump_buffer + records_offset + record_index * record_stride;
+  auto *dump_buffer = reinterpret_cast<__gm__ uint8_t *>(buffer);
+  for (uint32_t record_index = 0; record_index < header.record_count; ++record_index) {
+    __gm__ uint8_t *record_address = dump_buffer + header.records_offset + record_index * header.record_stride;
     GlobalTensor<uint32_t> record_words;
     record_words.SetGlobalBuffer((__gm__ uint32_t *)(record_address), sizeof(L1DumpRecord) / sizeof(uint32_t));
     DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(record_words[0]);
@@ -90,9 +116,10 @@ __aicore__ inline void CaptureL1TaskTensors(GM_ADDR buffer, GM_ADDR *parameters,
     uint32_t parameter_position = record_words.GetValue(2);
     uint32_t record_payload_offset = record_words.GetValue(5);
     uint32_t payload_bytes = record_words.GetValue(6);
-    if (record_payload_offset < payload_offset ||
-        static_cast<uint64_t>(record_payload_offset) + payload_bytes > total_bytes) {
+    if (record_payload_offset < header.payload_offset ||
+        static_cast<uint64_t>(record_payload_offset) + payload_bytes > header.total_bytes) {
       AscendC::Trap();
+      return;
     }
     if (payload_bytes != 0) {
       GlobalTensor<uint8_t> source_bytes;
@@ -111,6 +138,12 @@ __aicore__ inline void CaptureL1TaskTensors(GM_ADDR buffer, GM_ADDR *parameters,
     DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE>(record_words[0]);
     PipeBarrier<PIPE_ALL>();
   }
+}
+
+// Legacy worker launches supply a trusted diagnostic allocation via its header.
+__aicore__ inline void CaptureL1TaskTensors(GM_ADDR buffer, GM_ADDR *parameters, uint32_t task_id, uint32_t phase,
+                                            uint32_t worker_id) {
+  CaptureL1TaskTensors(buffer, parameters, task_id, phase, worker_id, UINT64_MAX);
 }
 
 }  // namespace MulticoreRuntime

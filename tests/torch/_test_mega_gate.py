@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,9 +34,13 @@ import torch_npu  # noqa: F401  pylint: disable=unused-import
 from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
+from hyper_multicore._loader import require_multicore_environment
 from hyper_multicore.diagnostics import profiler as multicore_profiler
+from hyper_multicore.diagnostics.dump import api as dump_api
+from hyper_multicore.diagnostics.dump.l1 import L1_DUMP_ALIGNMENT
 from hyper_multicore.modules.mega_gate import MegaGate
 from hyper_multicore.modules.mega_gate.diagnostics import MEGA_GATE_ROUTE_GRAD_STAGE_NAMES
+from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES
 from hyper_multicore.torch import ops
 # pylint: enable=wrong-import-position
 
@@ -514,6 +521,34 @@ def _check_mega_gate_grad_pipeline_profile() -> None:
         assert [event["args"]["task_id"] for event in worker_events] == list(range(stage_count))
 
 
+def _check_mega_gate_l1_dump_offset_view() -> None:
+    """Capture the Route input into an aligned view with backing storage on both sides."""
+    gate = _make_gate()
+    hidden, weight, bias = _make_inputs(1, 1, seed=38)
+    _set_parameters(gate, weight, bias)
+    prepare = dump_api._prepare_l1_dump  # pylint: disable=protected-access
+
+    def _prepare_offset_view(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        prepared.buffer = _offset_byte_view(prepared.buffer, L1_DUMP_ALIGNMENT)
+        return prepared
+
+    with tempfile.TemporaryDirectory() as output_dir:
+        config = dump_api.TensorDumpConfig(
+            output_dir, level="L1", kernel_names="HyperMegaGateRoute", stages="Softplus",
+            core_ids=0, io="input",
+        )
+        with torch.no_grad(), patch.object(dump_api, "_prepare_l1_dump", _prepare_offset_view):
+            with dump_api.tensor_dump(config) as dumper:
+                logits, _, _ = gate(hidden)
+        manifest_path, = dumper.last_manifest_paths
+        invocation, = json.loads(manifest_path.read_text(encoding="utf-8"))["invocations"]
+        task, = invocation["tasks"]
+        entry, = task["tensors"]
+        captured = torch.load(manifest_path.parent / entry["file"], map_location="cpu", weights_only=True)
+        torch.testing.assert_close(captured, logits.float().reshape_as(captured).cpu(), rtol=0, atol=0)
+
+
 def _check_mega_gate_symbol_resolution_concurrency() -> None:
     """Initialize Route and RouteGrad symbols safely from concurrent threads."""
     worker_count = 4
@@ -719,6 +754,12 @@ def _check_mega_gate_dynamic_backward_parity() -> None:
         )
 
 
+def _offset_byte_view(buffer: torch.Tensor, offset: int) -> torch.Tensor:
+    """Preserve the bytes in a contiguous view of a larger allocation."""
+    padding = buffer.new_zeros(offset)
+    return torch.cat((padding, buffer, padding))[offset:-offset]
+
+
 def _check_mega_gate_route_score_operation_order(tokens: int, experts: int) -> None:
     """Check score rounding directly, including Softplus threshold and tiny-exponential branches."""
     torch.manual_seed(2302)
@@ -732,13 +773,16 @@ def _check_mega_gate_route_score_operation_order(tokens: int, experts: int) -> N
     gate = _make_gate()
     plan = gate._plan(logits)  # pylint: disable=protected-access
     correction_bias = torch.zeros(experts, device=_DEVICE, dtype=torch.float32)
+    runtime = plan.route_runtime.runtime_config
+    runtime_view = _offset_byte_view(runtime, 4)
+    diagnostic_view = _offset_byte_view(runtime, L1_DUMP_ALIGNMENT)
     outputs = ops._mega_gate_route(  # pylint: disable=protected-access
         logits,
         correction_bias,
         correction_bias,
         plan.vision_mask_placeholder,
-        plan.route_runtime.runtime_config,
-        plan.route_runtime.runtime_config,
+        runtime_view,
+        diagnostic_view,
         top_k=6,
         routed_scaling_factor=_SCALING,
         use_vision_bias=False,
@@ -766,9 +810,11 @@ def _check_mega_gate_route_grad_operation_order(top_k: int) -> None:
     gate = _make_gate()
     plan = gate._plan(logits)  # pylint: disable=protected-access
     runtime = plan.route_grad_k1_runtime if top_k == 1 else plan.route_grad_runtime
+    runtime_view = _offset_byte_view(runtime.runtime_config, 4)
+    diagnostic_view = _offset_byte_view(runtime.runtime_config, L1_DUMP_ALIGNMENT)
     actual = ops._mega_gate_route_grad(  # pylint: disable=protected-access
         logits.detach(), scores.detach(), selected.detach(), denominator.detach(),
-        indices, upstream, runtime.runtime_config, runtime.runtime_config,
+        indices, upstream, runtime_view, diagnostic_view,
         top_k=top_k, routed_scaling_factor=_SCALING,
     )
     torch.npu.synchronize()
@@ -866,6 +912,86 @@ def _check_mega_gate_route_grad_extremes() -> None:
     torch.testing.assert_close(actual[finite], expected[finite], rtol=1.0e-5, atol=1.0e-6)
 
 
+def _check_mega_gate_aclnn_rejects_invalid_buffers() -> None:
+    """Verify resource validation at both ACLNN workspace entries without launching."""
+    logits = torch.empty((2, 2), device=_DEVICE, dtype=torch.float32)
+    selected = logits.new_empty((2, 1))
+    indices = selected.new_empty(selected.shape, dtype=torch.int64)
+    plan = _make_gate()._plan(logits)  # pylint: disable=protected-access
+    runtime = plan.route_runtime.runtime_config
+    bias = logits.new_empty((2,))
+    scores = torch.empty_like(logits)
+    denominator = torch.empty_like(selected)
+    weights = torch.empty_like(selected)
+    grad_logits = torch.empty_like(logits)
+    grad_weights = torch.empty_like(selected)
+    vendor = require_multicore_environment()
+    acl = ctypes.CDLL("libnnopbase.so")
+    op_api = ctypes.CDLL(str(vendor / "op_api" / "lib" / "libcust_opapi.so"))
+    pointer = ctypes.c_void_p
+    dims = ctypes.POINTER(ctypes.c_int64)
+    acl.aclCreateTensor.argtypes = [dims, ctypes.c_uint64, ctypes.c_int, dims, ctypes.c_int64,
+                                   ctypes.c_int, dims, ctypes.c_uint64, pointer]
+    acl.aclCreateTensor.restype = pointer
+    acl.aclDestroyTensor.argtypes = [pointer]
+    acl.aclDestroyAclOpExecutor.argtypes = [pointer]
+
+    # Values from acl_base_rt.h and opdev/op_errno.h.
+    acl_types = {torch.float32: 0, torch.uint8: 4, torch.int64: 9, torch.bool: 12}
+    acl_format_nd = 2
+    aclnn_err_param_invalid = 161002
+
+    def _make_descriptor(tensor: torch.Tensor, resources: ExitStack, *, shifted_base: bool = False):
+        shape = (ctypes.c_int64 * tensor.ndim)(*tensor.shape)
+        strides = (ctypes.c_int64 * tensor.ndim)(*tensor.stride())
+        storage = tensor.untyped_storage()
+        capacity = storage.nbytes() // tensor.element_size()
+        offset, address = tensor.storage_offset(), storage.data_ptr()
+        if shifted_base:
+            # An external descriptor can have a shifted base and zero view offset.
+            capacity, address = tensor.numel(), address + 1
+        storage_shape = (ctypes.c_int64 * 1)(capacity)
+        descriptor = acl.aclCreateTensor(shape, tensor.ndim, acl_types[tensor.dtype], strides, offset,
+                                         acl_format_nd, storage_shape, 1, address)
+        assert descriptor
+        resources.callback(acl.aclDestroyTensor, descriptor)
+        return descriptor
+
+    def _describe(resources: ExitStack, *tensors: torch.Tensor):
+        return [_make_descriptor(tensor, resources) for tensor in tensors]
+
+    for name, runtime_view, diagnostic_view, shifted_base in (
+        ("short runtime", runtime[:RUNTIME_HEADER_BYTES - 1], runtime, False),
+        ("unaligned runtime view", runtime[1:], runtime, False),
+        ("unaligned runtime base", runtime[:-1], runtime, True),
+        ("unaligned diagnostic view", runtime, runtime[4:], False),
+    ):
+        with ExitStack() as resources:
+            runtime_desc = _make_descriptor(runtime_view, resources, shifted_base=shifted_base)
+            diagnostic_desc = _make_descriptor(diagnostic_view, resources)
+
+            route = (_describe(resources, logits, bias, bias, plan.vision_mask_placeholder) +
+                     [runtime_desc, diagnostic_desc] +
+                     _describe(resources, weights, indices, scores, selected, denominator))
+            grad = (_describe(resources, logits, scores, selected, denominator, indices, grad_weights) +
+                    [runtime_desc, diagnostic_desc] + _describe(resources, grad_logits))
+            for query, descriptors, vision_flag in (
+                (op_api.aclnnHyperMegaGateRouteGetWorkspaceSize, route, [False]),
+                (op_api.aclnnHyperMegaGateRouteGradGetWorkspaceSize, grad, []),
+            ):
+                query.argtypes = ([pointer] * len(descriptors) + [ctypes.c_int64, ctypes.c_double] +
+                                  [ctypes.c_bool] * len(vision_flag) +
+                                  [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(pointer)])
+                executor = pointer()
+                workspace = ctypes.c_uint64()
+                status = query(*descriptors, 1, _SCALING, *vision_flag, ctypes.byref(workspace), ctypes.byref(executor))
+                if executor:
+                    resources.callback(acl.aclDestroyAclOpExecutor, executor)
+                assert status == aclnn_err_param_invalid and not executor, (
+                    f"{query.__name__} with {name} returned {status}, executor={executor.value}"
+                )
+
+
 def test_mega_gate_basic_parity() -> None:
     """Check one representative native forward and backward path."""
     torch.manual_seed(2401)
@@ -899,6 +1025,7 @@ def test_mega_gate_route_math_parity() -> None:
     for tokens, top_k in ((8193, 1), (16384, 7)):
         _check_mega_gate_route_grad_batch_parity(tokens, top_k)
     _check_mega_gate_route_grad_extremes()
+    _check_mega_gate_aclnn_rejects_invalid_buffers()
 
 
 def test_mega_gate_training_graphs() -> None:
@@ -912,6 +1039,7 @@ def test_mega_gate_pipeline_profile() -> None:
     """Validate forward and backward stage traces in one NPU worker."""
     _check_mega_gate_pipeline_profile()
     _check_mega_gate_grad_pipeline_profile()
+    _check_mega_gate_l1_dump_offset_view()
 
 
 def test_mega_gate_symbol_resolution_concurrency() -> None:

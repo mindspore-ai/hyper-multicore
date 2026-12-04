@@ -14,6 +14,23 @@
 
 namespace MulticoreRuntime {
 
+// The caller has already checked that the runtime header can be read.
+__aicore__ inline bool holdsCycleProfileRecords(__gm__ uint8_t *runtime, GM_ADDR diagnostic_buffer,
+                                               uint64_t diagnostic_buffer_bytes) {
+  if (!isCycleProfileEnabled(runtime)) {
+    return true;
+  }
+  if (diagnostic_buffer == nullptr ||
+      reinterpret_cast<uint64_t>(diagnostic_buffer) % DIAGNOSTIC_BUFFER_ALIGNMENT != 0) {
+    return false;
+  }
+  const uint64_t core_header_bytes = sizeof(CycleTraceCoreHeader);
+  const uint64_t record_bytes = sizeof(CycleTraceRecord);
+  const uint64_t aic_stride = core_header_bytes + getAicProfileRecordCapacity(runtime) * record_bytes;
+  const uint64_t aiv_stride = core_header_bytes + getAivProfileRecordCapacity(runtime) * record_bytes;
+  return getCubeWorkerCapacity(runtime) <= diagnostic_buffer_bytes / (aic_stride + 2 * aiv_stride);
+}
+
 /**
  * @brief Broadcast one ordered AIV task sequence to every active worker.
  *
@@ -24,14 +41,43 @@ namespace MulticoreRuntime {
 template <typename Derived>
 class AivPipelineWorkerBase {
  public:
-  __aicore__ inline void Init(uint32_t worker_id, __gm__ uint8_t *runtime_config, GM_ADDR diagnostic_buffer) {
+  /**
+   * @brief Bind the worker to the vector task queue of runtime_config.
+   *
+   * Returns false without reading past runtime_bytes unless that length holds
+   * an aligned complete header, the layout it describes ends inside runtime_bytes and
+   * the runtime address space, both task counts equal stage_count, and
+   * stage_count fits the task capacity. The diagnostic address and view length
+   * are used to check the record span for profiling and the destination span
+   * for L1 capture.
+   */
+  __aicore__ inline bool BindQueue(uint32_t worker_id, __gm__ uint8_t *runtime_config, uint64_t runtime_bytes,
+                                   uint32_t stage_count, GM_ADDR diagnostic_buffer,
+                                   uint64_t diagnostic_buffer_bytes) {
+    if (runtime_config == nullptr || runtime_bytes < sizeof(RuntimeHeader) ||
+        reinterpret_cast<uint64_t>(runtime_config) % RUNTIME_BUFFER_ALIGNMENT != 0) {
+      return false;
+    }
+    const uint64_t task_capacity = getRuntimeTaskCapacity(runtime_config);
+    const uint64_t vector_indexs_end = getVectorTaskIndexsEnd(runtime_config);
+    if (vector_indexs_end >= RUNTIME_ADDRESS_SPACE_BYTES || vector_indexs_end > runtime_bytes) {
+      return false;
+    }
+    if (stage_count > task_capacity || getTaskNum(runtime_config) != stage_count ||
+        getTaskIndexNumByTaskType(runtime_config, TaskAiCoreType::TASK_AICORE_VECTOR) !=
+          static_cast<int32_t>(stage_count) ||
+        !holdsCycleProfileRecords(runtime_config, diagnostic_buffer, diagnostic_buffer_bytes)) {
+      return false;
+    }
     worker_id_ = worker_id;
     runtime_config_ = runtime_config;
     diagnostic_buffer_ = diagnostic_buffer;
-    task_capacity_ = getRuntimeTaskCapacity(runtime_config);
-    stage_count_ = static_cast<uint32_t>(
-      getTaskIndexNumByTaskType(runtime_config, TaskAiCoreType::TASK_AICORE_VECTOR));
-    task_ids_ = reinterpret_cast<__gm__ int32_t *>(runtime_config + getVectorTaskIndexsOffset(runtime_config));
+    diagnostic_buffer_bytes_ = diagnostic_buffer_bytes;
+    task_capacity_ = static_cast<uint32_t>(task_capacity);
+    stage_count_ = stage_count;
+    task_ids_ = reinterpret_cast<__gm__ int32_t *>(
+      runtime_config + static_cast<uint32_t>(vector_indexs_end - task_capacity * INT32_T_SIZE));
+    return true;
   }
 
   __aicore__ inline void Process() {
@@ -56,10 +102,12 @@ class AivPipelineWorkerBase {
     static_cast<Derived *>(this)->PopulateDiagnosticInputList(parameters);
     for (uint32_t stage = 0; stage < stage_count_; ++stage) {
       const uint32_t task_id = LoadTaskId(stage);
-      CaptureL1TaskTensors(diagnostic_buffer_, parameters, task_id, L1_DUMP_PHASE_BEFORE, worker_id_);
+      CaptureL1TaskTensors(diagnostic_buffer_, parameters, task_id, L1_DUMP_PHASE_BEFORE, worker_id_,
+                           diagnostic_buffer_bytes_);
       ExecuteTask(task_id);
       AscendC::PipeBarrier<PIPE_ALL>();
-      CaptureL1TaskTensors(diagnostic_buffer_, parameters, task_id, L1_DUMP_PHASE_AFTER, worker_id_);
+      CaptureL1TaskTensors(diagnostic_buffer_, parameters, task_id, L1_DUMP_PHASE_AFTER, worker_id_,
+                           diagnostic_buffer_bytes_);
     }
   }
 
@@ -104,6 +152,7 @@ class AivPipelineWorkerBase {
   __gm__ uint8_t *runtime_config_ = nullptr;
   __gm__ int32_t *task_ids_ = nullptr;
   GM_ADDR diagnostic_buffer_ = nullptr;
+  uint64_t diagnostic_buffer_bytes_ = 0;
 };
 
 }  // namespace MulticoreRuntime

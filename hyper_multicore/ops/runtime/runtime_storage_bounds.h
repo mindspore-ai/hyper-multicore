@@ -22,6 +22,11 @@
 
 namespace MulticoreRuntime {
 
+constexpr int64_t RUNTIME_HEADER_BYTES = 64;
+constexpr size_t RUNTIME_BUFFER_ALIGNMENT = alignof(uint32_t);
+// L1 dump gives each record and payload its own device cache line.
+constexpr size_t DIAGNOSTIC_BUFFER_ALIGNMENT = 64;
+
 struct RuntimeStorageBounds {
   uint64_t runtime_config_bytes;
   uint64_t event_counter_bytes;

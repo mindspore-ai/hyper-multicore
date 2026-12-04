@@ -13,13 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #define __aicore__
 #define __gm__
 
-// Only the unused synchronization primitive needs a host stand-in. Layout and
-// task decoding below compile the production header itself.
+// Host stand-ins for AscendC primitives. Queue binding and ABI reads use the
+// production implementation without instantiating device capture.
+using GM_ADDR = uint8_t *;
+constexpr int PIPE_ALL = 0;
 namespace AscendC {
 enum class HardEvent {};
 struct Pipe {
@@ -30,9 +34,26 @@ template <HardEvent event>
 inline void SetFlag(uint32_t) {}
 template <HardEvent event>
 inline void WaitFlag(uint32_t) {}
+template <int pipe>
+inline void PipeBarrier() {}
+inline uint64_t GetSystemCycle() { return 0; }
+[[noreturn]] inline void Trap() { std::abort(); }
+
+enum class CacheLine { SINGLE_CACHE_LINE, ENTIRE_DATA_CACHE };
+enum class DcciDst { CACHELINE_OUT };
+template <typename T>
+class GlobalTensor {
+ public:
+  void SetGlobalBuffer(T *, size_t);
+  T GetValue(size_t) const;
+  void SetValue(size_t, T);
+  GlobalTensor operator[](size_t) const;
+};
+template <typename T, CacheLine line, DcciDst dst = DcciDst::CACHELINE_OUT>
+inline void DataCacheCleanAndInvalid(GlobalTensor<T>) {}
 }  // namespace AscendC
 using AscendC::GetTPipePtr;
-#include "hyper_multicore/ops/runtime/runtime_config.hpp"
+#include "hyper_multicore/ops/runtime/aiv_pipeline_worker.h"
 #include "hyper_multicore/ops/runtime/runtime_storage_bounds_host.h"
 
 #include "hyper_multicore/ops/common/swiglu_task_options.h"
@@ -96,6 +117,16 @@ extern "C" uint32_t group_list_offset(uint8_t *image, uint32_t worker_id) {
 
 extern "C" void read_task(uint8_t *image, uint32_t index, Runtime::TaskDesc *result) {
   Runtime::getTaskDesc(image, result, index);
+}
+
+extern "C" uint64_t vector_task_indexs_end(uint8_t *image) {
+  return Runtime::getVectorTaskIndexsEnd(image);
+}
+
+extern "C" bool bind_vector_task_queue(uint8_t *image, uint64_t bytes, uint32_t stage_count) {
+  struct QueueReader : Runtime::AivPipelineWorkerBase<QueueReader> {};
+  QueueReader reader;
+  return reader.BindQueue(0, image, bytes, stage_count, nullptr, 0);
 }
 
 extern "C" void read_layout(uint8_t *image, uint32_t *result) {
