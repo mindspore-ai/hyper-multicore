@@ -146,8 +146,8 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 
 | 入口 | 需要的 NPU | 主要覆盖 |
 | --- | --- | --- |
-| [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图和符号解析并发 |
-| [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状前向/反向在多 stream 下与串行 native 执行结果一致 |
+| [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图、符号解析并发和 Tensor dump |
+| [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |
 | [test_mega_moe_profiling.py](torch/test_mega_moe_profiling.py)、[test_mega_moe_tensor_dump.py](torch/test_mega_moe_tensor_dump.py) | 2 | kernel trace 和 tensor dump |

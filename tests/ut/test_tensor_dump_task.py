@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Unit tests for task-level Torch MegaKernel Tensor dump protocol."""
+# pylint: disable=protected-access
 
 import json
 import struct
@@ -33,8 +34,8 @@ from torch import (
 )
 from torch.testing import assert_close
 
-from hyper_multicore.diagnostics.dump import api as tensor_dump
-from hyper_multicore.diagnostics.dump import l1 as tensor_dump_l1
+from hyper_multicore.diagnostics.dumper import api as dump_api
+from hyper_multicore.diagnostics.dumper import _task as task_dump
 from hyper_multicore.diagnostics.common.session import _reset_active_session_for_test
 from hyper_multicore.scheduler.config import TaskAiCoreType, TaskType
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, SplitSpec, TensorSpec
@@ -42,15 +43,15 @@ from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize
 from tests.common.mark_utils import arg_mark
 
 
-def _captured_l1_dump(values, dtype=torch_float32):
-    """Build one Device-like captured L1 record for CPU-only tests."""
+def _captured_task_dump(values, dtype=torch_float32):
+    """Build one Device-like captured Task record for CPU-only tests."""
     payload = torch_tensor(values, dtype=dtype)
     payload_bytes = payload.numel() * payload.element_size()
-    payload_offset = tensor_dump_l1._align_up(
-        tensor_dump_l1.L1_DUMP_RECORDS_OFFSET
-        + tensor_dump_l1.L1_DUMP_MAX_RECORDS * tensor_dump_l1.L1_DUMP_RECORD.size
+    payload_offset = task_dump._align_up(
+        task_dump.TASK_DUMP_RECORDS_OFFSET
+        + task_dump.TASK_DUMP_MAX_RECORDS * task_dump.TASK_DUMP_RECORD.size
     )
-    record = tensor_dump_l1._L1RecordPlan(
+    record = task_dump._TaskDumpRecordPlan(
         task_id=7,
         task_index=2,
         stage="SwiGLU",
@@ -71,18 +72,18 @@ def _captured_l1_dump(values, dtype=torch_float32):
         full_bytes=payload_bytes,
         truncated=False,
         note="task-local test tile",
-        record_offset=tensor_dump_l1.L1_DUMP_RECORDS_OFFSET,
+        record_offset=task_dump.TASK_DUMP_RECORDS_OFFSET,
     )
-    raw_buffer = tensor_dump_l1._pack_l1_buffer((record,))
+    raw_buffer = task_dump._pack_task_buffer((record,))
     raw_buffer[payload_offset:payload_offset + payload_bytes] = bytes(payload.view(torch_uint8).tolist())
     struct.pack_into(
         "<I",
         raw_buffer,
         record.record_offset + 7 * 4,
-        tensor_dump_l1.L1_DUMP_STATUS_CAPTURED,
+        task_dump.TASK_DUMP_STATUS_CAPTURED,
     )
-    prepared = tensor_dump_l1._PreparedL1Dump(
-        runtime_config=torch_ones(1, dtype=torch_uint8),
+    prepared = task_dump._PreparedTaskDump(
+        runtime_config_tensor=torch_ones(1, dtype=torch_uint8),
         buffer=torch_frombuffer(raw_buffer, dtype=torch_uint8).clone(),
         records=(record,),
         total_bytes=len(raw_buffer),
@@ -90,8 +91,8 @@ def _captured_l1_dump(values, dtype=torch_float32):
     return prepared
 
 
-class TestL1DumpProtocol(unittest.TestCase):
-    """Validate the fixed L1 record ABI and Torch Tensor decoding."""
+class TestTaskDumpProtocol(unittest.TestCase):
+    """Validate the fixed Task record ABI and Torch Tensor decoding."""
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -100,9 +101,9 @@ class TestL1DumpProtocol(unittest.TestCase):
         Description: Decodes captured record.
         Expectation: Decodes captured record.
         """
-        prepared = _captured_l1_dump([1.5, -2.0])
+        prepared = _captured_task_dump([1.5, -2.0])
 
-        snapshots = tensor_dump_l1._decode_l1_dump(prepared)
+        snapshots = task_dump._decode_task_dump(prepared)
 
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshots[0].record.task_id, 7)
@@ -116,9 +117,9 @@ class TestL1DumpProtocol(unittest.TestCase):
         Description: Keep the original bfloat16 dtype when decoding Device payload bytes.
         Expectation: Decodes bfloat16 without conversion.
         """
-        prepared = _captured_l1_dump([1.5, -2.0], dtype=torch_bfloat16)
+        prepared = _captured_task_dump([1.5, -2.0], dtype=torch_bfloat16)
 
-        snapshot = tensor_dump_l1._decode_l1_dump(prepared)[0]
+        snapshot = task_dump._decode_task_dump(prepared)[0]
 
         self.assertEqual(snapshot.original_dtype, "bfloat16")
         self.assertEqual(snapshot.stored_dtype, "bfloat16")
@@ -132,13 +133,13 @@ class TestL1DumpProtocol(unittest.TestCase):
         Description: Rejects record not captured by device.
         Expectation: Rejects record not captured by device.
         """
-        prepared = _captured_l1_dump([1.0])
+        prepared = _captured_task_dump([1.0])
         prepared.buffer[
-            tensor_dump_l1.L1_DUMP_RECORDS_OFFSET + 7 * 4
-        ] = tensor_dump_l1.L1_DUMP_STATUS_PENDING
+            task_dump.TASK_DUMP_RECORDS_OFFSET + 7 * 4
+        ] = task_dump.TASK_DUMP_STATUS_PENDING
 
         with self.assertRaisesRegex(RuntimeError, "was not captured"):
-            tensor_dump_l1._decode_l1_dump(prepared)
+            task_dump._decode_task_dump(prepared)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -179,7 +180,7 @@ class TestL1DumpProtocol(unittest.TestCase):
             SplitSpec([(0, 0)], lambda _: 1, [0]),
             -1,
             None,
-            diagnostic_name="SwiGLU",
+            diagnostic_stage_name="SwiGLU",
         )
         graph = ComputeGraph().add_op(operator)
         runtime_bytes = torch_frombuffer(
@@ -187,15 +188,15 @@ class TestL1DumpProtocol(unittest.TestCase):
             dtype=torch_uint8,
         ).clone()
         runtime = SimpleNamespace(
-            host_config=runtime_config,
+            diagnostic_runtime_config=runtime_config,
             task_stage_names={0: "SwiGLU"},
             owner_label="Expert",
             metadata=SimpleNamespace(task_owner_ids={0: 4}),
-            normal_tensor=runtime_bytes,
+            runtime_config_tensor=runtime_bytes,
         )
-        config = tensor_dump.TensorDumpConfig("dump", level="L1", stages="SwiGLU")
+        config = dump_api.DumpConfig("dump", level="task", stages="SwiGLU")
 
-        prepared = tensor_dump_l1._prepare_l1_dump(
+        prepared = task_dump._prepare_task_dump(
             runtime,
             graph,
             (torch_ones(2), torch_zeros(2)),
@@ -211,15 +212,15 @@ class TestL1DumpProtocol(unittest.TestCase):
         self.assertEqual({record.core_type for record in prepared.records}, {"AIV"})
         self.assertEqual({record.owner_id for record in prepared.records}, {4})
         self.assertEqual(
-            prepared.runtime_config[
-                tensor_dump_l1.RuntimeConfigC.diagnostic_mode.offset
+            prepared.runtime_config_tensor[
+                task_dump.RuntimeConfigC.diagnostic_mode.offset
             ].item(),
-            tensor_dump_l1.L1_DIAGNOSTIC_MODE,
+            task_dump.DeviceDiagnosticMode.TASK_TENSOR_DUMP,
         )
 
 
-class TestL1DumpExport(unittest.TestCase):
-    """Validate L1 complete launch arguments and task-centric export layout."""
+class TestTaskDumpExport(unittest.TestCase):
+    """Validate Task complete launch arguments and task-centric export layout."""
 
     def tearDown(self) -> None:
         """Reset the process-local diagnostic session after each test."""
@@ -232,27 +233,27 @@ class TestL1DumpExport(unittest.TestCase):
         Description: Exports task files and metadata.
         Expectation: Exports task files and metadata.
         """
-        prepared = _captured_l1_dump([4.0, 6.0])
+        prepared = _captured_task_dump([4.0, 6.0])
         with tempfile.TemporaryDirectory() as output_dir:
-            config = tensor_dump.TensorDumpConfig(
+            config = dump_api.DumpConfig(
                 output_dir,
-                level="L1",
+                level="task",
                 stages="SwiGLU",
                 directions="forward",
             )
             with mock.patch.object(
-                tensor_dump,
-                "_prepare_l1_dump",
+                dump_api,
+                "_prepare_task_dump",
                 return_value=prepared,
             ):
-                with tensor_dump.tensor_dump(config) as dumper:
+                with dump_api.dump(config) as dumper:
                     events = torch_zeros(16)
                     call = dumper._acquire_call(
                         "graph", ("parameter",), kernel_name="test_kernel", direction="forward",
-                        rank=0, device="cpu", runtime=SimpleNamespace(normal_tensor="normal"),
+                        rank=0, device="cpu", runtime=SimpleNamespace(runtime_config_tensor="normal"),
                         event_counters=events,
                     )
-                    self.assertIs(call.runtime_config, prepared.runtime_config)
+                    self.assertIs(call.runtime_config_tensor, prepared.runtime_config_tensor)
                     self.assertIs(call.diagnostic_buffer, prepared.buffer)
                     self.assertIs(call.event_counters, events)
                     call.complete()
@@ -265,8 +266,8 @@ class TestL1DumpExport(unittest.TestCase):
             task_path = manifest_path.parent / task["metadataFile"]
             task_document = json.loads(task_path.read_text(encoding="utf-8"))
 
-            self.assertEqual(manifest["level"], "L1")
-            self.assertEqual(manifest["schemaVersion"], 4)
+            self.assertEqual(manifest["level"], "task")
+            self.assertEqual(manifest["schemaVersion"], 5)
             self.assertEqual(manifest["tensorSerialization"], "torch.save")
             self.assertEqual(manifest["tensorFileLayout"], "stage_only")
             self.assertEqual(manifest["capturePhaseSemantics"], "task_boundary")

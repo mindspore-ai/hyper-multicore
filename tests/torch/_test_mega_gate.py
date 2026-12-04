@@ -35,9 +35,10 @@ from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
 from hyper_multicore._loader import require_multicore_environment
+from hyper_multicore.diagnostics import dumper
 from hyper_multicore.diagnostics import profiler as multicore_profiler
-from hyper_multicore.diagnostics.dump import api as dump_api
-from hyper_multicore.diagnostics.dump.l1 import L1_DUMP_ALIGNMENT
+from hyper_multicore.diagnostics.dumper import api as dump_api
+from hyper_multicore.diagnostics.dumper._task import TASK_DUMP_ALIGNMENT
 from hyper_multicore.modules.mega_gate import MegaGate
 from hyper_multicore.modules.mega_gate.diagnostics import MEGA_GATE_ROUTE_GRAD_STAGE_NAMES
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES
@@ -468,7 +469,7 @@ def _check_mega_gate_pipeline_profile() -> None:
         for _ in range(5):
             gate(hidden)
         torch.npu.synchronize()
-        with multicore_profiler.mega_kernel_profile(detailed_task_names=True) as profiler:
+        with multicore_profiler.profile(detailed_task_names=True) as profiler:
             gate(hidden)
             profiler.step()
     with tempfile.TemporaryDirectory() as output_dir:
@@ -498,7 +499,7 @@ def _check_mega_gate_grad_pipeline_profile() -> None:
     logits_gradient = torch.randn_like(logits)
     routing_gradient = torch.randn_like(routing_weights)
     torch.npu.synchronize()
-    with multicore_profiler.mega_kernel_profile(detailed_task_names=True) as profiler:
+    with multicore_profiler.profile(detailed_task_names=True) as profiler:
         torch.autograd.grad(
             (logits, routing_weights),
             (hidden, gate.weight),
@@ -521,27 +522,27 @@ def _check_mega_gate_grad_pipeline_profile() -> None:
         assert [event["args"]["task_id"] for event in worker_events] == list(range(stage_count))
 
 
-def _check_mega_gate_l1_dump_offset_view() -> None:
+def _check_mega_gate_task_dump_offset_view() -> None:
     """Capture the Route input into an aligned view with backing storage on both sides."""
     gate = _make_gate()
     hidden, weight, bias = _make_inputs(1, 1, seed=38)
     _set_parameters(gate, weight, bias)
-    prepare = dump_api._prepare_l1_dump  # pylint: disable=protected-access
+    prepare = dump_api._prepare_task_dump  # pylint: disable=protected-access
 
     def _prepare_offset_view(*args, **kwargs):
         prepared = prepare(*args, **kwargs)
-        prepared.buffer = _offset_byte_view(prepared.buffer, L1_DUMP_ALIGNMENT)
+        prepared.buffer = _offset_byte_view(prepared.buffer, TASK_DUMP_ALIGNMENT)
         return prepared
 
     with tempfile.TemporaryDirectory() as output_dir:
-        config = dump_api.TensorDumpConfig(
-            output_dir, level="L1", kernel_names="HyperMegaGateRoute", stages="Softplus",
+        config = dump_api.DumpConfig(
+            output_dir, level="task", kernel_names="HyperMegaGateRoute", stages="Softplus",
             core_ids=0, io="input",
         )
-        with torch.no_grad(), patch.object(dump_api, "_prepare_l1_dump", _prepare_offset_view):
-            with dump_api.tensor_dump(config) as dumper:
+        with torch.no_grad(), patch.object(dump_api, "_prepare_task_dump", _prepare_offset_view):
+            with dump_api.dump(config) as capture:
                 logits, _, _ = gate(hidden)
-        manifest_path, = dumper.last_manifest_paths
+        manifest_path, = capture.last_manifest_paths
         invocation, = json.loads(manifest_path.read_text(encoding="utf-8"))["invocations"]
         task, = invocation["tasks"]
         entry, = task["tensors"]
@@ -773,9 +774,9 @@ def _check_mega_gate_route_score_operation_order(tokens: int, experts: int) -> N
     gate = _make_gate()
     plan = gate._plan(logits)  # pylint: disable=protected-access
     correction_bias = torch.zeros(experts, device=_DEVICE, dtype=torch.float32)
-    runtime = plan.route_runtime.runtime_config
+    runtime = plan.route_diagnostics.runtime_config_tensor
     runtime_view = _offset_byte_view(runtime, 4)
-    diagnostic_view = _offset_byte_view(runtime, L1_DUMP_ALIGNMENT)
+    diagnostic_view = _offset_byte_view(runtime, TASK_DUMP_ALIGNMENT)
     outputs = ops._mega_gate_route(  # pylint: disable=protected-access
         logits,
         correction_bias,
@@ -809,9 +810,9 @@ def _check_mega_gate_route_grad_operation_order(top_k: int) -> None:
 
     gate = _make_gate()
     plan = gate._plan(logits)  # pylint: disable=protected-access
-    runtime = plan.route_grad_k1_runtime if top_k == 1 else plan.route_grad_runtime
-    runtime_view = _offset_byte_view(runtime.runtime_config, 4)
-    diagnostic_view = _offset_byte_view(runtime.runtime_config, L1_DUMP_ALIGNMENT)
+    diagnostics = plan.route_grad_k1_diagnostics if top_k == 1 else plan.route_grad_diagnostics
+    runtime_view = _offset_byte_view(diagnostics.runtime_config_tensor, 4)
+    diagnostic_view = _offset_byte_view(diagnostics.runtime_config_tensor, TASK_DUMP_ALIGNMENT)
     actual = ops._mega_gate_route_grad(  # pylint: disable=protected-access
         logits.detach(), scores.detach(), selected.detach(), denominator.detach(),
         indices, upstream, runtime_view, diagnostic_view,
@@ -841,11 +842,12 @@ def _check_mega_gate_route_grad_batch_parity(tokens: int, top_k: int) -> None:
 
     gate = _make_gate()
     plan = gate._plan(logits)  # pylint: disable=protected-access
-    runtime = plan.route_grad_k1_runtime if top_k == 1 else plan.route_grad_runtime
+    diagnostics = plan.route_grad_k1_diagnostics if top_k == 1 else plan.route_grad_diagnostics
     with torch.no_grad():
         actual = ops._mega_gate_route_grad(  # pylint: disable=protected-access
             logits.detach(), scores.detach(), selected.detach(), denominator.detach(),
-            indices, gradient, runtime.runtime_config, runtime.runtime_config,
+            indices, gradient,
+            diagnostics.runtime_config_tensor, diagnostics.runtime_config_tensor,
             top_k=top_k, routed_scaling_factor=_SCALING,
         )
     torch.npu.synchronize()
@@ -897,8 +899,8 @@ def _check_mega_gate_route_grad_extremes() -> None:
                 denominator.detach(),
                 expert_indices.detach(),
                 routing_gradient,
-                plan.route_grad_runtime.runtime_config,
-                plan.route_grad_runtime.runtime_config,
+                plan.route_grad_diagnostics.runtime_config_tensor,
+                plan.route_grad_diagnostics.runtime_config_tensor,
                 top_k=top_k,
                 routed_scaling_factor=_SCALING,
             )
@@ -918,7 +920,7 @@ def _check_mega_gate_aclnn_rejects_invalid_buffers() -> None:
     selected = logits.new_empty((2, 1))
     indices = selected.new_empty(selected.shape, dtype=torch.int64)
     plan = _make_gate()._plan(logits)  # pylint: disable=protected-access
-    runtime = plan.route_runtime.runtime_config
+    runtime = plan.route_diagnostics.runtime_config_tensor
     bias = logits.new_empty((2,))
     scores = torch.empty_like(logits)
     denominator = torch.empty_like(selected)
@@ -1039,9 +1041,43 @@ def test_mega_gate_pipeline_profile() -> None:
     """Validate forward and backward stage traces in one NPU worker."""
     _check_mega_gate_pipeline_profile()
     _check_mega_gate_grad_pipeline_profile()
-    _check_mega_gate_l1_dump_offset_view()
+    _check_mega_gate_task_dump_offset_view()
 
 
 def test_mega_gate_symbol_resolution_concurrency() -> None:
     """Resolve Route and RouteGrad symbols safely from concurrent threads."""
     _check_mega_gate_symbol_resolution_concurrency()
+
+
+def test_mega_gate_tensor_dump(tmp_path: Path) -> None:
+    """Read Kernel results and Task input shards through the public dumper API."""
+    gate = _make_gate()
+    hidden, weight, bias = _make_inputs(1, 128, seed=42)
+    _set_parameters(gate, weight, bias)
+    with torch.no_grad():
+        expected = gate(hidden)
+        for level in dumper.DumpLevel:
+            options = ({"tensor_names": "expert_indices"} if level is dumper.DumpLevel.KERNEL else
+                       {"stages": "Softplus", "tensor_names": "logits", "io": "input"})
+            config = dumper.DumpConfig(tmp_path / level.value, level=level, **options)
+            with dumper.dump(config) as capture:
+                actual = gate(hidden)
+            _assert_outputs_match(actual, expected)
+            manifest_path, = capture.last_manifest_paths
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            assert manifest["schemaVersion"] == 5
+            assert manifest["level"] == level.value
+            invocation, = manifest["invocations"]
+            metadata = (invocation["tensors"] if level is dumper.DumpLevel.KERNEL else
+                        [tensor for task in invocation["tasks"] for tensor in task["tensors"]])
+            assert metadata, f"no {level.value} snapshots"
+            reference = expected[2 if level is dumper.DumpLevel.KERNEL else 0].detach().cpu().reshape(-1)
+            captured_elements = 0
+            for tensor in metadata:
+                payload = torch.load(manifest_path.parent / tensor["file"], weights_only=True)
+                start = tensor.get("sourceOffsetBytes", 0) // payload.element_size()
+                torch.testing.assert_close(
+                    payload.reshape(-1), reference[start:start + payload.numel()], rtol=0, atol=0,
+                )
+                captured_elements += payload.numel()
+            assert captured_elements == reference.numel()

@@ -153,7 +153,7 @@ BF16 的图传播根据 `SplitSpec` 和上游张量的分块信息决定任务�
 ### 队列与通信进展
 
 worker 的队列选择、依赖等待和完成发布见[运行时模型](../architecture.md#运行时模型)。
-normal、profile 和支持 L1 dump 的路径复用队列执行逻辑；采集开销仍可能改变运行中实际观察到的就绪顺序。
+normal、profile 和支持 Task dump 的路径复用队列执行逻辑；采集开销仍可能改变运行中实际观察到的就绪顺序。
 
 arch22 BF16 支持 compact、nominal 和专家批处理；compact 的粒度变化先于队列编排。
 arch35 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
@@ -228,7 +228,7 @@ Push 在发布 token 通信通知之前完成概率 PUT，Pull 在更新本地 d
 | 定义入口 | 表达的选择 |
 | --- | --- |
 | [GMM task](../../hyper_multicore/tasks/gmm.py) | GMM 工作覆盖方式 |
-| [SwiGLU task](../../hyper_multicore/tasks/swiglu.py) | 裁剪位置及 tile 遍历方式 |
+| [激活 task](../../hyper_multicore/tasks/activation.py) | 裁剪位置及 tile 遍历方式 |
 | [传输 task](../../hyper_multicore/tasks/alltoall.py) | 传输分块及引擎选择 |
 | [MoE task options](../../hyper_multicore/modules/mega_moe/task_options.py) | 概率应用位置、token 与概率或概率梯度的传输组合 |
 | [Device MoE options](../../hyper_multicore/ops/common/mega_moe/task_options.h) | 设备对组件选项的解释 |

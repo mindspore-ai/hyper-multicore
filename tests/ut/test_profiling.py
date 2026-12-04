@@ -96,7 +96,7 @@ class TestDiagnosticMetadata(unittest.TestCase):
         """
         graph = _graph()
         for operator in graph.topological_sort():
-            operator.diagnostic_name = "Repeated"
+            operator.diagnostic_stage_name = "Repeated"
         metadata = build_graph_metadata(graph, _runtime_config(), DiagnosticSpec("Custom"))
         self.assertEqual(metadata.stage_names, {0: "Repeated", 1: "Repeated"})
 
@@ -176,8 +176,8 @@ class TestDiagnosticMetadata(unittest.TestCase):
         profile = _PreparedProfileRuntime(runtime)
         self.assertEqual(len(created), 2)
         offset = RuntimeConfigC.diagnostic_mode.offset
-        self.assertEqual(struct.unpack_from("<I", runtime.normal_tensor, offset)[0], 0)
-        self.assertEqual(struct.unpack_from("<I", profile.profile_tensor, offset)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", runtime.runtime_config_tensor, offset)[0], 0)
+        self.assertEqual(struct.unpack_from("<I", profile.profile_runtime_config_tensor, offset)[0], 1)
         self.assertEqual(bytes(config), original)
         self.assertEqual((profile.rank, profile.device_id), (3, 7))
 

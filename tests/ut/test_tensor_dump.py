@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for schedule-driven Torch MegaKernel Tensor dump."""
+"""Unit tests for schedule-driven Torch MegaKernel Tensor dumper."""
+# pylint: disable=protected-access
 
 import json
 from pathlib import Path
@@ -31,7 +32,8 @@ from torch.testing import assert_close
 from hyper_multicore.diagnostics import prepare_mega_kernel_diagnostics, schedule
 from hyper_multicore.diagnostics import profiler as torch_profiler
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
-from hyper_multicore.diagnostics.dump import api as tensor_dump
+from hyper_multicore.diagnostics.dumper import api as dump_api
+from hyper_multicore.diagnostics.dumper import _kernel as kernel_dump
 from hyper_multicore.diagnostics.common.session import _reset_active_session_for_test
 from hyper_multicore.scheduler.graph import (
     ComputeGraph,
@@ -44,23 +46,23 @@ from tests.common.mark_utils import arg_mark
 
 
 def _make_test_graph() -> ComputeGraph:
-    """Build a two-stage graph with all three L0 Tensor roles."""
+    """Build a two-stage graph with all three Kernel Tensor roles."""
     graph_input = TensorSpec("input", [2], param_position=0)
     intermediate = TensorSpec("intermediate", [2], param_position=1)
     graph_output = TensorSpec("output", [2], param_position=2)
     first = OperatorNode(
         "up_proj", OpType.GMM, [graph_input], [intermediate], [0, 1], 1,
-        SplitSpec(None, lambda _: 1, [0]), -1, None, diagnostic_name="GMM1",
+        SplitSpec(None, lambda _: 1, [0]), -1, None, diagnostic_stage_name="GMM1",
     )
     second = OperatorNode(
         "down_proj", OpType.GMM, [intermediate], [graph_output], [1, 2], 1,
-        SplitSpec([(0, 0)], lambda _: 1, [0]), -1, None, diagnostic_name="GMM2",
+        SplitSpec([(0, 0)], lambda _: 1, [0]), -1, None, diagnostic_stage_name="GMM2",
     )
     return ComputeGraph().add_op(first).add_op(second).add_edge(first, second)
 
 
 class TestTensorDumpConfig(unittest.TestCase):
-    """Validate L0 configuration normalization and filtering."""
+    """Validate Kernel configuration normalization and filtering."""
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -69,7 +71,7 @@ class TestTensorDumpConfig(unittest.TestCase):
         Description: Normalizes scalar filters.
         Expectation: Normalizes scalar filters.
         """
-        config = tensor_dump.TensorDumpConfig(
+        config = dump_api.DumpConfig(
             "dump", kernel_names="mega_moe", tensor_names="output", roles="final_output",
             directions="forward", ranks=2,
         )
@@ -85,14 +87,14 @@ class TestTensorDumpConfig(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_normalizes_l1_filters(self):
+    def test_normalizes_task_filters(self):
         """Feature: MegaKernel diagnostics.
         Description: Normalizes l1 filters.
         Expectation: Normalizes l1 filters.
         """
-        config = tensor_dump.TensorDumpConfig(
+        config = dump_api.DumpConfig(
             "dump",
-            level="l1",
+            level="TaSk",
             stages="SwiGLU",
             task_ids=3,
             stage_task_indices=1,
@@ -102,7 +104,7 @@ class TestTensorDumpConfig(unittest.TestCase):
             io="output",
         )
 
-        self.assertEqual(config.level, "L1")
+        self.assertEqual(config.level, "task")
         self.assertEqual(config.stages, ("SwiGLU",))
         self.assertEqual(config.task_ids, (3,))
         self.assertEqual(config.core_types, ("AIV",))
@@ -116,11 +118,23 @@ class TestTensorDumpConfig(unittest.TestCase):
         Expectation: Rejects unsupported level and invalid rank.
         """
         with self.assertRaisesRegex(ValueError, "unsupported Tensor dump level"):
-            tensor_dump.TensorDumpConfig("dump", level="L2")
+            dump_api.DumpConfig("dump", level="L2")
         with self.assertRaisesRegex(ValueError, "requires at least one"):
-            tensor_dump.TensorDumpConfig("dump", level="L1")
+            dump_api.DumpConfig("dump", level="task")
         with self.assertRaisesRegex(ValueError, "non-negative integers"):
-            tensor_dump.TensorDumpConfig("dump", ranks=True)
+            dump_api.DumpConfig("dump", ranks=True)
+
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_level_contract_uses_kernel_and_task(self):
+        """Accept the public enum and reject retired level names without aliases."""
+        self.assertIs(dump_api.DumpConfig("dump").level, dump_api.DumpLevel.KERNEL)
+        config = dump_api.DumpConfig("dump", level=dump_api.DumpLevel.TASK, stages="SwiGLU")
+        self.assertIs(config.level, dump_api.DumpLevel.TASK)
+        for level in ("L0", "l0", "L1", "l1"):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "expected 'kernel' or 'task'"):
+                dump_api.DumpConfig("dump", level=level)
 
 
 class TestGraphDiagnosticMetadata(unittest.TestCase):
@@ -135,10 +149,10 @@ class TestGraphDiagnosticMetadata(unittest.TestCase):
         """
         operators = _make_test_graph().topological_sort()
         for operator in operators:
-            operator.diagnostic_name = None
+            operator.diagnostic_stage_name = None
 
         self.assertEqual(
-            tensor_dump._stage_names(operators),
+            dump_api._stage_names(operators),
             {"up_proj": "UpProj", "down_proj": "DownProj"},
         )
 
@@ -150,10 +164,10 @@ class TestGraphDiagnosticMetadata(unittest.TestCase):
         Expectation: Rejects duplicate explicit stage names.
         """
         operators = _make_test_graph().topological_sort()
-        operators[1].diagnostic_name = "GMM1"
+        operators[1].diagnostic_stage_name = "GMM1"
 
         with self.assertRaisesRegex(ValueError, "stage directory"):
-            tensor_dump._stage_names(operators)
+            dump_api._stage_names(operators)
 
 
 class TestTorchMegaKernelTensorDumper(unittest.TestCase):
@@ -173,15 +187,15 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
         graph = _make_test_graph()
         parameters = [torch_tensor([1.0, 2.0]), torch_zeros(2), torch_zeros(2)]
         with tempfile.TemporaryDirectory() as output_dir:
-            config = tensor_dump.TensorDumpConfig(
+            config = dump_api.DumpConfig(
                 output_dir, kernel_names="test_kernel", directions="forward", ranks=0,
             )
             capture_schedule = schedule(wait=0, warmup=0, active=1, repeat=1)
-            with tensor_dump.tensor_dump(config, schedule=capture_schedule) as dumper:
+            with dump_api.dump(config, schedule=capture_schedule) as dumper:
                 adapter = prepare_mega_kernel_diagnostics(
                     graph, allocate_runtime_config(0), kernel_name="test_kernel", parameter_count=3, device="cpu",
                 )
-                call = adapter.launch(parameters, direction="forward", fallback_event_counters=torch_zeros(16))
+                call = adapter.launch(parameters, direction="forward", event_counters=torch_zeros(16))
                 parameters[1].copy_(parameters[0] + 1)
                 parameters[2].copy_(parameters[1] * 2)
                 call.complete()
@@ -191,7 +205,7 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             invocation = manifest["invocations"][0]
             tensors = {item["name"]: item for item in invocation["tensors"]}
-            self.assertEqual(manifest["schemaVersion"], 4)
+            self.assertEqual(manifest["schemaVersion"], 5)
             self.assertEqual(manifest["tensorSerialization"], "torch.save")
             self.assertEqual(manifest["tensorFileLayout"], "stage_only")
             self.assertEqual(manifest["capturePhaseSemantics"], "mega_kernel_boundary")
@@ -234,14 +248,14 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
         graph = _make_test_graph()
         parameters = [torch_ones(2, dtype=torch_bfloat16) for _ in range(3)]
         with tempfile.TemporaryDirectory() as output_dir:
-            config = tensor_dump.TensorDumpConfig(
+            config = dump_api.DumpConfig(
                 output_dir, tensor_names="input", roles="external_input", directions="forward",
             )
-            with tensor_dump.tensor_dump(config) as dumper:
+            with dump_api.dump(config) as dumper:
                 adapter = prepare_mega_kernel_diagnostics(
                     graph, allocate_runtime_config(0), kernel_name="test_kernel", parameter_count=3, device="cpu",
                 )
-                call = adapter.launch(parameters, direction="forward", fallback_event_counters=torch_zeros(16))
+                call = adapter.launch(parameters, direction="forward", event_counters=torch_zeros(16))
                 call.complete()
 
             manifest_path = dumper.last_manifest_paths[0]
@@ -265,7 +279,7 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
         Description: Keep an unmapped diagnostic Tensor in the stage-only public layout.
         Expectation: Exports unmapped tensor under kernel boundary stage.
         """
-        graph_tensor = tensor_dump._GraphTensor(
+        graph_tensor = dump_api._GraphTensor(
             name="auxiliary",
             param_position=3,
             declared_shape=(2,),
@@ -274,12 +288,12 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
             consumers=(),
             ports=(),
         )
-        snapshot = tensor_dump._snapshot_tensor(torch_tensor([1.0, 2.0]), graph_tensor, "before")
+        snapshot = dump_api._snapshot_tensor(torch_tensor([1.0, 2.0]), graph_tensor, "before")
         with tempfile.TemporaryDirectory() as output_dir:
             window_dir = Path(output_dir)
             invocation_dir = window_dir / "invocation_000000_forward"
 
-            output_path, ports = tensor_dump._write_l0_stage_files(
+            output_path, ports = kernel_dump._write_kernel_stage_files(
                 snapshot,
                 invocation_dir,
                 window_dir,
@@ -301,9 +315,9 @@ class TestTorchMegaKernelTensorDumper(unittest.TestCase):
         Description: Profiler and tensor dump are mutually exclusive.
         Expectation: Profiler and tensor dump are mutually exclusive.
         """
-        config = tensor_dump.TensorDumpConfig("dump")
+        config = dump_api.DumpConfig("dump")
 
-        with torch_profiler.mega_kernel_profile():
+        with torch_profiler.profile():
             with self.assertRaisesRegex(RuntimeError, "nested"):
-                with tensor_dump.tensor_dump(config):
+                with dump_api.dump(config):
                     pass
