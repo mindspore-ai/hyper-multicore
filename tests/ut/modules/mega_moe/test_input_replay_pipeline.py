@@ -263,15 +263,17 @@ def test_receive_reuse_with_multiple_transport_pieces_does_not_deadlock(ep, spli
     _drain(cfg)
 
 
-@pytest.mark.parametrize('endpoint,vector_stages,cube_fifo_stages,producer', [
-    ('da', ('shared_quant_dy',), ('shared_dw2', 'shared_da'), None),
-    ('dx', ('shared_quant_dy', 'shared_swiglu_grad_quant'), ('shared_dw2', 'shared_dw1', 'shared_dx'), 'shared_da'),
+@pytest.mark.parametrize('endpoint,vector_stages,cube_fifo_stages,producers', [
+    ('da', ('shared_quant_dy',), ('shared_dw2', 'shared_da'), ()),
+    ('dx', ('shared_quant_dy', 'shared_swiglu_grad_quant'), (),
+     ('shared_dw2', 'shared_da', 'shared_dw1', 'shared_dx')),
 ])
 def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, vector_stages, cube_fifo_stages,
-                                                                    producer):
+                                                                    producers):
     spec = MegaMoeSpec(128, 512, 128, 2, 2, None, 512, 1, None, 0, 4,
         precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
-        shared_intermediate_size=128, shared_stage_endpoints=(None, endpoint),
+        shared_intermediate_size=128, shared_stage_endpoints=(None, endpoint), fuse_backward_epilogue=True,
+        partial_weight_grad_dtype='float32',
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
     original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
@@ -288,15 +290,21 @@ def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, v
         assert tid in ranges[stage]
     cube_split, cube_fifo_begin = worker_queue_bounds(cfg, 0)
     weights = cfg.cube_task_indices[cube_split:cube_fifo_begin]
-    if producer:
+    for producer in producers:
         first, *weights = weights
         assert first in ranges[producer]
-        assert cfg.all_tasks[first].trigger_event == cfg.all_tasks[shared[-1]].dependent_event
     assert len(weights) == 2 * spec.local_experts
     assert all(tid in ranges['dw1'] or tid in ranges['dw2'] for tid in weights)
     shared_cube = cfg.cube_task_indices[cube_fifo_begin:cfg.worker_queues[0].end]
     for tid, stage in zip(shared_cube, cube_fifo_stages, strict=True):
         assert tid in ranges[stage]
+    # Candidate order is the ready-task tie break. In particular shared dW1
+    # must not remain behind routed weights and prevent a ready shared dX.
+    if endpoint == 'dx':
+        candidates = cfg.cube_task_indices[cube_split:cube_fifo_begin]
+        assert all(tid in ranges[stage] for tid, stage in zip(candidates[:4], producers, strict=True))
+        restore = cfg.all_tasks[ranges['backward_restore_dx'].start]
+        assert cfg.all_tasks[candidates[3]].trigger_event in _dependencies(cfg, restore)
     _drain(cfg)
 
 
