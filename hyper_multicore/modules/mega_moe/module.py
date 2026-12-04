@@ -105,8 +105,10 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise TypeError("tuning_options must be MegaMoeTuningOptions or None")
     numerics = MegaMoeNumericsOptions() if numerics_options is None else numerics_options
     tuning = MegaMoeTuningOptions() if tuning_options is None else tuning_options
-    if not isinstance(numerics.apply_probs_before_fc2, bool):
-        raise TypeError("apply_probs_before_fc2 must be a boolean")
+    for name, value in (("apply_probs_before_fc2", numerics.apply_probs_before_fc2),
+                        ("swiglu_hf_bf16", numerics.swiglu_hf_bf16)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean")
     if precision not in ("bf16", "mxfp8"):
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     if numerics.partial_weight_grad_dtype not in (None, "native", "float32"):
@@ -116,8 +118,12 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
-        if numerics.apply_probs_before_fc2:
-            raise ValueError("MXFP8 does not support before-FC2 probability weighting")
+        if numerics.apply_probs_before_fc2 or numerics.swiglu_hf_bf16:
+            raise ValueError("MXFP8 does not support swiglu_hf_bf16 or before-FC2 probability weighting")
+    if numerics.swiglu_hf_bf16 and (
+        not isinstance(activation_parameters, SwiGLUParameters) or activation_parameters.clamp_limit is not None
+    ):
+        raise ValueError("swiglu_hf_bf16 cannot be combined with non-SwiGLU activation or swiglu clamp")
     return numerics, tuning, scheduler, activation_parameters
 
 
@@ -205,6 +211,7 @@ class MegaMoeExperts(MulticoreModule):
             "top_k": top_k,
             "partial_weight_grad_dtype": numerics.partial_weight_grad_dtype,
             "activation_parameters": activation_parameters,
+            "swiglu_hf_bf16": numerics.swiglu_hf_bf16,
             "apply_probs_before_fc2": numerics.apply_probs_before_fc2,
             "ep_size": _resolve_ep_size(ep_group),
             "ep_group": ep_group,

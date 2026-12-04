@@ -56,6 +56,13 @@ class ActivationTaskIteration(IntEnum):
     PERSISTENT_LANES = 2
 
 
+class SwiGluPrecision(IntEnum):
+    """SwiGLU intermediate rounding semantics."""
+
+    FUSED = 0
+    HF_BF16 = 16
+
+
 def encode_activation_bound(value: float | None, *, name: str) -> int:
     """Validate and encode an optional positive float32 activation bound.
 
@@ -98,6 +105,7 @@ class ActivationFillConfig(FillConfig):
 
     clamp_limit: float | None = None
     clamp_after_activation: bool = False
+    hf_bf16: bool = False
 
     def fill(
         self,
@@ -117,7 +125,11 @@ class ActivationFillConfig(FillConfig):
         if task_type in SITU_TASKS:
             if clamp_bits or self.clamp_after_activation:
                 raise ValueError("SiTUGLU does not support SwiGLU clipping")
+            if self.hf_bf16:
+                raise ValueError("SiTUGLU does not support hf_bf16 SwiGLU precision")
             cfg.protocol_version |= SITU_RUNTIME_PROTOCOL_VERSION
+        if self.hf_bf16 and clamp_bits:
+            raise ValueError("hf_bf16 SwiGLU does not support clamp_limit")
 
         num_triggers = getattr(op, "compact_lanes", tsv.per_expert_seq // op.split_value)
         task_num     = op.task_num
@@ -165,6 +177,8 @@ class ActivationFillConfig(FillConfig):
                                         if self.clamp_after_activation and clamp_bits else 0)
             if hasattr(op, "compact_lanes"):
                 task.extra_value_1 |= ActivationTaskIteration.PERSISTENT_LANES
+            if self.hf_bf16:
+                task.extra_value_1 |= SwiGluPrecision.HF_BF16
             task.tiling_data_position = op.tiling_position
 
             cfg.all_tasks[tsv.pre_task_num + i]               = task
