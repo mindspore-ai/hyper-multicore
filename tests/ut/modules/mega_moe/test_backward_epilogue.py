@@ -29,6 +29,7 @@ from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
 
 
 def _assert_worker_placement_and_bindings(cfg, buffer_count, output_tasks):
@@ -64,12 +65,10 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
         else:
             assert task.dependent_event == combine.trigger_event
     assert buffer_count <= MAX_GRAPH_BUFFERS
-    if shared and not fp32:
-        assert buffer_count > 64
     return restore, writes
 
 
-@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("shared", [None, "dense", "streamk"])
 @pytest.mark.parametrize("ep_size", [1, 8])
 @pytest.mark.parametrize("fp32", [False, True])
 @pytest.mark.parametrize("prioritize_routed", [False, True])
@@ -83,11 +82,28 @@ def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, priori
         shared_intermediate_size=128 if shared else None,
         shared_stage_endpoints=("down", "dx") if shared else (None, None), fuse_backward_epilogue=True,
     )
-    tilings = _streamk_shared_tilings(spec) if shared else None
+    if shared == "streamk":
+        tilings = _streamk_shared_tilings(spec)
+    else:
+        tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True) if shared else None
     plan = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     cfg = plan.config
     restore, writes = _assert_output_dependencies(cfg, spec, plan.buffer_count, shared, fp32)
     _assert_worker_placement_and_bindings(cfg, plan.buffer_count, restore + writes)
+    if shared == "streamk" and not fp32:
+        assert plan.buffer_count > 64
+    if shared and prioritize_routed:
+        stages = [op.name for op in plan.graph.topological_sort() for _ in range(op.task_num)]
+        shared_dx = "shared_dx_partial" if shared == "streamk" else "shared_dx"
+        for lane in range(cubes):
+            split, fifo_begin = worker_queue_bounds(cfg, lane)
+            assert stages[cfg.cube_task_indices[split - 1]] == "dx"
+            candidates = [stages[tid] for tid in cfg.cube_task_indices[split:fifo_begin]]
+            if fp32 or shared == "streamk":
+                first_weight = next(i for i, stage in enumerate(candidates) if stage in ("dw1", "dw2"))
+                assert shared_dx in candidates[:first_weight]
+            else:
+                assert shared_dx not in candidates
     if prioritize_routed and not fp32:
         join = next(task.trigger_event for task in cfg.all_tasks[:cfg.task_num]
                     if task.task_type == TaskType.TASK_BEGIN_TASK_GRAPH)
