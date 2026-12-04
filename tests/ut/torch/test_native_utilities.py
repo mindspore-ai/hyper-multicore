@@ -15,6 +15,7 @@
 """Exercise native launch-status propagation without a CANN or NPU backend."""
 
 import re
+from itertools import product
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from pathlib import Path
 import torch
 
 from tests.common.mark_utils import arg_mark
-from tests.common.native_sources import native_source
+from tests.common.native_sources import native_source, torch_link_flags
 
 _STUB_HEADERS = {
     "launch_test_state.h": """#pragma once
@@ -95,8 +96,6 @@ def _compile_native_utilities(root: Path) -> Path:
         raise RuntimeError("Torch does not report its required C++ standard")
     cpp_standard = "c++20" if int(standard[1]) >= 202002 else "c++17"
     executable = root / "native_utilities_test"
-    library_path = ":".join(str(path) for path in (torch_root / "lib", torch_root.parent / "torch.libs")
-                            if path.is_dir())
     result = subprocess.run([
         compiler, f"-std={cpp_standard}", "-O0", "-DHMC_UTILITY_ARCH2201=1", "-DHMC_UTILITY_ARCH3510=1",
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
@@ -104,9 +103,7 @@ def _compile_native_utilities(root: Path) -> Path:
         "-I", str(torch_root / "include/torch/csrc/api/include"),
         str(Path(__file__).with_name("native_utilities_test.cpp")),
         str(source),
-        "-L", str(torch_root / "lib"), f"-Wl,-rpath,{library_path}", f"-Wl,-rpath-link,{library_path}",
-        "-Wl,--disable-new-dtags",
-        "-ltorch", "-ltorch_cpu", "-lc10", "-o", str(executable),
+        *torch_link_flags(torch_root), "-o", str(executable),
     ], check=False, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(result.stdout + result.stderr)
@@ -126,8 +123,9 @@ class TestNativeUtilities(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory(prefix="hmc-native-utilities-") as directory:
             executable = _compile_native_utilities(Path(directory))
-            for arch, status in ((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)):
-                with self.subTest(arch=arch, status=status):
-                    result = subprocess.run([str(executable), str(status), str(arch)],
+            for (arch, status), operation in product(
+                    ((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)), ("offsets", "prepare", "bounded")):
+                with self.subTest(arch=arch, status=status, operation=operation):
+                    result = subprocess.run([str(executable), str(status), str(arch), operation],
                                             check=False, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
