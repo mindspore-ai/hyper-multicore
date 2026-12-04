@@ -279,46 +279,49 @@ def _fixed_comparison(fixed: MegaMoeExperts, weights: tuple, inputs: tuple, actu
     return report
 
 
-def _lifecycle_forward(layers: list[MegaMoeExperts], rank: int, device: torch.device,
+def _lifecycle_forward(executor: MegaMoeExperts, weight_pairs: tuple, rank: int, device: torch.device,
                        replay: bool) -> tuple:
-    """Submit the same shared-layer forwards with optional checkpoint replay."""
+    """Run two layers through one executor with optional checkpoint replay."""
     world = dist.get_world_size()
-    streams = [torch.npu.Stream() for _ in layers]
+    streams = [torch.npu.Stream() for _ in weight_pairs]
     default_stream = torch.npu.current_stream()
     outputs, leaves = [], []
     for size in (1, 129):
-        inputs = _inputs([size + index for index in range(world)], layers[0].num_experts, layers[0].top_k)
+        inputs = _inputs([size + index for index in range(world)], executor.num_experts, executor.top_k)
         x = inputs[0][rank].to(device).requires_grad_()
         ids = inputs[1][rank].to(device)
-        probs = [inputs[2][rank].to(device).requires_grad_() for _ in layers]
+        probs = [inputs[2][rank].to(device).requires_grad_() for _ in weight_pairs]
         dy = inputs[3][rank].to(device)
         value, previous = x, default_stream
-        for index, layer in enumerate(layers):
-            with torch.npu.stream(streams[index]):
-                streams[index].wait_stream(previous)
+        for stream, weights, scores in zip(streams, weight_pairs, probs, strict=True):
+            with torch.npu.stream(stream):
+                stream.wait_stream(previous)
                 if replay:
-                    value = checkpoint(layer, value, ids, probs[index], use_reentrant=False)
+                    value = checkpoint(executor, value, ids, scores, expert_weights=weights, use_reentrant=False)
                 else:
-                    value = layer(value, ids, probs[index])
-            previous = streams[index]
+                    value = executor(value, ids, scores, expert_weights=weights)
+            previous = stream
         default_stream.wait_stream(previous)
         outputs.append((value, dy))
         leaves.extend([x, *probs])
     return outputs, leaves
 
 
-def _lifecycle(layers: list[MegaMoeExperts], rank: int, device: torch.device) -> None:
-    """Compare shared-layer checkpoint and cross-stream gradients and an SGD update."""
+def _lifecycle(executor: MegaMoeExperts, rank: int, device: torch.device) -> None:
+    """Compare checkpoint and cross-stream gradients with separate weight owners."""
+    first = (executor.gate_up_weight, executor.down_weight)
+    second = tuple(torch.nn.Parameter(weight.detach().clone()) for weight in first)
+    weight_pairs = (first, second)
+    parameters = [*first, *second]
     references = None
     for replay in (False, True):
-        for layer in layers:
-            layer.zero_grad(set_to_none=True)
-        outputs, leaves = _lifecycle_forward(layers, rank, device, replay)
+        for parameter in parameters:
+            parameter.grad = None
+        outputs, leaves = _lifecycle_forward(executor, weight_pairs, rank, device, replay)
         for value, dy in reversed(outputs):
             (value * dy).sum().backward()
         torch.npu.synchronize()
         tensors = [value for value, _ in outputs] + [leaf.grad for leaf in leaves]
-        parameters = [parameter for layer in layers for parameter in layer.parameters()]
         tensors.extend(parameter.grad for parameter in parameters)
         observed = [value.detach().cpu().clone() for value in tensors]
         if references is None:
@@ -813,10 +816,8 @@ def test_dynamic_tokens() -> None:
     weights = _weights(world * 6)
     _pending_backward_across_restart(weights, rank, world, device)
     mega = _layer(mode, weights, rank, world, device)
-    peer = _layer(mode, weights, rank, world, device)
     fixed = _layer(mode, weights, rank, world, device)
     hotspot = _layer(mode, weights, rank, world, device)
-    MegaMoeExperts.share_execution_resources([mega, peer])
     results = [_verify(mega, [0] * world, weights, rank, device)]
     if _state(mega)["routed_rows"] != 128 * mega.top_k:
         raise AssertionError("empty first input reserved more than the bootstrap capacity")
@@ -829,13 +830,10 @@ def test_dynamic_tokens() -> None:
     results.extend(matrix_results)
     _same_histogram_routes(mega, weights, rank, world, device)
     _supplied_count_cache_ownership(mega, weights, rank, world, device)
-    results.append(_verify(peer, [127] * world, weights, rank, device))
-    if mega._resource_group.resources is not peer._resource_group.resources:  # pylint: disable=protected-access
-        raise AssertionError("shared second layer acquired independent execution resources")
+    results.append(_verify(mega, [127] * world, weights, rank, device))
     _frozen_gradients(mega, weights, rank, device)
-    _lifecycle([mega, peer], rank, device)
+    _lifecycle(mega, rank, device)
     mega.load_state_dict(fixed.state_dict())
-    peer.close()
     _deferred(mega, weights, rank, device)
     bucket_reuse = _bucket_reuse(mega, weights, rank, world, device)
     final_state = _state(mega)

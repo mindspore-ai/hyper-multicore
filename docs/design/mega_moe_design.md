@@ -274,7 +274,7 @@ BF16 缓存考虑 token 桶和 partial dW 精度；MXFP8 按覆盖范围与接�
 同一 stream 的后续使用依靠顺序关系，其他 stream 使用前等待该 stream event；归还租约不表示设备已经完成，也不释放存储。
 关闭时资源管理检查活跃调用与仍需存储的反向图，并完成设备同步、跨 rank 协调和物理回收。
 这些机制由[组件 workspace](../../hyper_multicore/modules/mega_moe/workspace.py)维护，SHMEM 不解释专家容量公式。
-资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
+执行器复用、显式关闭和自动清理的用户约定见[执行器复用与关闭](../mega_moe.md#执行器复用与关闭)，
 物理重建见 [SHMEM restart](../shmem.md#runtime-restart)。
 
 ### 自动回收与清理接入
@@ -283,8 +283,8 @@ BF16 缓存考虑 token 桶和 partial dW 精度；MXFP8 按覆盖范围与接�
 `distributed_c10d._shutdown_backend`），在 WORLD 或 SHMEM Root 被关闭前先回收资源。
 另注册先于 torch_npu 退出钩子的 `atexit` 清理，不从 signal handler 中执行 collective。
 
-模块 GC 仅登记使用权释放，不执行 collective；下一个资源组
-首次 forward 时，所有 SHMEM Root rank 一起核对资源表，只复用各 rank 都无成员且无待反向图的兼容
+执行器 GC 仅登记使用权释放，不执行 collective；下一个执行器
+首次 forward 时，所有 SHMEM Root rank 一起核对资源表，只复用各 rank 上执行器均已回收且无待反向图的兼容
 workspace，其余可回收的孤儿 workspace 当场释放。此协调不在已绑定模型的每步 forward 中执行。
 
 ### 通信 runtime 的持有与重建
@@ -301,7 +301,7 @@ SHMEM Python 层通过进程级引用计数管理通信 runtime 的生命周期�
 
 新增精度后端时，后端负责自己的权重表示、计算参数与反向状态，继续通过公共前端取得路由及通信资源。
 改变任务粒度时，要同时核对有效行覆盖、空专家、尾块、生产者计数和终止条件；仅调整队列顺序则保持任务集合及数据依赖。
-资源生命周期修改还需覆盖连续调用、共享层、跨 stream、待反向图与关闭失败后的状态。
+资源生命周期修改还需覆盖连续调用、多层复用执行器、跨 stream、待反向图与关闭失败后的状态。
 
 构建和制品准备见[构建指南](../build.md)，用例选择与设备执行见[测试指南](../../tests/README.md)。
 CPU 检查不能证明设备端数值或通信进展；验证结果应限定到实际覆盖的架构、精度与通信模式。

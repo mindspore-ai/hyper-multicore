@@ -50,7 +50,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         Description: An outstanding graph must release its claim before symmetric memory teardown.
         Expectation: Pending ownership preserves caches and a successful close releases them.
         """
-        workspace = workspace_module.MegaMoeWorkspace(shared=False)
+        workspace = workspace_module.MegaMoeWorkspace()
         cached_route, cached_header = object(), object()
         workspace.route_cache = cached_route
         workspace.route_header_cache = cached_header
@@ -166,7 +166,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         """
         spec = SimpleNamespace(apply_probs_before_fc2=False, receive_capacity=128, routed_slots=256, hidden_size=16,
                                ep_size=64, num_experts=1024, dispatch_mode="push")
-        workspace = MegaMoeWorkspace(shared=True)
+        workspace = MegaMoeWorkspace()
         with (
             patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw: torch.empty(
                 shape, dtype=kw["dtype"],
@@ -191,7 +191,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         Description: Claim and release a workspace with a pending completion event.
         Expectation: Wait and record on the current stream without synchronizing the host.
         """
-        workspace = MegaMoeWorkspace(shared=True)
+        workspace = MegaMoeWorkspace()
         completion_event = Mock()
         current_stream = Mock()
         workspace.completion_event = completion_event
@@ -214,7 +214,7 @@ class TestReadyEventWorkspace(unittest.TestCase):
     @patch.object(workspace_module.shmem, "host_barrier")
     def test_initializes_once_and_preserves_ready_tail_per_direction(self, mock_barrier, mock_free) -> None:
         """Clear stale task counters without clearing a later peer signal."""
-        workspace = MegaMoeWorkspace(shared=True, event_counter_bytes=1104 * 4)
+        workspace = MegaMoeWorkspace(event_counter_bytes=1104 * 4)
         events = [torch.full((event_workspace_bytes(64, 1024),), 123, dtype=torch.uint8) for _ in range(2)]
         workspace.forward_event_counters, workspace.backward_event_counters = events
         for forward, tensor in zip((True, False), events):
@@ -235,7 +235,7 @@ class TestReadyEventWorkspace(unittest.TestCase):
     @patch.object(workspace_module.shmem, "host_barrier")
     def test_single_rank_needs_no_peer_initialization(self, mock_barrier) -> None:
         """Keep EP1 event storage and execution free of a peer-ready barrier."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         workspace.forward_event_counters = torch.ones(workspace.event_counter_bytes, dtype=torch.uint8)
         workspace.prepare_event_counters(forward=True)
         self.assertEqual(torch.count_nonzero(workspace.forward_event_counters).item(), 0)
@@ -248,7 +248,7 @@ class TestReadyEventWorkspace(unittest.TestCase):
         Description: Wait before claiming a previously used workspace.
         Expectation: Preserve the release marker and wait again when claiming.
         """
-        workspace = MegaMoeWorkspace(shared=True)
+        workspace = MegaMoeWorkspace()
         workspace.completion_event = Mock()
         stream = Mock()
         with patch.object(workspace_module.torch, "npu", create=True) as mock_npu:
@@ -272,7 +272,7 @@ def test_inference_first_workspace_remains_mutable_for_training():
     """Ensure persistent workspace tensors permit training after inference."""
     spec = SimpleNamespace(apply_probs_before_fc2=False, receive_capacity=128, routed_slots=256,
                            hidden_size=16, ep_size=2, num_experts=8, dispatch_mode="push")
-    workspace = MegaMoeWorkspace(shared=True)
+    workspace = MegaMoeWorkspace()
     with (patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw:
                        torch.empty(shape, dtype=kw["dtype"])),
           patch.object(workspace_module.torch, "npu", create=True)):

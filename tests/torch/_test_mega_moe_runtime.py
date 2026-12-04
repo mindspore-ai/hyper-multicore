@@ -213,11 +213,11 @@ def test_mega_moe_auto_weight_layout() -> None:
         divergent.close()
     dist.barrier()
 
-    first, shared, linear = _make_executor(), _make_executor(), _make_executor()
-    MegaMoeExperts.share_execution_resources((first, shared))
+    first, linear = _make_executor(), _make_executor()
     try:
         reference = resources = plan = None
-        for layer, layout, source in ((first, "EIO", eio), (shared, "EIO", eio), (linear, "EOI", eoi)):
+        for index, (layer, layout, source) in enumerate(((first, "EIO", eio), (first, "EIO", eio),
+                                                        (linear, "EOI", eoi))):
             current = tuple(value.detach().clone().requires_grad_(True) for value in source)
             inputs = hidden.detach().clone().requires_grad_(True)
             scores = probabilities.detach().clone().requires_grad_(True)
@@ -232,16 +232,16 @@ def test_mega_moe_auto_weight_layout() -> None:
             else:
                 for actual, expected in zip(values, reference):
                     baseline.assert_close("automatic weight layout", actual, expected)
-            if layer is shared:
-                assert shared._resource_group.resources is resources  # pylint: disable=protected-access
+            if index == 1:
+                assert first._resource_group.resources is resources  # pylint: disable=protected-access
                 assert next(iter(resources._plans.values())) is plan  # pylint: disable=protected-access
             assert not list(layer.parameters())
 
         for pair in (eoi if baseline.RANK else eio, eoi):
-            _expect_layout_rejection(shared, hidden, ids, probabilities, pair, counts)
+            _expect_layout_rejection(first, hidden, ids, probabilities, pair, counts)
         torch.npu.synchronize()
     finally:
-        for layer in (first, shared, linear):
+        for layer in (first, linear):
             layer.close()
     write_evidence({"automatic_eio_eoi": True, "fresh_weights": True, "shared_plan": True,
                     "rank_mismatch_rejected": True})

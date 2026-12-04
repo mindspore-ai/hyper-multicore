@@ -80,7 +80,7 @@ class TestProbabilityWeighting(unittest.TestCase):
 
     def test_probability_prefixes_are_bounded_and_directionally_independent(self) -> None:
         """Prefix changes cannot invalidate the opposite direction's cached alias."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         workspace.probability_workspace = torch.zeros(4, 64)
         spec = SimpleNamespace(ep_size=2, plan_tokens=8, top_k=4)
         views = workspace.probabilities(spec)
@@ -120,7 +120,7 @@ class TestProbabilityWeighting(unittest.TestCase):
         """The inverse permutation, not nonzero scores, determines source rows."""
         mapping = torch.tensor([4, 0, 6, 2, 1, 7, 5, 3], dtype=torch.int32)
         probs = torch.tensor([[0., .125], [.25, .375], [.5, .625], [.75, .875]])
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         workspace.probability_workspace = torch.full((4, 16), -1.)
         _stage_probabilities(workspace, mapping, probs, SimpleNamespace(ep_size=1, plan_tokens=8, top_k=2))
         torch.testing.assert_close(workspace.probability_workspace[0, :8][mapping.long()], probs.flatten())
@@ -130,7 +130,7 @@ class TestProbabilityWeighting(unittest.TestCase):
 
     def test_plan_strides_survive_schedule_buckets_and_heap_growth(self) -> None:
         """Older retained plans keep the same scalar offsets after physical growth."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         for capacity in (256, 1024):
             workspace.probability_workspace = torch.zeros((4, 2 * capacity * 2))
             for tokens in (128, 256):
@@ -150,7 +150,7 @@ class TestProbabilityWeighting(unittest.TestCase):
 
     def test_probability_aliases_retire_with_the_allocation(self) -> None:
         """Cached metadata cannot retain a released symmetric buffer."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         spec = SimpleNamespace(ep_size=2, plan_tokens=128, top_k=2, apply_probs_before_fc2=True)
         workspace.probability_workspace = torch.zeros(4, 512)
         planes = workspace.probabilities(spec).planes
@@ -170,7 +170,7 @@ class TestProbabilityWeighting(unittest.TestCase):
 
     def test_inference_stages_probabilities_with_the_current_plan(self) -> None:
         """Checkpoint's initial no-grad forward obeys the same weighting layout."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         workspace.probability_workspace = torch.zeros(4, 512)
         workspace.in_use = True
         spec = SimpleNamespace(apply_probs_before_fc2=True, ep_size=2, plan_tokens=128,
@@ -281,7 +281,7 @@ class TestProbabilityWeighting(unittest.TestCase):
 
     def test_local_scalar_prefixes_reuse_aliases_across_dynamic_rows_and_growth(self) -> None:
         """Bound actual rows independently from bucket stride and physical capacity."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         spec = SimpleNamespace(ep_size=2, plan_tokens=16, top_k=2)
         for capacity in (64, 128):
             workspace.probability_workspace = torch.arange(4 * capacity, dtype=torch.float32).view(4, capacity)
@@ -306,7 +306,7 @@ class TestProbabilityWeighting(unittest.TestCase):
         probs = torch.tensor([[0., .25], [.5, .75]])
         grad = torch.arange(6., dtype=torch.float32).reshape(2, 3)
         for mode in ("push", "pull"):
-            workspace = MegaMoeWorkspace(shared=False)
+            workspace = MegaMoeWorkspace()
             workspace.probability_workspace = torch.full((4, 16), -1.)
             workspace.source_buffer = torch.empty(4, 3)
             spec = SimpleNamespace(apply_probs_before_fc2=True, dispatch_mode=mode,

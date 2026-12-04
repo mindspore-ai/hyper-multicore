@@ -34,7 +34,6 @@ class _MegaMoeExecutionResources:
         tensor: torch.Tensor,
         *,
         expert_weight_layout: str,
-        shared: bool,
         active_specifications: tuple[Mapping[str, Any], ...],
         workspace_layout: _WorkspaceLayout | None = None,
     ) -> None:
@@ -86,7 +85,7 @@ class _MegaMoeExecutionResources:
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 self.plan = self._initial_plan(tensor)
-                self.workspace = MegaMoeWorkspace(shared=shared)
+                self.workspace = MegaMoeWorkspace()
                 self.workspace.transport_engine = self.spec.transport_engine
                 self.workspace.capacity_floor = self.heap_manager.bind(self.workspace, self.spec, specification)
                 self.workspace.heap_manager = self.heap_manager
@@ -106,7 +105,7 @@ class _MegaMoeExecutionResources:
         self.placement = None
         if specification.get("hot_replica"):
             from hyper_multicore.modules.hot_replica.mega_moe_adapter import PlacementResources  # pylint: disable=import-outside-toplevel
-            self.placement = PlacementResources(self, specification, shared)
+            self.placement = PlacementResources(self, specification)
 
     def ensure_capacity(self, maximum_received_slots: int) -> None:
         """Submit a larger layout, falling back to minimum capacity within an explicit budget.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Shared-resource training, ready generations and checkpoint lifecycle acceptance."""
+"""Multi-layer executor reuse, ready generations and checkpoint lifecycle acceptance."""
 
 import os
 import time
@@ -38,44 +38,44 @@ from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts as _MegaMo
 from tests.torch import _test_mega_moe as baseline
 
 
-def _new_stack(shape: baseline.MoeShape, layers: int = 3) -> list[MegaMoeExperts]:
-    """Build distinct expert layers without initializing any native resource."""
-    return [
-        _MegaMoeExperts(
-            hidden_size=shape.hidden_size,
-            intermediate_size=shape.intermediate_size,
-            num_experts=shape.num_experts,
-            top_k=shape.top_k,
-            ep_group=dist.group.WORLD,
-            dispatch_mode=os.getenv("HP_MEGA_MOE_DISPATCH_MODE", "push"),
-        ).to(device=baseline.DEVICE, dtype=torch.bfloat16)
-        for _ in range(layers)
-    ]
+def _new_executor(shape: baseline.MoeShape, *, create_parameters: bool = True) -> MegaMoeExperts:
+    """Build an executor before initializing native resources."""
+    return _MegaMoeExperts(
+        hidden_size=shape.hidden_size,
+        intermediate_size=shape.intermediate_size,
+        num_experts=shape.num_experts,
+        top_k=shape.top_k,
+        ep_group=dist.group.WORLD,
+        dispatch_mode=os.getenv("HP_MEGA_MOE_DISPATCH_MODE", "push"),
+        create_parameters=create_parameters,
+    ).to(device=baseline.DEVICE, dtype=torch.bfloat16)
 
 
-def _stack_step(layers: list, shape: baseline.MoeShape, streams: list, replay: bool, step: int) -> list:
+def _stack_step(executors: list, layers: list, shape: baseline.MoeShape,
+                streams: list, replay: bool, step: int) -> list:
     """Queue two stack forwards and reverse backward without per-layer synchronization."""
     source, upstream = baseline.make_data(shape)
     ids, weights, counts = baseline.make_balanced_route(shape)
     inputs = [(source * (1.0 + index / 8.0)).detach().requires_grad_(True) for index in range(2)]
-    selected = [weights.clone().requires_grad_(True) for _ in range(6)]
+    selected = [weights.clone().requires_grad_(True) for _ in range(len(inputs) * len(layers))]
     for layer in layers:
         layer.zero_grad(set_to_none=True)
     default_stream = torch.npu.current_stream()
     outputs = []
     for microbatch, value in enumerate(inputs):
         previous_stream = default_stream
-        for index, layer in enumerate(layers):
+        for index, (executor, layer) in enumerate(zip(executors, layers, strict=True)):
             if (baseline.RANK + index + microbatch + step) % shape.ep_size == 0:
                 time.sleep(0.002)
             stream = streams[(microbatch + index) % len(streams)]
             with torch.npu.stream(stream):
                 stream.wait_stream(previous_stream)
-                arguments = (layer, value, ids, selected[microbatch * 3 + index])
+                arguments = (value, ids, selected[microbatch * len(layers) + index])
+                options = {"expert_weights": tuple(layer.parameters()), "tokens_per_expert": counts}
                 if replay:
-                    value = checkpoint(*arguments, tokens_per_expert=counts, use_reentrant=False)
+                    value = checkpoint(executor, *arguments, use_reentrant=False, **options)
                 else:
-                    value = layer(*arguments[1:], tokens_per_expert=counts)
+                    value = executor(*arguments, **options)
             previous_stream = stream
         outputs.append(value)
     for index, output in enumerate(reversed(outputs)):
@@ -114,33 +114,27 @@ def _ready_generations(workspace, ep_size: int) -> tuple[int, int]:
     )
 
 
-def _check_resources_and_failed_launch(independent: list, shared: list, shape: baseline.MoeShape,
-                                      samples: list) -> None:
-    """Check stable allocation, sharing identity and lease release after an injected launch failure."""
+def _check_resources_and_failed_launch(independent: list, executor: MegaMoeExperts, weights: tuple,
+                                      shape: baseline.MoeShape, samples: list) -> None:
+    """Check stable allocation and lease release after an injected launch failure."""
     if samples:
         assert_stable_memory(samples)
         allocations = [sample["shmem_allocations"] for sample in samples]
         assert len(set(allocations)) == 1, f"rank={baseline.RANK}: unstable SHMEM allocations={allocations}"
-    # Sharing identity and numerical parity are separate contracts.
-    resources = shared[0]._resource_group.resources  # pylint: disable=protected-access
+    resources = executor._resource_group.resources  # pylint: disable=protected-access
     workspace = resources.workspace
-    shared_resources = [layer._resource_group.resources for layer in shared]  # pylint: disable=protected-access
-    assert all(resource is resources for resource in shared_resources), (
-        f"rank={baseline.RANK}: shared layers did not share the same resources"
-    )
-    # Each independent layer must retain a distinct physical allocation group.
     independent_ids = {
         id(layer._resource_group.resources) for layer in independent  # pylint: disable=protected-access
     }
-    assert len(independent_ids) == 3, f"rank={baseline.RANK}: independent resource count={len(independent_ids)}"
+    assert len(independent_ids) == len(independent) and id(resources) not in independent_ids
     source, _ = baseline.make_data(shape)
-    ids, weights, counts = baseline.make_balanced_route(shape)
+    ids, scores, counts = baseline.make_balanced_route(shape)
     with patch.object(
         function_module.multicore_ops, "mega_moe",
         side_effect=RuntimeError("injected launch error"),
     ):
         try:
-            shared[0](source, ids, weights, tokens_per_expert=counts)
+            executor(source, ids, scores, expert_weights=weights, tokens_per_expert=counts)
         except RuntimeError as error:
             assert str(error) == "injected launch error", f"unexpected launch failure: {error}"
         else:
@@ -162,27 +156,27 @@ def _assert_step_parity(reference: list, actual: list, independent: list, shared
 
 
 def _run_lifecycle_case(alternate_streams: bool, replay: bool) -> dict:
-    """Compare shared checkpoint execution against independent ordinary layers."""
+    """Compare one executor serving three layers against independent executors."""
     start_shmem_lifetime()
     shape = baseline.MoeShape(local_num_tokens=128 if replay else 1024)
-    independent = _new_stack(shape)
-    shared = _new_stack(shape)
-    for source, target in zip(independent, shared):
-        target.load_state_dict(source.state_dict())
-    MegaMoeExperts.share_execution_resources(shared)
+    independent = [_new_executor(shape) for _ in range(3)]
+    shared = [torch.nn.ParameterList(torch.nn.Parameter(value.detach().clone()) for value in layer.parameters())
+              for layer in independent]
+    executor = _new_executor(shape, create_parameters=False)
+    executors = [executor] * len(shared)
     streams = [torch.npu.Stream() for _ in range(2 if alternate_streams else 1)]
     generations, samples = [], []
     steps = 4 if replay else 6
     try:
         for step in range(steps):
-            reference = _stack_step(independent, shape, streams, False, step)
+            reference = _stack_step(independent, independent, shape, streams, False, step)
             if step == 0:
-                actual = _stack_step(shared, shape, streams, replay, step)
+                actual = _stack_step(executors, shared, shape, streams, replay, step)
             else:
                 with patch.object(
                     shmem, "host_barrier", wraps=shmem.host_barrier,
                 ) as fence:
-                    actual = _stack_step(shared, shape, streams, replay, step)
+                    actual = _stack_step(executors, shared, shape, streams, replay, step)
                 assert fence.call_count == 0, (
                     f"rank={baseline.RANK}: steady-state Host barriers={fence.call_count}, expected 0."
                 )
@@ -191,7 +185,7 @@ def _run_lifecycle_case(alternate_streams: bool, replay: bool) -> dict:
                 sample = collect_memory()
                 sample["shmem_allocations"] = shmem.debug_state()["allocated_count"]
                 samples.append(sample)
-            workspace = shared[0]._resource_group.resources.workspace  # pylint: disable=protected-access
+            workspace = executor._resource_group.resources.workspace  # pylint: disable=protected-access
             current = _ready_generations(workspace, shape.ep_size)
             if generations:
                 assert all(new > old for new, old in zip(current, generations[-1])), (
@@ -199,9 +193,9 @@ def _run_lifecycle_case(alternate_streams: bool, replay: bool) -> dict:
                 )
             generations.append(current)
 
-        _check_resources_and_failed_launch(independent, shared, shape, samples)
-        reference = _stack_step(independent, shape, streams, False, steps)
-        actual = _stack_step(shared, shape, streams, replay, steps)
+        _check_resources_and_failed_launch(independent, executor, tuple(shared[0]), shape, samples)
+        reference = _stack_step(independent, independent, shape, streams, False, steps)
+        actual = _stack_step(executors, shared, shape, streams, replay, steps)
         for index, (expected, observed) in enumerate(zip(reference, actual)):
             torch.testing.assert_close(
                 observed, expected, rtol=2e-2, atol=1e-5,
@@ -215,8 +209,8 @@ def _run_lifecycle_case(alternate_streams: bool, replay: bool) -> dict:
             "outputs_and_all_gradients_match": True,
         }
     finally:
-        for layer in independent + shared:
-            layer.close()
+        for owner in (*independent, executor):
+            owner.close()
 
 
 def test_mega_moe_resource_lifecycle() -> None:

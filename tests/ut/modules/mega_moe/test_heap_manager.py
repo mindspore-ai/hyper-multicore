@@ -58,7 +58,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         spec = MegaMoeSpec(128, 16, 8, 4, 2, specification["initial_capacity_factor"],
                            layout.receive_capacity, 2, None, 0, 24, dispatch_mode=mode,
                            capacity_growth_factor=1.25 if mode == "push" else None, auto_tokens=True)
-        workspace = MegaMoeWorkspace(shared=True)
+        workspace = MegaMoeWorkspace()
         workspace.capacity_floor = manager.bind(workspace, spec, specification)
         for name, allocation in self._allocations(spec, layout.receive_capacity):
             setattr(workspace, name, torch.empty(allocation.shape, dtype=allocation.dtype))
@@ -173,7 +173,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
                 manager = self._manager_with_reservation(specification, layout)
                 original = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 2, None, 0, 24,
                                        dispatch_mode=mode, auto_tokens=True)
-                workspace = MegaMoeWorkspace(shared=True)
+                workspace = MegaMoeWorkspace()
                 workspace.capacity_floor = manager.bind(workspace, original, specification)
                 committed = manager.workspace_spec(workspace)
                 self.assertEqual((committed.local_num_tokens, committed.receive_capacity), (512, 1792))
@@ -411,7 +411,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
             SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="pull", routed_slots=3,
                             hidden_size=4, ep_size=1, num_experts=2),
         )
-        workspaces = [MegaMoeWorkspace(shared=True), MegaMoeWorkspace(shared=False), MegaMoeWorkspace(shared=False)]
+        workspaces = [MegaMoeWorkspace(), MegaMoeWorkspace(), MegaMoeWorkspace()]
         materialized_indices = (0, 2)
         old_tensors = []
         for index in materialized_indices:

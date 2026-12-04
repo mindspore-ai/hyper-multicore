@@ -153,7 +153,7 @@ gate/up 动量按相同次序转置拼接，down 动量转置，gate/up step 必
 
 EP checkpoint 按组内 rank 顺序解释，避免框架和 adapter 重复应用 EP。
 dense FSDP 与专家 EP 可共用设备；owner 独占的专家排除在 dense FSDP 外，有专家副本时仅在同一 owner 副本组分片。
-共享 workspace 只适用于首次 forward 前配置兼容的串行层，不共享参数，也不消除各 autograd 图的普通 HBM 激活。
+兼容的串行层可以调用同一个 MegaMoE 执行器来复用 workspace。模型持有执行器，各层持有自己的参数和 autograd 图。
 
 梯度归一化由目标 loss 决定：纯 EP16、无专家副本、目标为16个来源 loss 均值时，owner 专家 dW 只平均一次；
 累积、token 加权及专家副本须重新推导，dense/Router/shared expert 沿用各自归约规则，clip 按唯一参数计数。

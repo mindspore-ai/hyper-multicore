@@ -50,9 +50,9 @@ class _MXFP8Plan:
 
 class Resources(_MegaMoeExecutionResources):
     """Own MX execution plans for the bound workspace."""
-    def __init__(self, specification, tensor, *, expert_weight_layout, shared, active_specifications):
+    def __init__(self, specification, tensor, *, expert_weight_layout, active_specifications):
         super().__init__(
-            specification, tensor, expert_weight_layout=expert_weight_layout, shared=shared,
+            specification, tensor, expert_weight_layout=expert_weight_layout,
             active_specifications=active_specifications,
         )
         self._plans = OrderedDict()

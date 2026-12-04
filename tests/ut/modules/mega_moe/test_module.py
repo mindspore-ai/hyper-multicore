@@ -402,40 +402,38 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_weight_layout_is_inferred_once_and_checked_for_shared_layers(self) -> None:
+    def test_weight_layout_is_inferred_once_and_checked_on_reuse(self) -> None:
         """Identify both layouts from both tensors, including single-weight square shapes."""
         hidden = SimpleNamespace(dtype=torch.bfloat16, is_npu=True, device=torch.device("cpu"))
         for hidden_size, intermediate_size in ((16, 8), (8, 8), (12, 8)):
             for layout in ("EIO", "EOI"):
                 with self.subTest(hidden=hidden_size, intermediate=intermediate_size, layout=layout):
-                    layers = [MegaMoeExperts(hidden_size=hidden_size, intermediate_size=intermediate_size,
-                                             num_experts=4, top_k=2) for _ in range(2)]
-                    MegaMoeExperts.share_execution_resources(layers)
-                    group = layers[0]._resource_group
-                    shapes = layers[0]._weight_shapes
+                    layer = MegaMoeExperts(hidden_size=hidden_size, intermediate_size=intermediate_size,
+                                           num_experts=4, top_k=2)
+                    group = layer._resource_group
+                    shapes = layer._weight_shapes
                     weights = tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes[layout])
                     try:
-                        layers[0]._validate_tensors(hidden, weights)
-                        self.assertEqual(layers[0]._pending_layout, layout)
+                        layer._validate_tensors(hidden, weights)
+                        self.assertEqual(layer._pending_layout, layout)
                         self.assertEqual(group.compatibility_key[-1], layout)
                         group.resources = SimpleNamespace(spec=SimpleNamespace(expert_weight_layout=layout))
                         fresh = tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes[layout])
-                        layers[1]._validate_tensors(hidden, fresh)
+                        layer._validate_tensors(hidden, fresh)
                         other = "EOI" if layout == "EIO" else "EIO"
                         wrong = tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes[other])
                         with self.assertRaisesRegex(ValueError, "must have shape"):
-                            layers[1]._validate_tensors(hidden, wrong)
+                            layer._validate_tensors(hidden, wrong)
                     finally:
                         group.resources = None
-                        for layer in layers:
-                            layer.close()
+                        layer.close()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_tuning_options_control_specification_and_resource_sharing(self) -> None:
+    def test_tuning_options_control_specification_and_resource_compatibility(self) -> None:
         """Feature: Experimental execution options.
         Description: Construct tuned push/pull owners and compare each resource compatibility key.
-        Expectation: Every choice reaches the specification and differing choices prevent workspace sharing.
+        Expectation: Each choice reaches the specification and separates incompatible orphan resources.
         """
         default = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2)
         self.addCleanup(default.close)
@@ -455,15 +453,14 @@ class TestMegaMoeExperts(unittest.TestCase):
                 self.addCleanup(layer.close)
                 for key, value in zip(names, values):
                     self.assertEqual(layer._resource_group.specification[key], value)
-                with self.assertRaises(ValueError):
-                    MegaMoeExperts.share_execution_resources([default, layer])
+                self.assertNotEqual(default._resource_group.compatibility_key, layer._resource_group.compatibility_key)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_default_options_share_the_same_module_and_resources(self) -> None:
+    def test_default_options_resolve_to_compatible_resources(self) -> None:
         """Feature: One model-facing executor type.
         Description: Compare implicit, explicit and normalized numerical and tuning defaults.
-        Expectation: Equivalent configurations share resources without changing model or optimizer state.
+        Expectation: Equivalent configurations have matching specifications and binding signatures.
         """
         options = {"hidden_size": 16, "intermediate_size": 8, "num_experts": 4, "top_k": 2}
         ordinary = MegaMoeExperts(**options)
@@ -473,21 +470,15 @@ class TestMegaMoeExperts(unittest.TestCase):
             initial_capacity_factor=1.25, capacity_growth_factor=1.25))
         for layer in (ordinary, tuned, peer):
             self.addCleanup(layer.close)
-        self.assertIs(type(tuned), MegaMoeExperts)
-        self.assertEqual(ordinary._resource_group.specification, tuned._resource_group.specification)
-        self.assertEqual(tuple(ordinary.state_dict()), tuple(tuned.state_dict()))
-        tuned.load_state_dict(ordinary.state_dict())
-        for name, value in ordinary.state_dict().items():
-            torch.testing.assert_close(tuned.state_dict()[name], value)
-        MegaMoeExperts.share_execution_resources([ordinary, tuned, peer])
-        self.assertIs(ordinary._resource_group, tuned._resource_group)
-        self.assertIs(tuned._resource_group, peer._resource_group)
         binding = SimpleNamespace(dtype=torch.bfloat16)
-        self.assertEqual(ordinary._resource_signature(binding), tuned._resource_signature(binding))
+        for layer in (tuned, peer):
+            self.assertEqual(ordinary._resource_group.specification, layer._resource_group.specification)
+            self.assertEqual(ordinary._resource_group.compatibility_key, layer._resource_group.compatibility_key)
+            self.assertEqual(ordinary._resource_signature(binding), layer._resource_signature(binding))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_precision_options_are_read_only_and_separate_resource_groups(self) -> None:
+    def test_precision_options_are_read_only_and_participate_in_resource_compatibility(self) -> None:
         """Keep construction-time mathematics fixed throughout resource and graph lifetimes."""
         options = {"hidden_size": 16, "intermediate_size": 8, "num_experts": 4, "top_k": 2}
         ordinary = MegaMoeExperts(**options)
@@ -510,8 +501,9 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with self.assertRaises(AttributeError):
                     layer.apply_probs_before_fc2 = False
                 if limit is not None or clamp_after_silu or apply_probs_before_fc2:
-                    with self.assertRaisesRegex(ValueError, "identical configuration"):
-                        MegaMoeExperts.share_execution_resources([ordinary, layer])
+                    self.assertNotEqual(
+                        ordinary._resource_group.compatibility_key, layer._resource_group.compatibility_key,
+                    )
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -921,63 +913,39 @@ class TestMegaMoeExperts(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
     @patch.object(MegaMoeExperts, "_register_runtime_release", return_value=None)
-    def test_shared_layers_create_once_and_close_after_last_owner(
+    def test_reused_executor_creates_and_closes_one_resource(
         self,
         mock_register_runtime_release: Mock,
     ) -> None:
         """Feature: MegaMoe public API and resource lifecycle.
 
-        Description: Keep parameters independent while one serial resource group is shared.
-        Expectation: Serial owners share one resource while retaining their independent Parameters.
+        Description: Bind the same executor several times and close it twice.
+        Expectation: One resource is created and closed once.
         """
-        layers = [
-            MegaMoeExperts(
-                hidden_size=16,
-                intermediate_size=8,
-                num_experts=4,
-                top_k=2,
-            )
-            for _ in range(4)
-        ]
+        executor = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2)
+        self.addCleanup(executor.close)
         resources = Mock()
         input_tensor = SimpleNamespace(device="npu:0", dtype="bfloat16")
 
-        other = MegaMoeExperts(
-            hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
-            tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))
-        self.addCleanup(other.close)
-        with self.assertRaisesRegex(ValueError, "identical configuration"):
-            MegaMoeExperts.share_execution_resources([layers[0], other])
-        other.close()
-        MegaMoeExperts.share_execution_resources(layers)
-        shared_group = layers[0]._resource_group
         with patch.object(
             MegaMoeExperts,
             "_create_execution_resources",
             return_value=resources,
         ) as mock_create_resources:
-            resolved = [
-                layer._get_execution_resources(input_tensor) for layer in layers
-            ]
+            resolved = [executor._get_execution_resources(input_tensor) for _ in range(4)]
         mock_register_runtime_release.assert_called_once()
         self.assertIs(mock_register_runtime_release.call_args.args[-1], resources)
 
-        self.assertTrue(shared_group.shared)
-        self.assertEqual(len(shared_group.members), len(layers))
-        self.assertTrue(all(layer._resource_group is shared_group for layer in layers))
         self.assertTrue(all(value is resources for value in resolved))
         mock_create_resources.assert_called_once()
-        self.assertTrue(mock_create_resources.call_args.kwargs["shared"])
         self.assertEqual(
             len(mock_create_resources.call_args.kwargs["active_specifications"]),
             1,
         )
 
-        for layer in layers[:-1]:
-            layer.close()
         resources.close.assert_not_called()
-        layers[-1].close()
-        layers[-1].close()
+        executor.close()
+        executor.close()
         resources.close.assert_called_once_with()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
@@ -1017,7 +985,6 @@ class TestMegaMoeExperts(unittest.TestCase):
                 {},
                 SimpleNamespace(device="npu:0", dtype=torch.bfloat16, element_size=lambda: 2),
                 expert_weight_layout="EIO",
-                shared=False,
                 active_specifications=(),
             )
             manager.reserve.assert_called_once()
@@ -1055,7 +1022,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                     patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
                 ):
                     resources = bf16_resources.BF16Resources(
-                        {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+                        {}, tensor, expert_weight_layout="EIO", active_specifications=(),
                     )
                 build_plan.assert_called_once_with(replace(spec, transport_engine=expected), tensor.device)
                 self.assertEqual(resources.workspace.transport_engine, expected)
@@ -1093,7 +1060,6 @@ class TestMegaMoeExperts(unittest.TestCase):
                 {},
                 SimpleNamespace(device="npu:0", dtype=torch.bfloat16, element_size=lambda: 2),
                 expert_weight_layout="EIO",
-                shared=False,
                 active_specifications=(),
             )
 
@@ -1137,7 +1103,6 @@ class TestMegaMoeExperts(unittest.TestCase):
                 specification,
                 SimpleNamespace(device="npu:0", dtype=torch.bfloat16, element_size=lambda: 2),
                 expert_weight_layout="EIO",
-                shared=False,
                 active_specifications=(specification,),
             )
 
