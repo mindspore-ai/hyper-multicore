@@ -9,6 +9,7 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | --- | --- | --- |
 | 计算 token 的专家路由 | `MegaGate` | [MegaGate](../docs/mega_gate.md) |
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
+| 执行整层 KDA 融合注意力与 0-ULP 增量解码 | `MegaKda`、`KdaChunkReplayPool`、`KdaChunkReplayEngine` | [MegaKDA](../docs/mega_kda.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
 | 采集任务时间线 | `profiler.mega_kernel_profile()` | [诊断指南](../docs/diagnostics.md#采集任务时间线) |
 | 采集调用或任务边界的张量 | `dump.tensor_dump()` | [诊断指南](../docs/diagnostics.md#采集张量快照) |
@@ -19,7 +20,7 @@ MegaMoE 的激活配置使用 `SwiGLUParameters` / `SiTUGLUParameters`，通用�
 应用通过公共入口导入：
 
 ```python
-from hyper_multicore import MegaGate, MegaMhc, MegaMoeExperts, MegaMoeNumericsOptions
+from hyper_multicore import KdaChunkReplayEngine, KdaChunkReplayPool, MegaGate, MegaKda, MegaMhc, MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.diagnostics import dump, profiler
 ```
 
@@ -31,7 +32,7 @@ from hyper_multicore.diagnostics import dump, profiler
 `MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters` 与 `SiTUGLUParameters` 是公开稳定 API。
 激活参数类型的公开不代表对应设备实现已经可用，支持范围见 MegaMoE 特性指南。
 
-`MegaGate`、`MegaMhc` 和诊断采集接口是公开使用入口；当前文档未为其单独声明跨版本兼容性保证。
+`MegaGate`、`MegaMhc`、`MegaKda`（含 Chunk-Replay 接口）和诊断采集接口是公开使用入口；当前文档未为其单独声明跨版本兼容性保证。
 公开导出本身不等于稳定 API 承诺。
 
 `MegaKernelDiagnostics` 仍从 `hyper_multicore.diagnostics` 公开导出，用于组件接入诊断运行时，

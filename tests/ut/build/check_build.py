@@ -655,8 +655,13 @@ time.sleep(30)
         for soc in series:
             write(tbe / f"config/{soc}/aic-{soc}-ops-info.json", "{}")
         index = {}
-        for operator in ("hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
-                         "hyper_mega_gate_route", "hyper_mega_gate_route_grad"):
+        operators = (
+            "hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
+            "hyper_mega_gate_route", "hyper_mega_gate_route_grad",
+        )
+        if compile_soc == "ascend910b":
+            operators = (*operators, "hyper_mega_kda", "hyper_mega_kda_grad", "hyper_mega_kda_decode")
+        for operator in operators:
             relative = f"{compile_soc}/{operator}/kernel"
             write(tbe / f"kernel/{relative}.o")
             write(tbe / f"kernel/{relative}.json", "{}")
