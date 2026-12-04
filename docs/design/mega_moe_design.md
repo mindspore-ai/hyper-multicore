@@ -2,7 +2,7 @@
 
 本文面向需要修改或扩展 MegaMoE 的开发者，解释分布式计算、精度后端、任务调度和资源管理如何协作。
 接口、数值选项和调用方责任见[MegaMoE 特性指南](../mega_moe.md)；task、执行配置和设备 runtime 的公共模型见
-[系统架构](../architecture.md)。这里描述当前设计，不将 MegaMoE 的专家拓扑或资源策略作为其他特性的接入要求。
+[系统架构](../architecture.md)。
 
 ## 设计目标与整体结构
 
@@ -35,7 +35,7 @@ Push 由源 rank 发起 PUT，Pull 由 owner 发起 GET；两者的 combine 都�
 数值选择独立于传输方向，裁剪和概率加权的精确定义由[数值配置](../mega_moe.md#数值配置)维护。
 
 AIV 执行传输及激活任务，AIC 执行 grouped matmul。不同专家或数据块在依赖允许时可以重叠执行，
-从而减少串行 kernel 发射和计算、通信相互等待的边界。这是执行组织的目的，不代表特定负载的实测收益。
+从而减少串行 kernel 发射和计算、通信相互等待的边界。
 
 ### BF16 反向
 
@@ -53,11 +53,11 @@ AIV 执行传输及激活任务，AIC 执行 grouped matmul。不同专家或数
 
 act_grad 与 w2_grad 有共同的 dY 来源，但不存在彼此的数学依赖。
 gate_grad 与 w1_grad 都消费 dU；w1_grad 并不以 gate_grad 的计算结果作为输入。
-combine 需要 dX。实际允许的并行度还取决于任务填充、任务依赖事件（下文简称依赖事件）和核放置，不能仅由数学图推断执行时间线。
+combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件（下文简称依赖事件）和核放置。
 
 反向图的任务填充使用不同计数推进方式，将激活梯度、权重梯度与返回传输纳入相应依赖事件和终止条件。
 具体输入布局及依赖计数增量由 [BF16 backward graph](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/graph.py)
-与任务 filler 共同确定，不将某种计数推进模式当成所有反向图的规则。
+与任务 filler 共同确定。
 
 ## 精度后端与计算适配
 
@@ -69,12 +69,10 @@ BF16 worker 使用对应的上游激活内核。SiTUGLU 前反向任务通过各
 BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
 [反向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/tiling_tables.py)
-按任务分块选择模板并填入尺寸；它们不是完整的模型尺寸支持矩阵。
-`arch35` 还通过相应计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，
-不能仅凭公共前端的正整数校验推断两种架构支持完全相同的尺寸集合。
+按任务分块选择模板并填入尺寸；A5 还通过计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，具体支持的尺寸范围因架构而异。
 
 两种精度共用公开调用入口、外部参数持有方式、路由准备、资源生命周期及传输机制，
-数学图、物理参数与保存方式仍各自实现。共享队列协议不意味着相同任务顺序、缓存策略或数值。
+数学图、物理参数与保存方式仍各自实现。
 
 | 内部状态 | BF16 | MXFP8 |
 | --- | --- | --- |
@@ -94,11 +92,10 @@ MXFP8 在分发后的专家输入及中间激活上准备量化数据，GMM 使�
 Ascend950 的动态双轴量化和 SwiGLU GroupQuant 前反向使用锁定的 CANN 9.2 源码。
 SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入行向、列向数据及 scale。
 
-这一后端仍使用公共的路由、传输与结果恢复机制。量化步骤和 native 算子的 buffer-list 由
+这一后端仍使用公共的路由、传输与结果恢复机制；量化步骤、task 划分和 native 算子 buffer-list 由
 [MXFP8 graph](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)、
 [execution](../../hyper_multicore/modules/mega_moe/backends/mxfp8/execution.py)及
-[权重绑定](../../hyper_multicore/modules/mega_moe/backends/mxfp8/weights.py)解释，
-不能直接套用 BF16 的 task 数、tiling 或 native 算子参数表。
+[权重绑定](../../hyper_multicore/modules/mega_moe/backends/mxfp8/weights.py)独立维护。
 
 ### 辅助计算与诊断
 
@@ -115,8 +112,7 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 [构建指南](../build.md)及依赖锁维护。
 
 BF16 与 MXFP8 均接入任务 profiler，MXFP8 当前拒绝 tensor dump 捕获；
-BF16 dump 的支持范围由其端口与视图适配决定。具体采集方法和限制见[诊断指南](../diagnostics.md)。
-测试存在或源码完成接入不等于所有模式已验证，检查范围与运行方式见[测试指南](../../tests/README.md)。
+BF16 dump 的支持范围由其端口与视图适配决定，具体采集方法和限制见[诊断指南](../diagnostics.md)。
 
 MXFP8 训练集成层通过内部标签接口 `mx_profile_scope(layer=..., phase=...)` 标记层及
 `forward`、`recompute`、`backward` 阶段。重计算仍执行正向算子，因此需要这些标签补充调用方向信息。
@@ -144,8 +140,7 @@ BF16 的图传播根据 `SplitSpec` 和上游张量的分块信息决定任务�
 若消费者的切分条件依赖上游结果，需要引用图内真实生产的张量，而不是未获得切分信息的外部叶子输入。
 例如权重梯度同时读取保存的输入与本轮梯度时，不能仅因两者形状相近就交换切分传播来源。
 
-`TaskSplitValue` 在这条路径中承担专家拓扑与填充计数。
-任务数量受架构、形状、lowering 和批处理影响；固定的 tile 大小或某一版任务数公式不代表所有执行模式。
+`TaskSplitValue` 在这条路径中承担专家拓扑与填充计数，任务数量随架构、形状、lowering 和批处理方式变化。
 
 分发可以按专家建立下游依赖，权重梯度和返回传输还需纳入本次 megakernel 执行的完成条件。
 专家批处理改变任务集合或粒度时，依赖事件的计数增量也必须调整；空专家、尾块和终止任务需要一并计入。
@@ -155,14 +150,23 @@ BF16 的图传播根据 `SplitSpec` 和上游张量的分块信息决定任务�
 worker 的队列选择、依赖等待和完成发布见[运行时模型](../architecture.md#运行时模型)。
 normal、profile 和支持 L1 dump 的路径复用队列执行逻辑；采集开销仍可能改变运行中实际观察到的就绪顺序。
 
-arch22 BF16 支持 compact、nominal 和专家批处理；compact 的粒度变化先于队列编排。
-arch35 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
+A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排前生效：
+
+- Compact 将通信与激活的固定分片任务改为持久 lane，lane 数受 worker 数和分片容量约束，
+  在设备端按实际有效行遍历分片。非 Nominal 路径需要预计描述符至少压缩四倍。
+- Nominal 进一步以名义均分行数对应的分片数限制 lane，并跳过压缩倍率判定；
+  该估计仅影响执行并行度，不改变实际路由或有效工作范围。
+- 专家批处理在队列编排时合并同一 GMM 阶段的逐专家 Cube 任务，保留每个 Cube lane 的批处理任务，
+  重映射消费者依赖并调整完成事件的生产者计数。该模式不使用逐专家流水重排，
+  但与 Compact 的 Vector 就绪扫描兼容。
+
+实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
+A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
-传输任务，并按本地 rank 错开目标顺序。它调整队列索引，不改变数学计算；当前实现见
-[revise_task_queue](../../hyper_multicore/scheduler/scheduler.py)。这类通信重排旨在减少热点和等待，
-效果取决于实际负载与网络，不能将离线重排策略推广为所有执行模式的固定顺序。
+传输任务，并按本地 rank 错开目标顺序。它调整队列索引，不改变数学计算，用于缓解多源并发写入同一 peer 造成的拥塞；当前实现见
+[revise_task_queue](../../hyper_multicore/scheduler/scheduler.py)。
 
 MoE 跨 rank 的 source-ready/read-complete 协议由
 [组件调用协议](../../hyper_multicore/ops/common/mega_moe/invocation_protocol.h)持有；
@@ -172,13 +176,11 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 队列导出和比较见[独立回放与队列诊断](../build.md#独立回放与队列诊断)。
 
 计算与通信重叠依靠不同核上的任务在依赖满足后并行执行。单边通信通过对称存储地址直接发起远端读写，
-仍需依赖通知与完成协议保证数据可见性和存储复用，不能理解为消除了同步。
-主机侧准备配置，NPU 侧执行任务调度；实际收益取决于任务粒度、路由分布及硬件和网络资源。
+并通过通知与完成协议保证数据可见性和存储复用。
 
 ### 离线工具
 
-以下工具用于生成 BF16 组件的二进制调度与 tiling 数据，不是公共组件 API 的必需步骤，
-也不是 MXFP8 或新模型的通用构图入口。在线执行由组件在需要时准备 plan。
+以下工具用于离线生成 BF16 MoE 的二进制调度与 tiling 数据（在线执行由组件自动准备 plan）。
 
 在已准备依赖的仓库根目录执行，核数和形状须按目标配置选择；下面保留一组显式示例参数：
 
@@ -196,15 +198,12 @@ python -m hyper_multicore.modules.mega_moe.backends.bf16.backward.gen_runtime_da
 
 这里的 `tp` 属于离线工具的拓扑参数，不是 `MegaMoeExperts` 的公共构造选项。
 每个 rank 有独立的 `runtime_config_input_rank_<i>.bin`；前向输出 up_proj、SwiGLU、down_proj tiling，
-反向输出 act_grad、gate_grad、w1_grad、w2_grad、SwiGLUGrad tiling。
-工具还写出依赖计数和 GMM workspace 文件，其大小由当前生成逻辑决定，不代表所有运行模式的固定预算。
-生成文件本身不证明配置能够在目标设备正确执行。
+反向输出 act_grad、gate_grad、w1_grad、w2_grad、SwiGLUGrad tiling，同时写出依赖计数和 GMM workspace 文件。
 
 需要在 Python 内复用时，从
 [前向生成器](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/gen_runtime_data.py)或
 [反向生成器](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/gen_runtime_data.py)
-核对图传播、`build_config_for_rank` 和序列化顺序。
-这些函数识别具体 MoE 节点，并据此补终止、调整队列和配置通信握手，不能直接用于 attention 等其他组件。
+核对图传播、`build_config_for_rank` 和序列化顺序；这些函数按具体 MoE 节点补齐终止、队列和通信握手配置。
 
 ## 参数绑定与执行接口
 
@@ -228,7 +227,7 @@ Push 在发布 token 通信通知之前完成概率 PUT，Pull 在更新本地 d
 | 定义入口 | 表达的选择 |
 | --- | --- |
 | [GMM task](../../hyper_multicore/tasks/gmm.py) | GMM 工作覆盖方式 |
-| [SwiGLU task](../../hyper_multicore/tasks/swiglu.py) | 裁剪位置及 tile 遍历方式 |
+| [激活 task](../../hyper_multicore/tasks/activation.py) | 激活类型、裁剪位置及 tile 遍历方式 |
 | [传输 task](../../hyper_multicore/tasks/alltoall.py) | 传输分块及引擎选择 |
 | [MoE task options](../../hyper_multicore/modules/mega_moe/task_options.py) | 概率应用位置、token 与概率或概率梯度的传输组合 |
 | [Device MoE options](../../hyper_multicore/ops/common/mega_moe/task_options.h) | 设备对组件选项的解释 |
@@ -265,8 +264,7 @@ source 容量、调度行数与实际 owner 接收量分别维护：source/返�
 借用所需通信存储并组织数学计算。Pull 的源发布与消费处于同一租约内，自动扩容发生在占用租约之前。
 各后端独立管理 plan 缓存；反向保留原调用需要的 plan 和状态，不使用模块后来一次调用的“最新结果”。
 
-BF16 缓存考虑 token 桶和 partial dW 精度；MXFP8 按覆盖范围与接收容量组织缓存，Pull 使用容量上界复用 plan。
-这些缓存粒度是内部策略，不改变实际输出形状，也不代表两个后端具有相同命中率或存储布局。
+BF16 缓存按 token 桶和 partial dW 精度组织；MXFP8 按覆盖范围与接收容量组织，Pull 按容量上界复用 plan。
 
 通信存储中的依赖事件计数与跨调用握手状态具有不同生命周期。每次 kernel 执行前清理依赖计数不能破坏仍用于
 跨 rank 协调的 generation；源存储复用还要等待远端读取完成。
@@ -274,7 +272,8 @@ BF16 缓存考虑 token 桶和 partial dW 精度；MXFP8 按覆盖范围与接�
 同一 stream 的后续使用依靠顺序关系，其他 stream 使用前等待该 stream event；归还租约不表示设备已经完成，也不释放存储。
 关闭时资源管理检查活跃调用与仍需存储的反向图，并完成设备同步、跨 rank 协调和物理回收。
 这些机制由[组件 workspace](../../hyper_multicore/modules/mega_moe/workspace.py)维护，SHMEM 不解释专家容量公式。
-资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
+兼容的串行层须在首次执行前显式调用 `MegaMoeExperts.share_execution_resources(...)` 才会归入同一执行资源组；
+否则各层独立持有 workspace。资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
 物理重建见 [SHMEM restart](../shmem.md#runtime-restart)。
 
 ### 自动回收与清理接入
@@ -304,7 +303,6 @@ SHMEM Python 层通过进程级引用计数管理通信 runtime 的生命周期�
 资源生命周期修改还需覆盖连续调用、共享层、跨 stream、待反向图与关闭失败后的状态。
 
 构建和制品准备见[构建指南](../build.md)，用例选择与设备执行见[测试指南](../../tests/README.md)。
-CPU 检查不能证明设备端数值或通信进展；验证结果应限定到实际覆盖的架构、精度与通信模式。
 
 ### 问题定位
 

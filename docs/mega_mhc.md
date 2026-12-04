@@ -61,21 +61,20 @@ loss.backward()
 print(next_block_input.shape, previous_output.grad.shape)
 ```
 
-示例中的初值只用于演示已有状态进入两个边界，不定义任意模型的首层初始化。
-loss 放在第二个 block 的输入上，用于展示梯度跨边界回传；真实网络继续执行下一个 block，最终按模型定义合并状态并计算 loss。
+示例使用构造初值和简化 loss 演示跨边界状态传递与反向；完整模型的首层初始化与末层合并见[MHC 示例](../examples/mhc/README.md)。
 
 ## 接口说明
 
 | 构造参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
-| `hidden_size` | 必填 | H 为 128 的正整数倍，模块构造要求 H≤5760 |
+| `hidden_size` | 必填 | H 为 128 的正整数倍，且 H≤5760 |
 | `hc_eps` | `1e-6` | 混合系数计算使用的 epsilon |
 | `norm_eps` | `1e-6` | RMSNorm 的 epsilon |
-| `num_iters` | `20` | 当前固定为 20 次 Sinkhorn，不能作为普通调优参数改变 |
+| `num_iters` | `20` | 当前固定为 20 次 Sinkhorn |
 | `token_tile` | `32` | token 分块大小，须为正整数 |
 | `device` | `None` | 默认按 Torch 默认设备分配，执行前需将模块迁移到 NPU |
 
-固定使用四路 residual streams。`.eval()` 和 `torch.no_grad()` 都不会放宽模块构造时的 H 上限。
+固定使用四路 residual streams。
 
 设 `S` 为一个或多个 token 维度，展平 token 数为 `T=prod(S)`：
 
@@ -98,9 +97,8 @@ loss 放在第二个 block 的输入上，用于展示梯度跨边界回传；�
 | 5 | `block_input` | 用 **previous_pre_mix** 混合新残差并做 RMSNorm 的当前 block 输入 | `[*S, H]` / BF16 |
 
 模块持有 FP32 的 `phi [24,4*H]`、`alpha [3]`、`bias [24]`，以及 BF16 的
-`norm_weight [H]`。正常调用模块 `.bfloat16()` 或 `.to()` 时，`phi/alpha/bias` 及其
-已有梯度会保留 FP32，并随模块迁移设备。直接手动修改这些参数的 dtype 不受该机制保护，
-仍须满足上述混合 dtype 输入契约。
+`norm_weight [H]`。调用模块 `.bfloat16()` 或 `.to()` 时，`phi/alpha/bias` 及其
+已有梯度保持 FP32，并随模块迁移设备。
 
 ## 训练与纯前向
 
@@ -111,13 +109,11 @@ loss 放在第二个 block 的输入上，用于展示梯度跨边界回传；�
 
 ### 底层纯前向入口
 
-通常使用包顶层的 `MegaMhc`。需要显式提供全部权重、或使用大于模块上限的纯前向 H 时，
-可从 `hyper_multicore.modules.mega_mhc` 导入 `hyper_mega_mhc`。
-这是组件子包导出的底层函数，不是包顶层入口；当前没有单独的跨版本稳定性承诺，升级时须核对签名与支持范围。
+通常使用包顶层的 `MegaMhc`。需要显式传入全部权重，或纯前向维度超过 `5760` 时，
+可从 `hyper_multicore.modules.mega_mhc` 导入底层函数 `hyper_mega_mhc`（不保证跨版本兼容）。
 
 函数接收五个状态输入及 `phi, alpha, bias, norm_weight`。设置 `need_backward=False` 时，
-H 仍须为 128 的正整数倍，上限为 12288，不建立匹配的反向图。
-超过模块构造上限时，由调用方按接口说明的形状和 dtype 准备权重，不能通过 `.eval()` 绕过构造检查。
+H 仍须为 128 的正整数倍，上限为 12288（超过 5760 时需按上表形状和 dtype 自行准备权重）。
 
 以下片段沿用基本示例中的输入与 `first` 参数，展示如何显式选择纯前向：
 
@@ -134,7 +130,7 @@ with torch.no_grad():
 
 ## 模型接入
 
-`MegaMhc.from_module(source)` 绑定原四流 shifted mHC 的参数与数学配置，不替换这些参数对象，
-也不将普通残差网络转换成 mHC。应在模块替换后创建优化器；映射参数在 `.bfloat16()` / `.to()` 时保持 FP32。
+`MegaMhc.from_module(source)` 适用于已有四流 shifted mHC 模块，直接绑定原参数对象与数学配置。
+应在模块替换后创建优化器；映射参数在 `.bfloat16()` / `.to()` 时保持 FP32。
 参数要求与替换示例见[mHC 模型接入](../examples/README.md#mhc保留四流结构与显式状态)，
 完整前反向运行与训练对照见[MHC 示例](../examples/mhc/README.md)。

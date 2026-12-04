@@ -124,11 +124,13 @@ bash build.sh --all --jobs 24
 
 默认包含所有支持的 SoC。使用 `--soc-list` 选择目标。
 
-| 芯片型号 / 构建目标 | 内核架构 |
-| --- | --- |
-| `ascend910b` | `arch22` |
-| `ascend910_93` | `arch22` |
-| `ascend950` | `arch35` |
+| 产品系列 | 芯片型号 | SoC 构建目标（`--soc-list`） |
+| --- | --- | --- |
+| A2 | 910B | `ascend910b` |
+| A3 | 910C | `ascend910_93` |
+| A5 | 950 | `ascend950` |
+
+其他文档使用产品系列名称，构建时须传入表中的 SoC 构建目标。
 
 ```bash
 # 构建 ascend910b 和 ascend910_93。
@@ -305,7 +307,7 @@ vendor 位于 `lib/vendors/`，SHMEM 资源位于 `shmem/lib/<arch>/`。
 源码构建将正反向 kernel 放入同一个 `hyper_multicore_nn` vendor，连同匹配构建环境的框架适配库
 进入 wheel 或本地 native payload。Torch adapter 是通过 `torch.ops.load_library()` 加载的普通共享库。
 每个 `adapters/<ID>/` 包含一份 Torch 库和 `shmem/<arch>/` 下的 binding。
-vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。`ascend910b`、`ascend910_93` 共用 `arch22`，`ascend950` 使用 `arch35`。
+vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。A2、A3 共用一套内核后端，A5 使用独立后端。
 CANN 注册和查找索引按所选 SoC 保存，并指向对应架构的 kernel。
 
 首次使用 SHMEM 时，查询可见逻辑设备 0 的 NPU 架构，按绝对路径加载一套后端，不创建 NPU 上下文。
@@ -370,7 +372,7 @@ pip 按当前 Python 和平台选择精确框架 wheel，再解析必要依赖�
 环境键包含框架版本、主要安装源、venv 补充依赖、Python 和 CPU 架构。
 存储位置、展示 ID、额外索引和参考 CANN 不参与环境键。
 `ready.json` 记录环境请求、安装来源和实际安装版本。
-传递依赖由 pip 解析，因此该配置不等同于全部传递依赖的锁定文件或完整离线重装快照。
+传递依赖由 pip 解析，该配置不锁定全部传递依赖。
 
 ### 构建流程
 
@@ -413,7 +415,7 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 每架构只编译一次 vendor kernel，按 SoC 生成注册信息；每组框架编译一份 Torch 库及所选架构的 SHMEM binding。
 `--jobs` 是全局编译任务预算；SDK/ops 和单组框架适配库使用完整预算，多个框架或设备架构并行时共享预算。
 框架任务预算按执行槽分配，最终制品清单按矩阵配置顺序排列。
-具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。该预算不是全部系统线程或内存的硬限制。
+具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。
 
 ### 工作区与源码入口
 
@@ -431,7 +433,7 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 | vendor 缓存 | `build/native/vendor-cache/<CPU架构>-<设备架构>/` |
 
 框架工作区格式为 `variants/<PythonABI>-<架构>-pt<Torch版本>-pta<TorchNpu版本>-abi<0或1>/`。
-SDK/ops、vendor 和 binding 的子工作区按 `arch22/arch35` 隔离。
+SDK/ops、vendor 和 binding 的子工作区按设备架构隔离。
 成功构建后保留工作区中的编译参数和中间文件，SDK 工作区仅重建当前选择的设备架构。
 
 | 实现入口 | 职责 |
@@ -449,7 +451,7 @@ SDK/ops、vendor 和 binding 的子工作区按 `arch22/arch35` 隔离。
 
 ## ascend950 MegaMoE 源码构建
 
-`ascend950` 使用 `arch35`。构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
+针对 `ascend950`，构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
 获取 ops-nn、ops-transformer、ops-tensor 和 SHMEM，在隔离目录应用适配补丁。
 在已准备好的 Python、Torch、TorchNpu 和 CANN 环境中执行：
 
