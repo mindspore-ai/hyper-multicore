@@ -15,10 +15,10 @@
 #include <torch/library.h>
 #include <algorithm>
 #include <array>
-#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
-#include <string_view>
+#include "current_stream_workspace.h"
 #include "hyper_mega_ns/params.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
@@ -163,14 +163,6 @@ void check_ns_buffers(const at::Tensor &x, const at::Tensor &gram, const at::Ten
               "fused Newton-Schulz buffer shapes do not match the input");
 }
 
-bool can_reuse_queued_workspace() {
-  static const bool caching_enabled = [] {
-    const char *uncached = std::getenv("PYTORCH_NO_NPU_MEMORY_CACHING");
-    return uncached == nullptr || std::string_view(uncached) == "0";
-  }();
-  return caching_enabled && c10_npu::NPUCachingAllocator::name() == "native";
-}
-
 at::Tensor newton_schulz_step(const at::Tensor &x, double a, double b, double c, at::Tensor gram, at::Tensor poly,
                               at::Tensor out) {
   c10::DeviceGuard guard(x.device());
@@ -185,7 +177,8 @@ at::Tensor newton_schulz_step(const at::Tensor &x, double a, double b, double c,
   static thread_local std::map<std::array<int, 4>, FusedNsPlan> cache;
   auto it = cache.find(key);
   if (it == cache.end()) {
-    auto plan = make_fused_ns_plan(n, k, batch);
+    const char *soc = aclrtGetSocName();
+    auto plan = make_fused_ns_plan(n, k, batch, soc && std::strcmp(soc, "Ascend910_9382") == 0);
     TORCH_CHECK(plan.gram.cores > 0, "Ascend C fused Newton-Schulz tiling failed");
     if (cache.size() >= 128) {
       cache.clear();
@@ -199,7 +192,7 @@ at::Tensor newton_schulz_step(const at::Tensor &x, double a, double b, double c,
   auto stream = c10_npu::getCurrentNPUStream(x.device().index());
   auto launch = get_launchers(x.get_device()).fused_ns_step;
   auto raw_stream = stream.stream(false);
-  if (can_reuse_queued_workspace()) {
+  if (hmc::can_reuse_queued_workspace()) {
     // Like ACLNN, snapshot addresses on the caller thread. These allocations and
     // all accesses share this stream. The task queue orders launches and the
     // native allocator orders cache reuse and physical release.

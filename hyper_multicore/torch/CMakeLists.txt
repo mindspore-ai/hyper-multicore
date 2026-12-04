@@ -71,6 +71,21 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
     set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     list(APPEND UTILITY_OBJECTS "${utility_object}")
 
+    if(utility_arch STREQUAL "2201")
+        set(momentum_source "${CMAKE_CURRENT_LIST_DIR}/../ops/hyper_muon_momentum/momentum.asc")
+        set(momentum_object "${CMAKE_CURRENT_BINARY_DIR}/muon_momentum_${utility_arch}.o")
+        add_custom_command(OUTPUT "${momentum_object}"
+            COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}"
+                -std=c++17 -O2 -fPIC -c "${momentum_source}" -o "${momentum_object}"
+                "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include" "-I${CANN_ROOT}/asc/include/interface"
+                "-I${CANN_ROOT}/asc/include/utils" "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
+                "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
+            DEPENDS "${momentum_source}" "${CMAKE_CURRENT_LIST_DIR}/../ops/hyper_muon_momentum/tile_size.h"
+            VERBATIM)
+        set_source_files_properties("${momentum_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        list(APPEND UTILITY_OBJECTS "${momentum_object}")
+    endif()
+
     set(mega_ns_flags "-DHMC_NS_SUFFIX=_arch${utility_arch}")
     if(utility_arch STREQUAL "3510")
         list(APPEND mega_ns_flags "-DHMC_ASCEND_950")
@@ -115,6 +130,7 @@ add_library(hyper_multicore_torch SHARED
     csrc/mega_gate.cpp
     csrc/mega_moe_mxfp8.cpp
     csrc/mega_ns.cpp
+    csrc/muon_momentum.cpp
     "${MEGA_NS_SOURCE}/op_host/plan.cpp"
     ${MEGA_NS_OBJECTS})
 foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)

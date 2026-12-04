@@ -71,7 +71,7 @@ assert 'torch_npu' not in sys.modules
             "BasePlanner", "ExpertPlacement", "PlacementRequest",
             "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
-            "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
+            "newton_schulz", "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
         for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",

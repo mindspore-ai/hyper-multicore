@@ -43,6 +43,9 @@ from hyper_multicore.torch.ops import newton_schulz_step, symm_gemm
 字段、可选值及默认执行策略不保证跨版本兼容，升级时需要重新验证。配置入口与支持范围见
 [MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
 
+实验性 [MegaMuon 接口](../docs/mega_muon.md)提供多轮 Newton–Schulz、owner 分发和更新回包，
+以及动量更新和参数写回。
+
 稳定与实验 API 都校验参数及支持范围；API 稳定性不代表跨硬件或跨版本逐 bit 数值一致。
 
 ## 阅读源码

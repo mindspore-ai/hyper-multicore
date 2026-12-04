@@ -37,11 +37,11 @@ bool make_tiling(int m, int n, int k, int rows, int columns, int dtype, bool tra
 
 }  // namespace
 
-SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool trans_b) {
+SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool trans_b, int tile_limit) {
   SymmetricPlan plan{};
   auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
   if (platform == nullptr) return plan;
-  int tile = std::min(n, kCubeTile);
+  const int tile = std::min(n, tile_limit);
   CubeTiling tiling;
   if (!make_tiling(n, n, k, tile, tile, dtype, trans_a, trans_b, tiling)) return plan;
   plan.n = n;
@@ -58,20 +58,39 @@ SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool t
   return plan;
 }
 
-FusedNsPlan make_fused_ns_plan(int n, int k, int batch) {
+FusedNsPlan make_fused_ns_plan(int n, int k, int batch, bool tune_a3) {
   FusedNsPlan plan{};
   constexpr int bf16 = 1;
-  plan.gram = make_plan(n, k, batch, bf16, false, true);
+  const bool expert_down_b8 = tune_a3 && n == 1408 && k == 4096 && batch == 8;
+  const bool expert_down_b4 = tune_a3 && n == 1408 && k == 4096 && batch == 4;
+  const bool expert_gate_up = tune_a3 && n == 2816 && k == 4096 && batch == 4;
+  const bool dense = tune_a3 && n == 4096 && (k == 12288 || k == 10944) && batch == 1;
+  const int gram_tile = (dense && k == 10944) || expert_down_b4 ? 128 : kCubeTile;
+  plan.update_rows = std::min(n, kCubeTile);
+  plan.update_columns = std::min(k, kCubeTile);
+  // Use wider tiles for the rectangular product and write back each
+  // 256-column stripe with the same vector scratch capacity.
+  if (expert_down_b8) {
+    plan.update_rows = 128;
+    plan.update_columns = 1024;
+  } else if (expert_down_b4 || expert_gate_up || dense) {
+    plan.update_columns = 512;
+    if (dense) {
+      plan.update_rows = 384;
+    }
+  }
+  plan.update_column_major = dense || expert_down_b4;
+  plan.gram = make_plan(n, k, batch, bf16, false, true, gram_tile);
   plan.square = make_plan(n, n, batch, bf16, false, false);
   CubeTiling tiling;
   if (plan.gram.cores == 0 || plan.square.cores == 0 ||
-      !make_tiling(n, k, n, plan.gram.tile, std::min(k, kCubeTile), bf16, false, false, tiling)) {
+      !make_tiling(n, k, n, plan.update_rows, plan.update_columns, bf16, false, false, tiling)) {
     plan.gram.cores = 0;
     return plan;
   }
   // A wide update can use more cores than either triangular product.
-  const int row_tiles = (n + plan.gram.tile - 1) / plan.gram.tile;
-  const int col_tiles = (k + kCubeTile - 1) / kCubeTile;
+  const int row_tiles = (n + plan.update_rows - 1) / plan.update_rows;
+  const int col_tiles = (k + plan.update_columns - 1) / plan.update_columns;
   auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance();
   plan.gram.cores = std::min<int64_t>(platform->GetCoreNumAic(), static_cast<int64_t>(batch) * row_tiles * col_tiles);
   plan.square.cores = plan.gram.cores;

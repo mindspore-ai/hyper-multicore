@@ -25,16 +25,20 @@ __aicore__ inline void finish_cube_phase() {
   CrossCoreWaitFlag<0x0>(kPhaseFlag);
 }
 
-__aicore__ inline int update_task_count(const SymmetricPlan &gram) {
-  return gram.batch * ((gram.n + gram.tile - 1) / gram.tile) * ((gram.k + kCubeTile - 1) / kCubeTile);
+__aicore__ inline int update_task_count(const FusedNsPlan &plan) {
+  const int row_tiles = (plan.gram.n + plan.update_rows - 1) / plan.update_rows;
+  const int col_tiles = (plan.gram.k + plan.update_columns - 1) / plan.update_columns;
+  return plan.gram.batch * row_tiles * col_tiles;
 }
 
-__aicore__ inline TaskRegion update_region(const SymmetricPlan &gram, int task) {
-  const int row_tiles = (gram.n + gram.tile - 1) / gram.tile;
-  const int col_tiles = (gram.k + kCubeTile - 1) / kCubeTile;
-  const int row = (task / col_tiles % row_tiles) * gram.tile;
-  const int col = (task % col_tiles) * kCubeTile;
-  return {task / col_tiles / row_tiles, row, col, min(gram.tile, gram.n - row), min(kCubeTile, gram.k - col)};
+__aicore__ inline TaskRegion update_region(const FusedNsPlan &plan, int task) {
+  const int row_tiles = (plan.gram.n + plan.update_rows - 1) / plan.update_rows;
+  const int col_tiles = (plan.gram.k + plan.update_columns - 1) / plan.update_columns;
+  const int index = task % (row_tiles * col_tiles);
+  const int row = (plan.update_column_major ? index % row_tiles : index / col_tiles) * plan.update_rows;
+  const int col = (plan.update_column_major ? index / row_tiles : index % col_tiles) * plan.update_columns;
+  return {task / (row_tiles * col_tiles), row, col, min(plan.update_rows, plan.gram.n - row),
+          min(plan.update_columns, plan.gram.k - col)};
 }
 
 __aicore__ inline void update_product(GM_ADDR x, GM_ADDR poly, GM_ADDR out, const FusedNsPlan &plan) {
@@ -51,14 +55,14 @@ __aicore__ inline void update_product(GM_ADDR x, GM_ADDR poly, GM_ADDR out, cons
   coefficients.SetGlobalBuffer(reinterpret_cast<__gm__ BFloat *>(poly));
   output.SetGlobalBuffer(reinterpret_cast<__gm__ BFloat *>(out));
   const auto &gram = plan.gram;
-  const int num_tasks = update_task_count(gram);
+  const int num_tasks = update_task_count(plan);
   int iteration = 0;
   for (int task = GetBlockIdx(); task < num_tasks; task += gram.cores, ++iteration) {
     const int slot = iteration % 2;
     if (iteration >= 2) {
       wait_tile_consumed(slot);
     }
-    const auto region = update_region(gram, task);
+    const auto region = update_region(plan, task);
     const int matrix_base = region.batch * gram.n * gram.k;
     const int square_base = region.batch * gram.n * gram.n;
     mm.SetSingleShape(region.rows, region.columns, gram.n);
@@ -90,11 +94,10 @@ class VectorEpilogue {
     output.SetGlobalBuffer(reinterpret_cast<__gm__ BFloat *>(dst));
     const auto &gram = plan.gram;
     const int stride = Polynomial ? gram.n : gram.k;
-    const int count = Polynomial ? task_count(plan.square) : update_task_count(gram);
-    const auto gap = static_cast<uint16_t>((stride - kVectorTile) * sizeof(BFloat) / 32);
+    const int count = Polynomial ? task_count(plan.square) : update_task_count(plan);
     int iteration = 0;
     for (int task = GetBlockIdx() / 2; task < count; task += gram.cores, ++iteration) {
-      auto region = Polynomial ? task_region(plan.square, task) : update_region(gram, task);
+      auto region = Polynomial ? task_region(plan.square, task) : update_region(plan, task);
       const int slot = iteration % 2;
       wait_tile_ready(slot);
       int first_row = GetSubBlockIdx() * kVectorTile;
@@ -109,34 +112,50 @@ class VectorEpilogue {
         row_step = kVectorTile;
       }
 #endif
-      const int base = region.batch * gram.n * stride;
-      for (int i = first_row; i < region.rows; i += row_step) {
-        const int row = region.row + i;
-        for (int j = 0; j < region.columns; j += kVectorTile) {
-          const int col = region.col + j;
-          const int offset = base + row * stride + col;
-          auto first = first_.Get<BFloat>();
-          auto second = second_.Get<BFloat>();
-          DataCopy(first, input[offset], {kVectorTile, 4, gap, 0});
-          DataCopy(second, output[offset], {kVectorTile, 4, gap, 0});
-          PipeBarrier<PIPE_ALL>();
-          combine<Polynomial>(first, second, plan);
-          // Each tile is consumed once and can be replaced in the Cube output buffer.
-          DataCopy(output[offset], first, {kVectorTile, 4, 0, gap});
-#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
-          if (Polynomial && is_off_diagonal(region)) {
-            transpose_tile(first, second);
-            DataCopy(output[base + col * stride + row], second, {kVectorTile, 4, 0, gap});
-          }
-#endif
-          PipeBarrier<PIPE_ALL>();
-        }
+      constexpr int stripe = 256;
+      if (!Polynomial && plan.update_columns > kCubeTile && region.columns % stripe == 0) {
+        constexpr int height = kTileElements / stripe;
+        write_region<false, stripe>(input, output, plan, region, GetSubBlockIdx() * height, 2 * height, stride);
+      } else {
+        write_region<Polynomial>(input, output, plan, region, first_row, row_step, stride);
       }
       signal_tile_consumed(slot);
     }
   }
 
  private:
+  template <bool Polynomial, int Width = kVectorTile>
+  __aicore__ inline void write_region(GlobalTensor<BFloat> &input, GlobalTensor<BFloat> &output,
+                                      const FusedNsPlan &plan, const TaskRegion &region, int first_row,
+                                      int row_step, int stride) {
+    constexpr uint16_t rows = kTileElements / Width;
+    constexpr uint16_t blocks = Width * sizeof(BFloat) / 32;
+    const auto gap = static_cast<uint16_t>((stride - Width) * sizeof(BFloat) / 32);
+    const int base = region.batch * plan.gram.n * stride;
+    for (int i = first_row; i < region.rows; i += row_step) {
+      const int row = region.row + i;
+      for (int j = 0; j < region.columns; j += Width) {
+        const int col = region.col + j;
+        const int offset = base + row * stride + col;
+        auto first = first_.Get<BFloat>();
+        auto second = second_.Get<BFloat>();
+        DataCopy(first, input[offset], {rows, blocks, gap, 0});
+        DataCopy(second, output[offset], {rows, blocks, gap, 0});
+        PipeBarrier<PIPE_ALL>();
+        combine<Polynomial>(first, second, plan);
+        // Each tile is consumed once and can be replaced in the Cube output buffer.
+        DataCopy(output[offset], first, {rows, blocks, 0, gap});
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
+        if (Polynomial && is_off_diagonal(region)) {
+          transpose_tile(first, second);
+          DataCopy(output[base + col * stride + row], second, {rows, blocks, 0, gap});
+        }
+#endif
+        PipeBarrier<PIPE_ALL>();
+      }
+    }
+  }
+
   template <bool Polynomial>
   __aicore__ inline void combine(LocalTensor<BFloat> &first, LocalTensor<BFloat> &second, const FusedNsPlan &plan) {
     auto lhs = first_float_.Get<float>();

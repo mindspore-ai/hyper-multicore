@@ -26,10 +26,10 @@ struct SymmetricPlan {
   int trans_b;
 };
 
-SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool trans_b);
-
 constexpr int kVectorTile = 64;
 constexpr int kCubeTile = 256;
+
+SymmetricPlan make_plan(int n, int k, int batch, int dtype, bool trans_a, bool trans_b, int tile_limit = kCubeTile);
 
 struct FusedNsPlan {
   SymmetricPlan gram;
@@ -38,9 +38,12 @@ struct FusedNsPlan {
   float a;
   float b;
   float c;
+  int update_rows;
+  int update_columns;
+  int update_column_major;
 };
 
 // Ascend 910B limits each kernel's argument payload, including the four GM addresses.
 static_assert(sizeof(FusedNsPlan) + 4 * sizeof(uint64_t) <= 1536);
 
-FusedNsPlan make_fused_ns_plan(int n, int k, int batch);
+FusedNsPlan make_fused_ns_plan(int n, int k, int batch, bool tune_a3);
