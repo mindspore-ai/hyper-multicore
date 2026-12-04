@@ -15,7 +15,7 @@
 """
 hyper_multicore.torch.ops
 =============================================
-Out-of-tree PyTorch bindings for MegaMoE, MegaGate and MegaMHC operators.
+Out-of-tree PyTorch bindings for HyperMulticore operators.
 
 Registers into the ``hyper_multicore`` PyTorch namespace — does NOT modify
 op-plugin or any PyTorch source. The operators are accessible via:
@@ -42,6 +42,8 @@ __all__ = [
     "mega_moe_grad",
     "moe_token_permute_grad",
     "moe_token_permute_out",
+    "newton_schulz_step",
+    "symm_gemm",
     "zero_empty_expert_gradients",
 ]
 
@@ -102,6 +104,29 @@ def _load_native() -> None:
 
 # Python wrappers — thin pass-through to the registered C++ ops
 # ---------------------------------------------------------------------------
+
+
+def symm_gemm(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    """Write a symmetric FP16/BF16 NPU product into a contiguous, non-aliasing output.
+
+    The caller supplies operands whose product is symmetric, such as
+    `a @ a.mT` or `a @ a` for symmetric `a`. Supports 2D and batched 3D
+    operands and runs in the current NPU stream.
+    """
+    _load_native()
+    return torch.ops.hyper_multicore.symm_gemm(a, b, out=out)
+
+
+def newton_schulz_step(
+    x: torch.Tensor, a: float, b: float, c: float, *,
+    gram: torch.Tensor, poly: torch.Tensor, out: torch.Tensor,
+) -> torch.Tensor:
+    """Write one BF16 Newton–Schulz step to ``out`` using ``gram`` and ``poly``.
+
+    Allocate and use all four tensors through TorchNPU on the current NPU stream.
+    """
+    _load_native()
+    return torch.ops.hyper_multicore.newton_schulz_step(x, a, b, c, gram=gram, poly=poly, out=out)
 
 
 def cann_mhc_pre_sinkhorn(

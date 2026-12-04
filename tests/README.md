@@ -8,6 +8,7 @@
 
 | 类型 | 放置位置 |
 | --- | --- |
+| Symmetric GEMM、Fused Newton–Schulz 多流和五轮 asym5 数值对照 | [单卡测试入口](torch/test_symmetric_matmul.py)，level0 在同一张卡上分别使用关闭 K-shift 和默认 matmul 的独立进程 |
 | MegaMoE、MegaGate、MegaMHC 的 native 正反向、梯度、动态输入及多 stream 行为 | [torch/](torch/) 中对应组件的 launcher/worker |
 | SHMEM 实际设备上的分配、通信、同步和生命周期 | [torch/shmem/](torch/shmem/) |
 | 需要真实 kernel 执行的 profiling、tensor dump 和计时 smoke | [torch/](torch/) 中对应诊断或性能用例 |
@@ -288,7 +289,7 @@ NPU 用例失败时，按下面顺序定位。
 
 ### 日志和输出位置
 
-所有 NPU launcher 的 torchrun 日志位于启动目录下的 `logs/`，其结构为：
+Symmetric GEMM 单卡测试的两个 pytest 进程将结果写入 launcher 标准输出。使用 torchrun 的 NPU 测试将日志写入启动目录下的 `logs/`，其结构为：
 
 ```text
 logs/<worker-file>/<worker-case>/<run-id>/attempt_0/<rank>/stdout.log
