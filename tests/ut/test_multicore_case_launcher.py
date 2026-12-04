@@ -14,6 +14,7 @@
 # ============================================================================
 """Check device-lease waiting and worker deadlines without an NPU."""
 
+import sys
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -41,3 +42,19 @@ def test_device_contention_and_worker_deadline(monkeypatch, tmp_path, device_tim
         _case_launcher.run_multicore_case("worker.py", "compact", timeout=420, device_timeout=device_timeout)
 
     assert process.wait.call_args_list == [call(timeout=worker_timeout), call()]
+
+
+def test_device_command_receives_the_assigned_npu(monkeypatch, tmp_path):
+    """A plain child process gets only its leased device without stale rank settings."""
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4,6")
+    monkeypatch.setenv("RANK_ID", "7")
+    monkeypatch.delenv("HYPER_MULTICORE_TEST_DEVICE_TYPE", raising=False)
+    monkeypatch.setattr(_case_launcher.tempfile, "gettempdir", lambda: str(tmp_path))
+    script = (
+        "import os\n"
+        "assert os.environ['ASCEND_RT_VISIBLE_DEVICES'] == '4'\n"
+        "assert 'RANK_ID' not in os.environ"
+    )
+    _case_launcher.run_device_command([sys.executable, "-c", script], "plain-worker")
+    with pytest.raises(ValueError, match="device_count must be positive"):
+        _case_launcher.run_device_command([], "empty", device_count=0)

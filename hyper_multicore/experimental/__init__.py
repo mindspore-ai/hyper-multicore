@@ -20,6 +20,31 @@ Importing tuning options does not load the MegaMoe executor or initialize an
 NPU runtime.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from ._mega_moe import MegaMoeTuningOptions, MegaMoeSchedulerOptions
 
-__all__ = ["MegaMoeTuningOptions", "MegaMoeSchedulerOptions"]
+if TYPE_CHECKING:
+    from hyper_multicore.modules.mega_muon.distributed import DistributedMegaMuon, MuonShardPlan
+    from hyper_multicore.modules.mega_muon.momentum import apply_muon_update_, muon_nesterov_step
+
+__all__ = [
+    "DistributedMegaMuon", "MuonShardPlan", "MegaMoeTuningOptions", "MegaMoeSchedulerOptions",
+    "apply_muon_update_", "muon_nesterov_step",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Load distributed and vector Muon operations when requested."""
+    if name in ("DistributedMegaMuon", "MuonShardPlan"):
+        from hyper_multicore.modules.mega_muon import distributed  # pylint: disable=import-outside-toplevel
+
+        value = getattr(distributed, name)
+    elif name in ("apply_muon_update_", "muon_nesterov_step"):
+        from hyper_multicore.modules.mega_muon import momentum  # pylint: disable=import-outside-toplevel
+
+        value = getattr(momentum, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value

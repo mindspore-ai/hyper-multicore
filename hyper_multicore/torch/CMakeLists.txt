@@ -51,7 +51,9 @@ if(NOT HP_MULTICORE_NPU_ARCHS)
     message(FATAL_ERROR "HP_MULTICORE_NPU_ARCHS must come from the build SoC selection")
 endif()
 set(UTILITY_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/utilities.asc")
+set(MEGA_NS_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../ops/hyper_mega_ns")
 set(UTILITY_OBJECTS)
+set(MEGA_NS_OBJECTS)
 foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
     if(NOT utility_arch MATCHES "^(2201|3510)$")
         message(FATAL_ERROR "Unsupported MoE utility architecture ${utility_arch}")
@@ -68,6 +70,49 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
         DEPENDS "${UTILITY_SOURCE}" VERBATIM)
     set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     list(APPEND UTILITY_OBJECTS "${utility_object}")
+
+    if(utility_arch STREQUAL "2201")
+        set(momentum_source "${CMAKE_CURRENT_LIST_DIR}/../ops/hyper_muon_momentum/momentum.asc")
+        set(momentum_object "${CMAKE_CURRENT_BINARY_DIR}/muon_momentum_${utility_arch}.o")
+        add_custom_command(OUTPUT "${momentum_object}"
+            COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}"
+                -std=c++17 -O2 -fPIC -c "${momentum_source}" -o "${momentum_object}"
+                "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include" "-I${CANN_ROOT}/asc/include/interface"
+                "-I${CANN_ROOT}/asc/include/utils" "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
+                "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
+            DEPENDS "${momentum_source}" "${CMAKE_CURRENT_LIST_DIR}/../ops/hyper_muon_momentum/tile_size.h"
+            VERBATIM)
+        set_source_files_properties("${momentum_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        list(APPEND UTILITY_OBJECTS "${momentum_object}")
+    endif()
+
+    set(mega_ns_flags "-DHMC_NS_SUFFIX=_arch${utility_arch}")
+    if(utility_arch STREQUAL "3510")
+        list(APPEND mega_ns_flags "-DHMC_ASCEND_950")
+    endif()
+    foreach(kernel IN ITEMS fused fused_ns)
+        set(source "${MEGA_NS_SOURCE}/op_kernel/${kernel}.cpp")
+        set(object
+            "${CMAKE_CURRENT_BINARY_DIR}/mega_ns_${kernel}_${utility_arch}.o")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}"
+                ${mega_ns_flags} -std=c++17 -O2 -fPIC
+                -c "${source}" -o "${object}"
+                "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include"
+                "-I${CANN_ROOT}/asc/include/interface"
+                "-I${CANN_ROOT}/asc/include/utils"
+                "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
+                "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc"
+                "-I${CANN_ROOT}/pkg_inc/runtime"
+            DEPENDS "${source}" "${MEGA_NS_SOURCE}/params.h"
+                "${MEGA_NS_SOURCE}/op_kernel/product.h"
+                "${MEGA_NS_SOURCE}/op_kernel/mirror.h"
+                "${MEGA_NS_SOURCE}/op_kernel/schedule.h"
+            VERBATIM)
+        set_source_files_properties("${object}" PROPERTIES
+            GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        list(APPEND MEGA_NS_OBJECTS "${object}")
+    endforeach()
 endforeach()
 
 add_library(hyper_multicore_torch SHARED
@@ -83,9 +128,14 @@ add_library(hyper_multicore_torch SHARED
     csrc/mega_moe_unpermute.cpp
     csrc/mega_gate_registration.cpp
     csrc/mega_gate.cpp
-    csrc/mega_moe_mxfp8.cpp)
+    csrc/mega_moe_mxfp8.cpp
+    csrc/mega_ns.cpp
+    csrc/muon_momentum.cpp
+    "${MEGA_NS_SOURCE}/op_host/plan.cpp"
+    ${MEGA_NS_OBJECTS})
 foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
-    target_compile_definitions(hyper_multicore_torch PRIVATE "HMC_UTILITY_ARCH${utility_arch}=1")
+    target_compile_definitions(hyper_multicore_torch PRIVATE
+        "HMC_UTILITY_ARCH${utility_arch}=1" "HMC_NPU_ARCH${utility_arch}=1")
 endforeach()
 hp_apply_torch_cxx_standard(
     hyper_multicore_torch "${TORCH_CXX_STANDARD}")
@@ -102,12 +152,16 @@ target_include_directories(hyper_multicore_torch PRIVATE
     ${TORCH_NPU_INCLUDE_ROOT}/third_party/acl/inc
     ${OP_PLUGIN_ROOT}
     ${OP_PLUGIN_ROOT}/op_plugin/include
-    ${HP_MULTICORE_VENDOR_ROOT}/op_api/include)
+    ${HP_MULTICORE_VENDOR_ROOT}/op_api/include
+    "${CMAKE_CURRENT_LIST_DIR}/../ops"
+    "${CANN_ROOT}/include/experiment"
+    "${CANN_ROOT}/asc/include")
 target_link_directories(hyper_multicore_torch PRIVATE "${CANN_ROOT}/lib64")
 target_include_directories(hyper_multicore_torch BEFORE PRIVATE "${CANN_ROOT}/include")
 target_link_libraries(hyper_multicore_torch PRIVATE
     ${TORCH_LINK_LIBRARIES}
-    "${ASCENDC_HOST_RUNTIME}" profapi mmpa c_sec unified_dlog ascendcl runtime)
+    "${ASCENDC_HOST_RUNTIME}" profapi mmpa c_sec unified_dlog ascendcl runtime
+    tiling_api platform)
 hp_enable_elf_hardening(hyper_multicore_torch)
 
 install(TARGETS hyper_multicore_torch DESTINATION .)

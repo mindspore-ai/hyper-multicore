@@ -10,6 +10,7 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | 计算 token 的专家路由 | `MegaGate` | [MegaGate](../docs/mega_gate.md) |
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
+| 计算对称矩阵乘积或执行单轮 Newton–Schulz 更新 | `symm_gemm`、`newton_schulz_step` | [对称 GEMM 与 Newton–Schulz 用法](../docs/mega_ns.md) |
 | 采集任务时间线 | `profiler.mega_kernel_profile()` | [诊断指南](../docs/diagnostics.md#采集任务时间线) |
 | 采集调用或任务边界的张量 | `dump.tensor_dump()` | [诊断指南](../docs/diagnostics.md#采集张量快照) |
 
@@ -21,6 +22,7 @@ MegaMoE 的激活配置使用 `SwiGLUParameters` / `SiTUGLUParameters`，通用�
 ```python
 from hyper_multicore import MegaGate, MegaMhc, MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.diagnostics import dump, profiler
+from hyper_multicore.torch.ops import newton_schulz_step, symm_gemm
 ```
 
 使用 native 路径前需准备 CANN 并安装或构建、激活匹配的 payload，具体步骤见[构建与安装](../docs/build.md)。
@@ -40,6 +42,9 @@ from hyper_multicore.diagnostics import dump, profiler
 `MegaMoeTuningOptions` 与 `MegaMoeSchedulerOptions` 从 `hyper_multicore.experimental` 导入，属于公开实验 API。
 字段、可选值及默认执行策略不保证跨版本兼容，升级时需要重新验证。配置入口与支持范围见
 [MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
+
+实验性 [MegaMuon 接口](../docs/mega_muon.md)提供多轮 Newton–Schulz、owner 分发和更新回包，
+以及动量更新和参数写回。
 
 稳定与实验 API 都校验参数及支持范围；API 稳定性不代表跨硬件或跨版本逐 bit 数值一致。
 
