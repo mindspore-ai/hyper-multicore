@@ -108,14 +108,13 @@ def test_mega_muon_a3_kernels():
     expected_state = state.clone().mul_(second).add_(grad)
     expected, = torch._foreach_add([grad], [state], alpha=first)
     expected = expected.mul_(first).add_(grad).bfloat16()
-    storage = torch.empty((2, 2, 64, 128), dtype=torch.bfloat16, device="npu")
-    output = storage[0]
+    output = torch.empty(shape, dtype=torch.bfloat16, device="npu")
     update = muon_nesterov_step(grad, state, first, second, out=output)
     torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
     torch.testing.assert_close(update, expected, atol=0, rtol=0)
     expected_weight = weight.clone().mul_(decay)
     torch._foreach_add_([expected_weight], [expected * scale], alpha=alpha)
-    strided = storage[:, 1]
+    strided = torch.empty((2, 2, 64, 128), dtype=torch.bfloat16, device="npu")[:, 1]
     strided.copy_(update)
     apply_muon_update_(weight, strided, scale, decay, alpha,
                        update_on_current_stream=True, allow_strided_update=True)
