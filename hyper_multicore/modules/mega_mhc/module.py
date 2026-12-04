@@ -37,8 +37,7 @@ class MegaMhc(torch.nn.Module):
     """Own the current layer's mapping predictor and input RMSNorm weight.
 
     Note:
-        This trainable module requires the native backward hidden-size contract.
-        Forward-only callers can use ``hyper_mega_mhc(..., need_backward=False)``.
+        Training also checks that one row of RMSNormGrad fits the execution device's UB.
     """
 
     def __init__(
@@ -54,8 +53,8 @@ class MegaMhc(torch.nn.Module):
         """Initialize the fixed-four-stream shifted mHC parameters.
 
         Args:
-            hidden_size: Stream width H, a positive multiple of 128, at most 5760.
-                The module enforces this training limit even in eval/no-grad mode.
+            hidden_size: Stream width H, a positive multiple of 128, at most 12288.
+                The training limit is checked on the execution device.
             hc_eps: Epsilon used by pre-mix and Sinkhorn mapping prediction.
             norm_eps: Epsilon used by RMS normalization.
             num_iters: Sinkhorn iteration count; must be 20.
@@ -73,7 +72,7 @@ class MegaMhc(torch.nn.Module):
             ValueError: If hidden_size, num_iters or token_tile is unsupported.
         """
         super().__init__()
-        validate_mega_mhc_hidden_size(hidden_size, need_backward=True)
+        validate_mega_mhc_hidden_size(hidden_size)
         if num_iters != MHC_SINKHORN_ITERS:
             raise ValueError(f"MegaMhc requires num_iters={MHC_SINKHORN_ITERS}, got {num_iters}.")
         if not isinstance(token_tile, int) or isinstance(token_tile, bool) or token_tile <= 0:

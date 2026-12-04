@@ -26,7 +26,8 @@
 ## 基本用法
 
 先按[构建与安装](build.md)准备环境和 native payload。
-训练要求展平 token 数 `T≥max(40, 当前设备配置的 AIV 核数)`，H 为 128 的正整数倍且不超过 5760。
+训练要求展平 token 数 `T≥max(40, 当前设备配置的 AIV 核数)`，H 为 128 的正整数倍。
+训练的 H 上限取决于[设备的 UB 容量](#训练宽度)。
 下面的完整示例查询当前设备核数以选择 T，使用两个边界和一个简单线性 block 展示状态传递与反向：
 
 ```python
@@ -68,14 +69,14 @@ loss 放在第二个 block 的输入上，用于展示梯度跨边界回传；�
 
 | 构造参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
-| `hidden_size` | 必填 | H 为 128 的正整数倍，模块构造要求 H≤5760 |
+| `hidden_size` | 必填 | 每路残差的宽度。构造时要求 H 为 128 的正整数倍且 H≤12288。需要梯度时按执行设备检查训练宽度 |
 | `hc_eps` | `1e-6` | 混合系数计算使用的 epsilon |
 | `norm_eps` | `1e-6` | RMSNorm 的 epsilon |
 | `num_iters` | `20` | 当前固定为 20 次 Sinkhorn，不能作为普通调优参数改变 |
 | `token_tile` | `32` | token 分块大小，须为正整数 |
 | `device` | `None` | 默认按 Torch 默认设备分配，执行前需将模块迁移到 NPU |
 
-固定使用四路 residual streams。`.eval()` 和 `torch.no_grad()` 都不会放宽模块构造时的 H 上限。
+固定使用四路 residual streams。
 
 设 `S` 为一个或多个 token 维度，展平 token 数为 `T=prod(S)`：
 
@@ -109,15 +110,19 @@ loss 放在第二个 block 的输入上，用于展示梯度跨边界回传；�
 形状、跨设备或尺寸错误抛 `ValueError`；非 Tensor、dtype 或非 NPU 输入错误抛 `TypeError`。
 多 stream 调用前由调用方建立输入数据依赖。
 
+### 训练宽度
+
+当 H≤5760 时，反向 RMSNormGrad 使用双缓冲。更宽的 H 使用单缓冲，一次计算一个 token 的完整 H 行。
+`dy`、`x`、`dx`、`gamma` 和 `dgamma` 的五个 FP32 行缓冲与 `rstd` 队列合计需要 `20×H+64` 字节 UB。
+训练宽度上限按执行设备的 UB 容量向下对齐到 128，并受前向上限 12288 约束。192 KiB UB 对应 H≤9728。
+
 ### 底层纯前向入口
 
-通常使用包顶层的 `MegaMhc`。需要显式提供全部权重、或使用大于模块上限的纯前向 H 时，
-可从 `hyper_multicore.modules.mega_mhc` 导入 `hyper_mega_mhc`。
+通常使用包顶层的 `MegaMhc`。需要显式提供全部权重时，可从 `hyper_multicore.modules.mega_mhc` 导入 `hyper_mega_mhc`。
 这是组件子包导出的底层函数，不是包顶层入口；当前没有单独的跨版本稳定性承诺，升级时须核对签名与支持范围。
 
 函数接收五个状态输入及 `phi, alpha, bias, norm_weight`。设置 `need_backward=False` 时，
 H 仍须为 128 的正整数倍，上限为 12288，不建立匹配的反向图。
-超过模块构造上限时，由调用方按接口说明的形状和 dtype 准备权重，不能通过 `.eval()` 绕过构造检查。
 
 以下片段沿用基本示例中的输入与 `first` 参数，展示如何显式选择纯前向：
 

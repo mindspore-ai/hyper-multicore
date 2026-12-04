@@ -6,6 +6,7 @@
 /*! \file worker_kernel.cpp */
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
+#include "common/mega_mhc_limits.h"
 #include "hyper_mega_mhc_task_tiling.h"
 #include "mhc_post/mhc_post_arch22.h"
 #include "mhc_pre_sinkhorn/mhc_pre_sinkhorn_m_split_core.h"
@@ -33,7 +34,6 @@ namespace {
 constexpr int64_t POST_HIDDEN_TILE = 2048;
 constexpr int64_t PROJECTION_ROWS_PER_CALL = 64;
 constexpr int64_t RMS_NORM_NATIVE_ROW_FACTOR = 64;
-constexpr int64_t RMS_NORM_NATIVE_BF16_UB_FACTOR = 12288;
 
 __aicore__ inline int64_t CeilDivide(int64_t value, int64_t divisor) { return (value + divisor - 1) / divisor; }
 
@@ -251,11 +251,9 @@ class KernelWorker
       rmsTiling.num_col = tiling->d;
       rmsTiling.num_col_align = tiling->d;
       rmsTiling.block_factor = taskDesc.task_split_value;
-      // Reuse the pinned ops-nn 910B BF16 normal-mode policy. Native
-      // tiling uses row_factor=min(64, block_factor) and a 12288-element
-      // UB tile when H fits the normal path (including V4.1 H=5120).
+      // Match the pinned BF16 normal-mode tiling, including the UB row limit.
       rmsTiling.row_factor = MinValue(RMS_NORM_NATIVE_ROW_FACTOR, taskDesc.task_split_value);
-      rmsTiling.ub_factor = RMS_NORM_NATIVE_BF16_UB_FACTOR;
+      rmsTiling.ub_factor = MegaMhcLimits::FORWARD_MAX_HIDDEN_SIZE;
       rmsTiling.epsilon = tiling->normEps;
       rmsTiling.avg_factor = 1.0f / static_cast<float>(tiling->d);
       rmsTiling.is_gemma = 0;

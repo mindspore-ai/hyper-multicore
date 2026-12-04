@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Framework-free launcher for mHC multi-stream NPU regression tests."""
+"""Framework-free launcher for MegaMhc NPU regression tests."""
 
 from pathlib import Path
 
@@ -35,3 +35,15 @@ def test_mega_mhc_same_shape_multistream() -> None:
     worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
     with without_inherited_rank_environment():
         run_multicore_case(worker, "test_same_shape_multistream_forward_backward", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
+          card_mark="onecard", essential_mark="unessential")
+def test_mega_mhc_wide_training() -> None:
+    """Compare forward and all input gradients against the Torch reference."""
+    prepare_multicore_test_environment()
+    if not multicore_adapter_is_available():
+        raise RuntimeError("mHC wide-training ST requires a payload built with bash build.sh")
+    worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
+    with without_inherited_rank_environment():
+        run_multicore_case(worker, "test_wide_training_matches_reference", num_proc=1)

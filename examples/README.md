@@ -134,8 +134,8 @@ state = (block(block_input), residual, pre, post, mix)  # 下一边界调用 mod
 
 整网 dtype 转换保护 `phi`、`alpha`、`bias` 以及 Gate 修正偏置的 FP32 原值；普通权重和 `norm_weight` 可用 BF16。
 已被转成 BF16 的控制参数应从原 FP32 权重重新加载，`.float()` 不能恢复丢失精度。
-训练要求 H 为128的倍数且不超过5760，Sinkhorn 固定20次；本地 token 下限是 `max(40, 当前设备 AIV 核数)`，
-执行前按实际设备校验。CP/SP 切分后的输入也须满足，不自动 padding 或改变数学定义。
+训练要求 H 为 128 的正整数倍并符合[设备宽度上限](../docs/mega_mhc.md#训练宽度)，Sinkhorn 固定 20 次。
+CP/SP 切分后的本地 token 数须达到 `max(40, 当前设备 AIV 核数)`。
 
 ## Checkpoint与参数归属
 

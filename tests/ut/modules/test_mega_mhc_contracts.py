@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore.modules.mega_mhc.plan import MegaMhcPlan
 from hyper_multicore.modules.mega_mhc_common import (
+    training_hidden_limit,
     validate_mega_mhc_hidden_size,
     validate_mega_mhc_native_inputs,
     validate_mega_mhc_tensor,
@@ -38,19 +39,31 @@ from hyper_multicore.modules.mega_mhc_grad.plan import MegaMhcGradPlan
 from tests.common.mark_utils import arg_mark
 
 
-def _make_inputs() -> tuple[torch.Tensor, ...]:
+def _make_inputs(hidden: int = 128) -> tuple[torch.Tensor, ...]:
     """Create CPU metadata fixtures without any accelerator initialization."""
     return (
-        torch.zeros(40, 128, dtype=torch.bfloat16),
-        torch.zeros(40, 4, 128, dtype=torch.bfloat16),
+        torch.zeros(40, hidden, dtype=torch.bfloat16),
+        torch.zeros(40, 4, hidden, dtype=torch.bfloat16),
         torch.zeros(40, 4),
         torch.zeros(40, 4),
         torch.zeros(40, 4, 4),
-        torch.zeros(24, 512),
+        torch.zeros(24, 4 * hidden),
         torch.ones(3),
         torch.zeros(24),
-        torch.ones(128, dtype=torch.bfloat16),
+        torch.ones(hidden, dtype=torch.bfloat16),
     )
+
+
+def _mock_npu_inputs(device: SimpleNamespace, hidden: int = 128) -> tuple[Mock, ...]:
+    """Describe real tensor shapes and dtypes on a fake NPU."""
+    inputs = []
+    for tensor in _make_inputs(hidden):
+        value = Mock(spec=torch.Tensor)
+        value.shape, value.ndim = tuple(tensor.shape), tensor.ndim
+        value.dtype, value.device = tensor.dtype, device
+        value.numel.return_value = math.prod(value.shape)
+        inputs.append(value)
+    return (inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], inputs[6], inputs[7], inputs[8])
 
 
 def _make_cache() -> MegaMhcGradCache:
@@ -77,25 +90,46 @@ class TestMegaMhcContracts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_training_hidden_and_token_limits(self) -> None:
+    def test_hidden_alignment_and_training_token_limits(self) -> None:
         """Feature: Native shape contracts.
 
-        Description: Exercise alignment, backward hidden limits and physical AIV counts.
-        Expectation: Unsupported training shapes fail with descriptive errors.
+        Description: Exercise forward width alignment and physical AIV counts for training.
+        Expectation: Unsupported shapes fail with descriptive errors.
         """
-        validate_mega_mhc_hidden_size(5760, need_backward=True)
-        validate_mega_mhc_hidden_size(7168, need_backward=False)
-        validate_mega_mhc_hidden_size(12288, need_backward=False)
+        validate_mega_mhc_hidden_size(12288)
         with self.assertRaisesRegex(ValueError, "forward requires hidden_size <= 12288"):
-            validate_mega_mhc_hidden_size(12416, need_backward=False)
-        for hidden in (0, -128, 127, True, 128.0, 7168):
+            validate_mega_mhc_hidden_size(12416)
+        for hidden in (0, -128, 127, True, 128.0):
             with self.subTest(hidden=hidden), self.assertRaises(ValueError):
-                validate_mega_mhc_hidden_size(hidden, need_backward=True)
+                validate_mega_mhc_hidden_size(hidden)
         for cores, minimum in ((32, 40), (40, 40), (48, 48)):
             with self.subTest(cores=cores):
                 validate_mega_mhc_token_count(minimum, cores)
                 with self.assertRaisesRegex(ValueError, f"at least {minimum} tokens"):
                     validate_mega_mhc_token_count(minimum - 1, cores)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_wide_training_width_is_limited_by_execution_device(self) -> None:
+        """Exercise the UB boundary and forward limit through native validation."""
+        device = SimpleNamespace(type="npu", index=1)
+        max_width_inputs = _mock_npu_inputs(device, 9728)
+        above_max_inputs = _mock_npu_inputs(device, 9856)
+        forward_max_inputs = _mock_npu_inputs(device, 12288)
+        with patch("hyper_multicore.modules.mega_mhc_common.device_ub_bytes", return_value=192 * 1024) as get_ub:
+            validate_mega_mhc_native_inputs(*max_width_inputs, need_backward=True, token_tile=32)
+            with self.assertRaisesRegex(ValueError, r"hidden_size <= 9728 on NPU 1.*got 9856"):
+                validate_mega_mhc_native_inputs(*above_max_inputs, need_backward=True, token_tile=32)
+            get_ub.assert_called_with(1)
+            get_ub.reset_mock()
+            validate_mega_mhc_native_inputs(*forward_max_inputs, need_backward=False, token_tile=32)
+            get_ub.assert_not_called()
+        with patch("hyper_multicore.modules.mega_mhc_common.device_ub_bytes", return_value=248 * 1024):
+            validate_mega_mhc_native_inputs(*forward_max_inputs, need_backward=True, token_tile=32)
+
+        # A single missing byte at the exact allocation boundary costs one aligned width step.
+        self.assertEqual(training_hidden_limit(194624), 9728)
+        self.assertEqual(training_hidden_limit(194623), 9600)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -106,15 +140,7 @@ class TestMegaMhcContracts(unittest.TestCase):
         Expectation: Valid metadata passes; every wrong dtype/device/shape is rejected.
         """
         device = SimpleNamespace(type="npu", index=0)
-        inputs = []
-        for tensor in _make_inputs():
-            value = Mock(spec=torch.Tensor)
-            value.shape, value.ndim = tuple(tensor.shape), tensor.ndim
-            value.dtype, value.device = tensor.dtype, device
-            value.numel.return_value = math.prod(value.shape)
-            inputs.append(value)
-        inputs = (inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
-                  inputs[5], inputs[6], inputs[7], inputs[8])
+        inputs = _mock_npu_inputs(device)
         validate_mega_mhc_native_inputs(*inputs, need_backward=True, token_tile=32)
         for index, value in enumerate(inputs):
             with self.subTest(index=index, invalid="dtype"):

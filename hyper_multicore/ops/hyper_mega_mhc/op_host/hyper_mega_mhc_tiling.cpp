@@ -4,6 +4,7 @@
  */
 
 /*! \file hyper_mega_mhc_tiling.cpp */
+#include "common/mega_mhc_limits.h"
 #include "mhc_pre_sinkhorn_tiling.h"
 #include "../op_kernel/hyper_mega_mhc_tiling_key.h"
 #include "register/op_def_registry.h"
@@ -25,7 +26,6 @@ REGISTER_TILING_DATA_CLASS(HyperMegaMhc, HyperMegaMhcLaunchTilingData)
 namespace {
 constexpr uint64_t ALIGN_BYTES = 512;
 constexpr uint64_t MHC_PRE_USER_WORKSPACE_BYTES = 128 * 1024 * 1024;
-constexpr uint64_t MAX_RMS_HIDDEN_SIZE = 12288;
 
 uint64_t AlignUp(uint64_t value) { return (value + ALIGN_BYTES - 1) / ALIGN_BYTES * ALIGN_BYTES; }
 
@@ -45,7 +45,7 @@ ge::graphStatus TilingFunc(gert::TilingContext *context) {
   }
   const uint64_t tokenCount = dimNum == 3 ? shape.GetDim(0) : shape.GetDim(0) * shape.GetDim(1);
   const uint64_t hiddenSize = shape.GetDim(dimNum - 1);
-  if (hiddenSize > MAX_RMS_HIDDEN_SIZE) {
+  if (hiddenSize > MegaMhcLimits::FORWARD_MAX_HIDDEN_SIZE) {
     return ge::GRAPH_FAILED;
   }
   const uint64_t hcMult = shape.GetDim(dimNum - 2);

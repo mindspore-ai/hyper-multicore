@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * Licensed under CANN Open Software License Agreement Version 2.0.
  */
+#include "common/mega_mhc_limits.h"
 #include "mhc_pre_sinkhorn_backward_tiling/arch22/mhc_pre_sinkhorn_backward_arch22_tiling.h"
 #include "mhc_pre_sinkhorn_backward/arch22/mhc_pre_sinkhorn_backward_data_arch22.h"
 #include "mhc_pre_sinkhorn_backward_tiling/mhc_pre_sinkhorn_backward_tiling.h"
@@ -13,9 +14,14 @@ namespace optiling {
 namespace {
 constexpr uint64_t ALIGN_BYTES = 512;
 constexpr int64_t INPUT_X_INDEX = 3;
-constexpr int64_t MAX_RMS_HIDDEN_SIZE = 5760;
 
 uint64_t AlignUp(uint64_t value) { return (value + ALIGN_BYTES - 1) / ALIGN_BYTES * ALIGN_BYTES; }
+
+bool SupportsHiddenSize(uint64_t hiddenSize, int64_t ubBytes) {
+  return hiddenSize <= MegaMhcLimits::FORWARD_MAX_HIDDEN_SIZE &&
+         (hiddenSize <= MegaMhcLimits::RMS_GRAD_DOUBLE_BUFFER_ELEMENTS ||
+          (ubBytes > 0 && MegaMhcLimits::RmsGradSingleBufferUbBytes(hiddenSize) <= static_cast<uint64_t>(ubBytes)));
+}
 
 ge::graphStatus TilingFunc(gert::TilingContext *context) {
   ge::graphStatus status = TilingMhcPreSinkhornBackwardArch22(context);
@@ -33,7 +39,12 @@ ge::graphStatus TilingFunc(gert::TilingContext *context) {
   uint64_t tokens = shape.GetDim(0) * shape.GetDim(1);
   uint64_t streams = shape.GetDim(2);
   uint64_t hiddenSize = shape.GetDim(3);
-  if (hiddenSize > MAX_RMS_HIDDEN_SIZE || tokens < 40) {
+  auto *raw = context->GetRawTilingData();
+  if (raw == nullptr || tokens < 40) {
+    return ge::GRAPH_FAILED;
+  }
+  const auto *nativeTiling = reinterpret_cast<const MhcPreSinkhornBackwardArch22TilingData *>(raw->GetData());
+  if (!SupportsHiddenSize(hiddenSize, nativeTiling->ubSize)) {
     return ge::GRAPH_FAILED;
   }
   uint64_t hcMix = streams * streams + 2 * streams;
@@ -53,9 +64,8 @@ ge::graphStatus TilingFunc(gert::TilingContext *context) {
   const auto *eventShape = context->GetInputShape(22);
   const auto *runtimeDesc = context->GetInputDesc(21);
   const auto *eventDesc = context->GetInputDesc(22);
-  auto raw = context->GetRawTilingData();
   if (runtimeShape == nullptr || eventShape == nullptr || runtimeDesc == nullptr || eventDesc == nullptr ||
-      raw == nullptr || runtimeDesc->GetDataType() != ge::DT_UINT8 || eventDesc->GetDataType() != ge::DT_UINT8) {
+      runtimeDesc->GetDataType() != ge::DT_UINT8 || eventDesc->GetDataType() != ge::DT_UINT8) {
     return ge::GRAPH_FAILED;
   }
   size_t bytes = MulticoreRuntime::AppendRuntimeStorageBounds(
