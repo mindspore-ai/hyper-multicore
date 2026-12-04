@@ -217,12 +217,13 @@ def describe_schedule_policy(name):
             'architecture': 'arch35'}
 
 
-def _shared_cube_producers(cfg, shared_candidates):
-    """Find eligible Cube tasks whose events unblock eligible AIV0 tasks."""
+def _shared_cube_producers(cfg, shared_candidates, output_event):
+    """Find eligible Cube tasks feeding AIV0 work that can overlap weight gradients."""
     ready_events = {
         cfg.all_tasks[tid].dependent_event for tid in shared_candidates
         if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_VECTOR
     }
+    ready_events.add(output_event)
     ready_events.discard(EVENT_INVALID_ID)
     return {
         tid for tid in shared_candidates
@@ -232,14 +233,15 @@ def _shared_cube_producers(cfg, shared_candidates):
 
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
-                          shared_candidates=(), weight_candidates=(), vector_epilogue=()):
+                          shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
+                          vector_epilogue=()):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
     describe_schedule_policy(spec.schedule_policy)
     cubes, math = _POLICIES[spec.schedule_policy](stages)
-    producers = _shared_cube_producers(cfg, shared_candidates) if weight_candidates else set()
+    producers = _shared_cube_producers(cfg, shared_candidates, shared_output_event) if weight_candidates else set()
     window_candidates = set(weight_candidates) | producers
     if weight_candidates:
         for queue in cubes:

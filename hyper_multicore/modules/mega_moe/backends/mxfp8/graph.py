@@ -362,9 +362,14 @@ def build_mxfp8_runtime(
     validate_runtime_config(cfg, values, cubes)
     # The wave worker reuses the transport queues and the expert task templates.
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
+    # Give the fused token restore a chance to overlap direct FP32 weight gradients.
+    shared_restore_event = EVENT_INVALID_ID
+    if epilogue and overlap_weights and spec.partial_weight_grad_dtype == "float32":
+        shared_restore_event = shared_events.get('shared_dx', EVENT_INVALID_ID)
     cfg = configure_expert_queues(cfg, graph, queue_spec, forward=forward, cube_path=cube_path,
                                   deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
                                   shared_candidates=shared_candidates, weight_candidates=weight_candidates,
+                                  shared_output_event=shared_restore_event,
                                   vector_epilogue=vector_epilogue)
     wave_descriptor = b""
     if wave_rows is not None:
