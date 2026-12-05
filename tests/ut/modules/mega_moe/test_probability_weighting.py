@@ -33,10 +33,10 @@ from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _worksp
 
 
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.diagnostics.dump.l1 import L1TensorViewContext, L1TensorView
+from hyper_multicore.diagnostics.dumper._task import TaskDumpTensorViewContext, TaskDumpTensorView
 from hyper_multicore.modules.mega_moe.diagnostics import _adapt_mega_moe_diagnostic_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _diagnostic_parameters
-from hyper_multicore.modules.mega_moe.tensor_dump import resolve_mega_moe_l1_tensor_view
+from hyper_multicore.modules.mega_moe.task_dump import resolve_mega_moe_task_dump_tensor_view
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.graph import TensorSpec
 
@@ -240,7 +240,7 @@ class TestProbabilityWeighting(unittest.TestCase):
         self.assertIs(_diagnostic_parameters(plan, parameters, buffer), parameters)
 
     def test_probability_snapshots_use_local_scalar_slices(self) -> None:
-        """L1 dumps snapshot initialized local rows, never unused remote scratch."""
+        """Task dumps snapshot initialized local rows, never unused remote scratch."""
         cases = (
             (TaskType.TASK_SWI_GLU, 4, 1), (TaskType.TASK_SWI_GLU_GRAD, 4, 2),
             (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, 4, 0),
@@ -267,13 +267,13 @@ class TestProbabilityWeighting(unittest.TestCase):
                 task_type=kind, task_split_num=4, task_split_value=128, task_index=3, extra_value_1=flag,
             )
             config = SimpleNamespace(dynamic_data=SimpleNamespace(dynamic_group_size=2, dynamic_input_position=6))
-            context = L1TensorViewContext(
+            context = TaskDumpTensorViewContext(
                 operator, 0, 1, task, SimpleNamespace(data_type=4),
                 TensorSpec("probability_workspace", [4, 512], 16, dtype_size=4),
-                "output", 1, parameters, config, 0, "scalar", L1TensorView(0, (4, 512)), {},
+                "output", 1, parameters, config, 0, "scalar", TaskDumpTensorView(0, (4, 512)), {},
                 owner_context=SimpleNamespace(topology=SimpleNamespace(rank_id=0)),
             )
-            view = resolve_mega_moe_l1_tensor_view(context)
+            view = resolve_mega_moe_task_dump_tensor_view(context)
             self.assertEqual(view.shape, (3,))
             self.assertEqual(view.source_offset_bytes, (plane * 512 + 257) * 4)
             self.assertLessEqual(view.source_offset_bytes + 3 * 4, parameters[16].numel() * 4)

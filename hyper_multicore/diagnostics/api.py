@@ -37,15 +37,19 @@ class MegaKernelDiagnostics:
         self._runtime = runtime
 
     @property
-    def runtime_config(self) -> torch.Tensor:
+    def runtime_config_tensor(self) -> torch.Tensor:
         """Return the original normal execution configuration."""
-        return self._runtime.normal_tensor
+        return self._runtime.runtime_config_tensor
 
     @property
-    def is_active(self) -> bool:
-        """Return whether an explicit diagnostic session is active."""
+    def requires_diagnostic_launch(self) -> bool:
+        """Return whether the active session's schedule requires call preparation.
+
+        This includes profiler warmup and Kernel dump's Host-only capture.
+        Invocation-specific selection is deferred to the session's prepare_call().
+        """
         session = _get_active_session()
-        return session is not None and session.is_capture_enabled()
+        return session is not None and session.should_prepare_call()
 
     @property
     def metadata(self) -> GraphDiagnosticMetadata:
@@ -54,22 +58,22 @@ class MegaKernelDiagnostics:
 
     def launch(
         self, parameters: Sequence[torch.Tensor | None], *, direction: str,
-        fallback_event_counters: torch.Tensor | None = None,
+        event_counters: torch.Tensor | None = None,
         tags: dict[str, str] | None = None,
     ) -> DiagnosticCall:
         """Select exactly one tool, or return an ordinary no-op context.
 
-        Kernel adapters should bypass this method when is_active is false so
+        Kernel adapters should bypass this method when requires_diagnostic_launch is false so
         ordinary execution need not create even a Host-side diagnostic call.
 
         Args:
             parameters: Complete native ABI bindings for this invocation.
             direction: Forward or backward invocation direction.
-            fallback_event_counters: Existing execution-owned event counters, if any.
+            event_counters: Existing execution-owned event counters, if any.
         """
-        context = LaunchContext(self._runtime, parameters, direction, fallback_event_counters, tags)
+        context = LaunchContext(self._runtime, parameters, direction, event_counters, tags)
         session = _get_active_session()
-        if session is None or not session.is_capture_enabled():
+        if session is None or not session.should_prepare_call():
             return DiagnosticCall(context.ordinary_arguments())
         if len(parameters) != self._runtime.parameter_count:
             raise ValueError(f"launch expects {self._runtime.parameter_count} ABI parameters, got {len(parameters)}")

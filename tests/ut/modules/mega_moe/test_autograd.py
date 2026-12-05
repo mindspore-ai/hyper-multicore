@@ -43,9 +43,9 @@ class TestMegaMoeFunction(unittest.TestCase):
             tensor.device = device
         plan = function_module.MegaMoePlan(
             spec=None, forward_graph=None,
-            fwd_diagnostics=SimpleNamespace(runtime_config=forward),
+            fwd_diagnostics=SimpleNamespace(runtime_config_tensor=forward),
             up_proj_tiling=tiling, swiglu_tiling=None, down_proj_tiling=None,
-            backward_graph=None, bwd_diagnostics=SimpleNamespace(runtime_config=backward),
+            backward_graph=None, bwd_diagnostics=SimpleNamespace(runtime_config_tensor=backward),
             act_grad_tiling=None, gate_grad_tiling=None, w1_grad_tiling=None,
             w2_grad_tiling=None, swiglu_grad_tiling=None,
         )
@@ -267,10 +267,10 @@ class TestMegaMoeFunction(unittest.TestCase):
         for name in ("up_proj", "swiglu", "down_proj", "act_grad", "gate_grad",
                      "w1_grad", "w2_grad", "swiglu_grad"):
             setattr(plan, f"{name}_tiling", None)
-        runtime = SimpleNamespace(normal_tensor=None, kernel_name="mega_moe", rank=0)
+        runtime = SimpleNamespace(runtime_config_tensor=None, kernel_name="mega_moe", rank=0)
         plan.fwd_diagnostics = MegaKernelDiagnostics(runtime)
         plan.bwd_diagnostics = MegaKernelDiagnostics(runtime)
-        plan.fwd_runtime_config = plan.bwd_runtime_config = None
+        plan.fwd_runtime_config_tensor = plan.bwd_runtime_config_tensor = None
         workspace = Mock(
             expert_capacity=128,
             expert_buffer=torch.empty(128, 4),

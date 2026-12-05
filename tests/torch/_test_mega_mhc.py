@@ -14,11 +14,14 @@
 # ============================================================================
 """NPU worker for cached-plan isolation across concurrent mHC invocations."""
 
+import json
 import os
+from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401  # pylint: disable=unused-import
 
+from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.modules.mega_mhc.function import _hyper_mega_mhc_forward
 from hyper_multicore.modules.mega_mhc_grad.function import hyper_mega_mhc_grad
 
@@ -72,3 +75,51 @@ def test_same_shape_multistream_forward_backward() -> None:
         for index, outputs in pending:
             for actual, serial in zip(outputs, expected[index]):
                 torch.testing.assert_close(actual, serial, rtol=3e-3, atol=3e-3)
+
+
+def _check_dump_inputs(manifest_path: Path, expected: dict[str, torch.Tensor], level: dumper.DumpLevel) -> None:
+    """Compare each captured input to its source range in both native directions."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schemaVersion"] == 5
+    assert manifest["level"] == level.value
+    assert {item["direction"] for item in manifest["invocations"]} == {"forward", "backward"}
+    for invocation in manifest["invocations"]:
+        metadata = (invocation["tensors"] if level is dumper.DumpLevel.KERNEL else
+                    [tensor for task in invocation["tasks"] for tensor in task["tensors"]])
+        assert metadata, f"missing {invocation['direction']} snapshots"
+        for tensor in metadata:
+            payload = torch.load(manifest_path.parent / tensor["file"], weights_only=True)
+            reference = expected[tensor["name"]].detach().cpu().reshape(-1)
+            start = tensor.get("sourceOffsetBytes", 0) // payload.element_size()
+            torch.testing.assert_close(
+                payload.reshape(-1), reference[start:start + payload.numel()], rtol=0, atol=0,
+            )
+
+
+def test_diagnostics_forward_backward(tmp_path: Path) -> None:
+    """Exercise the public profiler and dumper on the same forward/backward plans."""
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    with torch.no_grad():
+        inputs, gradients = _make_case(31)
+        expected = _run_case(inputs, gradients)
+        torch.npu.synchronize()
+        with profiler.profile() as capture:
+            actual = _run_case(inputs, gradients)
+        trace = capture.export_chrome_trace(tmp_path / "trace.json")
+        invocations = trace["megaKernelCycleTrace"]["invocations"]
+        assert {item["direction"] for item in invocations} == {"forward", "backward"}
+        assert trace["megaKernelCycleTrace"]["droppedRecordCount"] == 0
+        assert trace["megaKernelCycleTrace"]["recordCount"] > 0
+        for output, reference in zip(actual, expected):
+            torch.testing.assert_close(output, reference, rtol=3e-3, atol=3e-3)
+        for level in dumper.DumpLevel:
+            options = {"io": "input"} if level is dumper.DumpLevel.TASK else {}
+            config = dumper.DumpConfig(
+                tmp_path / level.value, level=level, tensor_names=("previous_output", "residual"), **options,
+            )
+            with dumper.dump(config) as session:
+                actual = _run_case(inputs, gradients)
+            for output, reference in zip(actual, expected):
+                torch.testing.assert_close(output, reference, rtol=3e-3, atol=3e-3)
+            manifest, = session.last_manifest_paths
+            _check_dump_inputs(manifest, {"previous_output": inputs[0], "residual": inputs[1]}, level)

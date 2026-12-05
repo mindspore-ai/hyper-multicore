@@ -103,3 +103,10 @@ def test_mega_gate_training_graphs() -> None:
 def test_mega_gate_symbol_resolution_concurrency() -> None:
     """Cover concurrent first-use Route and RouteGrad symbol resolution."""
     _run_worker("test_mega_gate_symbol_resolution_concurrency")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="onecard", essential_mark="unessential")
+def test_mega_gate_tensor_dump() -> None:
+    """Validate Kernel and Task snapshots against real Gate tensors."""
+    _run_worker("test_mega_gate_tensor_dump")

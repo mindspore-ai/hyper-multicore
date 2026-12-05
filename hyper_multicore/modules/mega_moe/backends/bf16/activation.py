@@ -44,7 +44,7 @@ def build_activation_node(
             clamp_after_activation=activation_parameters.clamp_after_silu,
         )
     return OperatorNode(
-        name=kind.value, op_type=kind, diagnostic_name=label + ("Grad" if backward else ""),
+        name=kind.value, op_type=kind, diagnostic_stage_name=label + ("Grad" if backward else ""),
         inputs=inputs, outputs=outputs, param_positions=param_positions,
         split_value=split_value,
         split_spec=SplitSpec(

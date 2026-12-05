@@ -106,7 +106,7 @@ def test_mega_moe_forward_profiling() -> None:
             torch.npu.synchronize()
             dist.barrier()
 
-            with multicore_profiler.mega_kernel_profile(
+            with multicore_profiler.profile(
                 schedule=schedule,
                 detailed_task_names=True,
             ) as profiler:

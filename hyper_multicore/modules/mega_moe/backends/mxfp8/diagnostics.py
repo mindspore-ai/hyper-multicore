@@ -1,4 +1,17 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """MX task profiling bindings; tensor dumps require a separate physical-view contract."""
 
 from collections.abc import Iterator
@@ -25,7 +38,7 @@ def mx_profile_scope(*, layer: str, phase: str = 'forward') -> Iterator[None]:
         _SCOPE.reset(token)
 
 
-def current_mx_profile_scope():
+def current_mx_profile_scope() -> dict[str, str] | None:
     """Return the current layer and phase used for profiling."""
     return _SCOPE.get()
 
@@ -70,7 +83,7 @@ def mx_profile_bindings(buffers: Sequence[Any], runtime: Any, events: Any) -> li
 def mx_profile_capture_enabled() -> bool:
     """Select profiling and reject unsupported diagnostic modes."""
     session = _get_active_session()
-    if session is None or not session.is_capture_enabled():
+    if session is None or not session.should_prepare_call():
         return False
     if _get_active_session('profiler') is not session:
         raise RuntimeError('MX tensor dumps are unsupported; only the task profiler has a physical ABI contract.')
@@ -87,12 +100,14 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     )
 
 
-def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any, spec: Any,
-                      direction: str, prepare: Callable, launch: Callable, *, scope=None) -> None:
+def profile_mx_launch(
+    buffers: Sequence[Any], runtime: Any, events: Any, spec: Any, direction: str,
+    prepare: Callable, launch: Callable, *, scope: dict[str, str] | None = None,
+) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
     with runtime.diagnostics.launch(
-            parameters, direction=direction, fallback_event_counters=events, tags=scope) as call:
+            parameters, direction=direction, event_counters=events, tags=scope) as call:
         # Use master's diagnostic lifecycle; normal launches bypass it entirely.
-        descriptor = prepare(buffers, call.runtime_config, call.event_counters, spec)
-        launch(buffers, call.runtime_config, call.event_counters, call.diagnostic_buffer, descriptor)
+        descriptor = prepare(buffers, call.runtime_config_tensor, call.event_counters, spec)
+        launch(buffers, call.runtime_config_tensor, call.event_counters, call.diagnostic_buffer, descriptor)

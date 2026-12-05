@@ -15,7 +15,7 @@
 
 ### 并列工具与公共层
 
-profiling 与 L0/L1 dump 同属于 `diagnostics`，通过协议与组合接入，不相互继承或调用：
+profiling 与 Kernel/Task dump 同属于 `diagnostics`，通过协议与组合接入，不相互继承或调用：
 
 ```text
 diagnostics/
@@ -30,26 +30,35 @@ diagnostics/
 │   ├── api.py                   # profiling session、buffer 池、pending、窗口
 │   ├── cycle_trace.py           # profiler 私有配置、容量、解析
 │   └── trace_merger.py           # 离线融合
-└── dump/                        # 独立的 L0/L1 工具；不导入 profiler
+└── dumper/                      # 独立的 Kernel/Task 工具；不导入 profiler
+    ├── __init__.py              # 公共配置、会话和视图类型
+    ├── api.py                   # 配置、调用编排与窗口生命周期
+    ├── _kernel.py               # 调用边界快照与文件写入
+    ├── _task.py                 # 任务视图、采集规划、解码与文件写入
+    └── _layout.py               # stage 目录名称规则
 ```
 
-依赖方向是 `profiler → common ← dump`；公共层不导入具体工具或 MegaMoe。
+依赖方向是 `profiler → common ← dumper`；公共层不导入具体工具或 MegaMoe。
 业务接入提供 owner 规则与动态 Tensor 视图 resolver；这些解释由对应 megakernel 的主机侧维护。
 通用 profiler 不认识 Expert、GMM 或 MoE 路由。
+
+用户通过 `profiler.profile()` 和 `dumper.dump()` 创建 `ProfilerSession` 和 `DumperSession`。
+组件从 `hyper_multicore.diagnostics.dumper` 导入 `TaskDumpTensorView` 和 `TaskDumpTensorViewContext`，
+不依赖带 `_` 前缀的内部实现模块。
 
 ### 数据流
 
 ```text
-plan：只创建 normal RuntimeConfig image
+plan：只创建标准 runtime_config_tensor
     │
-每次调用检查 diagnostics.is_active
+每次调用检查 diagnostics.requires_diagnostic_launch
     ├─ False：直接调用普通 native wrapper → mode=0 → ProcessFast
     └─ True：通用 launch → 唯一活动 session.prepare_call(context)
                               │
                     选中调用后解析公共 metadata
                               │
                     ┌─────────┼──────────┐
-                 Profiler     L0         L1
+                 Profiler     Kernel         Task
                  mode=1       mode=0     mode=2
                  cycle记录    调用边界    task端口
                     │         复制       快照
@@ -72,7 +81,7 @@ plan：只创建 normal RuntimeConfig image
 |---|---|---|
 | normal | plan 构造 | diagnostic_mode=0；普通 task/queue 数据 |
 | profiler 私有配置 | 首次选中 WARMUP/RECORD/RECORD_AND_SAVE | diagnostic_mode=1；trace ID、owner 与每核容量 |
-| L1 dump 私有配置 | 每次选中 L1 调用 | diagnostic_mode=2；不使用 profiler 的 trace ID/容量 |
+| Task dump 私有配置 | 每次选中 Task 调用 | diagnostic_mode=2；不使用 profiler 的 trace ID/容量 |
 
 `prepare_mega_kernel_diagnostics()` 保存完整 Host 配置并创建一个普通 image，
 不解析诊断 metadata、不执行 resolver、不计算 profile layout。
@@ -81,6 +90,21 @@ plan：只创建 normal RuntimeConfig image
 首次选中 profiler 时，`_PreparedProfileRuntime` 复制 Host 配置，在副本中编码 trace 描述符、owner，
 计算容量并上传独立的 profile image。普通 Host/Device 配置不受 profiler 私有配置影响。
 session 按公共 runtime 对象缓存 profiler 配置，退出时释放该 session 的缓存。
+
+配置名称区分表示形式：`runtime_config` 是可按字段访问的 `RuntimeConfigC`，
+`runtime_config_tensor` 是传给 native 执行入口的序列化 Tensor。`diagnostic_runtime_config`
+表示惰性适配后的结构化配置；profiler 的私有配置和 Tensor 分别称为 `profile_runtime_config`
+和 `profile_runtime_config_tensor`。native ABI 和 Torch schema 的固定参数名保持其既有合同。
+
+Plan 的 `diagnostics`、`fwd_diagnostics`、`route_diagnostics` 等字段持有诊断句柄，
+`DiagnosticCall.runtime_config_tensor` 返回本次调用选中的执行配置。
+`requires_diagnostic_launch` 判断是否存在需要准备调用的活动 session；session 的
+`should_prepare_call()` 只判断当前 step 的 schedule，具体 kernel、rank 和 direction 筛选由
+`prepare_call()` 完成。Profiler 的准备包含 WARMUP，Dumper 的准备只包含录制动作。
+Kernel dump 需要 Host 准备，但不启用设备诊断模式。
+
+`DeviceDiagnosticMode` 的三个值为 `DISABLED=0`、`CYCLE_PROFILE=1`、`TASK_TENSOR_DUMP=2`；
+它们与活动工具名称分别表达设备插桩和 Host 会话身份。
 
 公共 owner 是 `GraphDiagnosticMetadata.task_owner_ids`；`profile_owner_id` 只是 profiler 在私有配置中的
 Device 编码，dump 不读取它。动态视图 resolver 和 dump 目录校验不会进入 profiler 准备路径。
@@ -130,7 +154,7 @@ Python `RuntimeConfigC` 与 AscendC `RuntimeHeader` 必须保持 64 Byte 固定�
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `diagnostic_mode` | `uint32` | 0=普通/L0，1=profiling，2=L1 dump |
+| `diagnostic_mode` | `uint32` | 0=普通/Kernel，1=profiling，2=Task dump |
 | `aic_profile_record_capacity` | `uint32` | 每个 AIC worker 的 record 容量 |
 | `aiv_profile_record_capacity` | `uint32` | 每个 AIV worker 的 record 容量 |
 
@@ -144,7 +168,7 @@ Python `RuntimeConfigC` 与 AscendC `RuntimeHeader` 必须保持 64 Byte 固定�
 公共 Device runtime 不理解 Expert、layer 等业务概念，只透传 ID。阶段名称和 owner label 只保存在 Host
 metadata 中，不占用 Device record 的字符串空间。Host 按 `ComputeGraph.topological_sort()` 遍历节点，
 使用每个节点的 `task_num` 还原其连续 TaskDesc 区间，并自动分配内部 descId；展示名优先取
-`OperatorNode.diagnostic_name`，未设置时由节点 `name` 转成驼峰形式。descId 是 RuntimeConfig 内部标识，
+`OperatorNode.diagnostic_stage_name`，未设置时由节点 `name` 转成驼峰形式。descId 是 RuntimeConfig 内部标识，
 调用方不应依赖具体数值。
 
 ### Profiler buffer 布局
@@ -169,8 +193,8 @@ diagnostic_buffer（普通 NPU 显存，仅采集 action 分配）
 `stage_task_index` 和 `owner_id`。profile slot 从 `diagnostic_buffer` 的 offset 0 开始，不占用 symmetric
 heap。
 
-`diagnostic_buffer` 是 profiling 与 L1 Tensor dump 平等使用的公共诊断入参；当前两种工具的 session 互斥。
-profiling 模式写入 cycle trace，L1 dump 模式写入 Tensor 快照，普通执行与 L0 dump 不读取其诊断内容。
+`diagnostic_buffer` 是 profiling 与 Task Tensor dump 平等使用的公共诊断入参；当前两种工具的 session 互斥。
+profiling 模式写入 cycle trace，Task dump 模式写入 Tensor 快照，普通执行与 Kernel dump 不读取其诊断内容。
 它通过内部 native ABI 传递：正反向 OpProto、OpDef、ACLNN GetWorkspaceSize、L0 和 Device
 kernel 的输入列表都显式传递它。Python 公共 `mega_moe()`、`mega_moe_grad()` 和
 `MegaMoeExperts` 不要求调用者传入诊断 buffer，由私有 adapter 提供该参数。BF16 MoE 的普通路径使用
@@ -211,7 +235,7 @@ duration_us  = (end_cycle - start_cycle) / cycle_frequency_mhz
 具体区间的解释见[时间线说明](../diagnostics.md#查看与理解时间线)。同一 worker 的 record 保持写入顺序，
 Host 导出时按 cycle 稳定排序。
 
-worker 在 ready handshake 之后、`Process()` 的任务循环之前读取 `DiagnosticMode`，并在进入任务循环前选择快慢实现。关闭路径具有以下约束：
+worker 在 ready handshake 之后、`Process()` 的任务循环之前读取 `DeviceDiagnosticMode`，并在进入任务循环前选择快慢实现。关闭路径具有以下约束：
 
 - 不读取 system cycle；
 - 不执行 profiling barrier；
@@ -224,9 +248,9 @@ worker 在 ready handshake 之后、`Process()` 的任务循环之前读取 `Dia
 
 ## 张量快照的准备与存储
 
-### L0 调用边界
+### Kernel 调用边界
 
-L0 根据诊断图上的端口整理逻辑 Tensor：没有生产者的是外部输入，有生产者且被后续节点使用的是
+Kernel 根据诊断图上的端口整理逻辑 Tensor：没有生产者的是外部输入，有生产者且被后续节点使用的是
 阶段输出，其余是最终输出。调用前复制选中的外部输入，调用完成后复制选中的阶段及最终输出，
 因此保存的是边界实际值，不是每个图节点执行时的历史值。
 
@@ -234,20 +258,20 @@ L0 根据诊断图上的端口整理逻辑 Tensor：没有生产者的是外部�
 同一逻辑 Tensor 的多个 stage 端口通过硬链接共享文件；stage 视图只描述图上的关系。
 文件格式中影响用户读取的字段集中说明在[读取快照与 manifest](../diagnostics.md#读取快照与-manifest)。
 
-### L1 视图解析
+### Task 视图解析
 
-L1 先按调用、task、worker 与端口筛选，再为每个选中的端口解析实际存储范围。
+Task 先按调用、task、worker 与端口筛选，再为每个选中的端口解析实际存储范围。
 静态连续切片使用默认视图；动态或硬编码地址语义由业务 resolver 在每次发射前返回
-`L1TensorView(source_offset_bytes, shape)`。Host 校验真实 ABI Tensor 的 dtype、连续性和完整范围，
+`TaskDumpTensorView(source_offset_bytes, shape)`。Host 校验真实 ABI Tensor 的 dtype、连续性和完整范围，
 再处理可选截断及 payload 分配，Device 不执行 Python resolver。
 
 静态切片根据源偏移裁剪尾块。跨行的内维切片不能按同等元素数直接解释成连续字节段；
 这类视图需要业务 resolver 明确选择可复制的连续范围。只改变 shape 无法修正非连续地址。
 任务协作产生的输出还必须在采样时已满足可见性，不能仅因它出现在图上就开放采集。
 
-### L1 buffer 与设备写入
+### Task buffer 与设备写入
 
-L1 Device buffer 使用版本 2：
+Task Device buffer 使用版本 2：
 
 ```text
 [0, 32)       Header：版本、有效条数、区域偏移和总大小
@@ -307,7 +331,7 @@ Device kernel。
 ### 默认图节点名称
 
 接入 `ComputeGraph` 的新 MegaKernel 默认以 `OperatorNode.name` 生成阶段名，例如 `qkv_proj` 显示为
-`QkvProj`。需要保留缩写或使用更易读的业务术语时，在节点定义旁设置 `diagnostic_name`。图外 task 仍可
+`QkvProj`。需要保留缩写或使用更易读的业务术语时，在节点定义旁设置 `diagnostic_stage_name`。图外 task 仍可
 显示 WaitDependency、TriggerEvent、TerminateTask 和 task-type fallback。多个节点可以使用相同展示名，
 公共逻辑仍按拓扑位置为它们分配不同的内部 descId。
 
@@ -320,15 +344,15 @@ Dump 的 stage 目录还要求名称经文件名规范化后唯一，并排除�
 
 1. 使用同一份 `ComputeGraph` 按拓扑顺序构造 RuntimeConfig task，并保证每个节点的 `task_num` 与实际连续
    TaskDesc 区间一致；
-2. 在需要自定义名称的 `OperatorNode` 上填写 `diagnostic_name`；其余节点直接复用 `name`；
+2. 在需要自定义名称的 `OperatorNode` 上填写 `diagnostic_stage_name`；其余节点直接复用 `name`；
 3. 需要 owner 时，由业务接入实现接收节点、TaskDesc 和 topology 的 resolver；
    不属于任何 owner 的节点返回 `None`；
 4. RuntimeConfig builder 只生成普通执行的 task/queue，不写诊断字段；
 5. 在 plan 中调用 `prepare_mega_kernel_diagnostics(graph, runtime_config, ...)`，可显式调用
    `validate_mega_kernel_diagnostic_contract()` 检查图/task/ABI；诊断 metadata 与 profile image 自动惰性准备；
-6. 在内部 OpProto、OpDef、ACLNN、L0、Device kernel 和框架 adapter 中贯通 `diagnostic_buffer` 输入，但保持
+6. 在内部 OpProto、OpDef、ACLNN、CANN L0 接口、Device kernel 和框架 adapter 中贯通 `diagnostic_buffer` 输入，但保持
    模型用户接口不变；
-7. 正反向先检查 `diagnostics.is_active`；关闭时直接走普通 wrapper，开启时通过
+7. 正反向先检查 `diagnostics.requires_diagnostic_launch`；关闭时直接走普通 wrapper，开启时通过
    `with diagnostics.launch(...)` 提供完整参数并管理完成/取消；
 8. 增加布局、metadata、Torch session、导出、merge 和真实 NPU 测试。
 
@@ -341,7 +365,7 @@ Dump 的 stage 目录还要求名称经文件名规范化后唯一，并排除�
 修改 header、record、容量或 core 类型时，必须同步更新：
 
 - Python ctypes 与 AscendC struct；
-- OpProto、OpDef、算子 JSON、ACLNN GetWorkspaceSize、L0 和框架 adapter 的输入顺序；
+- OpProto、OpDef、算子 JSON、ACLNN GetWorkspaceSize、CANN L0 接口和框架 adapter 的输入顺序；
 - Host buffer size 和 slot offset 计算；
 - Device recorder；
 - Host parser 和 schema 版本；
@@ -362,15 +386,15 @@ Device 配置。`bind_graph_tensor_ports()` 在图副本上设置 `diagnostic_ho
 普通队列以 `execution_mode="event_driven"` 接入；MoE 配对 AIV worker 使用 `vector_worker_stride=2`，
 MHC 全 AIV worker 使用 `vector_worker_stride=1`。MegaGate 使用 `execution_mode="aiv_pipeline"`：每个
 worker 在自己的 token 行分片上执行同一组 task ID，没有调度事件。Profiler 按完整阶段序列计算每核容量；
-L1 按 `(task_id, worker_id)` 分配 record/slot，并由 Device 检查 worker ID，防止不同核写入同一份快照。
+Task 按 `(task_id, worker_id)` 分配 record/slot，并由 Device 检查 worker ID，防止不同核写入同一份快照。
 广播目录使用 `task_<id>_worker_<id>`，普通队列仍使用 `task_<id>`。
 
 MHC 在 Torch wrapper 分配输出之后、发射之前绑定真实 ABI Tensor。MegaGate 正向在诊断开启时通过
-`mega_gate_route_out` 预分配同样的 5 个输出；关闭时调用普通 native wrapper。地址列表只在 Device L1 分支
+`mega_gate_route_out` 预分配同样的 5 个输出；关闭时调用普通 native wrapper。地址列表只在 Device Task 分支
 临时构造，不给普通 worker 增加诊断地址数组或初始化工作。
 
-RouteGrad 的后处理由一个 `task_num=0` 的 Host 边界节点描述。它可参加 L0 的来源/去向整理，
-但没有设备 task ID，不生成 L1 record，也不会在 timeline 中伪造 megakernel task。
+RouteGrad 的后处理由一个 `task_num=0` 的 Host 边界节点描述。它可参加 Kernel 的来源/去向整理，
+但没有设备 task ID，不生成 Task record，也不会在 timeline 中伪造 megakernel task。
 各组件当前可采集的端口范围见[支持范围](../diagnostics.md#支持范围与使用限制)。
 
 ### MegaMoE 接入示例
@@ -378,7 +402,7 @@ RouteGrad 的后处理由一个 `task_num=0` 的 Host 边界节点描述。它�
 MegaMoe 的阶段顺序来自生成普通 RuntimeConfig 的正反向 `ComputeGraph`。诊断 graph adapter 在副本中
 保留实际入队的 task，更新节点的 task 数量，并同步重映射描述与队列中的 task ID；普通配置不被修改。
 因此诊断输出的 task ID 应在本次采集内解释，不能直接当作普通配置中的序号。每个
-`OperatorNode` 可就地设置 `diagnostic_name`；GMM1、GMM2、DispatchGrad 等业务名称与对应算子定义放在
+`OperatorNode` 可就地设置 `diagnostic_stage_name`；GMM1、GMM2、DispatchGrad 等业务名称与对应算子定义放在
 一起。公共 metadata 在首次采集时按拓扑顺序解析；profiler 将 descId 写入自己的配置副本，阶段信息直接来自图节点。
 
 业务接入同时提供 `Expert` owner label 和全局 expert ID resolver。resolver 接收
@@ -389,7 +413,7 @@ AllToAll task builder 不写 MegaMoe owner，模型用户也无需传阶段名�
 
 ```text
 _MegaMoeFunction.forward / backward
-    ├─ diagnostics.is_active=False → 原 mega_moe/mega_moe_grad wrapper
+    ├─ diagnostics.requires_diagnostic_launch=False → 原 mega_moe/mega_moe_grad wrapper
     └─ True → diagnostics.launch(runtime ABI parameters, direction, events)
                 → profiler.prepare_call → 完整 profile 参数
                 → native wrapper_with_diagnostic_buffer
@@ -407,7 +431,7 @@ _MegaMoeFunction.forward / backward
 - 调用隔离：关闭态不新增诊断 buffer；pending 调用独占 buffer，drain 后按 device/size 复用；
   诊断配置不修改普通 plan、事件计数器或其他调用的状态。
 - 设备结果：各组件正反向正确，trace 的 cycle、方向、关键阶段和记录数完整，dropped 为零；
-  L0 保留 dtype 与端口关系，L1 task/worker 隔离且 payload 数值正确，失败路径能清理资源。
+  Kernel 保留 dtype 与端口关系，Task 采集按 task/worker 隔离且 payload 数值正确，失败路径能清理资源。
 - 对齐结果：各 rank 独立输出，invocation 数量与外层设备 kernel 对应，降级与越界告警可以解释。
 
 关闭态性能需比较“不含诊断 runtime 的基线”和“包含能力但 action 为 NONE 的产物”，

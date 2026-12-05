@@ -57,7 +57,7 @@ class TestTaskContracts(unittest.TestCase):
                     (bwd, bc, TaskType.TASK_SITU_GLU_GRAD, 24, "SiTUGLUGrad"),
                 ):
                     self.assertEqual(cfg.protocol_version, version)
-                    self.assertEqual(graph.get_op("activation").diagnostic_name, label)
+                    self.assertEqual(graph.get_op("activation").diagnostic_stage_name, label)
                     task = next(task for task in cfg.all_tasks if task.task_type == kind)
                     self.assertEqual((task.tiling_data_position, task.tiling_data_offset), (port, 0))
                     self.assertEqual(task.extra_value_0, 0)
@@ -190,5 +190,7 @@ class TestTaskContracts(unittest.TestCase):
                     new_graph = getattr(candidate, direction + "_graph")
                     self.assertIs(old_graph.get_op("activation"), old_graph.get_op(name))
                     self.assertEqual(new_graph.get_op("activation").name, "renamed_" + name)
-                for field in ("fwd_runtime_config", "bwd_runtime_config", "swiglu_tiling", "swiglu_grad_tiling"):
+                for field in (
+                    "fwd_runtime_config_tensor", "bwd_runtime_config_tensor", "swiglu_tiling", "swiglu_grad_tiling",
+                ):
                     self.assertTrue(getattr(baseline, field).equal(getattr(candidate, field)), field)
