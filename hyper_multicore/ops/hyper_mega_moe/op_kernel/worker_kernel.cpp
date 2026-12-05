@@ -118,7 +118,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     for (int64_t row = range.first; row < range.end; row += range.stride) {
       const int64_t rows = range.end - row < task.task_split_value ? range.end - row : task.task_split_value;
       GM_ADDR tiling = input_list[task.tiling_data_position] + task.tiling_data_offset;
-      if (!IsSituGluTask(task) && rows < task.task_split_value) {
+      if (!IsSituGluTask(task) && !UseClippedSwiGlu(task) && rows < task.task_split_value) {
         tiling = input_list[task.tiling_data_position] + 80 * (AscendC::GetBlockIdx() + 1);
         auto *tail = reinterpret_cast<__gm__ SwiGluTilingData *>(tiling);
         tail->rowLen = rows;

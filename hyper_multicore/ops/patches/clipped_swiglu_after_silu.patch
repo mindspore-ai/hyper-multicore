@@ -1,0 +1,184 @@
+diff --git a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
+index f323033..04d122a 100644
+--- a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
++++ b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
+@@ -29,3 +29,4 @@ class ClippedSwigluBase {
+ public:
+-    __aicore__ inline ClippedSwigluBase(TPipe* pipe) { pipe_ = pipe; };
++    __aicore__ inline ClippedSwigluBase(TPipe* pipe, bool clampAfterSilu)
++        : pipe_(pipe), clampAfterSilu_(clampAfterSilu){};
+     __aicore__ inline void Init(GM_ADDR x, GM_ADDR groupIndex, GM_ADDR y, const ClippedSwigluTilingData* tilingData);
+@@ -58,2 +59,3 @@ protected:
+ 
++    bool clampAfterSilu_;
+     uint32_t blockIdx_ = 0;
+@@ -315,7 +317,8 @@ __aicore__ inline void ClippedSwigluBase<inType>::Compute(LocalTensor<float>& xF
+     PipeBarrier<PIPE_V>();
+-    Adds(tmpB, tmpB, tl_->gluBias, calPairNum_);
+-    PipeBarrier<PIPE_V>();
+-
+-    Mins(tmpA, tmpA, tl_->gluLimit, calPairNum_);
+-    PipeBarrier<PIPE_V>();
++    if (!clampAfterSilu_) {
++        Adds(tmpB, tmpB, tl_->gluBias, calPairNum_);
++        PipeBarrier<PIPE_V>();
++        Mins(tmpA, tmpA, tl_->gluLimit, calPairNum_);
++        PipeBarrier<PIPE_V>();
++    }
+     Muls(xFloatLocal, tmpA, -1 * tl_->gluAlpha, calPairNum_);
+@@ -328,2 +331,6 @@ __aicore__ inline void ClippedSwigluBase<inType>::Compute(LocalTensor<float>& xF
+     PipeBarrier<PIPE_V>();
++    if (clampAfterSilu_) {
++        Mins(tmpA, tmpA, tl_->gluLimit, calPairNum_);
++        PipeBarrier<PIPE_V>();
++    }
+     xQueue_.FreeTensor(xFloatLocal);
+diff --git a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
+index 7220124..ded4ffb 100644
+--- a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
++++ b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
+@@ -47,4 +47,5 @@ public:
+                                                  ClippedSwigluGradArch35Kernel<T, isInterleaved, isGroup>>;
+-    __aicore__ inline ClippedSwigluGradArch35Kernel(const ClippedSwigluGradTilingData* tilingData, TPipe* pipe)
+-        : SchedBase(tilingData, pipe)
++    __aicore__ inline ClippedSwigluGradArch35Kernel(const ClippedSwigluGradTilingData* tilingData, TPipe* pipe,
++                                               bool clampAfterSilu)
++        : SchedBase(tilingData, pipe), clampAfterSilu_(clampAfterSilu)
+     {}
+@@ -91,2 +92,3 @@ private:
+ 
++    bool clampAfterSilu_;
+     float limit_ = 0.0f;
+@@ -198,3 +200,2 @@ __aicore__ inline void ClippedSwigluGradArch35Kernel<T, isInterleaved, isGroup>:
+ 
+-    Reg::Compare<float, CMPMODE::LE>(maskA, vregX0DeF, limitReg, preg);
+     Reg::Compare<float, CMPMODE::LE>(maskB, vregX1DeF, limitReg, preg);
+@@ -202,8 +203,22 @@ __aicore__ inline void ClippedSwigluGradArch35Kernel<T, isInterleaved, isGroup>:
+ 
+-    Mins(minsReg, vregX0DeF, limit_, preg);
+-    Muls(mulsReg, minsReg, -alpha_, preg);
++    if (clampAfterSilu_) {
++        Muls(mulsReg, vregX0DeF, -1.0f, preg);
++    } else {
++        Reg::Compare<float, CMPMODE::LE>(maskA, vregX0DeF, limitReg, preg);
++        Mins(minsReg, vregX0DeF, limit_, preg);
++        Muls(mulsReg, minsReg, -alpha_, preg);
++    }
+     Exp(expReg, mulsReg, preg);
+     Adds(addsReg, expReg, 1.0f, preg);
+-    Muls(oneReg, minsReg, 0.0f, preg);
+-    Adds(oneReg, oneReg, 1.0f, preg);
++    if (clampAfterSilu_) {
++        // Use the same division as V2 forward for the clip decision and dUp.
++        Div(tmpReg, vregX0DeF, addsReg, preg);
++        Reg::Compare<float, CMPMODE::LE>(maskA, tmpReg, limitReg, preg);
++        Mins(tmpReg, tmpReg, limit_, preg);
++        Mul(dbReg, tmpReg, vregDY, preg);
++        Reg::Duplicate(oneReg, 1.0f);
++    } else {
++        Muls(oneReg, minsReg, 0.0f, preg);
++        Adds(oneReg, oneReg, 1.0f, preg);
++    }
+     Div(sigReg, oneReg, addsReg, preg);
+@@ -212,6 +227,7 @@ __aicore__ inline void ClippedSwigluGradArch35Kernel<T, isInterleaved, isGroup>:
+     Maxs(vregX1DeF, vregX1DeF, -limit_, preg);
+-    Adds(vregX1DeF, vregX1DeF, bias_, preg);
+-
+-    Mul(dbReg, vregDY, minsReg, preg);
+-    Mul(dbReg, dbReg, sigReg, preg);
++    if (!clampAfterSilu_) {
++        Adds(vregX1DeF, vregX1DeF, bias_, preg);
++        Mul(dbReg, vregDY, minsReg, preg);
++        Mul(dbReg, dbReg, sigReg, preg);
++    }
+ 
+@@ -219,4 +235,8 @@ __aicore__ inline void ClippedSwigluGradArch35Kernel<T, isInterleaved, isGroup>:
+     Adds(tmpReg, tmpReg, 1.0f, preg);
+-    Mul(tmpReg, tmpReg, minsReg, preg);
+-    Muls(tmpReg, tmpReg, alpha_, preg);
++    if (clampAfterSilu_) {
++        Mul(tmpReg, tmpReg, vregX0DeF, preg);
++    } else {
++        Mul(tmpReg, tmpReg, minsReg, preg);
++        Muls(tmpReg, tmpReg, alpha_, preg);
++    }
+     Adds(tmpReg, tmpReg, 1.0f, preg);
+diff --git a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
+index 472c7c8..e575678 100644
+--- a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
++++ b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
+@@ -49,4 +49,4 @@ public:
+                                                  ClippedSwigluGradBase<T, isInterleaved, isGroup>>;
+-    __aicore__ inline ClippedSwigluGradBase(const ClippedSwigluGradTilingData* tilingData, TPipe* pipe)
+-        : SchedBase(tilingData, pipe){};
++    __aicore__ inline ClippedSwigluGradBase(const ClippedSwigluGradTilingData* tilingData, TPipe* pipe, bool clampAfterSilu)
++        : SchedBase(tilingData, pipe), clampAfterSilu_(clampAfterSilu){};
+     __aicore__ inline void Init(GM_ADDR gradY, GM_ADDR x, GM_ADDR groupIndex, GM_ADDR gradXOut);
+@@ -60,3 +60,3 @@ private:
+     __aicore__ inline void ComputeSigmoid(LocalTensor<float>& tmpA, LocalTensor<float>& sBuf,
+-                                          LocalTensor<float>& scratch);
++                                          LocalTensor<float>& scratch, LocalTensor<float>& activated);
+     __aicore__ inline void ComputeDb(LocalTensor<float>& tmpA, LocalTensor<float>& sBuf,
+@@ -90,2 +90,4 @@ private:
+ 
++    bool clampAfterSilu_;
++
+     /* ascendc variable */
+@@ -179,3 +181,10 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+     ComputeMasks(tmpA, tmpB, maskA, maskB);
+-    ComputeSigmoid(tmpA, sBuf, scratch);
++    LocalTensor<float> activated = dxFloatLocal[half_];
++    ComputeSigmoid(tmpA, sBuf, scratch, activated);
++    if (clampAfterSilu_) {
++        constexpr int64_t compareAlign = 64;
++        int64_t count = (calPairNum_ + compareAlign - 1) / compareAlign * compareAlign;
++        CompareScalar(maskA, activated, tiling_->limit, CMPMODE::LE, count);
++        PipeBarrier<PIPE_V>();
++    }
+     ComputeDb(tmpA, sBuf, dyFloatLocal, scratch, tmpB, maskB, dxFloatLocal);
+@@ -196,3 +205,5 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+     int64_t alignedCount = (calPairNum_ + CMP_ALIGN - 1) / CMP_ALIGN * CMP_ALIGN;
+-    CompareScalar(maskA, tmpA, tiling_->limit, CMPMODE::LE, alignedCount);
++    if (!clampAfterSilu_) {
++        CompareScalar(maskA, tmpA, tiling_->limit, CMPMODE::LE, alignedCount);
++    }
+     CompareScalar(maskB, tmpB, tiling_->limit, CMPMODE::LE, alignedCount);
+@@ -203,6 +214,9 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+                                                                                         LocalTensor<float>& sBuf,
+-                                                                                        LocalTensor<float>& scratch)
++                                                                                        LocalTensor<float>& scratch,
++                                                                                        LocalTensor<float>& activated)
+ {
+-    Mins(tmpA, tmpA, tiling_->limit, calPairNum_);
+-    PipeBarrier<PIPE_V>();
++    if (!clampAfterSilu_) {
++        Mins(tmpA, tmpA, tiling_->limit, calPairNum_);
++        PipeBarrier<PIPE_V>();
++    }
+     Muls(sBuf, tmpA, -1 * tiling_->alpha, calPairNum_);
+@@ -213,2 +227,7 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+     PipeBarrier<PIPE_V>();
++    if (clampAfterSilu_) {
++        // Use the forward division for the post-SiLU threshold and dUp.
++        Div(activated, tmpA, sBuf, calPairNum_);
++        PipeBarrier<PIPE_V>();
++    }
+     Duplicate(scratch, (float)1.0, calPairNum_);
+@@ -223,3 +242,7 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+ {
+-    Mul(scratch, tmpA, sBuf, calPairNum_);
++    if (clampAfterSilu_) {
++        Mins(scratch, dxFloatLocal[half_], tiling_->limit, calPairNum_);
++    } else {
++        Mul(scratch, tmpA, sBuf, calPairNum_);
++    }
+     PipeBarrier<PIPE_V>();
+@@ -260,4 +283,6 @@ __aicore__ inline void ClippedSwigluGradBase<T, isInterleaved, isGroup>::Compute
+     PipeBarrier<PIPE_V>();
+-    Adds(tmpB, tmpB, tiling_->bias, calPairNum_);
+-    PipeBarrier<PIPE_V>();
++    if (!clampAfterSilu_) {
++        Adds(tmpB, tmpB, tiling_->bias, calPairNum_);
++        PipeBarrier<PIPE_V>();
++    }
+ 

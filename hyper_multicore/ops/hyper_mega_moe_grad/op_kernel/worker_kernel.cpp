@@ -134,7 +134,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     for (int64_t row = range.first; row < range.end; row += range.stride) {
       const int64_t rows = range.end - row < task.task_split_value ? range.end - row : task.task_split_value;
       GM_ADDR tiling = input_list[task.tiling_data_position] + task.tiling_data_offset;
-      if (!IsSituGluTask(task) && rows < task.task_split_value) {
+      if (!IsSituGluTask(task) && !UseClippedSwiGlu(task) && rows < task.task_split_value) {
         tiling = input_list[task.tiling_data_position] + 80 * (AscendC::GetBlockIdx() + 1);
         auto *tail = reinterpret_cast<__gm__ SwiGluTilingData *>(tiling);
         tail->rowLen = rows;
@@ -173,16 +173,22 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       RunSiTUGlu<true>(input, gradient, output, rows, task.inputs[0].dim[1], params);
       return;
     }
+#ifdef HMC_CLIPPED_SWIGLU_WORKER
+    if (UseClippedSwiGlu(task)) {
+      RunClippedSwiGlu<true>(input, gradient, output, rows, task.inputs[0].dim[1], GetSwiGluClampLimit(task),
+                            GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+      return;
+    }
+#endif
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(__DAV_CUBE__)
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
-      if (GetSwiGluClampLimit(task) == 0.0f && task.inputs[1].dim[1] % 64 == 0) {
+      if (task.inputs[1].dim[1] % 64 == 0) {
         MulticoreBf16::ExecuteSwiGluGrad(gradient, input, output, rows, task.inputs[1].dim[1] / 2);
         return;
       }
     }
 #endif
-    swi_glu_grad(gradient, input, output, input_list[SWIGLU_GRAD_WORKSPACE_IDX], tiling,
-                 GetSwiGluClampLimit(task), GetSwiGluClampPosition(task) == SwiGluClampPosition::AFTER_SILU);
+    swi_glu_grad(gradient, input, output, input_list[SWIGLU_GRAD_WORKSPACE_IDX], tiling);
   }
 
   __aicore__ inline void PrepareGroupedMatmulList(
