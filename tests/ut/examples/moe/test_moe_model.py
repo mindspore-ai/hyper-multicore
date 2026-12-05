@@ -150,8 +150,11 @@ class TestMoeTransformerExample(unittest.TestCase):
         self.addCleanup(reference.close)
         self.addCleanup(optimized.close)
         for model in (reference, optimized):
+            self.assertIs(type(model.expert_executor), MegaMoeExperts)
+            self.assertIsNot(model.layers[0].mlp.experts.gate_up_weight, model.layers[1].mlp.experts.gate_up_weight)
             for layer in model.layers:
-                self.assertIs(type(layer.mlp.experts.executor), MegaMoeExperts)
+                self.assertIs(layer.mlp.experts.executor, model.expert_executor)
+                self.assertNotIn("executor", dict(layer.mlp.experts.named_children()))
         inputs = torch.arange(128).reshape(1, -1) % 32
         with (
             patch.object(MegaMoeExperts, "forward", _experts_reference),
@@ -200,9 +203,7 @@ class TestMoeTransformerExample(unittest.TestCase):
                 self.assertEqual(common.call_count, 0 if "moe" in selected else 2)
                 self.assertEqual(model.layers[0].mlp.gate.use_mega_gate, "gate" in selected)
                 self.assertFalse(any(isinstance(module, MegaMhc) for module in model.modules()))
-                for layer in model.layers:
-                    if isinstance(layer.mlp.experts, moe_module.ModelExperts):
-                        layer.mlp.experts.close()
+                model.close()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

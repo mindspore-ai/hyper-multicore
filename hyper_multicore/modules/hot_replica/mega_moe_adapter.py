@@ -126,11 +126,10 @@ def _get_mega_bank(hidden, parent, owner):
 class PlacementResources:
     """Own placement geometry and lazy banks under one BF16 resource owner."""
 
-    def __init__(self, parent: Any, specification: dict[str, Any], shared: bool) -> None:
+    def __init__(self, parent: Any, specification: dict[str, Any]) -> None:
         """Attach lazy placement resources to one existing BF16 owner."""
         self.parent = parent
         self.specification = specification
-        self.shared = shared
         self.pool = None
         self.geometries = {}
         self.source_bound = specification.get("source_token_bound")
@@ -214,7 +213,6 @@ class PlacementResources:
             specification,
             hidden,
             expert_weight_layout=self.parent.spec.expert_weight_layout,
-            shared=self.shared,
             active_specifications=(specification,),
             workspace_layout=layout,
         )

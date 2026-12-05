@@ -125,15 +125,14 @@ class MegaMoeExperts(MulticoreModule):
     """Execute Router-selected local experts with the Torch MegaMoe kernel.
 
     The caller owns expert parameters and passes their current local tensors to
-    each forward. Serial layers may share a workspace before their first forward.
+    each forward. Compatible layers may use the same executor for serial calls.
     """
 
     def _resource_signature(self, tensor: Any) -> Any:
         """Compare static configuration without process-local group identities."""
         configuration = tuple(sorted((name, value) for name, value in self._resource_group.specification.items()
                                      if name != "ep_group"))
-        return (super()._resource_signature(tensor), configuration,
-                self._resource_group.shared, self._pending_layout)
+        return super()._resource_signature(tensor), configuration, self._pending_layout
 
     @property
     def _backend(self):
@@ -512,7 +511,6 @@ class MegaMoeExperts(MulticoreModule):
         self,
         tensor: torch.Tensor,
         *,
-        shared: bool,
         active_specifications: tuple[Mapping[str, Any], ...],
     ) -> _MegaMoeExecutionResources:
         """Create the plan and workspace owned by this resource group."""
@@ -520,7 +518,6 @@ class MegaMoeExperts(MulticoreModule):
             self._resource_group.specification,
             tensor,
             expert_weight_layout=self._require_pending_layout(),
-            shared=shared,
             active_specifications=active_specifications,
         )
 

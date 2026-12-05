@@ -57,13 +57,13 @@ class MoeTransformerConfig(TransformerConfig):
 class MoeTransformerDecoderLayer(nn.Module):
     """Pre-norm attention and MoE with two ordinary residual additions."""
 
-    def __init__(self, config: MoeTransformerConfig, ep_group: Any | None, mega_kernels: tuple[str, ...]) -> None:
+    def __init__(self, config: MoeTransformerConfig, executor: MegaMoeExperts, mega_kernels: tuple[str, ...]) -> None:
         """Construct attention, routed/shared experts and their ordinary norms."""
         super().__init__()
         self.input_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.self_attn = TransformerAttention(config)
-        self.mlp = MoeTransformerBlock(config, ep_group, mega_kernels)
+        self.mlp = MoeTransformerBlock(config, executor, mega_kernels)
 
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         """Apply attention and experts without four-stream residual state.
@@ -90,9 +90,12 @@ class MoeTransformerModel(nn.Module):
             raise ValueError(f"Unsupported Mega kernels: {sorted(unknown)}")
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList(MoeTransformerDecoderLayer(config, ep_group, mega_kernels)
+        self.expert_executor = MegaMoeExperts(
+            hidden_size=config.hidden_size, intermediate_size=config.intermediate_size,
+            num_experts=config.num_experts, top_k=config.top_k, ep_group=ep_group,
+        )
+        self.layers = nn.ModuleList(MoeTransformerDecoderLayer(config, self.expert_executor, mega_kernels)
                                     for _ in range(config.num_layers))
-        MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in self.layers)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
@@ -115,5 +118,4 @@ class MoeTransformerModel(nn.Module):
 
     def close(self) -> None:
         """Release managed expert resources after outstanding work completes."""
-        for layer in self.layers:
-            layer.mlp.experts.close()
+        self.expert_executor.close()

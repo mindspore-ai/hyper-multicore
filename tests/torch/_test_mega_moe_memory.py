@@ -123,17 +123,18 @@ def _route(shape: baseline.MoeShape, pattern: str) -> tuple:
     return ids.to(device=baseline.DEVICE, dtype=torch.int32), weights, counts.to(baseline.DEVICE)
 
 
-def _deferred_forwards(layers: list, hidden: list, routes: list) -> list:
+def _deferred_forwards(layers: list, hidden: list, routes: list, weight_pairs: tuple | None) -> list:
     """Submit both forwards, optionally with checkpoint replay on alternating streams."""
     outputs = []
-    replay = os.getenv("HP_MEGA_MOE_GROWTH_CASE") == "checkpoint" and isinstance(layers[0], MegaMoeExperts)
-    streams = [torch.npu.Stream() for _ in range(2)] if replay else [torch.npu.current_stream()] * 2
     default_stream = torch.npu.current_stream()
-    for member, tensor, (ids, weights, counts), stream in zip((layers * 2)[:2], hidden, routes, streams):
+    streams = [torch.npu.Stream() for _ in range(2)] if weight_pairs is not None else [default_stream] * 2
+    for index, (member, tensor, (ids, weights, counts), stream) in enumerate(
+        zip((layers * 2)[:2], hidden, routes, streams, strict=True)
+    ):
         with torch.npu.stream(stream):
             stream.wait_stream(default_stream)
-            if replay:
-                output = checkpoint(baseline.forward_layer, member, tensor, ids, weights,
+            if weight_pairs is not None:
+                output = checkpoint(member, tensor, ids, weights, expert_weights=weight_pairs[index],
                                     tokens_per_expert=counts, use_reentrant=False)
             else:
                 output = baseline.forward_layer(member, tensor, ids, weights, tokens_per_expert=counts)
@@ -142,23 +143,31 @@ def _deferred_forwards(layers: list, hidden: list, routes: list) -> list:
     return outputs
 
 
-def _deferred_pair(layer: torch.nn.Module, shape: baseline.MoeShape, patterns: tuple) -> list:
-    """Run two routes before reverse backward without changing the weights."""
+def _deferred_pair(layer: torch.nn.Module | list, shape: baseline.MoeShape, patterns: tuple,
+                   *, weight_pairs: tuple | None = None) -> list:
+    """Run two forwards before reverse backward, optionally with external weight pairs."""
     layers = layer if isinstance(layer, list) else [layer]
     for member in layers:
         member.zero_grad(set_to_none=True)
+    if weight_pairs is not None:
+        for pair in weight_pairs:
+            for weight in pair:
+                weight.grad = None
     source, upstream = baseline.make_data(shape)
     hidden = [(source * (1.0 + index / 8.0)).detach().requires_grad_(True) for index in range(2)]
     routes = [_route(shape, pattern) for pattern in patterns]
     route_weights = [weights.requires_grad_(True) for _, weights, _ in routes]
-    outputs = _deferred_forwards(layers, hidden, routes)
+    outputs = _deferred_forwards(layers, hidden, routes, weight_pairs)
     for output in reversed(outputs):
         output.backward(upstream, retain_graph=True)
         output.backward(upstream)
     torch.npu.synchronize()
     compared = outputs + [tensor.grad for tensor in hidden + route_weights]
-    for member in layers:
-        compared.extend(baseline.expert_weight_gradients(member))
+    if weight_pairs is None:
+        for member in layers:
+            compared.extend(baseline.expert_weight_gradients(member))
+    else:
+        compared.extend(weight.grad for pair in weight_pairs for weight in pair)
     for index, tensor in enumerate(compared):
         assert tensor is not None, f"rank={baseline.RANK}: missing memory regression tensor {index}."
         baseline.assert_finite(f"memory regression tensor {index}", tensor)
@@ -272,12 +281,14 @@ def test_mega_moe_heap_growth() -> None:
     shape = baseline.MoeShape(local_num_tokens=4096, hidden_size=1024)
     mega, common = baseline.new_layers(shape, initial_capacity_factor=1.0, capacity_growth_factor=2.0)
     variant = os.getenv("HP_MEGA_MOE_GROWTH_CASE", "single")
-    managed, references = [mega], [common]
+    references = [common]
+    weight_pairs = None
     if variant == "checkpoint":
-        second, reference = baseline.new_layers(shape, initial_capacity_factor=1.0, capacity_growth_factor=2.0)
-        managed.append(second)
+        reference = baseline.new_common_moe(shape)
         references.append(reference)
-        MegaMoeExperts.share_execution_resources(managed)
+        extra_weights = tuple(torch.nn.Parameter(value.detach().clone(memory_format=torch.contiguous_format))
+                              for value in baseline.expert_weights(reference))
+        weight_pairs = (baseline.expert_weights(mega), extra_weights)
     observations = []
     old_buffers = []
 
@@ -295,13 +306,13 @@ def test_mega_moe_heap_growth() -> None:
                              shmem.debug_state()["config"]["heap_size_bytes"]))
         old_buffers.append(resources.workspace.expert_buffer)
 
-    handles = [member.register_forward_hook(observe) for member in managed]
+    handle = mega.register_forward_hook(observe)
     try:
         if variant == "single":
             _check_unknown_owner(mega, shape)
         for patterns in (("balanced", "destination0"), ("destination1", "balanced")):
             expected = _deferred_pair(references, shape, patterns)
-            actual = _deferred_pair(managed, shape, patterns)
+            actual = _deferred_pair(mega, shape, patterns, weight_pairs=weight_pairs)
             for index, (reference, observed) in enumerate(zip(expected, actual)):
                 baseline.assert_close(f"grow patterns={patterns} tensor={index}", observed, reference)
         epochs = [item[0] for item in observations]
@@ -317,8 +328,6 @@ def test_mega_moe_heap_growth() -> None:
         write_evidence({"variant": variant, "observations": observations,
                         "growth": resources.heap_manager.growth_records, "reference_count": reference_count})
     finally:
-        for handle in handles:
-            handle.remove()
-        for member in managed:
-            member.close()
+        handle.remove()
+        mega.close()
     assert shmem.debug_state()["state"] == "Uninitialized"

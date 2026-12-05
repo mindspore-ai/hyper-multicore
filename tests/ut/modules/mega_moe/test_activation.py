@@ -64,14 +64,15 @@ class TestActivation(TestCase):
         for value in (0.0, -7.0, -1e39, 2.0):
             self.assertEqual(SiTUGLUParameters(beta=1.0, linear_beta=value).linear_beta, value)
 
-    def test_default_and_explicit_swiglu_share_resources(self):
-        """Match implicit and explicit defaults in shared execution resources."""
+    def test_default_and_explicit_swiglu_have_compatible_resources(self):
+        """Match implicit and explicit defaults when reusing orphan resources."""
         ordinary = MegaMoeExperts(**_EXPERT_OPTIONS)
         self.addCleanup(ordinary.close)
         explicit = MegaMoeExperts(**_EXPERT_OPTIONS, activation=SwiGLUParameters())
         self.addCleanup(explicit.close)
         self.assertEqual(ordinary.activation, explicit.activation)
-        MegaMoeExperts.share_execution_resources([ordinary, explicit])
+        self.assertEqual(ordinary._resource_group.compatibility_key,  # pylint: disable=protected-access
+                         explicit._resource_group.compatibility_key)  # pylint: disable=protected-access
         for name in ('swiglu_limit', 'clamp_after_silu'):
             self.assertFalse(hasattr(ordinary, name))
             with self.assertRaises(TypeError):
@@ -94,19 +95,16 @@ class TestActivation(TestCase):
             MegaMoeExperts(**options, activation=activation,
                            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
 
-    def test_situglu_layers_share_only_with_matching_parameters(self):
-        """Share a workspace across compatible SiTUGLU layers before execution."""
+    def test_situglu_parameters_participate_in_resource_compatibility(self):
+        """Use activation parameters when checking orphan resource compatibility."""
         options = {**_EXPERT_OPTIONS, "intermediate_size": 16}
         layers = [MegaMoeExperts(**options, activation=SiTUGLUParameters(beta=4.0, linear_beta=value))
                   for value in (25.0, 25.0, 20.0)]
         for layer in layers:
             self.addCleanup(layer.close)
-        first, compatible, incompatible = layers
-        with self.assertRaisesRegex(ValueError, "identical configuration"):
-            MegaMoeExperts.share_execution_resources(layers)
-        MegaMoeExperts.share_execution_resources((first, compatible))
-        self.assertIs(first._resource_group, compatible._resource_group)  # pylint: disable=protected-access
-        self.assertIsNot(first._resource_group, incompatible._resource_group)  # pylint: disable=protected-access
+        keys = [layer._resource_group.compatibility_key for layer in layers]  # pylint: disable=protected-access
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
 
     def test_situglu_is_bound_to_bf16(self):
         """Preserve SiTUGLU parameters and reject MXFP8 before registration."""

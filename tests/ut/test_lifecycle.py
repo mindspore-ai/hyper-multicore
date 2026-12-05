@@ -216,7 +216,7 @@ class TestLifecycle(unittest.TestCase):
 
     def test_retained_graph_and_partial_free(self):
         """A retained graph blocks close; retry never repeats a successful free."""
-        workspace = MegaMoeWorkspace(shared=False)
+        workspace = MegaMoeWorkspace()
         output = _Graph.apply(ones(1, requires_grad=True), workspace)
         output.sum().backward(retain_graph=True)
         with self.assertRaisesRegex(RuntimeError, "backward graphs"):
@@ -254,7 +254,7 @@ class TestLifecycle(unittest.TestCase):
         """A local free failure retains the event and re-enters both barriers on retry."""
         root_group = object()
         workspace = MegaMoeWorkspace(
-            shared=False, completion_event=Mock(), gmm_workspace=Mock(),
+            completion_event=Mock(), gmm_workspace=Mock(),
             heap_manager=SimpleNamespace(root_group=root_group, access=nullcontext),
         )
         workspace.gmm_workspace.untyped_storage.return_value.resize_.side_effect = [RuntimeError("busy"), None]

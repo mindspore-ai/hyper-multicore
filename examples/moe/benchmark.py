@@ -187,6 +187,7 @@ def _build_backend_model(
     ep_group = dist.group.WORLD if dist.is_initialized() else None
     for layer in model.layers:
         layer.mlp.use_native_experts(ep_group, device)
+    model.close()
     return model
 
 
@@ -441,17 +442,12 @@ def _measure_backend(
         loss, latency = _timed_step(workload)
         latencies.append(latency)
         losses.append(float(loss.float().cpu().item()))
-    managers = {}
-    for layer in workload.model.layers:
-        if isinstance(layer.mlp.experts, ModelExperts):
-            # Capacity-growth records belong to the internal shared execution-resource group.
-            # pylint: disable-next=protected-access
-            manager = layer.mlp.experts.executor._resource_group.resources.heap_manager
-            managers[id(manager)] = manager
-    state = shmem.debug_state() if managers else {}
+    # pylint: disable-next=protected-access
+    resources = workload.model.expert_executor._resource_group.resources
+    state = shmem.debug_state() if resources is not None else {}
     return {
         "shmem_heap_bytes": state.get("config", {}).get("heap_size_bytes", 0),
-        "heap_growth": [record for manager in managers.values() for record in manager.growth_records],
+        "heap_growth": list(resources.heap_manager.growth_records) if resources is not None else [],
         "validation": validation,
         "validation_optimizer_step_ms": first_step_ms,
         "validation_optimizer_step_index": 1,
@@ -480,7 +476,7 @@ def _write_result(
     if rank == 0:
         experts = mega_model.layers[0].mlp.experts
         # Record the actual execution configuration; the optimized backend may also use native experts.
-        specification = (experts.executor._resource_group.specification  # pylint: disable=protected-access
+        specification = (mega_model.expert_executor._resource_group.specification  # pylint: disable=protected-access
                          if isinstance(experts, ModelExperts) else {})
         result = {
             "architecture": "moe_transformer_plain_residual",
