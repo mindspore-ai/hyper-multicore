@@ -47,23 +47,47 @@ def test_only_implemented_policies_are_available():
         validate_schedule_options(MegaMoeSchedulerOptions(policy='half16'))
 
 
-@pytest.mark.parametrize('pre_weight, tuning, expected', [
-    (True, MegaMoeTuningOptions(dispatch_mode='pull'), True),
-    (False, MegaMoeTuningOptions(dispatch_mode='pull'), False),
-    (True, MegaMoeTuningOptions(dispatch_mode='pull', fuse_token_permute=False), False),
-    (True, MegaMoeTuningOptions(dispatch_mode='push'), False),
+@pytest.mark.parametrize('options, device_route, ep, expected', [
+    ({}, '0', 8, (False, False)),
+    ({}, '1', 8, (False, False)),
+    ({'fuse_token_permute': True}, '1', 1, (True, False)),
+    ({'fuse_token_unpermute': True}, '0', 8, (False, True)),
+    ({'fuse_token_permute': True, 'fuse_token_unpermute': True}, '1', 8, (True, True)),
 ])
-def test_indexed_dispatch_default_is_limited_to_pre_weighted_device_pull(monkeypatch, pre_weight, tuning, expected):
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', str(int(tuning.dispatch_mode == 'pull')))
-    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
-    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: 2)
+def test_permutation_fusion_is_opt_in(monkeypatch, options, device_route, ep, expected):
+    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', device_route)
+    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: ep)
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', **options)
     layer = MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision='mxfp8',
                            tuning_options=tuning, numerics_options=MegaMoeNumericsOptions(
-                               apply_probs_before_fc2=pre_weight))
+                               apply_probs_before_fc2=True))
     try:
-        assert layer._resource_group.specification['fuse_token_permute'] is expected
+        spec = layer._resource_group.specification
+        assert (spec['fuse_token_permute'], spec['fuse_token_unpermute']) == expected
+        assert (spec['device_route_capacity_factor'] is not None) == (device_route == '1')
     finally:
         layer.close()
+
+
+@pytest.mark.parametrize('option', ['fuse_token_permute', 'fuse_token_unpermute'])
+@pytest.mark.parametrize('pre_weight, mode, expected', [
+    (False, 'pull', 'FC2 pre-weighting'), (True, 'push', 'Pull dispatch'),
+])
+def test_permutation_fusion_requires_pre_weighted_pull(monkeypatch, option, pre_weight, mode, expected):
+    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '0')
+    tuning = MegaMoeTuningOptions(dispatch_mode=mode, **{option: True})
+    with pytest.raises(ValueError, match=f'{option}=True requires {expected}'):
+        MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision='mxfp8',
+                       tuning_options=tuning, numerics_options=MegaMoeNumericsOptions(
+                           apply_probs_before_fc2=pre_weight))
+
+
+def test_token_permute_requires_explicit_device_routing(monkeypatch):
+    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '0')
+    with pytest.raises(ValueError, match='fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1'):
+        MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision='mxfp8',
+                       tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', fuse_token_permute=True),
+                       numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
 
 
 @pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])

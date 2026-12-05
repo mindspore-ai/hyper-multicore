@@ -104,11 +104,12 @@ class MegaMoeTuningOptions:
         scheduler: Optional per-instance math scheduling and lowering options.
         compute_split: Token rows per compute tile. ``"token_wave"`` accepts 256
             or 512 and selects 256 when omitted. Other policies require None.
-        fuse_token_permute: Use indexed Dispatch for forward X, backward dY and
-            backward X when input recomputation is enabled. Defaults to True for
-            whole-expert Ascend950 MXFP8 device routing with UDMA Pull, 128-row
-            Dispatch and FC2 pre-weighting. Backward follows the actual forward
-            path, including fallback.
+        fuse_token_permute: Opt in to MXFP8 indexed Dispatch for forward X,
+            backward dY and backward X when input recomputation is enabled.
+            Requires FC2 pre-weighting, Pull and device routing
+            (``HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1``).
+        fuse_token_unpermute: Opt in to MXFP8 forward output restoration inside
+            the megakernel. Requires FC2 pre-weighting and Pull.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
@@ -127,4 +128,5 @@ class MegaMoeTuningOptions:
     pair_peer_puts: bool | None = None
     compute_split: int | None = None
     fuse_backward_epilogue: bool = False
-    fuse_token_permute: bool = True
+    fuse_token_permute: bool = False
+    fuse_token_unpermute: bool = False

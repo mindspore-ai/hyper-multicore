@@ -44,6 +44,7 @@ _OPS_NN_PATHS = (
 )
 _PERMUTE_GRAD = "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
 _TOKEN_PERMUTE = "moe/moe_init_routing_v2/op_kernel/arch35"
+_TOKEN_UNPERMUTE = "moe/moe_init_routing_v2_grad/op_kernel/arch35"
 _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel", _PERMUTE_GRAD)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
@@ -177,6 +178,11 @@ def main() -> int:
             (kernel / name).mkdir()
             shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
     if ops_tensor_source is not None:
+        token_permute = transformer_revisions["token_permute"]
+        verify_git_dependency(token_permute, ops_transformer_source, dependency_name="ops_transformer.token_permute")
+        unpermute_copy = work_dir / "adapter-inputs" / "token-unpermute"
+        _export_git_tree(ops_transformer_source, unpermute_copy, token_permute["commit"], (_TOKEN_UNPERMUTE,))
+        shutil.copytree(unpermute_copy / _TOKEN_UNPERMUTE, source_root / "arch35" / "moe_init_routing_v2_grad")
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
@@ -187,6 +193,7 @@ def main() -> int:
         _apply_locked_adapters(mxfp8_copy, nn_mxfp8, architecture="arch35")
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
+            "token_unpermute": token_permute,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))

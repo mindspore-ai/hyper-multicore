@@ -22,7 +22,6 @@ from typing import Any, Callable, Sequence
 
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
 from hyper_multicore.diagnostics.common.session import _get_active_session
-from hyper_multicore.scheduler.config import TaskType
 
 from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
 from .token_wave import token_wave_profile_records
@@ -103,18 +102,21 @@ def token_wave_track(core_type: int, block_id: int) -> tuple[str, int]:
     return f"AIV{block_id % 2}/{block_id // 2}", (1 + block_id % 2) * 32 + block_id // 2
 
 
+_DISPATCH_INDEX_PREFETCH = 0x1000C
+
+
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     """Create the profiler binding for this native graph."""
     floors = None
     if host.wave_descriptor:
         floors = token_wave_profile_records(host.wave_descriptor, spec.local_experts)
-    if spec.fuse_token_permute and host.native_operator == 'HyperMegaMoeMxfp8' and not host.wave_descriptor:
+    if ((spec.fuse_token_permute or spec.fuse_token_unpermute)
+            and host.native_operator == 'HyperMegaMoeMxfp8' and not host.wave_descriptor):
         cfg = host.config
         queues = [range(q.begin, q.end, q.stride) for q in cfg.worker_queues[spec.num_cube_cores:]]
-        # Every GET may contribute one nested record in addition to its ordinary records.
-        index_records = [sum(cfg.all_tasks[cfg.vector_task_indices[i]].task_type == TaskType.TASK_SHMEM_GET_MEM
-                             for i in queue) for queue in queues]
-        vector_records = max((4 * len(queue) + count for queue, count in zip(queues, index_records)), default=0)
+        # Each worker emits at most one prefetch and one Unpermute record.
+        vector_records = max((4 * len(queue) for queue in queues), default=0)
+        vector_records += int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
         floors = {'task': (0, vector_records)}
     return prepare_mega_kernel_diagnostics(
         host.graph, host.config, kernel_name=host.native_operator, parameter_count=RUNTIME_INPUT_COUNT, device=device,
@@ -123,7 +125,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         vector_worker_stride=1,
         profile_record_floors=floors,
         profile_track=token_wave_track if host.wave_descriptor else None,
-        profile_stage_names={0x1000C: 'Dispatch_IndexPrefetch'},
+        profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch', 0x1000D: 'TokenUnpermute'},
+        profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
     )
 
 

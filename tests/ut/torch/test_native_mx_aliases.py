@@ -85,7 +85,7 @@ void Capture(const ByteBuffers& buffers, const at::Tensor&, const at::Tensor&, c
 int main() {
   using Launch = void(at::TensorList, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&);
   auto runtime = at::zeros({64}, at::TensorOptions().dtype(at::kByte));
-  auto launch = at::zeros({656}, runtime.options());
+  auto launch = at::zeros({672}, runtime.options());
   using Version = int64_t();
   TORCH_CHECK(c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mega_moe_mxfp8_abi_version", "")
               .typed<Version>().call() == EXPECTED_MXFP8_ABI_VERSION);
