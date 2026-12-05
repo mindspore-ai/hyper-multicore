@@ -142,7 +142,7 @@ __aicore__ inline int64_t FullSourcePrefix(const MetadataLayout& layout, Metadat
 template <bool Summarize, typename Validation>
 __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, MetadataScratch& scratch,
     GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes, GM_ADDR summary,
-    int32_t begin, int32_t owned, Validation& validation) {
+    int32_t begin, int32_t owned, Validation& validation, GM_ADDR index_ranges) {
     const auto& [p, e, rank, hidden, stride, local, row_stride, header, span,
                  offset_unit_bytes, size_unit_bytes] = layout;
     auto& [counts, out, length, groups] = scratch;
@@ -161,6 +161,7 @@ __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, Metadat
             prefix_words + static_cast<int64_t>(source - begin) * row_stride;
         validation.Source(counts, base);
         int64_t prefix = 0;
+        int32_t index_begin = 0, index_count = 0;
         int32_t minimum = INT32_MAX, maximum = INT32_MIN;
         if (Summarize || source == rank) {
             prefix = FullSourcePrefix<Summarize>(layout, scratch, validation, base, source,
@@ -173,12 +174,14 @@ __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, Metadat
             // Remote sources publish only this rank's expert slice.
             const int32_t first = rank * local;
             prefix = SumCounts(counts, base + header, 1, 0, first, hidden, validation);
+            index_begin = static_cast<int32_t>(prefix);
             for (int32_t j = 0; j < local; ++j) {
                 const int32_t n = counts.GetValue(base + header + first + j);
                 validation.Count(n, hidden);
                 groups.SetValue(j, prefix);
                 prefix += n;
             }
+            index_count = static_cast<int32_t>(prefix - index_begin);
             prefix += SumCounts(counts, base + header, 1, first + local, e, hidden, validation);
         }
         validation.SourceTotal(prefix);
@@ -190,6 +193,12 @@ __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, Metadat
         if (source == rank) {
             StoreUnits(offsets, out, e, hidden, offset_unit_bytes);
             StoreUnits(sizes, length, e, hidden, size_unit_bytes);
+        }
+        if (index_ranges != nullptr) {
+            auto pair = groups.ReinterpretCast<int32_t>();
+            pair.SetValue(0, index_begin);
+            pair.SetValue(1, index_count);
+            Store(index_ranges + source * 2 * sizeof(int32_t), pair, 2);
         }
     }
 }
@@ -271,7 +280,8 @@ template <bool Summarize, typename Validation>
 __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes,
     int32_t p, int32_t e, int32_t rank, int32_t hidden, int32_t stride, int32_t group,
     int32_t programs, int32_t bytes, int32_t row_stride, int32_t header,
-    Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0) {
+    Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0,
+    GM_ADDR index_ranges = nullptr) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
     pipe.InitBuffer(buffer, bytes);
@@ -289,7 +299,8 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     const int32_t begin = (source ? block : block - programs) * group;
     const int32_t owned = p - begin < group ? p - begin : group;
     if (source) {
-        BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation);
+        BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation,
+                                       index_ranges);
     } else {
         BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation);
     }

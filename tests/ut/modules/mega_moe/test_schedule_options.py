@@ -47,6 +47,25 @@ def test_only_implemented_policies_are_available():
         validate_schedule_options(MegaMoeSchedulerOptions(policy='half16'))
 
 
+@pytest.mark.parametrize('pre_weight, tuning, expected', [
+    (True, MegaMoeTuningOptions(dispatch_mode='pull'), True),
+    (False, MegaMoeTuningOptions(dispatch_mode='pull'), False),
+    (True, MegaMoeTuningOptions(dispatch_mode='pull', fuse_token_permute=False), False),
+    (True, MegaMoeTuningOptions(dispatch_mode='push'), False),
+])
+def test_indexed_dispatch_default_is_limited_to_pre_weighted_device_pull(monkeypatch, pre_weight, tuning, expected):
+    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', str(int(tuning.dispatch_mode == 'pull')))
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: 2)
+    layer = MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision='mxfp8',
+                           tuning_options=tuning, numerics_options=MegaMoeNumericsOptions(
+                               apply_probs_before_fc2=pre_weight))
+    try:
+        assert layer._resource_group.specification['fuse_token_permute'] is expected
+    finally:
+        layer.close()
+
+
 @pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])
 def test_token_wave_normalizes_compute_split(split, expected):
     layer = MegaMoeExperts(

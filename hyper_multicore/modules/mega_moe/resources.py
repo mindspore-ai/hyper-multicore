@@ -15,6 +15,7 @@
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from pathlib import Path
 import socket
 from typing import Any
@@ -70,6 +71,15 @@ def require_capability(
     labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
     return all(capabilities), tuple(labels[node] for node in nodes)
 
+
+def _can_reserve_indexed_dispatch() -> bool:
+    """Resolve MTE fallback before computing the symmetric Heap reservation."""
+    config = shmem.debug_state()["config"]
+    if config is not None:
+        return config["data_engine"] == "mte_udma"
+    return os.getenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE") != "mte"
+
+
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
 
@@ -101,7 +111,12 @@ class _MegaMoeExecutionResources:
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
-        reservations = tuple((item, _workspace_layout(item, tensor.dtype)) for item in active_specifications)
+        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
+        allow_indexed_dispatch = not has_indexed_dispatch or _can_reserve_indexed_dispatch()
+        reservations = tuple(
+            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
+            for item in active_specifications
+        )
         self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
         added_specifications = self.heap_manager.reserve(
             reservations,
@@ -125,6 +140,8 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
+                if specification.get("fuse_token_permute") and transport != "udma":
+                    self.spec = replace(self.spec, fuse_token_permute=False)
                 # Resolve automatic defaults from the active runtime before compiling plans.
                 if specification.get("udma_dual_qp", False) is None:
                     enabled = (self.spec.architecture == 3510 and transport == "udma"
@@ -204,6 +221,7 @@ class _MegaMoeExecutionResources:
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
             self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
             self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.device_route_capacity_factor,
+            self.spec.fuse_token_permute, self.spec.recompute.permute,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -239,6 +257,7 @@ class _MegaMoeExecutionResources:
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints",
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
+                  "fuse_token_permute",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")

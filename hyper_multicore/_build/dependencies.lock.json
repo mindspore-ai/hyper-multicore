@@ -168,6 +168,16 @@
             ],
             "upgrade_policy": "a version change must rebase the adapter and pass the full multicore kernel matrix"
           },
+          "token_permute": {
+            "version": "ec5717916",
+            "fetch_ref": "ec57179167dcd47d5d3bc37b41f4dd9123bbedd8",
+            "tag_object": null,
+            "commit": "ec57179167dcd47d5d3bc37b41f4dd9123bbedd8",
+            "tree": "01e1956b487d5529dc2f7915a42fe45b45ccb720",
+            "git_archive_tar_sha256": "640902e1edc2fcc5d3c7a07d2d3f634dca80ebb59e36b0883fceb43016634d83",
+            "resolution": "Ascend950 MoeInitRoutingV2 stable route-index sort",
+            "architectures": ["arch35"]
+          },
           "mhc": {
             "version": "58b4a6bde",
             "fetch_ref": "58b4a6bdeb29feeb0070dd266106bd4e130bb72b",

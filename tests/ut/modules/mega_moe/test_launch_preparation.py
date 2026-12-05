@@ -18,6 +18,7 @@ from dataclasses import replace
 import ctypes
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
@@ -98,3 +99,21 @@ def test_launch_cache_distinguishes_wave_metadata():
     assert wave is not baseline
     record = MxLaunchDescriptor.from_buffer_copy(wave.numpy().tobytes())
     assert (record.version, record.wave_buffer) == (2, 1)
+
+
+def test_indexed_backward_has_its_own_launch_format():
+    """Separate the indexed bindings by direction even when byte sizes match."""
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 41
+    spec = specification()
+    forward = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, indexed_dispatch=True)
+    backward = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                    indexed_dispatch=True, direction='backward')
+    assert backward is not forward
+    assert MxLaunchDescriptor.from_buffer_copy(backward.numpy().tobytes()).version == 11
+    assert MxLaunchDescriptor.from_buffer_copy(forward.numpy().tobytes()).version == 9
+    assert backward is prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                            indexed_dispatch=True, direction='backward')
+    with pytest.raises(ValueError, match='token wave does not support'):
+        prepare_mxfp8_launch(buffers, runtime, events, replace(spec, compute_split=256), indexed_dispatch=True)

@@ -134,6 +134,11 @@ extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_
 extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t);
+#if defined(HMC_UTILITY_ARCH3510)
+extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t);
+#endif
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
 using RouteBuffers = std::tuple<at::Tensor, at::Tensor>;
@@ -201,7 +206,9 @@ PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, 
   return {std::get<0>(buffers), std::get<1>(buffers), summary};
 }
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
-    int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes) {
+    int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
+    const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
+    const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3);
   TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
               tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= g.experts &&
@@ -212,8 +219,37 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
   if (scratch_bytes) {
     scratch = at::empty({scratch_bytes}, payload.options().dtype(at::kByte));
   }
-  auto buffers = BuildRouteMetadata(payload, g, "HmcBoundedRoute",
+  if (ids) {
+    TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
+                "indexed route requires Ascend950");
+    TORCH_CHECK(probabilities && mapping && index_scratch && !scratch_bytes &&
+                workers >= 2 * g.programs && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
+    const int64_t routes = tokens * topk;
+    TORCH_CHECK(routes > 0 && routes <= 32768 &&
+                (ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
+                probabilities->scalar_type() == at::kFloat && mapping->scalar_type() == at::kInt &&
+                index_scratch->scalar_type() == at::kInt && ids->numel() == routes &&
+                probabilities->numel() == routes && mapping->numel() == routes &&
+                index_scratch->numel() >= 8 * ((routes + 7) / 8 * 8) + 2 * g.peers + workers / 2, "invalid indexed route operands");
+    for (const auto* tensor : {&*ids, &*probabilities, &*mapping, &*index_scratch}) {
+      TORCH_CHECK(tensor->device() == payload.device() && tensor->is_contiguous(),
+                  "indexed route operands must be contiguous on the routing device");
+    }
+  }
+  auto buffers = BuildRouteMetadata(payload, g, ids ? "HmcBoundedIndexedRoute" : "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
+    if (ids) {
+#if defined(HMC_UTILITY_ARCH3510)
+      auto address = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+      HmcLaunchBoundedIndexedRoute_arch3510(workers, stream, address(payload), address(offsets), address(sizes),
+          g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
+          capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
+          ids->scalar_type() == at::kLong);
+      return;
+#else
+      TORCH_CHECK(false, "indexed route requires Ascend950");
+#endif
+    }
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),
                                 HMC_UTILITY_ARCH35(HmcLaunchBoundedRoute));
     launch(2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
@@ -286,7 +322,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("route_offsets(Tensor counts, int rank, int ub, int hidden_size=1) -> (Tensor, Tensor)");
   m.def("prepare_route(Tensor payload, int rank, int ub, int hidden_size) -> (Tensor, Tensor, Tensor)");
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
-        "int capacity, int tokens, int topk, int scratch_bytes=0) -> Tensor[]");
+         "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
+        "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0) -> Tensor[]");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
