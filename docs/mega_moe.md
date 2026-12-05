@@ -322,8 +322,13 @@ d_a = BF16(FP32(d_fc2_input) * p)
 通信模式、容量倍数和切分大小通过[公开实验性调优配置](#公开实验性调优配置)设置；省略 `tuning_options`
 或传入默认的 `MegaMoeTuningOptions()` 使用相同的有效配置。
 
-当前执行要求 eager 执行，不支持 NPU graph capture；
-即使 token 数和容量已稳定，检测到当前 stream 正在捕获时仍会抛出 `RuntimeError`。
+BF16 push 在使用 pre-FC2 路由权重、未启用专家放置时，可调用
+`executor.forward_fx(hidden_states, topk_ids, topk_weights, expert_weights=(weight1, weight2))`
+接入 PyTorch FX 联合图。前向算子将激活和路由状态作为 Tensor 输出交给反向算子。
+回放需要原执行器在同一进程中存活，关闭执行器前须完成所有前向和反向。
+
+FX 回放在运行时提交 native kernel。NPU stream graph capture 仍会抛出 `RuntimeError`，
+包括 token 数和容量已稳定的情况。
 
 即使 token 数固定，热点也可能触发 push 接收区扩容。扩容可能集体重启同一 SHMEM root 的 runtime，
 再恢复受管 workspace；外部专家参数不移动。
