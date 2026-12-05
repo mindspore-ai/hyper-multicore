@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <acl/acl.h>
+#include <algorithm>
 #include <cstdint>
 #include <tuple>
 #include <vector>
@@ -146,7 +147,7 @@ struct RouteLayout {
   int64_t peers, experts, local, stride, row_stride, bytes, group, programs, copies;
 };
 RouteLayout CheckRouteLayout(const at::Tensor& input, int64_t rank, int64_t ub,
-                            int64_t hidden_size, int64_t header) {
+                            int64_t hidden_size, int64_t header, bool bounded = false) {
   TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::kInt && input.stride(1) == 1,
               "expected row-contiguous int32 [source,expert] or [source,header+expert]");
   const int64_t p = input.size(0), e = input.size(1) - header;
@@ -158,12 +159,21 @@ RouteLayout CheckRouteLayout(const at::Tensor& input, int64_t rank, int64_t ub,
   TORCH_CHECK(span <= INT32_MAX, "count matrix span exceeds the native bound");
   const auto local = e / p, stride = (e + 31) / 32 * 32;
   auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
-  const auto bytes = (aligned(span) + 3 * stride + 2 * aligned(local)) * 4;
-  TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
-  TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX, "invalid hidden size");
   int64_t group = 1;
   while ((group * local) % 16 != 0) ++group;
-  return {p, e, local, stride, row_stride, bytes, group, (p + group - 1) / group, hidden_size == 1 ? 1 : 2};
+  const int64_t programs = (p + group - 1) / group;
+  int64_t counts_words = aligned(span);
+  if (bounded && programs > 1) {
+    // Source programs load their rows and the global header. Destination
+    // programs load their columns, with each local row aligned by DataCopyPad.
+    const auto source_words = aligned((group - 1) * row_stride + e + header + 8);
+    const auto destination_words = p * aligned(group * local);
+    counts_words = std::max(source_words, std::min(counts_words, destination_words));
+  }
+  const auto bytes = (counts_words + 3 * stride + 2 * aligned(local)) * 4;
+  TORCH_CHECK(ub > 0 && bytes <= ub / 4 * 3 && bytes <= INT32_MAX, "route offset scratch exceeds device UB");
+  TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX, "invalid hidden size");
+  return {p, e, local, stride, row_stride, bytes, group, programs, hidden_size == 1 ? 1 : 2};
 }
 // Shared storage/stream lifetime only. Entry-specific contracts and native
 // arguments remain in RouteOffsets, PrepareRoute and BoundedRoute below.
@@ -209,7 +219,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
     const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers) {
-  const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3);
+  const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3, true);
   TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
               tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= g.experts &&
               tokens <= INT32_MAX / topk, "invalid device route capacity or input bound");
@@ -223,14 +233,14 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
                 "indexed route requires Ascend950");
     TORCH_CHECK(probabilities && mapping && index_scratch && !scratch_bytes &&
-                workers >= 2 * g.programs && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
+                workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
     const int64_t routes = tokens * topk;
-    TORCH_CHECK(routes > 0 && routes <= 32768 &&
-                (ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
+    TORCH_CHECK((ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
                 probabilities->scalar_type() == at::kFloat && mapping->scalar_type() == at::kInt &&
                 index_scratch->scalar_type() == at::kInt && ids->numel() == routes &&
                 probabilities->numel() == routes && mapping->numel() == routes &&
-                index_scratch->numel() >= 8 * ((routes + 7) / 8 * 8) + 2 * g.peers + workers / 2, "invalid indexed route operands");
+                index_scratch->numel() >= 8 * ((routes + 7) / 8 * 8) + 3 * g.peers,
+                "invalid indexed route operands");
     for (const auto* tensor : {&*ids, &*probabilities, &*mapping, &*index_scratch}) {
       TORCH_CHECK(tensor->device() == payload.device() && tensor->is_contiguous(),
                   "indexed route operands must be contiguous on the routing device");

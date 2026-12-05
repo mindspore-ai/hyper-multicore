@@ -118,6 +118,30 @@ def _balanced_ids(tokens, topk, peers, experts, shift=0):
     return ((slots % peers) * local + (slots // peers) % local).int()
 
 
+def _assert_indexed_peer_staging(payload, counts, spec, capacity, ids):
+    """Require one directory offset per peer and non-overlapping receive staging."""
+    from hyper_multicore.modules.mega_moe.workspace import indexed_route_words
+
+    ep, rank, device = spec.ep_size, spec.rank_id, payload.device
+    routes = ids.numel()
+    _, words = indexed_route_words(routes, ep)
+    args = (payload, rank, device_ub_bytes(device.index), spec.hidden_size, capacity,
+            spec.local_num_tokens, spec.top_k, ids.to(device),
+            torch.ones(routes, dtype=torch.float32, device=device),
+            torch.empty(routes, dtype=torch.int32, device=device))
+    scratch = torch.empty(words, dtype=torch.int32, device=device)
+    workers = 2 * spec.num_cube_cores
+    with pytest.raises(RuntimeError, match='invalid indexed route operands'):
+        ops.bounded_indexed_route(*args, scratch[:words - ep + spec.num_cube_cores], workers)
+    ops.bounded_indexed_route(*args, scratch, workers)
+    first = rank * spec.local_experts
+    rows = counts[:, first:first + spec.local_experts].sum(1)
+    rows[rank] = 0  # Local Dispatch reads the original records.
+    aligned_rows = (rows + 3) // 4 * 4
+    expected_offsets = (aligned_rows.cumsum(0) - aligned_rows).int()
+    torch.testing.assert_close(scratch[-ep:].cpu(), expected_offsets, rtol=0, atol=0)
+
+
 def test_bounded_metadata():
     """Exercise actual count tables up to EP64 without needing 64 physical cards."""
     torch.npu.set_device(int(os.environ.get('LOCAL_RANK', 0)))
@@ -149,6 +173,9 @@ def test_bounded_metadata():
                 actual = RouteMetadata(*views[:7], capacity, _elements=(5120, elements))
                 expected = _compute_route_metadata(counts[rank], counts, None, spec, capacity)
                 _assert_metadata_equal(actual, expected, 5120)
+                if ep == 64 and changed and query_npu_arch(device.index) == 3510:
+                    ids = _balanced_ids(tokens, topk, ep, experts, rank * 13).flatten()
+                    _assert_indexed_peer_staging(payload, counts, spec, capacity, ids)
                 checked.append({'ep': ep, 'changed': changed, 'rank': rank, 'capacity': capacity})
     output = Path(os.environ['HP_MEGA_MOE_EVIDENCE_DIR'])
     output.mkdir(parents=True, exist_ok=True)
@@ -396,6 +423,15 @@ def test_repeated_metadata_launches():
 
 def test_mxfp8_selective_recompute():
     """EP2 replay parity with zero scores, cold groups, pending contexts and fresh axes."""
+    _check_mxfp8_replay(fuse_permutations=False)
+
+
+def test_mxfp8_permutation_fusion():
+    """Opt-in Ascend950 EP2 check for both fusions and replay across source growth."""
+    _check_mxfp8_replay(fuse_permutations=True)
+
+
+def _check_mxfp8_replay(*, fuse_permutations):
     from hyper_multicore import MegaMoeNumericsOptions, MegaMoeRecomputeOptions
     from tests.torch._test_mega_moe_pangu_mxfp8_bitwise import _weight_root, _quantize
 
@@ -424,7 +460,8 @@ def test_mxfp8_selective_recompute():
         hidden = torch.randn(tokens, h, dtype=torch.bfloat16, device=device) * 0.1
         ids = _balanced_ids(tokens, topk, world, local * world, rank * 13)
         if cold:
-            ids = (ids // local) * local + ids % topk
+            active_experts = 1 if fuse_permutations else topk
+            ids = (ids // local) * local + ids % active_experts
         counts = torch.bincount(ids.flatten(), minlength=local * world).to(device=device, dtype=torch.int32)
         probs = torch.rand(tokens, topk, device=device)
         probs[::3, 0] = 0
@@ -444,31 +481,40 @@ def test_mxfp8_selective_recompute():
         axes()
         return (output.detach(), *torch.autograd.grad(output, (hidden, probs, *roots, *shared), dy))
 
+    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=True)
+    configurations = (('pull', True),) if fuse_permutations else (
+        ('pull', False), ('pull', True), ('push', False), ('push', True))
     reports = []
     try:
-        for mode in ('pull', 'push'):
-            for weighted in (False, True):
-                options = dict(hidden_size=h, intermediate_size=width, num_experts=local * world, top_k=topk,
-                               precision='mxfp8', ep_group=dist.group.WORLD, shared_intermediate_size=width,
-                               numerics_options=MegaMoeNumericsOptions(
-                                   apply_probs_before_fc2=weighted, partial_weight_grad_dtype='float32'),
-                               tuning_options=MegaMoeTuningOptions(dispatch_mode=mode))
-                baseline = MegaMoeExperts(**options)
-                candidate = MegaMoeExperts(**options, recompute_options=MegaMoeRecomputeOptions(
-                    permute=True, activation=True, shared_full=True))
-                try:
-                    expected = [gradients(invoke(baseline, fixture)) for fixture in fixtures]
-                    pending = [invoke(candidate, fixture) for fixture in fixtures]
-                    for index in (1, 0):
-                        actual = gradients(pending[index])
-                        for found, want in zip(actual, expected[index]):
+        for mode, weighted in configurations:
+            options = dict(hidden_size=h, intermediate_size=width, num_experts=local * world, top_k=topk,
+                           precision='mxfp8', ep_group=dist.group.WORLD, shared_intermediate_size=width,
+                           numerics_options=MegaMoeNumericsOptions(
+                               apply_probs_before_fc2=weighted, partial_weight_grad_dtype='float32'))
+            transport = (dict(dispatch_mode=mode, dispatch_split=256) if fuse_permutations
+                         else dict(dispatch_mode=mode))
+            baseline = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**transport),
+                                      recompute_options=recompute if fuse_permutations else None)
+            candidate = MegaMoeExperts(**options, recompute_options=recompute, tuning_options=MegaMoeTuningOptions(
+                **transport, fuse_token_permute=fuse_permutations, fuse_token_unpermute=fuse_permutations))
+            try:
+                expected = [gradients(invoke(baseline, fixture)) for fixture in fixtures]
+                pending = [invoke(candidate, fixture) for fixture in fixtures]
+                for index in (1, 0):
+                    actual = gradients(pending[index])
+                    for found, want in zip(actual, expected[index], strict=True):
+                        if fuse_permutations:
+                            assert torch.equal(found.contiguous().view(torch.uint8),
+                                               want.contiguous().view(torch.uint8))
+                        else:
                             torch.testing.assert_close(found, want, rtol=3e-5, atol=1e-5)
                             if found.numel():
                                 assert bool(found.isfinite().all().item())
-                    reports.append({'mode': mode, 'before_fc2': weighted, 'pending_replay': True, 'passed': True})
-                finally:
-                    candidate.close()
-                    baseline.close()
-        write_evidence({'rank': rank, 'mxfp8_selective_recompute': reports})
+                reports.append({'mode': mode, 'before_fc2': weighted, 'pending_replay': True, 'passed': True})
+            finally:
+                candidate.close()
+                baseline.close()
+        key = 'mxfp8_permutation_fusion' if fuse_permutations else 'mxfp8_selective_recompute'
+        write_evidence({'rank': rank, key: reports})
     finally:
         dist.destroy_process_group()

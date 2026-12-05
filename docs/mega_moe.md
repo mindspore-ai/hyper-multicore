@@ -408,7 +408,8 @@ export HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1
 
 各 EP rank 须使用相同的设置，并在同一次调用中提供相同数量的输入 token。
 接收空间按每 rank 的平均路由行数 `输入 token 数 × top_k` 向上对齐到 128 行分配，
-最少 128 行。每个 rank 的实际接收量均须放入该空间。固定路由也需要满足这个条件。
+最少 128 行。每个 rank 的实际接收量均须放入该空间，并受原生 INT32 元素偏移范围约束。
+固定路由也需要满足这些条件。
 
 该选项适用于 BF16 和 MXFP8 的 Pull 分发。Push 和 HotReplica 会在构造时被拒绝。
 输入长度不一致、计数非法或接收量超出可用空间时，设备执行会报错并终止作业。
@@ -477,7 +478,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `udma_dual_qp` | `None`（自动） | `ascend950` 且运行时为 UDMA、QP 数至少为 2 时开启；显式 `False` 关闭，显式 `True` 要求满足上述条件。MXFP8 双 QP 从原生适配器 ABI 7 开始支持。 |
 | `pair_peer_puts` | `None`（跟随双 QP） | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；可显式关闭，开启要求双 QP 生效。 |
 | `compute_split` | `None` | `token_wave` 中的计算 Tile 行数。省略时用 256，显式值接受 256 或 512。其他调度要求 `None`。 |
-| `fuse_token_permute` | `True` | 统一控制前向输入和反向输出梯度的索引 Dispatch。开启输入重算时，反向输入恢复也复用同一份索引。实际生效条件见下文。 |
+| `fuse_token_permute` | `False` | 显式开启 MXFP8 前向输入和反向输出梯度的索引 Dispatch。启用输入重算时，反向输入恢复也复用同一份索引。 |
+| `fuse_token_unpermute` | `False` | 显式开启 MXFP8 前向输出在 MegaMoE kernel 内的 token 顺序还原。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -509,27 +511,41 @@ experts = MegaMoeExperts(
 
 ### 正反向 Permute 与索引 Dispatch
 
-`fuse_token_permute` 默认在 `ascend950` MXFP8 上启用，要求分布式设备路由、整专家执行、UDMA Pull、
-FC2 前加权、128 行 Dispatch 和 `hidden_size <= 32768`。每 rank 输入须按 128 行对齐，且 Top-K 展开后
-最多 32,768 条路由，配置的 AIV 数须能覆盖 MetaData 的对齐分组。冷启动、源缓冲区扩容、FC2 后加权、
-Push、Token Wave 以及其他不满足条件的组合沿用外部 Permute。
+两个融合开关默认关闭，可在 `ascend950` 的 MXFP8 UDMA 路径上独立开启。两者都要求 FC2 前加权和 `dispatch_mode="pull"`。
+`fuse_token_permute=True` 还要求启动前设置 `HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1`。缺少所需配置时构造会报错。
+若实际后端或 SHMEM 引擎不支持已开启的融合，资源绑定会报错。
+索引记录随路由容量分配。MetaData 将逻辑分组分配给已有 AIV，较大的路由表在核内分轮排序。
+Dispatch 沿用配置的通信分片。索引 Dispatch 在 task 内按每批最多 128 条路由搬运，以满足 UDMA gather 的入口上限。
+该 task 的所有批次完成后才触发一次完成事件。实际 token 数可以小于对齐的计算计划，
+冷启动和扩容调用同样使用索引 Dispatch。设备路由要求 EP 组内同长，实际接收量须落在预留容量内。
+元数据暂存须适配设备 UB，原生元素偏移须处于 INT32 范围。
 
 需要反向且本轮前向使用索引 Dispatch 时，前向为每条接收行保存源端 token 行号（`int32`）和路由概率（FP32）。
 反向按行号拉取输出梯度 `dY`，并在接收端恢复对应的路由概率。配置 `MegaMoeRecomputeOptions(permute=True)` 时，恢复原始输入 `X`
 也使用同一份行号表。关闭输入重算时，反向使用前向保存的量化 `X`，`dY` 仍走索引 Dispatch。
 前向走外部 Permute 时，反向 `dY` 和启用的 `X` 重算也沿用普通路径。
 
-反向在同一对称源缓冲区的前 `T` 行暂存 `dY`，需要恢复 `X` 时使用接下来的 `T` 行，`T` 是本轮每 rank
-的 token 数。输入重算开关只改变 `X` 的使用方式，两个配置采用相同的源区容量。Top-K ≥ 2 复用已有
-`workspace token 容量 × top_k` 行。Top-1 的索引源区额外确保能容纳 `2 × min(workspace token 容量, 32768)` 行。
+反向在同一对称源缓冲区的首段暂存 `dY`，需要重算时在次段暂存 `X`。段间距为本轮对齐后的计划行数，
+每段只复制实际 token。输入重算开关只改变 `X` 的使用方式，两个配置采用相同的源区容量。
+Top-K ≥ 2 复用已有的 `workspace token 容量 × top_k` 行。Top-1 预留 `2 × workspace token 容量` 行。
 同一个执行资源组共用源区，每次待反向调用独立保留行号和概率。见[资源共享与关闭](#资源共享与关闭)。
-显式设置 SHMEM Heap 上限时，预算须覆盖索引记录和 Top-1 源区预留。保留原有预算可配置
-`MegaMoeTuningOptions(fuse_token_permute=False)`，使前向和反向均使用普通重排。
+显式设置 SHMEM Heap 上限时，预算须覆盖索引记录和 Top-1 源区预留。默认使用普通重排。
 
-启用索引 Dispatch 时，设备 MetaData 生成专家内稳定行序、逆映射和索引暂存布局。每个 AIV 在首次
-处理一个远端 peer 时读取该 peer 的整段索引和路由权重。连续处理同一 peer 的分片时复用这段索引。
-多个 peer 共用一个 AIV 且交错执行时，切换 peer 会重新预取。各 Dispatch 分片沿用原有完成事件。
-Profiler 中的 `Dispatch_IndexPrefetch` 是触发预取的 Dispatch 的子区间，时长已计入父任务。
+启用索引 Dispatch 时，设备 MetaData 生成专家内稳定行序、逆映射和按 peer 划分的索引暂存布局。
+每个 AIV1 在首个有效远端 Dispatch 前预取自己负责的全部非空 peer 的索引和路由权重，本轮前向继续复用。
+同一批的索引 GET 先提交再逐 peer 等待，完成后按原队列执行 Dispatch，各分片沿用原有完成事件。
+Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPrefetch`，沿用触发该预取的 Dispatch 任务 ID。
+`Dispatch_IndexPrefetch` 的耗时包含索引 GET 和之前的准备，准备耗时可在 `prefix_duration_us` 字段中查看。
+
+### 前向 Unpermute
+
+可用 `MegaMoeTuningOptions(dispatch_mode="pull", fuse_token_unpermute=True)` 启用前向还原。
+它可使用普通路由或设备路由生成的逆映射，`top_k` 取值范围为 `1..512`。
+写回本 rank 的 Combine 分片全部就绪后，AIV 在同一个 kernel 内运行 Ascend950 上
+`aclnnMoeTokenPermuteGrad` 选用的 `MoeInitRoutingV2Grad` 完整计算阶段，
+沿用其 tiling 选择、Top-K 累加顺序和 BF16 舍入。该阶段省去一次独立下发，且不占用任务队列。
+MegaMoE profiler 将该阶段显示为 `TokenUnpermute`，CANN profiler 将耗时计入
+`HyperMegaMoeMxfp8`。反向输入梯度的还原仍由 `fuse_backward_epilogue` 控制。
 
 ### UDMA 双 QP 与成对 PUT
 
@@ -553,6 +569,7 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 
 双 QP 路径在前向、重计算和反向中对远端 token GET/PUT 使用 QP0、QP1，按约 3:1 分配字节，
 分界向上对齐到 512 字节并截断到实际长度；短消息可能只使用 QP0。
+索引 Dispatch 将这一分界对齐到最近的连续地址段边界。整个批次只有一个连续段时，直接用 QP0 读取。
 成对 PUT 只合并同一个 FIFO owner 中、就绪条件相同且 tile 相同的两个不同 peer，
 两份数据全部完成后，各原始任务仍在自己的位置发布原来的完成计数，包括空片和尾片。
 它不会改变专家路由、计算任务或依赖阈值，也不会将多个 peer 交给不同 worker 共同操作。
@@ -815,7 +832,7 @@ recompute = MegaMoeRecomputeOptions(
 这些选项只用于 MXFP8；共享选项要求开启融合共享专家。整模块 checkpoint 仍由外层框架负责，
 不应为了打开选择性重算而同时重复开启相同范围的整模块重算。
 
-MXFP8 使用 native ABI 15 和量化描述版本 3，须配套构建 native payload。
+MXFP8 使用 native ABI 18 和量化描述版本 3，须配套构建 native payload。
 
 恢复 FC1 输入、路由和共享专家激活时，量化 task 只输出列轴数据与 scale，不分配或写回无消费者的行轴 HBM 缓冲。
 这保留 CANN 原有列轴数值及 UB 队列处理，尚未省去内部行轴量化计算。共享整 MLP 的 FC1 重放仍需行轴输入。

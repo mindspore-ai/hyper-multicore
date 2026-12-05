@@ -65,6 +65,7 @@ class MXFP8Runtime:
     shared_scratch_bytes: int = 0
     shared_rows: int | None = None
     wave_descriptor: bytes = b""
+    combine_event: int = 0
 
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
@@ -384,10 +385,20 @@ def build_mxfp8_runtime(
                                  template_stages=cfg.schedule_info.pop('stages'))
     if epilogue:
         describe_epilogue(graph, epilogue_ops)
+    if forward and spec.fuse_token_unpermute:
+        # Native Unpermute reads the completed Combine output after the worker queues drain.
+        mapping = TensorSpec('token_restore_indices', [spec.routed_slots], buffer_count, dtype_size=4)
+        output = TensorSpec('token_output', [spec.local_num_tokens, h], buffer_count + 1, dtype_size=2)
+        graph.add_op(OperatorNode(
+            'token_unpermute', OpType.REDUCE, [specs[12], mapping], [output], [12, buffer_count, buffer_count + 1],
+            1, SplitSpec(None, lambda _: 0), -1, None,
+        ))
+        graph.add_edge('combine', 'token_unpermute')
+        buffer_count += 2
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     qp_count = 2 if spec.udma_dual_qp else 1
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
                         serialize_mx_quant_descriptors(quants), buffer_count,
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
-                        wave_descriptor=wave_descriptor)
+                        wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0)

@@ -26,7 +26,7 @@ from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, build_graph
 from hyper_multicore.diagnostics.common.runtime import PreparedDiagnosticRuntime
 from hyper_multicore.diagnostics.profiler.cycle_trace import (
     GRAPH_STAGE_DESC_BASE, MAX_PROFILE_BUFFER_BYTES, _PreparedProfileRuntime,
-    _calculate_profile_layout, _configure_trace_metadata, _resolve_cycle_frequency_mhz,
+    _calculate_profile_layout, _configure_trace_metadata, _resolve_cycle_frequency_mhz, _separate_task_spans,
 )
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, SplitSpec
@@ -69,6 +69,30 @@ def _graph():
 
 class TestDiagnosticMetadata(unittest.TestCase):
     """Distinguish Host identity from profiling-specific serialized IDs."""
+
+    def test_separate_spans_account_for_each_cycle_once(self):
+        """Split only the matching task on the same worker and invocation."""
+        def span(desc_id, start, end, *, worker=2001, invocation=0):
+            return {"ph": "X", "pid": 0, "tid": worker, "ts": start / 1000, "dur": (end - start) / 1000,
+                    "args": {"desc_id": desc_id, "task_id": 7, "invocation_id": invocation,
+                             "start_cycle": start, "end_cycle": end}}
+
+        prefetch_desc = 0x1000C
+        dispatch = span(GRAPH_STAGE_DESC_BASE, 10000, 50000)
+        prefetch = span(prefetch_desc, 12000, 23000)
+        wait = span(0x10000, 7000, 10000)
+        other_worker = span(GRAPH_STAGE_DESC_BASE, 10000, 50000, worker=2003)
+        other_call = span(GRAPH_STAGE_DESC_BASE, 10000, 50000, invocation=1)
+        raw_events = [wait, dispatch, other_worker, other_call, prefetch]
+        events = _separate_task_spans(raw_events, frozenset({prefetch_desc}), 1000)
+
+        prefixed = span(prefetch_desc, 10000, 23000)
+        prefixed["args"]["prefix_duration_us"] = 2.0
+        after = span(GRAPH_STAGE_DESC_BASE, 23000, 50000)
+        self.assertEqual(events, [wait, after, other_worker, other_call, prefixed])
+        self.assertEqual(prefixed["dur"] + after["dur"], dispatch["dur"])
+        self.assertEqual(prefetch["args"]["start_cycle"], 12000)
+        self.assertEqual(dispatch["args"]["end_cycle"], 50000)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

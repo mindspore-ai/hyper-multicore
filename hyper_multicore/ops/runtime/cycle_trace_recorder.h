@@ -22,6 +22,7 @@
 using namespace AscendC;  // NOLINT(build/namespaces)
 
 namespace MulticoreRuntime {
+constexpr uint32_t PROFILE_TASK_INVALID_ID = 0xFFFFFFFF;
 
 constexpr uint32_t CYCLE_TRACE_RESERVED_WORDS = 9;
 constexpr uint32_t CYCLE_TRACE_WAVE_SUBMIT = 0x10020;

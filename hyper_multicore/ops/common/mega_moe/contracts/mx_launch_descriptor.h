@@ -14,14 +14,16 @@ constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
 constexpr uint32_t MX_INPUT_REPLAY_GET = 1;
 constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
 constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;
+constexpr uint32_t MX_FORWARD_COMBINE_OUTPUT = 12;
 constexpr uint32_t MX_BUFFER_LIMIT = 72;
 struct MxLaunchDescriptor {
   int64_t rank, ep, experts, hidden, local_tokens, cube_count;
   uint64_t runtime_bytes, event_bytes;
   uint32_t magic, version, buffer_count, wave_buffer;
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
+  uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes;
 };
-static_assert(sizeof(MxLaunchDescriptor) == 656, "MX launch descriptor size mismatch");
+static_assert(sizeof(MxLaunchDescriptor) == 672, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 #ifdef __NPU_ARCH__
 __aicore__ inline

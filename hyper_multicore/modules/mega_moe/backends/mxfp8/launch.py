@@ -20,12 +20,13 @@ from functools import lru_cache
 
 import torch
 
+from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 15
+_MXFP8_ABI_VERSION = 18
 
 
 @lru_cache(maxsize=1)
@@ -56,14 +57,15 @@ def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tenso
 def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          events: torch.Tensor, spec: MegaMoeSpec, *,
                          cache: OrderedDict | None = None, direction: str = 'forward',
-                         indexed_dispatch: bool = False) -> torch.Tensor:
+                         indexed_dispatch: bool = False, unpermute_event: int = 0) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
     geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
                 spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
                 len(buffers) - 2 if spec.compute_split is not None else 0)
-    key = (runtime.device, sizes, geometry, direction, indexed_dispatch)
+    unpermute_top_k = spec.top_k if unpermute_event else 0
+    key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event, unpermute_top_k)
     cached = None if cache is None else cache.get(key)
     stream = torch.npu.current_stream(runtime.device) if runtime.device.type == 'npu' else None
     if cached is not None:
@@ -77,7 +79,9 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     metadata = serialize_mx_launch_metadata(
         sizes, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
-        wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch)
+        wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch,
+        unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,
+        unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0)
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
     if cache is not None:
         ready = None
