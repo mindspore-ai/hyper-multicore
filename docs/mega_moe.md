@@ -322,9 +322,6 @@ d_a = BF16(FP32(d_fc2_input) * p)
 通信模式、容量倍数和切分大小通过[公开实验性调优配置](#公开实验性调优配置)设置；省略 `tuning_options`
 或传入默认的 `MegaMoeTuningOptions()` 使用相同的有效配置。
 
-当前执行要求 eager 执行，不支持 NPU graph capture；
-即使 token 数和容量已稳定，检测到当前 stream 正在捕获时仍会抛出 `RuntimeError`。
-
 即使 token 数固定，热点也可能触发 push 接收区扩容。扩容可能集体重启同一 SHMEM root 的 runtime，
 再恢复受管 workspace；外部专家参数不移动。
 `HYPER_MULTICORE_SHMEM_HEAP_SIZE` 可设置固定字节预算；预算不足或不能安全重启时明确失败。
@@ -469,3 +466,21 @@ tuning = MegaMoeTuningOptions(
 `MegaMoeExperts` 不创建或转换专家参数。已有模型应在参数持有模块的 forward 内传入当前本地专家权重；
 若 gate/up 分开保存，模型侧需按正确顺序合并或调整参数布局，并处理对应的 checkpoint 与优化器状态。
 应在模块替换后创建优化器；完整接入及 checkpoint 处理见[模型接入指南](../examples/README.md)。
+
+### 接入 PyTorch FX 联合图
+
+使用捕获 PyTorch FX 前反向联合图的训练框架时，由模型的专家模块或框架适配层在前向中显式调用 `experts.forward_fx(...)`。训练脚本照常调用外层模型或启动训练。下面是路由专家模块中的调用示例。
+
+```python
+# 在路由专家模块的 forward 中，self.experts 是预先创建的 MegaMoeExperts。
+return self.experts.forward_fx(
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    expert_weights=(self.gate_up_weight, self.down_weight),
+)
+```
+
+当前仅支持 BF16。创建执行器时选择 BF16 push，设置 `MegaMoeNumericsOptions(apply_probs_before_fc2=True)`，
+并关闭专家放置。每次调用传入当前 EP rank 的本地权重，布局沿用[输入与权重](#输入与权重)的约定。
+前向算子将激活和路由状态交给图中的反向算子，调用方仍只接收模型输出。同一执行器必须在捕获和回放期间保持存活，关闭前须完成所有前向和反向。FX 回放在运行时提交 native kernel。

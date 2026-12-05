@@ -20,11 +20,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
@@ -631,6 +634,62 @@ def _supplied_count_cache_ownership(mega: MegaMoeExperts, weights: tuple, rank: 
     mega.zero_grad(set_to_none=True)
     invocation = _forward(mega, current, rank, device, supplied_counts=replacement)
     _check_gradients(mega, invocation, _rounded_oracle(weights, current), lengths, rank)
+
+
+def _joint_expert_gradients(
+    execute: Callable[..., torch.Tensor], hidden: torch.Tensor, ids: torch.Tensor,
+    probs: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, upstream: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Return the expert output and gradients to capture them in a joint graph."""
+    output = execute(hidden, ids, probs, expert_weights=(w1, w2))
+    return (output, *torch.autograd.grad(output, (hidden, probs, w1, w2), upstream))
+
+
+def test_mega_moe_fx_training() -> None:
+    """Replay one native joint graph for balanced and concentrated routes on both ranks."""
+    torch.set_num_threads(2)
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    torch.npu.set_device(device)
+    dist.init_process_group("hccl")
+    try:
+        rank, world = dist.get_rank(), dist.get_world_size()
+        local_experts, top_k = 4, 2
+        experts = world * local_experts
+        states, indices, probabilities, upstreams = _inputs([128] * world, experts, top_k)
+        weight_slice = slice(rank * local_experts, (rank + 1) * local_experts)
+        w1, w2 = (tensor[weight_slice].to(device).requires_grad_() for tensor in _weights(experts))
+        hidden = states[rank].to(device).requires_grad_()
+        probs = probabilities[rank].to(device).requires_grad_()
+        ids, upstream = indices[rank].to(device), upstreams[rank].to(device)
+        executor = MegaMoeExperts(
+            hidden_size=_HIDDEN, intermediate_size=_INTERMEDIATE,
+            num_experts=experts, top_k=top_k, ep_group=dist.group.WORLD,
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push"),
+        )
+        try:
+            trace = make_fx(partial(_joint_expert_gradients, executor.forward_fx), tracing_mode="symbolic")
+            graph = trace(hidden, ids, probs, w1, w2, upstream)
+            targets = {node.target for node in graph.graph.nodes if node.op == "call_function"}
+            assert torch.ops.hyper_multicore.mega_moe_bf16_forward.default in targets
+            assert torch.ops.hyper_multicore.mega_moe_bf16_backward.default in targets
+            names = ("output", "dx", "dscore", "dw1", "dw2")
+            cases = []
+            for route, routes in (("balanced", ids), ("concentrated", ids.remainder(top_k))):
+                inputs = (hidden, routes, probs, w1, w2, upstream)
+                expected = _joint_expert_gradients(executor, *inputs)
+                actual = graph(*inputs)
+                for name, got, want in zip(names, actual, expected, strict=True):
+                    torch.testing.assert_close(
+                        got, want, rtol=0, atol=0,
+                        msg=lambda detail, route=route, name=name: f"{route} {name}: {detail}",
+                    )
+                cases.append({"route": route, "exact": list(names)})
+            write_evidence({"status": "passed", "cases": cases})
+        finally:
+            executor.close()
+    finally:
+        dist.destroy_process_group()
 
 
 def test_probability_positions() -> None:

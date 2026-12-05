@@ -130,6 +130,15 @@ def test_mega_moe_level0_precision(monkeypatch) -> None:
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="allcards", essential_mark="essential")
+def test_mega_moe_fx_training(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Replay a BF16 joint FX graph and compare forward and gradients with eager."""
+    monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
+    _run_acceptance_worker(monkeypatch, tmp_path, "test_mega_moe_fx_training", 2,
+                           "_test_mega_moe_dynamic_tokens.py")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
+          card_mark="allcards", essential_mark="essential")
 def test_mega_moe_auto_weight_layout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Validate external EIO/EOI weights, resource reuse and rank-wide rejection."""
     _run_acceptance_worker(monkeypatch, tmp_path, "test_mega_moe_auto_weight_layout", 2,
