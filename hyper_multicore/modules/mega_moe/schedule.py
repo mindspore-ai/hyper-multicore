@@ -218,18 +218,38 @@ def describe_schedule_policy(name):
 
 
 def _shared_cube_producers(cfg, shared_candidates, output_event):
-    """Find eligible Cube tasks feeding AIV0 work that can overlap weight gradients."""
-    ready_events = {
-        cfg.all_tasks[tid].dependent_event for tid in shared_candidates
-        if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_VECTOR
-    }
-    ready_events.add(output_event)
-    ready_events.discard(EVENT_INVALID_ID)
-    return {
-        tid for tid in shared_candidates
-        if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
-        and cfg.all_tasks[tid].trigger_event in ready_events
-    }
+    """Keep eligible shared producers of Vector work reachable before routed dW drains."""
+    def dependencies(task):
+        event = task.dependent_event
+        if event == EVENT_INVALID_ID:
+            return ()
+        if event & EVENT_PAIR_FLAG:
+            pair = cfg.all_events[event & ~EVENT_PAIR_FLAG]
+            return pair.first_event, pair.second_event
+        return (event,)
+
+    producers = {}
+    for tid in shared_candidates:
+        event = cfg.all_tasks[tid].trigger_event
+        if event != EVENT_INVALID_ID:
+            producers.setdefault(event, []).append(tid)
+    pending = [event for tid in shared_candidates
+               if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_VECTOR
+               for event in dependencies(cfg.all_tasks[tid])]
+    if output_event != EVENT_INVALID_ID:
+        pending.append(output_event)
+    visited, cubes = set(), set()
+    while pending:
+        event = pending.pop()
+        if event in visited:
+            continue
+        visited.add(event)
+        for tid in producers.get(event, ()):
+            task = cfg.all_tasks[tid]
+            if task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE:
+                cubes.add(tid)
+            pending.extend(dependencies(task))
+    return cubes
 
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
@@ -260,7 +280,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
         queue = cubes[lane] if on_cube else vectors[2 * lane]
         queue.append(task_id)
     if producers:
-        # Let AIV0 start while Cube can still run routed weight gradients.
+        # Unlock shared Vector work and dX restore while routed dW can still run.
         for queue in cubes:
             queue.sort(key=lambda tid: tid not in producers)
     for task_id in vector_epilogue:
