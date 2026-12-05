@@ -137,9 +137,13 @@ def _workspace_layout(
     dtype: torch.dtype,
     capacity: int | None = None,
     token_capacity: int | None = None,
+    *,
+    allow_indexed_dispatch: bool = True,
 ) -> _WorkspaceLayout:
     """Describe one MegaMoe symmetric workspace reservation."""
     physical = dict(specification)
+    if not allow_indexed_dispatch:
+        physical["fuse_token_permute"] = False
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:
@@ -439,11 +443,13 @@ class _HeapManager:
         self, entry: _HeapEntry, received: int, tokens: int | None, *, minimum: tuple[int, int | None],
     ) -> tuple[_WorkspaceLayout, list[_WorkspaceLayout]]:
         """Try exact route capacity if geometric headroom exceeds the configured heap."""
-        layout = _workspace_layout(entry.specification, self.dtype, received, tokens)
+        indexed = bool(entry.bound_spec and entry.bound_spec.fuse_token_permute)
+        layout = _workspace_layout(entry.specification, self.dtype, received, tokens,
+                                   allow_indexed_dispatch=indexed)
         layouts = [layout if item is entry else item.layout for item in self.entries]
         if (self.heap_limit is not None and (received, tokens) != minimum
                 and self._required_bytes(layouts) > self.heap_limit):
-            layout = _workspace_layout(entry.specification, self.dtype, *minimum)
+            layout = _workspace_layout(entry.specification, self.dtype, *minimum, allow_indexed_dispatch=indexed)
             layouts = [layout if item is entry else item.layout for item in self.entries]
         return layout, layouts
 

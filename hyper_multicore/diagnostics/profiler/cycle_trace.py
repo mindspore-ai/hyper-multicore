@@ -369,9 +369,10 @@ def _resolve_stage_names(stage_names: Mapping[int, str] | None) -> dict[int, str
     return resolved_stage_names
 
 
-def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any) -> _ProfileMetadata:
+def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any,
+                              stage_names: Mapping[int, str] | None = None) -> _ProfileMetadata:
     """Encode trace-specific descriptor IDs in an independent profiling configuration."""
-    stages = dict(DEFAULT_STAGE_NAMES)
+    stages = _resolve_stage_names(stage_names)
     stages.update({GRAPH_STAGE_DESC_BASE + key: name for key, name in metadata.stage_names.items()})
     task_names = dict(metadata.task_stage_names)
     for task_id in set(range(int(runtime_config.task_num))) | _scheduled_task_ids(runtime_config):
@@ -398,7 +399,7 @@ class _PreparedProfileRuntime:
     def __init__(self, runtime: PreparedDiagnosticRuntime, *, granularity: str = "task") -> None:
         """Build only profiling-owned metadata, layout and Device configuration."""
         profile_runtime_config = runtime.copy_diagnostic_runtime_config()
-        self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata)
+        self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata, runtime.spec.profile_stage_names)
         self._metadata = _ProfileMetadata(
             self._metadata.kernel_name, self._metadata.owner_label,
             self._metadata.stage_names | dict(runtime.spec.profile_extra_stages or {}),

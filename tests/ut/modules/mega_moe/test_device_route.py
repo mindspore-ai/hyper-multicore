@@ -99,31 +99,45 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
         route.prepare_topk_route(tensor, object(), object(), spec, None, workspace, select_placement=placement)
 
 
+@pytest.mark.parametrize('ep,experts,cubes,fits', [(8, 64, 4, True), (8, 64, 2, False), (40, 640, 32, False)])
+def test_indexed_route_requires_enough_metadata_workers(ep, experts, cubes, fits):
+    """Keep the external Permute path for geometries that exceed the indexed launch grid."""
+    spec = replace(specification(), ep_size=ep, num_experts=experts, num_cube_cores=cubes)
+    assert route._indexed_metadata_fits(spec) is fits
+
+
 @pytest.mark.parametrize('fail,growth,feature', [
     (False, False, None), (False, True, None), (True, False, None), (True, True, None),
     (False, False, 'wave'), (False, True, 'wave'),
     (False, False, 'shared'), (False, True, 'shared'), (True, False, 'shared'), (False, False, 'invalid_shared'),
+    (False, True, 'top1_reserved'),
 ])
 def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth, feature):
     """Overlap steady permutation with count exchange and order scratch with metadata."""
     wave = feature == 'wave'
     invalid_shared = feature == 'invalid_shared'
     shared = feature in ('shared', 'invalid_shared')
+    top1_reserved = feature == 'top1_reserved'
     spec = replace(specification(), device_route_capacity_factor=1.0,
                    shared_intermediate_size=64 if shared else None)
+    if top1_reserved:
+        spec = replace(spec, top_k=1, fuse_token_permute=True)
+    tokens, plan_tokens = (256, 256) if top1_reserved else (3, 128)
     events = []
     work = Mock()
     work.wait.side_effect = lambda: events.append('gather_wait')
     caller = SimpleNamespace(wait_stream=lambda stream: events.append('join'))
     side = SimpleNamespace(wait_stream=lambda stream: None,
                            synchronize=lambda: events.append('validate'))
-    source = None if growth else SimpleNamespace(shape=(256, 4))
-    workspace = SimpleNamespace(route_preparation_stream=side, source_buffer=source)
-    tensor = SimpleNamespace(shape=(3, 4), device=SimpleNamespace(type='npu', index=0),
+    source = SimpleNamespace(shape=(256, 4)) if top1_reserved or not growth else None
+    workspace = SimpleNamespace(route_preparation_stream=side, source_buffer=source,
+                                routed_slots=128 if top1_reserved else 256)
+    tensor = SimpleNamespace(shape=(tokens, 4), device=SimpleNamespace(type='npu', index=0),
+                             numel=lambda: tokens,
                              record_stream=lambda stream: None)
     counts = torch.tensor([2, 1, 2, 1], dtype=torch.int32)
     packed = packed_metadata(torch.stack((counts, counts)), spec)
-    metadata = _unpack_route_offsets(*packed, spec, 128)
+    metadata = _unpack_route_offsets(*packed, spec, plan_tokens)
     fields = ('dispatch_src_off', 'dispatch_target_off', 'dispatch_size', 'combine_src_off',
               'combine_target_off', 'combine_size', 'group_list')
     views = [getattr(metadata.for_kernel(unit), name) for unit in (1, spec.hidden_size) for name in fields]
@@ -141,7 +155,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
 
     prepare_local = Mock(side_effect=_prepare_local) if wave or shared_buffers is not None else None
     def _prepare(*args):
-        assert args == (128, 128, tensor)
+        assert args == (plan_tokens, plan_tokens, tensor)
         events.append('prepare')
         return prepared
     def _permute(*_):
@@ -186,7 +200,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
             assert result.forward_preparation is prepared
             assert result.launch_scratch is launch_scratch
             assert result.local_preparation is shared_buffers
-            assert result.metadata.expert_capacity == 128
+            assert result.metadata.expert_capacity == plan_tokens
             torch.testing.assert_close(result.metadata.group_list, torch.tensor([4, 6]))
             if wave:
                 prepare_local.assert_called_once_with(128)

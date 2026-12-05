@@ -218,6 +218,8 @@ class MegaMoeExperts(MulticoreModule):
             precision, activation, numerics_options, tuning_options,
         )
         compute_split = resolve_compute_split(tuning, scheduler, precision)
+        if not isinstance(tuning.fuse_token_permute, bool):
+            raise TypeError("fuse_token_permute must be a boolean")
         if tuning.fuse_backward_epilogue and (precision != "mxfp8" or compute_split is not None):
             raise ValueError("Fused backward epilogue requires non-wave MXFP8")
         if compute_split is not None and shared_intermediate_size is not None:
@@ -249,9 +251,16 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError('Selective MegaMoE recomputation requires MXFP8')
         if recompute.shared_activation and shared_intermediate_size is None:
             raise ValueError('Shared activation recomputation requires a fused shared expert')
+        ep_size = _resolve_ep_size(ep_group)
+        device_route = _device_route_capacity_factor()
+        transport = requested_transport()
+        indexed_dispatch = (tuning.fuse_token_permute and precision == "mxfp8"
+                            and numerics.apply_probs_before_fc2 and ep_size > 1 and device_route is not None
+                            and tuning.dispatch_mode == "pull" and transport != "mte" and compute_split is None
+                            and tuning.dispatch_split == 128 and hidden_size <= 32768)
         specification = {
             'recompute': recompute,
-            "device_route_capacity_factor": _device_route_capacity_factor(),
+            "device_route_capacity_factor": device_route,
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
@@ -272,9 +281,10 @@ class MegaMoeExperts(MulticoreModule):
             "combine_split": tuning.combine_split,
             "compute_split": compute_split,
             "fuse_backward_epilogue": tuning.fuse_backward_epilogue,
+            "fuse_token_permute": indexed_dispatch,
             "precision": precision,
             **placement_options,
-            "transport_engine": requested_transport(),
+            "transport_engine": transport,
             "udma_dual_qp": tuning.udma_dual_qp,
             "pair_peer_puts": tuning.pair_peer_puts,
             "ready_depth": scheduler.queue_ready_lookahead,

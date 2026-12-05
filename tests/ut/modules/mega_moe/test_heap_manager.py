@@ -26,14 +26,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_multicore import _collective, shmem
-from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module
+from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module, resources
 from hyper_multicore.modules.mega_moe.heap_manager import (
     _HeapManager,
     _WorkspaceLayout,
     _get_heap_manager,
     _workspace_layout,
 )
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeRecomputeOptions, MegaMoeSpec
 from hyper_multicore.modules.mega_moe.workspace import (
     MegaMoeWorkspace,
     _workspace_allocation_specs,
@@ -104,6 +104,34 @@ class TestMegaMoeHeapManager(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_mte_workspace_does_not_budget_for_indexed_dispatch(self) -> None:
+        """A fallback workspace keeps its original footprint through automatic growth."""
+        recompute = MegaMoeRecomputeOptions(permute=True)
+        specification = dict(local_num_tokens=128, hidden_size=512, intermediate_size=128, num_experts=4,
+                             top_k=2, ep_size=2, dispatch_mode="pull", initial_capacity_factor=None,
+                             auto_tokens=True, precision="mxfp8", recompute=recompute, fuse_token_permute=True)
+        ordinary = {**specification, "fuse_token_permute": False}
+        with patch.object(shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}):
+            layout = _workspace_layout(specification, torch.bfloat16,
+                                       allow_indexed_dispatch=resources._can_reserve_indexed_dispatch())
+        self.assertEqual(layout.required_bytes, _workspace_layout(ordinary, torch.bfloat16).required_bytes)
+        self.assertGreater(_workspace_layout(specification, torch.bfloat16).required_bytes, layout.required_bytes)
+        manager = self._manager_with_reservation(specification, layout)
+        spec = MegaMoeSpec(128, 512, 128, 4, 2, None, layout.receive_capacity, 2, None, 0, 24,
+                           dispatch_mode="pull", auto_tokens=True, precision="mxfp8", architecture=3510,
+                           transport_engine="mte", recompute=recompute)
+        workspace = MegaMoeWorkspace(shared=True)
+        workspace.capacity_floor = manager.bind(workspace, spec, specification)
+        for name, allocation in self._allocations(spec, layout.receive_capacity):
+            setattr(workspace, name, torch.empty(allocation.shape, dtype=allocation.dtype))
+        workspace.completion_event = object()
+
+        with patch.object(shmem, "_restart", side_effect=self._cpu_restart):
+            committed = manager.ensure_token_capacity(workspace, 512, 0)
+        expected = _workspace_layout(ordinary, torch.bfloat16, token_capacity=committed.local_num_tokens)
+        self.assertEqual(manager.entries[0].layout.required_bytes, expected.required_bytes)
+        self.assertIsNone(workspace.dispatch_indices)
+
     def test_automatic_growth_respects_explicit_heap_limit(self) -> None:
         """Reject oversized Push and Pull layouts before replacing their buffers."""
         for mode in ("push", "pull"):
@@ -542,7 +570,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         workspace = Mock(capacity_floor=1)
         workspace.describe_restart_allocations.return_value = ()
         workspace.validate_restart_allocations.return_value = False
-        manager.bind(workspace, SimpleNamespace(name="bound"), specification)
+        manager.bind(workspace, SimpleNamespace(fuse_token_permute=False), specification)
 
         def _layout(specification: dict, dtype: torch.dtype, capacity: int,
                    token_capacity: int | None, **_options) -> _WorkspaceLayout:
@@ -574,7 +602,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         workspace = Mock(capacity_floor=1)
         workspace.describe_restart_allocations.return_value = ()
         workspace.validate_restart_allocations.return_value = False
-        manager.bind(workspace, SimpleNamespace(name="bound"), specification)
+        manager.bind(workspace, SimpleNamespace(fuse_token_permute=False), specification)
         entered = threading.Event()
         resume = threading.Event()
 

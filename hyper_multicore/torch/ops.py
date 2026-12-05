@@ -1081,6 +1081,16 @@ def bounded_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: 
     return torch.ops.hyper_multicore.bounded_route(payload, rank, ub_bytes, hidden_size, capacity, tokens, topk)
 
 
+def bounded_indexed_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
+                          capacity: int, tokens: int, topk: int, ids: torch.Tensor, probabilities: torch.Tensor,
+                          mapping: torch.Tensor, index_storage: torch.Tensor, workers: int) -> list[torch.Tensor]:
+    """Build offsets, inverse mapping and indexed Dispatch records on the routing device."""
+    _load_native()
+    return torch.ops.hyper_multicore.bounded_route(
+        payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, 0,
+        ids, probabilities, mapping, index_storage, workers)
+
+
 def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...], ...],
                               dtypes: tuple[torch.dtype, ...]) -> list[torch.Tensor]:
     """Allocate shared activations from one invocation's graph layout."""

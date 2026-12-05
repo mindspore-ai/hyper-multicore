@@ -126,11 +126,12 @@ class TestDiagnosticMetadata(unittest.TestCase):
         metadata = build_graph_metadata(_graph(), config, DiagnosticSpec("Custom", "Shard", lambda *_: 7))
         original = bytes(config)
         variant = type(config).from_buffer_copy(original)
-        trace = _configure_trace_metadata(variant, metadata)
+        trace = _configure_trace_metadata(variant, metadata, {0x1000A: 'CustomEpilogue'})
         self.assertEqual(variant.all_tasks[0].profile_desc_id, GRAPH_STAGE_DESC_BASE)
         self.assertEqual(variant.all_tasks[2].profile_desc_id, GRAPH_STAGE_DESC_BASE + 1)
         self.assertEqual(variant.all_tasks[2].profile_owner_id, 7)
         self.assertEqual(trace.task_stage_names[2], "Second")
+        self.assertEqual(trace.stage_names[0x1000A], 'CustomEpilogue')
         self.assertEqual(bytes(config), original)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",

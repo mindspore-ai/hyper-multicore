@@ -463,8 +463,9 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     shared = _root((256, 64)), _root((64, 128))
     fresh_col_data = [torch.zeros_like(root.col_data) for root in shared]
 
-    def launch(buffers, runtime, events, plan, direction='forward'):
+    def launch(buffers, runtime, events, plan, direction='forward', *, indexed_dispatch=False):
         del events, plan
+        assert not indexed_dispatch
         names = runtime.host.shared_buffer_names
         assert len(buffers) == runtime.host.buffer_count
         binds = dict(zip(names, buffers[-len(names):]))

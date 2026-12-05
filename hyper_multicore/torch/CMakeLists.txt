@@ -57,6 +57,19 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
         message(FATAL_ERROR "Unsupported MoE utility architecture ${utility_arch}")
     endif()
     set(utility_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_utilities_${utility_arch}.o")
+    set(route_sort_options)
+    set(route_sort_dependencies)
+    if(utility_arch STREQUAL "3510")
+        if(NOT EXISTS "${HP_ROUTE_SORT_HEADERS}/moe_init_routing_v2")
+            message(FATAL_ERROR "Missing assembled Ascend950 route sort headers")
+        endif()
+        list(APPEND route_sort_options -DHMC_MX_INDEXED_ROUTE=1
+            "-I${HP_ROUTE_SORT_HEADERS}" "-I${HP_ROUTE_SORT_HEADERS}/shared/common/include")
+        file(GLOB_RECURSE route_sort_dependencies CONFIGURE_DEPENDS "${HP_ROUTE_SORT_HEADERS}/*.h")
+        list(APPEND route_sort_dependencies
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h")
+    endif()
     add_custom_command(OUTPUT "${utility_object}"
         COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}" --cce-auto-sync=off
             "-DHMC_UTILITY_SUFFIX=_arch${utility_arch}" -std=c++17 -O2 -fPIC -c "${UTILITY_SOURCE}"
@@ -65,7 +78,8 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "-I${CANN_ROOT}/asc/include/interface" "-I${CANN_ROOT}/asc/include/utils"
             "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
             "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
-        DEPENDS "${UTILITY_SOURCE}"
+            ${route_sort_options}
+        DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_validation.h" VERBATIM)
     set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
