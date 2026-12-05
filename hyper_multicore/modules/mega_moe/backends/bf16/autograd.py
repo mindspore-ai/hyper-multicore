@@ -26,6 +26,7 @@ import torch
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
+from ...checkpoint_hooks import can_elide_checkpoint_forward_copies
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
@@ -149,11 +150,14 @@ def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple
                 ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
         return source, None
     if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
-        return grad_output, None
-    source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
-    if not ctx.has_unpermute:
-        source.copy_(grad_output)
-        return source, None
+        if not ctx.has_unpermute:
+            return grad_output, None
+        source = grad_output.new_empty((ctx.source_rows, ctx.plan.spec.hidden_size))
+    else:
+        source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
+        if not ctx.has_unpermute:
+            source.copy_(grad_output)
+            return source, None
     mapping, expert_output, probs = permutation_inputs
     grad_probs = torch.empty_like(probs)
     if ctx.source_rows:
@@ -321,6 +325,36 @@ def _restore_input_gradient(ctx: Any, grad_x: Any, permutation_inputs: tuple[Any
     )
 
 
+def _restore_weighted_output(
+    rows: torch.Tensor, mapping: torch.Tensor, probs: torch.Tensor,
+    *, borrowed: bool, hidden_size: int,
+) -> torch.Tensor:
+    """Restore weighted token rows while guaranteeing owned output storage."""
+    if not rows.shape[0]:
+        return rows.new_empty((0, hidden_size))
+    output = load_torch_npu().npu_moe_token_unpermute(rows, mapping, probs=probs)
+    if borrowed and output.untyped_storage().data_ptr() == rows.untyped_storage().data_ptr():
+        raise RuntimeError("Checkpoint forward unpermute output must not alias shared routed storage.")
+    return output
+
+
+def _materialize_forward_outputs(
+    spec: Any, execution: _ForwardExecution, ctx: Any, capacity: int,
+) -> tuple[Any, Any, bool]:
+    """Copy SHMEM forward views to owned storage unless checkpoint drops them."""
+    skip_first_save = can_elide_checkpoint_forward_copies()
+    borrowed_output = not spec.apply_probs_before_fc2 and skip_first_save and ctx.has_unpermute
+    output = execution.combine[:ctx.source_rows]
+    if not spec.apply_probs_before_fc2 and not borrowed_output:
+        output = output.clone()
+    if spec.dispatch_mode == "pull":
+        return execution.dispatch, output, borrowed_output
+    # Combine has consumed down_proj before SHMEM dispatch is reused.
+    if not skip_first_save:
+        execution.intermediates.down_proj.copy_(execution.dispatch[:capacity])
+    return execution.intermediates.down_proj, output, borrowed_output
+
+
 def _save_forward_state(
     ctx: Any,
     plan: MegaMoePlan,
@@ -334,6 +368,8 @@ def _save_forward_state(
     permutation_inputs: tuple[Any, ...],
     output: Any,
     topk_weights: torch.Tensor | None,
+    *,
+    borrowed_output: bool = False,
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
     if ctx.has_unpermute:
@@ -345,8 +381,10 @@ def _save_forward_state(
         if spec.apply_probs_before_fc2:
             output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
         else:
-            output = (load_torch_npu().npu_moe_token_unpermute(output, permutation_inputs[0], probs=probs)
-                      if ctx.source_rows else output[:0])
+            output = _restore_weighted_output(
+                output, permutation_inputs[0], probs,
+                borrowed=borrowed_output, hidden_size=spec.hidden_size,
+            )
     ctx.plan = plan
     ctx.all_experts_active = metadata.all_experts_active
     ctx.workspace = workspace
@@ -561,11 +599,8 @@ def _native_source(tensor: torch.Tensor) -> torch.Tensor:
 # Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
 def _validate_forward_probabilities(spec, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
-    if topk_weights is not None and (
-        permutation is None or (spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2)
-    ):
-        raise ValueError("Integrated output unpermutation requires pull dispatch or pre-FC2 weighting, "
-                         "and an input permutation.")
+    if topk_weights is not None and permutation is None:
+        raise ValueError("Integrated output unpermutation requires an input permutation.")
     if spec.apply_probs_before_fc2 and topk_weights is None:
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 
@@ -652,15 +687,9 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 weight1,
                 weight2,
                 execution, stream=workspace.lease_stream)
-            output = execution.combine[:ctx.source_rows]
-            if not spec.apply_probs_before_fc2:
-                output = output.clone()
-            if spec.dispatch_mode == "pull":
-                saved_dispatch = execution.dispatch
-            else:
-                # Combine has consumed down_proj before SHMEM dispatch is reused.
-                execution.intermediates.down_proj.copy_(execution.dispatch[:capacity])
-                saved_dispatch = execution.intermediates.down_proj
+            saved_dispatch, output, borrowed_output = _materialize_forward_outputs(
+                spec, execution, ctx, capacity,
+            )
             return _save_forward_state(
                 ctx,
                 plan,
@@ -671,6 +700,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 owner_weights[0],
                 owner_weights[1],
                 metadata, permutation_inputs, output, topk_weights,
+                borrowed_output=borrowed_output,
             )
         finally:
             if acquired:
@@ -767,6 +797,7 @@ class _CheckpointedPushFunction(torch.autograd.Function):  # pylint: disable=abs
     """Bind a retained forward to the same BF16 backward used for ordinary calls."""
 
     @staticmethod
+    # pylint: disable-next=arguments-differ
     def forward(
         ctx: Any, flat: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, metadata: RouteMetadata,
         plan: MegaMoePlan, workspace: MegaMoeWorkspace, activation: tuple[Any, ...], probs: torch.Tensor,
