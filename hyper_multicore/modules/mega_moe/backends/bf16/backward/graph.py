@@ -119,7 +119,8 @@ def _build_bwd_tensor_specs(
 
 
 def _build_bwd_ops_first(tsv, specs, *, dispatch_sv, act_grad_sv, w2_grad_sv,
-                         swiglu_sv, num_cube_cores, activation_parameters, expert_weight_layout="EIO"):
+                         swiglu_sv, num_cube_cores, activation_parameters,
+                         swiglu_hf_bf16=False, expert_weight_layout="EIO"):
     """Create dispatch, act_grad, w2_grad and activation gradient nodes."""
     (target, target_offset, src, src_offset, size_d,
      w2_grad_x1, w2_grad_y, act_grad_weight, act_grad_y,
@@ -174,6 +175,7 @@ def _build_bwd_ops_first(tsv, specs, *, dispatch_sv, act_grad_sv, w2_grad_sv,
         inputs=[act_grad_y, swiglu_input], outputs=[swiglu_out],
         param_positions=[8, 9, 10], split_value=swiglu_sv,
         tiling_position=_TILING_POS_SWIGLU_GRAD,
+        swiglu_hf_bf16=swiglu_hf_bf16,
     )
     return dispatch, act_grad, w2_grad, activation
 
@@ -243,7 +245,8 @@ def build_backward_graph(tsv: TaskSplitValue, *,
                          num_cube_cores:    int = DEFAULT_CORE_SPEC.num_cube_cores,
                          activation_parameters: SwiGLUParameters | SiTUGLUParameters | None = None,
                          expert_weight_layout: str = "EIO",
-                        apply_probs_before_fc2: bool = False) -> ComputeGraph:
+                         swiglu_hf_bf16: bool = False,
+                         apply_probs_before_fc2: bool = False) -> ComputeGraph:
     """Build the MoE-FFN backward DAG.
 
     Execution order:
@@ -290,6 +293,7 @@ def build_backward_graph(tsv: TaskSplitValue, *,
         dispatch_sv=dispatch_sv, act_grad_sv=act_grad_sv,
         w2_grad_sv=w2_grad_sv, swiglu_sv=swiglu_sv, num_cube_cores=num_cube_cores,
         activation_parameters=SwiGLUParameters() if activation_parameters is None else activation_parameters,
+        swiglu_hf_bf16=swiglu_hf_bf16,
         expert_weight_layout=expert_weight_layout,
     )
     gate_grad, combine, w1_grad = _build_bwd_ops_second(

@@ -101,3 +101,4 @@ class MegaMoeNumericsOptions:
 
     partial_weight_grad_dtype: Literal["native", "float32"] | None = None
     apply_probs_before_fc2: bool = False
+    swiglu_hf_bf16: bool = False

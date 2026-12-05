@@ -50,7 +50,7 @@ def _load_kernels():
     selected = validate_native_compatibility()
     root = selected["root"] / selected["manifest"]["architectures"]["arch22"]["shmem_root"]
     handles = tuple(ctypes.CDLL(str(root / name), mode=ctypes.RTLD_LOCAL) for name in SHMEM_DEPENDENCIES)
-    return handles, ctypes.CDLL(str(native_library_path("libhmc_hot_replica_kernels.so")), mode=ctypes.RTLD_GLOBAL)
+    return handles, ctypes.CDLL(str(native_library_path("libhmc_hot_replica_kernels.so")), mode=ctypes.RTLD_LOCAL)
 
 
 def load_native_extension(name: str) -> ModuleType:

@@ -175,6 +175,7 @@ def _build_runtime_artifacts(
         intermediate_size=spec.intermediate_size,
         num_cube_cores=spec.num_cube_cores,
         activation_parameters=spec.activation_parameters,
+        swiglu_hf_bf16=spec.swiglu_hf_bf16,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
     )
@@ -200,6 +201,7 @@ def _build_runtime_artifacts(
         intermediate_size=spec.intermediate_size,
         num_cube_cores=spec.num_cube_cores,
         activation_parameters=spec.activation_parameters,
+        swiglu_hf_bf16=spec.swiglu_hf_bf16,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
     )
