@@ -6,6 +6,14 @@
 namespace MulticoreMx {
 constexpr uint32_t MX_LAUNCH_MAGIC = 0x4D584C47;
 constexpr uint32_t MX_LAUNCH_VERSION = 1;
+constexpr uint32_t MX_INDEXED_DISPATCH_VERSION = 9;
+constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 11;
+constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
+constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
+// TaskDesc.extra_value_0 on replay GETs. The standalone GET uses zero.
+constexpr uint32_t MX_INPUT_REPLAY_GET = 1;
+constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
+constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;
 constexpr uint32_t MX_BUFFER_LIMIT = 72;
 struct MxLaunchDescriptor {
   int64_t rank, ep, experts, hidden, local_tokens, cube_count;

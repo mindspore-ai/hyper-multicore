@@ -27,7 +27,7 @@ def _expected(payload, peers, experts, hidden, capacity, tokens, topk):
     """Evaluate the bounded routing checks independently on the host."""
     rows = [payload[i * (experts + 3):(i + 1) * (experts + 3)] for i in range(peers)]
     mask = rows[0][2]
-    if not 0 <= mask < 32:
+    if mask & ~(0x1f | (3 << 6) | (1 << 9)):
         return False
     for row in rows:
         if row[:3] != [0, tokens, mask] or sum(row[3:]) != tokens * topk:
@@ -133,6 +133,15 @@ def _validation_cases():
             invalid_mask = rows.copy()
             invalid_mask[2] = 32
             cases.append((args, invalid_mask))
+            for flag in (1 << 8, 1 << 9):
+                flagged = rows.copy()
+                for pos in range(2, len(rows), experts + 3):
+                    flagged[pos] |= flag
+                cases.append((args, flagged))
+            if peers > 1:
+                mixed = rows.copy()
+                mixed[-experts - 1] |= 1 << 9
+                cases.append((args, mixed))
             if tokens:
                 cases.append(((peers, experts, 5120, capacity - 1, tokens, topk), rows))
                 changed = rows.copy()

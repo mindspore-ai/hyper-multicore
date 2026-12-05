@@ -43,6 +43,7 @@ _OPS_NN_PATHS = (
     "index/linear_index/op_host/op_api",
 )
 _PERMUTE_GRAD = "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
+_TOKEN_PERMUTE = "moe/moe_init_routing_v2/op_kernel/arch35"
 _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel", _PERMUTE_GRAD)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
@@ -80,9 +81,10 @@ _HYPER_OPERATORS = (
 def _parse_args() -> argparse.Namespace:
     """Parse the isolated source assembly contract."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ops-nn-source", required=True)
+    parser.add_argument("--ops-nn-source")
     parser.add_argument("--ops-transformer-source", required=True)
-    parser.add_argument("--architecture", choices=("arch22", "arch35"), required=True)
+    parser.add_argument("--architecture", choices=("arch22", "arch35"))
+    parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
     parser.add_argument("--work-dir", required=True)
     return parser.parse_args()
@@ -91,6 +93,18 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     """Verify, export, adapt, and compose the selected kernel sources."""
     args = _parse_args()
+    if args.route_sort_headers:
+        revisions = dependency_revisions(load_dependency_locks(_LOCK_PATH)["ops_transformer"])
+        source = Path(args.ops_transformer_source).resolve()
+        target = Path(args.work_dir)
+        for name in ("token_permute", "mhc"):
+            verify_git_dependency(revisions[name], source, dependency_name=f"ops_transformer.{name}")
+        _export_git_tree(source, target, revisions["token_permute"]["commit"], (_TOKEN_PERMUTE,))
+        _export_git_tree(source, target / "shared", revisions["mhc"]["commit"], ("common/include",))
+        shutil.move(target / _TOKEN_PERMUTE, target / "moe_init_routing_v2")
+        return 0
+    if not args.architecture or not args.ops_nn_source:
+        raise ValueError("operator assembly requires --architecture and --ops-nn-source")
     if (args.architecture == "arch35") != bool(args.ops_tensor_source):
         raise ValueError("--ops-tensor-source is required for arch35 and only used on that architecture")
     lock = load_dependency_locks(_LOCK_PATH)

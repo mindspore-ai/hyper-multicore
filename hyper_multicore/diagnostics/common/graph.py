@@ -42,6 +42,7 @@ class DiagnosticSpec:
     profile_extra_aiv_records_per_worker: int = 0
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None
     profile_track: Callable[[int, int], tuple[str, int]] | None = None
+    profile_stage_names: Mapping[int, str] | None = None
 
 
 @dataclass(frozen=True)
