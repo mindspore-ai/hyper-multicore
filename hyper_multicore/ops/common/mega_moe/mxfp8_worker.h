@@ -15,6 +15,9 @@
 #else
 #include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
 #include "common/mega_moe/adapters/arch35/backward_epilogue.h"
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+#include "common/mega_moe/indexed_dispatch.h"
+#endif
 #endif
 
 #include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
@@ -68,7 +71,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
   }
 
-  __aicore__ inline void ExecuteComputeKernel(TaskDesc task) {
+  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
+                                          CycleTraceRecorder *recorder) {
     const auto launch = Launch();
     CheckTaskOperands(task, launch->buffer_count);
     switch (task.task_type) {
@@ -91,6 +95,21 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
       case TaskType::TASK_SHMEM_PUT_MEM_SIGNAL:
       case TaskType::TASK_SHMEM_GET_MEM:
+#ifdef HMC_MX_INDEXED_FORWARD
+        if (task.task_type == TaskType::TASK_SHMEM_GET_MEM && launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION) {
+          MulticoreMx::RunIndexedDispatch(task, input_list, input_list[TILING_IDX], launch, worker_id_,
+                                         indexed_dispatch_, {recorder, task_id, task.task_index, owner_id});
+          break;
+        }
+#endif
+#ifdef HMC_MX_INDEXED_BACKWARD
+        if (task.task_type == TaskType::TASK_SHMEM_GET_MEM &&
+            launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION) {
+          const bool input_replay = task.extra_value_0 == MulticoreMx::MX_INPUT_REPLAY_GET;
+          MulticoreMx::RunIndexedBackwardGet(task, input_list, input_list[TILING_IDX], launch, input_replay);
+          break;
+        }
+#endif
         MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
         break;
 #endif
@@ -491,6 +510,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     ring.Drain();
   }
 #endif
+#if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
+  MulticoreMx::IndexedDispatchState indexed_dispatch_{};
+#endif
   CycleTraceRecorder *trace_ = nullptr;
   uint32_t wave_buffer_count_ = 0;
   bool sparse_trace_ = false;
@@ -502,8 +524,21 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
   const bool wave = launch->version == 2 && launch->wave_buffer != 0;
+#ifdef HMC_MX_INDEXED_FORWARD
+  const bool indexed = !Backward && launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION &&
+                       !launch->wave_buffer &&
+                       launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS +
+                                               MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS;
+#elif defined(HMC_MX_INDEXED_BACKWARD)
+  const bool indexed = Backward && launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION &&
+                     !launch->wave_buffer &&
+                     launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS +
+                                             MulticoreMx::MX_INDEXED_BACKWARD_OPERANDS;
+#else
+  const bool indexed = false;
+#endif
   if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
-      (!wave && (launch->version != 1 || launch->wave_buffer != 0)) ||
+      (!wave && !indexed && (launch->version != 1 || launch->wave_buffer != 0)) ||
       launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();

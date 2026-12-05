@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import serialize_mx_launch_metadata
 from hyper_multicore.modules.mega_moe.backends.mxfp8.token_wave import (
     token_wave_profile_records, token_wave_storage_bytes,
 )
@@ -68,6 +69,15 @@ int main(int, char **argv) {
       plan.activation_task <= plan.first_gmm_task || plan.dw1_task <= plan.activation_task ||
       plan.last_gmm_task <= plan.dw1_task) return 3;
   if (sizeof(uint32_t) * WaveStorage(plan.tile_capacity, 7, 32).words != std::stoul(argv[2])) return 4;
+
+  MxLaunchDescriptor launch{};
+  std::ifstream indexed_backward(argv[3], std::ios::binary);
+  if (!indexed_backward.read(reinterpret_cast<char *>(&launch), sizeof(launch))) return 5;
+  constexpr uint32_t backward_tail = MX_PREWEIGHTED_BACKWARD_OPERANDS;
+  if (launch.version != MX_INDEXED_BACKWARD_VERSION || launch.wave_buffer != 0 ||
+      launch.buffer_count != backward_tail + MX_INDEXED_BACKWARD_OPERANDS ||
+      launch.buffer_bytes[backward_tail] != 0 || launch.buffer_bytes[backward_tail + 1] != 512 ||
+      launch.buffer_bytes[backward_tail + 2] != 512) return 6;
 
   // The expert starts at 11. The peer starts 480 rows inside it, so its
   // first GET overlaps two compute tiles and its final PUT is short.
@@ -134,6 +144,12 @@ int main(int, char **argv) {
         'wave': (628, 1228), 'task': (1242, 1228),
     }
     binary = tmp_path / 'contract'
+    indexed_backward = tmp_path / 'launch.bin'
+    indexed_backward.write_bytes(serialize_mx_launch_metadata(
+        [64] * 35 + [0, 512, 512], rank=0, ep=8, experts=64, hidden=7168, local_tokens=128,
+        cube_count=32, runtime_bytes=128, event_bytes=256, direction='backward', indexed_dispatch=True,
+    ))
     subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary), str(descriptor),
-                    str(token_wave_storage_bytes(plan, spec.local_experts, spec.num_cube_cores))], check=True)
+                    str(token_wave_storage_bytes(plan, spec.local_experts, spec.num_cube_cores)),
+                    str(indexed_backward)], check=True)

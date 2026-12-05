@@ -21,6 +21,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
+from math import gcd
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -33,7 +35,7 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from .heap_manager import _HeapCapacityError
-from .spec import MegaMoeSpec, _align_capacity, _device_route_capacity
+from .spec import MAX_INDEXED_ROUTES, MegaMoeSpec, _align_capacity, _device_route_capacity
 
 if TYPE_CHECKING:
     from .workspace import MegaMoeWorkspace
@@ -123,6 +125,7 @@ class PreparedTopKRoute:
     shared_weights: Any = field(default=None, repr=False, compare=False)
     local_preparation: Any = field(default=None, repr=False, compare=False)
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    indexed_dispatch: bool = False
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -658,7 +661,8 @@ def prepare_topk_route(
         if select_placement is not None:
             raise ValueError("MegaMoE device routing does not support expert placement")
         return _prepare_bounded_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
-                                      workspace, autograd_mask, prepare_workspace, prepare_execution, prepare_local)
+                                      workspace, autograd_mask, prepare_workspace, prepare_execution, prepare_local,
+                                      probabilities=topk_weights)
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, select_placement,
@@ -721,6 +725,7 @@ _INVALID_TOPK_MASK = 1 << 11
 
 _SHARED_TILING_ERROR_MASK = 1 << 16
 _INVALID_ROUTE_INPUT_MASK = (_INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK)
+_INDEXED_SOURCE_MASK = 1 << 14
 
 
 class _SharedTilingError(ValueError):
@@ -1221,12 +1226,20 @@ def _bounded_route_side_stream(workspace: MegaMoeWorkspace, caller: Any, device:
         caller.wait_stream(stream)
 
 
+def _indexed_metadata_fits(spec: MegaMoeSpec) -> bool:
+    # Native MetaData groups peers so each program emits a multiple of 16 expert offsets.
+    peers_per_program = 16 // gcd(16, spec.local_experts)
+    programs = (spec.ep_size + peers_per_program - 1) // peers_per_program
+    return programs <= spec.num_cube_cores <= 32
+
+
 def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
                            prepare_workspace: Callable[[int, int], None] | None,
                            prepare_execution: Callable | None = None,
-                           prepare_local: Callable[[int], tuple[int, Any]] | None = None) -> PreparedTopKRoute:
+                           prepare_local: Callable[[int], tuple[int, Any]] | None = None, *,
+                           probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
     """Keep current counts on Device and size activations from the aligned average load.
 
     All EP ranks must have the same input length for this invocation.
@@ -1239,11 +1252,20 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     tokens = hidden.shape[0]
     capacity = _device_route_capacity(spec, tokens)
     plan_tokens = max(128, _align_capacity(tokens))
+
+    def prepare_source():
+        prepare_workspace(plan_tokens, capacity)
+        if indexed_dispatch:
+            source = workspace.source_buffer
+            source[:tokens].copy_(hidden)
+            return source[:flat_ids.numel()], torch.empty_like(flat_ids, dtype=torch.int32)
+        return _permute_dynamic_pull(hidden, ids, spec, workspace)
     caller = torch.npu.current_stream(hidden.device)
-    source = workspace.source_buffer
-    needs_growth = source is None or source.shape[0] < plan_tokens * spec.top_k
+    needs_growth = workspace.source_buffer is None or workspace.routed_slots < plan_tokens * spec.top_k
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
     single_stream = spec.ep_size > 1 and not needs_growth and not invalid_preparation
+    indexed_dispatch = (spec.fuse_token_permute and single_stream and tokens == plan_tokens
+                        and flat_ids.numel() <= MAX_INDEXED_ROUTES and _indexed_metadata_fits(spec))
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts),
     ))
@@ -1251,16 +1273,17 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     prepare_shared = prepare_local is not None and spec.shared_intermediate_size is not None
     with stream_scope as stream:
         with torch.npu.stream(stream):
+            # The existing device validation also checks that every source uses the same row layout.
+            layout_bit = _INDEXED_SOURCE_MASK if indexed_dispatch else 0
             counts, payload, _ = _dynamic_route_payload(
-                hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=stream)
+                hidden, flat_ids, spec, supplied_counts, autograd_mask | layout_bit, workspace, stream=stream)
             gathered, work = _start_dynamic_gather(payload, spec)
             try:
                 if prepare_local is not None and not prepare_shared:
                     scratch_bytes, _ = prepare_local(plan_tokens)
                 if single_stream:
                     # Let the count exchange run while the caller stream permutes into the source buffer.
-                    prepare_workspace(plan_tokens, capacity)
-                    permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
+                    permuted = prepare_source()
             finally:
                 if work is not None:
                     work.wait()  # Metadata must see the completed count exchange.
@@ -1269,7 +1292,12 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 _validate_route_flags(gathered[:, :3].tolist())
             args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
                     capacity, tokens, spec.top_k)
-            if scratch_bytes:
+            if indexed_dispatch:
+                views = multicore_ops.bounded_indexed_route(
+                    *args, flat_ids.contiguous(), probabilities.float().contiguous(),
+                    permuted[1], workspace.dispatch_indices, 2 * spec.num_cube_cores)
+                launch_scratch = None
+            elif scratch_bytes:
                 views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
                 launch_scratch = views.pop()
             else:
@@ -1284,8 +1312,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         if prepare_shared:
             _, local = prepare_local(plan_tokens)
         if not single_stream:
-            prepare_workspace(plan_tokens, capacity)
-            permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
+            permuted = prepare_source()
         prepared = (None if prepare_execution is None else
                     prepare_execution(plan_tokens, capacity, permuted[0]))
     # All metadata views share two allocations. Register each owner once.
@@ -1303,7 +1330,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
         received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
         maximum_received_slots=capacity, metadata=metadata, forward_preparation=prepared,
-        local_preparation=local, launch_scratch=launch_scratch)
+        local_preparation=local, launch_scratch=launch_scratch,
+        indexed_dispatch=indexed_dispatch)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

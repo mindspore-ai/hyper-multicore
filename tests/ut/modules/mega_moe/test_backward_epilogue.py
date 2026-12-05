@@ -123,7 +123,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     empty = torch.empty(0)
     plan = SimpleNamespace(spec=spec, backward=SimpleNamespace(host=host, gmm=empty, quant=empty, bmm=empty))
-    metadata = SimpleNamespace(plan=plan, source_rows=4, hidden_shape=(2, 128), probs_dtype=torch.float32)
+    metadata = execution._ExecutionMetadata(plan, (2, 128), 4, torch.float32)
     workspace = SimpleNamespace(claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
                                 routed_buffer=empty, source_buffer=torch.empty((4, 128), dtype=torch.bfloat16))
     runner = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))

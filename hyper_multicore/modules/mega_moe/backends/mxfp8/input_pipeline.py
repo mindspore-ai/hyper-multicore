@@ -24,6 +24,7 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues, worke
 from ...transport import validate_transport_owners
 from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime
+from .launch_contract import INPUT_REPLAY_GET
 from .recompute import build_input_recompute_runtime
 
 
@@ -38,14 +39,14 @@ def _ranges(graph):
 def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Fuse input replay with independent weight and Combine readiness.
 
-    The complete GET releases the aliased source for Combine. Input quantization
-    reads the local copy and independently prepares dW1. Reuse the BF16 dY receive
-    buffer after QuantDy has consumed it.
+    Ordinary replay reads the aliased Combine destination. Indexed launches
+    bind the token-major X slice of the Pull source to the marked GETs.
+    Both paths reuse the BF16 dY receive buffer after QuantDy has consumed it.
     """
     replay = build_input_recompute_runtime(spec)
     old, restore = backward.config, replay.config
     overlap = spec.prioritize_routed
-    source_port, dispatch_port = 13, 0  # Existing routed/Combine destination and dY receive ports.
+    source_port, dispatch_port = 13, 0  # Ordinary replay source and dY receive port.
     ports = {0: dispatch_port, 1: 1, 2: source_port, 3: 3, 4: 4,
              6: 19, 18: 17, 19: 30, 26: 32}
     names = {'dispatch': 'restore_input_dispatch', 'quant_x': 'restore_input_quant'}
@@ -138,6 +139,8 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
             # All BF16 dy readers of this local expert must finish before reuse.
             task.dependent_event = dy_ready[(task.task_index // pieces) % spec.local_experts]
             task.trigger_event = dispatch_base + task.trigger_event - 1
+            if spec.fuse_token_permute:
+                task.extra_value_0 = INPUT_REPLAY_GET
         cfg.all_tasks[after] = task
 
     cubes, vectors = [], []

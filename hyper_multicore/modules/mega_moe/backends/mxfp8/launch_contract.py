@@ -4,6 +4,11 @@ import ctypes
 from collections.abc import Sequence
 MAX_GRAPH_BUFFERS = 72
 RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
+# The indexed forward tail now also carries received probabilities for backward.
+INDEXED_DISPATCH_VERSION = 9
+INDEXED_BACKWARD_VERSION = 11
+# TaskDesc.extra_value_0 on replay GETs. The standalone GET uses zero.
+INPUT_REPLAY_GET = 1
 
 class MxLaunchDescriptor(ctypes.LittleEndianStructure):
     """Launch bounds and the rank/topology prefix consumed by SHMEM workers."""
@@ -20,6 +25,7 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
+    direction: str = 'forward', indexed_dispatch: bool = False,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -34,7 +40,14 @@ def serialize_mx_launch_metadata(
     for name, value in fields.items():
         setattr(record, name, value)
     record.magic = 0x4D584C47
-    record.version = 2 if wave_buffer else 1
+    if wave_buffer and indexed_dispatch:
+        raise ValueError("MX token wave does not support permutation fusion")
+    if indexed_dispatch and direction == 'backward':
+        record.version = INDEXED_BACKWARD_VERSION
+    elif indexed_dispatch:
+        record.version = INDEXED_DISPATCH_VERSION
+    else:
+        record.version = 2 if wave_buffer else 1
     record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):

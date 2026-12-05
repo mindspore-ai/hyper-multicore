@@ -262,12 +262,96 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
         seen.append('_allocate_gradients')
         raise StopAfterReplay
     monkeypatch.setattr(execution, '_quantized_buffers', _allocate_gradients)
-    meta = SimpleNamespace(plan=SimpleNamespace(spec=spec))
+    meta = execution._ExecutionMetadata(SimpleNamespace(spec=spec), tuple(hidden.shape), 4, torch.float32)
     with pytest.raises(StopAfterReplay):
         adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
     workspace.claim.assert_called_once()
     workspace.release.assert_called_once()
+
+
+@pytest.mark.parametrize('recompute', [False, True])
+def test_indexed_backward_uses_its_forward_route_after_a_fallback_forward(recompute, monkeypatch):
+    spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True,
+                         recompute=MegaMoeRecomputeOptions(permute=recompute)), local_num_tokens=2)
+    hidden = torch.ones((2, spec.hidden_size), dtype=torch.bfloat16)
+    dy = torch.zeros_like(hidden)
+    rows = 2 * spec.top_k
+    empty = torch.empty(0)
+    indices = torch.tensor([1, 0], dtype=torch.int32).repeat_interleave(spec.top_k)
+    probs = torch.full((2, spec.top_k), 0.5)
+    received_probs = torch.arange(rows, dtype=torch.float32) / rows
+    later_indices, later_probs = indices.flip(0), received_probs.flip(0)
+    saved_routes = iter(((indices, received_probs), (later_indices, later_probs)))
+    offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
+    counts = torch.zeros(spec.num_experts, dtype=torch.int32)
+    metadata = RouteMetadata(offsets, offsets, counts, offsets, offsets, counts, offsets, rows,
+                             local_num_tokens=2, plan_tokens=2)
+    route = PreparedTopKRoute(hidden.repeat_interleave(spec.top_k, dim=0), torch.arange(rows, dtype=torch.int32),
+                              counts, counts.reshape(spec.ep_size, -1), metadata, indexed_dispatch=True)
+    planes = torch.zeros((4, rows), dtype=torch.float32)
+    probabilities = SimpleNamespace(planes=planes, slice=lambda _, gradient=False: planes[3 if gradient else 0])
+    workspace = SimpleNamespace(
+        claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
+        routed_buffer=torch.zeros_like(route.routed_tokens), source_buffer=torch.empty_like(route.routed_tokens),
+        dispatch_indices=empty, probabilities=lambda _: probabilities,
+    )
+    kernels = SimpleNamespace(gmm=empty, quant=empty)
+    plan = SimpleNamespace(spec=spec, forward=kernels, backward=kernels)
+    runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
+                                                      plan_for_capacity=Mock(return_value=plan)))
+
+    def launch_kernel(buffers, *_args, direction="forward", indexed_dispatch=False, **_kwargs):
+        if direction == "forward" and indexed_dispatch and buffers[-2].numel():
+            token_ids, route_probs = next(saved_routes)
+            buffers[-2].copy_(token_ids)
+            buffers[-1].copy_(route_probs)
+
+    launch, permute = Mock(side_effect=launch_kernel), Mock()
+    monkeypatch.setattr(runner, "_launch", launch)
+    monkeypatch.setattr(execution.torch_npu, "npu_scatter_nd_update_", Mock())
+    monkeypatch.setattr(execution.multicore_ops, "moe_token_permute_from_mapping_out", permute)
+    monkeypatch.setattr(execution.multicore_ops, "moe_token_permute_grad", Mock(return_value=dy))
+    weight = SimpleNamespace(row_data=empty, row_scale=empty, col_data=empty, col_scale=empty,
+                             logical_shape=(rows, spec.hidden_size))
+    indexed = runner.forward(hidden, route, probs, weight, weight, True)
+    later_hidden = torch.full_like(hidden, 2)
+    later = runner.forward(later_hidden, route, probs, weight, weight, True)
+    with torch.no_grad():
+        inference = runner.forward(hidden, route, probs, weight, weight, False)
+    assert not inference.saved_tensors
+    assert all(not data.numel() for data in launch.call_args.args[0][-2:])
+    fallback = runner.forward(torch.zeros_like(hidden), replace(route, indexed_dispatch=False),
+                              probs, weight, weight, True)
+
+    runner.backward(dy, fallback.saved_tensors, fallback.metadata, weight, weight)
+    assert not launch.call_args.kwargs["indexed_dispatch"]
+    assert permute.call_count == 1 + recompute
+    if recompute:
+        assert permute.call_args_list[0].args[3].data_ptr() == workspace.routed_buffer.data_ptr()
+
+    permute.reset_mock()
+    for state, expected_x, expected_ids, expected_probs in (
+        (later, later_hidden, later_indices, later_probs), (indexed, hidden, indices, received_probs),
+    ):
+        runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        assert launch.call_args.kwargs["indexed_dispatch"]
+        buffers = launch.call_args.args[0]
+        dy_source = buffers[2]
+        replay_source, saved_indices, saved_probabilities = buffers[-3:]
+        assert saved_indices is state.saved_tensors[-2]
+        assert saved_probabilities is state.saved_tensors[-1]
+        torch.testing.assert_close(saved_indices, expected_ids)
+        torch.testing.assert_close(saved_probabilities, expected_probs)
+        torch.testing.assert_close(dy_source, dy)
+        if recompute:
+            assert replay_source.untyped_storage().data_ptr() == dy_source.untyped_storage().data_ptr()
+            assert replay_source.data_ptr() - dy_source.data_ptr() == dy.numel() * dy.element_size()
+            torch.testing.assert_close(replay_source, expected_x)
+        else:
+            assert not replay_source.numel()
+            assert buffers[17] is state.saved_tensors[0]
+    permute.assert_not_called()
 
 
 @pytest.mark.parametrize('weighted,dtype,strided',

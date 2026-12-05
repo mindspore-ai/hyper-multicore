@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+#define HMC_MX_INDEXED_BACKWARD
 #include "common/mega_moe/mxfp8_worker.h"
 #include "hyper_mega_moe_mxfp8_grad_tiling_key.h"
 template <int8_t MX_MIX>

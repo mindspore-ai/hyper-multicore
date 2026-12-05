@@ -25,7 +25,7 @@ from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay, _ranges
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INPUT_REPLAY_GET, RUNTIME_INPUT_COUNT
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
@@ -217,7 +217,7 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, p
                        prioritize_routed=prioritize_routed, apply_probs_before_fc2=True, shared_intermediate_size=128 if shared else None,
                        shared_stage_endpoints=("down", "dx") if shared else (None, None),
                        partial_weight_grad_dtype="float32" if fp32 else None,
-                       recompute=recompute, fuse_backward_epilogue=True)
+                       recompute=recompute, fuse_backward_epilogue=True, fuse_token_permute=True)
     tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True) if shared else None
     main_graph = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     merged = fuse_input_replay(main_graph, spec)
@@ -227,7 +227,10 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, p
     assert serialize_runtime_config(cfg)
     combine = cfg.all_tasks[ranges["combine"].start]
     replay = cfg.all_tasks[ranges["restore_input_dispatch"].start]
+    # The ordinary launch still reads the aliased source on the same graph.
     assert replay.inputs[1].input_position == combine.outputs[0].input_position
+    assert all(cfg.all_tasks[tid].extra_value_0 == INPUT_REPLAY_GET for tid in ranges["restore_input_dispatch"])
+    assert all(cfg.all_tasks[tid].extra_value_0 == 0 for tid in ranges["dispatch"])
     for tid in ranges["backward_restore_dx"]:
         task = cfg.all_tasks[tid]
         assert task.inputs[0].input_position == combine.outputs[0].input_position
@@ -235,14 +238,16 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, p
     _drain(cfg)
 
 
-def test_input_replay_does_not_add_a_symmetric_allocation():
-    spec = MegaMoeSpec(4096, 7168, 2560, 64, 8, None, 262144, 8, None, 0, 32,
+@pytest.mark.parametrize("tokens,top_k,expected_rows", [(4096, 8, 32768), (4096, 1, 8192), (49152, 1, 65536)])
+def test_indexed_source_capacity_is_independent_of_input_recomputation(tokens, top_k, expected_rows):
+    spec = MegaMoeSpec(tokens, 7168, 2560, 64, top_k, None, 262144, 8, None, 0, 32,
         precision='mxfp8', architecture=3510, dispatch_mode='pull',
-        recompute=MegaMoeRecomputeOptions(permute=True))
+        recompute=MegaMoeRecomputeOptions(permute=True), fuse_token_permute=True)
     before = dict(_bound_workspace_allocations(
         replace(spec, recompute=MegaMoeRecomputeOptions()), torch.bfloat16, 32768))
     after = dict(_bound_workspace_allocations(spec, torch.bfloat16, 32768))
     assert after == before
+    assert after["source_buffer"].shape == (expected_rows, 7168)
 
 
 @pytest.mark.parametrize('ep,split', [(2, 32), (8, 64), (64, 128)])
@@ -273,12 +278,13 @@ def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, v
     spec = MegaMoeSpec(128, 512, 128, 2, 2, None, 512, 1, None, 0, 4,
         precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
         shared_intermediate_size=128, shared_stage_endpoints=(None, endpoint), fuse_backward_epilogue=True,
-        partial_weight_grad_dtype='float32',
+        partial_weight_grad_dtype='float32', fuse_token_permute=True,
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
     original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     merged = fuse_input_replay(original, spec)
     cfg, ranges = merged.config, _ranges(merged.graph)
+    assert all(cfg.all_tasks[tid].extra_value_0 == INPUT_REPLAY_GET for tid in ranges['restore_input_dispatch'])
     worker = spec.num_cube_cores
     split, fifo_begin = worker_queue_bounds(cfg, worker)
     replay = cfg.vector_task_indices[split:fifo_begin]

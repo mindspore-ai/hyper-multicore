@@ -477,6 +477,7 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `udma_dual_qp` | `None`（自动） | `ascend950` 且运行时为 UDMA、QP 数至少为 2 时开启；显式 `False` 关闭，显式 `True` 要求满足上述条件。MXFP8 双 QP 从原生适配器 ABI 7 开始支持。 |
 | `pair_peer_puts` | `None`（跟随双 QP） | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；可显式关闭，开启要求双 QP 生效。 |
 | `compute_split` | `None` | `token_wave` 中的计算 Tile 行数。省略时用 256，显式值接受 256 或 512。其他调度要求 `None`。 |
+| `fuse_token_permute` | `True` | 统一控制前向输入和反向输出梯度的索引 Dispatch。开启输入重算时，反向输入恢复也复用同一份索引。实际生效条件见下文。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -505,6 +506,30 @@ experts = MegaMoeExperts(
 同一个 EP 组的对应层必须使用一致的有效配置，同一个 workspace 不能切换通信模式。
 参数、checkpoint 与优化器状态由外层模型管理，接入方式见
 [Checkpoint 与参数归属](../examples/README.md#checkpoint与参数归属)。
+
+### 正反向 Permute 与索引 Dispatch
+
+`fuse_token_permute` 默认在 `ascend950` MXFP8 上启用，要求分布式设备路由、整专家执行、UDMA Pull、
+FC2 前加权、128 行 Dispatch 和 `hidden_size <= 32768`。每 rank 输入须按 128 行对齐，且 Top-K 展开后
+最多 32,768 条路由，配置的 AIV 数须能覆盖 MetaData 的对齐分组。冷启动、源缓冲区扩容、FC2 后加权、
+Push、Token Wave 以及其他不满足条件的组合沿用外部 Permute。
+
+需要反向且本轮前向使用索引 Dispatch 时，前向为每条接收行保存源端 token 行号（`int32`）和路由概率（FP32）。
+反向按行号拉取输出梯度 `dY`，并在接收端恢复对应的路由概率。配置 `MegaMoeRecomputeOptions(permute=True)` 时，恢复原始输入 `X`
+也使用同一份行号表。关闭输入重算时，反向使用前向保存的量化 `X`，`dY` 仍走索引 Dispatch。
+前向走外部 Permute 时，反向 `dY` 和启用的 `X` 重算也沿用普通路径。
+
+反向在同一对称源缓冲区的前 `T` 行暂存 `dY`，需要恢复 `X` 时使用接下来的 `T` 行，`T` 是本轮每 rank
+的 token 数。输入重算开关只改变 `X` 的使用方式，两个配置采用相同的源区容量。Top-K ≥ 2 复用已有
+`workspace token 容量 × top_k` 行。Top-1 的索引源区额外确保能容纳 `2 × min(workspace token 容量, 32768)` 行。
+同一个执行资源组共用源区，每次待反向调用独立保留行号和概率。见[资源共享与关闭](#资源共享与关闭)。
+显式设置 SHMEM Heap 上限时，预算须覆盖索引记录和 Top-1 源区预留。保留原有预算可配置
+`MegaMoeTuningOptions(fuse_token_permute=False)`，使前向和反向均使用普通重排。
+
+启用索引 Dispatch 时，设备 MetaData 生成专家内稳定行序、逆映射和索引暂存布局。每个 AIV 在首次
+处理一个远端 peer 时读取该 peer 的整段索引和路由权重。连续处理同一 peer 的分片时复用这段索引。
+多个 peer 共用一个 AIV 且交错执行时，切换 peer 会重新预取。各 Dispatch 分片沿用原有完成事件。
+Profiler 中的 `Dispatch_IndexPrefetch` 是触发预取的 Dispatch 的子区间，时长已计入父任务。
 
 ### UDMA 双 QP 与成对 PUT
 
@@ -790,8 +815,8 @@ recompute = MegaMoeRecomputeOptions(
 这些选项只用于 MXFP8；共享选项要求开启融合共享专家。整模块 checkpoint 仍由外层框架负责，
 不应为了打开选择性重算而同时重复开启相同范围的整模块重算。
 
-本分支使用 MX native ABI 11 和量化描述版本 3，必须配套重新构建 native payload；旧 ABI 会明确拒绝加载。
+MXFP8 使用 native ABI 15 和量化描述版本 3，须配套构建 native payload。
 
 恢复 FC1 输入、路由和共享专家激活时，量化 task 只输出列轴数据与 scale，不分配或写回无消费者的行轴 HBM 缓冲。
 这保留 CANN 原有列轴数值及 UB 队列处理，尚未省去内部行轴量化计算。共享整 MLP 的 FC1 重放仍需行轴输入。
-重排恢复目前在融合反向入口执行；其恢复时机、前向释放粒度与非融合实现不同，峰值和收益需实测。
+输入恢复路径见[正反向 Permute 与索引 Dispatch](#正反向-permute-与索引-dispatch)。
