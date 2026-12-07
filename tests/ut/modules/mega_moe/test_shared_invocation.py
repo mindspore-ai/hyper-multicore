@@ -187,7 +187,7 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
     """A shared plan must never reuse activations or event views of an older call."""
     resources = backend.Resources.__new__(backend.Resources)
     resources.spec = SimpleNamespace(dispatch_mode='pull', hidden_size=64,
-                                     intermediate_size=128, local_experts=6)
+                                     intermediate_size=128, local_experts=6, forward_dispatch_dtype='bf16')
     first_event, second_event = torch.zeros(16), torch.ones(16)
     resources.workspace = SimpleNamespace(prepare_event_counters=Mock(side_effect=[first_event, second_event]))
     plan = object()

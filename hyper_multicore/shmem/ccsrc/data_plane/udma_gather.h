@@ -7,6 +7,7 @@
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 namespace hyper_multicore::shmem::data_plane {
 struct UdmaGetSpan {
+  static constexpr uint32_t kWqes = 1;
   GM_ADDR destination;
   GM_ADDR source;
   uint32_t bytes;
@@ -24,6 +25,19 @@ __aicore__ inline void post_gather_span(const UdmaGetSpan &get, __ubuf__ uint8_t
   }
 }
 
+struct UdmaGetPair {
+  static constexpr uint32_t kWqes = 2;
+  UdmaGetSpan first;
+  UdmaGetSpan second;
+  uint32_t end;
+};
+
+__aicore__ inline void post_gather_span(const UdmaGetPair &get, __ubuf__ uint8_t *scratch,
+                                       int32_t peer, uint32_t qp, aclshmemx_submit_state_t &state, bool last) {
+  post_gather_span(get.first, scratch, peer, qp, state, false);
+  post_gather_span(get.second, scratch, peer, qp, state, last);
+}
+
 /** Complete a gather of up to 128 ordered entries on the caller-owned QPs.
  * `span` coalesces consecutive entries. Stripe at the closest boundary between spans.
  */
@@ -39,12 +53,13 @@ __aicore__ inline void gather_udma_complete(uint32_t entries, uint32_t entry_byt
   // Choosing the following boundary can place the crossing span on QP0.
   const uint32_t first_slots = cut < bytes ? cut / entry_bytes + 1 : entries;
   const uint32_t slots = entries + (cut < bytes);
+  auto pending = span(0, entries);
+  constexpr uint32_t kSpanWqeBytes = decltype(pending)::kWqes * kWqeBytes;
   AscendC::TBuf<AscendC::TPosition::VECCALC> staging;
-  pipe.InitBuffer(staging, slots * kWqeBytes);
+  pipe.InitBuffer(staging, slots * kSpanWqeBytes);
   auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
   aclshmemx_submit_state_t state{};
   uint32_t qp = 0;
-  auto pending = span(0, entries);
   while (pending.end < entries) {
     const auto get = span(pending.end, entries);
     const uint32_t begin = pending.end * entry_bytes;
@@ -55,7 +70,7 @@ __aicore__ inline void gather_udma_complete(uint32_t entries, uint32_t entry_byt
     post_gather_span(pending, scratch, peer, qp, state, switch_qp);
     if (switch_qp) {
       qp = 1;
-      scratch += first_slots * kWqeBytes;
+      scratch += first_slots * kSpanWqeBytes;
       state = aclshmemx_submit_state_t{};
     }
     pending = get;

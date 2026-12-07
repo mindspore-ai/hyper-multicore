@@ -17,6 +17,7 @@
 #include "common/mega_moe/adapters/arch35/backward_epilogue.h"
 #ifdef HMC_MX_INDEXED_FORWARD
 #include "common/mega_moe/adapters/arch35/token_unpermute.h"
+#include "common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h"
 #endif
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 #include "common/mega_moe/indexed_dispatch.h"
@@ -35,13 +36,37 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
+#ifdef HMC_MX_INDEXED_FORWARD
+  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DiagnosticMode mode,
+                                      CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    if (launch->version != MX_INDEXED_MXFP8_DISPATCH_VERSION) {
+      if (has_ready) WaitForDeviceReady(meta);
+      return;
+    }
+#ifndef __DAV_CUBE__
+    if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
+    const uint32_t local_ready = meta.completion_event - ATOMIC_ADD_VALUE_LEN - 1;
+    const bool profile = mode == DiagnosticMode::PROFILE;
+    const uint64_t start = profile ? recorder.Now() : 0;
+    QuantizeXRow(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE);
+    if (profile) recorder.Record(0x1000E, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    TriggerEvent(local_ready);
+    if (worker_id_ == ReadyLeader() || !has_ready) WaitForDependency(local_ready);
+    if (has_ready) WaitForDeviceReady(meta);
+#endif
+  }
+#endif
+
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
   __aicore__ inline void ProcessEpilogue(DiagnosticMode mode, CycleTraceRecorder &recorder) {
     using namespace MulticoreMx;
     const auto launch = Launch();
     if (launch->unpermute_event == 0 || !IsActiveVectorWorker()) return;
-    const uint32_t indexed_operands = launch->version == MX_INDEXED_DISPATCH_VERSION
-        ? MX_INDEXED_DISPATCH_OPERANDS : 0;
+    const uint32_t indexed_operands = launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION
+        ? MX_INDEXED_DISPATCH_OPERANDS + MX_QUANT_X_ROW_OPERANDS
+        : (launch->version == MX_INDEXED_DISPATCH_VERSION ? MX_INDEXED_DISPATCH_OPERANDS : 0);
     const uint32_t mapping = launch->buffer_count - indexed_operands - 2;
     const uint32_t output = mapping + 1;
     const uint64_t top_k = launch->unpermute_top_k;
@@ -131,7 +156,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case TaskType::TASK_SHMEM_PUT_MEM_SIGNAL:
       case TaskType::TASK_SHMEM_GET_MEM:
 #ifdef HMC_MX_INDEXED_FORWARD
-        if (task.task_type == TaskType::TASK_SHMEM_GET_MEM && launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION) {
+        if (task.task_type == TaskType::TASK_SHMEM_GET_MEM &&
+            (launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION ||
+             launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION)) {
           MulticoreMx::RunIndexedDispatch(task, input_list, input_list[TILING_IDX], launch, worker_id_,
                                          indices_prefetched_, {recorder, task_id, task.task_index, owner_id});
           break;
@@ -559,11 +586,13 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
   const bool wave = launch->version == 2 && launch->wave_buffer != 0;
+  const bool quant_x_row = launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
+  const uint32_t forward_tail = MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS +
+                                (quant_x_row ? MulticoreMx::MX_QUANT_X_ROW_OPERANDS : 0);
 #ifdef HMC_MX_INDEXED_FORWARD
-  const bool indexed = !Backward && launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION &&
+  const bool indexed = !Backward && (launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION || quant_x_row) &&
                        !launch->wave_buffer &&
-                       launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS +
-                                               MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS;
+                       launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail;
 #elif defined(HMC_MX_INDEXED_BACKWARD)
   const bool indexed = Backward && launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION &&
                      !launch->wave_buffer &&
@@ -581,7 +610,7 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
       (Backward || wave || launch->unpermute_top_k == 0 || launch->unpermute_top_k > 512 ||
        launch->hidden <= 0 || launch->local_tokens <= 0 || launch->unpermute_ub_bytes == 0 ||
        launch->buffer_count < MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 2 +
-                                  (indexed ? MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS : 0))) AscendC::Trap();
+                                  (indexed ? forward_tail : 0))) AscendC::Trap();
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
   const uint64_t offset = words[0];
   if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();

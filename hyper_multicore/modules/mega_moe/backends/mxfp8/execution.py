@@ -68,11 +68,16 @@ class _ForwardBuffers:
 def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor) -> _ForwardBuffers:
     """Allocate from known capacity without consuming current route counts."""
     spec, workspace, device = resources.spec, resources.workspace, rows.device
-    dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-                if spec.dispatch_mode == 'pull' else workspace.expert_buffer)
+    if spec.forward_dispatch_dtype == "mxfp8":
+        dispatch = rows.new_empty(0)
+        x = (*_row_buffers(capacity, spec.hidden_size, device), dispatch, dispatch)
+    else:
+        dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
+                    if spec.dispatch_mode == 'pull' else workspace.expert_buffer)
+        x = _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device)
     return _ForwardBuffers(
         dispatch,
-        _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device),
+        x,
         _quantized_buffers(capacity, spec.intermediate_size, spec.local_experts, device),
         torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device),
         torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device),
@@ -224,6 +229,12 @@ class MXFP8Execution:
         spec = plan.spec
         dispatch_buffer = prepared.dispatch
         source_buffer = workspace.source_buffer if pull else route.routed_tokens
+        quantize_source = spec.forward_dispatch_dtype == "mxfp8"
+        if quantize_source:
+            planned_elements = spec.local_num_tokens * spec.hidden_size
+            source_bytes = source_buffer.view(torch.uint8).view(-1)
+            source_buffer = source_bytes[:planned_elements]
+            source_scale = source_bytes[planned_elements:planned_elements + planned_elements // 32]
         x_row, x_scale, x_col, x_col_scale = prepared.x
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
@@ -275,6 +286,8 @@ class MXFP8Execution:
                     token_ids = received_probs = route.unpermute_mapping[:0]
                 buffers.extend((route.unpermute_mapping, workspace.dispatch_indices, index_staging,
                                 token_ids, received_probs))
+            if quantize_source:
+                buffers.extend((hidden.reshape(-1, spec.hidden_size).contiguous(), source_scale))
             if indexed_dispatch or unpermute_event:
                 self._launch(buffers, plan.forward, events, plan, indexed_dispatch=indexed_dispatch,
                              unpermute_event=unpermute_event)

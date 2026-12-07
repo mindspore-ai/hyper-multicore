@@ -114,9 +114,10 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
             and host.native_operator == 'HyperMegaMoeMxfp8' and not host.wave_descriptor):
         cfg = host.config
         queues = [range(q.begin, q.end, q.stride) for q in cfg.worker_queues[spec.num_cube_cores:]]
-        # Each worker emits at most one prefetch and one Unpermute record.
+        # Reserve records for the worker prologue, prefetch and Unpermute.
         vector_records = max((4 * len(queue) for queue in queues), default=0)
-        vector_records += int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
+        vector_records += (int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
+                           + int(spec.forward_dispatch_dtype == "mxfp8"))
         floors = {'task': (0, vector_records)}
     return prepare_mega_kernel_diagnostics(
         host.graph, host.config, kernel_name=host.native_operator, parameter_count=RUNTIME_INPUT_COUNT, device=device,
@@ -125,7 +126,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         vector_worker_stride=1,
         profile_record_floors=floors,
         profile_track=token_wave_track if host.wave_descriptor else None,
-        profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch', 0x1000D: 'TokenUnpermute'},
+        profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch',
+                             0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
     )
 

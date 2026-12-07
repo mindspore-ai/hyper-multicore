@@ -1,0 +1,37 @@
+diff --git a/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h b/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h
+--- a/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h
++++ b/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h
+@@ -26,7 +26,7 @@
+ public:
+     __aicore__ inline DynamicMxQuantTailAxisFP8() {}
+     __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, GM_ADDR mxScale,
+-                                const DynamicMxQuantTailAxisTilingData* tilingData);
++                                const DynamicMxQuantTailAxisTilingData* tilingData, int64_t coreIdx);
+     __aicore__ inline void Process();
+ 
+ private:
+@@ -117,13 +117,15 @@
+ 
+ template <typename T, typename U, int64_t SCALE_ALG>
+ __aicore__ inline void DynamicMxQuantTailAxisFP8<T, U, SCALE_ALG>::Init(
+-    GM_ADDR x, GM_ADDR y, GM_ADDR mxScale, const DynamicMxQuantTailAxisTilingData* tilingData)
++    GM_ADDR x, GM_ADDR y, GM_ADDR mxScale, const DynamicMxQuantTailAxisTilingData* tilingData,
++    int64_t coreIdx)
+ {
+ #if (__NPU_ARCH__ == 3510)
+     SetCtrlSpr<FLOAT_OVERFLOW_MODE_CTRL, FLOAT_OVERFLOW_MODE_CTRL>(0);
+ #endif
+     ParseTilingData(tilingData); // 获取TilingData数据
+ 
++    coreIdx_ = coreIdx;
+     GetGmParams(); // 计算核间GM地址偏移
+ 
+     GetUbParams(); // 计算核内切分参数
+@@ -160,7 +162,6 @@
+ template <typename T, typename U, int64_t SCALE_ALG>
+ __aicore__ inline void DynamicMxQuantTailAxisFP8<T, U, SCALE_ALG>::GetGmParams()
+ {
+-    coreIdx_ = GetBlockIdx();
+     coreColIdx_ = coreIdx_ % colTileNum_;
+     coreRowIdx_ = coreIdx_ / colTileNum_;
+     xGmOffset_ = coreRowIdx_ * rowNormalBlockNum_ * DIGIT_ONE * colNum_ +
