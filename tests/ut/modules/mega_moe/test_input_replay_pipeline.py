@@ -238,7 +238,7 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, p
     _drain(cfg)
 
 
-@pytest.mark.parametrize("tokens,top_k,expected_rows", [(4096, 8, 32768), (4096, 1, 8192), (49152, 1, 65536)])
+@pytest.mark.parametrize("tokens,top_k,expected_rows", [(4096, 8, 32768), (4096, 1, 8192), (49152, 1, 98304)])
 def test_indexed_source_capacity_is_independent_of_input_recomputation(tokens, top_k, expected_rows):
     spec = MegaMoeSpec(tokens, 7168, 2560, 64, top_k, None, 262144, 8, None, 0, 32,
         precision='mxfp8', architecture=3510, dispatch_mode='pull',

@@ -73,7 +73,7 @@ def require_capability(
 
 
 def _can_reserve_indexed_dispatch() -> bool:
-    """Resolve MTE fallback before computing the symmetric Heap reservation."""
+    """Check whether the active or requested engine can use indexed Dispatch storage."""
     config = shmem.debug_state()["config"]
     if config is not None:
         return config["data_engine"] == "mte_udma"
@@ -140,8 +140,11 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
-                if specification.get("fuse_token_permute") and transport != "udma":
-                    self.spec = replace(self.spec, fuse_token_permute=False)
+                if self.spec.fuse_token_permute or self.spec.fuse_token_unpermute:
+                    if self.spec.precision != "mxfp8" or transport != "udma":
+                        raise ValueError(
+                            f"Token permutation fusion requires MXFP8 with UDMA, got {self.spec.precision}/{transport}"
+                        )
                 # Resolve automatic defaults from the active runtime before compiling plans.
                 if specification.get("udma_dual_qp", False) is None:
                     enabled = (self.spec.architecture == 3510 and transport == "udma"
@@ -257,7 +260,7 @@ class _MegaMoeExecutionResources:
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints",
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
-                  "fuse_token_permute",
+                  "fuse_token_permute", "fuse_token_unpermute",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")

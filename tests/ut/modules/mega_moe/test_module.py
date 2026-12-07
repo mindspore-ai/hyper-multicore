@@ -1001,6 +1001,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                                      dispatch_mode="push", max_local_num_tokens=None,
                                      dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
                                      udma_dual_qp=False, pair_peer_puts=False,
+                                     fuse_token_permute=False, fuse_token_unpermute=False,
                                      partial_weight_grad_dtype=None)
         workspace = Mock()
         manager = Mock(root_group=root_group, heap_bytes=1024, epoch=0, workspaces=[], growth_records=[])
@@ -1093,6 +1094,29 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_explicit_token_fusion_rejects_unsupported_bound_engine(self) -> None:
+        """A resolved MTE runtime must fail before plan creation for either explicit opt-in."""
+        tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
+        spec = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 1, None, 0, 32,
+                           precision="mxfp8", architecture=3510, dispatch_mode="pull",
+                           apply_probs_before_fc2=True, transport_engine=None)
+        for option in ("fuse_token_permute", "fuse_token_unpermute"):
+            with self.subTest(option=option):
+                manager = Mock(root_group=None)
+                with (
+                    patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(spec, **{option: True})),
+                    patch.object(common_resources, "_get_heap_manager", return_value=manager),
+                    patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
+                    patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan") as build_plan,
+                    self.assertRaisesRegex(RuntimeError, "requires MXFP8 with UDMA, got mxfp8/mte"),
+                ):
+                    common_resources._MegaMoeExecutionResources(
+                        {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+                    )
+                build_plan.assert_not_called()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_execution_resource_construction_failure_rolls_back_manager_state(self) -> None:
         """Feature: construction failure rolls back manager state.
         Description: Fail plan creation after attaching the sole Runtime reference.
@@ -1103,6 +1127,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                                      dispatch_mode="push", max_local_num_tokens=None,
                                      dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
                                      udma_dual_qp=False, pair_peer_puts=False,
+                                     fuse_token_permute=False, fuse_token_unpermute=False,
                                      partial_weight_grad_dtype=None)
 
         manager = Mock(heap_bytes=1024, epoch=0, workspaces=[])
@@ -1145,6 +1170,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                                      dispatch_mode="push", max_local_num_tokens=None,
                                      dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
                                      udma_dual_qp=False, pair_peer_puts=False,
+                                     fuse_token_permute=False, fuse_token_unpermute=False,
                                      partial_weight_grad_dtype=None)
         growth_record = {"epoch": 1, "heap_bytes": 4096}
         manager = Mock(heap_bytes=2048, epoch=0, workspaces=[object()], growth_records=[])

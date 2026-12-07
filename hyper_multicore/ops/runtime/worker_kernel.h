@@ -159,12 +159,15 @@ class KernelWorkerBase {
                     getCubeWorkerCapacity(this->runtimeConfigPtr));
     }
     ProcessTasks(mode, recorder);
+    static_cast<Derived *>(this)->ProcessEpilogue(mode, recorder);
     if (meta.completion_event != 0) {
       CompleteDeviceReads(meta);
     }
   }
 
  protected:
+  __aicore__ inline void ProcessEpilogue(DiagnosticMode, CycleTraceRecorder &) {}
+
   __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId, uint32_t, CycleTraceRecorder *) {
     static_cast<Derived *>(this)->ExecuteComputeKernel(task);
   }

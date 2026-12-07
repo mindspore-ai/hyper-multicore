@@ -23,7 +23,7 @@ import pytest
 from tests.common.native_sources import native_source
 
 
-def _expected(payload, peers, experts, hidden, capacity, tokens, topk):
+def _expected(payload, peers, experts, capacity, tokens, topk):
     """Evaluate the bounded routing checks independently on the host."""
     rows = [payload[i * (experts + 3):(i + 1) * (experts + 3)] for i in range(peers)]
     mask = rows[0][2]
@@ -32,7 +32,7 @@ def _expected(payload, peers, experts, hidden, capacity, tokens, topk):
     for row in rows:
         if row[:3] != [0, tokens, mask] or sum(row[3:]) != tokens * topk:
             return False
-        if any(n < 0 or n > tokens or n * hidden > 2**31 - 1 for n in row[3:]):
+        if any(n < 0 or n > tokens for n in row[3:]):
             return False
     local = experts // peers
     return all(sum(sum(row[3 + dest * local:3 + (dest + 1) * local]) for row in rows) <= capacity
@@ -66,9 +66,9 @@ inline void Trap() { throw std::runtime_error("invalid bounded route"); }
 #include <iostream>
 using namespace hyper_multicore::moe_route;
 int main() {
-    int32_t p, e, h, t, k;
+    int32_t p, e, t, k;
     int64_t capacity;
-    while (std::cin >> p >> e >> h >> capacity >> t >> k) {
+    while (std::cin >> p >> e >> capacity >> t >> k) {
         std::vector<int32_t> counts(p * (e + 3));
         for (auto& value : counts) std::cin >> value;
         try {
@@ -79,7 +79,7 @@ int main() {
                 int64_t total = 0;
                 for (int expert = 0; expert < e; ++expert) {
                     const auto n = counts[base + 3 + expert];
-                    validation.Count(n, h);
+                    validation.Count(n);
                     total += n;
                 }
                 validation.SourceTotal(total);
@@ -122,7 +122,7 @@ def _validation_cases():
             capacity = max(sum(sum(rows[s * (experts + 3) + 3 + d * local:
                                           s * (experts + 3) + 3 + (d + 1) * local])
                                for s in range(peers)) for d in range(peers))
-            args = (peers, experts, 5120, capacity, tokens, topk)
+            args = (peers, experts, capacity, tokens, topk)
             cases.append((args, rows))
             # Every header/count condition is tested on the final source, not
             # just on this rank's portion of the exchanged count table.
@@ -143,13 +143,11 @@ def _validation_cases():
                 mixed[-experts - 1] |= 1 << 9
                 cases.append((args, mixed))
             if tokens:
-                cases.append(((peers, experts, 5120, capacity - 1, tokens, topk), rows))
+                cases.append(((peers, experts, capacity - 1, tokens, topk), rows))
                 changed = rows.copy()
                 index = next(i for i in range(3, experts + 3) if changed[i] > 0)
                 changed[index] -= 1
                 cases.append((args, changed))
-    # Valid counts can still exceed the element-offset integer bound.
-    cases.append(((1, 1, 2, 2**31 - 1, 2**31 - 1, 1), [0, 2**31 - 1, 15, 2**31 - 1]))
     return cases
 
 

@@ -43,6 +43,7 @@ class DiagnosticSpec:
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None
     profile_track: Callable[[int, int], tuple[str, int]] | None = None
     profile_stage_names: Mapping[int, str] | None = None
+    profile_separate_spans: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)

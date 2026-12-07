@@ -36,7 +36,7 @@ STUB = r'''
 #define GM_ADDR uint8_t*
 #define ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE 256
 namespace AscendC {
-enum class TPosition { VECOUT };
+enum class TPosition { VECOUT, VECCALC };
 inline void Trap() { throw std::runtime_error("Trap"); }
 struct Tensor { uint8_t* p; uint8_t* GetPhyAddr() { return p; } };
 template<TPosition P> struct TBuf {
@@ -44,7 +44,11 @@ template<TPosition P> struct TBuf {
   template<typename T> Tensor Get() { return {data.data()}; }
 };
 struct TPipe {
-  template<TPosition P> void InitBuffer(TBuf<P>& b, uint32_t bytes) { b.data.resize(bytes); }
+  static inline uint8_t* staging_end = nullptr;
+  template<TPosition P> void InitBuffer(TBuf<P>& b, uint32_t bytes) {
+    b.data.resize(bytes);
+    staging_end = b.data.data() + bytes;
+  }
 };
 }
 struct Operation { uint8_t* dst; uint8_t* src; uint8_t* scratch; uint32_t bytes; int peer; uint32_t qp; };
@@ -62,6 +66,22 @@ template<typename T> void aclshmemx_udma_qp_get_nbi(
     uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int) { post(d,s,u,n,p,q); }
 template<typename T> void aclshmemx_udma_qp_put_nbi(
     uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int) { post(d,s,u,n,p,q); }
+struct aclshmemx_submit_state_t { std::vector<Operation> operations; };
+struct aclshmemx_defer_t { aclshmemx_submit_state_t& state; };
+struct aclshmemx_submit_t { aclshmemx_submit_state_t& state; };
+template<typename T> void aclshmemx_udma_qp_get_nbi(
+    uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int,aclshmemx_defer_t action) {
+  auto& operations=action.state.operations;
+  auto* slot=u + operations.size()*64;
+  if (slot + 64 > AscendC::TPipe::staging_end) throw std::runtime_error("Staging overflow");
+  operations.push_back({d,s,slot,n,p,q});
+}
+template<typename T> void aclshmemx_udma_qp_get_nbi(
+    uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int event,aclshmemx_submit_t action) {
+  aclshmemx_udma_qp_get_nbi<T>(d,s,u,n,p,q,event,aclshmemx_defer_t{action.state});
+  for (const auto& op:action.state.operations) post(op.dst,op.src,op.scratch,op.bytes,op.peer,op.qp);
+  action.state.operations.clear();
+}
 inline void aclshmemx_udma_qp_quiet(int peer,uint32_t qp) {
   for (auto i=pending.begin();i!=pending.end();) {
     if (i->peer==peer && i->qp==qp) { completed.push_back(*i); i=pending.erase(i); }
@@ -76,9 +96,41 @@ inline int my_pe() { return 0; }
 PROGRAM = r'''
 #define __NPU_ARCH__ 3510
 #include "data_plane/dual_qp_rma.h"
+#include "data_plane/udma_gather.h"
 #include <iostream>
 using namespace hyper_multicore::shmem::data_plane;
 void check(bool value) { if(!value) throw std::runtime_error("assertion failed"); }
+
+void check_gather(const std::vector<uint32_t>& spans, uint32_t expected_qp0_rows, bool dual_qp) {
+  constexpr uint32_t row_bytes=7168*2;
+  std::vector<uint32_t> tokens;
+  for (uint32_t count:spans) {
+    uint32_t token=tokens.empty()?0:tokens.back()+3;
+    for (uint32_t row=0;row<count;++row) tokens.push_back(token+row);
+  }
+  std::vector<uint8_t> source((tokens.back()+1)*row_bytes);
+  std::vector<uint8_t> destination(tokens.size()*row_bytes);
+  auto span=[&](uint32_t begin,uint32_t limit) {
+    auto end=begin+1;
+    for (;end<limit && tokens[end]==tokens[begin]+end-begin;++end) {}
+    return UdmaGetSpan{destination.data()+begin*row_bytes,source.data()+tokens[begin]*row_bytes,
+                       (end-begin)*row_bytes,end};
+  };
+  AscendC::TPipe pipe;
+  completed.clear();max_pending=0;
+  gather_udma_complete(tokens.size(),row_bytes,1,dual_qp,pipe,span);
+  check(pending.empty() && completed.size()==spans.size());
+  check(max_pending==static_cast<int>(spans.size()));
+  uint32_t cursor=0;
+  for (size_t i=0;i<spans.size();++i) {
+    const auto& op=completed[i];
+    check(op.bytes==spans[i]*row_bytes && op.dst==destination.data()+cursor*row_bytes);
+    check(op.src==source.data()+tokens[cursor]*row_bytes);
+    check(op.qp==static_cast<uint32_t>(cursor>=expected_qp0_rows));
+    cursor+=spans[i];
+  }
+}
+
 int main() {
   // Addresses are recorded, not dereferenced: exercise multi-batch transfers
   // without allocating GiB of test data or making out-of-range memory accesses.
@@ -111,13 +163,27 @@ int main() {
   try { transfer_dual_qp_complete<true,uint8_t>(base,base,1024,1); }
   catch(const std::runtime_error&) { rejected=true; }
   check(rejected);
+  UdmaByteRequest indices[2]{{base,base,4096,1},{base,base,4096,33}};
+  completed.clear();max_pending=0;
+  get_peer_pair_complete(indices);
+  check(pending.empty() && max_pending==2 && completed.size()==2);
+  check(completed[0].qp==0 && completed[0].peer==1 && completed[1].qp==0 && completed[1].peer==33);
+
+  check_gather(std::vector<uint32_t>(64,1),48,true);
+  check_gather(std::vector<uint32_t>(128,1),96,true);
+  check_gather({46,8,10},46,true);
+  check_gather({40,10,14},50,true);
+  check_gather({64},64,true);
+  check_gather({60,4},60,true);
+  check_gather({4,60},4,true);
+  check_gather(std::vector<uint32_t>(128,1),128,false);
   std::cout<<"dual-QP batching and completion contract PASS\n";
 }
 '''
 
 
 def test_actual_dual_qp_request_batching(tmp_path):
-    """Exact byte coverage and no live UB reuse, including empty and >256MiB tails."""
+    """Check peer batches and whole gather spans, with exact coverage and exclusive UB slots."""
     compiler = shutil.which('g++')
     if compiler is None:
         pytest.skip('g++ required for native transport protocol replay')

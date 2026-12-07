@@ -99,39 +99,92 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
         route.prepare_topk_route(tensor, object(), object(), spec, None, workspace, select_placement=placement)
 
 
-@pytest.mark.parametrize('ep,experts,cubes,fits', [(8, 64, 4, True), (8, 64, 2, False), (40, 640, 32, False)])
-def test_indexed_route_requires_enough_metadata_workers(ep, experts, cubes, fits):
-    """Keep the external Permute path for geometries that exceed the indexed launch grid."""
-    spec = replace(specification(), ep_size=ep, num_experts=experts, num_cube_cores=cubes)
-    assert route._indexed_metadata_fits(spec) is fits
+@pytest.mark.parametrize('initial_tokens,ep', [(0, 64), (4096, 64), (16512, 64), (16512, 1)],
+                         ids=['cold', 'grow', 'warm', 'warm-singleton'])
+def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeypatch):
+    """Preserve indexed Dispatch when a large route creates or grows the source buffer."""
+    tokens, plan_tokens, experts, top_k = 16385, 16512, 16 * ep, 8
+    spec = replace(specification(), device_route_capacity_factor=1.0, ep_size=ep, num_experts=experts,
+                   num_cube_cores=32, top_k=top_k, fuse_token_permute=True)
+    hidden = torch.zeros((tokens, spec.hidden_size), dtype=torch.bfloat16)
+    flat_ids = torch.arange(tokens * top_k, dtype=torch.int32) % experts
+    ids = flat_ids.view(tokens, top_k)
+    probabilities = torch.ones_like(ids, dtype=torch.float32)
+    counts = torch.zeros((ep, experts), dtype=torch.int32)
+    metadata = _unpack_route_metadata(*packed_metadata(counts, spec), spec, plan_tokens)
+    fields = ('dispatch_src_off', 'dispatch_target_off', 'dispatch_size', 'combine_src_off',
+              'combine_target_off', 'combine_size', 'group_list')
+    views = [getattr(metadata.for_kernel(unit), attr) for unit in (1, spec.hidden_size) for attr in fields]
+    workspace = SimpleNamespace(routed_slots=0, source_buffer=None, dispatch_indices=None,
+                                route_preparation_stream=Mock(), wait_for_reuse=Mock())
+
+    def reserve(rows, _capacity):
+        slots = rows * top_k
+        if workspace.routed_slots < slots:
+            index_words = 8 * ((slots + 7) // 8 * 8) + 3 * ep
+            workspace.source_buffer = torch.empty((slots, spec.hidden_size), dtype=hidden.dtype)
+            workspace.dispatch_indices = torch.zeros(index_words, dtype=torch.int32)
+            workspace.routed_slots = slots
+
+    reserve(initial_tokens, None)
+    expected_sort_words = 6 * ((flat_ids.numel() + 7) // 8 * 8)
+    expected_end = 8 * ((flat_ids.numel() + 7) // 8 * 8) + 3 * ep
+    submitted_indices = []
+    recorded_tensors = []
+
+    def indexed(*operands):
+        if ep == 1:
+            workspace.wait_for_reuse.assert_called_once_with(stream=workspace.route_preparation_stream)
+        else:
+            workspace.wait_for_reuse.assert_not_called()
+        payload = operands[-2]
+        assert operands[-1] == 64
+        assert (payload is workspace.dispatch_indices) == (initial_tokens == plan_tokens)
+        submitted_indices.append(payload)
+        payload[expected_sort_words:expected_end].fill_(5)
+        return views
+
+    monkeypatch.setattr(route.torch.npu, 'current_stream', lambda _: Mock())
+    monkeypatch.setattr(route.torch.npu, 'stream', lambda _: nullcontext())
+    monkeypatch.setattr(route, '_dynamic_route_payload', lambda *_, **__: (counts[0], object(), False))
+    monkeypatch.setattr(route, '_start_dynamic_gather', lambda *_: (counts, Mock()))
+    monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', indexed)
+    monkeypatch.setattr(route, '_permute_dynamic_pull', Mock(side_effect=AssertionError('external Permute')))
+    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, _: recorded_tensors.append(tensor))
+    monkeypatch.setattr('hyper_multicore._device.device_ub_bytes', lambda _: 256 * 1024)
+    result = _prepare_bounded_route(hidden, ids, flat_ids, spec, None, workspace, 15, reserve,
+                                    probabilities=probabilities)
+    assert result.indexed_dispatch
+    assert result.metadata.local_num_tokens == tokens
+    assert result.metadata.plan_tokens == plan_tokens
+    assert workspace.routed_slots == plan_tokens * top_k
+    assert any(tensor is submitted_indices[0] for tensor in recorded_tensors) == (initial_tokens < plan_tokens)
+    assert int(workspace.dispatch_indices[expected_sort_words]) == 5
+    assert int(workspace.dispatch_indices[expected_end - 1]) == 5
 
 
 @pytest.mark.parametrize('fail,growth,feature', [
     (False, False, None), (False, True, None), (True, False, None), (True, True, None),
     (False, False, 'wave'), (False, True, 'wave'),
     (False, False, 'shared'), (False, True, 'shared'), (True, False, 'shared'), (False, False, 'invalid_shared'),
-    (False, True, 'top1_reserved'),
 ])
 def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth, feature):
     """Overlap steady permutation with count exchange and order scratch with metadata."""
     wave = feature == 'wave'
     invalid_shared = feature == 'invalid_shared'
     shared = feature in ('shared', 'invalid_shared')
-    top1_reserved = feature == 'top1_reserved'
     spec = replace(specification(), device_route_capacity_factor=1.0,
                    shared_intermediate_size=64 if shared else None)
-    if top1_reserved:
-        spec = replace(spec, top_k=1, fuse_token_permute=True)
-    tokens, plan_tokens = (256, 256) if top1_reserved else (3, 128)
+    tokens, plan_tokens = 3, 128
     events = []
     work = Mock()
     work.wait.side_effect = lambda: events.append('gather_wait')
     caller = SimpleNamespace(wait_stream=lambda stream: events.append('join'))
     side = SimpleNamespace(wait_stream=lambda stream: None,
                            synchronize=lambda: events.append('validate'))
-    source = SimpleNamespace(shape=(256, 4)) if top1_reserved or not growth else None
+    source = SimpleNamespace(shape=(256, 4)) if not growth else None
     workspace = SimpleNamespace(route_preparation_stream=side, source_buffer=source,
-                                routed_slots=128 if top1_reserved else 256)
+                                routed_slots=256)
     tensor = SimpleNamespace(shape=(tokens, 4), device=SimpleNamespace(type='npu', index=0),
                              numel=lambda: tokens,
                              record_stream=lambda stream: None)
