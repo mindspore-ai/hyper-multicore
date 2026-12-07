@@ -130,3 +130,52 @@ with patch.object(torch.ops, 'load_library') as load:
         result = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[3],
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_mega_kda_ops_wrappers_and_varlen_guard(self):
+        """Feature: MegaKda torch.ops wrappers and varlen metadata guard.
+        Description: Forward mega_kda, mega_kda_grad, and mega_kda_decode through mocked ops and test has_varlen guard.
+        Expectation: Wrappers forward exact arguments and reject has_varlen=True when varlen_meta is None.
+        """
+        dummy = ops.torch.zeros((1,), dtype=ops.torch.bfloat16)
+        with (
+            patch.object(ops, "_load_native") as load_native,
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda", create=True) as fwd_op,
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda_grad", create=True) as bwd_op,
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda_decode", create=True) as dec_op,
+        ):
+            fwd_args = (dummy,) * 23
+            with self.assertRaisesRegex(ValueError, "varlen_meta is required"):
+                ops.mega_kda(
+                    *fwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    head_groups=1, num_segs=1, proj_m_tile=0, o_proj_m_tile=64,
+                    use_full_rank_gate=False, has_lower_bound=True, lower_bound=-5.0,
+                    norm_eps=1e-6, scale=0.088, has_varlen=True,
+                )
+            self.assertIs(
+                ops.mega_kda(
+                    *fwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    head_groups=1, num_segs=1, proj_m_tile=0, o_proj_m_tile=64,
+                    use_full_rank_gate=False, has_lower_bound=True, lower_bound=-5.0,
+                    norm_eps=1e-6, scale=0.088,
+                ),
+                fwd_op.return_value,
+            )
+            bwd_args = (dummy,) * 17
+            with self.assertRaisesRegex(ValueError, "varlen_meta is required"):
+                ops.mega_kda_grad(
+                    *bwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    cp_mode=0, has_lower_bound=True, lower_bound=-5.0, norm_eps=1e-6, scale=0.088,
+                    has_varlen=True,
+                )
+            self.assertIs(
+                ops.mega_kda_grad(
+                    *bwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    cp_mode=0, has_lower_bound=True, lower_bound=-5.0, norm_eps=1e-6, scale=0.088,
+                ),
+                bwd_op.return_value,
+            )
+            dec_args = (dummy,) * 18
+            self.assertIs(ops.mega_kda_decode(*dec_args, num_heads=2, head_dim=128), dec_op.return_value)
+            self.assertEqual(load_native.call_count, 5)

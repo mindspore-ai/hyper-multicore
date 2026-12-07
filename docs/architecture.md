@@ -1,7 +1,7 @@
 # HyperMulticore 架构
 
 本文解释 megakernel 的编程方式、执行机制和状态管理，面向使用框架组织计算的开发者。
-MegaMoE、MegaGate 和 MegaMHC 的接口与用法见[Python 接口导航](../hyper_multicore/README.md)。修改代码应遵守的职责、依赖与正确性约束见[架构规则](../.agent/rules/architecture.md)，开发流程与导航见[开发入口](../AGENTS.md)。
+MegaMoE、MegaGate、MegaMHC 和 MegaKDA 的接口与用法见[Python 接口导航](../hyper_multicore/README.md)。修改代码应遵守的职责、依赖与正确性约束见[架构规则](../.agent/rules/architecture.md)，开发流程与导航见[开发入口](../AGENTS.md)。
 
 ## 设计概述
 
@@ -13,7 +13,7 @@ HyperMulticore 在 NPU 侧维护计算与通信操作之间的依赖，将这些
 
 为表达 megakernel 内的算子和依赖关系，开发者可以通过计算图编译或直接组装，在主机侧生成执行配置，描述各个任务（task）的操作、数据范围及执行顺序或依赖关系。megakernel 启动后，NPU 侧 runtime 读取配置，按阶段顺序或依赖关系调用对应任务的计算或通信实现，完成这些 task。
 
-框架当前通过 PyTorch 扩展接入应用，MegaMoE、MegaGate 和 MegaMHC 基于上述机制实现各自的计算与自动微分衔接。
+框架当前通过 PyTorch 扩展接入应用，MegaMoE、MegaGate、MegaMHC 和 MegaKDA 基于上述机制实现各自的计算与自动微分衔接。
 
 ## 总体架构
 
@@ -222,6 +222,7 @@ task 描述、参数绑定和完成条件连接了这些实现。替换计算核
 | --- | --- | --- |
 | [MegaGate](../hyper_multicore/modules/mega_gate/) | 直接组装 AIV 顺序阶段 | PyTorch 投影配合 native 路由算子，另有适用条件下的 PyTorch 路径 |
 | [MegaMHC](../hyper_multicore/modules/mega_mhc/)及[反向](../hyper_multicore/modules/mega_mhc_grad/) | 前反向分别构图，依赖驱动执行 | 残差混合与归一化计算，依赖计数及前向保存状态 |
+| [MegaKDA](../hyper_multicore/modules/mega_kda/) | 专用持久化多阶段快速路径（不依赖通用任务图） | 短卷积、衰减门控、分块递推、SHMEM 状态传递与 Chunk-Replay 推理 |
 | [MegaMoE](../hyper_multicore/modules/mega_moe/) | 精度后端构图与调度，依赖驱动执行 | 专家路由、跨 rank 传输及共享资源协议 |
 
 这些实现的公共接口见[使用指南](../hyper_multicore/README.md)，MegaMoE 的专家数学、配置和资源使用见[MegaMoE 特性指南](mega_moe.md)，后端协作、任务调度与资源实现见[MegaMoE 设计](design/mega_moe_design.md)。环境与制品见[构建指南](build.md)，通信分配与重建见 [SHMEM](shmem.md)，采集方法见[诊断指南](diagnostics.md)，验证范围见[测试指南](../tests/README.md)。
