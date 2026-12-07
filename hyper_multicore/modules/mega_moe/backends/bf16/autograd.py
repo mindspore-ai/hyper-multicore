@@ -29,6 +29,7 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
+from ...diagnostics import _synchronize_backward_ep
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
@@ -559,6 +560,7 @@ def _launch_backward_kernel(
     if skip_dump or not plan.bwd_diagnostics.requires_diagnostic_launch:
         runtime = plan.bwd_runtime_config_tensor if runtime_override is None else runtime_override
         record_plan_stream(plan, runtime, stream=stream)
+        _synchronize_backward_ep(spec, grad_output.device)
         multicore_ops.mega_moe_grad(
             *kernel_parameters,
             plan.act_grad_tiling,
@@ -590,6 +592,7 @@ def _launch_backward_kernel(
             diagnostic_call.runtime_config_tensor, plan.bwd_runtime_config_tensor, runtime_override,
         )
         record_plan_stream(plan, runtime, stream=stream)
+        _synchronize_backward_ep(spec, grad_output.device)
         multicore_ops.mega_moe_grad_with_diagnostic_buffer(
             *kernel_parameters,
             plan.act_grad_tiling,

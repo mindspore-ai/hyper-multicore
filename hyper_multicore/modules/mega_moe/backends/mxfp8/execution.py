@@ -168,7 +168,7 @@ class MXFP8Execution:
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
-        launch_graph = partial(launch_mxfp8_experts, direction=direction)
+        launch_graph = partial(launch_mxfp8_experts, spec=plan.spec, direction=direction)
         prepare_launch = prepare_mxfp8_launch
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_mxfp8_launch, direction=direction, indexed_dispatch=indexed_dispatch,
