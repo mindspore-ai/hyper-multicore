@@ -410,6 +410,7 @@ class _PreparedProfileRuntime:
         self._layout = _configure_profile_layout(profile_runtime_config, self._metadata)
         self._wave_capture = granularity == "wave"
         self._profile_track = runtime.spec.profile_track if self._wave_capture else None
+        self._separate_spans = runtime.spec.profile_separate_spans
         floors = runtime.spec.profile_record_floors or {}
         if granularity in floors:
             aic, aiv = floors[granularity]
@@ -490,12 +491,13 @@ class _PreparedProfileRuntime:
             detailed_task_names: Whether event names include owner and task details.
         """
         soc_name = _get_soc_name(self._device_id)
+        cycle_frequency_mhz = _resolve_cycle_frequency_mhz(soc_name)
         trace = _parse_cycle_buffer(
             buffer,
             _CycleTraceConfig(
                 rank=self._rank,
                 device_id=self._device_id,
-                cycle_frequency_mhz=_resolve_cycle_frequency_mhz(soc_name),
+                cycle_frequency_mhz=cycle_frequency_mhz,
                 detailed_task_names=detailed_task_names,
                 kernel_name=self._metadata.kernel_name,
                 owner_label=self._metadata.owner_label,
@@ -509,6 +511,9 @@ class _PreparedProfileRuntime:
             aic_record_capacity=self._layout.aic_record_capacity,
             aiv_record_capacity=self._layout.aiv_record_capacity,
         )
+        if self._separate_spans:
+            trace["traceEvents"] = _separate_task_spans(trace["traceEvents"], self._separate_spans,
+                                                       cycle_frequency_mhz)
         workers = int(self._profile_runtime_config.num_workers)
         pipeline = self._metadata.execution_mode is _TaskExecutionMode.AIV_PIPELINE
         trace["megaKernelCycleTrace"]["workerCapacities"] = {
@@ -620,7 +625,7 @@ def _event_name(
     task_stage_name = task_stage_names.get(task_id)
     if desc_id in (0x10000, 0x10007) and task_stage_name is not None:
         stage_name = f"{task_stage_name}_{stage_name}"
-    if not detailed_task_names:
+    if not detailed_task_names or task_id == NO_TASK_ID:
         return stage_name
     if task_id == NO_TASK_ID:
         return stage_name if owner_id == INVALID_OWNER_ID else f"{owner_label}{owner_id}_{stage_name}"
@@ -893,6 +898,65 @@ def _duration_trace_event(
         "ts": (record["start_cycle"] - anchor_cycle) / cycle_frequency_mhz,
         "dur": (record["end_cycle"] - record["start_cycle"]) / cycle_frequency_mhz,
         "args": args,
+    }
+
+
+def _separate_task_spans(
+    events: list[dict[str, Any]], span_descriptors: frozenset[int], cycle_frequency_mhz: float,
+) -> list[dict[str, Any]]:
+    """Display nested spans on the same track without double-counting the enclosing task."""
+    def task_key(event):
+        args = event["args"]
+        return event["pid"], event["tid"], args.get("invocation_id"), args["task_id"]
+
+    spans = {}
+    for event in events:
+        args = event["args"]
+        if event["ph"] == "X" and args["desc_id"] in span_descriptors:
+            spans.setdefault(task_key(event), []).append(event)
+    if not spans:
+        return events
+
+    result = []
+    prefixed_spans = {}
+    for event in events:
+        args = event["args"]
+        if event["ph"] != "X" or args["desc_id"] < TASK_TYPE_DESC_BASE:
+            result.append(event)
+            continue
+        intervals = spans.get(task_key(event))
+        if intervals is None:
+            result.append(event)
+            continue
+        start, end = args["start_cycle"], args["end_cycle"]
+        cursor = start
+        for span in sorted(intervals, key=lambda item: item["args"]["start_cycle"]):
+            begin, stop = span["args"]["start_cycle"], span["args"]["end_cycle"]
+            if not start <= begin < stop <= end:
+                continue
+            if cursor == start and start < begin:
+                # Charge the task's initial preparation to its first detached span.
+                prefixed = _task_span(span, start, stop, cycle_frequency_mhz)
+                prefixed["args"]["prefix_duration_us"] = (begin - start) / cycle_frequency_mhz
+                prefixed_spans[id(span)] = prefixed
+            elif cursor < begin:
+                result.append(_task_span(event, cursor, begin, cycle_frequency_mhz))
+            cursor = max(cursor, stop)
+        if cursor == start:
+            result.append(event)
+        elif cursor < end:
+            result.append(_task_span(event, cursor, end, cycle_frequency_mhz))
+    return [prefixed_spans.get(id(event), event) for event in result]
+
+
+def _task_span(event: dict[str, Any], start: int, end: int, cycle_frequency_mhz: float) -> dict[str, Any]:
+    """Keep the original task identity while adjusting the displayed interval."""
+    args = event["args"]
+    return {
+        **event,
+        "ts": event["ts"] + (start - args["start_cycle"]) / cycle_frequency_mhz,
+        "dur": (end - start) / cycle_frequency_mhz,
+        "args": {**args, "start_cycle": start, "end_cycle": end},
     }
 
 

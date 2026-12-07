@@ -19,6 +19,8 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('magic', ctypes.c_uint32), ('version', ctypes.c_uint32),
         ('buffer_count', ctypes.c_uint32), ('wave_buffer', ctypes.c_uint32),
         ('buffer_bytes', ctypes.c_uint64 * MAX_GRAPH_BUFFERS),
+        ('unpermute_event', ctypes.c_uint32), ('unpermute_top_k', ctypes.c_uint32),
+        ('unpermute_ub_bytes', ctypes.c_uint32),
     ]
 
 
@@ -26,6 +28,7 @@ def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
     direction: str = 'forward', indexed_dispatch: bool = False,
+    unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -42,6 +45,12 @@ def serialize_mx_launch_metadata(
     record.magic = 0x4D584C47
     if wave_buffer and indexed_dispatch:
         raise ValueError("MX token wave does not support permutation fusion")
+    if unpermute_event:
+        if direction != 'forward' or wave_buffer or not 1 <= unpermute_top_k <= 512:
+            raise ValueError("MX fused token unpermute requires whole-expert forward and top_k in [1, 512]")
+        record.unpermute_event = unpermute_event
+        record.unpermute_top_k = unpermute_top_k
+        record.unpermute_ub_bytes = unpermute_ub_bytes
     if indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:

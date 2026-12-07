@@ -11,7 +11,7 @@ using AscendC::LocalTensor;
 // metadata traversal carries no receive bound or per-count checks.
 struct ExactRouteValidation {
     __aicore__ inline void Source(LocalTensor<int32_t>, int64_t) const {}
-    __aicore__ inline void Count(int32_t, int32_t) const {}
+    __aicore__ inline void Count(int32_t) const {}
     __aicore__ inline void SourceTotal(int64_t) const {}
     __aicore__ inline void DestinationTotal(int64_t) const {}
 };
@@ -31,8 +31,8 @@ struct BoundedRouteValidation {
         if ((mask & ~routeMask) != 0 || counts.GetValue(base) != 0 ||
             counts.GetValue(base + 1) != tokens || counts.GetValue(base + 2) != mask) AscendC::Trap();
     }
-    __aicore__ inline void Count(int32_t n, int32_t hidden) const {
-        if (n < 0 || n > tokens || static_cast<int64_t>(n) * hidden > INT32_MAX) AscendC::Trap();
+    __aicore__ inline void Count(int32_t n) const {
+        if (static_cast<uint32_t>(n) > static_cast<uint32_t>(tokens)) AscendC::Trap();
     }
     __aicore__ inline void SourceTotal(int64_t total) const {
         if (total != static_cast<int64_t>(tokens) * topk) AscendC::Trap();

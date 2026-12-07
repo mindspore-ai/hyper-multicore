@@ -34,7 +34,6 @@ from .recompute import MegaMoeRecomputeOptions
 
 
 _COMMUNICATION_SPLIT = 128
-MAX_INDEXED_ROUTES = 32768
 _DEFAULT_CAPACITY_FACTOR = 1.25
 
 
@@ -128,6 +127,7 @@ class MegaMoeSpec:
     compute_split: int | None = None
     fuse_backward_epilogue: bool = False
     fuse_token_permute: bool = False
+    fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
 
     @property
@@ -349,5 +349,6 @@ def bind_mega_moe_spec(
         compute_split=specification.get("compute_split"),
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
         fuse_token_permute=specification.get("fuse_token_permute", False),
+        fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
     )

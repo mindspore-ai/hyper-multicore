@@ -14,13 +14,13 @@ struct UdmaByteRequest {
 };
 
 /** Each in-flight QP has its own staging slot until the batch is quiet. */
-template <bool IsGet>
-__aicore__ inline void post_dual_qp_batch(const UdmaByteRequest &request, uint64_t offset,
-                                        __ubuf__ uint8_t *scratch, bool (&posted)[2]) {
+template <bool IsGet, uint32_t Qps>
+__aicore__ inline void post_udma_batch(const UdmaByteRequest &request, uint64_t offset,
+                                     __ubuf__ uint8_t *scratch, bool (&posted)[Qps]) {
   if (offset >= request.bytes) return;
   const uint32_t bytes = request.bytes - offset < kUdmaBatchBytes ? request.bytes - offset : kUdmaBatchBytes;
-  const uint32_t first = dual_qp_first_bytes(bytes);
-  for (uint32_t qp = 0; qp < 2; ++qp) {
+  const uint32_t first = Qps == 2 ? dual_qp_first_bytes(bytes) : bytes;
+  for (uint32_t qp = 0; qp < Qps; ++qp) {
     const uint32_t begin = qp == 0 ? 0 : first;
     const uint32_t length = qp == 0 ? first : bytes - first;
     if (!length) continue;
@@ -36,11 +36,12 @@ __aicore__ inline void post_dual_qp_batch(const UdmaByteRequest &request, uint64
   }
 }
 
-/** Caller exclusively owns both QPs of every peer until all batches drain. */
-template <bool IsGet, uint32_t Count>
-__aicore__ inline void complete_dual_qp_requests(UdmaByteRequest (&requests)[Count]) {
+/** Caller exclusively owns the selected QPs until all batches drain. */
+template <bool IsGet, uint32_t Qps, uint32_t Count>
+__aicore__ inline void complete_udma_requests(UdmaByteRequest (&requests)[Count]) {
   static_assert(Count == 1 || Count == 2);
-  if (udma_qp_count() < 2) AscendC::Trap();
+  static_assert(Qps == 1 || Qps == 2);
+  if (Qps == 2 && udma_qp_count() < Qps) AscendC::Trap();
   if constexpr (Count == 2) {
     if (requests[0].peer == requests[1].peer) AscendC::Trap();
   }
@@ -52,19 +53,19 @@ __aicore__ inline void complete_dual_qp_requests(UdmaByteRequest (&requests)[Cou
   if (maximum == 0) return;
   AscendC::TPipe pipe;
   AscendC::TBuf<AscendC::TPosition::VECOUT> staging;
-  pipe.InitBuffer(staging, Count * 2 * ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE);
+  pipe.InitBuffer(staging, Count * Qps * ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE);
   auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
   uint64_t offset = 0;
   while (offset < maximum) {
-    bool posted[Count][2]{};
+    bool posted[Count][Qps]{};
     for (uint32_t i = 0; i < Count; ++i) {
-      post_dual_qp_batch<IsGet>(requests[i], offset,
-                               scratch + 2 * i * ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE, posted[i]);
+      post_udma_batch<IsGet>(requests[i], offset,
+                            scratch + Qps * i * ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE, posted[i]);
     }
     // Submission is not completion. Payload, scratch reuse and caller credits
     // are all ordered after every queue that was actually used in this batch.
     for (uint32_t i = 0; i < Count; ++i)
-      for (uint32_t qp = 0; qp < 2; ++qp)
+      for (uint32_t qp = 0; qp < Qps; ++qp)
         if (posted[i][qp]) aclshmemx_udma_qp_quiet(requests[i].peer, qp);
     const uint64_t remaining = maximum - offset;
     offset += remaining < kUdmaBatchBytes ? remaining : kUdmaBatchBytes;
@@ -75,11 +76,15 @@ template <bool IsGet, typename T>
 __aicore__ inline void transfer_dual_qp_complete(GM_ADDR destination, GM_ADDR source, int64_t elements, int32_t peer) {
   if (elements < 0 || static_cast<uint64_t>(elements) > ~uint64_t{0} / sizeof(T)) AscendC::Trap();
   UdmaByteRequest requests[1]{{destination, source, static_cast<uint64_t>(elements) * sizeof(T), peer}};
-  complete_dual_qp_requests<IsGet>(requests);
+  complete_udma_requests<IsGet, 2>(requests);
 }
 
 __aicore__ inline void put_peer_pair_complete(UdmaByteRequest (&requests)[2]) {
-  complete_dual_qp_requests<false>(requests);
+  complete_udma_requests<false, 2>(requests);
+}
+
+__aicore__ inline void get_peer_pair_complete(UdmaByteRequest (&requests)[2]) {
+  complete_udma_requests<true, 1>(requests);
 }
 }  // namespace hyper_multicore::shmem::data_plane
 #endif

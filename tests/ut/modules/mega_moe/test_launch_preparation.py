@@ -117,3 +117,23 @@ def test_indexed_backward_has_its_own_launch_format():
                                             indexed_dispatch=True, direction='backward')
     with pytest.raises(ValueError, match='token wave does not support'):
         prepare_mxfp8_launch(buffers, runtime, events, replace(spec, compute_split=256), indexed_dispatch=True)
+
+
+def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
+    """Bind the forward stage to this graph's Combine event and Top-K."""
+    monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 253952)
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 36
+    spec = specification()
+    disabled = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, indexed_dispatch=True)
+    enabled = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                   indexed_dispatch=True, unpermute_event=32)
+    assert enabled is not disabled
+    record = MxLaunchDescriptor.from_buffer_copy(enabled.numpy().tobytes())
+    assert (record.version, record.unpermute_event, record.unpermute_top_k) == (9, 32, spec.top_k)
+    assert record.unpermute_ub_bytes == 253952
+    assert enabled is prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                          indexed_dispatch=True, unpermute_event=32)
+    with pytest.raises(ValueError, match='whole-expert forward'):
+        prepare_mxfp8_launch(buffers, runtime, events, spec, direction='backward', unpermute_event=32)

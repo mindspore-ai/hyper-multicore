@@ -62,7 +62,7 @@ __aicore__ inline void StoreUnits(GM_ADDR rows, LocalTensor<T> values, int64_t c
 // the full count domain, including malformed rows rejected at SourceTotal.
 template <typename Validation>
 __aicore__ inline int64_t SumCounts(LocalTensor<int32_t> counts, int64_t base,
-    int64_t step, int32_t begin, int32_t end, int32_t hidden, Validation& validation) {
+    int64_t step, int32_t begin, int32_t end, Validation& validation) {
     int64_t a = 0, b = 0, c = 0, d = 0;
     int32_t i = begin;
     for (; i + 3 < end; i += 4) {
@@ -70,15 +70,15 @@ __aicore__ inline int64_t SumCounts(LocalTensor<int32_t> counts, int64_t base,
         const int32_t n1 = counts.GetValue(base + (i + 1) * step);
         const int32_t n2 = counts.GetValue(base + (i + 2) * step);
         const int32_t n3 = counts.GetValue(base + (i + 3) * step);
-        validation.Count(n0, hidden);
-        validation.Count(n1, hidden);
-        validation.Count(n2, hidden);
-        validation.Count(n3, hidden);
+        validation.Count(n0);
+        validation.Count(n1);
+        validation.Count(n2);
+        validation.Count(n3);
         a += n0; b += n1; c += n2; d += n3;
     }
     for (; i < end; ++i) {
         const int32_t n = counts.GetValue(base + i * step);
-        validation.Count(n, hidden);
+        validation.Count(n);
         a += n;
     }
     return (a + b) + (c + d);
@@ -122,12 +122,12 @@ __aicore__ inline void StoreSourceSummary(const MetadataLayout& layout, LocalTen
 template <bool Summarize, typename Validation>
 __aicore__ inline int64_t FullSourcePrefix(const MetadataLayout& layout, MetadataScratch& scratch,
     Validation& validation, int64_t base, int32_t source, int32_t& minimum, int32_t& maximum) {
-    const auto e = layout.e, rank = layout.rank, hidden = layout.hidden, header = layout.header;
+    const auto e = layout.e, rank = layout.rank, header = layout.header;
     auto& [counts, out, length, groups] = scratch;
     int64_t prefix = 0;
     for (int32_t expert = 0; expert < e; ++expert) {
         const int32_t n = counts.GetValue(base + header + expert);
-        validation.Count(n, hidden);
+        validation.Count(n);
         if constexpr (Summarize) {
             minimum = n < minimum ? n : minimum;
             maximum = n > maximum ? n : maximum;
@@ -173,16 +173,16 @@ __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, Metadat
         } else {
             // Remote sources publish only this rank's expert slice.
             const int32_t first = rank * local;
-            prefix = SumCounts(counts, base + header, 1, 0, first, hidden, validation);
+            prefix = SumCounts(counts, base + header, 1, 0, first, validation);
             index_begin = static_cast<int32_t>(prefix);
             for (int32_t j = 0; j < local; ++j) {
                 const int32_t n = counts.GetValue(base + header + first + j);
-                validation.Count(n, hidden);
+                validation.Count(n);
                 groups.SetValue(j, prefix);
                 prefix += n;
             }
             index_count = static_cast<int32_t>(prefix - index_begin);
-            prefix += SumCounts(counts, base + header, 1, first + local, e, hidden, validation);
+            prefix += SumCounts(counts, base + header, 1, first + local, e, validation);
         }
         validation.SourceTotal(prefix);
         if constexpr (Summarize) {
@@ -252,9 +252,9 @@ __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, Me
                 // Source blocks validate all counts. This owner needs two
                 // integer reductions, rather than the remote full prefix.
                 ExactRouteValidation unchecked;
-                source_prefix = SumCounts(counts, base, step, 0, rank, hidden, unchecked);
+                source_prefix = SumCounts(counts, base, step, 0, rank, unchecked);
                 groups.SetValue(j, prefix + source_prefix);
-                source_prefix += SumCounts(counts, base, step, rank, p, hidden, unchecked);
+                source_prefix += SumCounts(counts, base, step, rank, p, unchecked);
             }
             prefix += source_prefix;
             if (dest == rank) groups.SetValue(j, prefix);
@@ -291,18 +291,21 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     const MetadataLayout layout{p, e, rank, hidden, stride, local, row_stride, header, span,
                                 static_cast<int64_t>(4 * stride + local) * 8,
                                 static_cast<int64_t>(2 * stride) * 4};
-    const auto aligned = Aligned(span);
-    MetadataScratch scratch{memory, memory[aligned].ReinterpretCast<int64_t>(), memory[aligned + 2 * stride],
-                            memory[aligned + 3 * stride].ReinterpretCast<int64_t>()};
+    const int64_t counts_words = bytes / sizeof(int32_t) - 3 * stride - 2 * Aligned(local);
+    MetadataScratch scratch{memory, memory[counts_words].ReinterpretCast<int64_t>(), memory[counts_words + 2 * stride],
+                            memory[counts_words + 3 * stride].ReinterpretCast<int64_t>()};
     const int32_t block = GetBlockIdx();
-    const bool source = block < programs;
-    const int32_t begin = (source ? block : block - programs) * group;
-    const int32_t owned = p - begin < group ? p - begin : group;
-    if (source) {
-        BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation,
-                                       index_ranges);
-    } else {
-        BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation);
+    const int32_t blocks = GetBlockNum();
+    for (int32_t program = block; program < 2 * programs; program += blocks) {
+        const bool source = program < programs;
+        const int32_t begin = (source ? program : program - programs) * group;
+        const int32_t owned = p - begin < group ? p - begin : group;
+        if (source) {
+            BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation,
+                                           index_ranges);
+        } else {
+            BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation);
+        }
     }
     if (zero_bytes > 0) {
         // Reuse the metadata UB after its final store. Each block owns disjoint 32-byte lines.
@@ -311,7 +314,7 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
         AscendC::Duplicate(memory, 0, chunk);
         AscendC::PipeBarrier<PIPE_ALL>();
         for (int64_t start = static_cast<int64_t>(block) * chunk; start < words;
-             start += static_cast<int64_t>(2 * programs) * chunk) {
+             start += static_cast<int64_t>(blocks) * chunk) {
             const int32_t left = words - start;
             Store(zero_storage + start * sizeof(int32_t), memory, left < chunk ? left : chunk);
         }

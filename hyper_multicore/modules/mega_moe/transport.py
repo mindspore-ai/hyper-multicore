@@ -100,6 +100,7 @@ def transport_queues(cfg: RuntimeConfigC, spec: MegaMoeSpec, task_ids: list[int]
     _validate_transport_spec(spec)
     lanes = spec.num_cube_cores
     vectors = [[] for _ in range(2 * lanes)]
+    # Indexed Dispatch iterates this rank-relative ownership during its one-time prefetch.
     peer_owners = {peer: 2 * (((peer - spec.rank_id) % spec.ep_size) % lanes) + 1
                    for peer in range(spec.ep_size) if peer != spec.rank_id}
     idle = [worker for worker in range(1, 2 * lanes, 2) if worker not in peer_owners.values()]

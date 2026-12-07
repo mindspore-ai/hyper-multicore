@@ -213,15 +213,18 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
     ]
 
 
-@pytest.mark.parametrize('early, wave', [(False, False), (True, False), (True, True)])
-def test_mx_forward_consumes_current_invocation_preparation(early, wave):
+@pytest.mark.parametrize('early, wave, missing_combine', [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing_combine):
     """Default and budget launches bind this invocation's operands and events."""
     hidden = torch.zeros(2, 64, dtype=torch.bfloat16)
     spec = MegaMoeSpec(2, 64, 128, 2, 1, None, 128, 1, None, 0, 32,
-                       dispatch_mode='pull', precision='mxfp8')
+                       dispatch_mode='pull', precision='mxfp8', fuse_token_unpermute=missing_combine)
     workspace = SimpleNamespace(source_buffer=torch.empty(8, 64), routed_buffer=torch.zeros(4, 64),
                                 prepare_event_counters=Mock(return_value=torch.zeros(16)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1),
+                                                            host=SimpleNamespace(combine_event=0)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     prepared = _prepare_forward_buffers(resources, 128, hidden)
     events = torch.zeros(32)
@@ -230,11 +233,16 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave):
     wave_scratch = torch.zeros(32, dtype=torch.uint8) if wave else None
     route = SimpleNamespace(metadata=metadata, routed_tokens=hidden, unpermute_mapping=torch.arange(2),
                             forward_preparation=(plan, (prepared, events)) if early else None,
-                            launch_scratch=wave_scratch)
+                            launch_scratch=wave_scratch, indexed_dispatch=False)
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     adapter = execution.MXFP8Execution(resources)
     with (patch.object(adapter, '_launch') as launch,
           patch.object(execution.torch_npu, 'npu_moe_token_unpermute', return_value=hidden.clone())):
+        if missing_combine:
+            with pytest.raises(RuntimeError, match="fuse_token_unpermute requires a forward Combine completion event"):
+                adapter.forward(hidden, route, torch.ones(2, 1), weight, weight, True)
+            launch.assert_not_called()
+            return
         adapter.forward(hidden, route, torch.ones(2, 1), weight, weight, True)
     buffers, _, found_events, found_plan = launch.call_args.args
     assert launch.call_args.kwargs.get('wave_scratch') is wave_scratch

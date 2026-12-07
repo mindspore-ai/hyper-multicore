@@ -15,6 +15,9 @@
 #else
 #include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
 #include "common/mega_moe/adapters/arch35/backward_epilogue.h"
+#ifdef HMC_MX_INDEXED_FORWARD
+#include "common/mega_moe/adapters/arch35/token_unpermute.h"
+#endif
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 #include "common/mega_moe/indexed_dispatch.h"
 #endif
@@ -31,6 +34,38 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t EVENT_IDX = MulticoreMx::MX_BUFFER_LIMIT + 1;
   static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
+
+#if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
+  __aicore__ inline void ProcessEpilogue(DiagnosticMode mode, CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    if (launch->unpermute_event == 0 || !IsActiveVectorWorker()) return;
+    const uint32_t indexed_operands = launch->version == MX_INDEXED_DISPATCH_VERSION
+        ? MX_INDEXED_DISPATCH_OPERANDS : 0;
+    const uint32_t mapping = launch->buffer_count - indexed_operands - 2;
+    const uint32_t output = mapping + 1;
+    const uint64_t top_k = launch->unpermute_top_k;
+    const uint64_t row_bytes = top_k * sizeof(int32_t);
+    const uint64_t rows = launch->buffer_bytes[mapping] / row_bytes;
+    const uint64_t hidden = launch->hidden;
+    const uint64_t token_bytes = hidden * sizeof(bfloat16_t);
+    if (launch->unpermute_event >= runtime_event_capacity ||
+        launch->buffer_bytes[mapping] % row_bytes != 0 ||
+        rows > static_cast<uint64_t>(launch->local_tokens) ||
+        launch->buffer_bytes[output] != rows * token_bytes ||
+        launch->buffer_bytes[MX_FORWARD_COMBINE_OUTPUT] / token_bytes < rows * top_k) AscendC::Trap();
+    if (rows == 0) return;
+    const auto blocks = TileTokenUnpermute(rows, hidden, top_k, vector_num);
+    if (worker_id_ >= blocks.count) return;
+    WaitForDependency(launch->unpermute_event, 1);
+    const bool profile = mode == DiagnosticMode::PROFILE;
+    const uint64_t start = profile ? recorder.Now() : 0;
+    UnpermuteTokens(input_list[MX_FORWARD_COMBINE_OUTPUT], input_list[mapping], input_list[output],
+                    rows, hidden, top_k, launch->unpermute_ub_bytes, blocks);
+    if (profile) recorder.Record(0x1000D, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID,
+                                 start, recorder.Now());
+  }
+#endif
 
   template <bool Backward>
   __aicore__ inline void ProcessTokenWave(const MulticoreMx::TokenWavePlan &plan, GM_ADDR scratch) {
@@ -98,7 +133,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #ifdef HMC_MX_INDEXED_FORWARD
         if (task.task_type == TaskType::TASK_SHMEM_GET_MEM && launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION) {
           MulticoreMx::RunIndexedDispatch(task, input_list, input_list[TILING_IDX], launch, worker_id_,
-                                         indexed_dispatch_, {recorder, task_id, task.task_index, owner_id});
+                                         indices_prefetched_, {recorder, task_id, task.task_index, owner_id});
           break;
         }
 #endif
@@ -511,7 +546,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 #endif
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
-  MulticoreMx::IndexedDispatchState indexed_dispatch_{};
+  bool indices_prefetched_ = false;
 #endif
   CycleTraceRecorder *trace_ = nullptr;
   uint32_t wave_buffer_count_ = 0;
@@ -542,6 +577,11 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
       launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+  if (launch->unpermute_event != 0 &&
+      (Backward || wave || launch->unpermute_top_k == 0 || launch->unpermute_top_k > 512 ||
+       launch->hidden <= 0 || launch->local_tokens <= 0 || launch->unpermute_ub_bytes == 0 ||
+       launch->buffer_count < MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 2 +
+                                  (indexed ? MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS : 0))) AscendC::Trap();
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
   const uint64_t offset = words[0];
   if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();

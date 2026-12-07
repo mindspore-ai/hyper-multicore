@@ -164,14 +164,15 @@ class MXFP8Execution:
         self._profile_scope = None
 
     def _launch(self, buffers, runtime, events, plan, direction="forward", *, capture_phase=None,
-                wave_scratch=None, indexed_dispatch=False):
+                wave_scratch=None, indexed_dispatch=False, unpermute_event=0):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
         prepare_launch = prepare_mxfp8_launch
-        if indexed_dispatch:
-            prepare_launch = partial(prepare_mxfp8_launch, direction=direction, indexed_dispatch=True)
+        if indexed_dispatch or unpermute_event:
+            prepare_launch = partial(prepare_mxfp8_launch, direction=direction, indexed_dispatch=indexed_dispatch,
+                                     unpermute_event=unpermute_event)
         profile = mx_profile_capture_enabled()
         if runtime.wave is not None:
             if wave_scratch is None:
@@ -200,6 +201,9 @@ class MXFP8Execution:
         """Prepare MX operands and restore the forward output to token order."""
         resources, workspace = self.resources, self.resources.workspace
         spec, device = resources.spec, hidden.device
+        indexed_dispatch = route.indexed_dispatch
+        if spec.fuse_token_permute != indexed_dispatch:
+            raise RuntimeError("fuse_token_permute requires a matching indexed Dispatch route")
         metadata = route.metadata
         kernel_metadata = metadata.for_kernel(spec.hidden_size)
         pull = spec.dispatch_mode == "pull"
@@ -211,14 +215,19 @@ class MXFP8Execution:
             events = None
         else:
             plan, (prepared, events) = route.forward_preparation
+        unpermute_event = 0
+        if spec.fuse_token_unpermute:
+            unpermute_event = plan.forward.host.combine_event
+            if not unpermute_event:
+                raise RuntimeError("fuse_token_unpermute requires a forward Combine completion event")
         # Scalar planes must use this invocation's plan stride, including older/dynamic plans.
         spec = plan.spec
-        indexed_dispatch = spec.fuse_token_permute and route.indexed_dispatch
         dispatch_buffer = prepared.dispatch
         source_buffer = workspace.source_buffer if pull else route.routed_tokens
         x_row, x_scale, x_col, x_col_scale = prepared.x
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
+        probabilities = probs
         origin = None
         if not pull:
             workspace.claim()
@@ -233,9 +242,9 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             if spec.apply_probs_before_fc2:
-                probabilities = probs.float().contiguous()
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
                 if probs.numel() and not indexed_dispatch:
+                    probabilities = probs.float().contiguous()
                     torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),
                                                     route.unpermute_mapping.view(-1, 1), probabilities.reshape(-1))
                 buffers.extend((workspace.probabilities(spec).planes, origin))
@@ -251,9 +260,13 @@ class MXFP8Execution:
                 buffers.extend(shared[name] for name in plan.forward.host.shared_buffer_names)
             if events is None:
                 events = workspace.prepare_event_counters(forward=True)
+            output = None
+            if unpermute_event:
+                output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
+                buffers.extend((route.unpermute_mapping, output))
             if indexed_dispatch:
-                # MetaData packs each AIV slot with up to three alignment rows.
-                index_staging = torch.empty((capacity + 3 * spec.num_cube_cores, 2),
+                # MetaData aligns each remote peer's record range to four rows.
+                index_staging = torch.empty((capacity + 3 * (spec.ep_size - 1), 2),
                                             dtype=torch.int32, device=device)
                 if retain_backward:
                     token_ids = torch.empty(capacity, dtype=torch.int32, device=device)
@@ -262,16 +275,18 @@ class MXFP8Execution:
                     token_ids = received_probs = route.unpermute_mapping[:0]
                 buffers.extend((route.unpermute_mapping, workspace.dispatch_indices, index_staging,
                                 token_ids, received_probs))
-            if indexed_dispatch:
-                self._launch(buffers, plan.forward, events, plan, indexed_dispatch=True)
+            if indexed_dispatch or unpermute_event:
+                self._launch(buffers, plan.forward, events, plan, indexed_dispatch=indexed_dispatch,
+                             unpermute_event=unpermute_event)
             elif route.launch_scratch is None:
                 self._launch(buffers, plan.forward, events, plan)
             else:
                 self._launch(buffers, plan.forward, events, plan, wave_scratch=route.launch_scratch)
             expert_output = workspace.routed_buffer[:route.routed_tokens.shape[0]]
             if spec.apply_probs_before_fc2:
-                output = multicore_ops.moe_token_permute_grad(
-                    expert_output, route.unpermute_mapping, hidden.numel() // spec.hidden_size, spec.top_k)
+                if output is None:
+                    output = multicore_ops.moe_token_permute_grad(
+                        expert_output, route.unpermute_mapping, hidden.numel() // spec.hidden_size, spec.top_k)
                 # Probability gradients come from pre-FC2 activations, not the down projection.
                 expert_output = hidden.new_empty(0)
             else:
@@ -374,9 +389,10 @@ class MXFP8Execution:
                 if indexed_dispatch:
                     hidden_rows = original_hidden.reshape(-1, spec.hidden_size)
                     tokens = hidden_rows.shape[0]
-                    # The first token range holds dY. Both ranges stay live until peer reads finish.
-                    input_replay_source = workspace.source_buffer[tokens:2 * tokens]
-                    input_replay_source.copy_(hidden_rows)
+                    # Both dY and replay X use the same planned stride on every peer.
+                    plan_tokens = spec.local_num_tokens
+                    input_replay_source = workspace.source_buffer[plan_tokens:2 * plan_tokens]
+                    input_replay_source[:tokens].copy_(hidden_rows)
                 elif spec.dispatch_mode == 'pull':
                     replay_source = workspace.routed_buffer
                     if probs.numel():
@@ -400,7 +416,8 @@ class MXFP8Execution:
             du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
                 capacity, 2 * spec.intermediate_size, spec.local_experts, device)
             pull = spec.dispatch_mode == 'pull'
-            source = (workspace.source_buffer[:metadata.source_rows] if pull else
+            source_rows = spec.local_num_tokens if indexed_dispatch else metadata.source_rows
+            source = (workspace.source_buffer[:source_rows] if pull else
                       torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device))
             dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
                         if pull else workspace.expert_buffer)
@@ -420,8 +437,7 @@ class MXFP8Execution:
                 dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
             if indexed_dispatch:
-                source = source[:dy.shape[0]]
-                source.copy_(dy)
+                source[:dy.shape[0]].copy_(dy)
             elif spec.apply_probs_before_fc2:
                 if metadata.source_rows:
                     multicore_ops.moe_token_permute_from_mapping_out(

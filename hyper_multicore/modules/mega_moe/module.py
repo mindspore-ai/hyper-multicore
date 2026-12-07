@@ -218,8 +218,14 @@ class MegaMoeExperts(MulticoreModule):
             precision, activation, numerics_options, tuning_options,
         )
         compute_split = resolve_compute_split(tuning, scheduler, precision)
-        if not isinstance(tuning.fuse_token_permute, bool):
-            raise TypeError("fuse_token_permute must be a boolean")
+        for name, enabled in (("fuse_token_permute", tuning.fuse_token_permute),
+                              ("fuse_token_unpermute", tuning.fuse_token_unpermute)):
+            if not isinstance(enabled, bool):
+                raise TypeError(f"{name} must be a boolean")
+            if enabled and not numerics.apply_probs_before_fc2:
+                raise ValueError(f"{name}=True requires FC2 pre-weighting (apply_probs_before_fc2=True)")
+            if enabled and tuning.dispatch_mode != "pull":
+                raise ValueError(f'{name}=True requires Pull dispatch (dispatch_mode="pull")')
         if tuning.fuse_backward_epilogue and (precision != "mxfp8" or compute_split is not None):
             raise ValueError("Fused backward epilogue requires non-wave MXFP8")
         if compute_split is not None and shared_intermediate_size is not None:
@@ -253,11 +259,9 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError('Shared activation recomputation requires a fused shared expert')
         ep_size = _resolve_ep_size(ep_group)
         device_route = _device_route_capacity_factor()
+        if tuning.fuse_token_permute and device_route is None:
+            raise ValueError("fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1")
         transport = requested_transport()
-        indexed_dispatch = (tuning.fuse_token_permute and precision == "mxfp8"
-                            and numerics.apply_probs_before_fc2 and ep_size > 1 and device_route is not None
-                            and tuning.dispatch_mode == "pull" and transport != "mte" and compute_split is None
-                            and tuning.dispatch_split == 128 and hidden_size <= 32768)
         specification = {
             'recompute': recompute,
             "device_route_capacity_factor": device_route,
@@ -281,7 +285,8 @@ class MegaMoeExperts(MulticoreModule):
             "combine_split": tuning.combine_split,
             "compute_split": compute_split,
             "fuse_backward_epilogue": tuning.fuse_backward_epilogue,
-            "fuse_token_permute": indexed_dispatch,
+            "fuse_token_permute": tuning.fuse_token_permute,
+            "fuse_token_unpermute": tuning.fuse_token_unpermute,
             "precision": precision,
             **placement_options,
             "transport_engine": transport,
