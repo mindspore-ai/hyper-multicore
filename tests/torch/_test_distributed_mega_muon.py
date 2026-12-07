@@ -84,6 +84,44 @@ def _reference_ns(inputs, coefficients, epsilon):
     return x.mT if inputs.size(-2) > inputs.size(-1) else x
 
 
+def _check_muon_update_stream_lifetime():
+    """Release external updates after queuing work and recycle current-stream scratch."""
+    from hyper_multicore.experimental import apply_muon_update_
+
+    producer, consumer = torch.npu.Stream(), torch.npu.Stream()
+    checks = []
+    for transpose, owned, expert_rows in (
+        (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+    ):
+        source = consumer if owned else producer
+        storage_shape = (12, 256, 512) if expert_rows else (512, 512)
+        with torch.npu.stream(source):
+            update = torch.randn(storage_shape, dtype=torch.bfloat16, device="npu")
+            if transpose:
+                update = update.mT
+            if expert_rows:
+                # Exercise repeated vector buffer reuse across padded expert rows.
+                update = update.narrow(1, 128, 128)
+            snapshot = update.clone()
+            ready = torch.npu.Event()
+            ready.record(source)
+        with torch.npu.stream(consumer):
+            consumer.wait_event(ready)
+            weight = torch.ones(update.shape, device="npu")
+            expected = weight.clone().mul_(.999)
+            torch._foreach_add_([expected], [snapshot * 12.8], alpha=-.003)
+            apply_muon_update_(weight, update, 12.8, .999, -.003, update_on_current_stream=owned,
+                               allow_strided_update=expert_rows)
+            checks.append((weight, expected, snapshot))
+        del update
+        with torch.npu.stream(source):
+            torch.empty(storage_shape, dtype=torch.bfloat16, device="npu").fill_(0)
+    torch.npu.empty_cache()
+    torch.npu.synchronize()
+    for value, expected, _ in checks:
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
+
+
 @torch.no_grad()
 def test_mega_muon_a3_kernels():
     """Compare the HY106 tile shapes, owned scratch and writeback with Torch."""
@@ -91,6 +129,7 @@ def test_mega_muon_a3_kernels():
     if torch.npu.get_device_name().lower() != "ascend910_9382":
         pytest.skip("HY106 tuned shapes and vector kernels require Ascend910_9382")
     torch.manual_seed(34)
+    _check_muon_update_stream_lifetime()
     coefficients = (
         (4.0848, -6.8946, 2.9270), (3.9505, -6.3029, 2.6377), (3.7418, -5.5913, 2.3037),
         (2.8769, -3.1427, 1.2046), (2.8366, -3.0525, 1.2012),
