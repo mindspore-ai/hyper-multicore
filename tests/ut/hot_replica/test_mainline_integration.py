@@ -382,7 +382,7 @@ def test_forward_uses_injected_planner_after_count_exchange():
     hidden, ids = torch.empty(2, 8), torch.zeros(2, 1, dtype=torch.int32)
     probs, roots = torch.ones(2, 1), (torch.empty(2, 8, 8), torch.empty(2, 4, 8))
     spec = SimpleNamespace(auto_tokens=True, dispatch_mode="push", intermediate_size=4, rank_id=0,
-                           num_cube_cores=24, apply_probs_before_fc2=True)
+                           num_cube_cores=24, apply_probs_before_fc2=True, device_route_capacity_factor=None)
     owner = SimpleNamespace(spec=spec, workspace=Mock(), prepare_auto_workspace=Mock())
     # pylint: disable-next=protected-access
     owner.placement = PlacementResources(owner, expert._resource_group.specification, False)
