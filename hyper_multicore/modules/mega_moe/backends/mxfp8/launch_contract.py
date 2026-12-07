@@ -7,6 +7,7 @@ RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
 # The indexed forward tail now also carries received probabilities for backward.
 INDEXED_DISPATCH_VERSION = 9
 INDEXED_BACKWARD_VERSION = 11
+INDEXED_MXFP8_DISPATCH_VERSION = 12
 # TaskDesc.extra_value_0 on replay GETs. The standalone GET uses zero.
 INPUT_REPLAY_GET = 1
 
@@ -20,7 +21,7 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('buffer_count', ctypes.c_uint32), ('wave_buffer', ctypes.c_uint32),
         ('buffer_bytes', ctypes.c_uint64 * MAX_GRAPH_BUFFERS),
         ('unpermute_event', ctypes.c_uint32), ('unpermute_top_k', ctypes.c_uint32),
-        ('unpermute_ub_bytes', ctypes.c_uint32),
+        ('unpermute_ub_bytes', ctypes.c_uint32), ('quant_x_row_ub_bytes', ctypes.c_uint32),
     ]
 
 
@@ -29,6 +30,7 @@ def serialize_mx_launch_metadata(
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
+    quant_x_row_ub_bytes: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -51,7 +53,12 @@ def serialize_mx_launch_metadata(
         record.unpermute_event = unpermute_event
         record.unpermute_top_k = unpermute_top_k
         record.unpermute_ub_bytes = unpermute_ub_bytes
-    if indexed_dispatch and direction == 'backward':
+    if quant_x_row_ub_bytes:
+        if not indexed_dispatch or direction != 'forward':
+            raise ValueError("MXFP8 Dispatch requires an indexed forward launch")
+        record.version = INDEXED_MXFP8_DISPATCH_VERSION
+        record.quant_x_row_ub_bytes = quant_x_row_ub_bytes
+    elif indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:
         record.version = INDEXED_DISPATCH_VERSION

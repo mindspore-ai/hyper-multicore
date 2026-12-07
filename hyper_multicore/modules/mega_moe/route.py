@@ -726,6 +726,7 @@ _INVALID_TOPK_MASK = 1 << 11
 _SHARED_TILING_ERROR_MASK = 1 << 16
 _INVALID_ROUTE_INPUT_MASK = (_INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK)
 _INDEXED_SOURCE_MASK = 1 << 14
+_MXFP8_SOURCE_MASK = 1 << 15
 
 
 class _SharedTilingError(ValueError):
@@ -1246,12 +1247,14 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     capacity = _device_route_capacity(spec, tokens)
     plan_tokens = max(128, _align_capacity(tokens))
     indexed_dispatch = spec.fuse_token_permute
+    quantize_source = spec.forward_dispatch_dtype == "mxfp8"
 
     def prepare_source():
         prepare_workspace(plan_tokens, capacity)
         if indexed_dispatch:
             source = workspace.source_buffer
-            source[:tokens].copy_(hidden)
+            if not quantize_source:
+                source[:tokens].copy_(hidden)
             return source[:flat_ids.numel()], mapping
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     caller = torch.npu.current_stream(hidden.device)
@@ -1269,6 +1272,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
             # The existing device validation also checks that every source uses the same row layout.
             layout_bit = _INDEXED_SOURCE_MASK if indexed_dispatch else 0
+            if quantize_source:
+                layout_bit |= _MXFP8_SOURCE_MASK
             counts, payload, _ = _dynamic_route_payload(
                 hidden, flat_ids, spec, supplied_counts, autograd_mask | layout_bit, workspace, stream=stream)
             gathered, work = _start_dynamic_gather(payload, spec)
