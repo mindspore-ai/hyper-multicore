@@ -89,3 +89,19 @@ def test_momentum_and_scaled_parameter_update():
         assert torch.equal(weight, expected_weight)
     with pytest.raises(ValueError, match="independent storage"):
         muon_nesterov_step(grad, grad, first, second)
+
+
+@pytest.mark.parametrize("grad_scale", [0.0, 0.137])
+def test_muon_nesterov_scales_the_gradient_before_both_updates(grad_scale):
+    grad = torch.randn(7, 9)
+    original = grad.clone()
+    state = torch.randn_like(grad)
+    expected_state = state.clone()
+    expected = muon_nesterov_step(grad * grad_scale, expected_state, .92, .83)
+    out = torch.empty_like(grad, dtype=torch.bfloat16)
+    actual = muon_nesterov_step(grad, state, .92, .83, out=out, grad_scale=grad_scale)
+
+    assert actual is out
+    assert torch.equal(state, expected_state)
+    assert torch.equal(actual, expected)
+    assert torch.equal(grad, original)

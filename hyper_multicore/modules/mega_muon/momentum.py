@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pointwise legacy Muon momentum and Nesterov update."""
 from functools import lru_cache
+import math
 
 import torch
 
@@ -36,7 +37,7 @@ def _aligned_expert_rows(update):
 
 @torch.no_grad()
 def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, second: float,
-                       *, out: torch.Tensor | None = None) -> torch.Tensor:
+                       *, out: torch.Tensor | None = None, grad_scale: float = 1.0) -> torch.Tensor:
     """Update an independent FP32 momentum buffer in place and return the BF16 NS input.
 
     For old momentum m and gradient g, store second*m + g and return
@@ -44,7 +45,11 @@ def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, se
     buffer update rounds separately. Input gradient and state must be disjoint.
     Supply independent, contiguous BF16 storage in `out` to write directly into
     an existing dispatch buffer.
+    `grad_scale` multiplies the input in FP32 before both recurrences without
+    changing the gradient tensor.
     """
+    if not math.isfinite(grad_scale):
+        raise ValueError("grad_scale must be finite")
     if grad.shape != state.shape or grad.device != state.device or grad.dtype != torch.float32 or state.dtype != grad.dtype:
         raise ValueError("expected FP32 gradient and momentum with matching shape and device")
     if grad.numel() and grad.untyped_storage().data_ptr() == state.untyped_storage().data_ptr():
@@ -61,10 +66,12 @@ def muon_nesterov_step(grad: torch.Tensor, state: torch.Tensor, first: float, se
 
             native_out = getattr(torch.ops.hyper_multicore, "_muon_nesterov_out", None)
             if native_out is not None and torch_npu.get_npu_format(out) in (0, 2):
-                native_out(grad, state, out, first, second, cores)
+                native_out(grad, state, out, first, second, cores, grad_scale)
                 return out
-        update = torch.ops.hyper_multicore._muon_nesterov(grad, state, first, second, cores)
+        update = torch.ops.hyper_multicore._muon_nesterov(grad, state, first, second, cores, grad_scale)
     else:
+        if grad_scale != 1.0:
+            grad = grad.mul(grad_scale)
         (update,) = torch._foreach_add([grad], [state], alpha=first)
         state.mul_(second).add_(grad)
         update = update.mul_(first).add_(grad).bfloat16()

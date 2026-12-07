@@ -84,6 +84,24 @@ def _reference_ns(inputs, coefficients, epsilon):
     return x.mT if inputs.size(-2) > inputs.size(-1) else x
 
 
+def _check_muon_nesterov_grad_scale():
+    """Compare fused scaling with a separate FP32 pass on the same vector kernel."""
+    for size, use_output in ((16, False), (3 * 4096 + 16, True)):
+        grad = torch.randn(size, device="npu")
+        original = grad.clone()
+        state = torch.randn_like(grad)
+        expected_state = state.clone()
+        grad_scale = 0.137
+        expected = muon_nesterov_step(grad * grad_scale, expected_state, .92, .83)
+        out = torch.empty_like(grad, dtype=torch.bfloat16) if use_output else None
+        actual = muon_nesterov_step(grad, state, .92, .83, out=out, grad_scale=grad_scale)
+        if out is not None:
+            assert actual is out
+        torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grad, original, atol=0, rtol=0)
+
+
 def _check_muon_update_stream_lifetime():
     """Release external updates after queuing work and recycle current-stream scratch."""
     from hyper_multicore.experimental import apply_muon_update_
@@ -130,6 +148,7 @@ def test_mega_muon_a3_kernels():
         pytest.skip("HY106 tuned shapes and vector kernels require Ascend910_9382")
     torch.manual_seed(34)
     _check_muon_update_stream_lifetime()
+    _check_muon_nesterov_grad_scale()
     coefficients = (
         (4.0848, -6.8946, 2.9270), (3.9505, -6.3029, 2.6377), (3.7418, -5.5913, 2.3037),
         (2.8769, -3.1427, 1.2046), (2.8366, -3.0525, 1.2012),

@@ -39,6 +39,7 @@ pipeline.finish()
 `submit_prepacked` 为连续分片计划提供可写 dispatch views。调用方可在 `prepare` 回调里把
 `muon_nesterov_step(grad, state, first, second, out=destination)` 的 BF16 结果直接写入 view，
 并在回调返回后释放它。动量状态和梯度使用独立的 FP32 存储。
+`grad_scale` 在 FP32 中先缩放梯度，再更新动量和计算 Nesterov 输入，原梯度保留。
 
 在支持 [SHMEM](shmem.md) 的组上，还可以用 `DistributedMegaMuon.one_sided(plans)` 上下文限域创建
 对称 inbox。所有组员使用同样的 inbox 容量，并通过 SHMEM 的 MTE 路径交换。

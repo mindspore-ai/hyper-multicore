@@ -3,6 +3,7 @@
 #include <ATen/ATen.h>
 #include <acl/acl.h>
 #include <c10/core/DeviceGuard.h>
+#include <cmath>
 #include <limits>
 #include <torch/library.h>
 #include "../../ops/hyper_muon_momentum/tile_size.h"
@@ -14,7 +15,7 @@
 
 #if HMC_NPU_ARCH2201
 extern "C" int HmcLaunchMuonApply(uint32_t, void *, void *, void *, int, int, int, float, float, float);
-extern "C" int HmcLaunchMuonNesterov(uint32_t, void *, void *, void *, void *, int, float, float);
+extern "C" int HmcLaunchMuonNesterov(uint32_t, void *, void *, void *, void *, int, float, float, float);
 #endif
 
 namespace {
@@ -40,10 +41,11 @@ void check_inputs(const at::Tensor &param, const at::Tensor &other, at::ScalarTy
 
 template <bool ExternalOutput>
 at::Tensor run_muon_nesterov(const at::Tensor &grad, at::Tensor state, at::Tensor out,
-                             double first, double second, int64_t cores) {
+                             double first, double second, int64_t cores, double grad_scale) {
 #if HMC_NPU_ARCH2201
   c10::DeviceGuard guard(grad.device());
   check_inputs(grad, state, at::kFloat, cores);
+  TORCH_CHECK(std::isfinite(static_cast<float>(grad_scale)), "grad_scale must be finite in FP32");
   if constexpr (ExternalOutput) {
     TORCH_CHECK(out.device() == grad.device() && out.sizes() == grad.sizes() && out.scalar_type() == at::kBFloat16 &&
                 out.is_contiguous() && !out.is_alias_of(grad) && !out.is_alias_of(state), "invalid Muon Nesterov output");
@@ -64,8 +66,8 @@ at::Tensor run_muon_nesterov(const at::Tensor &grad, at::Tensor state, at::Tenso
   // Keep caller-owned storage alive until host submission. Snapshot its address
   // now because a packed optimizer can rebind a state's TensorImpl afterwards.
   auto submit = [grad, state, out, raw_stream = stream.stream(false), g = grad.data_ptr(),
-                 m = state.data_ptr(), u = out.data_ptr(), n, first, second, cores]() -> int {
-    return HmcLaunchMuonNesterov(cores, raw_stream, g, m, u, n, first, second);
+                 m = state.data_ptr(), u = out.data_ptr(), n, first, second, cores, grad_scale]() -> int {
+    return HmcLaunchMuonNesterov(cores, raw_stream, g, m, u, n, first, second, grad_scale);
   };
   at_npu::native::OpCommand::RunOpApiV3("HmcMuonNesterov", submit, false, &stream);
   return out;
@@ -74,13 +76,14 @@ at::Tensor run_muon_nesterov(const at::Tensor &grad, at::Tensor state, at::Tenso
 #endif
 }
 
-at::Tensor muon_nesterov(const at::Tensor &grad, at::Tensor state, double first, double second, int64_t cores) {
-  return run_muon_nesterov<false>(grad, state, {}, first, second, cores);
+at::Tensor muon_nesterov(const at::Tensor &grad, at::Tensor state, double first, double second, int64_t cores,
+                         double grad_scale) {
+  return run_muon_nesterov<false>(grad, state, {}, first, second, cores, grad_scale);
 }
 
 void muon_nesterov_out(const at::Tensor &grad, at::Tensor state, at::Tensor out,
-                       double first, double second, int64_t cores) {
-  run_muon_nesterov<true>(grad, state, out, first, second, cores);
+                       double first, double second, int64_t cores, double grad_scale) {
+  run_muon_nesterov<true>(grad, state, out, first, second, cores, grad_scale);
 }
 
 template <bool StridedUpdate>
@@ -126,8 +129,10 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("_apply_muon_update_(Tensor(a!) param, Tensor update, float scale, float decay, float alpha, int cores, bool update_on_current_stream=False) -> ()");
   m.def("_apply_muon_strided_update_(Tensor(a!) param, Tensor update, float scale, float decay, float alpha, "
         "int cores, bool update_on_current_stream=False) -> ()");
-  m.def("_muon_nesterov(Tensor grad, Tensor(a!) state, float first, float second, int cores) -> Tensor");
-  m.def("_muon_nesterov_out(Tensor grad, Tensor(a!) state, Tensor(b!) out, float first, float second, int cores) -> ()");
+  m.def("_muon_nesterov(Tensor grad, Tensor(a!) state, float first, float second, int cores, "
+        "float grad_scale=1.0) -> Tensor");
+  m.def("_muon_nesterov_out(Tensor grad, Tensor(a!) state, Tensor(b!) out, float first, float second, int cores, "
+        "float grad_scale=1.0) -> ()");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("_apply_muon_update_", TORCH_FN(apply_muon_update<false>));
