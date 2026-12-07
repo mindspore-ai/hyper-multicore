@@ -84,13 +84,14 @@ def test_owner_dispatch_compute_return(tmp_path):
     mp.start_processes(_exercise, args=((tmp_path / "store").as_uri(),), nprocs=3, start_method="fork")
 
 
-def _exercise_paired(rank, rendezvous, prepacked):
+def _exercise_paired(rank, rendezvous, prepacked, precompute):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         pg = dist.group.WORLD
         pipeline = DistributedMegaMuon(pg, paired_exchange=True)
         collective = dist.all_to_all_single
         checked = []
+        computed = []
         submitted = []
 
         def record(*args, **kwargs):
@@ -105,8 +106,9 @@ def _exercise_paired(rank, rendezvous, prepacked):
                 full = [(torch.arange(torch.tensor(shape).prod()).view(shape) + i).bfloat16() for shape in shapes]
                 shards = [matrix.chunk(2, dim=axis)[rank] for matrix, axis in zip(full, axes)]
 
-                def compute(inputs, expected=full, plan=plan):
+                def compute(inputs, expected=full, plan=plan, step=i):
                     assert all(torch.equal(x, expected[j]) for x, j in zip(inputs, plan.owned, strict=True))
+                    computed.append(step)
                     # The return casts FP32 to BF16 on both local and remote shards.
                     return [x.float() + 0.101 for x in inputs]
 
@@ -124,7 +126,15 @@ def _exercise_paired(rank, rendezvous, prepacked):
                     pipeline.submit_prepacked(plan, full[0].device, prepare=prepare, compute=compute, apply=apply)
                 else:
                     pipeline.submit(plan, shards, compute=compute, apply=apply)
+                if precompute:
+                    before = len(submitted)
+                    assert pipeline.precompute_ready() == contiguous
+                    assert not pipeline.precompute_ready()
+                    assert len(submitted) == before
+                    if contiguous and plan.owned:
+                        assert computed[-1] == i
             pipeline.finish()
+            assert not pipeline.precompute_ready()
             pipeline.finish()
         assert checked == list(range(7))
         assert len(submitted) == 12
@@ -136,6 +146,7 @@ def _exercise_paired(rank, rendezvous, prepacked):
 
 
 @pytest.mark.parametrize("prepacked", [False, True])
-def test_paired_owner_exchange_through_layout_transitions(tmp_path, prepacked):
-    mp.start_processes(_exercise_paired, args=((tmp_path / "store").as_uri(), prepacked), nprocs=2,
+@pytest.mark.parametrize("precompute", [False, True])
+def test_paired_owner_exchange_through_layout_transitions(tmp_path, prepacked, precompute):
+    mp.start_processes(_exercise_paired, args=((tmp_path / "store").as_uri(), prepacked, precompute), nprocs=2,
                        start_method="fork")

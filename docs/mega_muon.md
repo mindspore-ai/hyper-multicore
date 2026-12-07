@@ -41,6 +41,9 @@ pipeline.finish()
 并在回调返回后释放它。动量状态和梯度使用独立的 FP32 存储。
 `grad_scale` 在 FP32 中先缩放梯度，再更新动量和计算 Nesterov 输入，原梯度保留。
 
+下一批输入还在预取时，可在同一计算流调用 `precompute_ready()`。配对流水会推进已经收齐的
+owner 计算，并返回是否推进了一批。后续 `submit()` 或 `finish()` 按原顺序回传和写回。
+
 在支持 [SHMEM](shmem.md) 的组上，还可以用 `DistributedMegaMuon.one_sided(plans)` 上下文限域创建
 对称 inbox。所有组员使用同样的 inbox 容量，并通过 SHMEM 的 MTE 路径交换。
 

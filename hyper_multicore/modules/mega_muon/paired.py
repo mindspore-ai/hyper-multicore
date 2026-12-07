@@ -38,6 +38,7 @@ class _PairedOwnerExchange:
         self.peer = 1 - self.rank
         self._buffer = buffer
         self._ready = None
+        self._prepared = None
         self._computed = None
         self._work = None
 
@@ -48,10 +49,22 @@ class _PairedOwnerExchange:
         self._advance(plan, None, compute, apply, during_first_gather, prepare=prepare)
 
     def finish(self):
-        if self._ready is not None or self._computed is not None:
+        if self._ready is not None or self._prepared is not None or self._computed is not None:
             self._advance()
         if self._computed is not None:
             self._advance()
+
+    def precompute_ready(self):
+        if self._ready is None:
+            return False
+        self._prepared = self._compute(self._ready)
+        self._ready = None
+        return True
+
+    @staticmethod
+    def _compute(active):
+        updates = active.compute(active.inputs) if active.plan.owned else []
+        return _Computed(active.plan, updates, active.apply)
 
     def join(self):
         if self._work is not None:
@@ -61,10 +74,10 @@ class _PairedOwnerExchange:
     def _advance(self, plan=None, shards=None, compute=None, apply=None, during_first_gather=None, *, prepare=None):
         previous = self._computed
         inputs, returned, shards = self._exchange(plan, shards, previous, prepare)
-        active = self._ready
-        if active is not None:
-            updates = active.compute(active.inputs) if active.plan.owned else []
-            self._computed = _Computed(active.plan, updates, active.apply)
+        if self._prepared is not None:
+            self._computed, self._prepared = self._prepared, None
+        elif self._ready is not None:
+            self._computed = self._compute(self._ready)
         else:
             self._computed = None
             if plan is not None and during_first_gather is not None:

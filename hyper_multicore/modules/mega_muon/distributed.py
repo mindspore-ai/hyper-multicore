@@ -330,6 +330,25 @@ class DistributedMegaMuon:
             raise
 
     @torch.no_grad()
+    def precompute_ready(self) -> bool:
+        """Compute a gathered paired-owner batch before an independent wait.
+
+        Use the bound compute stream. Return submission and apply callbacks
+        keep their usual order, and the next submit or finish consumes the
+        result. Return True when a paired batch was advanced.
+        """
+        if self._failed:
+            raise RuntimeError("Cannot advance an aborted DistributedMegaMuon pipeline")
+        if self._paired is None:
+            return False
+        self._bind_stream(self._device)
+        try:
+            return self._paired.precompute_ready()
+        except Exception:
+            self.abort()
+            raise
+
+    @torch.no_grad()
     def finish(self) -> None:
         """Submit the tail NS and return, then join both callbacks before reusing their buffers."""
         if self._failed:
