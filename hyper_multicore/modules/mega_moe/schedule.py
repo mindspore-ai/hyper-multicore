@@ -131,7 +131,7 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
         cubes = tuple(cube_roles[op] for op in (*cube_path, *deferred_cubes))
         front, tail = 1, len(cube_path)
     vectors = ('activation',) if forward else ('activation_grad',)
-    if spec.precision == 'mxfp8':
+    if spec.precision == 'mxfp8' and (not forward or spec.forward_dispatch_dtype == 'bf16'):
         restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
         vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0

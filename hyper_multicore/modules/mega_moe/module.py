@@ -262,6 +262,15 @@ class MegaMoeExperts(MulticoreModule):
         if tuning.fuse_token_permute and device_route is None:
             raise ValueError("fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1")
         transport = requested_transport()
+        dispatch_dtype = tuning.forward_dispatch_dtype
+        if dispatch_dtype not in ("bf16", "mxfp8"):
+            raise ValueError('forward_dispatch_dtype must be "bf16" or "mxfp8"')
+        if dispatch_dtype == "mxfp8" and (
+            precision != "mxfp8" or not tuning.fuse_token_permute or not recompute.permute
+            or compute_split is not None or transport == "mte"
+        ):
+            raise ValueError('MXFP8 forward Dispatch requires whole-expert MXFP8, UDMA Pull, '
+                             'fuse_token_permute=True and input recomputation')
         specification = {
             'recompute': recompute,
             "device_route_capacity_factor": device_route,
@@ -287,6 +296,7 @@ class MegaMoeExperts(MulticoreModule):
             "fuse_backward_epilogue": tuning.fuse_backward_epilogue,
             "fuse_token_permute": tuning.fuse_token_permute,
             "fuse_token_unpermute": tuning.fuse_token_unpermute,
+            "forward_dispatch_dtype": dispatch_dtype,
             "precision": precision,
             **placement_options,
             "transport_engine": transport,

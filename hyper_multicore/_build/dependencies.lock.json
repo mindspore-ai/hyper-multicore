@@ -79,6 +79,14 @@
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
               },
               {
+                "path": "hyper_multicore/ops/patches/mx_quant_tail_axis_logical_worker.patch",
+                "sha256": "bc16fdc3d3b3d97daefb168fc6c7324d912d57c72f67a9df2400c36c3f52f0f5",
+                "purpose": "bind the logical AIV1 worker for row-only MXFP8 quantization",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
                 "path": "hyper_multicore/ops/patches/mx_quant_column_writeback.patch",
                 "sha256": "32120e8d00542d70f87f223e2305b713c6d054f258e52a5b7994f789ca30e29e",
                 "purpose": "Allow column-only GM writeback for selective replay, retaining standard column arithmetic and queue draining",

@@ -8,7 +8,11 @@ constexpr uint32_t MX_LAUNCH_MAGIC = 0x4D584C47;
 constexpr uint32_t MX_LAUNCH_VERSION = 1;
 constexpr uint32_t MX_INDEXED_DISPATCH_VERSION = 9;
 constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 11;
+constexpr uint32_t MX_INDEXED_MXFP8_DISPATCH_VERSION = 12;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
+constexpr uint32_t MX_QUANT_X_ROW_OPERANDS = 2;
+constexpr uint32_t MX_FORWARD_SOURCE_Q = 2;
+constexpr uint32_t MX_FORWARD_RECEIVED_SCALE = 17;
 constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
 // TaskDesc.extra_value_0 on replay GETs. The standalone GET uses zero.
 constexpr uint32_t MX_INPUT_REPLAY_GET = 1;
@@ -21,7 +25,7 @@ struct MxLaunchDescriptor {
   uint64_t runtime_bytes, event_bytes;
   uint32_t magic, version, buffer_count, wave_buffer;
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
-  uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes;
+  uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, quant_x_row_ub_bytes;
 };
 static_assert(sizeof(MxLaunchDescriptor) == 672, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
