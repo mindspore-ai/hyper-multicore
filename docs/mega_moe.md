@@ -480,6 +480,7 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `compute_split` | `None` | `token_wave` 中的计算 Tile 行数。省略时用 256，显式值接受 256 或 512。其他调度要求 `None`。 |
 | `fuse_token_permute` | `False` | 显式开启 MXFP8 前向输入和反向输出梯度的索引 Dispatch。启用输入重算时，反向输入恢复也复用同一份索引。 |
 | `fuse_token_unpermute` | `False` | 显式开启 MXFP8 前向输出在 MegaMoE kernel 内的 token 顺序还原。 |
+| `forward_dispatch_dtype` | `"bf16"` | 前向输入 Dispatch 的载荷精度。`"mxfp8"` 要求 `ascend950` 的整专家 MXFP8 UDMA Pull、索引 Dispatch 和输入重算。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -536,6 +537,25 @@ Top-K ≥ 2 复用已有的 `workspace token 容量 × top_k` 行。Top-1 预留
 同一批的索引 GET 先提交再逐 peer 等待，完成后按原队列执行 Dispatch，各分片沿用原有完成事件。
 Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPrefetch`，沿用触发该预取的 Dispatch 任务 ID。
 `Dispatch_IndexPrefetch` 的耗时包含索引 GET 和之前的准备，准备耗时可在 `prefix_duration_us` 字段中查看。
+
+### MXFP8 前向输入通信
+
+在已启用设备路由的 `ascend950` UDMA 环境中，可为整专家 MXFP8 执行器设置以下选项。
+索引 Dispatch 要求 FC2 前加权和 Pull，低精通信还要求输入重算。
+
+```python
+numerics_options = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
+recompute_options = MegaMoeRecomputeOptions(permute=True)
+tuning_options = MegaMoeTuningOptions(
+    dispatch_mode="pull",
+    fuse_token_permute=True,
+    forward_dispatch_dtype="mxfp8",
+)
+```
+
+源 rank 对原始输入做一次行量化，Dispatch 搬运 E4M3FN 数据及每 32 个元素对应的 E8M0 scale。
+接收端 GMM1 直接消费这两份数据。Combine、反向输出梯度 `dY` 和反向输入重算仍使用 BF16 载荷，
+反向输入重算随后生成权重梯度所需的列量化数据。激活重算、前向 Unpermute 和反向 epilogue 可分别配置。
 
 ### 前向 Unpermute
 

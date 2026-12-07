@@ -19,7 +19,8 @@ from itertools import chain
 from typing import Any
 
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
-from hyper_multicore.scheduler.config import (EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskSplitValue, TaskType,
+from hyper_multicore.scheduler.config import (ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, TaskAiCoreType,
+    TaskDescC, TaskSplitValue, TaskType,
     event_pair, init_task_split_value, configure_ready_handshake, validate_runtime_config)
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec, TensorEffect
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -82,12 +83,12 @@ def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
 
 
 def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward: bool,
-                   dispatch_split: int, combine_split: int) -> None:
+                   dispatch_split: int, combine_split: int, quantize_source: bool) -> None:
     """Add dispatch and combine tasks using the shared transport contract."""
     source, target, size, destination = (13, 14, 15, 12) if forward else (14, 15, 16, 13)
     payload = 11 if forward else 12
     for name, inputs, output, split, kind, group in (
-        ('dispatch', [1, 2, 3, 4], 0, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
+        ('dispatch', [1, 2, 3, 4], 16 if quantize_source else 0, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
         ('combine', [source, payload, target, size], destination, combine_split, AllToAllType.COMBINE, 'combine'),
     ):
         fill = AllToAllFillConfig(moe_type=kind, advance='vector', event_group=1)
@@ -125,6 +126,9 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     # Only the transport worker uses dynamic tensor offsets. MX tasks
     # resolve token and packed-scale ranges directly from the live group list.
     result[0].is_dynamic = True
+    if forward and spec.forward_dispatch_dtype == "mxfp8":
+        result[16].is_dynamic = True
+        result[2].dtype_size = 1
     payload = 11 if forward else 12
     result[payload].is_dynamic, result[payload].tensor_type = True, 1
     if spec.apply_probs_before_fc2:
@@ -173,9 +177,10 @@ def build_mxfp8_runtime(
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
+    quantize_source = forward and spec.forward_dispatch_dtype == "mxfp8"
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
-                           compute_stages=4 if forward else (7 if spec.recompute.activation else 6),
+                           compute_stages=(3 if quantize_source else 4) if forward else (7 if spec.recompute.activation else 6),
                            dispatch_mode=spec.dispatch_mode)
     has_shared_expert = include_shared and spec.shared_intermediate_size is not None
     overlap_weights = not forward and spec.prioritize_routed
@@ -184,7 +189,8 @@ def build_mxfp8_runtime(
     # Keep routed descriptors before shared descriptors when both branches are ready.
     graph = ComputeGraph(prefer_insertion_order=has_shared_expert)
     specs, gmms, quants = _buffer_specs(spec, forward), [], []
-    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split, combine_split=spec.combine_split)
+    _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split,
+                   combine_split=spec.combine_split, quantize_source=quantize_source)
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
     vectors = 2 * cubes if wave_rows is None else cubes
     glist, gtable, qtable = (6, 25, 26) if forward else (19, 31, 32)
@@ -201,18 +207,20 @@ def build_mxfp8_runtime(
                      {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                       MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind])
 
-    def _gmm(name, layout, dims, inputs, output, scales):
+    def _gmm(name, layout, dims, inputs, output, scales, first=False):
         _add_compute(graph, name, specs, inputs + [glist, gtable], [output],
                      Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms,
-                                       tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None), cubes)
+                                       tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first), cubes)
 
     if forward:
-        _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17, 18, 19], first=True)
-        _gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23))
+        if not quantize_source:
+            _quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17, 18, 19], first=True)
+        _gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23), first=quantize_source)
         _quant('swiglu_quant', MX_SWIGLU_TASK, width, [7], [8, 20, 21, 22])
         _gmm('down', 'NN', (capacity, h, width), [8, 9], 11, (20, 24))
-        predecessors = {'quant_x': 'dispatch', 'up': 'quant_x', 'swiglu_quant': 'up',
-                        'down': 'swiglu_quant', 'combine': 'down'}
+        predecessors = {} if quantize_source else {'quant_x': 'dispatch'}
+        predecessors.update(up='dispatch' if quantize_source else 'quant_x',
+                            swiglu_quant='up', down='swiglu_quant', combine='down')
     else:
         _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
         if spec.recompute.activation:
@@ -360,6 +368,10 @@ def build_mxfp8_runtime(
     cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
+    if quantize_source:
+        # The quantization join precedes the reserved ready and completion counters.
+        quant_done = cfg.completion_event - ATOMIC_ADD_VALUE_LEN - 1
+        cfg.all_event_num_triggers[quant_done] = cubes
     validate_runtime_config(cfg, values, cubes)
     # The wave worker reuses the transport queues and the expert task templates.
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)

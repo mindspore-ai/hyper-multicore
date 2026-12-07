@@ -27,7 +27,7 @@ from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 18
+_MXFP8_ABI_VERSION = 19
 
 
 @lru_cache(maxsize=1)
@@ -66,7 +66,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                 spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
                 len(buffers) - 2 if spec.compute_split is not None else 0)
     unpermute_top_k = spec.top_k if unpermute_event else 0
-    key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event, unpermute_top_k)
+    quant_x_row = direction == 'forward' and indexed_dispatch and spec.forward_dispatch_dtype == "mxfp8"
+    key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event, unpermute_top_k, quant_x_row)
     cached = None if cache is None else cache.get(key)
     stream = torch.npu.current_stream(runtime.device) if runtime.device.type == 'npu' else None
     if cached is not None:
@@ -82,7 +83,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
         wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch,
         unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,
-        unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0)
+        unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0,
+        quant_x_row_ub_bytes=device_ub_bytes(runtime.device.index) if quant_x_row else 0)
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
     if cache is not None:
         ready = None

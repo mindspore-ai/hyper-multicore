@@ -127,6 +127,7 @@ class Mxfp8GmmFillConfig:
     workers: int
     records: list
     tile: str | None = None
+    first: bool = False
 
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime tasks and keep their descriptor indices in sync."""
@@ -144,4 +145,4 @@ class Mxfp8GmmFillConfig:
                     output_dtype=MX_GMM_OUTPUT_FP32 if op.outputs[0].dtype_size == 4 else MX_GMM_OUTPUT_BF16,
                     tile=self.tile,
                 ))
-        fill_expert_compute_tasks(cfg, op, tsv, MX_GMM_TASK_TYPE, self.workers, False, indices, cube=True)
+        fill_expert_compute_tasks(cfg, op, tsv, MX_GMM_TASK_TYPE, self.workers, self.first, indices, cube=True)

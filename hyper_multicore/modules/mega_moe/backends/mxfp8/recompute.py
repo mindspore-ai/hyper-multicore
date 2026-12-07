@@ -35,7 +35,7 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
     # Input column quantization does not consume routing probabilities. The main
     # backward Dispatch supplies them before activation replay/weighted gradients.
     # Keep the same workspace/event layout while avoiding a redundant scalar GET/PUT.
-    full = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False),
+    full = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False, forward_dispatch_dtype="bf16"),
                               forward=True, include_shared=False)
     cfg = copy_runtime_config(full.config)
     selected = []
