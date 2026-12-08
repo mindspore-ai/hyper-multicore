@@ -59,7 +59,7 @@ plan：只创建标准 runtime_config_tensor
                               │
                     ┌─────────┼──────────┐
                  Profiler     Kernel         Task
-                 mode=1       mode=0     mode=2
+                 mode=1/3/4   mode=0     mode=2
                  cycle记录    调用边界    task端口
                     │         复制       快照
                  pending      │          │
@@ -80,7 +80,7 @@ plan：只创建标准 runtime_config_tensor
 | 配置 | 准备时机 | 关键内容 |
 |---|---|---|
 | normal | plan 构造 | diagnostic_mode=0；普通 task/queue 数据 |
-| profiler 私有配置 | 首次选中 WARMUP/RECORD/RECORD_AND_SAVE | diagnostic_mode=1；trace ID、owner 与每核容量 |
+| profiler 私有配置 | 首次选中 WARMUP/RECORD/RECORD_AND_SAVE | diagnostic_mode=1（常规 task）、3（wave）或 4（轻量 task）；trace ID、owner 与每核容量 |
 | Task dump 私有配置 | 每次选中 Task 调用 | diagnostic_mode=2；不使用 profiler 的 trace ID/容量 |
 
 `prepare_mega_kernel_diagnostics()` 保存完整 Host 配置并创建一个普通 image，
@@ -90,6 +90,12 @@ plan：只创建标准 runtime_config_tensor
 首次选中 profiler 时，`_PreparedProfileRuntime` 复制 Host 配置，在副本中编码 trace 描述符、owner，
 计算容量并上传独立的 profile image。普通 Host/Device 配置不受 profiler 私有配置影响。
 session 按公共 runtime 对象缓存 profiler 配置，退出时释放该 session 的缓存。
+`lightweight` 在 session 创建时确定，只有轻量 task 的私有副本使用 `PROFILE_LIGHTWEIGHT=4`；
+普通配置、64-byte header、task/record 布局及调度协议版本不变。
+设备各 worker 用相同的 task-profile 判定覆盖 mode 1 和 4，再将轻量标志传给 recorder。
+常规 task 的 `Now` 与 `Flush` 保留打点 `PIPE_ALL`，轻量 task 和原有 wave 不添加这些 fence。
+业务同步及 Host drain 保持原合同；trace 顶层记录实际 `lightweight` 与 `profilingFences`。
+MXFP8 native 适配 ABI 升为 21，避免 Python 配置与旧原生库混用后错误解释采集模式。
 
 配置名称区分表示形式：`runtime_config` 是可按字段访问的 `RuntimeConfigC`，
 `runtime_config_tensor` 是传给 native 执行入口的序列化 Tensor。`diagnostic_runtime_config`

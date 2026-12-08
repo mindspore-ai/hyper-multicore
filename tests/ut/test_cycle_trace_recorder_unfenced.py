@@ -1,4 +1,4 @@
-"""Compile the real recorder: observation must not add pipeline fences."""
+"""Compile the real recorder: explicit lightweight mode controls profiling fences."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,7 +7,8 @@ import pytest
 
 
 @pytest.mark.parametrize("cube", [False, True])
-def test_unfenced_recorder_publishes_complete_bounded_records(tmp_path, cube):
+@pytest.mark.parametrize("lightweight", [False, True])
+def test_recorder_mode_preserves_complete_bounded_records(tmp_path, cube, lightweight):
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("A C++ compiler is required for the actual-header recorder test")
@@ -42,7 +43,7 @@ int main() {
   constexpr unsigned stride = sizeof(CycleTraceCoreHeader) + capacity * sizeof(CycleTraceRecord);
   std::vector<uint8_t> bytes(4 * stride);
   CycleTraceRecorder recorder;
-  recorder.Init(1, bytes.data(), capacity, capacity, 2);
+  recorder.Init(1, bytes.data(), capacity, capacity, 2, LIGHTWEIGHT);
 #ifdef __DAV_CUBE__
   auto* header = reinterpret_cast<CycleTraceCoreHeader*>(bytes.data() + stride);
   assert(header->coreType == 1);
@@ -51,7 +52,7 @@ int main() {
   assert(header->coreType == 2);
 #endif
   assert(header->blockId == 1 && header->entryCycle == 11);
-  assert(AscendC::barriers == 0);
+  assert(AscendC::barriers == (LIGHTWEIGHT ? 0u : 1u));
   for (unsigned i = 0; i < capacity; ++i) {
     auto begin = recorder.Now();
     auto end = recorder.Now();
@@ -67,10 +68,11 @@ int main() {
     assert(records[i].endCycle == records[i].startCycle + 1);
   }
   recorder.Flush();
-  assert(AscendC::barriers == 0);
+  assert(AscendC::barriers == (LIGHTWEIGHT ? 0u : 1u + capacity * 4u + 2u));
 }
 ''')
-    command = [compiler, "-std=c++17", "-Wall", "-Werror", "-Wno-unused-variable", "-I", str(tmp_path)]
+    command = [compiler, f"-DLIGHTWEIGHT={int(lightweight)}", "-std=c++17", "-Wall", "-Werror",
+               "-Wno-unused-variable", "-I", str(tmp_path)]
     if cube:
         command.append("-D__DAV_CUBE__")
     command += [str(tmp_path / "test.cpp"), "-o", str(tmp_path / "test")]

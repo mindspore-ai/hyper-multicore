@@ -115,8 +115,8 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 可判断分投影权重搬运与 guest GMM 消费的重叠。普通无梯度前向走 staged 路径时，在 CANN
 trace 中查看独立的权重预取 kernel；训练的 dW 归并在融合反向中完成。
 
-本诊断版本的内部时间戳和记录发布不额外执行 `PIPE_ALL`：采样不会为计时而排空 worker
-流水。task 区间表示设备侧函数进入和返回的观测边界，不能将其覆盖率当作 Cube MAC 忙碌率，
+开启 `lightweight=True` 后，内部时间戳和记录发布不额外执行 `PIPE_ALL`：采样不会为计时而排空 worker
+流水。默认 `lightweight=False` 保留常规 task 采集的打点同步，适合与轻量模式对照。轻量 task 区间表示设备侧函数进入和返回的观测边界，不能将其覆盖率当作 Cube MAC 忙碌率，
 也不能据此认定异步搬运或矩阵指令已经完成。业务 task、通信完成与事件可见性所需的同步保留。
 记录仍有读计数器、写 GM 和调度开销；读取 buffer 前的 Host 完成等待保留。
 
@@ -144,16 +144,22 @@ WARMUP 完成时会同步并丢弃记录，将采样缓冲回收到本 session �
 | `on_trace_ready` | `None` | 每个窗口完成后调用 `callback(capture)` |
 | `detailed_task_names` | `False` | 改为包含 owner/task 的展示名，如 `Expert3_GMM1_task72`；不改变原始 ID |
 | `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
+| `lightweight` | `False` | 去掉 task 打点自身的流水同步；业务依赖及回读前的完成等待保留，trace 输出实际生效的 `lightweight` / `profilingFences` |
 | `granularity` | `"task"` | `"task"` 为逐 task 采集，`"wave"` 为支持路径的稀疏采集 |
 
 rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。降低
 `max_pending_calls` 可以减少待回读 buffer 的占用，但会更频繁地同步；它不能修复 dropped records。
 
+该选项在每个 profiler session 内固定，私有 runtime 缓存不会跨模式共享。
+需使用与源码配套重新编译的原生库；MXFP8 适配 ABI 已升为 21，旧 ABI 20 及更早的库会被拒绝。
+与 CANN 同轮定位时推荐 `mega_kernel_profile(lightweight=True)`；读 cycle、写 GM 仍有开销。
+
 启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `granularity="wave"`。每个活跃 AIC 对每个
 wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。独立导出的时间线按 AIC、AIV0 和 AIV1
 分轨。AIV 在观察到 Tile 的最后一个
 FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
-稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
+wave 模式始终采用无打点同步的轻量行为，即使没有显式设置 `lightweight=True`，结果也标记
+`lightweight=true`、`profilingFences=false`。稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
 在 `wave` 窗口中，这些调用正常计算，采集摘要 `unsupportedWaveCalls` 列出跳过的 kernel。
 使用与源码配套的原生制品时，Token Wave 的逐 task 记录保留专家模板 `task_id`，用 `tile_id` 和
 `m_block_in_tile` 区分实际 Cube 行块。

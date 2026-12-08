@@ -145,10 +145,12 @@ def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
 @pytest.mark.parametrize('direction,indexed,unpermute', [
     ('forward', False, 0), ('backward', True, 0), ('forward', True, 32),
 ])
+@pytest.mark.parametrize('dispatch_mode', ['pull', 'push'])
 def test_profiled_execution_reuses_bounds_without_retaining_operands(
-        monkeypatch, direction, indexed, unpermute):
+        monkeypatch, direction, indexed, unpermute, dispatch_mode):
     """Entering profiling must not bypass bounds caching or reuse stale operands."""
-    spec = specification()
+    spec = replace(specification(), dispatch_mode=dispatch_mode,
+                   forward_dispatch_dtype="mxfp8" if direction == "forward" and indexed else "bf16")
     normal = torch.empty(128, dtype=torch.uint8)
     profiled = torch.empty_like(normal)
     events = torch.empty(256, dtype=torch.uint8)
@@ -162,6 +164,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
                               diagnostic_buffer=diagnostic)
 
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None,
+                              host=SimpleNamespace(combine_event=16),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict())
     runner = execution.MXFP8Execution(resources)
@@ -189,3 +192,5 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         assert calls[2][3] is not calls[1][3]
         record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
         assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
+        expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
+        assert record.quant_x_row_event == expected_ready

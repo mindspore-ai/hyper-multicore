@@ -396,7 +396,9 @@ def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any,
 class _PreparedProfileRuntime:
     """Own profiling-specific preparation and trace decoding for one runtime."""
 
-    def __init__(self, runtime: PreparedDiagnosticRuntime, *, granularity: str = "task") -> None:
+    def __init__(
+        self, runtime: PreparedDiagnosticRuntime, *, granularity: str = "task", lightweight: bool = False,
+    ) -> None:
         """Build only profiling-owned metadata, layout and Device configuration."""
         profile_runtime_config = runtime.copy_diagnostic_runtime_config()
         self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata, runtime.spec.profile_stage_names)
@@ -429,7 +431,8 @@ class _PreparedProfileRuntime:
         self._runtime_config_tensor = runtime.runtime_config_tensor
         self._device = getattr(runtime.runtime_config_tensor, "device", None)
         profile_runtime_config.diagnostic_mode = (
-            DeviceDiagnosticMode.WAVE_PROFILE if self._wave_capture else DeviceDiagnosticMode.CYCLE_PROFILE
+            DeviceDiagnosticMode.WAVE_PROFILE if self._wave_capture else
+            DeviceDiagnosticMode.PROFILE_LIGHTWEIGHT if lightweight else DeviceDiagnosticMode.CYCLE_PROFILE
         )
         self._profile_runtime_config_tensor = runtime.tensor_from_config(profile_runtime_config)
 
