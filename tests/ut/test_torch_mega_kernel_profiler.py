@@ -182,6 +182,41 @@ def test_invocation_tags_survive_trace_export():
     assert event["args"]["direction"] == "backward"
 
 
+def test_warmup_reuses_all_pending_buffers_without_exporting_warmup():
+    """Warm the full in-flight window before recording, not just one buffer."""
+    forward, backward = _FakeRuntime(), _FakeRuntime()
+    backward.buffer_size = 8
+    buffers = [_FakeProfileBuffer(b"1000") for _ in range(4)]
+    with (
+        patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
+        patch.object(torch_profiler.torch, "empty", side_effect=buffers) as allocate,
+        torch_profiler.mega_kernel_profile(
+            schedule=schedule(wait=0, warmup=1, active=1, repeat=1),
+            max_pending_calls=16,
+        ) as profiler,
+    ):
+        for runtime, direction in ((forward, 'forward'), (backward, 'backward')) * 2:
+            call = profiler.acquire_call(runtime, _FakeBuffer(), direction)
+            call.complete()
+        profiler.step()
+        assert not profiler._raw_invocations
+        assert all(buffer.cpu_calls == 0 for buffer in buffers)
+        recorded = []
+        for runtime, direction in ((forward, 'forward'), (backward, 'backward')) * 2:
+            call = profiler.acquire_call(runtime, _FakeBuffer(), direction)
+            recorded.append(call.diagnostic_buffer)
+            call.complete()
+        assert allocate.call_count == 4
+        assert len({id(buffer) for buffer in recorded}) == 4
+        assert {id(buffer) for buffer in recorded} == {id(buffer) for buffer in buffers}
+        profiler.step()
+        metadata = profiler._last_trace['megaKernelCycleTrace']
+        assert metadata['invocationCount'] == 4
+        assert [x['direction'] for x in metadata['invocations']] == ['forward', 'backward'] * 2
+        assert [x['invocationId'] for x in metadata['invocations']] == [4, 5, 6, 7]
+    assert all(buffer.cpu_calls == 1 and buffer.storage.released for buffer in buffers)
+
+
 def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     ordinary = LaunchArguments(object(), None, None, None)
     runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")
