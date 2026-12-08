@@ -690,7 +690,6 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         Returns:
             Gradients aligned with the differentiable forward inputs.
         """
-        plan = ctx.plan
         workspace = ctx.workspace
         # Non-reentrant checkpoint hooks allow each saved tensor to be unpacked only once.
         saved_tensors = ctx.saved_tensors
@@ -698,69 +697,67 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         saved = _saved_backward_state(saved_tensors)
         permutation_inputs = saved_tensors[12:]
         del saved_tensors
-        workspace.claim()
-        binding = ctx.weight_binding
-        owner_weights = saved.weight1, saved.weight2
-        acquired = False
-        try:
-            if binding is not None:
-                operands = binding.acquire(owner_weights)
-                acquired = True
-                saved = replace(saved, weight1=operands[0], weight2=operands[1])
-            source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
-            saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
-            permutation_inputs = permutation_inputs[:1]
-            execution = _prepare_backward_execution(
-                workspace,
-                plan,
-                saved,
-                grad_output,
-                all_experts_active=ctx.all_experts_active,
-            )
-            _launch_backward_kernel(
-                plan,
-                saved,
-                source,
-                execution, stream=workspace.lease_stream)
-            if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
-                grad_topk_weights = (
-                    workspace.probabilities(plan.spec).slice(ctx.source_rows, gradient=True).index_select(
-                    0, permutation_inputs[0]).reshape_as(saved_probabilities).to(ctx.topk_dtype)
-                    if ctx.source_rows else saved_probabilities.new_empty(
-                        saved_probabilities.shape, dtype=ctx.topk_dtype))
-            # Release ordinary scratch before allocating the owned token gradient;
-            # SHMEM remains leased until the current-stream work is recorded.
-            grad_weight1 = execution.intermediates.grad_weight1
-            grad_weight2 = execution.intermediates.grad_weight2
-            if binding is not None:
-                grad_weight1, grad_weight2 = binding.gradients(
-                    (grad_weight1, grad_weight2), owner_weights)
-            if os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
-                global _CAPTURED_WEIGHT_GRADS  # pylint: disable=global-statement
-                _CAPTURED_WEIGHT_GRADS = (grad_weight1.detach().clone(),
-                                          grad_weight2.detach().clone())
-            grad_x = execution.grad_x
-            del execution
-            grad_input = _restore_input_gradient(ctx, grad_x, permutation_inputs)
-            _release_completed_graph(ctx, workspace)
-            if binding is not None:
-                binding.release_graph(ctx)
-            gradients = (
-                grad_input,
-                grad_weight1,
-                grad_weight2,
-                None,
-                None,
-                None,
-                None,
-                grad_topk_weights,
-                None,
-            )
-            return gradients + (None,) if len(ctx.needs_input_grad) == 10 else gradients
-        finally:
-            if acquired:
-                binding.release()
-            workspace.release(stream=workspace.lease_stream)
+        dx, dw1, dw2, dp = _backward_with_state(ctx, grad_output, saved, permutation_inputs)
+        _release_completed_graph(ctx, workspace)
+        if ctx.weight_binding is not None:
+            ctx.weight_binding.release_graph(ctx)
+        gradients = (dx, dw1, dw2, None, None, None, None, dp, None)
+        return gradients + (None,) if len(ctx.needs_input_grad) == 10 else gradients
+
+
+def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
+    """Run the native gradient launch for eager and explicit graph state."""
+    plan = ctx.plan
+    workspace = ctx.workspace
+    workspace.claim()
+    binding = ctx.weight_binding
+    owner_weights = saved.weight1, saved.weight2
+    acquired = False
+    try:
+        if binding is not None:
+            operands = binding.acquire(owner_weights)
+            acquired = True
+            saved = replace(saved, weight1=operands[0], weight2=operands[1])
+        source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
+        saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
+        permutation_inputs = permutation_inputs[:1]
+        execution = _prepare_backward_execution(
+            workspace,
+            plan,
+            saved,
+            grad_output,
+            all_experts_active=ctx.all_experts_active,
+        )
+        _launch_backward_kernel(
+            plan,
+            saved,
+            source,
+            execution, stream=workspace.lease_stream)
+        if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
+            grad_topk_weights = (
+                workspace.probabilities(plan.spec).slice(ctx.source_rows, gradient=True).index_select(
+                0, permutation_inputs[0]).reshape_as(saved_probabilities).to(ctx.topk_dtype)
+                if ctx.source_rows else saved_probabilities.new_empty(
+                    saved_probabilities.shape, dtype=ctx.topk_dtype))
+        # Release ordinary scratch before allocating the owned token gradient;
+        # SHMEM remains leased until the current-stream work is recorded.
+        grad_weight1 = execution.intermediates.grad_weight1
+        grad_weight2 = execution.intermediates.grad_weight2
+        if binding is not None:
+            grad_weight1, grad_weight2 = binding.gradients(
+                (grad_weight1, grad_weight2), owner_weights)
+        if os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
+            global _CAPTURED_WEIGHT_GRADS  # pylint: disable=global-statement
+            _CAPTURED_WEIGHT_GRADS = (grad_weight1.detach().clone(),
+                                      grad_weight2.detach().clone())
+        grad_x = execution.grad_x
+        del execution
+        grad_input = _restore_input_gradient(ctx, grad_x, permutation_inputs)
+        return grad_input, grad_weight1, grad_weight2, grad_topk_weights
+    finally:
+        if acquired:
+            binding.release()
+        workspace.release(stream=workspace.lease_stream)
 
 
 class _CheckpointedPushFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
@@ -919,15 +916,16 @@ def _execute_mega_moe_without_autograd(
             _native_weight_operand(weight1, plan),
             _native_weight_operand(weight2, plan), execution, stream=workspace.lease_stream)
         rows = route.routed_tokens.shape[0]
-        if not rows:
-            return route.routed_tokens.new_empty((0, plan.spec.hidden_size))
         if plan.spec.apply_probs_before_fc2:
-            output = _restore_unweighted_output(execution.combine[:rows], route.unpermute_mapping, plan.spec.top_k)
+            output = (_restore_unweighted_output(execution.combine[:rows], route.unpermute_mapping, plan.spec.top_k)
+                      if rows else route.routed_tokens.new_empty((0, plan.spec.hidden_size)))
             if save_activation is not None:
                 parts = execution.intermediates
                 parts.down_proj.copy_(execution.dispatch[:route.metadata.expert_capacity])
                 save_activation(output, parts.down_proj, parts.up_proj, parts.activation, route.unpermute_mapping)
             return output
+        if not rows:
+            return route.routed_tokens.new_empty((0, plan.spec.hidden_size))
         return restore_topk_output(
             execution.combine[:rows], route.unpermute_mapping, topk_weights)
     finally:

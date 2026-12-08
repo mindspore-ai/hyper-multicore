@@ -21,10 +21,12 @@ from typing import Any
 from unittest.mock import Mock, PropertyMock, patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_multicore.diagnostics import MegaKernelDiagnostics
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
+from hyper_multicore.modules.mega_moe.backends.bf16 import graph as graph_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
 from tests.common.mark_utils import arg_mark
 
@@ -34,6 +36,28 @@ class TestMegaMoeFunction(unittest.TestCase):
     """Exercise real autograd contexts with mocked communication and kernels."""
 
     # pylint: disable=protected-access
+
+    def test_fx_backward_consumes_forward_state(self) -> None:
+        """The joint graph has one forward and its state flows into the native backward."""
+        executor = Mock(hidden_size=8, intermediate_size=4, num_experts=2, local_experts=2)
+        executor._fx_id, executor._fx_handle = graph_module.register_executor(executor)
+        ids = torch.zeros(4, 1, dtype=torch.long)
+
+        def joint(hidden, ids, probs, w1, w2):
+            output = graph_module.forward_fx(executor, hidden, ids, probs, (w1, w2))
+            return output, torch.autograd.grad(output.sum(), (hidden, probs, w1, w2))
+
+        hidden, probs, w1, w2 = [
+            torch.empty(shape, requires_grad=True) for shape in ((4, 8), (4, 1), (2, 8, 8), (2, 8, 4))
+        ]
+        traced = make_fx(joint, tracing_mode="symbolic")(hidden, ids, probs, w1, w2)
+        ops = torch.ops.hyper_multicore
+        forward, = [node for node in traced.graph.nodes if node.target == ops.mega_moe_bf16_forward.default]
+        backward, = [node for node in traced.graph.nodes if node.target == ops.mega_moe_bf16_backward.default]
+        state = backward.args[4]
+        self.assertEqual(len(state), 12)
+        for tensor in state:
+            self.assertIs(tensor.args[0].args[0], forward)
 
     def test_plan_stream_identity_preserves_registration(self) -> None:
         """Register plan storage without requesting a queue-draining stream handle."""

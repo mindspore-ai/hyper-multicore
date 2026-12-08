@@ -19,6 +19,7 @@ from __future__ import annotations
 __all__ = ["MegaMoeExperts"]
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -32,6 +33,8 @@ from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
 from .backends import get_backend
+from .backends.bf16.graph import forward_fx as _forward_fx
+from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from ..base_planner import BasePlanner
@@ -243,6 +246,7 @@ class MegaMoeExperts(MulticoreModule):
         self._planner = planner
         self._pending_layout = None
         self._initialize_module_state(specification)
+        self._fx_id, self._fx_handle = _register_fx_executor(self)
 
     def _initialize_module_state(
         self, specification: Mapping[str, Any],
@@ -495,7 +499,30 @@ class MegaMoeExperts(MulticoreModule):
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
-        weights = expert_weights
+        with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
+                                      tokens_per_expert, expert_weights) as (hidden_flat, resources, route):
+            return self._backend.forward(
+                self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route,
+            )
+
+    def forward_fx(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        expert_weights: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Run BF16 push experts through FX-capturable forward and backward operators.
+
+        Requires pre-FC2 router weights and no expert placement. Keep this executor
+        alive for every replay of the captured graph in the current process.
+        """
+        return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
+
+    @contextmanager
+    def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, weights):
+        """Validate inputs and yield the prepared route with its execution resources."""
         hidden_flat, weight_error = self._prepare_forward_inputs(
             hidden_states, topk_ids, topk_weights, tokens_per_expert, weights,
         )
@@ -504,9 +531,7 @@ class MegaMoeExperts(MulticoreModule):
         resources = self._get_execution_resources(hidden_flat)
         with prepare_expert_invocation(hidden_flat, topk_ids, topk_weights, tokens_per_expert,
                                        weights, resources, weight_error=weight_error, planner=self._planner) as route:
-            return self._backend.forward(
-                self, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route,
-            )
+            yield hidden_flat, resources, route
 
     def _create_execution_resources(
         self,
