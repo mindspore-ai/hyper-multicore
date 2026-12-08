@@ -14,14 +14,17 @@
 # ============================================================================
 """Immutable launch bounds must not retain a previous invocation's operands."""
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import replace
 import ctypes
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -137,3 +140,52 @@ def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
                                           indexed_dispatch=True, unpermute_event=32)
     with pytest.raises(ValueError, match='whole-expert forward'):
         prepare_mxfp8_launch(buffers, runtime, events, spec, direction='backward', unpermute_event=32)
+
+
+@pytest.mark.parametrize('direction,indexed,unpermute', [
+    ('forward', False, 0), ('backward', True, 0), ('forward', True, 32),
+])
+def test_profiled_execution_reuses_bounds_without_retaining_operands(
+        monkeypatch, direction, indexed, unpermute):
+    """Entering profiling must not bypass bounds caching or reuse stale operands."""
+    spec = specification()
+    normal = torch.empty(128, dtype=torch.uint8)
+    profiled = torch.empty_like(normal)
+    events = torch.empty(256, dtype=torch.uint8)
+    diagnostic = torch.empty(64, dtype=torch.uint8)
+
+    @contextmanager
+    def diagnostic_call(parameters, **_):
+        # Profile metadata has independent storage but identical ABI byte bounds.
+        assert parameters[-4] is normal
+        yield SimpleNamespace(runtime_config=profiled, event_counters=events,
+                              diagnostic_buffer=diagnostic)
+
+    runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None,
+                              diagnostics=SimpleNamespace(launch=diagnostic_call))
+    resources = SimpleNamespace(launch_cache=OrderedDict())
+    runner = execution.MXFP8Execution(resources)
+    enabled = False
+    calls = []
+
+    def submit(buffers, config, counters, trace, descriptor, **_):
+        assert counters is events
+        calls.append((buffers[0], config, trace, descriptor))
+
+    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: enabled)
+    monkeypatch.setattr(execution, 'launch_mxfp8_experts', submit)
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    first, fresh, larger = torch.empty(64), torch.ones(64), torch.empty(65)
+    arguments = dict(direction=direction, indexed_dispatch=indexed, unpermute_event=unpermute)
+    with patch.object(launch, 'serialize_mx_launch_metadata', wraps=launch.serialize_mx_launch_metadata) as serialize:
+        runner._launch([first], runtime, events, SimpleNamespace(spec=spec), **arguments)
+        enabled = True
+        runner._launch([fresh], runtime, events, SimpleNamespace(spec=spec), **arguments)
+        assert serialize.call_count == 1
+        assert calls[0][3] is calls[1][3]
+        assert calls[1][:3] == (fresh, profiled, diagnostic)
+        runner._launch([larger], runtime, events, SimpleNamespace(spec=spec), **arguments)
+        assert serialize.call_count == 2
+        assert calls[2][3] is not calls[1][3]
+        record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
+        assert record.buffer_bytes[0] == larger.numel() * larger.element_size()

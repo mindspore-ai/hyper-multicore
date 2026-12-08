@@ -186,9 +186,9 @@ class MXFP8Execution:
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, spec=plan.spec, direction=direction)
-        prepare_launch = prepare_mxfp8_launch
+        prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
-            prepare_launch = partial(prepare_mxfp8_launch, direction=direction, indexed_dispatch=indexed_dispatch,
+            prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
                                      unpermute_event=unpermute_event)
             if indexed_dispatch and direction == "forward" and plan.spec.dispatch_mode == "push":
                 prepare_launch = partial(prepare_launch, quant_x_row_event=runtime.host.combine_event + 2)
@@ -208,8 +208,7 @@ class MXFP8Execution:
             profile_mx_launch(buffers, runtime, events, plan.spec, direction,
                               prepare_launch, launch_graph, scope=scope)
             return
-        launch = prepare_launch(buffers, runtime.runtime, events, plan.spec,
-                                     cache=self.resources.launch_cache)
+        launch = prepare_launch(buffers, runtime.runtime, events, plan.spec)
         # Disabled diagnostics never read this binding, matching the BF16 adapter.
         launch_graph(buffers, runtime.runtime, events, events, launch)
 
