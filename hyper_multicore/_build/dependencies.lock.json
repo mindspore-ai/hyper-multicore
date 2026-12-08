@@ -95,6 +95,14 @@
                 ]
               },
               {
+                "path": "hyper_multicore/ops/patches/mx_quant_requantize_column.patch",
+                "sha256": "25b303347118075979fbaa5b2b61a552d3b0d4a3f2cf4e8bfd9061f451cc744e",
+                "purpose": "Reuse AntiMxQuant in UB before column-only quantization",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
                 "path": "hyper_multicore/ops/patches/swiglu_backward_mx_quant_fusion.patch",
                 "sha256": "1b74a6e5b5909e8b2426f8028396f532ee78c516dd7def5e797ff3b628fa5c4f",
                 "purpose": "bind the task-local vector index for dense SwiGLU backward MXFP8 quantization"
@@ -103,6 +111,14 @@
                 "path": "hyper_multicore/ops/patches/quant_batch_matmul_v3_fusion.patch",
                 "sha256": "230444c744e16a254758a7eb053dfdd13a6389479a7ecac567da5a16eac0bac9",
                 "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_swiglu_tile_order.patch",
+                "sha256": "a585ecf981f7de291d965f7b09a05ab0138a7d8413e3367dc94c577fc3df5908",
+                "purpose": "Order UB producer/consumer transitions and tile writeback in fused MXFP8 SwiGLU",
                 "architectures": [
                   "arch35"
                 ]
@@ -184,7 +200,9 @@
             "tree": "01e1956b487d5529dc2f7915a42fe45b45ccb720",
             "git_archive_tar_sha256": "640902e1edc2fcc5d3c7a07d2d3f634dca80ebb59e36b0883fceb43016634d83",
             "resolution": "Ascend950 MoeInitRoutingV2 stable route-index sort",
-            "architectures": ["arch35"]
+            "architectures": [
+              "arch35"
+            ]
           },
           "mhc": {
             "version": "58b4a6bde",

@@ -49,6 +49,7 @@ _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel", _PERMUTE_GRAD)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
 _MX_QUANT_TAIL_AXIS = "dynamic_mx_quant"
+_MX_ANTI_QUANT = "anti_mx_quant"
 _MX_SWIGLU = "swiglu_group_quant_with_dual_axis"
 _MX_SWIGLU_GRAD = "swiglu_backward_group_quant_with_dual_axis"
 _MX_DENSE_SWIGLU_GRAD = "swiglu_backward_mx_quant_with_dual_axis"
@@ -57,6 +58,7 @@ _MX_OPS_NN_PATHS = (
     _KERNEL_INCLUDES,
     f"quant/{_MX_QUANT}/op_kernel/arch35",
     f"quant/{_MX_QUANT_TAIL_AXIS}/op_kernel/arch35",
+    f"quant/{_MX_ANTI_QUANT}/op_kernel/arch35",
     f"quant/{_MX_DENSE_SWIGLU_GRAD}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35",
@@ -214,7 +216,7 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
     shutil.copytree(ops_tensor / "include" / "blaze", target / "include" / "blaze")
     shutil.copytree(ops_nn / "activation/swi_glu_grad/op_kernel/arch35", target / "swi_glu_grad/arch35")
     shutil.copytree(ops_nn / _KERNEL_INCLUDES, target / "swi_glu_grad" / "inc")
-    for operator in (_MX_QUANT, _MX_QUANT_TAIL_AXIS, _MX_DENSE_SWIGLU_GRAD):
+    for operator in (_MX_QUANT, _MX_QUANT_TAIL_AXIS, _MX_ANTI_QUANT, _MX_DENSE_SWIGLU_GRAD):
         shutil.copytree(mxfp8 / "quant" / operator / "op_kernel/arch35", target / operator / "arch35")
         shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / operator / "inc")
     for operator in (_MX_SWIGLU, _MX_SWIGLU_GRAD):

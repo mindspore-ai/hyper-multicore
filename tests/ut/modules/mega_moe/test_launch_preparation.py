@@ -163,8 +163,9 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         yield SimpleNamespace(runtime_config=profiled, event_counters=events,
                               diagnostic_buffer=diagnostic)
 
+    expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None,
-                              host=SimpleNamespace(combine_event=16),
+                              host=SimpleNamespace(source_quant_event=expected_ready),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict())
     runner = execution.MXFP8Execution(resources)
@@ -192,5 +193,20 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         assert calls[2][3] is not calls[1][3]
         record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
         assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
-        expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
-        assert record.quant_x_row_event == expected_ready
+        assert record.source_quant_event == expected_ready
+
+@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
+def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 46
+    spec = replace(specification(), dispatch_mode=mode, forward_dispatch_dtype='mxfp8')
+    options = {'cache': cache, 'direction': 'backward', 'indexed_dispatch': True, 'source_quant_event': 42}
+    ordinary = prepare_mxfp8_launch(buffers, runtime, events, spec, **options)
+    low = replace(spec, backward_dispatch_dtype='mxfp8')
+    quantized = prepare_mxfp8_launch(buffers, runtime, events, low, **options)
+    assert MxLaunchDescriptor.from_buffer_copy(ordinary.numpy().tobytes()).version == ordinary_version
+    record = MxLaunchDescriptor.from_buffer_copy(quantized.numpy().tobytes())
+    assert (record.version, record.source_quant_event, record.source_quant_ub_bytes) == (quantized_version, 42, 253952)
+    assert quantized is prepare_mxfp8_launch(buffers, runtime, events, low, **options)

@@ -67,6 +67,7 @@ class MXFP8Runtime:
     shared_rows: int | None = None
     wave_descriptor: bytes = b""
     combine_event: int = 0
+    source_quant_event: int = 0
 
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
@@ -87,8 +88,9 @@ def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward
     """Add dispatch and combine tasks using the shared transport contract."""
     source, target, size, destination = (13, 14, 15, 12) if forward else (14, 15, 16, 13)
     payload = 11 if forward else 12
+    dispatch_output = (16 if forward else 20) if quantize_source else 0
     for name, inputs, output, split, kind, group in (
-        ('dispatch', [1, 2, 3, 4], 16 if quantize_source else 0, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
+        ('dispatch', [1, 2, 3, 4], dispatch_output, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
         ('combine', [source, payload, target, size], destination, combine_split, AllToAllType.COMBINE, 'combine'),
     ):
         fill = AllToAllFillConfig(moe_type=kind, advance='vector', event_group=1)
@@ -126,8 +128,10 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
     # Only the transport worker uses dynamic tensor offsets. MX tasks
     # resolve token and packed-scale ranges directly from the live group list.
     result[0].is_dynamic = True
-    if forward and spec.forward_dispatch_dtype == "mxfp8":
-        result[16].is_dynamic = True
+    transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
+    if transport_dtype == "mxfp8":
+        result[16 if forward else 20].is_dynamic = True
+        result[17 if forward else 21].shape = [spec.receive_capacity, h // 64, 2]
         result[2].dtype_size = 1
     payload = 11 if forward else 12
     result[payload].is_dynamic, result[payload].tensor_type = True, 1
@@ -177,7 +181,9 @@ def build_mxfp8_runtime(
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
     clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
-    quantize_source = forward and spec.forward_dispatch_dtype == "mxfp8"
+    transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
+    quantize_source = transport_dtype == "mxfp8"
+    requantize_dy = not forward and quantize_source
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=(3 if quantize_source else 4) if forward else (7 if spec.recompute.activation else 6),
@@ -222,28 +228,33 @@ def build_mxfp8_runtime(
         predecessors.update(up='dispatch' if quantize_source else 'quant_x',
                             swiglu_quant='up', down='swiglu_quant', combine='down')
     else:
-        _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
+        if requantize_dy:
+            _quant('quant_dy', MX_QUANT_TASK, h, [20, 21], [22, 23], first=True)
+            graph.get_op('quant_dy').diagnostic_name = 'RequantizeDyCol'
+        else:
+            _quant('quant_dy', MX_QUANT_TASK, h, [0], [20, 21, 22, 23], first=True)
         if spec.recompute.activation:
             _quant('restore_activation', MX_SWIGLU_TASK, width, [9], [5, 24],
-                   first=independent_activation and spec.apply_probs_before_fc2)
+                   first=(independent_activation or requantize_dy) and spec.apply_probs_before_fc2)
         _gmm('dw2', 'TN', (width, h, capacity), [5, 22], 6, (24, 23))
-        _gmm('da', 'NT', (capacity, width, h), [20, 7], 8, (21, 25))
+        _gmm('da', 'NT', (capacity, width, h), [20, 7], 8, (21, 25), first=requantize_dy)
         _quant('swiglu_grad_quant', MX_SWIGLU_GRAD_TASK, 2 * width, [9, 8], [10, 26, 27, 28])
         _gmm('dw1', 'TN', (h, 2 * width, capacity), [17, 27], 18, (30, 28))
         _gmm('dx', 'NT', (capacity, h, 2 * width), [10, 11], 12, (26, 29))
         input_ready = 'restore_activation' if spec.recompute.activation else 'quant_dy'
         predecessors = {'quant_dy': 'dispatch', 'dw2': input_ready,
-                        'da': 'quant_dy' if independent_activation else input_ready,
+                        'da': 'dispatch' if requantize_dy else 'quant_dy' if independent_activation else input_ready,
                         'swiglu_grad_quant': 'da', 'dw1': 'swiglu_grad_quant',
                         'dx': 'swiglu_grad_quant', 'combine': 'dx'}
         if spec.recompute.activation:
             if not independent_activation or spec.apply_probs_before_fc2:
-                predecessors['restore_activation'] = 'dispatch' if independent_activation else 'quant_dy'
+                predecessors['restore_activation'] = 'dispatch' if independent_activation or requantize_dy else 'quant_dy'
     for stage, predecessor in predecessors.items():
         graph.add_edge(predecessor, stage)
     routed_names = {'dispatch', *predecessors}
     if independent_activation:
         routed_names.add('restore_activation')
+    if spec.recompute.activation and not forward and (independent_activation or requantize_dy):
         graph.add_edge('quant_dy', 'dw2')
         if spec.apply_probs_before_fc2:
             graph.add_edge('restore_activation', 'swiglu_grad_quant')
@@ -269,6 +280,14 @@ def build_mxfp8_runtime(
                 TensorEffect(specs[origin], ('unweighted_activation',) if is_gradient else (),
                              () if is_gradient else ('unweighted_activation',)),
             )
+    if quantize_source:
+        dispatch = graph.get_op('dispatch')
+        scale = specs[17 if forward else 21]
+        received = ('received_scale',)
+        effect = TensorEffect(scale, writes=received if spec.dispatch_mode == 'pull' else (),
+                              remote_writes=received if spec.dispatch_mode == 'push' else (),
+                              completion='token_and_scalar')
+        dispatch.tensor_effects = (*dispatch.tensor_effects, effect)
     shared_buffers, bmms, shared_scratch_bytes = (), [], 0
     if has_shared_expert:
         shared_buffers, shared_candidate_ops, shared_scratch_bytes = add_shared_expert(
@@ -368,11 +387,11 @@ def build_mxfp8_runtime(
     cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
-    if quantize_source:
-        # The quantization join precedes the reserved ready and completion counters.
-        quant_done = values.all_event_num + 2
+    source_quant_event = 0
+    if forward and quantize_source:
+        source_quant_event = values.all_event_num + 2
         ready_leader = spec.dispatch_mode == 'push' and spec.ep_size > 1 and cubes > 1
-        cfg.all_event_num_triggers[quant_done] = cubes - int(ready_leader)
+        cfg.all_event_num_triggers[source_quant_event] = cubes - int(ready_leader)
     validate_runtime_config(cfg, values, cubes)
     # The wave worker reuses the transport queues and the expert task templates.
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
@@ -414,4 +433,5 @@ def build_mxfp8_runtime(
                         serialize_mx_quant_descriptors(quants), buffer_count,
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
-                        wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0)
+                        wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0,
+                        source_quant_event=source_quant_event)

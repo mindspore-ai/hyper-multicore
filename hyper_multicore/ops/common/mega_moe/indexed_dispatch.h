@@ -5,6 +5,7 @@
 #include "data_plane/dual_qp_rma.h"
 #include "data_plane/udma_gather.h"
 #include "runtime/cycle_trace_recorder.h"
+#include "simt_api/asc_simt.h"
 
 namespace MulticoreMx {
 namespace plane = hyper_multicore::shmem::data_plane;
@@ -161,20 +162,13 @@ struct IndexedRows {
   }
 };
 
-struct IndexedMxRows {
-  IndexedRows<kIndexedRecordWords> data;
-  GM_ADDR output_scale;
-  GM_ADDR input_scale;
-  uint32_t scale_bytes;
-
-  __aicore__ inline plane::UdmaSpanPair operator()(uint32_t row, uint32_t limit) const {
-    const auto span = data(row, limit);
-    const uint32_t token = data.records.GetValue(kIndexedRecordWords * row);
-    return {span, {output_scale + static_cast<uint64_t>(row) * scale_bytes,
-                   input_scale + static_cast<uint64_t>(token) * scale_bytes,
-                   (span.end - row) * scale_bytes, span.end}, span.end};
-  }
-};
+template <uint32_t RecordWords>
+__aicore__ inline void GetIndexedMxRows(const IndexedRows<RecordWords> &data, GM_ADDR output_scale,
+                                       GM_ADDR packed_scale, uint32_t scale_bytes, uint32_t rows,
+                                       int32_t peer, bool dual_qp, AscendC::TPipe &pipe) {
+  const plane::UdmaSpan scales{output_scale, packed_scale, rows * scale_bytes, rows};
+  plane::gather_udma_complete(rows, data.row_bytes, peer, dual_qp, pipe, data, &scales);
+}
 
 __aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::LocalTensor<uint32_t> records,
                                                  uint32_t rows, AscendC::TPipe &pipe) {
@@ -192,6 +186,17 @@ __aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::L
   DataCopyPad(output, probabilities, {1, rows * static_cast<uint32_t>(sizeof(uint32_t)), 0, 0, 0});
   SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
   WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__simt_vf__ __launch_bounds__(128) inline void PackIndexedScales(
+    __gm__ uint16_t *packed, const __gm__ uint16_t *scale, const __ubuf__ uint32_t *records,
+    uint32_t rows, uint32_t words) {
+  for (uint32_t row = threadIdx.x / 32; row < rows; row += 4) {
+    const uint32_t token = records[row * kIndexedRecordWords];
+    for (uint32_t word = threadIdx.x % 32; word < words; word += 32)
+      packed[row * words + word] = scale[static_cast<uint64_t>(token) * words + word];
+  }
+  asc_threadfence();
 }
 
 __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
@@ -212,9 +217,12 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
     const bool replay = !forward && task.extra_value_0 == MX_INDEXED_INPUT_REPLAY;
     const bool local = route.peer == plane::my_pe();
     const bool dual_qp = UsesDualQp(task);
+    const bool quantized = forward || (!replay && IsQuantizedBackward(launch->version));
+    const uint32_t scale_slot = forward ? MX_FORWARD_RECEIVED_SCALE : MX_BACKWARD_RECEIVED_SCALE;
     const uint32_t base = launch->buffer_count -
-        (forward ? MX_INDEXED_PUSH_OPERANDS : MX_INDEXED_BACKWARD_PUSH_OPERANDS);
-    const uint32_t row_bytes = slice.hidden * (forward ? 1 : sizeof(bfloat16_t));
+        (forward ? MX_INDEXED_PUSH_OPERANDS : MX_INDEXED_BACKWARD_PUSH_OPERANDS) -
+        (IsQuantizedBackward(launch->version) ? MX_QUANT_X_ROW_OPERANDS : 0);
+    const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
     const uint32_t scale_bytes = slice.hidden / 32;
     const uint32_t source_slot = task.inputs[1].input_position;
     const uint32_t output_slot = task.outputs[0].input_position;
@@ -226,12 +234,19 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
     if ((source_row + count) * record_bytes > launch->buffer_bytes[base] ||
         (target_row + count) * row_bytes > launch->buffer_bytes[output_slot] ||
         (!local && !replay && (worker / 2 + 1) * probability_bytes > launch->buffer_bytes[base + 1]) ||
-        (forward && (target_row + count) * scale_bytes > launch->buffer_bytes[MX_FORWARD_RECEIVED_SCALE])) {
+        (quantized && ((target_row + count) * scale_bytes > launch->buffer_bytes[scale_slot] ||
+            static_cast<uint64_t>(launch->local_tokens) * scale_bytes >
+                launch->buffer_bytes[launch->buffer_count - 1] ||
+            static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot]))) {
       Trap();
     }
     auto scratch = inputs[base + 1] + (worker / 2) * probability_bytes;
     const auto input = inputs[source_slot];
-    const auto input_scale = forward ? inputs[launch->buffer_count - 1] : nullptr;
+    const auto input_scale = quantized ? inputs[launch->buffer_count - 1] : nullptr;
+    const uint32_t scale_tile_bytes = kDispatchTileRows * scale_bytes;
+    const uint32_t probability_scratch_bytes = launch->cube_count * probability_bytes;
+    if (quantized && !local && (scale_bytes % sizeof(uint16_t) ||
+        launch->buffer_bytes[base + 1] < probability_scratch_bytes + launch->cube_count * scale_tile_bytes)) Trap();
     for (uint32_t offset = 0; offset < count; offset += kDispatchTileRows) {
       const uint32_t rows = count - offset < kDispatchTileRows ? count - offset : kDispatchTileRows;
       const uint64_t destination_row = target_row + offset;
@@ -246,16 +261,25 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
       SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
       WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
       auto data = inputs[output_slot] + destination_row * row_bytes;
-      auto scale = forward ? inputs[MX_FORWARD_RECEIVED_SCALE] + destination_row * scale_bytes : nullptr;
+      auto scale = quantized ? inputs[scale_slot] + destination_row * scale_bytes : nullptr;
       if (local) {
         TBuf<TPosition::VECCALC> stage;
         pipe.InitBuffer(stage, 2 * AlignedIndexedColumns<uint8_t>(LocalIndexedColumns<uint8_t>(row_bytes)));
         auto buf = stage.Get<uint8_t>();
         CopyLocalIndexedRows<kIndexedRecordWords>(data, input, records, rows, row_bytes, buf);
-        if (forward) CopyLocalIndexedRows<kIndexedRecordWords>(scale, input_scale, records, rows, scale_bytes, buf);
-      } else if (forward) {
-        plane::gather_udma_complete<false>(rows, row_bytes + scale_bytes, route.peer, dual_qp, pipe,
-            IndexedMxRows{{data, input, records, row_bytes}, scale, input_scale, scale_bytes});
+        if (quantized) CopyLocalIndexedRows<kIndexedRecordWords>(scale, input_scale, records, rows, scale_bytes, buf);
+      } else if (quantized) {
+        auto packed = inputs[base + 1] + probability_scratch_bytes + (worker / 2) * scale_tile_bytes;
+        SetFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+        asc_vf_call<PackIndexedScales>(dim3(128), reinterpret_cast<__gm__ uint16_t *>(packed),
+            reinterpret_cast<__gm__ const uint16_t *>(input_scale),
+            reinterpret_cast<__ubuf__ const uint32_t *>(records.GetPhyAddr()), rows, scale_bytes / 2U);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        const plane::UdmaSpan scales{scale, packed, rows * scale_bytes, rows};
+        plane::gather_udma_complete<false>(rows, row_bytes, route.peer, dual_qp, pipe,
+            IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes}, &scales);
       } else {
         plane::gather_udma_complete<false>(rows, row_bytes, route.peer, dual_qp, pipe,
             IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes});
@@ -292,8 +316,10 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
   const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
   const uint32_t scale_bytes = slice.hidden / 32;
   const uint32_t source_scale_slot = launch->buffer_count - 1;
+  const uint32_t scale_tail = PackedPullScaleOperands(launch);
+  const uint32_t packed_scale_slot = PackedPullScaleSlot(launch);
   const uint32_t base = launch->buffer_count - MX_INDEXED_DISPATCH_OPERANDS -
-                        (quantized ? MX_QUANT_X_ROW_OPERANDS : 0);
+                        (quantized ? MX_QUANT_X_ROW_OPERANDS + scale_tail : 0);
   const uint32_t total_routes = launch->buffer_bytes[base] / sizeof(int32_t);
   const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
   const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
@@ -309,6 +335,7 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
   if (quantized && ((target_row + total_rows) * scale_bytes > launch->buffer_bytes[MX_FORWARD_RECEIVED_SCALE] ||
                     static_cast<uint64_t>(launch->local_tokens) * scale_bytes >
                         launch->buffer_bytes[source_scale_slot])) AscendC::Trap();
+  if (scale_tail && (source_row + total_rows) * scale_bytes > launch->buffer_bytes[packed_scale_slot]) Trap();
   auto record_base = inputs[base + 1] + sort_bytes;
   const bool local = slice.peer == plane::my_pe();
   const bool dual_qp = MulticoreRuntime::UsesDualQp(task);
@@ -360,8 +387,9 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
         CopyLocalIndexedRows<kIndexedRecordWords>(output, input, records, rows, row_bytes, scratch);
         CopyLocalIndexedRows<kIndexedRecordWords>(output_scale, input_scale, records, rows, scale_bytes, scratch);
       } else {
-        plane::gather_udma_complete(rows, row_bytes + scale_bytes, slice.peer, dual_qp, pipe,
-            IndexedMxRows{{output, input, records, row_bytes}, output_scale, input_scale, scale_bytes});
+        const auto packed = inputs[packed_scale_slot] + (source_row + offset) * scale_bytes;
+        GetIndexedMxRows(IndexedRows<kIndexedRecordWords>{output, input, records, row_bytes},
+                         output_scale, packed, scale_bytes, rows, slice.peer, dual_qp, pipe);
       }
     } else if (local) {
       ReadLocalIndexedRows<kIndexedRecordWords>(output, input, records, rows, slice.hidden, pipe);
@@ -404,17 +432,26 @@ __aicore__ inline void RunIndexedBackwardGet(const MulticoreRuntime::TaskDesc &t
   if (slice.count == 0) return;
   CheckIndexedSlice(slice);
   const uint32_t total_rows = slice.count / slice.hidden;
-  const uint32_t row_bytes = slice.hidden * sizeof(bfloat16_t);
+  const bool quantized = !input_replay && IsQuantizedBackward(launch->version);
+  const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
+  const uint32_t scale_bytes = slice.hidden / 32;
+  const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
   const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
-  const uint32_t base = launch->buffer_count - MX_INDEXED_BACKWARD_OPERANDS;
+  const uint32_t scale_tail = PackedPullScaleOperands(launch);
+  const uint32_t packed_scale_slot = PackedPullScaleSlot(launch);
+  const uint32_t base = launch->buffer_count - BackwardIndexedOperands(launch->version) - scale_tail;
   const uint32_t source_slot = input_replay ? base : task.inputs[1].input_position;
   const uint32_t index_slot = base + 1;
   if ((target_row + total_rows) * sizeof(uint32_t) > launch->buffer_bytes[index_slot] ||
       (target_row + total_rows) * row_bytes > launch->buffer_bytes[task.outputs[0].input_position] ||
-      static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot]) {
+      static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot] ||
+      (quantized && ((target_row + total_rows) * scale_bytes > launch->buffer_bytes[MX_BACKWARD_RECEIVED_SCALE] ||
+       static_cast<uint64_t>(launch->local_tokens) * scale_bytes > launch->buffer_bytes[launch->buffer_count - 1]))) {
     AscendC::Trap();
     return;
   }
+  if (quantized && scale_tail && (source_row + total_rows) * scale_bytes > launch->buffer_bytes[packed_scale_slot])
+    Trap();
   const uint32_t probability_slot = base + 2;
   GM_ADDR received_base = nullptr;
   if (!input_replay) {
@@ -439,7 +476,21 @@ __aicore__ inline void RunIndexedBackwardGet(const MulticoreRuntime::TaskDesc &t
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     auto output = output_base + static_cast<uint64_t>(offset) * row_bytes;
-    if (local) {
+    if (quantized) {
+      const auto input_scale = inputs[launch->buffer_count - 1];
+      const auto output_scale = inputs[MX_BACKWARD_RECEIVED_SCALE] + (target_row + offset) * scale_bytes;
+      if (local) {
+        TBuf<TPosition::VECCALC> staging;
+        pipe.InitBuffer(staging, 2 * AlignedIndexedColumns<uint8_t>(LocalIndexedColumns<uint8_t>(row_bytes)));
+        auto scratch = staging.Get<uint8_t>();
+        CopyLocalIndexedRows<1>(output, input, route_words, rows, row_bytes, scratch);
+        CopyLocalIndexedRows<1>(output_scale, input_scale, route_words, rows, scale_bytes, scratch);
+      } else {
+        const auto packed = inputs[packed_scale_slot] + (source_row + offset) * scale_bytes;
+        GetIndexedMxRows(IndexedRows<1>{output, input, route_words, row_bytes},
+                         output_scale, packed, scale_bytes, rows, slice.peer, dual_qp, pipe);
+      }
+    } else if (local) {
       ReadLocalIndexedRows<1>(output, input, route_words, rows, slice.hidden, pipe);
     } else {
       plane::gather_udma_complete(rows, row_bytes, slice.peer, dual_qp, pipe,

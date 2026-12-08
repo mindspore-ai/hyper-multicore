@@ -5,17 +5,44 @@
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "dynamic_mx_quant/arch35/dynamic_mx_quant_tail_axis_fp8.h"
+#include "simt_api/asc_simt.h"
 
 namespace MulticoreMx {
-__aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
-                                  uint32_t lane, uint32_t workers) {
+template <typename Word, uint32_t LanesPerRow>
+__simt_vf__ __launch_bounds__(128) inline void PackPullScales(
+    __gm__ Word *packed, const __gm__ Word *scale, const __gm__ int32_t *mapping,
+    uint32_t row_start, uint32_t rows, uint32_t top_k, uint32_t words) {
+  for (uint32_t row = threadIdx.x / LanesPerRow; row < rows; row += 128 / LanesPerRow) {
+    const uint64_t token = row_start + row;
+    const auto row_scale = scale + token * words;
+    for (uint32_t word = threadIdx.x % LanesPerRow; word < words; word += LanesPerRow) {
+      const Word value = row_scale[word];
+      for (uint32_t k = 0; k < top_k; ++k) {
+        const uint64_t destination = mapping[token * top_k + k];
+        packed[destination * words + word] = value;
+      }
+    }
+  }
+  asc_threadfence();
+}
+
+template <typename Word, uint32_t LanesPerRow>
+__aicore__ inline void PackScaleRows(GM_ADDR packed, GM_ADDR source, GM_ADDR mapping,
+                                     uint32_t start, uint32_t rows, uint32_t top_k, uint32_t row_bytes) {
+  asc_vf_call<PackPullScales<Word, LanesPerRow>>(dim3(128), reinterpret_cast<__gm__ Word *>(packed),
+      reinterpret_cast<const __gm__ Word *>(source), reinterpret_cast<const __gm__ int32_t *>(mapping),
+      start, rows, top_k, row_bytes / sizeof(Word));
+}
+
+__aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+                                         uint32_t lane, uint32_t workers) {
   using namespace AscendC;
   const uint32_t hidden_slot = launch->buffer_count - MX_QUANT_X_ROW_OPERANDS;
   const uint32_t scale_slot = hidden_slot + 1;
   const uint64_t width = launch->hidden;
   const uint64_t source_bytes = launch->buffer_bytes[hidden_slot];
   if (width == 0 || width % 64 != 0 || source_bytes % (width * sizeof(bfloat16_t)) != 0 ||
-      launch->quant_x_row_ub_bytes < 4096) Trap();
+      launch->source_quant_ub_bytes < 4096) Trap();
   const uint64_t rows = source_bytes / (width * sizeof(bfloat16_t));
   const uint64_t planned_elements = launch->local_tokens * width;
   if (rows > static_cast<uint64_t>(launch->local_tokens) ||
@@ -43,7 +70,7 @@ __aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescri
   constexpr uint32_t kGroupsPerTile = 8;
   constexpr uint32_t kBytesPerTile = 256 * (2 * sizeof(bfloat16_t) + 2) +
                                      kGroupsPerTile * 2 * (sizeof(bfloat16_t) + 1 + sizeof(uint16_t));
-  tiling.maxUbBlockNum = (launch->quant_x_row_ub_bytes - kUbReserve) / kBytesPerTile * kGroupsPerTile;
+  tiling.maxUbBlockNum = (launch->source_quant_ub_bytes - kUbReserve) / kBytesPerTile * kGroupsPerTile;
   const int64_t overflow_mode = GetCtrlSpr<60, 60>();
   {
     DynamicMxQuant::DynamicMxQuantTailAxisFP8<bfloat16_t, fp8_e4m3fn_t, 1> quant;
@@ -52,5 +79,22 @@ __aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescri
     PipeBarrier<PIPE_ALL>();
   }
   SetCtrlSpr<60, 60>(overflow_mode);
+  if (PackedPullScaleOperands(launch)) {
+    const uint32_t packed_slot = PackedPullScaleSlot(launch);
+    const uint32_t mapping_slot = packed_slot - 1;
+    const uint64_t routes = launch->buffer_bytes[mapping_slot] / sizeof(int32_t);
+    const uint32_t scale_bytes = width / 32;
+    if (routes == 0 || routes % rows || routes * scale_bytes > launch->buffer_bytes[packed_slot]) Trap();
+    const uint32_t live = rows_per_worker < rows - row_start ? rows_per_worker : rows - row_start;
+    const uint32_t top_k = routes / rows;
+    auto packed = inputs[packed_slot], scale = inputs[scale_slot], mapping = inputs[mapping_slot];
+    // Naturally aligned rows use wider stores and share a SIMT group across two tokens.
+    if (scale_bytes % sizeof(uint64_t) == 0) {
+      PackScaleRows<uint64_t, 16>(packed, scale, mapping, row_start, live, top_k, scale_bytes);
+    } else {
+      PackScaleRows<uint16_t, 32>(packed, scale, mapping, row_start, live, top_k, scale_bytes);
+    }
+    PipeBarrier<PIPE_ALL>();
+  }
 }
 }  // namespace MulticoreMx

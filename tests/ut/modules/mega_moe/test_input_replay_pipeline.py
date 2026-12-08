@@ -90,6 +90,34 @@ def _drain(cfg):
         assert progress, f'{left} tasks cannot become ready'
 
 
+@pytest.mark.parametrize('mode', ['pull', 'push'])
+def test_mxfp8_dy_dispatch_keeps_replay_and_da_independent(mode):
+    spec = MegaMoeSpec(256, 512, 128, 32, 2, None, 1024, 8, None, 7, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, forward_dispatch_dtype='mxfp8',
+        backward_dispatch_dtype='mxfp8', recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    runtime = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg, ranges = runtime.config, _ranges(runtime.graph)
+    stages = {stage: cfg.all_tasks[ranges[stage].start] for stage in (
+        'da', 'quant_dy', 'dw2', 'restore_activation', 'restore_input_dispatch',
+    )}
+    da, quant_dy = stages['da'], stages['quant_dy']
+    assert _dependencies(cfg, da) == _dependencies(cfg, quant_dy)
+    assert (quant_dy.inputs[0].input_position, quant_dy.inputs[1].input_position) == (20, 21)
+    scale, = [effect for effect in runtime.graph.get_op('dispatch').tensor_effects if effect.operand.param_position == 21]
+    assert scale.operand.shape == [spec.receive_capacity, spec.hidden_size // 64, 2]
+    assert (scale.writes if mode == 'pull' else scale.remote_writes) == ('received_scale',)
+    assert set(_dependencies(cfg, stages['dw2'])) == {
+        quant_dy.trigger_event, stages['restore_activation'].trigger_event,
+    }
+    assert quant_dy.trigger_event not in _dependencies(cfg, stages['restore_input_dispatch'])
+    source_ready = runtime.source_quant_event
+    assert cfg.all_event_num_triggers[source_ready] == spec.num_cube_cores - int(mode == 'push')
+    assert all(task.trigger_event != source_ready for task in cfg.all_tasks[:cfg.task_num])
+    if mode == 'pull':
+        _drain(cfg)
+
+
 @pytest.mark.parametrize('depth,prioritize_routed', [(0, False), (8, False), (8, True)])
 @pytest.mark.parametrize('ep,rank,activation,weighted,shared', [
     (ep, rank, activation, weighted, shared)

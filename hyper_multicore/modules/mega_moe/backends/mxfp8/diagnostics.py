@@ -129,7 +129,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch',
                              0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow',
                              0x1000F: 'ReadyHandshake', 0x10010: 'WaitForDispatchReady',
-                             0x10011: 'WaitForQuantXRow'},
+                             0x10011: 'WaitForQuantXRow', 0x10012: 'QuantDyRow',
+                             0x10013: 'WaitForQuantDyRow'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
     )
 
