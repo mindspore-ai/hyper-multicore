@@ -37,7 +37,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
 #ifdef HMC_MX_INDEXED_FORWARD
-  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DiagnosticMode mode,
+  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DeviceDiagnosticMode mode,
                                       CycleTraceRecorder &recorder) {
     using namespace MulticoreMx;
     const auto launch = Launch();
@@ -51,7 +51,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const uint32_t local_ready = push ? launch->quant_x_row_event :
         meta.completion_event - ATOMIC_ADD_VALUE_LEN - 1;
     if (local_ready == 0 || local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
-    const bool profile = mode == DiagnosticMode::PROFILE;
+    const bool profile = isTaskProfileMode(mode);
     const bool leader = worker_id_ == ReadyLeader();
     const bool overlap_ready = push && has_ready && core_num > 1;
     if (overlap_ready && leader) {
@@ -75,7 +75,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
-  __aicore__ inline void ProcessEpilogue(DiagnosticMode mode, CycleTraceRecorder &recorder) {
+  __aicore__ inline void ProcessEpilogue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     using namespace MulticoreMx;
     const auto launch = Launch();
     if (launch->unpermute_event == 0 || !IsActiveVectorWorker()) return;
@@ -96,7 +96,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const auto blocks = TileTokenUnpermute(rows, hidden, top_k, vector_num);
     if (worker_id_ >= blocks.count) return;
     WaitForDependency(launch->unpermute_event, 1);
-    const bool profile = mode == DiagnosticMode::PROFILE;
+    const bool profile = isTaskProfileMode(mode);
     const uint64_t start = profile ? recorder.Now() : 0;
     UnpermuteTokens(input_list[MX_FORWARD_COMBINE_OUTPUT], input_list[mapping], input_list[output],
                     rows, hidden, top_k, launch->unpermute_ub_bytes, blocks);
@@ -125,9 +125,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     CycleTraceRecorder recorder;
     const auto mode = getDiagnosticMode(runtimeConfigPtr);
     const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
-    if (mode == DeviceDiagnosticMode::CYCLE_PROFILE || sparse) {
+    if (isTaskProfileMode(mode) || sparse) {
       recorder.Init(worker_id_, input_list[DIAGNOSTIC_IDX], getAicProfileRecordCapacity(runtimeConfigPtr),
-                    getAivProfileRecordCapacity(runtimeConfigPtr), getCubeWorkerCapacity(runtimeConfigPtr), sparse);
+                    getAivProfileRecordCapacity(runtimeConfigPtr), getCubeWorkerCapacity(runtimeConfigPtr),
+                    sparse || mode == DeviceDiagnosticMode::PROFILE_LIGHTWEIGHT);
       trace_ = &recorder;
       sparse_trace_ = sparse;
     }

@@ -199,3 +199,7 @@ extern "C" bool valid_moe_task(const Runtime::TaskDesc *task, uint32_t position)
 extern "C" bool uses_explicit_worker_queues(uint8_t *image) {
   return Runtime::usesExplicitWorkerQueues(image);
 }
+
+extern "C" bool task_profile_enabled(uint8_t *image) {
+  return Runtime::isCycleProfileEnabled(image);
+}
