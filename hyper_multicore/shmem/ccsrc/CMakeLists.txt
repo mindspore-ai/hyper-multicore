@@ -69,6 +69,7 @@ set(TORCH_LINK_LIBRARIES
     "${TORCH_PACKAGE_ROOT}/lib/libc10.so"
     "${TORCH_PACKAGE_ROOT}/lib/libtorch.so"
     "${TORCH_PACKAGE_ROOT}/lib/libtorch_cpu.so"
+    "${TORCH_PACKAGE_ROOT}/lib/libtorch_python.so"
     "${TORCH_NPU_PACKAGE_ROOT}/lib/libtorch_npu.so")
 
 foreach(required_path IN ITEMS
