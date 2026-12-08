@@ -160,18 +160,23 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
                         project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors))
 
 
-def _two_expert_pipeline(stages):
-    """Interleave adjacent experts; leave task coverage and dependencies intact."""
+def _two_expert_pipeline(stages, precision, forward):
+    """Interleave adjacent experts while preserving their dependencies."""
+    advance_tail = forward and precision == 'mxfp8' and stages.experts > 2
     cubes = [[] for _ in range(stages.cores)]
     vectors = [[] for _ in range(2 * stages.cores)]
+    cube_order = []
+    for expert in range(stages.experts + 1):
+        front = [(role, expert) for role in stages.front_cubes] if expert < stages.experts else []
+        tail = [(role, expert - 1) for role in stages.tail_cubes] if expert else []
+        if advance_tail and expert == stages.experts - 1:
+            # Release the penultimate Combine while the last expert computes.
+            cube_order.extend(tail + front)
+        else:
+            cube_order.extend(front + tail)
     for lane in range(stages.cores):
-        for expert in range(stages.experts + 1):
-            if expert < stages.experts:
-                for role in stages.front_cubes:
-                    cubes[lane].extend(stages.tasks(role, expert, lane))
-            if expert:
-                for role in stages.tail_cubes:
-                    cubes[lane].extend(stages.tasks(role, expert - 1, lane))
+        for role, expert in cube_order:
+            cubes[lane].extend(stages.tasks(role, expert, lane))
         for role in stages.deferred_cubes:
             for expert in range(stages.experts):
                 cubes[lane].extend(stages.tasks(role, expert, lane))
@@ -188,7 +193,7 @@ def _two_expert_pipeline(stages):
     return cubes, vectors
 
 
-def _builder_order(stages):
+def _builder_order(stages, _precision, _forward):
     """Traverse the builder's stage ranges on the fixed math owners."""
     vectors = [[] for _ in range(2 * stages.cores)]
     for lane, queue in enumerate(stages.builder_vectors):
@@ -260,7 +265,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
     describe_schedule_policy(spec.schedule_policy)
-    cubes, math = _POLICIES[spec.schedule_policy](stages)
+    cubes, math = _POLICIES[spec.schedule_policy](stages, spec.precision, forward)
     producers = _shared_cube_producers(cfg, shared_candidates, shared_output_event) if weight_candidates else set()
     window_candidates = set(weight_candidates) | producers
     if weight_candidates:
