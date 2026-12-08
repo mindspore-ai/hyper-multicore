@@ -3,6 +3,7 @@
 MegaMuon 给分片 Muon 优化器提供处理完整矩阵的 owner 流水线。每张矩阵只在指定的组内 rank
 计算 Newton–Schulz。通信收回当前 rank 需要的更新分片后，调用方将更新应用到本地参数。
 调用方负责参数分组、分片、owner 映射、动量状态及优化器步。以下接口为实验 API。
+可先运行[独立的双 rank 示例](../examples/README.md#运行-megamuon-示例)。
 
 ## 分片执行
 

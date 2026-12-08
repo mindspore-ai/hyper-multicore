@@ -11,6 +11,7 @@
 | 需求 | 阅读位置 |
 | --- | --- |
 | 安装后快速运行单层 MoE | [单层 MoE 示例](#运行单层-moe-示例)，支持 `--warmup` 和 `--iterations` |
+| 接入自有分片 Muon | [MegaMuon 示例](#运行-megamuon-示例) |
 | 替换已有 Router、专家或四流 mHC | 下方[模块与权重迁移](#已有模块与权重迁移) |
 | 保留 checkpoint 和参数管理 | [Checkpoint与参数归属](#checkpoint与参数归属) |
 | 运行仅含 MoE 的完整训练对照 | [MoE Transformer](moe/README.md) |
@@ -35,6 +36,21 @@
 成功时 rank 0 输出包含 `world_size`、`shape`、`median_ms` 和 `build_info` 的 JSON。
 这只验证基础执行路径，未验证梯度数值正确性或性能达标，结果中的 `performance_acceptance` 为 `false`。
 默认 `--warmup=0`、`--iterations=1`；增加这两个参数可进行预热和重复采样。
+
+## 运行 MegaMuon 示例
+
+安装匹配的 wheel 并激活 vendor 环境后，将 [mega_muon_minimal.py](mega_muon_minimal.py) 保存到源码目录外。
+选两张可用 NPU，在脚本所在目录运行以下命令。设备编号按实际分配调整。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 CLOSE_MATMUL_K_SHIFT=1 TASK_QUEUE_ENABLE=1 \
+  python -m torch.distributed.run --standalone --nproc-per-node=2 mega_muon_minimal.py
+```
+
+示例每步提交三个 owner 批次。两个 rank 各用完整矩阵执行参考更新，校验本地 FP32 参数和动量。
+第二步还会在下一次分发前推进已收齐的 owner 计算。
+若要在 CPU 上检查分片和回调顺序，可用同一条 torchrun 命令并传入 `--device cpu`。
+训练接入需要提供实际分片组、owner 映射及等长分片。 [MegaMuon 接口和生命周期](../docs/mega_muon.md)
 
 ## 已有模块与权重迁移
 
