@@ -91,7 +91,8 @@ class CycleTraceRecorder {
   }
 
   __aicore__ inline uint64_t Now() const {
-    PipeBarrier<PIPE_ALL>();
+    // Observe dispatch progress without draining the worker's device pipelines.
+    // Physical completion must be established by the task/provider, not tracing.
     return Stamp();
   }
 
@@ -124,9 +125,9 @@ class CycleTraceRecorder {
   }
 
   __aicore__ inline void Flush() {
-    PipeBarrier<PIPE_ALL>();
+    // The host reads the buffer only after the profiled kernel has completed.
+    // Publishing the count must not add per-record pipeline synchronization.
     profile_header_->recordCount = record_count_;
-    PipeBarrier<PIPE_ALL>();
   }
 
  private:
