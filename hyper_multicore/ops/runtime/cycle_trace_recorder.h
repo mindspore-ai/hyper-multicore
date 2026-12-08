@@ -58,7 +58,7 @@ class CycleTraceRecorder {
     ((0xFFFFFFFFU - sizeof(CycleTraceCoreHeader)) / sizeof(CycleTraceRecord) / 16) * 16;
 
   __aicore__ inline void Init(uint32_t worker_id, GM_ADDR profile_buffer, uint32_t aic_record_capacity,
-                              uint32_t aiv_record_capacity, uint32_t cube_slot_count, bool sparse = false) {
+                              uint32_t aiv_record_capacity, uint32_t cube_slot_count, bool lightweight = false) {
     if (aic_record_capacity > MAX_RECORDS_PER_CORE || aiv_record_capacity > MAX_RECORDS_PER_CORE ||
         aic_record_capacity % 16 != 0 || aiv_record_capacity % 16 != 0) {
       AscendC::Trap();
@@ -79,7 +79,8 @@ class CycleTraceRecorder {
 #endif
     profile_header_ = reinterpret_cast<__gm__ CycleTraceCoreHeader *>(profile_slot_ptr);
     record_count_ = 0;
-    profile_header_->entryCycle = sparse ? Stamp() : Now();
+    lightweight_ = lightweight;
+    profile_header_->entryCycle = Now();
     profile_header_->recordCount = 0;
     profile_header_->droppedCount = 0;
     profile_header_->coreType = core_type;
@@ -91,7 +92,7 @@ class CycleTraceRecorder {
   }
 
   __aicore__ inline uint64_t Now() const {
-    PipeBarrier<PIPE_ALL>();
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
     return Stamp();
   }
 
@@ -124,15 +125,17 @@ class CycleTraceRecorder {
   }
 
   __aicore__ inline void Flush() {
-    PipeBarrier<PIPE_ALL>();
+    // Lightweight buffers are read only after kernel completion at Host drain.
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
     profile_header_->recordCount = record_count_;
-    PipeBarrier<PIPE_ALL>();
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
   }
 
  private:
   __gm__ CycleTraceCoreHeader *profile_header_ = nullptr;
   uint32_t record_count_ = 0;
   uint32_t record_capacity_ = 0;
+  bool lightweight_ = false;
 };
 
 }  // namespace MulticoreRuntime

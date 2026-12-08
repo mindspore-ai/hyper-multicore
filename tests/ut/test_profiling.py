@@ -349,3 +349,20 @@ class TestMegaKernelProfileLayout(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_task_capture_modes_serialize_without_mutating_the_business_runtime():
+    """Mode and buffer layout must agree while ordinary execution stays untouched."""
+    config = _runtime_config()
+    config.num_workers = 2
+    runtime = PreparedDiagnosticRuntime(ComputeGraph(), config, DiagnosticSpec("Custom"),
+                                        parameter_count=0, tensor_factory=bytes, rank=0, device_id=0)
+    original = bytes(config)
+    profiles = [_PreparedProfileRuntime(runtime, lightweight=enabled) for enabled in (False, True)]
+    modes = [struct.unpack_from("<I", profile.profile_tensor, RuntimeConfigC.diagnostic_mode.offset)[0]
+             for profile in profiles]
+    assert modes == [1, 4]
+    assert profiles[0].buffer_size == profiles[1].buffer_size
+    assert profiles[0].profile_tensor != profiles[1].profile_tensor
+    assert struct.unpack_from("<I", runtime.normal_tensor, RuntimeConfigC.diagnostic_mode.offset)[0] == 0
+    assert bytes(config) == original
