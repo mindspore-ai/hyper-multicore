@@ -370,8 +370,9 @@ def build_mxfp8_runtime(
     configure_ready_handshake(cfg, values)
     if quantize_source:
         # The quantization join precedes the reserved ready and completion counters.
-        quant_done = cfg.completion_event - ATOMIC_ADD_VALUE_LEN - 1
-        cfg.all_event_num_triggers[quant_done] = cubes
+        quant_done = values.all_event_num + 2
+        ready_leader = spec.dispatch_mode == 'push' and spec.ep_size > 1 and cubes > 1
+        cfg.all_event_num_triggers[quant_done] = cubes - int(ready_leader)
     validate_runtime_config(cfg, values, cubes)
     # The wave worker reuses the transport queues and the expert task templates.
     queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)

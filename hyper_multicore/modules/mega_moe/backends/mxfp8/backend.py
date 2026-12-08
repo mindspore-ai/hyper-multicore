@@ -167,7 +167,7 @@ class Resources(_MegaMoeExecutionResources):
 
         def build(forward):
             host = build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings)
-            if not forward and spec.recompute.permute and spec.dispatch_mode == 'pull':
+            if not forward and spec.recompute.permute and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute):
                 host = fuse_input_replay(host, spec)
             return _device_runtime(host, device, spec)
 
@@ -175,7 +175,8 @@ class Resources(_MegaMoeExecutionResources):
             plan = _MXFP8Plan(spec, build(True))
         if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
             plan = replace(plan, backward=build(False))
-        if spec.recompute.permute and spec.dispatch_mode != 'pull' and plan.input_recompute is None:
+        if (spec.recompute.permute and spec.dispatch_mode != 'pull' and not spec.fuse_token_permute
+                and plan.input_recompute is None):
             plan = replace(plan, input_recompute=_device_runtime(build_input_recompute_runtime(spec), device, spec))
         self._plans[key] = plan
         self._plans.move_to_end(key)

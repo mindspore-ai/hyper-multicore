@@ -25,7 +25,7 @@ from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay, _ranges
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INPUT_REPLAY_GET, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
@@ -229,7 +229,7 @@ def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, p
     replay = cfg.all_tasks[ranges["restore_input_dispatch"].start]
     # The ordinary launch still reads the aliased source on the same graph.
     assert replay.inputs[1].input_position == combine.outputs[0].input_position
-    assert all(cfg.all_tasks[tid].extra_value_0 == INPUT_REPLAY_GET for tid in ranges["restore_input_dispatch"])
+    assert all(cfg.all_tasks[tid].extra_value_0 == INDEXED_INPUT_REPLAY for tid in ranges["restore_input_dispatch"])
     assert all(cfg.all_tasks[tid].extra_value_0 == 0 for tid in ranges["dispatch"])
     for tid in ranges["backward_restore_dx"]:
         task = cfg.all_tasks[tid]
@@ -284,7 +284,7 @@ def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, v
     original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     merged = fuse_input_replay(original, spec)
     cfg, ranges = merged.config, _ranges(merged.graph)
-    assert all(cfg.all_tasks[tid].extra_value_0 == INPUT_REPLAY_GET for tid in ranges['restore_input_dispatch'])
+    assert all(cfg.all_tasks[tid].extra_value_0 == INDEXED_INPUT_REPLAY for tid in ranges['restore_input_dispatch'])
     worker = spec.num_cube_cores
     split, fifo_begin = worker_queue_bounds(cfg, worker)
     replay = cfg.vector_task_indices[split:fifo_begin]
@@ -371,3 +371,33 @@ def test_replay_reader_and_combine_writer_own_the_same_disjoint_source_regions(e
             assert begin == cursor, 'A source row has multiple readers/writers or a missing owner'
             cursor = end
         assert cursor == int(counts[source].sum())
+
+
+@pytest.mark.parametrize("ep", [2, 8, 64])
+def test_push_replay_uses_its_own_receive_storage_and_remote_credits(ep):
+    spec = MegaMoeSpec(384, 512, 128, ep * 4, 2, 1.0, 768, ep, None, ep - 1, 4,
+        precision="mxfp8", architecture=3510, dispatch_mode="push", ready_depth=8,
+        transport_engine="udma", udma_dual_qp=True, pair_peer_puts=True,
+        prioritize_routed=True, apply_probs_before_fc2=True, fuse_token_permute=True,
+        forward_dispatch_dtype="mxfp8", fuse_backward_epilogue=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    main = build_mxfp8_runtime(spec, forward=False)
+    merged = fuse_input_replay(main, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
+    replay = [cfg.all_tasks[tid] for tid in ranges["restore_input_dispatch"]]
+    assert all(task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL for task in replay)
+    assert all(task.outputs[0].input_position == main.buffer_count for task in replay)
+    assert all(task.inputs[1].input_position == main.buffer_count + 1 for task in replay)
+    assert all(task.dependent_event == 0 and task.extra_value_0 == INDEXED_INPUT_REPLAY for task in replay)
+    for event, count in Counter(task.trigger_event for task in replay).items():
+        assert count * ep == cfg.all_event_num_triggers[event]
+    assert all(cfg.all_tasks[tid].inputs[0].input_position == main.buffer_count
+               for tid in ranges["restore_input_quant"])
+    buffers = dict(_bound_workspace_allocations(spec, torch.bfloat16, spec.receive_capacity))
+    assert buffers["input_replay_buffer"].shape == buffers["expert_buffer"].shape
+    for queue in cfg.worker_queues[spec.num_cube_cores:]:
+        order = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
+        stages = [next((index for index, name in enumerate(("dispatch", "restore_input_dispatch", "combine"))
+                        if tid in ranges[name]), 3) for tid in order]
+        assert stages == sorted(stages)

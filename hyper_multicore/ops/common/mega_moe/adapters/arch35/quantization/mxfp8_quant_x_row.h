@@ -7,7 +7,8 @@
 #include "dynamic_mx_quant/arch35/dynamic_mx_quant_tail_axis_fp8.h"
 
 namespace MulticoreMx {
-__aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch, uint32_t lane) {
+__aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+                                  uint32_t lane, uint32_t workers) {
   using namespace AscendC;
   const uint32_t hidden_slot = launch->buffer_count - MX_QUANT_X_ROW_OPERANDS;
   const uint32_t scale_slot = hidden_slot + 1;
@@ -16,7 +17,6 @@ __aicore__ inline void QuantizeXRow(GM_ADDR *inputs, const __gm__ MxLaunchDescri
   if (width == 0 || width % 64 != 0 || source_bytes % (width * sizeof(bfloat16_t)) != 0 ||
       launch->quant_x_row_ub_bytes < 4096) Trap();
   const uint64_t rows = source_bytes / (width * sizeof(bfloat16_t));
-  const uint64_t workers = launch->cube_count;
   const uint64_t planned_elements = launch->local_tokens * width;
   if (rows > static_cast<uint64_t>(launch->local_tokens) ||
       launch->buffer_bytes[MX_FORWARD_SOURCE_Q] != planned_elements ||

@@ -132,7 +132,8 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeyp
     submitted_indices = []
     recorded_tensors = []
 
-    def indexed(*operands):
+    def indexed(*operands, pull):
+        assert pull
         if ep == 1:
             workspace.wait_for_reuse.assert_called_once_with(stream=workspace.route_preparation_stream)
         else:

@@ -41,20 +41,35 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                       CycleTraceRecorder &recorder) {
     using namespace MulticoreMx;
     const auto launch = Launch();
-    if (launch->version != MX_INDEXED_MXFP8_DISPATCH_VERSION) {
+    const bool push = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION;
+    if (!push && launch->version != MX_INDEXED_MXFP8_DISPATCH_VERSION) {
       if (has_ready) WaitForDeviceReady(meta);
       return;
     }
 #ifndef __DAV_CUBE__
     if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
-    const uint32_t local_ready = meta.completion_event - ATOMIC_ADD_VALUE_LEN - 1;
+    const uint32_t local_ready = push ? launch->quant_x_row_event :
+        meta.completion_event - ATOMIC_ADD_VALUE_LEN - 1;
+    if (local_ready == 0 || local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
     const bool profile = mode == DiagnosticMode::PROFILE;
-    const uint64_t start = profile ? recorder.Now() : 0;
-    QuantizeXRow(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE);
-    if (profile) recorder.Record(0x1000E, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
-    TriggerEvent(local_ready);
-    if (worker_id_ == ReadyLeader() || !has_ready) WaitForDependency(local_ready);
-    if (has_ready) WaitForDeviceReady(meta);
+    const bool leader = worker_id_ == ReadyLeader();
+    const bool overlap_ready = push && has_ready && core_num > 1;
+    if (overlap_ready && leader) {
+      // Receive buffers and counters are ready independently of source quantization.
+      ProfileDeviceReady(meta, true, profile, recorder);
+    } else {
+      const uint32_t lane = worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
+      const uint64_t start = profile ? recorder.Now() : 0;
+      QuantizeXRow(input_list, launch, lane, core_num - overlap_ready);
+      if (profile) recorder.Record(0x1000E, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      TriggerEvent(local_ready);
+    }
+    if (push || leader || !has_ready) {
+      const uint64_t start = profile ? recorder.Now() : 0;
+      WaitForDependency(local_ready);
+      if (profile) recorder.Record(0x10011, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    }
+    if (has_ready && !(overlap_ready && leader)) ProfileDeviceReady(meta, leader, profile, recorder);
 #endif
   }
 #endif
@@ -64,9 +79,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     using namespace MulticoreMx;
     const auto launch = Launch();
     if (launch->unpermute_event == 0 || !IsActiveVectorWorker()) return;
-    const uint32_t indexed_operands = launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION
-        ? MX_INDEXED_DISPATCH_OPERANDS + MX_QUANT_X_ROW_OPERANDS
-        : (launch->version == MX_INDEXED_DISPATCH_VERSION ? MX_INDEXED_DISPATCH_OPERANDS : 0);
+    const uint32_t indexed_operands = ForwardIndexedOperands(launch->version);
     const uint32_t mapping = launch->buffer_count - indexed_operands - 2;
     const uint32_t output = mapping + 1;
     const uint64_t top_k = launch->unpermute_top_k;
@@ -154,7 +167,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case TaskType::TASK_MX_SWIGLU_GRAD_QUANT:
         MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
       case TaskType::TASK_SHMEM_PUT_MEM_SIGNAL:
-      case TaskType::TASK_SHMEM_GET_MEM:
+      case TaskType::TASK_SHMEM_GET_MEM: {
 #ifdef HMC_MX_INDEXED_FORWARD
         if (task.task_type == TaskType::TASK_SHMEM_GET_MEM &&
             (launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION ||
@@ -167,13 +180,25 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #ifdef HMC_MX_INDEXED_BACKWARD
         if (task.task_type == TaskType::TASK_SHMEM_GET_MEM &&
             launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION) {
-          const bool input_replay = task.extra_value_0 == MulticoreMx::MX_INPUT_REPLAY_GET;
+          const bool input_replay = task.extra_value_0 == MulticoreMx::MX_INDEXED_INPUT_REPLAY;
           MulticoreMx::RunIndexedBackwardGet(task, input_list, input_list[TILING_IDX], launch, input_replay);
+          break;
+        }
+#endif
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+        const bool push_forward = launch->version == MulticoreMx::MX_INDEXED_MXFP8_PUSH_VERSION;
+        const bool push_backward = launch->version == MulticoreMx::MX_INDEXED_BACKWARD_PUSH_VERSION;
+        if ((push_forward || push_backward) && task.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL &&
+            task.outputs[0].input_position != (push_forward ? MulticoreMx::MX_FORWARD_COMBINE_OUTPUT :
+                                                                   MulticoreMx::MX_BACKWARD_COMBINE_OUTPUT)) {
+          MulticoreMx::RunIndexedPush(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX],
+                                     launch, worker_id_);
           break;
         }
 #endif
         MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
         break;
+      }
 #endif
       default: AscendC::Trap();
     }
@@ -181,6 +206,15 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
  private:
 #ifndef __DAV_CUBE__
+#ifdef HMC_MX_INDEXED_FORWARD
+  __aicore__ inline void ProfileDeviceReady(const ReadyHandshakeMeta &meta, bool leader, bool profile,
+                                           CycleTraceRecorder &recorder) {
+    const uint64_t start = profile ? recorder.Now() : 0;
+    WaitForDeviceReady(meta);
+    if (profile) recorder.Record(leader ? 0x1000F : 0x10010, PROFILE_TASK_INVALID_ID, 0,
+                                 PROFILE_DESC_INVALID_ID, start, recorder.Now());
+  }
+#endif
   __aicore__ inline void RestoreInputGradient(
       const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     if (task.extra_value_0 != EVENT_INVALID_ID) WaitForDependency(task.extra_value_0);
@@ -586,18 +620,19 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
   const bool wave = launch->version == 2 && launch->wave_buffer != 0;
-  const bool quant_x_row = launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
-  const uint32_t forward_tail = MulticoreMx::MX_INDEXED_DISPATCH_OPERANDS +
-                                (quant_x_row ? MulticoreMx::MX_QUANT_X_ROW_OPERANDS : 0);
+  const uint32_t forward_tail = MulticoreMx::ForwardIndexedOperands(launch->version);
 #ifdef HMC_MX_INDEXED_FORWARD
-  const bool indexed = !Backward && (launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION || quant_x_row) &&
+  const bool indexed = !Backward && forward_tail != 0 &&
                        !launch->wave_buffer &&
                        launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail;
 #elif defined(HMC_MX_INDEXED_BACKWARD)
-  const bool indexed = Backward && launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION &&
-                     !launch->wave_buffer &&
-                     launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS +
-                                             MulticoreMx::MX_INDEXED_BACKWARD_OPERANDS;
+  const bool indexed = Backward && !launch->wave_buffer &&
+      ((launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION &&
+        launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS +
+                                MulticoreMx::MX_INDEXED_BACKWARD_OPERANDS) ||
+       (launch->version == MulticoreMx::MX_INDEXED_BACKWARD_PUSH_VERSION &&
+        launch->buffer_count >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + 2 +
+                                MulticoreMx::MX_INDEXED_BACKWARD_PUSH_OPERANDS));
 #else
   const bool indexed = false;
 #endif
