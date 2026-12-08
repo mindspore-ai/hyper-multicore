@@ -222,6 +222,7 @@ def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")
     context = SimpleNamespace(runtime=runtime, ordinary_arguments=lambda: ordinary)
     with torch_profiler.mega_kernel_profile(granularity="wave") as profiler:
+        assert profiler.lightweight is True
         assert profiler.prepare_call(context).runtime_config is ordinary.runtime_config
     result = profiler.export_chrome_trace(tmp_path / "trace.json")
     assert result["megaKernelCycleTrace"]["unsupportedWaveCalls"] == {"WholeExpert": 1}
@@ -656,3 +657,25 @@ class TestTorchMegaKernelProfiler(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_lightweight_mode_reaches_runtime_and_trace_metadata():
+    """Select the device mode independently per session, including cached images."""
+    from hyper_multicore.diagnostics.common.call import LaunchContext
+    for lightweight in (False, True):
+        runtime = _FakeRuntime()
+        context = LaunchContext(object(), (), "forward", _FakeBuffer())
+        with (
+            patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
+            patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
+            patch.object(torch_profiler, "_PreparedProfileRuntime", return_value=runtime) as prepare,
+            torch_profiler.mega_kernel_profile(lightweight=lightweight) as capture,
+        ):
+            for _ in range(2):
+                capture.prepare_call(context).complete()
+            prepare.assert_called_once_with(context.runtime, granularity="task", lightweight=lightweight)
+        assert capture.lightweight is lightweight
+        assert capture._last_trace["megaKernelCycleTrace"]["lightweight"] is lightweight
+        assert capture._last_trace["megaKernelCycleTrace"]["profilingFences"] is (not lightweight)
+    with unittest.TestCase().assertRaisesRegex(TypeError, "lightweight must be bool"):
+        torch_profiler.mega_kernel_profile(lightweight="true")

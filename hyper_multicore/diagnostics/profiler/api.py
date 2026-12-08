@@ -172,6 +172,7 @@ class ProfilerSession:
         detailed_task_names: bool,
         max_pending_calls: int,
         granularity: Literal["task", "wave"] = "task",
+        lightweight: bool = False,
     ) -> None:
         # pylint: disable=redefined-outer-name
         """Validate options and initialize the schedule-driven capture state."""
@@ -183,6 +184,8 @@ class ProfilerSession:
             raise TypeError("detailed_task_names must be bool")
         if not isinstance(max_pending_calls, int) or isinstance(max_pending_calls, bool) or max_pending_calls <= 0:
             raise ValueError("max_pending_calls must be a positive integer, " f"got {max_pending_calls!r}")
+        if not isinstance(lightweight, bool):
+            raise TypeError("lightweight must be bool")
         if granularity not in ("task", "wave"):
             raise ValueError('granularity must be "task" or "wave"')
         self._schedule = schedule
@@ -190,6 +193,7 @@ class ProfilerSession:
         self._detailed_task_names = detailed_task_names
         self._max_pending_calls = max_pending_calls
         self._granularity = granularity
+        self._lightweight = lightweight or granularity == "wave"
         self._step = 0
         self._action = self._action_for_step(0)
         self._entered = False
@@ -206,6 +210,11 @@ class ProfilerSession:
     def granularity(self) -> Literal["task", "wave"]:
         """Return the capture granularity for this session."""
         return self._granularity
+
+    @property
+    def lightweight(self) -> bool:
+        """Return whether profiling avoids additional device pipeline fences."""
+        return self._lightweight
 
     @property
     def step_num(self) -> int:
@@ -306,7 +315,9 @@ class ProfilerSession:
             return DiagnosticCall(context.ordinary_arguments())
         runtime = self._profile_runtimes.get(context.runtime)
         if runtime is None:
-            runtime = _PreparedProfileRuntime(context.runtime, granularity=self._granularity)
+            runtime = _PreparedProfileRuntime(
+                context.runtime, granularity=self._granularity, lightweight=self._lightweight,
+            )
             self._profile_runtimes[context.runtime] = runtime
         call = self.acquire_call(runtime, context.event_counters, context.direction)
         tags = getattr(context, "tags", None)
@@ -460,6 +471,8 @@ class ProfilerSession:
             self._last_trace = self._build_trace(self._raw_invocations)
             info = self._last_trace["megaKernelCycleTrace"]
             info["granularity"] = self._granularity
+            info["lightweight"] = self._lightweight
+            info["profilingFences"] = not self._lightweight
             if self._skipped_wave_calls:
                 info["unsupportedWaveCalls"] = dict(self._skipped_wave_calls)
         finally:
@@ -534,6 +547,7 @@ def profile(
     detailed_task_names: bool = False,
     max_pending_calls: int = 16,
     granularity: Literal["task", "wave"] = "task",
+    lightweight: bool = False,
 ) -> ProfilerSession:
     # pylint: disable=redefined-outer-name
     """Create the standalone MegaKernel profiler.
@@ -549,6 +563,8 @@ def profile(
         max_pending_calls: Maximum in-flight invocation buffers before an
             intermediate D2H drain and reuse.
         granularity: Task events or sparse wave intervals for supported kernels.
+        lightweight: Omit profiling-only PIPE_ALL fences. Wave capture is always
+            lightweight. Business synchronization and final buffer drain remain.
 
     Returns:
         Standalone MegaKernel profiler context manager.
@@ -559,4 +575,5 @@ def profile(
         detailed_task_names=detailed_task_names,
         max_pending_calls=max_pending_calls,
         granularity=granularity,
+        lightweight=lightweight,
     )

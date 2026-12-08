@@ -573,6 +573,20 @@ class TestRuntimeCppReader(unittest.TestCase):
                     ctypes.create_string_buffer(bytes(invalid)), queue_end, stages,
                 ))
 
+    def test_task_profile_modes_match_python_and_cpp(self) -> None:
+        """Both task capture modes reach profiled workers; other modes do not."""
+        from hyper_multicore.diagnostics.common.runtime import DeviceDiagnosticMode
+        self.reader.task_profile_enabled.argtypes = [ctypes.c_void_p]
+        self.reader.task_profile_enabled.restype = ctypes.c_bool
+        cfg = allocate_runtime_config(1)
+        for mode in DeviceDiagnosticMode:
+            with self.subTest(mode=mode):
+                cfg.diagnostic_mode = mode
+                buffer = ctypes.create_string_buffer(serialize_runtime_config(cfg))
+                self.assertEqual(self.reader.task_profile_enabled(buffer), mode in (
+                    DeviceDiagnosticMode.CYCLE_PROFILE, DeviceDiagnosticMode.PROFILE_LIGHTWEIGHT,
+                ))
+
     def test_header_padding_has_no_format_semantics(self) -> None:
         """The reader uses capacities directly and does not inspect format tags."""
         cfg = allocate_runtime_config(17)
