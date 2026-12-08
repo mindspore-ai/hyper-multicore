@@ -6,6 +6,7 @@
 #include "kernel_operator.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/contracts/mx_quant_descriptor.h"
+#include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/probability_workspace.h"
 #define HYPER_MULTICORE_MX_LOGICAL_VECTOR
 #ifndef TPL_SCALE_ALG_0
@@ -103,12 +104,13 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
                                          GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale,
                                          int64_t expert_start, int64_t row_begin, int64_t count,
                                          GM_ADDR probability = nullptr, GM_ADDR origin = nullptr,
-                                         GM_ADDR grad_probability = nullptr) {
+                                         GM_ADDR grad_probability = nullptr, GM_ADDR input_scale = nullptr) {
   if (count == 0) return;
   const int64_t start = expert_start + row_begin;
   const int64_t width = r.columns;
   const int64_t source_width = r.task_type == MX_SWIGLU_TASK ? 2 * width : width;
-  source += start * source_width * sizeof(bfloat16_t);
+  source += start * source_width * (input_scale ? 1 : sizeof(bfloat16_t));
+  if (input_scale) input_scale += start * (width / 32);
   if (row) row += start * width;
   column += start * width;
   if (row_scale) row_scale += start * (width / 32);
@@ -148,7 +150,10 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
     DynamicMxQuantWithDualAxis::DynamicMxQuantWithDualAxisBase<
       bfloat16_t, fp8_e4m3fn_t, fp8_e4m3fn_t, AscendC::RoundMode::CAST_RINT, 1>
       op(&tiling, &pipe, r.worker_index);
-    op.Init(source, row, row_scale, column, column_scale);
+#ifdef HMC_MX_INDEXED_BACKWARD
+    if (input_scale) op.BindRowMxInput(source, input_scale);
+#endif
+    op.Init(source, row, row_scale, column, column_scale, input_scale != nullptr);
     op.Process();
   } else if (r.task_type == MX_SWIGLU_TASK) {
     if (r.clamp_limit > 0.0f) {
@@ -183,7 +188,7 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
                                      GM_ADDR column, GM_ADDR column_scale,
                                      int64_t row_begin, int64_t row_count,
                                      GM_ADDR probability, GM_ADDR origin,
-                                     GM_ADDR grad_probability, uint64_t origin_rows) {
+                                     GM_ADDR grad_probability, uint64_t origin_rows, GM_ADDR input_scale = nullptr) {
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
   groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -203,7 +208,7 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
     return;
   }
   ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale,
-                      start, row_begin, row_count, probability, origin, grad_probability);
+                      start, row_begin, row_count, probability, origin, grad_probability, input_scale);
 }
 
 __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,
@@ -216,7 +221,9 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     AscendC::Trap();
     return;
   }
-  const uint32_t group_slot = backward ? 2 : 1;
+  const bool requantize = IsQuantizedBackward(launch->version) &&
+      task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
+  const uint32_t group_slot = backward || requantize ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;
   records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
     input_list[task.inputs[group_slot + 1].input_position]));
@@ -254,7 +261,8 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     input_list[task.outputs[column_only ? 1 : 3].input_position], row_begin, row_count,
     probability, origin, grad_probability,
     probability ? launch->buffer_bytes[record.origin_position] /
-                  ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0);
+                  ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0,
+    requantize ? input_list[task.inputs[1].input_position] : nullptr);
 }
 }  // namespace MulticoreMx
 #endif

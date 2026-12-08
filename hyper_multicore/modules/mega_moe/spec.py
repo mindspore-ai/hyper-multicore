@@ -128,6 +128,7 @@ class MegaMoeSpec:
     fuse_backward_epilogue: bool = False
     fuse_token_permute: bool = False
     forward_dispatch_dtype: str = "bf16"
+    backward_dispatch_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
 
@@ -351,6 +352,7 @@ def bind_mega_moe_spec(
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
         fuse_token_permute=specification.get("fuse_token_permute", False),
         forward_dispatch_dtype=specification.get("forward_dispatch_dtype", "bf16"),
+        backward_dispatch_dtype=specification.get("backward_dispatch_dtype", "bf16"),
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
     )

@@ -29,6 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
+from ...spec import _COMMUNICATION_SPLIT
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,9 @@ def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor) 
     )
 
 
-def _indexed_push_probability_scratch(spec, device):
-    return torch.empty((spec.num_cube_cores, 128), dtype=torch.int32, device=device)
+def _indexed_push_scratch(spec, device, pack_scales):
+    row_bytes = 4 + (spec.hidden_size // 32 if pack_scales else 0)
+    return torch.empty((spec.num_cube_cores, _COMMUNICATION_SPLIT * row_bytes), dtype=torch.uint8, device=device)
 
 
 def _shared_quant_buffers(name, rows, columns, device):
@@ -190,8 +192,8 @@ class MXFP8Execution:
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
                                      unpermute_event=unpermute_event)
-            if indexed_dispatch and direction == "forward" and plan.spec.dispatch_mode == "push":
-                prepare_launch = partial(prepare_launch, quant_x_row_event=runtime.host.combine_event + 2)
+            if runtime.host.source_quant_event:
+                prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
         profile = mx_profile_capture_enabled()
         if runtime.wave is not None:
             if wave_scratch is None:
@@ -246,6 +248,7 @@ class MXFP8Execution:
         dispatch_buffer = prepared.dispatch
         source_buffer = workspace.source_buffer if pull else route.routed_tokens
         quantize_source = spec.forward_dispatch_dtype == "mxfp8"
+        pack_scales = quantize_source and spec.ep_size > 1
         if quantize_source:
             planned_elements = spec.local_num_tokens * spec.hidden_size
             source_bytes = (hidden.new_empty(planned_elements + planned_elements // 32, dtype=torch.uint8)
@@ -293,7 +296,7 @@ class MXFP8Execution:
                 output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
                 buffers.extend((route.unpermute_mapping, output))
             if indexed_push:
-                buffers.extend((route.dispatch_records, _indexed_push_probability_scratch(spec, device)))
+                buffers.extend((route.dispatch_records, _indexed_push_scratch(spec, device, pack_scales)))
             elif indexed_dispatch:
                 # MetaData aligns each remote peer's record range to four rows.
                 index_staging = torch.empty((capacity + 3 * (spec.ep_size - 1), 2),
@@ -306,6 +309,8 @@ class MXFP8Execution:
                 buffers.extend((route.unpermute_mapping, workspace.dispatch_indices, index_staging,
                                 token_ids, received_probs))
             if quantize_source:
+                if pull and pack_scales:
+                    buffers.extend((route.unpermute_mapping, workspace.packed_dispatch_scales(spec)))
                 buffers.extend((hidden.reshape(-1, spec.hidden_size).contiguous(), source_scale))
             if indexed_dispatch or unpermute_event:
                 self._launch(buffers, plan.forward, events, plan, indexed_dispatch=indexed_dispatch,
@@ -408,6 +413,8 @@ class MXFP8Execution:
         indexed_dispatch = metadata.indexed_dispatch
         pull = spec.dispatch_mode == 'pull'
         indexed_push = indexed_dispatch and not pull
+        quantize_dy = spec.backward_dispatch_dtype == "mxfp8"
+        pack_scales = quantize_dy and spec.ep_size > 1
         if indexed_push:
             dispatch_records = shared_saved.pop()
         elif indexed_dispatch:
@@ -449,8 +456,9 @@ class MXFP8Execution:
                     capacity, spec.intermediate_size, spec.local_experts, device)
                 if spec.apply_probs_before_fc2:
                     origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-            dy_row, dy_scale, dy_col, dy_col_scale = _quantized_buffers(
-                capacity, spec.hidden_size, spec.local_experts, device)
+            dy_col, dy_col_scale = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+            if not (quantize_dy and indexed_push):
+                dy_row, dy_scale = _row_buffers(capacity, spec.hidden_size, device)
             du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
                 capacity, 2 * spec.intermediate_size, spec.local_experts, device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
@@ -477,7 +485,19 @@ class MXFP8Execution:
             else:
                 dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
                 dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
-            if indexed_dispatch:
+            if quantize_dy:
+                elements = spec.local_num_tokens * spec.hidden_size
+                if pull:
+                    source_bytes = source.view(torch.uint8).view(-1)
+                else:
+                    source_bytes = torch.empty(elements + elements // 32, dtype=torch.uint8, device=device)
+                    received = workspace.expert_buffer.view(torch.uint8).view(-1)
+                    count = capacity * spec.hidden_size
+                    dy_row = received[:count].view(torch.float8_e4m3fn).view(capacity, spec.hidden_size)
+                    dy_scale = received[count:count + count // 32].view(capacity, spec.hidden_size // 64, 2)
+                source = source_bytes[:elements]
+                source_scale = source_bytes[elements:elements + elements // 32]
+            elif indexed_dispatch:
                 if pull:
                     source[:dy.shape[0]].copy_(dy)
             elif spec.apply_probs_before_fc2:
@@ -523,12 +543,15 @@ class MXFP8Execution:
             events = workspace.prepare_event_counters(forward=False)
             if indexed_push:
                 buffers.extend((workspace.input_replay_buffer, input_replay_source, dispatch_records,
-                                _indexed_push_probability_scratch(spec, device)))
+                                _indexed_push_scratch(spec, device, pack_scales)))
             elif indexed_dispatch:
                 buffers.extend((input_replay_source if original_hidden is not None else source[:0],
                                 token_ids, received_probs))
-            self._launch(buffers, plan.backward, events, plan, direction="backward",
-                         indexed_dispatch=indexed_dispatch)
+            if quantize_dy:
+                if pull and pack_scales:
+                    buffers.extend((mapping, workspace.packed_dispatch_scales(spec)))
+                buffers.extend((dy, source_scale))
+            self._launch(buffers, plan.backward, events, plan, direction="backward", indexed_dispatch=indexed_dispatch)
             if not spec.fuse_backward_epilogue:
                 grad_hidden = multicore_ops.moe_token_permute_grad(
                     workspace.routed_buffer[:metadata.source_rows], mapping,

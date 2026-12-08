@@ -272,6 +272,13 @@ class MegaMoeExperts(MulticoreModule):
         ):
             raise ValueError('MXFP8 forward Dispatch requires whole-expert MXFP8, UDMA, '
                              'fuse_token_permute=True and input recomputation')
+        backward_dtype = tuning.backward_dispatch_dtype
+        if backward_dtype not in ("bf16", "mxfp8"):
+            raise ValueError('backward_dispatch_dtype must be "bf16" or "mxfp8"')
+        if backward_dtype == "mxfp8" and (
+            dispatch_dtype != "mxfp8" or not numerics.apply_probs_before_fc2
+        ):
+            raise ValueError('MXFP8 backward Dispatch requires indexed MXFP8 forward Dispatch and FC2 preweighting')
         specification = {
             'recompute': recompute,
             "device_route_capacity_factor": device_route,
@@ -298,6 +305,7 @@ class MegaMoeExperts(MulticoreModule):
             "fuse_token_permute": tuning.fuse_token_permute,
             "fuse_token_unpermute": tuning.fuse_token_unpermute,
             "forward_dispatch_dtype": dispatch_dtype,
+            "backward_dispatch_dtype": backward_dtype,
             "precision": precision,
             **placement_options,
             "transport_engine": transport,
