@@ -161,6 +161,11 @@
                 "path": "hyper_multicore/ops/patches/mhc_post_backward_and_pre_sinkhorn_backward_4_task_primitives.patch",
                 "sha256": "12434fae310dca30b53bc285a0a54af49e221275c52b9b3437302d2f851c005e",
                 "purpose": "expose task-local Prepare, PhiRms, and PreviousX worker primitives"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mhc_private_tiling_registration.patch",
+                "sha256": "95f67d3f758fd2310978c2b5b0da49dcb3e3a0145d28709d3bd77a54ec8864b1",
+                "purpose": "reuse MHC tiling code without registering CANN built-in operator names"
               }
             ],
             "upgrade_policy": "a version change must pass HyperMegaMhc accuracy and performance validation"
