@@ -275,7 +275,7 @@ def test_mega_moe_poisoned_buffers(
 def test_mega_moe_resource_lifecycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dispatch_mode: str,
 ) -> None:
-    """Feature: Shared-resource training and device-owned ready generations.
+    """Feature: Multi-layer executor reuse and device-owned ready generations.
     Description: Compare serial, alternating-stream and replay stacks in both transports.
     Expectation: SGD, memory, ready generations and launch-error recovery remain correct.
     """

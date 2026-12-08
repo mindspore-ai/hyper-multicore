@@ -156,7 +156,7 @@ def test_failed_weight_publication_releases_bank():
 
 
 def test_child_resources_prevent_parent_cleanup():
-    parent = PlacementResources(Mock(), {}, False)
+    parent = PlacementResources(Mock(), {})
     parent.pool = Mock()
     parent.pool.can_close.return_value = False
     assert not parent.can_close()
@@ -224,7 +224,6 @@ def test_configuration_mismatch_fails_before_optional_capability_collective():
             specification,
             torch.empty(1, 1),
             expert_weight_layout="EIO",
-            shared=False,
             active_specifications=(specification,),
         )
     gate.assert_not_called()
@@ -237,7 +236,7 @@ def test_rejected_transfer_cost_reuses_only_identical_count_snapshots():
         ep_size=2, local_experts=4, top_k=2, hidden_size=8,
         intermediate_size=4, num_cube_cores=24, rank_id=0, apply_probs_before_fc2=True,
     )
-    owner = PlacementResources(SimpleNamespace(spec=spec), {}, False)
+    owner = PlacementResources(SimpleNamespace(spec=spec), {})
     hidden, ids, gathered = torch.empty(2, 8), torch.zeros(2, 2), torch.zeros(2, 11)
     planner = HotReplicaPlanner()
     candidate = SimpleNamespace(receive_capacity=2, transfer_experts=2)
@@ -385,7 +384,7 @@ def test_forward_uses_injected_planner_after_count_exchange():
                            num_cube_cores=24, apply_probs_before_fc2=True)
     owner = SimpleNamespace(spec=spec, workspace=Mock(), prepare_auto_workspace=Mock())
     # pylint: disable-next=protected-access
-    owner.placement = PlacementResources(owner, expert._resource_group.specification, False)
+    owner.placement = PlacementResources(owner, expert._resource_group.specification)
     counts = torch.tensor([[0, 2, 1, 2, 0, 0, 0], [0, 2, 1, 0, 0, 0, 2]])
     ordinary = object()
 
@@ -465,7 +464,7 @@ def test_checkpoint_request_is_training_independently_of_reservation(bound):
     """Keep the checkpoint state even when no initial capacity is supplied."""
     spec = SimpleNamespace(rank_id=0, intermediate_size=4, num_cube_cores=24, apply_probs_before_fc2=True)
     owner = SimpleNamespace(spec=spec, workspace=SimpleNamespace(capacity_floor=128))
-    resources = PlacementResources(owner, {"source_token_bound": bound}, False)
+    resources = PlacementResources(owner, {"source_token_bound": bound})
     ids = torch.tensor([[0]])
     with patch("hyper_multicore.modules.hot_replica.mega_moe_adapter.is_checkpointing", return_value=True):
         request = resources.request(torch.zeros(1, 4), ids, torch.zeros(2, 5), (1, 128, 1),

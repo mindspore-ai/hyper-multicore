@@ -35,14 +35,14 @@ if TYPE_CHECKING:
 class ModelExperts(nn.Module):
     """Own packed expert parameters and delegate execution to MegaMoe."""
 
-    def __init__(self, config: MoeTransformerConfig, ep_group: Any | None) -> None:
+    executor: MegaMoeExperts
+
+    def __init__(self, config: MoeTransformerConfig, executor: MegaMoeExperts) -> None:
         """Initialize local expert parameters outside the executor."""
         super().__init__()
-        self.executor = MegaMoeExperts(
-            hidden_size=config.hidden_size, intermediate_size=config.intermediate_size,
-            num_experts=config.num_experts, top_k=config.top_k, ep_group=ep_group,
-        )
-        local = self.executor.local_experts
+        # The model registers and closes the executor once for all decoder layers.
+        object.__setattr__(self, "executor", executor)
+        local = executor.local_experts
         self.gate_up_weight = nn.Parameter(torch.empty(local, config.hidden_size, config.intermediate_size * 2))
         self.down_weight = nn.Parameter(torch.empty(local, config.intermediate_size, config.hidden_size))
         for expert in range(local):
@@ -55,10 +55,6 @@ class ModelExperts(nn.Module):
         return self.executor(hidden_states, topk_ids, topk_weights,
                              expert_weights=(self.gate_up_weight, self.down_weight),
                              tokens_per_expert=tokens_per_expert)
-
-    def close(self) -> None:
-        """Release the executor after its outstanding backwards complete."""
-        self.executor.close()
 
 
 class NativeExperts(torch.nn.Module):
@@ -120,10 +116,6 @@ class NativeExperts(torch.nn.Module):
         )
         return output.reshape(hidden_states.shape)
 
-    @staticmethod
-    def close() -> None:
-        """Match the managed expert lifecycle without owning SHMEM."""
-
 
 class MoeTransformerBlock(nn.Module):
     """One sqrt-softplus router, routed-expert, and shared-expert block."""
@@ -131,7 +123,7 @@ class MoeTransformerBlock(nn.Module):
     def __init__(
         self,
         config: MoeTransformerConfig,
-        ep_group: Any | None,
+        executor: MegaMoeExperts,
         mega_kernels: tuple[str, ...],
     ) -> None:
         """Initialize the router, routed experts, and shared expert."""
@@ -141,7 +133,7 @@ class MoeTransformerBlock(nn.Module):
             hidden_size=config.hidden_size, num_experts=config.num_experts, top_k=config.top_k,
             routed_scaling_factor=config.routed_scaling_factor, use_mega_gate="gate" in mega_kernels,
         )
-        self.experts = ModelExperts(config, ep_group)
+        self.experts = ModelExperts(config, executor)
         shared_source = nn.Module()
         shared_source.gate_proj = nn.Linear(config.hidden_size, config.shared_expert_intermediate_size, bias=False)
         shared_source.up_proj = nn.Linear(config.hidden_size, config.shared_expert_intermediate_size, bias=False)
@@ -155,10 +147,7 @@ class MoeTransformerBlock(nn.Module):
             ep_group: Process group defining the original expert ownership.
             device: Execution device used for the parameters and workspace.
         """
-        source = self.experts
-        native = NativeExperts(self.config, source, ep_group, device)
-        source.close()
-        self.experts = native
+        self.experts = NativeExperts(self.config, self.experts, ep_group, device)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run learned routed experts and the always-active shared expert.

@@ -327,23 +327,15 @@ d_a = BF16(FP32(d_fc2_input) * p)
 `HYPER_MULTICORE_SHMEM_HEAP_SIZE` 可设置固定字节预算；预算不足或不能安全重启时明确失败。
 容量策略、固定预算和失败恢复的完整契约见 [SHMEM runtime restart](shmem.md#runtime-restart)。
 
-### 资源共享与关闭
+### 执行器复用与关闭
 
-相同配置的串行层可在首次 forward 前共享 workspace，各层参数、梯度和待反向激活仍独立：
+模型可以为兼容的串行层持有一个 `MegaMoeExperts`。各层在 forward 中调用这个执行器并传入本层的
+`expert_weights`，复用执行计划和 workspace。各层参数、梯度和待反向激活独立。
+参见 [MoE Transformer 模型](../examples/moe/model.py)与[专家模块](../examples/moe/experts.py)。
 
-下面是模型内串行层的共享调用片段，`model` 由应用提供：
-
-```python
-MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in model.layers)
-```
-
-共享资源只允许串行提交；跨 stream 时调用方须建立输入 tensor 的依赖，不支持并发线程调用。
-共享组内的层必须具有相同的具体类型、规范化有效配置和权重布局；各 EP rank 对应层也须一致。
-配置比较使用规范化后的字段值，不依赖 `MegaMoeNumericsOptions` 或 `MegaMoeTuningOptions`
-的对象身份；省略配置与显式默认配置可以共享。
-概率位置、clamp 位置和上限参与配置匹配，数值语义不同的层不能共享同一执行资源组。
-支持 non-reentrant checkpoint 和 `retain_graph=True`。默认由运行时托管 workspace，无需显式
-关闭。
+使用同一执行器的层须匹配其 EP 组、专家形状、数值和调优配置，以及首次调用绑定的输入设备、dtype 和权重布局。
+各 EP rank 按同一顺序提交对应调用。跨 stream 时由调用方建立输入 tensor 的依赖，同一执行器仅支持串行提交。
+支持 non-reentrant checkpoint 和 `retain_graph=True`。默认由运行时托管 workspace。
 
 GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图引用仍会占用内存，heap 受显式预算或物理 HBM 容量约束。
 
@@ -357,9 +349,9 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 
 #### 显式关闭与失败处理
 
-需要提前释放时，可调用 `MegaMoeExperts.close()`，示例中的 `model.close()` 保持逐层关闭；
-共享 workspace 在最后一个成员关闭时才释放，不释放普通模型参数。所有 SHMEM Root rank 须在无在途
-调用及待反向图时同序关闭。关闭失败会保留句柄供安全条件下重试，部分关闭的模块不能再次执行。
+需要提前释放时，由执行器的持有者调用 `MegaMoeExperts.close()`。示例中的 `model.close()`
+会统一关闭供各层调用的执行器。所有 SHMEM Root rank 须在无在途调用及待反向图时同序关闭。
+关闭失败会保留句柄供安全条件下重试，部分关闭的模块不能再次执行。
 只有所有 rank 均成功后才移除资源记录；对称内存部分释放状态不一致或原生 shutdown 失败须重启。
 自动清理失败会阻止显式通信域销毁继续执行；进程退出时仅记录失败并继续框架退出流程，不能保证释放成功。
 

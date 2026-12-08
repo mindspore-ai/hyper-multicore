@@ -137,9 +137,8 @@ class ProbabilityWorkspace:
 
 @dataclass
 class MegaMoeWorkspace:
-    """Buffers owned by one standalone or explicitly shared resource group."""
+    """Buffers owned by one executor and leased to its calls."""
 
-    shared: bool
     dtype: Any | None = None
     device: Any | None = None
     expert_capacity: int = 0
