@@ -69,12 +69,14 @@ assert 'torch_npu' not in sys.modules
         """
         self.assertCountEqual(multicore.__all__, [
             "BasePlanner", "ExpertPlacement", "PlacementRequest",
-            "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",
+            "MegaMhc", "MegaGate", "MegaKda", "KdaChunkReplayEngine", "KdaChunkReplayPool",
+            "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
-        for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",
+        for name in ("MegaMhc", "MegaGate", "MegaKda", "KdaChunkReplayEngine", "KdaChunkReplayPool",
+                     "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoePlacementOptions",
                      "BasePlanner", "ExpertPlacement", "PlacementRequest", "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))
         for name in ("MhcState", "MegaMhcOutput", "GateOutput", "GateBackend"):
@@ -108,9 +110,12 @@ sys.meta_path.insert(0, RejectNpuBackend())
 if sys.argv[1] == "backward":
     backward = importlib.import_module("hyper_multicore.modules.mega_mhc_grad.function")
     assert callable(backward.hyper_mega_mhc_grad)
-from hyper_multicore import MegaGate, MegaMhc, MegaMoeExperts
+from hyper_multicore import KdaChunkReplayEngine, KdaChunkReplayPool, MegaGate, MegaKda, MegaMhc, MegaMoeExperts
 from hyper_multicore._loader import load_torch_npu, NativeComponentUnavailableError
 assert MegaGate.__name__ == "MegaGate"
+assert MegaKda.__name__ == "MegaKda"
+assert KdaChunkReplayEngine.__name__ == "KdaChunkReplayEngine"
+assert KdaChunkReplayPool.__name__ == "KdaChunkReplayPool"
 assert MegaMhc.__name__ == "MegaMhc"
 assert MegaMoeExperts.__name__ == "MegaMoeExperts"
 import torch
@@ -118,6 +123,14 @@ from hyper_multicore.torch import ops
 router = MegaGate(hidden_size=4, num_experts=2, top_k=1, scoring_func="sigmoid", routed_scaling_factor=1.0)
 assert router(torch.ones(1, 2, 4))[2].shape == (2, 1)
 assert MegaMhc(128).norm_weight.shape == (128,)
+kda = MegaKda(hidden_size=256, num_heads=2)
+try:
+    kda(torch.ones(1, 64, 256, dtype=torch.bfloat16))
+except TypeError as error:
+    assert "NPU hidden_states" in str(error)
+else:
+    raise AssertionError("CPU MegaKda execution must reject inputs before native initialization")
+kda.close()
 experts = MegaMoeExperts(hidden_size=4, intermediate_size=4, num_experts=2, top_k=1)
 try:
     experts(torch.ones(1, 2, 4, dtype=torch.bfloat16), torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1),

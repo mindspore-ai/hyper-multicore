@@ -645,7 +645,7 @@ time.sleep(30)
                 self.assertIn(f"-DSOC_TYPE={backend}", Path(fixture.env["TOOL_CALLS"]).read_text(encoding="utf-8"))
 
     def vendor_fixture(self, compile_soc: str, series: list[str]) -> Path:
-        """Build the smallest complete six-operator vendor with shared host fixtures."""
+        """Build the smallest complete operator vendor with shared host fixtures."""
         vendor = self.root / compile_soc / "hyper_multicore_nn"
         for name in ("op_api/lib/libcust_opapi.so", "op_impl/ai_core/tbe/op_tiling/liboptiling.so",
                      "op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64/libcust_opmaster_rt2.0.so",
@@ -655,8 +655,13 @@ time.sleep(30)
         for soc in series:
             write(tbe / f"config/{soc}/aic-{soc}-ops-info.json", "{}")
         index = {}
-        for operator in ("hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
-                         "hyper_mega_gate_route", "hyper_mega_gate_route_grad"):
+        operators = (
+            "hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
+            "hyper_mega_gate_route", "hyper_mega_gate_route_grad",
+        )
+        if compile_soc == "ascend910b":
+            operators = (*operators, "hyper_mega_kda", "hyper_mega_kda_grad", "hyper_mega_kda_decode")
+        for operator in operators:
             relative = f"{compile_soc}/{operator}/kernel"
             write(tbe / f"kernel/{relative}.o")
             write(tbe / f"kernel/{relative}.json", "{}")
@@ -696,6 +701,12 @@ time.sleep(30)
             MERGE.merge_vendors([("ascend910b", b)], c_only, {"ascend910b": "f" * 64}, ["ascend910_93"])
             ARTIFACTS._validate_vendor_resources(self.root / "c_only", ["ascend910_93"], "aarch64")
             self.assertEqual({p.name for p in (c_only / "op_impl/ai_core/tbe/config").iterdir()}, {"ascend910_93"})
+            missing_kda = c_only / "op_impl/ai_core/tbe/kernel/config/ascend910_93/hyper_mega_kda.json"
+            kda_backup = missing_kda.read_text(encoding="utf-8")
+            missing_kda.unlink()
+            with self.assertRaises(RuntimeError):
+                ARTIFACTS._validate_vendor_resources(self.root / "c_only", ["ascend910_93"], "aarch64")
+            missing_kda.write_text(kda_backup, encoding="utf-8")
             missing = c_only / "op_impl/ai_core/tbe/kernel/config/ascend910_93/hyper_mega_gate_route_grad.json"
             missing.unlink()
             with self.assertRaises(RuntimeError):

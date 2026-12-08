@@ -1,0 +1,392 @@
+/*
+ * Copyright 2026 Huawei Technologies Co., Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <acl/acl.h>
+#include <ATen/MemoryOverlap.h>
+#include <c10/core/DeviceGuard.h>
+#include <torch/library.h>
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <tuple>
+
+#include "csrc/cached_op_api.h"
+
+namespace {
+
+using GradOutputs = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                               at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+constexpr int64_t kArch2201 = 2201;
+constexpr size_t kArchCacheSlots = 64;
+std::array<std::atomic<int64_t>, kArchCacheSlots> g_cached_npu_arch{};
+
+void CheckNpuArch22(const c10::Device &dev, const char *op) {
+  TORCH_CHECK(dev.type() == c10::DeviceType::PrivateUse1, op, ": expected NPU device, got ", dev);
+  const int32_t idx = static_cast<int32_t>(dev.index());
+  if (idx >= 0 && static_cast<size_t>(idx) < kArchCacheSlots) {
+    const int64_t cached = g_cached_npu_arch[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+    if (cached == kArch2201) {
+      return;
+    }
+  }
+  int64_t npu_arch = 0;
+  constexpr auto kNpuArchAttribute = static_cast<aclrtDevAttr>(601);
+  const auto status = aclrtGetDeviceInfo(idx, kNpuArchAttribute, &npu_arch);
+  TORCH_CHECK(status == ACL_SUCCESS, op, ": cannot query NPU architecture for device ", idx, ": ", status);
+  if (idx >= 0 && static_cast<size_t>(idx) < kArchCacheSlots) {
+    g_cached_npu_arch[static_cast<size_t>(idx)].store(npu_arch, std::memory_order_relaxed);
+  }
+  TORCH_CHECK(npu_arch == kArch2201, op,
+              ": MegaKDA operators require arch22 (Ascend 910B / 910_93), got npu_arch=", npu_arch);
+}
+
+void CheckTensorAccess(const at::Tensor &t, const c10::Device &dev, at::ScalarType dtype,
+                       const char *op, const char *name) {
+  TORCH_CHECK(t.device() == dev, op, ": ", name, " must be on device ", dev);
+  TORCH_CHECK(t.scalar_type() == dtype, op, ": ", name, " has unexpected dtype");
+  TORCH_CHECK(t.is_contiguous() && t.storage_offset() == 0, op, ": ", name,
+              " must be contiguous with storage_offset == 0");
+}
+
+void CheckMinNumel(const at::Tensor &t, int64_t min_elems, const char *op, const char *name) {
+  TORCH_CHECK(t.numel() >= min_elems, op, ": ", name, " numel ", t.numel(), " < required ", min_elems);
+}
+
+void CheckNoOverlapList(const at::Tensor &mutated, std::initializer_list<const at::Tensor *> others) {
+  for (const auto *other : others) {
+    at::assert_no_overlap(mutated, *other);
+  }
+}
+
+void CheckScalars(const char *op, int64_t num_heads, int64_t head_dim,
+                  double lower_bound, double norm_eps, double scale) {
+  TORCH_CHECK(num_heads > 0 && (num_heads & 1) == 0 && head_dim == 128, op,
+              ": requires positive even num_heads and head_dim == 128");
+  TORCH_CHECK(std::isfinite(lower_bound) && std::isfinite(norm_eps) && norm_eps > 0.0 &&
+              std::isfinite(scale), op, ": scalar attributes must be finite (norm_eps > 0)");
+}
+
+int64_t ExtractFwdSeqLocal(const at::Tensor &hidden_states, const at::Tensor &w_q) {
+  if (hidden_states.dim() == 3 && hidden_states.size(0) == 1 && hidden_states.size(1) > 0) {
+    return hidden_states.size(1);
+  }
+  if (hidden_states.dim() == 2 && hidden_states.size(0) > 0) {
+    return hidden_states.size(0);
+  }
+  if (w_q.dim() == 3 && w_q.size(0) == 1 && w_q.size(1) > 0) {
+    return w_q.size(1);
+  }
+  if (w_q.dim() == 2 && w_q.size(0) > 0) {
+    return w_q.size(0);
+  }
+  TORCH_CHECK(false, "mega_kda: unable to infer positive seq_local from hidden_states or w_q");
+}
+
+void ValidateFwdInputs(
+    const at::Tensor &hidden_states, const at::Tensor &w_q, const at::Tensor &w_k, const at::Tensor &w_v,
+    const at::Tensor &w_fa, const at::Tensor &w_fb, const at::Tensor &w_b,
+    const at::Tensor &w_ga, const at::Tensor &w_gb,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    const at::Tensor &w_o, const at::Tensor &comm_send_buf, const at::Tensor &comm_recv_buf,
+    const at::Tensor &runtime_config, const at::Tensor &all_event_counters,
+    const at::Tensor &diagnostic_buffer, const at::Tensor &bwd_cache,
+    const at::Tensor &varlen_meta, const at::Tensor &out,
+    int64_t num_heads, int64_t head_dim, double lower_bound, double norm_eps, double scale) {
+  const auto dev = w_q.device();
+  CheckScalars("mega_kda", num_heads, head_dim, lower_bound, norm_eps, scale);
+  for (const auto *t : {&hidden_states, &w_q, &w_k, &w_v, &w_fa, &w_fb, &w_b, &w_ga, &w_gb,
+                        &w_conv_q, &w_conv_k, &w_conv_v, &o_norm_weight, &w_o, &out}) {
+    CheckTensorAccess(*t, dev, at::kBFloat16, "mega_kda", "bf16_tensor");
+  }
+  CheckTensorAccess(a_log, dev, at::kFloat, "mega_kda", "a_log");
+  CheckTensorAccess(dt_bias, dev, at::kFloat, "mega_kda", "dt_bias");
+  for (const auto *t : {&comm_send_buf, &comm_recv_buf, &runtime_config, &bwd_cache}) {
+    CheckTensorAccess(*t, dev, at::kByte, "mega_kda", "uint8_buffer");
+  }
+  for (const auto *t : {&all_event_counters, &diagnostic_buffer, &varlen_meta}) {
+    CheckTensorAccess(*t, dev, at::kInt, "mega_kda", "int32_buffer");
+  }
+  const int64_t seq_local = ExtractFwdSeqLocal(hidden_states, w_q);
+  const int64_t proj_dim = num_heads * head_dim;
+  const int64_t seq_proj = seq_local * proj_dim;
+  for (const auto *t : {&w_q, &w_k, &w_v, &w_fb, &w_gb, &out}) {
+    CheckMinNumel(*t, seq_proj, "mega_kda", "activation_or_out");
+  }
+  CheckMinNumel(w_b, seq_local * num_heads, "mega_kda", "beta");
+  for (const auto *t : {&w_conv_q, &w_conv_k, &w_conv_v}) {
+    CheckMinNumel(*t, proj_dim * 4, "mega_kda", "conv_weight");
+  }
+  CheckMinNumel(a_log, num_heads, "mega_kda", "a_log");
+  CheckMinNumel(dt_bias, proj_dim, "mega_kda", "dt_bias");
+  CheckMinNumel(o_norm_weight, head_dim, "mega_kda", "o_norm_weight");
+  CheckNoOverlapList(out, {&w_q, &w_k, &w_v, &w_fb, &w_b, &w_gb, &w_conv_q, &w_conv_k, &w_conv_v,
+                           &a_log, &dt_bias, &o_norm_weight, &comm_send_buf, &comm_recv_buf,
+                           &bwd_cache, &varlen_meta});
+}
+
+void ValidateGradInputs(
+    const at::Tensor &d_o_normed, const at::Tensor &q_in, const at::Tensor &k_in, const at::Tensor &v_in,
+    const at::Tensor &g_in, const at::Tensor &beta_in, const at::Tensor &g_out,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    const at::Tensor &bwd_cache, const at::Tensor &comm_send_buf, const at::Tensor &comm_recv_buf,
+    const at::Tensor &all_event_counters, const at::Tensor &varlen_meta,
+    int64_t num_heads, int64_t head_dim, int64_t cp_size, double lower_bound, double norm_eps, double scale) {
+  TORCH_CHECK(d_o_normed.dim() == 2 || (d_o_normed.dim() == 3 && d_o_normed.size(0) == 1),
+              "mega_kda_grad: d_o_normed must be 2D [S, H*d] or 3D [1, S, H*d]");
+  const auto dev = d_o_normed.device();
+  CheckScalars("mega_kda_grad", num_heads, head_dim, lower_bound, norm_eps, scale);
+  for (const auto *t : {&d_o_normed, &q_in, &k_in, &v_in, &g_in, &beta_in, &g_out,
+                        &w_conv_q, &w_conv_k, &w_conv_v, &o_norm_weight}) {
+    CheckTensorAccess(*t, dev, at::kBFloat16, "mega_kda_grad", "bf16_tensor");
+  }
+  CheckTensorAccess(a_log, dev, at::kFloat, "mega_kda_grad", "a_log");
+  CheckTensorAccess(dt_bias, dev, at::kFloat, "mega_kda_grad", "dt_bias");
+  for (const auto *t : {&bwd_cache, &comm_send_buf, &comm_recv_buf}) {
+    CheckTensorAccess(*t, dev, at::kByte, "mega_kda_grad", "uint8_buffer");
+  }
+  CheckTensorAccess(all_event_counters, dev, at::kInt, "mega_kda_grad", "all_event_counters");
+  CheckTensorAccess(varlen_meta, dev, at::kInt, "mega_kda_grad", "varlen_meta");
+  const int64_t s_local = (d_o_normed.dim() == 3) ? d_o_normed.size(1) : d_o_normed.size(0);
+  const int64_t proj_dim = num_heads * head_dim;
+  TORCH_CHECK(s_local > 0 && d_o_normed.size(d_o_normed.dim() - 1) == proj_dim,
+              "mega_kda_grad: d_o_normed trailing dim must equal num_heads * head_dim");
+  const int64_t seq_proj = s_local * proj_dim;
+  for (const auto *t : {&d_o_normed, &q_in, &k_in, &v_in, &g_in, &g_out}) {
+    CheckMinNumel(*t, seq_proj, "mega_kda_grad", "activation");
+  }
+  CheckMinNumel(beta_in, s_local * num_heads, "mega_kda_grad", "beta_in");
+  for (const auto *t : {&w_conv_q, &w_conv_k, &w_conv_v}) {
+    CheckMinNumel(*t, proj_dim * 4, "mega_kda_grad", "conv_weight");
+  }
+  CheckMinNumel(a_log, num_heads, "mega_kda_grad", "a_log");
+  CheckMinNumel(dt_bias, proj_dim, "mega_kda_grad", "dt_bias");
+  CheckMinNumel(o_norm_weight, head_dim, "mega_kda_grad", "o_norm_weight");
+  if (cp_size > 1) {
+    at::assert_no_overlap(comm_send_buf, comm_recv_buf);
+    CheckNoOverlapList(comm_send_buf, {&bwd_cache, &all_event_counters});
+    CheckNoOverlapList(comm_recv_buf, {&bwd_cache, &all_event_counters});
+  }
+}
+
+void ValidateDecodeInputs(
+    const at::Tensor &q_new, const at::Tensor &k_new, const at::Tensor &v_new,
+    const at::Tensor &fb_new, const at::Tensor &beta_new, const at::Tensor &g_new,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    const at::Tensor &h_pool, const at::Tensor &tail_qkv, const at::Tensor &chunk_cache,
+    const at::Tensor &slot_indices, const at::Tensor &chunk_pos, const at::Tensor &token_offsets,
+    int64_t num_heads, int64_t head_dim, double lower_bound, double norm_eps, double scale) {
+  const int64_t proj_dim = num_heads * head_dim;
+  TORCH_CHECK(q_new.dim() == 2 && q_new.size(0) > 0 && q_new.size(1) == proj_dim,
+              "mega_kda_decode: q_new must have shape [T, H*d]");
+  const auto dev = q_new.device();
+  CheckScalars("mega_kda_decode", num_heads, head_dim, lower_bound, norm_eps, scale);
+  for (const auto *t : {&q_new, &k_new, &v_new, &fb_new, &beta_new, &g_new,
+                        &w_conv_q, &w_conv_k, &w_conv_v, &o_norm_weight, &tail_qkv}) {
+    CheckTensorAccess(*t, dev, at::kBFloat16, "mega_kda_decode", "bf16_tensor");
+  }
+  for (const auto *t : {&a_log, &dt_bias, &h_pool, &chunk_cache}) {
+    CheckTensorAccess(*t, dev, at::kFloat, "mega_kda_decode", "fp32_tensor");
+  }
+  for (const auto *t : {&slot_indices, &chunk_pos, &token_offsets}) {
+    CheckTensorAccess(*t, dev, at::kInt, "mega_kda_decode", "int32_index");
+  }
+  const int64_t total_tokens = q_new.size(0);
+  const int64_t tok_proj = total_tokens * proj_dim;
+  for (const auto *t : {&k_new, &v_new, &fb_new, &g_new}) {
+    CheckMinNumel(*t, tok_proj, "mega_kda_decode", "token_input");
+  }
+  CheckMinNumel(beta_new, total_tokens * num_heads, "mega_kda_decode", "beta_new");
+  for (const auto *t : {&w_conv_q, &w_conv_k, &w_conv_v}) {
+    CheckMinNumel(*t, proj_dim * 4, "mega_kda_decode", "conv_weight");
+  }
+  CheckMinNumel(a_log, num_heads, "mega_kda_decode", "a_log");
+  CheckMinNumel(dt_bias, proj_dim, "mega_kda_decode", "dt_bias");
+  CheckMinNumel(o_norm_weight, head_dim, "mega_kda_decode", "o_norm_weight");
+  at::assert_no_overlap(h_pool, tail_qkv);
+  at::assert_no_overlap(h_pool, chunk_cache);
+  at::assert_no_overlap(tail_qkv, chunk_cache);
+  for (const auto *pool_buf : {&h_pool, &tail_qkv, &chunk_cache}) {
+    CheckNoOverlapList(*pool_buf, {&q_new, &k_new, &v_new, &fb_new, &beta_new, &g_new,
+                                   &w_conv_q, &w_conv_k, &w_conv_v, &a_log, &dt_bias, &o_norm_weight,
+                                   &slot_indices, &chunk_pos, &token_offsets});
+  }
+}
+
+GradOutputs AllocateGradOutputs(const at::Tensor &d_o_normed, int64_t num_heads, int64_t head_dim) {
+  TORCH_CHECK(d_o_normed.dim() == 2 || (d_o_normed.dim() == 3 && d_o_normed.size(0) == 1),
+              "mega_kda_grad: d_o_normed must be 2D or [1, S, H*d]");
+  TORCH_CHECK(num_heads > 0 && head_dim > 0, "mega_kda_grad: num_heads and head_dim must be positive");
+  const int64_t s_local = (d_o_normed.dim() == 3) ? d_o_normed.size(1) : d_o_normed.size(0);
+  const int64_t proj_dim = num_heads * head_dim;
+  const auto bf16_opts = d_o_normed.options().dtype(at::kBFloat16);
+  const auto fp32_opts = d_o_normed.options().dtype(at::kFloat);
+  return std::make_tuple(
+      at::empty({s_local, proj_dim}, bf16_opts), at::empty({s_local, proj_dim}, bf16_opts),
+      at::empty({s_local, proj_dim}, bf16_opts), at::empty({s_local, proj_dim}, bf16_opts),
+      at::empty({s_local, num_heads}, bf16_opts), at::empty({s_local, proj_dim}, bf16_opts),
+      at::empty({3, proj_dim, 4}, fp32_opts), at::empty({num_heads}, fp32_opts),
+      at::empty({proj_dim}, fp32_opts), at::empty({head_dim}, fp32_opts));
+}
+
+at::Tensor &MegaKdaNpu(
+    const at::Tensor &hidden_states, const at::Tensor &w_q, const at::Tensor &w_k, const at::Tensor &w_v,
+    const at::Tensor &w_fa, const at::Tensor &w_fb, const at::Tensor &w_b,
+    const at::Tensor &w_ga, const at::Tensor &w_gb,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    const at::Tensor &w_o, at::Tensor &comm_send_buf, at::Tensor &comm_recv_buf,
+    const at::Tensor &runtime_config, at::Tensor &all_event_counters,
+    at::Tensor &diagnostic_buffer, at::Tensor &bwd_cache, const at::Tensor &varlen_meta,
+    at::Tensor &out, int64_t num_heads, int64_t head_dim, int64_t chunk_size, int64_t cp_size,
+    int64_t cp_rank, int64_t head_groups, int64_t num_segs, int64_t proj_m_tile, int64_t o_proj_m_tile,
+    bool use_full_rank_gate, bool has_lower_bound, double lower_bound, double norm_eps, double scale,
+    int64_t cp_mode, bool save_for_bwd, bool has_varlen) {
+  CheckNpuArch22(w_q.device(), "mega_kda");
+  const c10::DeviceGuard device_guard(w_q.device());
+  ValidateFwdInputs(hidden_states, w_q, w_k, w_v, w_fa, w_fb, w_b, w_ga, w_gb,
+                    w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight, w_o,
+                    comm_send_buf, comm_recv_buf, runtime_config, all_event_counters,
+                    diagnostic_buffer, bwd_cache, varlen_meta, out,
+                    num_heads, head_dim, lower_bound, norm_eps, scale);
+  HYPER_EXEC_NPU_CMD_EXT(
+      aclnnHyperMegaKda, hidden_states, w_q, w_k, w_v, w_fa, w_fb, w_b, w_ga, w_gb,
+      w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight, w_o,
+      comm_send_buf, comm_recv_buf, runtime_config, all_event_counters,
+      diagnostic_buffer, bwd_cache, varlen_meta,
+      num_heads, head_dim, chunk_size, cp_size, cp_rank,
+      head_groups, num_segs, proj_m_tile, o_proj_m_tile,
+      use_full_rank_gate, has_lower_bound, lower_bound, norm_eps, scale,
+      cp_mode, save_for_bwd, has_varlen, out);
+  return out;
+}
+
+at::Tensor &MegaKdaMeta(
+    const at::Tensor & /*hidden_states*/, const at::Tensor & /*w_q*/, const at::Tensor & /*w_k*/,
+    const at::Tensor & /*w_v*/, const at::Tensor & /*w_fa*/, const at::Tensor & /*w_fb*/,
+    const at::Tensor & /*w_b*/, const at::Tensor & /*w_ga*/, const at::Tensor & /*w_gb*/,
+    const at::Tensor & /*w_conv_q*/, const at::Tensor & /*w_conv_k*/, const at::Tensor & /*w_conv_v*/,
+    const at::Tensor & /*a_log*/, const at::Tensor & /*dt_bias*/, const at::Tensor & /*o_norm_weight*/,
+    const at::Tensor & /*w_o*/, at::Tensor & /*comm_send_buf*/, at::Tensor & /*comm_recv_buf*/,
+    const at::Tensor & /*runtime_config*/, at::Tensor & /*all_event_counters*/,
+    at::Tensor & /*diagnostic_buffer*/, at::Tensor & /*bwd_cache*/, const at::Tensor & /*varlen_meta*/,
+    at::Tensor &out, int64_t /*num_heads*/, int64_t /*head_dim*/, int64_t /*chunk_size*/,
+    int64_t /*cp_size*/, int64_t /*cp_rank*/, int64_t /*head_groups*/, int64_t /*num_segs*/,
+    int64_t /*proj_m_tile*/, int64_t /*o_proj_m_tile*/, bool /*use_full_rank_gate*/,
+    bool /*has_lower_bound*/, double /*lower_bound*/, double /*norm_eps*/, double /*scale*/,
+    int64_t /*cp_mode*/, bool /*save_for_bwd*/, bool /*has_varlen*/) {
+  return out;
+}
+
+GradOutputs MegaKdaGradNpu(
+    const at::Tensor &d_o_normed, const at::Tensor &q_in, const at::Tensor &k_in, const at::Tensor &v_in,
+    const at::Tensor &g_in, const at::Tensor &beta_in, const at::Tensor &g_out,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    const at::Tensor &bwd_cache, at::Tensor &comm_send_buf, at::Tensor &comm_recv_buf,
+    at::Tensor &all_event_counters, const at::Tensor &varlen_meta,
+    int64_t num_heads, int64_t head_dim, int64_t chunk_size, int64_t cp_size, int64_t cp_rank,
+    int64_t cp_mode, bool has_lower_bound, double lower_bound, double norm_eps, double scale,
+    bool has_varlen) {
+  CheckNpuArch22(d_o_normed.device(), "mega_kda_grad");
+  const c10::DeviceGuard device_guard(d_o_normed.device());
+  ValidateGradInputs(d_o_normed, q_in, k_in, v_in, g_in, beta_in, g_out,
+                     w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+                     bwd_cache, comm_send_buf, comm_recv_buf, all_event_counters, varlen_meta,
+                     num_heads, head_dim, cp_size, lower_bound, norm_eps, scale);
+  auto outputs = AllocateGradOutputs(d_o_normed, num_heads, head_dim);
+  HYPER_EXEC_NPU_CMD_EXT(
+      aclnnHyperMegaKdaGrad, d_o_normed, q_in, k_in, v_in, g_in, beta_in, g_out,
+      w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight, bwd_cache,
+      comm_send_buf, comm_recv_buf, all_event_counters, varlen_meta,
+      num_heads, head_dim, chunk_size, cp_size, cp_rank, cp_mode,
+      has_lower_bound, lower_bound, norm_eps, scale, has_varlen,
+      std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs),
+      std::get<3>(outputs), std::get<4>(outputs), std::get<5>(outputs),
+      std::get<6>(outputs), std::get<7>(outputs), std::get<8>(outputs),
+      std::get<9>(outputs));
+  return outputs;
+}
+
+GradOutputs MegaKdaGradMeta(
+    const at::Tensor &d_o_normed, const at::Tensor & /*q_in*/, const at::Tensor & /*k_in*/,
+    const at::Tensor & /*v_in*/, const at::Tensor & /*g_in*/, const at::Tensor & /*beta_in*/,
+    const at::Tensor & /*g_out*/, const at::Tensor & /*w_conv_q*/, const at::Tensor & /*w_conv_k*/,
+    const at::Tensor & /*w_conv_v*/, const at::Tensor & /*a_log*/, const at::Tensor & /*dt_bias*/,
+    const at::Tensor & /*o_norm_weight*/, const at::Tensor & /*bwd_cache*/,
+    at::Tensor & /*comm_send_buf*/, at::Tensor & /*comm_recv_buf*/,
+    at::Tensor & /*all_event_counters*/, const at::Tensor & /*varlen_meta*/,
+    int64_t num_heads, int64_t head_dim, int64_t /*chunk_size*/, int64_t /*cp_size*/,
+    int64_t /*cp_rank*/, int64_t /*cp_mode*/, bool /*has_lower_bound*/, double /*lower_bound*/,
+    double /*norm_eps*/, double /*scale*/, bool /*has_varlen*/) {
+  return AllocateGradOutputs(d_o_normed, num_heads, head_dim);
+}
+
+at::Tensor MegaKdaDecodeNpu(
+    const at::Tensor &q_new, const at::Tensor &k_new, const at::Tensor &v_new,
+    const at::Tensor &fb_new, const at::Tensor &beta_new, const at::Tensor &g_new,
+    const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
+    const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
+    at::Tensor &h_pool, at::Tensor &tail_qkv, at::Tensor &chunk_cache,
+    const at::Tensor &slot_indices, const at::Tensor &chunk_pos, const at::Tensor &token_offsets,
+    int64_t num_heads, int64_t head_dim, bool has_lower_bound,
+    double lower_bound, double norm_eps, double scale) {
+  CheckNpuArch22(q_new.device(), "mega_kda_decode");
+  const c10::DeviceGuard device_guard(q_new.device());
+  ValidateDecodeInputs(q_new, k_new, v_new, fb_new, beta_new, g_new,
+                       w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+                       h_pool, tail_qkv, chunk_cache, slot_indices, chunk_pos, token_offsets,
+                       num_heads, head_dim, lower_bound, norm_eps, scale);
+  auto o_normed_out = at::empty_like(q_new, at::MemoryFormat::Contiguous);
+  HYPER_EXEC_NPU_CMD_EXT(
+      aclnnHyperMegaKdaDecode, q_new, k_new, v_new, fb_new, beta_new, g_new,
+      w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+      h_pool, tail_qkv, chunk_cache, slot_indices, chunk_pos, token_offsets,
+      num_heads, head_dim, has_lower_bound, lower_bound, norm_eps, scale, o_normed_out);
+  return o_normed_out;
+}
+
+at::Tensor MegaKdaDecodeMeta(
+    const at::Tensor &q_new, const at::Tensor & /*k_new*/, const at::Tensor & /*v_new*/,
+    const at::Tensor & /*fb_new*/, const at::Tensor & /*beta_new*/, const at::Tensor & /*g_new*/,
+    const at::Tensor & /*w_conv_q*/, const at::Tensor & /*w_conv_k*/, const at::Tensor & /*w_conv_v*/,
+    const at::Tensor & /*a_log*/, const at::Tensor & /*dt_bias*/, const at::Tensor & /*o_norm_weight*/,
+    at::Tensor & /*h_pool*/, at::Tensor & /*tail_qkv*/, at::Tensor & /*chunk_cache*/,
+    const at::Tensor & /*slot_indices*/, const at::Tensor & /*chunk_pos*/, const at::Tensor & /*token_offsets*/,
+    int64_t /*num_heads*/, int64_t /*head_dim*/, bool /*has_lower_bound*/,
+    double /*lower_bound*/, double /*norm_eps*/, double /*scale*/) {
+  return at::empty_like(q_new, at::MemoryFormat::Contiguous);
+}
+
+}  // namespace
+
+TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
+  m.impl("mega_kda", TORCH_FN(MegaKdaNpu));
+  m.impl("mega_kda_grad", TORCH_FN(MegaKdaGradNpu));
+  m.impl("mega_kda_decode", TORCH_FN(MegaKdaDecodeNpu));
+}
+
+TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
+  m.impl("mega_kda", TORCH_FN(MegaKdaMeta));
+  m.impl("mega_kda_grad", TORCH_FN(MegaKdaGradMeta));
+  m.impl("mega_kda_decode", TORCH_FN(MegaKdaDecodeMeta));
+}

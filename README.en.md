@@ -7,8 +7,8 @@ communication operations within a single kernel execution. The framework manages
 on the device to reduce separate kernel launches and enable finer-grained compute-communication overlap.
 
 Developers can describe execution through computation graphs or direct task assembly, or integrate
-existing components into models through PyTorch APIs. Current components include MegaMoE, MegaGate
-and MegaMHC, alongside tools for task timelines and tensor snapshots.
+existing components into models through PyTorch APIs. Current components include MegaMoE, MegaGate,
+MegaMHC and MegaKDA, alongside tools for task timelines and tensor snapshots.
 
 [Python APIs](hyper_multicore/README.md) · [Build and installation](docs/build.md) ·
 [Architecture](docs/architecture.md) · [Model integration](examples/README.md) · [Development entry](AGENTS.md)
@@ -20,6 +20,7 @@ Most detailed guides linked below are currently written in Chinese.
 - **[MegaMoE](docs/mega_moe.md)**: expert-parallel dispatch, expert computation and result combination, with forward and backward support.
 - **[MegaGate](docs/mega_gate.md)**: expert routing for text and vision tokens.
 - **[MegaMHC](docs/mega_mhc.md)**: mixing and normalization of four residual streams.
+- **[MegaKDA](docs/mega_kda.md)**: whole-layer fused Kimi Delta Attention with CP, packed varlen, and 0-ULP chunk-replay decode.
 - **[Diagnostics](docs/diagnostics.md)**: internal task timelines and tensor snapshots.
 
 ## Quick start
