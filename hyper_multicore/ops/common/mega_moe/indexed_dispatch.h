@@ -152,7 +152,7 @@ struct IndexedRows {
   AscendC::LocalTensor<uint32_t> records;
   uint32_t row_bytes;
 
-  __aicore__ inline plane::UdmaGetSpan operator()(uint32_t row, uint32_t limit) const {
+  __aicore__ inline plane::UdmaSpan operator()(uint32_t row, uint32_t limit) const {
     const uint32_t token = records.GetValue(RecordWords * row);
     uint32_t next = row + 1;
     while (next < limit && records.GetValue(RecordWords * next) == token + next - row) ++next;
@@ -167,7 +167,7 @@ struct IndexedMxRows {
   GM_ADDR input_scale;
   uint32_t scale_bytes;
 
-  __aicore__ inline plane::UdmaGetPair operator()(uint32_t row, uint32_t limit) const {
+  __aicore__ inline plane::UdmaSpanPair operator()(uint32_t row, uint32_t limit) const {
     const auto span = data(row, limit);
     const uint32_t token = data.records.GetValue(kIndexedRecordWords * row);
     return {span, {output_scale + static_cast<uint64_t>(row) * scale_bytes,
@@ -175,6 +175,108 @@ struct IndexedMxRows {
                    (span.end - row) * scale_bytes, span.end}, span.end};
   }
 };
+
+__aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::LocalTensor<uint32_t> records,
+                                                 uint32_t rows, AscendC::TPipe &pipe) {
+  using namespace AscendC;
+  TBuf<TPosition::VECCALC> probability_buffer;
+  pipe.InitBuffer(probability_buffer, kDispatchTileRows * sizeof(uint32_t));
+  auto probabilities = probability_buffer.Get<uint32_t>();
+  for (uint32_t row = 0; row < rows; ++row) {
+    probabilities.SetValue(row, records.GetValue(kIndexedRecordWords * row + 1));
+  }
+  GlobalTensor<uint32_t> output;
+  output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(destination));
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopyPad(output, probabilities, {1, rows * static_cast<uint32_t>(sizeof(uint32_t)), 0, 0, 0});
+  SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+__aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+                                      GM_ADDR descriptor, GM_ADDR events,
+                                      const __gm__ MxLaunchDescriptor *launch, uint32_t worker) {
+  using namespace AscendC;
+  using namespace MulticoreRuntime;
+  const auto route = MulticoreMoE::ResolveTransferRoute(task, descriptor);
+  const auto slice = MulticoreMoE::ResolveTransfer(task, inputs, route);
+  const bool first = task.task_index % route.fragments == 0;
+  // All fragments for this source and expert target one credit counter. The
+  // first carries the empty credits; every populated fragment still waits for its own PUTs.
+  const uint32_t empty = first && slice.valid_tiles < static_cast<uint64_t>(route.fragments)
+      ? route.fragments - slice.valid_tiles : 0;
+  if (slice.count > 0) {
+    CheckIndexedSlice(slice);
+    const bool forward = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION;
+    const bool replay = !forward && task.extra_value_0 == MX_INDEXED_INPUT_REPLAY;
+    const bool local = route.peer == plane::my_pe();
+    const bool dual_qp = UsesDualQp(task);
+    const uint32_t base = launch->buffer_count -
+        (forward ? MX_INDEXED_PUSH_OPERANDS : MX_INDEXED_BACKWARD_PUSH_OPERANDS);
+    const uint32_t row_bytes = slice.hidden * (forward ? 1 : sizeof(bfloat16_t));
+    const uint32_t scale_bytes = slice.hidden / 32;
+    const uint32_t source_slot = task.inputs[1].input_position;
+    const uint32_t output_slot = task.outputs[0].input_position;
+    const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
+    const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
+    const uint32_t count = slice.count / slice.hidden;
+    constexpr uint32_t record_bytes = kIndexedRecordWords * sizeof(uint32_t);
+    constexpr uint32_t probability_bytes = kDispatchTileRows * sizeof(uint32_t);
+    if ((source_row + count) * record_bytes > launch->buffer_bytes[base] ||
+        (target_row + count) * row_bytes > launch->buffer_bytes[output_slot] ||
+        (!local && !replay && (worker / 2 + 1) * probability_bytes > launch->buffer_bytes[base + 1]) ||
+        (forward && (target_row + count) * scale_bytes > launch->buffer_bytes[MX_FORWARD_RECEIVED_SCALE])) {
+      Trap();
+    }
+    auto scratch = inputs[base + 1] + (worker / 2) * probability_bytes;
+    const auto input = inputs[source_slot];
+    const auto input_scale = forward ? inputs[launch->buffer_count - 1] : nullptr;
+    for (uint32_t offset = 0; offset < count; offset += kDispatchTileRows) {
+      const uint32_t rows = count - offset < kDispatchTileRows ? count - offset : kDispatchTileRows;
+      const uint64_t destination_row = target_row + offset;
+      GM_ADDR remote_probs = nullptr;
+      TPipe pipe;
+      TBuf<TPosition::VECCALC> index_buffer;
+      pipe.InitBuffer(index_buffer, kDispatchTileRows * record_bytes);
+      auto records = index_buffer.Get<uint32_t>();
+      GlobalTensor<uint32_t> index;
+      index.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(inputs[base] + (source_row + offset) * record_bytes));
+      DataCopyPad(records, index, {1, rows * record_bytes, 0, 0, 0}, {false, 0, 0, 0});
+      SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+      WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+      auto data = inputs[output_slot] + destination_row * row_bytes;
+      auto scale = forward ? inputs[MX_FORWARD_RECEIVED_SCALE] + destination_row * scale_bytes : nullptr;
+      if (local) {
+        TBuf<TPosition::VECCALC> stage;
+        pipe.InitBuffer(stage, 2 * AlignedIndexedColumns<uint8_t>(LocalIndexedColumns<uint8_t>(row_bytes)));
+        auto buf = stage.Get<uint8_t>();
+        CopyLocalIndexedRows<kIndexedRecordWords>(data, input, records, rows, row_bytes, buf);
+        if (forward) CopyLocalIndexedRows<kIndexedRecordWords>(scale, input_scale, records, rows, scale_bytes, buf);
+      } else if (forward) {
+        plane::gather_udma_complete<false>(rows, row_bytes + scale_bytes, route.peer, dual_qp, pipe,
+            IndexedMxRows{{data, input, records, row_bytes}, scale, input_scale, scale_bytes});
+      } else {
+        plane::gather_udma_complete<false>(rows, row_bytes, route.peer, dual_qp, pipe,
+            IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes});
+      }
+      if (!replay) {
+        auto probs = IndexedReceivedProbabilities(task, inputs, launch, destination_row, rows);
+        WriteIndexedProbabilities(local ? probs : scratch, records, rows, pipe);
+        if (!local) remote_probs = probs;
+      }
+      pipe.Destroy();
+      if (remote_probs != nullptr) {
+        plane::put_udma<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), route.peer, 0);
+      }
+    }
+  }
+  const uint32_t credits = empty + (slice.count > 0);
+  if (credits != 0) {
+    plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
+                  credits, plane::SignalOp::Add, route.peer);
+  }
+}
 
 __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                           GM_ADDR descriptor, const __gm__ MxLaunchDescriptor *launch,

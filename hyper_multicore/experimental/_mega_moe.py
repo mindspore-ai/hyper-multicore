@@ -56,7 +56,7 @@ class MegaMoeSchedulerOptions:
             math on the rank. Window ``8`` attaches that routed dependency to the first
             tail stage.
         prioritize_routed: Allow the MXFP8 backward routing optimization.
-            Defaults to ``True`` and takes effect only with Pull dispatch,
+            Defaults to ``True`` and takes effect with Pull or indexed MXFP8 Push,
             ``permute=True`` input replay, and ``queue_ready_lookahead=8``.
             This covers input replay alone or combined with activation replay.
             Set ``False`` to disable it on eligible workloads. Activation replay
@@ -106,12 +106,12 @@ class MegaMoeTuningOptions:
             or 512 and selects 256 when omitted. Other policies require None.
         fuse_token_permute: Opt in to MXFP8 indexed Dispatch for forward X,
             backward dY and backward X when input recomputation is enabled.
-            Requires FC2 pre-weighting, Pull and device routing
+            Requires FC2 pre-weighting, Pull or indexed MXFP8 Push, and device routing
             (``HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1``).
         fuse_token_unpermute: Opt in to MXFP8 forward output restoration inside
-            the megakernel. Requires FC2 pre-weighting and Pull.
+            the megakernel. Requires FC2 pre-weighting and Pull or indexed MXFP8 Push.
         forward_dispatch_dtype: Experimental forward X transport format. "mxfp8"
-            requires Ascend950 UDMA Pull, indexed token permutation, and input replay.
+            requires Ascend950 UDMA, indexed token permutation, and input replay. Supports Pull and Push.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.

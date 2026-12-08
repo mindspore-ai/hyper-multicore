@@ -218,7 +218,8 @@ PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, 
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
-    const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers) {
+    const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers,
+    bool pull) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3, true);
   TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
               tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= g.experts &&
@@ -273,13 +274,15 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
   views.reserve(g.copies * 7 + (scratch_bytes != 0));
   for (int64_t unit = 0; unit < g.copies; ++unit) {
     const auto off = unit * (4 * g.stride + g.local), len = unit * 2 * g.stride;
-    // Pull ABI: dispatch source/target/length, combine source/target/length, groups.
-    views.push_back(offsets.narrow(0, off + 3 * g.stride, g.experts));
-    views.push_back(offsets.narrow(0, off + 2 * g.stride, g.experts));
-    views.push_back(sizes.narrow(0, len + g.stride, g.experts));
-    views.push_back(views[unit * 7 + 1]);
-    views.push_back(views[unit * 7]);
-    views.push_back(views[unit * 7 + 2]);
+    auto combine_source = offsets.narrow(0, off + 2 * g.stride, g.experts);
+    auto combine_target = offsets.narrow(0, off + 3 * g.stride, g.experts);
+    auto combine_size = sizes.narrow(0, len + g.stride, g.experts);
+    views.push_back(pull ? combine_target : offsets.narrow(0, off, g.experts));
+    views.push_back(pull ? combine_source : offsets.narrow(0, off + g.stride, g.experts));
+    views.push_back(pull ? combine_size : sizes.narrow(0, len, g.experts));
+    views.push_back(combine_source);
+    views.push_back(combine_target);
+    views.push_back(combine_size);
     views.push_back(offsets.narrow(0, off + 4 * g.stride, g.local));
   }
   if (scratch_bytes) views.push_back(scratch);
@@ -333,7 +336,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("prepare_route(Tensor payload, int rank, int ub, int hidden_size) -> (Tensor, Tensor, Tensor)");
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
          "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
-        "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0) -> Tensor[]");
+        "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True) -> Tensor[]");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "

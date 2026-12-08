@@ -9,16 +9,21 @@ constexpr uint32_t MX_LAUNCH_VERSION = 1;
 constexpr uint32_t MX_INDEXED_DISPATCH_VERSION = 9;
 constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 11;
 constexpr uint32_t MX_INDEXED_MXFP8_DISPATCH_VERSION = 12;
+constexpr uint32_t MX_INDEXED_MXFP8_PUSH_VERSION = 13;
+constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_VERSION = 14;
+constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 4;
+constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
 constexpr uint32_t MX_QUANT_X_ROW_OPERANDS = 2;
 constexpr uint32_t MX_FORWARD_SOURCE_Q = 2;
 constexpr uint32_t MX_FORWARD_RECEIVED_SCALE = 17;
 constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
-// TaskDesc.extra_value_0 on replay GETs. The standalone GET uses zero.
-constexpr uint32_t MX_INPUT_REPLAY_GET = 1;
+// TaskDesc.extra_value_0 on indexed replay transfers.
+constexpr uint32_t MX_INDEXED_INPUT_REPLAY = 1;
 constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
 constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;
 constexpr uint32_t MX_FORWARD_COMBINE_OUTPUT = 12;
+constexpr uint32_t MX_BACKWARD_COMBINE_OUTPUT = 13;
 constexpr uint32_t MX_BUFFER_LIMIT = 72;
 struct MxLaunchDescriptor {
   int64_t rank, ep, experts, hidden, local_tokens, cube_count;
@@ -26,9 +31,23 @@ struct MxLaunchDescriptor {
   uint32_t magic, version, buffer_count, wave_buffer;
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
   uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, quant_x_row_ub_bytes;
+  uint32_t quant_x_row_event;
 };
-static_assert(sizeof(MxLaunchDescriptor) == 672, "MX launch descriptor size mismatch");
+static_assert(sizeof(MxLaunchDescriptor) == 680, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+uint32_t ForwardIndexedOperands(uint32_t version) {
+  switch (version) {
+    case MX_INDEXED_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS;
+    case MX_INDEXED_MXFP8_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
+    case MX_INDEXED_MXFP8_PUSH_VERSION: return MX_INDEXED_PUSH_OPERANDS;
+    default: return 0;
+  }
+}
 #ifdef __NPU_ARCH__
 __aicore__ inline
 #else
