@@ -218,14 +218,15 @@ class MegaMoeExperts(MulticoreModule):
             precision, activation, numerics_options, tuning_options,
         )
         compute_split = resolve_compute_split(tuning, scheduler, precision)
+        indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
         for name, enabled in (("fuse_token_permute", tuning.fuse_token_permute),
                               ("fuse_token_unpermute", tuning.fuse_token_unpermute)):
             if not isinstance(enabled, bool):
                 raise TypeError(f"{name} must be a boolean")
             if enabled and not numerics.apply_probs_before_fc2:
                 raise ValueError(f"{name}=True requires FC2 pre-weighting (apply_probs_before_fc2=True)")
-            if enabled and tuning.dispatch_mode != "pull":
-                raise ValueError(f'{name}=True requires Pull dispatch (dispatch_mode="pull")')
+            if enabled and tuning.dispatch_mode != "pull" and not indexed_push:
+                raise ValueError(f"{name}=True requires Pull dispatch or indexed MXFP8 Push")
         if tuning.fuse_backward_epilogue and (precision != "mxfp8" or compute_split is not None):
             raise ValueError("Fused backward epilogue requires non-wave MXFP8")
         if compute_split is not None and shared_intermediate_size is not None:
@@ -269,7 +270,7 @@ class MegaMoeExperts(MulticoreModule):
             precision != "mxfp8" or not tuning.fuse_token_permute or not recompute.permute
             or compute_split is not None or transport == "mte"
         ):
-            raise ValueError('MXFP8 forward Dispatch requires whole-expert MXFP8, UDMA Pull, '
+            raise ValueError('MXFP8 forward Dispatch requires whole-expert MXFP8, UDMA, '
                              'fuse_token_permute=True and input recomputation')
         specification = {
             'recompute': recompute,
@@ -304,7 +305,8 @@ class MegaMoeExperts(MulticoreModule):
             "pair_peer_puts": tuning.pair_peer_puts,
             "ready_depth": scheduler.queue_ready_lookahead,
             "prioritize_routed": (
-                scheduler.prioritize_routed and precision == "mxfp8" and tuning.dispatch_mode == "pull"
+                scheduler.prioritize_routed and precision == "mxfp8"
+                and (tuning.dispatch_mode == "pull" or indexed_push)
                 and recompute.permute and scheduler.queue_ready_lookahead == 8
             ),
             "schedule_policy": scheduler.policy or "auto",
@@ -372,8 +374,8 @@ class MegaMoeExperts(MulticoreModule):
         if specification.get("device_route_capacity_factor") is not None:
             if specification["hot_replica"]:
                 raise ValueError("MegaMoE device routing does not support HotReplica placement")
-            if specification["dispatch_mode"] != "pull":
-                raise ValueError("MegaMoE device routing requires Pull dispatch")
+            if specification["dispatch_mode"] != "pull" and specification["forward_dispatch_dtype"] != "mxfp8":
+                raise ValueError("MegaMoE device routing requires Pull dispatch or indexed MXFP8 Push")
         cls._validate_topology(
             local_num_tokens=specification["local_num_tokens"],
             hidden_size=specification["hidden_size"],

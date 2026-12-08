@@ -80,7 +80,7 @@ def _workspace_allocation_specs(
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
     data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
-    if fuse_token_permute and top_k == 1:
+    if fuse_token_permute and dispatch_mode == "pull" and top_k == 1:
         # Indexed backward can keep dY and X live together. Top-K >= 2 already has room for both.
         data_rows = 2 * routed_slots
     event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
@@ -93,8 +93,12 @@ def _workspace_allocation_specs(
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
     if fuse_token_permute:
-        _, index_words = indexed_route_words(routed_slots, ep_size)
-        allocations += (("dispatch_indices", allocation_spec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
+        if dispatch_mode == "pull":
+            _, index_words = indexed_route_words(routed_slots, ep_size)
+            allocations += (("dispatch_indices", allocation_spec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
+        else:
+            allocations += (("input_replay_buffer", allocation_spec(
+                (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
     if apply_probs_before_fc2:
         # Cover every lossless destination before expert placement changes rows.
         allocations += (("probability_workspace", allocation_spec(
@@ -202,6 +206,7 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    input_replay_buffer: Any | None = None
     routed_buffer: Any | None = None
     dispatch_indices: Any | None = None
     forward_event_counters: Any | None = None
@@ -510,7 +515,7 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
-        fields = ("source_buffer", "expert_buffer", "routed_buffer", "forward_event_counters",
+        fields = ("source_buffer", "expert_buffer", "input_replay_buffer", "routed_buffer", "forward_event_counters",
                   "backward_event_counters", "probability_workspace", "dispatch_indices")
         if self.closing:
             remaining = tuple(getattr(self, field) is not None for field in fields)
@@ -551,6 +556,7 @@ class MegaMoeWorkspace:
             empty = all(tensor is None for tensor in (
                 self.source_buffer,
                 self.expert_buffer,
+                self.input_replay_buffer,
                 self.routed_buffer,
                 self.dispatch_indices,
                 self.forward_event_counters,

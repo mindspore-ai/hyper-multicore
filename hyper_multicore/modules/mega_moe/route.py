@@ -109,9 +109,9 @@ class RouteMetadata:
 
 @dataclass(frozen=True)
 class PreparedTopKRoute:
-    """Permuted payload and exact metadata for one Router decision."""
+    """Routing metadata and optional permuted payload for one Router decision."""
 
-    routed_tokens: torch.Tensor
+    routed_tokens: torch.Tensor | None
     unpermute_mapping: torch.Tensor
     tokens_per_expert: torch.Tensor
     received_counts: torch.Tensor
@@ -126,6 +126,7 @@ class PreparedTopKRoute:
     local_preparation: Any = field(default=None, repr=False, compare=False)
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
     indexed_dispatch: bool = False
+    dispatch_records: torch.Tensor | None = None
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -1240,8 +1241,9 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     Actual counts, input lengths and gradient participation are validated by the
     metadata kernel before expert execution. No exact receive count is cached.
     """
-    if prepare_workspace is None or spec.dispatch_mode != "pull":
-        raise RuntimeError("MegaMoE device routing requires automatic Pull workspace management")
+    pull = spec.dispatch_mode == "pull"
+    if prepare_workspace is None:
+        raise RuntimeError("MegaMoE device routing requires automatic workspace management")
     from hyper_multicore._device import device_ub_bytes  # pylint: disable=import-outside-toplevel
     tokens = hidden.shape[0]
     capacity = _device_route_capacity(spec, tokens)
@@ -1252,13 +1254,16 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     def prepare_source():
         prepare_workspace(plan_tokens, capacity)
         if indexed_dispatch:
+            if not pull:
+                return None, mapping
             source = workspace.source_buffer
             if not quantize_source:
                 source[:tokens].copy_(hidden)
             return source[:flat_ids.numel()], mapping
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     caller = torch.npu.current_stream(hidden.device)
-    needs_growth = workspace.source_buffer is None or workspace.routed_slots < plan_tokens * spec.top_k
+    needs_growth = (workspace.routed_slots < plan_tokens * spec.top_k
+                    or (workspace.source_buffer is None if pull else workspace.expert_capacity < capacity))
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
     single_stream = spec.ep_size > 1 and not needs_growth and not invalid_preparation
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
@@ -1293,7 +1298,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     capacity, tokens, spec.top_k)
             if indexed_dispatch:
                 index_storage = workspace.dispatch_indices
-                if needs_growth:
+                if not pull or needs_growth:
                     # Validate group geometry on Device before entering the collective Heap growth.
                     # Only the packed records and directory have to survive the rebind.
                     record_start, index_words = indexed_route_words(flat_ids.numel(), spec.ep_size)
@@ -1303,7 +1308,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     workspace.wait_for_reuse(stream=stream)
                 views = multicore_ops.bounded_indexed_route(
                     *args, flat_ids.contiguous(), probabilities.float().contiguous(),
-                    mapping, index_storage, 2 * spec.num_cube_cores)
+                    mapping, index_storage, 2 * spec.num_cube_cores, pull=pull)
                 launch_scratch = None
             elif scratch_bytes:
                 views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
@@ -1323,11 +1328,15 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             permuted = prepare_source()
             if indexed_dispatch:
                 mapping.record_stream(caller)
-        if indexed_dispatch and needs_growth:
+        if pull and indexed_dispatch and needs_growth:
             workspace.dispatch_indices[record_start:index_words].copy_(index_storage[record_start:])
             index_storage.record_stream(caller)
-        prepared = (None if prepare_execution is None else
+        prepared = (None if prepare_execution is None or not pull else
                     prepare_execution(plan_tokens, capacity, permuted[0]))
+        records = None
+        if indexed_dispatch and not pull:
+            records = index_storage[record_start:record_start + 2 * flat_ids.numel()]
+            records.record_stream(caller)
     # All metadata views share two allocations. Register each owner once.
     for buffer in (views[0], views[2], counts):
         buffer.record_stream(caller)
@@ -1344,7 +1353,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
         maximum_received_slots=capacity, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
-        indexed_dispatch=indexed_dispatch)
+        indexed_dispatch=indexed_dispatch, dispatch_records=records)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

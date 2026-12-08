@@ -59,6 +59,7 @@ struct TransferSlice {
   int32_t peer;
   plane::TransferEngine engine;
   bool pull;
+  uint64_t valid_tiles;
 };
 
 struct TransferRoute {
@@ -101,7 +102,7 @@ __aicore__ inline TransferSlice ResolveTransfer(const MulticoreRuntime::TaskDesc
   const uint64_t tile = task.task_index % route.fragments;
   const uint64_t valid_tiles = total / extent + (total % extent != 0);
   if (tile >= valid_tiles) {
-    return {0, 0, 0, 0, route.hidden, route.peer, engine, pull};
+    return {0, 0, 0, 0, route.hidden, route.peer, engine, pull, valid_tiles};
   }
   const uint64_t first = tile * extent;
   const int64_t count = total - first < extent ? total - first : extent;
@@ -115,7 +116,7 @@ __aicore__ inline TransferSlice ResolveTransfer(const MulticoreRuntime::TaskDesc
   auto destination = reinterpret_cast<__gm__ int64_t *>(inputs[destination_slot]);
   auto source = reinterpret_cast<__gm__ int64_t *>(inputs[source_slot]);
   return {first, count, source[task.inputs[2].base_ptr_offset], destination[task.inputs[0].base_ptr_offset],
-          route.hidden, route.peer, engine, pull};
+          route.hidden, route.peer, engine, pull, valid_tiles};
 }
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
