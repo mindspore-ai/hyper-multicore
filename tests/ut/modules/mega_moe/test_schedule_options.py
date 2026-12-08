@@ -125,6 +125,31 @@ def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, indexed,
         layer.close()
 
 
+@pytest.mark.parametrize('mode,forward,backward,error', [
+    ('pull', 'bf16', 'mxfp8', 'requires indexed MXFP8 forward Dispatch'),
+    ('pull', 'mxfp8', 'fp16', 'backward_dispatch_dtype'),
+    ('pull', 'mxfp8', 'mxfp8', None),
+    ('push', 'mxfp8', 'mxfp8', None),
+])
+def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backward, error):
+    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '1')
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    options = dict(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                   recompute_options=MegaMoeRecomputeOptions(permute=True),
+                   numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+                   tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, fuse_token_permute=True,
+                                                       forward_dispatch_dtype=forward, backward_dispatch_dtype=backward))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            MegaMoeExperts(**options)
+        return
+    layer = MegaMoeExperts(**options)
+    try:
+        assert layer._resource_group.specification['backward_dispatch_dtype'] == 'mxfp8'
+    finally:
+        layer.close()
+
+
 @pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])
 def test_token_wave_normalizes_compute_split(split, expected):
     layer = MegaMoeExperts(

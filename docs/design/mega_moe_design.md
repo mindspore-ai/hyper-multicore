@@ -390,9 +390,10 @@ SHMEM Python 层通过进程级引用计数管理通信 runtime 的生命周期�
 
 ### Pull 输入恢复与反向接收缓冲复用
 
-MXFP8 Pull 输入重算的接收端复用本次反向的 BF16 dY 缓冲。
+BF16 Dispatch 下，MXFP8 Pull 的输入重算接收端复用本次反向的 BF16 dY 缓冲。
 同一专家的全部 dY 双轴量化任务完成后，才允许恢复输入 GET 覆盖该专家的接收区；后续 dA 和 dW2 读取独立的量化存储。
-每个通信 owner 按 dY GET、输入恢复 GET、Combine 的顺序执行。dY GET 解锁 QuantDy，恢复 GET 为 dW1 提供输入。
+MXFP8 Dispatch 直接写入独立的 dY 行量化存储，dA 和 `RequantizeDyCol` 都由 Dispatch 解锁。后者在 UB 内反量化并列量化。
+每个通信 owner 按 dY GET、输入恢复 GET、Combine 的顺序执行。恢复 GET 为 dW1 提供输入。
 路由优先关闭时，权重梯度等待全 rank 的路由 dX 与输入恢复量化。
 路由优先生效时，Cube 先选窗口中就绪的 dA 或 dX，再从独立的候选区选择就绪的 dW1 或 dW2。
 dW1 等本专家的输入列量化和 SwiGLU 梯度列量化，dW2 等本专家的激活列量化和 dY 列量化。
@@ -400,13 +401,15 @@ dW1 等本专家的输入列量化和 SwiGLU 梯度列量化，dW2 等本专家�
 此时输入恢复量化使用 AIV0 候选区，让就绪的路由 dY 量化与 SwiGLU 梯度量化先推进。
 输入恢复量化使用独立于共享候选的 FIFO 顺序。恢复量化与共享候选同时就绪时，优先运行恢复量化。
 
-索引 Dispatch 在前向按接收行保存源 token 行号和 FP32 路由概率，每次调用独立持有。反向将 `dY` 写入 Pull
-源缓冲区的首段，启用输入重算时将 `X` 写入下一段。两个 GET 共用本地行号表，`dY` GET 同时把本地保存的
-路由概率写入 `received_p`，数据和概率到齐后才发布原有完成事件。两段源区在远端读完前保持有效，Combine
+索引 Dispatch 在前向按接收行保存源 token 行号和 FP32 路由概率，每次调用独立持有。反向将 `dY` 的 BF16 数据或行量化结果写入 Pull
+源缓冲区的首段，启用输入重算时将 `X` 写入下一段。低精 scale 在源端按路由槽位压紧后，由远端按片读取。
+两个 GET 共用本地行号表，`dY` GET 同时把本地保存的路由概率写入 `received_p`，数据、scale 和概率到齐后才发布原有完成事件。
+源区在远端读完前保持有效，Combine
 继续写入其独立的结果区。
 
 前向走外部 Permute 时，反向也按原映射重排输入，并借用最终 Combine 的 routed 缓冲作为恢复 GET 的源。
 输入重算复用保存的路由，沿用主反向 Dispatch 提供的概率。Push 输入重算使用独立恢复调用。
-激活重算使用保存的 FC1 输出。开启 `prioritize_routed` 时，dA 由 QuantDy 直接解锁。FC2 前加权的 SwiGLU 梯度还要等恢复未加权激活，以计算概率梯度。
+激活重算使用保存的 FC1 输出。使用 BF16 Dispatch 且开启 `prioritize_routed` 时，dA 由 QuantDy 直接解锁。
+FC2 前加权的 SwiGLU 梯度还要等恢复未加权激活，以计算概率梯度。
 FC2 前后概率加权继续由 `apply_probs_before_fc2` 决定；
 关闭前移时，概率到连续 FP32 的转换留在核心调用之后。Token Wave 仍遵循其现有的独立支持范围。

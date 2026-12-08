@@ -10,6 +10,8 @@ INDEXED_BACKWARD_VERSION = 11
 INDEXED_MXFP8_DISPATCH_VERSION = 12
 INDEXED_MXFP8_PUSH_VERSION = 13
 INDEXED_BACKWARD_PUSH_VERSION = 14
+INDEXED_MXFP8_BACKWARD_VERSION = 15
+INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16
 # TaskDesc.extra_value_0 on indexed replay transfers.
 INDEXED_INPUT_REPLAY = 1
 
@@ -23,8 +25,8 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('buffer_count', ctypes.c_uint32), ('wave_buffer', ctypes.c_uint32),
         ('buffer_bytes', ctypes.c_uint64 * MAX_GRAPH_BUFFERS),
         ('unpermute_event', ctypes.c_uint32), ('unpermute_top_k', ctypes.c_uint32),
-        ('unpermute_ub_bytes', ctypes.c_uint32), ('quant_x_row_ub_bytes', ctypes.c_uint32),
-        ('quant_x_row_event', ctypes.c_uint32),
+        ('unpermute_ub_bytes', ctypes.c_uint32), ('source_quant_ub_bytes', ctypes.c_uint32),
+        ('source_quant_event', ctypes.c_uint32),
     ]
 
 
@@ -33,7 +35,7 @@ def serialize_mx_launch_metadata(
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
-    quant_x_row_ub_bytes: int = 0, quant_x_row_event: int = 0, indexed_push: bool = False,
+    source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -56,12 +58,15 @@ def serialize_mx_launch_metadata(
         record.unpermute_event = unpermute_event
         record.unpermute_top_k = unpermute_top_k
         record.unpermute_ub_bytes = unpermute_ub_bytes
-    if quant_x_row_ub_bytes:
-        if not indexed_dispatch or direction != 'forward':
-            raise ValueError("MXFP8 Dispatch requires an indexed forward launch")
-        record.version = INDEXED_MXFP8_PUSH_VERSION if indexed_push else INDEXED_MXFP8_DISPATCH_VERSION
-        record.quant_x_row_event = quant_x_row_event
-        record.quant_x_row_ub_bytes = quant_x_row_ub_bytes
+    if source_quant_ub_bytes:
+        if not indexed_dispatch or direction not in ('forward', 'backward'):
+            raise ValueError("MXFP8 Dispatch requires an indexed launch")
+        if direction == 'forward':
+            record.version = INDEXED_MXFP8_PUSH_VERSION if indexed_push else INDEXED_MXFP8_DISPATCH_VERSION
+        else:
+            record.version = INDEXED_MXFP8_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_MXFP8_BACKWARD_VERSION
+        record.source_quant_event = source_quant_event
+        record.source_quant_ub_bytes = source_quant_ub_bytes
     elif indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:

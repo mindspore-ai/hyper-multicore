@@ -43,6 +43,31 @@ from tests.common.mark_utils import arg_mark
 class TestMegaMoeWorkspaceSizing(unittest.TestCase):
     """Validate SHMEM planning without allocating accelerator memory."""
 
+    def test_packed_pull_scales_follow_both_token_major_regions(self):
+        for top_k in (1, 2, 6):
+            spec = MegaMoeSpec(local_num_tokens=128, hidden_size=64, intermediate_size=128,
+                               num_experts=512, top_k=top_k, initial_capacity_factor=1.0,
+                               receive_capacity=128 * top_k, ep_size=64, ep_group=None, rank_id=0,
+                               num_cube_cores=32, precision='mxfp8', dispatch_mode='pull',
+                               fuse_token_permute=True, forward_dispatch_dtype='mxfp8')
+            allocations = dict(workspace_module._bound_workspace_allocations(spec, torch.bfloat16,
+                                                                             spec.receive_capacity))
+            source = torch.empty(allocations['source_buffer'].shape, dtype=torch.bfloat16)
+            workspace = MegaMoeWorkspace(shared=False, source_buffer=source)
+            packed = workspace.packed_dispatch_scales(spec)
+            assert packed.storage_offset() == 2 * 128 * 64 * 2
+            assert packed.numel() == 128 * top_k * 2
+            if top_k == 6:
+                assert source.shape == (spec.routed_slots, spec.hidden_size)
+
+    def test_ep1_does_not_allocate_packed_scales(self):
+        allocations = dict(_workspace_allocation_specs(
+            dispatch_mode='pull', routed_slots=128, receive_capacity=128, hidden_size=64,
+            ep_size=1, num_experts=2, dtype=torch.bfloat16, fuse_token_permute=True,
+            packed_pull_scales=True,
+        ))
+        assert allocations['source_buffer'].shape == (256, 64)
+
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
     def test_pending_backward_prevents_close_without_changing_buffers(self) -> None:

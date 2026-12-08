@@ -538,7 +538,7 @@ Top-K ≥ 2 复用已有的 `workspace token 容量 × top_k` 行。Top-1 预留
 Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPrefetch`，沿用触发该预取的 Dispatch 任务 ID。
 `Dispatch_IndexPrefetch` 的耗时包含索引 GET 和之前的准备，准备耗时可在 `prefix_duration_us` 字段中查看。
 
-### MXFP8 前向输入通信
+### MXFP8 Dispatch
 
 在已启用设备路由的 `ascend950` UDMA 环境中，可为整专家 MXFP8 执行器设置以下选项。
 低精通信要求 FC2 前加权、输入重算和 Permute 融合。通过 `dispatch_mode` 选择 Pull 或 Push。
@@ -550,19 +550,30 @@ tuning_options = MegaMoeTuningOptions(
     dispatch_mode="pull",
     fuse_token_permute=True,
     forward_dispatch_dtype="mxfp8",
+    backward_dispatch_dtype="mxfp8",
 )
 ```
 
 源 rank 对原始输入做一次行量化，Dispatch 搬运 E4M3FN 数据及每 32 个元素对应的 E8M0 scale。
-接收端 GMM1 直接消费这两份数据。Combine、反向输出梯度 `dY` 和反向输入重算仍使用 BF16 载荷，
+接收端 GMM1 直接消费这两份数据。Combine 和反向输入重算使用 BF16 载荷，
 反向输入重算随后生成权重梯度所需的列量化数据。激活重算、前向 Unpermute 和反向 epilogue 可分别配置。
+`MegaMoeTuningOptions.backward_dispatch_dtype` 默认为 `"bf16"`。设置 `"mxfp8"` 需要同时启用上述正向低精 Dispatch 和 FC2 前加权，
+支持 Push 和 Pull。Dispatch 搬运行量化的 `dY`，路由 `dA` 直接读取行表示。
+`RequantizeDyCol` 在 UB 中反量化并列量化，供路由 `dW2` 使用，因此 `dW2` 可能与 BF16 Dispatch 有数值差异。
+共享专家继续读取原始 `dY`，输入重算和 `dX` Combine 沿用 BF16 通信。
 
 使用 `dispatch_mode="push"` 时，跨 rank 的 Ready 由首个通信 AIV 发起，其余通信 AIV 并行执行
 `QuantXRow`。索引 PUT 同时等待接收区 Ready 和本 rank 的行量化完成。设备 MetaData 生成稳定排序的行号与路由概率，
-发送端直接读取这份本地记录，合并连续地址段，沿用 Dispatch 的双 QP 分流。每个分片在数据和权重写入完成后才通知接收端。
-反向复用前向保留在发送端的记录，通过 BF16 PUT 发送 `dY` 和用于输入重算的 `X`。
+发送端直接读取这份本地记录，合并连续地址段，沿用 Dispatch 的双 QP 分流。每个分片在数据、scale 和概率写入完成后才通知接收端。
+反向复用前向保留在发送端的记录，输入重算的 `X` 沿用 BF16 PUT。
 独立的 `X` 对称接收区随工作区复用，容量为实际分配的接收行数 × `hidden_size` × 2 字节，
 并和 `dY` 接收区同时存活。显式配置 SHMEM Heap 上限时须计入这段空间。
+
+低精 Dispatch 在 Push 和 Pull 下都按片批量传输远端 scale。EP1 只执行本地搬运，无需打包。
+Push 在原分片内由发送核按索引压紧 scale。
+Pull 在源端量化时按稳定路由槽位保存 scale，由接收端直接读取该分片的连续区间。
+Pull 的压紧区复用对称源缓冲区，位于两段 token-major 数据之后，
+容量为计划 token 数 × `top_k` × `hidden_size / 32` 字节。源 rank 发布 Ready 时行量化和 scale 压紧都已完成。
 
 ### 前向 Unpermute
 

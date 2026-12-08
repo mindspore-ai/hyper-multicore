@@ -1,0 +1,400 @@
+--- a/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
++++ b/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
+@@ -24,6 +24,9 @@
+ #include "../inc/kernel_utils.h"
+ #ifndef HYPER_MULTICORE_MX_LOGICAL_VECTOR
+ #include "dynamic_mx_quant_with_dual_axis_struct.h"
+ #endif
++#ifdef HMC_MX_INDEXED_BACKWARD
++#include "anti_mx_quant/arch35/anti_mx_quant_tail_axis.h"
++#endif
+ #include "dynamic_mx_quant_with_dual_axis_tilingdata.h"
+ 
+@@ -89,8 +92,16 @@
+     __aicore__ inline DynamicMxQuantWithDualAxisBase(const DynamicMxQuantWithDualAxisTilingData* tilingData,
+                                                      TPipe* pipe, int64_t logicalBlockIndex = -1)
+         : tilingData_(tilingData), pipe_(pipe), logicalBlockIndex_(logicalBlockIndex){};
+-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2);
++    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2,
++                               bool columnOnly = false);
+     __aicore__ inline void Process();
++#ifdef HMC_MX_INDEXED_BACKWARD
++    __aicore__ inline void BindRowMxInput(GM_ADDR q, GM_ADDR scale) {
++        rowMxQ_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(q));
++        rowMxScale_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(scale));
++        rowMxInput_ = true;
++    }
++#endif
+ 
+ private:
+     __aicore__ inline void InitParams();
+@@ -103,6 +114,7 @@
+     __aicore__ inline void ComputeScaleOcp(uint16_t dataLen, uint16_t blockCount, __ubuf__ xDtype* xAddr,
+                                            __ubuf__ uint8_t* mxScale1Addr, __ubuf__ uint16_t* mxScale1ReciprocalAddr,
+                                            __ubuf__ uint8_t* mxScale2Addr, __ubuf__ uint16_t* mxScale2ReciprocalAddr);
++    template <bool ColumnOnly = false>
+     __aicore__ inline void ComputeScaleCeilAlg(uint16_t dataLen, uint16_t blockCount, __ubuf__ xDtype* xAddr,
+                                                __ubuf__ uint8_t* mxScale1Addr,
+                                                __ubuf__ uint16_t* mxScale1ReciprocalAddr,
+@@ -178,6 +190,15 @@
+     TBuf<TPosition::VECCALC> mxScale2ReciprocalBuf;
+     TBuf<TPosition::VECCALC> tmpScale2Buf;
+ 
++#ifdef HMC_MX_INDEXED_BACKWARD
++    __aicore__ inline void DecodeRowMx(LocalTensor<xDtype> output, int64_t offset,
++                                     uint16_t rows, uint32_t columns);
++    GlobalTensor<uint8_t> rowMxQ_;
++    GlobalTensor<uint8_t> rowMxScale_;
++    TBuf<TPosition::VECCALC> encodedQ_, encodedScale_, packedScale_, decodedScale_;
++    bool rowMxInput_ = false;
++#endif
++
+     // gm
+     GlobalTensor<xDtype> xGm1_;
+     GlobalTensor<uint8_t> yGm1_;
+@@ -187,6 +208,7 @@
+ 
+     // base varible
+     bool writeRowOutput_ = true;
++    bool columnOnly_ = false;
+     int64_t logicalBlockIndex_ = -1;
+     int64_t blockIdx_ = 0;
+     // 当前
+@@ -344,9 +366,14 @@
+                             mxScale2ReciprocalAddr + scale2ReciprocalOffset);
+         } else if constexpr (scaleAlg == 1) {
+             // 向上取整算法 (FP8专用)
+-            ComputeScaleCeilAlg(dataLen, blockSize_, xAddr + xOffset, mxScale1Addr + scale1UbOffset,
+-                                mxScale1ReciprocalAddr + scale1ReciprocalOffset, tmpScale2Addr + scale2UbOffset,
+-                                mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            if (columnOnly_) {
++                ComputeScaleCeilAlg<true>(dataLen, blockSize_, xAddr + xOffset, nullptr, nullptr,
++                                          tmpScale2Addr + scale2UbOffset, mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            } else {
++                ComputeScaleCeilAlg(dataLen, blockSize_, xAddr + xOffset, mxScale1Addr + scale1UbOffset,
++                                    mxScale1ReciprocalAddr + scale1ReciprocalOffset, tmpScale2Addr + scale2UbOffset,
++                                    mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            }
+         } else if constexpr (scaleAlg == 2) {
+             // DynamicDtypeRange Scale算法 (FP4_E2M1专用)
+             // 运行时根据dstTypeMax_选择Default (指数域进位法) 或 Custom (FP32精度乘法法)
+@@ -382,9 +409,14 @@
+                             mxScale1Addr + scale1UbOffset, mxScale1ReciprocalAddr + scale1ReciprocalOffset,
+                             tmpScale2Addr + scale2UbOffset, mxScale2ReciprocalAddr + scale2ReciprocalOffset);
+         } else if constexpr (scaleAlg == 1) {
+-            ComputeScaleCeilAlg(dataLen, static_cast<uint16_t>(calcBlockTail), xAddr + xOffset,
+-                                mxScale1Addr + scale1UbOffset, mxScale1ReciprocalAddr + scale1ReciprocalOffset,
+-                                tmpScale2Addr + scale2UbOffset, mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            if (columnOnly_) {
++                ComputeScaleCeilAlg<true>(dataLen, static_cast<uint16_t>(calcBlockTail), xAddr + xOffset, nullptr, nullptr,
++                                          tmpScale2Addr + scale2UbOffset, mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            } else {
++                ComputeScaleCeilAlg(dataLen, static_cast<uint16_t>(calcBlockTail), xAddr + xOffset,
++                                    mxScale1Addr + scale1UbOffset, mxScale1ReciprocalAddr + scale1ReciprocalOffset,
++                                    tmpScale2Addr + scale2UbOffset, mxScale2ReciprocalAddr + scale2ReciprocalOffset);
++            }
+         } else if constexpr (scaleAlg == 2) {
+             // DynamicDtypeRange Scale算法 (FP4_E2M1专用) - 尾块处理
+             if (dstTypeMax_ == DIGIT_ZERO_FLOAT || dstTypeMax_ == DIGIT_SIX_FLOAT || dstTypeMax_ == DIGIT_SEVEN_FLOAT) {
+@@ -594,6 +626,7 @@
+ // 整体框架与ComputeScaleOcp一致：循环blockCount次处理-1轴scale，循环后处理-2轴scale
+ // 算法差异：OCP使用指数提取法，CeilAlg使用 Amax/Amax(DType) + FP32指数尾数条件舍入法
+ template <typename xDtype, typename y1Dtype, typename y2Dtype, AscendC::RoundMode roundMode, uint64_t scaleAlg>
++template <bool ColumnOnly>
+ __aicore__ inline void
+ DynamicMxQuantWithDualAxisBase<xDtype, y1Dtype, y2Dtype, roundMode, scaleAlg>::ComputeScaleCeilAlg(
+     uint16_t dataLen, uint16_t blockCount, __ubuf__ xDtype* xAddr, __ubuf__ uint8_t* mxScale1Addr,
+@@ -690,62 +723,66 @@
+             Reg::And(absMax0, (Reg::RegTensor<uint16_t>&)x0, absMask, maskAll);
+             Reg::And(absMax1, (Reg::RegTensor<uint16_t>&)x1, absMask, maskAll);
+ 
+-            // 3. -1轴: 先取偶奇max，再ReduceMaxWithDataBlock得到每32个元素的绝对值max
+-            Reg::Max(absMaxDim1, absMax0, absMax1, maskAll);
+-            Reg::ReduceDataBlock<Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
++            if constexpr (!ColumnOnly) {
++                // 3. -1轴: 先取偶奇max，再ReduceMaxWithDataBlock得到每32个元素的绝对值max
++                Reg::Max(absMaxDim1, absMax0, absMax1, maskAll);
++                Reg::ReduceDataBlock<Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
++            }
+ 
+             // 4. -2轴: 逐行累积偶数列和奇数列的绝对值max
+             Reg::Max(absMax1Dim2, absMax1Dim2, absMax0, maskAll);
+             Reg::Max(absMax2Dim2, absMax2Dim2, absMax1, maskAll);
+ 
+-            // ============================================================
+-            // 5. 计算-1轴CeilAlg Scale (FP32精度)
+-            //    ReduceMaxWithDataBlock后，8个max紧凑存储在寄存器前8个位置
+-            //    与0交织后，Cast Zero一次处理全部8个值转为FP32
+-            //    (与原始DynamicMxQuant的ComputeCeilAlg一致)
+-            // ============================================================
+-
+-            // 与0交织: [v0,0,v1,0,...,v7,0,...] → Cast Zero可一次取出全部8个有效值
+-            Reg::Interleave(absMaxDim1, zeroB16, absMaxDim1, zeroB16);
+-            Reg::Cast<float, xDtype, castTraitXdtypetoFp32Zero>((Reg::RegTensor<float>&)maxFP32_0,
+-                                                                (Reg::RegTensor<xDtype>&)absMaxDim1, maskAll);
+-            // 乘以 1/Amax(DType): max * invDtypeMax
+-            Reg::Mul((Reg::RegTensor<float>&)maxFP32_0, (Reg::RegTensor<float>&)maxFP32_0,
+-                     (Reg::RegTensor<float>&)invMax, maskFP32);
+-            // 提取FP32指数: 右移23位
+-            Reg::ShiftRights(expFP32_0, maxFP32_0, SHR_NUM_FOR_FP32, maskFP32);
+-            // 提取FP32尾数: 与尾数掩码
+-            Reg::And(manFP32_0, maxFP32_0, manMaskFP32, maskFP32);
+-            // 条件舍入: normal场景 (exp>0 && exp<254 && man>0) → exp+1
+-            Reg::Compares<uint32_t, CMPMODE::GT>(p0, expFP32_0, NUMBER_ZERO_U32, maskFP32);
+-            Reg::Compares<uint32_t, CMPMODE::LT>(p0, expFP32_0, NUMBER_TWO_FIVE_FOUR, p0);
+-            Reg::Compares<uint32_t, CMPMODE::GT>(p0, manFP32_0, NUMBER_ZERO_U32, p0);
+-            // 条件舍入: subnormal场景 (exp==0 && man>HALF) → exp+1
+-            Reg::Compares<uint32_t, CMPMODE::EQ>(p1, expFP32_0, NUMBER_ZERO_U32, maskFP32);
+-            Reg::Compares<uint32_t, CMPMODE::GT>(p1, manFP32_0, NUMBER_HALF_U32, p1);
+-            Reg::Or(p0, p0, p1, maskFP32);
+-            // 执行条件加1
+-            Reg::Adds(maxFP32_0, expFP32_0, 1, maskFP32);
+-            Reg::Select(manFP32_0, maxFP32_0, expFP32_0, p0);
+-            // Pack到uint16 (INF/NAN→0xFF, zero→0 自然通过条件舍入保持, 在BF16域1/scale中统一处理)
+-            Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(scale1B16_0, manFP32_0);
+-
+-            // 左移7位，将E8M0值定位到BF16指数域 (用于计算1/scale)
+-            Reg::ShiftLefts(scale1BF16, scale1B16_0, SHR_NUM_FOR_BF16, maskAll);
+-
+-            // --- 输出-1轴scale (uint8) ---
+-            Reg::Pack<uint8_t, uint16_t, Reg::HighLowPart::LOWEST>(mxScale1B8, scale1B16_0);
+-            Reg::StoreAlign<uint8_t>(mxScale1Addr + i * oneBlockCountB8_, mxScale1B8, maskReduceB8);
+-
+-            // --- 计算并输出-1轴 1/scale (与原始DynamicMxQuant一致: inf→nan, special→specialExp, 无零值检查) ---
+-            Reg::Compare<uint16_t, CMPMODE::NE>(infMask, scale1BF16, maxEleBF16, maskAll);
+-            Reg::Compare<uint16_t, CMPMODE::EQ>(invalidDataMask, scale1BF16, biasE8M0, maskAll);
+-            Reg::Sub(reversedShareExp1, biasE8M0, scale1BF16, maskAll);
+-            Reg::Select<uint16_t>(reversedShareExp1, reversedShareExp1, nanBF16, infMask);
+-            Reg::Select<uint16_t>(reversedShareExp1, specialExp, reversedShareExp1, invalidDataMask);
+-            Reg::StoreAlign<uint16_t>(mxScale1ReciprocalAddr + i * oneBlockCountB16_, reversedShareExp1, maskReduceB16);
+-            // 恢复zeroB16 (Interleave会修改dst1)
+-            Reg::Duplicate(zeroB16, 0);
++            if constexpr (!ColumnOnly) {
++                // ============================================================
++                // 5. 计算-1轴CeilAlg Scale (FP32精度)
++                //    ReduceMaxWithDataBlock后，8个max紧凑存储在寄存器前8个位置
++                //    与0交织后，Cast Zero一次处理全部8个值转为FP32
++                //    (与原始DynamicMxQuant的ComputeCeilAlg一致)
++                // ============================================================
++
++                // 与0交织: [v0,0,v1,0,...,v7,0,...] → Cast Zero可一次取出全部8个有效值
++                Reg::Interleave(absMaxDim1, zeroB16, absMaxDim1, zeroB16);
++                Reg::Cast<float, xDtype, castTraitXdtypetoFp32Zero>((Reg::RegTensor<float>&)maxFP32_0,
++                                                                    (Reg::RegTensor<xDtype>&)absMaxDim1, maskAll);
++                // 乘以 1/Amax(DType): max * invDtypeMax
++                Reg::Mul((Reg::RegTensor<float>&)maxFP32_0, (Reg::RegTensor<float>&)maxFP32_0,
++                         (Reg::RegTensor<float>&)invMax, maskFP32);
++                // 提取FP32指数: 右移23位
++                Reg::ShiftRights(expFP32_0, maxFP32_0, SHR_NUM_FOR_FP32, maskFP32);
++                // 提取FP32尾数: 与尾数掩码
++                Reg::And(manFP32_0, maxFP32_0, manMaskFP32, maskFP32);
++                // 条件舍入: normal场景 (exp>0 && exp<254 && man>0) → exp+1
++                Reg::Compares<uint32_t, CMPMODE::GT>(p0, expFP32_0, NUMBER_ZERO_U32, maskFP32);
++                Reg::Compares<uint32_t, CMPMODE::LT>(p0, expFP32_0, NUMBER_TWO_FIVE_FOUR, p0);
++                Reg::Compares<uint32_t, CMPMODE::GT>(p0, manFP32_0, NUMBER_ZERO_U32, p0);
++                // 条件舍入: subnormal场景 (exp==0 && man>HALF) → exp+1
++                Reg::Compares<uint32_t, CMPMODE::EQ>(p1, expFP32_0, NUMBER_ZERO_U32, maskFP32);
++                Reg::Compares<uint32_t, CMPMODE::GT>(p1, manFP32_0, NUMBER_HALF_U32, p1);
++                Reg::Or(p0, p0, p1, maskFP32);
++                // 执行条件加1
++                Reg::Adds(maxFP32_0, expFP32_0, 1, maskFP32);
++                Reg::Select(manFP32_0, maxFP32_0, expFP32_0, p0);
++                // Pack到uint16 (INF/NAN→0xFF, zero→0 自然通过条件舍入保持, 在BF16域1/scale中统一处理)
++                Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(scale1B16_0, manFP32_0);
++
++                // 左移7位，将E8M0值定位到BF16指数域 (用于计算1/scale)
++                Reg::ShiftLefts(scale1BF16, scale1B16_0, SHR_NUM_FOR_BF16, maskAll);
++
++                // --- 输出-1轴scale (uint8) ---
++                Reg::Pack<uint8_t, uint16_t, Reg::HighLowPart::LOWEST>(mxScale1B8, scale1B16_0);
++                Reg::StoreAlign<uint8_t>(mxScale1Addr + i * oneBlockCountB8_, mxScale1B8, maskReduceB8);
++
++                // --- 计算并输出-1轴 1/scale (与原始DynamicMxQuant一致: inf→nan, special→specialExp, 无零值检查) ---
++                Reg::Compare<uint16_t, CMPMODE::NE>(infMask, scale1BF16, maxEleBF16, maskAll);
++                Reg::Compare<uint16_t, CMPMODE::EQ>(invalidDataMask, scale1BF16, biasE8M0, maskAll);
++                Reg::Sub(reversedShareExp1, biasE8M0, scale1BF16, maskAll);
++                Reg::Select<uint16_t>(reversedShareExp1, reversedShareExp1, nanBF16, infMask);
++                Reg::Select<uint16_t>(reversedShareExp1, specialExp, reversedShareExp1, invalidDataMask);
++                Reg::StoreAlign<uint16_t>(mxScale1ReciprocalAddr + i * oneBlockCountB16_, reversedShareExp1, maskReduceB16);
++                // 恢复zeroB16 (Interleave会修改dst1)
++                Reg::Duplicate(zeroB16, 0);
++            }
+         }
+ 
+         // ========================================================================
+@@ -1365,7 +1402,9 @@
+                               y2Addr);
+         }
+     } else {
+-        ComputeY1ToFP8(dataLen, blockCount, xAddr, mxScale1ReciprocalAddr, y1Addr);
++        if (!columnOnly_) {
++            ComputeY1ToFP8(dataLen, blockCount, xAddr, mxScale1ReciprocalAddr, y1Addr);
++        }
+         ComputeY2ToFP8(dataLen, blockCount, xAddr, mxScale2ReciprocalAddr, y2Addr);
+         ComputeY2ToFP8(dataLen, blockCount, xAddr + vlForHalfNumber_, mxScale2ReciprocalAddr + vlForHalfNumber_,
+                        y2Addr + vlForHalfNumber_);
+@@ -1767,6 +1806,68 @@
+     Reg::Select<int32_t>((Reg::RegTensor<int32_t>&)Reg, negZero, (Reg::RegTensor<int32_t>&)Reg, zeroMask);
+ }
+ 
++
++#ifdef HMC_MX_INDEXED_BACKWARD
++template <typename xDtype, typename y1Dtype, typename y2Dtype, AscendC::RoundMode roundMode, uint64_t scaleAlg>
++__aicore__ inline void DynamicMxQuantWithDualAxisBase<xDtype, y1Dtype, y2Dtype, roundMode, scaleAlg>::DecodeRowMx(
++    LocalTensor<xDtype> output, int64_t offset, uint16_t rows, uint32_t columns)
++{
++    auto q = encodedQ_.Get<uint8_t>();
++    auto strided = encodedScale_.Get<uint8_t>();
++    auto packed = packedScale_.Get<uint8_t>();
++    auto decoded = decodedScale_.Get<float>();
++    const uint32_t stride = tilingData_->dimNeg1;
++    const uint32_t groups = columns / blockSize_;
++    // UB tiles have 256 columns and 64 rows. Tail columns are multiples of
++    // 64; use the same 256-column stride for the column-axis provider.
++    if (columns != ubRowLen_ || rows % 2 != 0) {
++        Duplicate(q.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), ubRowLen_ * ubRowCount_ / 2);
++        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
++        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
++    }
++    DataCopyPad(q, rowMxQ_[offset],
++                {rows, columns, stride - columns, static_cast<uint32_t>((ubRowLen_ - columns) / 32), 0},
++                {false, 0, 0, 0});
++    DataCopyPad(strided, rowMxScale_[offset / blockSize_],
++                {rows, groups, stride / static_cast<uint32_t>(blockSize_) - groups, 0, 0},
++                {true, 0, static_cast<uint8_t>(32 - groups), 0});
++    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
++    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
++
++    auto in = reinterpret_cast<__ubuf__ uint8_t*>(strided.GetPhyAddr());
++    auto out = reinterpret_cast<__ubuf__ uint8_t*>(packed.GetPhyAddr());
++    const uint16_t chunks = (rows + 7) / 8;
++    __VEC_SCOPE__
++    {
++        Reg::RegTensor<int8_t> index;
++        Reg::RegTensor<uint8_t> row, lane, scales, result, laneMask;
++        Reg::Arange(index, static_cast<int8_t>(0));
++        auto mask = Reg::CreateMask<uint8_t, Reg::MaskPattern::VL64>();
++        Reg::ShiftRights(row, reinterpret_cast<Reg::RegTensor<uint8_t>&>(index), static_cast<int16_t>(3), mask);
++        Reg::ShiftLefts(row, row, static_cast<int16_t>(5), mask);
++        Reg::Duplicate(laneMask, static_cast<uint8_t>(7));
++        Reg::And(lane, reinterpret_cast<Reg::RegTensor<uint8_t>&>(index), laneMask, mask);
++        Reg::Or(row, row, lane, mask);
++        for (uint16_t i = 0; i < chunks; ++i) {
++            Reg::LoadAlign(scales, in + i * 256);
++            Reg::Gather(result, scales, row);
++            Reg::StoreAlign(out + i * 64, result, mask);
++        }
++    }
++    PipeBarrier<PIPE_V>();
++    const auto overflow = GetCtrlSpr<60, 60>();
++    SetCtrlSpr<60, 60>(0);
++    AntiMxQuant::AntiMxQuantTailAxis<fp8_e4m3fn_t, bfloat16_t>::DequantizeTile(
++        reinterpret_cast<__ubuf__ uint8_t*>(q.GetPhyAddr()), out,
++        reinterpret_cast<__ubuf__ float*>(decoded.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t*>(output.GetPhyAddr()), rows * ubRowLen_);
++    PipeBarrier<PIPE_V>();
++    SetCtrlSpr<60, 60>(overflow);
++    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
++    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
++}
++#endif
++
+ template <typename xDtype, typename y1Dtype, typename y2Dtype, AscendC::RoundMode roundMode, uint64_t scaleAlg>
+ __aicore__ inline void DynamicMxQuantWithDualAxisBase<xDtype, y1Dtype, y2Dtype, roundMode, scaleAlg>::CopyIn(
+     int64_t offset, int64_t blockCount, int64_t dataLen, int64_t dimNeg1IsOdd)
+@@ -1788,6 +1888,15 @@
+         SetFlag<HardEvent::V_MTE2>(eventIDVToMTE2);
+         WaitFlag<HardEvent::V_MTE2>(eventIDVToMTE2);
+     }
++#ifdef HMC_MX_INDEXED_BACKWARD
++    if constexpr (IsSameType<xDtype, bfloat16_t>::value) {
++        if (rowMxInput_) {
++            DecodeRowMx(xLocal, offset, blockCount, dataLen);
++            inQueue.template EnQue(xLocal);
++            return;
++        }
++    }
++#endif
+     DataCopyPad(xLocal, xGm1_[offset], copyInParams, padParams);
+     inQueue.template EnQue(xLocal);
+ }
+@@ -1861,8 +1970,9 @@
+ 
+ template <typename xDtype, typename y1Dtype, typename y2Dtype, AscendC::RoundMode roundMode, uint64_t scaleAlg>
+ __aicore__ inline void DynamicMxQuantWithDualAxisBase<xDtype, y1Dtype, y2Dtype, roundMode, scaleAlg>::Init(
+-    GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2)
++    GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2, bool columnOnly)
+ {
++    columnOnly_ = columnOnly;
+ #if (__NPU_ARCH__ == 3510)
+     AscendC::SetCtrlSpr<FLOAT_OVERFLOW_MODE_CTRL, FLOAT_OVERFLOW_MODE_CTRL>(0);
+ #endif
+@@ -1893,6 +2003,16 @@
+     // -1轴 1/scale
+     tmpScale1BufferSize_ = ubRowCount_ * UBBlockSize_;
+ 
++#ifdef HMC_MX_INDEXED_BACKWARD
++    if (rowMxInput_) {
++        const uint32_t elements = ubRowLen_ * ubRowCount_;
++        const uint32_t scales = elements / blockSize_;
++        pipe_->InitBuffer(encodedQ_, elements);
++        pipe_->InitBuffer(encodedScale_, ubRowCount_ * UBBlockSize_);
++        pipe_->InitBuffer(packedScale_, ops::CeilAlign(scales, AntiMxQuant::vfLen8));
++        pipe_->InitBuffer(decodedScale_, ops::CeilAlign(scales, AntiMxQuant::vfLen8) * sizeof(float));
++    }
++#endif
+     pipe_->InitBuffer(inQueue, DB_BUFFER, inBufferSize_);
+     pipe_->InitBuffer(mxScaleQueue1, DB_BUFFER, mxScale1BufferSize_);
+     pipe_->InitBuffer(mxScaleQueue2, DB_BUFFER, mxScale2BufferSize_);
+--- a/quant/anti_mx_quant/op_kernel/arch35/anti_mx_quant_tail_axis.h
++++ b/quant/anti_mx_quant/op_kernel/arch35/anti_mx_quant_tail_axis.h
+@@ -34,6 +34,13 @@
+     __aicore__ inline AntiMxQuantTailAxis() {}
+     __aicore__ inline void Init(GM_ADDR x, GM_ADDR mxScale, GM_ADDR y, const AntiMxQuantTilingData* tilingData);
+     __aicore__ inline void Process();
++    __aicore__ static inline void DequantizeTile(__ubuf__ uint8_t* q, __ubuf__ uint8_t* scale,
++                                                 __ubuf__ float* decodedScale, __ubuf__ U* output,
++                                                 uint32_t elements)
++    {
++        ComputeScale(scale, decodedScale, elements / BLOCK_SIZE);
++        ComputeData(q, decodedScale, output, (elements + vfLen8Double - 1) / vfLen8Double);
++    }
+ 
+ private:
+     __aicore__ inline void ParseTilingData(const AntiMxQuantTilingData* tilingData);
+@@ -49,13 +56,13 @@
+     __aicore__ inline void Compute(int64_t rowBlockNum, int64_t colBlockNum);
+ 
+     // Step 1: Preprocess mxscale (FP8_E8M0 -> compute type)
+-    __aicore__ inline void ComputeScale(__ubuf__ uint8_t* scaleLocalAddr, __ubuf__ float* scaleBufAddr,
++    __aicore__ static inline void ComputeScale(__ubuf__ uint8_t* scaleLocalAddr, __ubuf__ float* scaleBufAddr,
+                                         int64_t scaleNum);
+     __aicore__ inline void ComputeScale(__ubuf__ uint8_t* scaleLocalAddr, __ubuf__ bfloat16_t* scaleBufAddr,
+                                         int64_t scaleNum);
+ 
+     // Step 2: Dequantization data compute
+-    __aicore__ inline void ComputeData(__ubuf__ uint8_t* xLocalAddr, __ubuf__ float* scaleBufAddr,
++    __aicore__ static inline void ComputeData(__ubuf__ uint8_t* xLocalAddr, __ubuf__ float* scaleBufAddr,
+                                        __ubuf__ U* yLocalAddr, uint16_t loopNum2VF);
+     __aicore__ inline void ComputeData(__ubuf__ uint8_t* xLocalAddr, __ubuf__ bfloat16_t* scaleBufAddr,
+                                        __ubuf__ U* yLocalAddr, uint16_t loopNum2VF);
+--- a/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h
++++ b/quant/dynamic_mx_quant/op_kernel/arch35/dynamic_mx_quant_tail_axis_fp8.h
+@@ -130,7 +130,7 @@
+ 
+     GetUbParams(); // 计算核内切分参数
+ 
+-    int64_t scaleBufferBlockNum = Ops::Base::CeilAlign(maxUbBlockNum_, static_cast<int64_t>(VF_LEN_16));
++    int64_t scaleBufferBlockNum = ops::CeilAlign(maxUbBlockNum_, static_cast<int64_t>(VF_LEN_16));
+     pipe_.InitBuffer(inQueue_, DB_BUFFER, maxUbBlockNum_ * blockSize_ * sizeof(T));
+     pipe_.InitBuffer(outQueue_, DB_BUFFER, maxUbBlockNum_ * blockSize_ * sizeof(uint8_t));
+     pipe_.InitBuffer(mxScaleQueue_, DB_BUFFER, scaleBufferBlockNum * sizeof(uint8_t));
+@@ -290,7 +290,7 @@
+         int64_t padRightNum = (ubFactorColNum % FLOAT_PER_UB_BLOCK == 0) ?
+                                   0 :
+                                   FLOAT_PER_UB_BLOCK - ubFactorColNum % FLOAT_PER_UB_BLOCK;
+-        int64_t colNumUbBlockAligned = Ops::Base::CeilAlign(ubFactorColNum, FLOAT_PER_UB_BLOCK);
++        int64_t colNumUbBlockAligned = ops::CeilAlign(ubFactorColNum, FLOAT_PER_UB_BLOCK);
+         int64_t dstStride = colNumUbBlockAligned % blockSizeDouble == 0 ?
+                                 0 :
+                                 (blockSizeDouble - colNumUbBlockAligned % blockSizeDouble) / FLOAT_PER_UB_BLOCK;

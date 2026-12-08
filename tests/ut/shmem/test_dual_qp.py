@@ -82,6 +82,10 @@ template<typename T> void aclshmemx_udma_qp_get_nbi(
   for (const auto& op:action.state.operations) post(op.dst,op.src,op.scratch,op.bytes,op.peer,op.qp);
   action.state.operations.clear();
 }
+template<typename T, typename Submit> void aclshmemx_udma_qp_put_nbi(
+    uint8_t* d,uint8_t* s,uint8_t* u,uint32_t n,int p,uint32_t q,int event,Submit action) {
+  aclshmemx_udma_qp_get_nbi<T>(d,s,u,n,p,q,event,action);
+}
 inline void aclshmemx_udma_qp_quiet(int peer,uint32_t qp) {
   for (auto i=pending.begin();i!=pending.end();) {
     if (i->peer==peer && i->qp==qp) { completed.push_back(*i); i=pending.erase(i); }
@@ -101,7 +105,8 @@ PROGRAM = r'''
 using namespace hyper_multicore::shmem::data_plane;
 void check(bool value) { if(!value) throw std::runtime_error("assertion failed"); }
 
-void check_gather(const std::vector<uint32_t>& spans, uint32_t expected_qp0_rows, bool dual_qp) {
+template<bool IsGet=true> void check_gather(const std::vector<uint32_t>& spans, uint32_t expected_qp0_rows,
+                                          bool dual_qp, bool packed_scale=false) {
   constexpr uint32_t row_bytes=7168*2;
   std::vector<uint32_t> tokens;
   for (uint32_t count:spans) {
@@ -113,14 +118,17 @@ void check_gather(const std::vector<uint32_t>& spans, uint32_t expected_qp0_rows
   auto span=[&](uint32_t begin,uint32_t limit) {
     auto end=begin+1;
     for (;end<limit && tokens[end]==tokens[begin]+end-begin;++end) {}
-    return UdmaGetSpan{destination.data()+begin*row_bytes,source.data()+tokens[begin]*row_bytes,
-                       (end-begin)*row_bytes,end};
+    return UdmaSpan{destination.data()+begin*row_bytes,source.data()+tokens[begin]*row_bytes,
+                    (end-begin)*row_bytes,end};
   };
+  uint8_t scale_input[512], scale_output[512];
+  const UdmaSpan scale{scale_output,scale_input,512,static_cast<uint32_t>(tokens.size())};
   AscendC::TPipe pipe;
   completed.clear();max_pending=0;
-  gather_udma_complete(tokens.size(),row_bytes,1,dual_qp,pipe,span);
-  check(pending.empty() && completed.size()==spans.size());
-  check(max_pending==static_cast<int>(spans.size()));
+  gather_udma_complete<IsGet>(tokens.size(),row_bytes,1,dual_qp,pipe,span,packed_scale?&scale:nullptr);
+  const auto expected=spans.size()+packed_scale;
+  check(pending.empty() && completed.size()==expected);
+  check(max_pending==static_cast<int>(expected));
   uint32_t cursor=0;
   for (size_t i=0;i<spans.size();++i) {
     const auto& op=completed[i];
@@ -128,6 +136,11 @@ void check_gather(const std::vector<uint32_t>& spans, uint32_t expected_qp0_rows
     check(op.src==source.data()+tokens[cursor]*row_bytes);
     check(op.qp==static_cast<uint32_t>(cursor>=expected_qp0_rows));
     cursor+=spans[i];
+  }
+  if (packed_scale) {
+    const auto& op=completed.back();
+    check(op.dst==scale_output && op.src==scale_input && op.bytes==512);
+    check(op.qp==static_cast<uint32_t>(expected_qp0_rows<tokens.size()));
   }
 }
 
@@ -177,6 +190,8 @@ int main() {
   check_gather({60,4},60,true);
   check_gather({4,60},4,true);
   check_gather(std::vector<uint32_t>(128,1),128,false);
+  check_gather(std::vector<uint32_t>(128,1),96,true,true);
+  check_gather<false>({64},64,true,true);
   std::cout<<"dual-QP batching and completion contract PASS\n";
 }
 '''

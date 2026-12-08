@@ -48,6 +48,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     old, restore = backward.config, replay.config
     overlap = spec.prioritize_routed
     push = spec.dispatch_mode == "push"
+    aliases_receive = not push and spec.backward_dispatch_dtype == "bf16"
     dispatch_port = backward.buffer_count if push else 0
     source_port = backward.buffer_count + 1 if push else 13
     ports = {0: dispatch_port, 1: 1, 2: source_port, 3: 3, 4: 4,
@@ -73,7 +74,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
         node.inputs, node.outputs = list(map(_remap, op.inputs)), list(map(_remap, op.outputs))
         node.param_positions = [operand.param_position for operand in (*node.inputs, *node.outputs)]
         graph.add_op(node)
-    if not push:
+    if aliases_receive:
         graph.add_edge('quant_dy', 'restore_input_dispatch')
     graph.add_edge('restore_input_dispatch', 'restore_input_quant')
     graph.add_edge('restore_input_quant', 'dw1')
@@ -103,6 +104,12 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     dispatch_base = (1 + spec.num_experts +
                      (7 if spec.recompute.activation else 6) * spec.local_experts + 3 +
                      2 * ATOMIC_ADD_VALUE_LEN)
+    source_quant_event = 0
+    if spec.backward_dispatch_dtype == 'mxfp8':
+        # The source join follows the replay Dispatch and per-expert column credits.
+        source_quant_event = dispatch_base + spec.num_experts + spec.local_experts
+        ready_leader = push and spec.ep_size > 1 and spec.num_cube_cores > 1
+        cfg.all_event_num_triggers[source_quant_event] = spec.num_cube_cores - int(ready_leader)
     for expert in range(spec.num_experts):
         cfg.all_event_num_triggers[dispatch_base + expert] = restore.all_event_num_triggers[expert + 1]
     dx = back_ranges['dx']
@@ -142,7 +149,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
             task.trigger_event = quant_events[task.task_index // (2 * spec.num_cube_cores)]
             task.extra_value_0 += quant_offset
         else:
-            if not push:
+            if aliases_receive:
                 # All BF16 dY readers of this local expert must finish before reuse.
                 task.dependent_event = dy_ready[(task.task_index // pieces) % spec.local_experts]
             task.trigger_event = dispatch_base + task.trigger_event - 1
@@ -206,4 +213,5 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
         candidate_tasks=candidates, candidate_depths=old.worker_candidate_depths, fifo_candidates=shared_candidates)
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
     return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + 2 * int(push),
-                   quant_descriptors=backward.quant_descriptors + replay.quant_descriptors)
+                   quant_descriptors=backward.quant_descriptors + replay.quant_descriptors,
+                   source_quant_event=source_quant_event)
