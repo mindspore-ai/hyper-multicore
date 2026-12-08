@@ -142,10 +142,10 @@ def _check_muon_update_stream_lifetime():
 
 @torch.no_grad()
 def test_mega_muon_a3_kernels():
-    """Compare the HY106 tile shapes, owned scratch and writeback with Torch."""
+    """Check A3 expert matrix shapes, input reuse and writeback against Torch."""
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     if torch.npu.get_device_name().lower() != "ascend910_9382":
-        pytest.skip("HY106 tuned shapes and vector kernels require Ascend910_9382")
+        pytest.skip("The tuned shapes and vector kernels require Ascend910_9382")
     torch.manual_seed(34)
     _check_muon_update_stream_lifetime()
     _check_muon_nesterov_grad_scale()
