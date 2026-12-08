@@ -76,6 +76,7 @@ def _workspace_allocation_specs(
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
     top_k: int = 1,
+    packed_pull_scales: bool = False,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
@@ -83,6 +84,11 @@ def _workspace_allocation_specs(
     if fuse_token_permute and dispatch_mode == "pull" and top_k == 1:
         # Indexed backward can keep dY and X live together. Top-K >= 2 already has room for both.
         data_rows = 2 * routed_slots
+    if packed_pull_scales and ep_size > 1:
+        # Keep the token-major dY/Q and X replay regions before the packed scale plane.
+        scale_rows_per_input_row = 32 * dtype.itemsize
+        packed_rows = (routed_slots + scale_rows_per_input_row - 1) // scale_rows_per_input_row
+        data_rows = max(data_rows, 2 * (routed_slots // top_k) + packed_rows)
     event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
@@ -134,6 +140,8 @@ def _spec_workspace_bytes(
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
         top_k=specification["top_k"],
+        packed_pull_scales=(specification.get("dispatch_mode") == "pull"
+                            and specification.get("forward_dispatch_dtype") == "mxfp8"),
     )
     return sum(
         spec.dtype.itemsize * math.prod(spec.shape)
@@ -156,6 +164,7 @@ def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
         top_k=spec.top_k,
+        packed_pull_scales=spec.dispatch_mode == "pull" and spec.forward_dispatch_dtype == "mxfp8",
     )
 
 
@@ -234,6 +243,13 @@ class MegaMoeWorkspace:
     lock: Any = field(default_factory=threading.Lock, repr=False)
     graphs: Any = field(default_factory=weakref.WeakSet, repr=False)
 
+    def packed_dispatch_scales(self, spec: MegaMoeSpec) -> torch.Tensor:
+        """Return the symmetric packed scale plane after the token-major source regions."""
+        base = self.source_buffer
+        byte_offset = 2 * spec.local_num_tokens * spec.hidden_size * base.element_size()
+        scale_bytes = spec.routed_slots * (spec.hidden_size // 32)
+        return base.view(torch.uint8).view(-1).narrow(0, byte_offset, scale_bytes)
+
     def _allocation_specs(self, spec, dtype, capacity):
         """Derive the symmetric allocations for this workspace layout."""
         precision = getattr(spec, "precision", "bf16")
@@ -247,6 +263,10 @@ class MegaMoeWorkspace:
             precision=precision,
             shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
             dtype=dtype,
+            fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            top_k=getattr(spec, "top_k", 1),
+            packed_pull_scales=(spec.dispatch_mode == "pull"
+                                and getattr(spec, "forward_dispatch_dtype", "bf16") == "mxfp8"),
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
         )
         return allocations

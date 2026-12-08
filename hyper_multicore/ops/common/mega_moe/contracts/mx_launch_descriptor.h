@@ -11,12 +11,16 @@ constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 11;
 constexpr uint32_t MX_INDEXED_MXFP8_DISPATCH_VERSION = 12;
 constexpr uint32_t MX_INDEXED_MXFP8_PUSH_VERSION = 13;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_VERSION = 14;
+constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 15;
+constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16;
 constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 4;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
 constexpr uint32_t MX_QUANT_X_ROW_OPERANDS = 2;
+constexpr uint32_t MX_PACKED_PULL_SCALE_OPERANDS = 2;
 constexpr uint32_t MX_FORWARD_SOURCE_Q = 2;
 constexpr uint32_t MX_FORWARD_RECEIVED_SCALE = 17;
+constexpr uint32_t MX_BACKWARD_RECEIVED_SCALE = 21;
 constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
 // TaskDesc.extra_value_0 on indexed replay transfers.
 constexpr uint32_t MX_INDEXED_INPUT_REPLAY = 1;
@@ -30,8 +34,8 @@ struct MxLaunchDescriptor {
   uint64_t runtime_bytes, event_bytes;
   uint32_t magic, version, buffer_count, wave_buffer;
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
-  uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, quant_x_row_ub_bytes;
-  uint32_t quant_x_row_event;
+  uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, source_quant_ub_bytes;
+  uint32_t source_quant_event;
 };
 static_assert(sizeof(MxLaunchDescriptor) == 680, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
@@ -45,6 +49,38 @@ uint32_t ForwardIndexedOperands(uint32_t version) {
     case MX_INDEXED_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS;
     case MX_INDEXED_MXFP8_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
     case MX_INDEXED_MXFP8_PUSH_VERSION: return MX_INDEXED_PUSH_OPERANDS;
+    default: return 0;
+  }
+}
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+bool IsQuantizedBackward(uint32_t version) {
+  return version == MX_INDEXED_MXFP8_BACKWARD_VERSION || version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
+}
+#ifdef __NPU_ARCH__
+__aicore__ inline uint32_t PackedPullScaleOperands(const __gm__ MxLaunchDescriptor *launch) {
+  return launch->ep > 1 && (launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION ||
+                                 launch->version == MX_INDEXED_MXFP8_BACKWARD_VERSION)
+      ? MX_PACKED_PULL_SCALE_OPERANDS : 0;
+}
+__aicore__ inline uint32_t PackedPullScaleSlot(const __gm__ MxLaunchDescriptor *launch) {
+  return launch->buffer_count - MX_QUANT_X_ROW_OPERANDS - 1;
+}
+#endif
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+uint32_t BackwardIndexedOperands(uint32_t version) {
+  switch (version) {
+    case MX_INDEXED_BACKWARD_VERSION: return MX_INDEXED_BACKWARD_OPERANDS;
+    case MX_INDEXED_BACKWARD_PUSH_VERSION: return 2 + MX_INDEXED_BACKWARD_PUSH_OPERANDS;
+    case MX_INDEXED_MXFP8_BACKWARD_VERSION: return MX_INDEXED_BACKWARD_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
+    case MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION: return 2 + MX_INDEXED_BACKWARD_PUSH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
     default: return 0;
   }
 }

@@ -112,6 +112,9 @@ class MegaMoeTuningOptions:
             the megakernel. Requires FC2 pre-weighting and Pull or indexed MXFP8 Push.
         forward_dispatch_dtype: Experimental forward X transport format. "mxfp8"
             requires Ascend950 UDMA, indexed token permutation, and input replay. Supports Pull and Push.
+        backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
+            "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
+            values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
@@ -133,3 +136,4 @@ class MegaMoeTuningOptions:
     fuse_token_permute: bool = False
     fuse_token_unpermute: bool = False
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
+    backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
