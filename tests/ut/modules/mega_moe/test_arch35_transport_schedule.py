@@ -24,7 +24,6 @@ from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS, validate
 from hyper_multicore.shmem._ordering import SubmissionOrder
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
-from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, PRIORITY_QUEUE_LAYOUT
 
@@ -103,20 +102,26 @@ def test_mx_graph_coverage_and_shared_protocol(ep, mode, prioritize_routed):
         assert cfg.event_capacity == forward.config.event_capacity
 
 
-@pytest.mark.parametrize('ep, rank', [(1, 0), (4, 2), (64, 32)])
-def test_mx_forward_dispatch_feeds_gmm_and_preserves_bf16_replay(ep, rank):
-    """Bind first Cube stage to this rank's Dispatch credits and keep replay column quantization."""
+@pytest.mark.parametrize('mode, ep, rank, cubes', [
+    ('pull', 1, 0, 32), ('pull', 4, 2, 32), ('pull', 64, 32, 32),
+    ('push', 1, 0, 32), ('push', 8, 4, 1), ('push', 8, 4, 32), ('push', 64, 32, 32),
+])
+def test_mx_forward_dispatch_feeds_gmm_and_preserves_bf16_replay(mode, ep, rank, cubes):
+    """Check the quantization join, rank-local Dispatch credits, and BF16 replay."""
     spec = MegaMoeSpec(local_num_tokens=512, hidden_size=512, intermediate_size=128,
-                       num_experts=4 * ep, top_k=2, initial_capacity_factor=None,
+                       num_experts=4 * ep, top_k=2, initial_capacity_factor=1.25 if mode == 'push' else None,
                        receive_capacity=2048, ep_size=ep, ep_group=None, rank_id=rank,
-                       num_cube_cores=32, dispatch_mode='pull', architecture=3510, transport_engine='udma',
+                       num_cube_cores=cubes, dispatch_mode=mode, architecture=3510, transport_engine='udma',
                        precision='mxfp8', ready_depth=8, apply_probs_before_fc2=True, fuse_token_permute=True,
                        forward_dispatch_dtype='mxfp8')
     plan = build_mxfp8_runtime(spec, forward=True)
     assert 'quant_x' not in {op.name for op in plan.graph.topological_sort()}
     cfg = plan.config
-    quant_done = cfg.completion_event - ATOMIC_ADD_VALUE_LEN - 1
-    assert cfg.all_event_num_triggers[quant_done] == spec.num_cube_cores
+    quant_done = plan.combine_event + 2
+    ready_leader = mode == 'push' and ep > 1 and cubes > 1
+    assert cfg.all_event_num_triggers[quant_done] == cubes - ready_leader
+    if ep > 1:
+        assert cfg.ready_event == quant_done + 1
     up = plan.graph.get_op('up')
     dispatch = plan.graph.get_op('dispatch')
     assert up.predecessors == [dispatch]
@@ -124,7 +129,9 @@ def test_mx_forward_dispatch_feeds_gmm_and_preserves_bf16_replay(ep, rank):
     assert first_cube.dependent_event == spec.rank_id * spec.local_experts + 1
     producers = sum(task.trigger_event == first_cube.dependent_event
                     for task in cfg.all_tasks[:dispatch.task_num])
-    assert producers > 0 and cfg.all_event_num_triggers[first_cube.dependent_event] == producers
+    # Pull waits for this rank's GET tasks. Push collects a credit from each source rank.
+    expected = producers * ep if mode == 'push' else producers
+    assert expected > 0 and cfg.all_event_num_triggers[first_cube.dependent_event] == expected
     replay = build_input_recompute_runtime(spec)
     assert replay.graph.get_op('quant_x').outputs[0].param_position == 18
     assert replay.config.event_capacity == cfg.event_capacity

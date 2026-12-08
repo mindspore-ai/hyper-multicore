@@ -127,7 +127,9 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         profile_record_floors=floors,
         profile_track=token_wave_track if host.wave_descriptor else None,
         profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch',
-                             0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow'},
+                             0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow',
+                             0x1000F: 'ReadyHandshake', 0x10010: 'WaitForDispatchReady',
+                             0x10011: 'WaitForQuantXRow'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
     )
 

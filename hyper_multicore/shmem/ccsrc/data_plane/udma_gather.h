@@ -6,7 +6,7 @@
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 namespace hyper_multicore::shmem::data_plane {
-struct UdmaGetSpan {
+struct UdmaSpan {
   static constexpr uint32_t kWqes = 1;
   GM_ADDR destination;
   GM_ADDR source;
@@ -14,34 +14,34 @@ struct UdmaGetSpan {
   uint32_t end;
 };
 
-__aicore__ inline void post_gather_span(const UdmaGetSpan &get, __ubuf__ uint8_t *scratch,
-                                       int32_t peer, uint32_t qp, aclshmemx_submit_state_t &state, bool last) {
-  if (last) {
-    aclshmemx_udma_qp_get_nbi<uint8_t>(get.destination, get.source, scratch, get.bytes,
-                                     peer, qp, 0, aclshmemx_submit_t{state});
+template <bool IsGet, typename Submit>
+__aicore__ inline void post_indexed_span(const UdmaSpan &span, __ubuf__ uint8_t *scratch,
+                                        int32_t peer, uint32_t qp, Submit submit) {
+  if constexpr (IsGet) {
+    aclshmemx_udma_qp_get_nbi<uint8_t>(span.destination, span.source, scratch, span.bytes, peer, qp, 0, submit);
   } else {
-    aclshmemx_udma_qp_get_nbi<uint8_t>(get.destination, get.source, scratch, get.bytes,
-                                     peer, qp, 0, aclshmemx_defer_t{state});
+    aclshmemx_udma_qp_put_nbi<uint8_t>(span.destination, span.source, scratch, span.bytes, peer, qp, 0, submit);
   }
 }
 
-struct UdmaGetPair {
+struct UdmaSpanPair {
   static constexpr uint32_t kWqes = 2;
-  UdmaGetSpan first;
-  UdmaGetSpan second;
+  UdmaSpan first;
+  UdmaSpan second;
   uint32_t end;
 };
 
-__aicore__ inline void post_gather_span(const UdmaGetPair &get, __ubuf__ uint8_t *scratch,
-                                       int32_t peer, uint32_t qp, aclshmemx_submit_state_t &state, bool last) {
-  post_gather_span(get.first, scratch, peer, qp, state, false);
-  post_gather_span(get.second, scratch, peer, qp, state, last);
+template <bool IsGet, typename Submit>
+__aicore__ inline void post_indexed_span(const UdmaSpanPair &spans, __ubuf__ uint8_t *scratch,
+                                        int32_t peer, uint32_t qp, Submit submit) {
+  post_indexed_span<IsGet>(spans.first, scratch, peer, qp, aclshmemx_defer_t{submit.state});
+  post_indexed_span<IsGet>(spans.second, scratch, peer, qp, submit);
 }
 
 /** Complete a gather of up to 128 ordered entries on the caller-owned QPs.
  * `span` coalesces consecutive entries. Stripe at the closest boundary between spans.
  */
-template <typename Span>
+template <bool IsGet = true, typename Span>
 __aicore__ inline void gather_udma_complete(uint32_t entries, uint32_t entry_bytes, int32_t peer, bool dual_qp,
                                           AscendC::TPipe &pipe, const Span &span) {
   constexpr uint32_t kMaxEntries = 128;
@@ -67,15 +67,17 @@ __aicore__ inline void gather_udma_complete(uint32_t entries, uint32_t entry_byt
     // Keep both stripes nonempty when there are multiple spans and a byte split.
     const bool switch_qp = qp == 0 && cut < bytes &&
         (begin >= cut || (end > cut && (get.end == entries || cut - begin <= end - cut)));
-    post_gather_span(pending, scratch, peer, qp, state, switch_qp);
     if (switch_qp) {
+      post_indexed_span<IsGet>(pending, scratch, peer, qp, aclshmemx_submit_t{state});
       qp = 1;
       scratch += first_slots * kSpanWqeBytes;
       state = aclshmemx_submit_state_t{};
+    } else {
+      post_indexed_span<IsGet>(pending, scratch, peer, qp, aclshmemx_defer_t{state});
     }
     pending = get;
   }
-  post_gather_span(pending, scratch, peer, qp, state, true);
+  post_indexed_span<IsGet>(pending, scratch, peer, qp, aclshmemx_submit_t{state});
   aclshmemx_udma_qp_quiet(peer, 0);
   if (qp != 0) aclshmemx_udma_qp_quiet(peer, qp);
 }
