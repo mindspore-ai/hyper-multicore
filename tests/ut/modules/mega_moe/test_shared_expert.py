@@ -12,15 +12,18 @@ import pytest
 import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe import invocation, workspace
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, shared_expert
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
 from hyper_multicore.scheduler.config import (
-    ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, MIN_EVENT_CAPACITY, READY_CACHE_LINE_BYTES, TaskAiCoreType, TaskType,
+    ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, EVENT_PAIR_FLAG, MIN_EVENT_CAPACITY, READY_CACHE_LINE_BYTES,
+    TaskAiCoreType, TaskType,
 )
 from hyper_multicore.scheduler.graph import OpType
 from hyper_multicore.tasks import bmm_mxfp8
@@ -182,6 +185,52 @@ def _tasks_by_stage(program):
         stages[op.name] = list(program.config.all_tasks[offset:offset + op.task_num])
         offset += op.task_num
     return stages
+
+
+
+def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tiler):
+    rows, hidden, split = 1025, 2304, 512
+    spec = MegaMoeSpec(
+        rows, hidden, 2560, 64, 6, None, 8192, 8, None, 0, 32,
+        precision='mxfp8', architecture=3510, transport_engine='udma', dispatch_mode='push',
+        schedule_policy='token_wave', compute_split=256, shared_compute_split=split,
+        shared_single_axis=True, shared_intermediate_size=hidden, shared_stage_endpoints=('down', 'dx'),
+        prioritize_routed=True, apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        fuse_backward_epilogue=True, forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8',
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True),
+    )
+    tilings = shared_expert.prepare_shared_tilings(spec, rows, 'cpu', with_backward=True)
+    forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    assert forward.config.schedule_info['shared_compute_split'] == split
+    stages = _tasks_by_stage(forward)
+    assert any(queue.get('candidate_ready_depth') == 8
+               for queue in explain_schedule(forward.config)['queues'])
+    assert len(stages['shared_quant_x_col']) == spec.num_cube_cores
+    assert all(t.extra_value_1 == MxQuantAxes.COLUMN and t.task_split_value == 1
+               for t in stages['shared_quant_x_col'])
+    for index, count in enumerate((512, 512, 1)):
+        quant = stages[f'shared_quant_x_tile_{index}'][0]
+        up = stages[f'shared_up_tile_{index}'][0]
+        assert quant.extra_value_1 == MxQuantAxes.ROW
+        assert quant.inputs[0].base_ptr_offset == index * split * hidden
+        assert quant.task_split_value == count + 1
+        assert up.dependent_event == quant.trigger_event
+        assert up.inputs[0].base_ptr_offset == index * split * hidden
+    backward = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    stages = _tasks_by_stage(backward)
+    for join_name, tile_name, consumer in (('shared_swiglu_grad_done', 'shared_swiglu_grad_quant', 'shared_dw1'),
+                                          ('shared_dx', 'shared_dx', 'backward_restore_dx')):
+        join = stages[join_name]
+        event = join[0].trigger_event
+        assert backward.config.all_event_num_triggers[event] == 3
+        assert {t.dependent_event for t in join} == {
+            stages[f'{tile_name}_tile_{index}'][0].trigger_event for index in range(3)}
+        dependency = stages[consumer][0].dependent_event
+        if consumer == 'shared_dw1':
+            assert dependency == event
+        else:
+            pair = backward.config.all_events[dependency & ~EVENT_PAIR_FLAG]
+            assert event in (pair.first_event, pair.second_event)
 
 
 def _queues_by_stage(program):
@@ -410,6 +459,31 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
             assert len(tail) == 2 and tail[0] == (entry_name, worker['worker'] // 2)
 
 
+@pytest.mark.parametrize('forward', [True, False])
+def test_token_wave_shared_tail_uses_local_routed_completion(forward, dense_tiler):
+    spec = MegaMoeSpec(128, 7168, 3072, 56, 6, 128, 0, 8, None, 0, 32,
+                       dispatch_mode='pull', precision='mxfp8', architecture=3510,
+                       shared_intermediate_size=3072)
+    whole = _shared_runtime(spec, forward, 128)
+    wave = _shared_runtime(replace(spec, schedule_policy='token_wave', compute_split=256), forward, 128)
+    validate_mega_kernel_diagnostic_contract(wave.graph, wave.config, RUNTIME_INPUT_COUNT)
+    stages = _tasks_by_stage(wave)
+    first_cube = 'shared_up' if forward else 'shared_dw2'
+    entry = 'shared_quant_x' if forward else 'shared_quant_dy'
+    quant_tasks = stages[entry]
+    event = quant_tasks[0].trigger_event
+    assert 'shared_ready' not in stages
+    assert {task.dependent_event for task in quant_tasks} == {EVENT_INVALID_ID}
+    assert {task.trigger_event for task in quant_tasks} == {event}
+    assert {task.dependent_event for task in stages[first_cube]} == {event}
+    assert wave.config.all_event_num_triggers[event] == len(quant_tasks) == spec.num_cube_cores
+    for worker, tasks, candidates, original, original_candidates in _paired_queues(wave, whole):
+        assert not candidates and not original_candidates
+        if worker['kind'] == 'aic' or worker['worker'] % 2 == 0:
+            assert tasks == [task for task in original if task[0].startswith('shared_') and task[0] != 'shared_ready']
+            assert tasks[0][0] == (first_cube if worker['kind'] == 'aic' else entry)
+
+
 @pytest.mark.parametrize('forward, endpoint, lookahead', [
     (True, 'quant_x', 8),
     (True, 'up', None),
@@ -508,8 +582,8 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     shared = _root((256, 64)), _root((64, 128))
     fresh_col_data = [torch.zeros_like(root.col_data) for root in shared]
 
-    def launch(buffers, runtime, events, plan, direction='forward', *, indexed_dispatch=False):
-        del events, plan
+    def launch(buffers, runtime, events, direction='forward', *, indexed_dispatch=False):
+        del events
         assert not indexed_dispatch
         names = runtime.host.shared_buffer_names
         assert len(buffers) == runtime.host.buffer_count

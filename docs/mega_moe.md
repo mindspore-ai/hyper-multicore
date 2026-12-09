@@ -238,7 +238,7 @@ Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，A
 
 在 Ascend950 上，可以通过 `MegaMoeTuningOptions(fuse_backward_epilogue=True)`
 将输入梯度恢复到 token 顺序，并在启用共享专家时将两路输入梯度相加。输入梯度恢复由计算 AIV 执行。
-这一选项要求关闭 Token Wave，可与选择性重算同时使用。
+整专家和 Token Wave 都可与选择性重算一起启用。Token Wave 在全部 Combine 传输和所需的共享 dX 完成后恢复输入梯度。
 
 训练框架可额外传入 `weight_grad_buffers` 回调。每次反向时，回调接收当次的权重 root，
 依次为路由专家 gate/up、down，再加启用时的共享专家 gate/up、down。回调返回
@@ -478,9 +478,10 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `udma_dual_qp` | `None`（自动） | `ascend950` 且运行时为 UDMA、QP 数至少为 2 时开启；显式 `False` 关闭，显式 `True` 要求满足上述条件。MXFP8 双 QP 从原生适配器 ABI 7 开始支持。 |
 | `pair_peer_puts` | `None`（跟随双 QP） | 对同一 FIFO owner 上就绪条件相同的两个 peer token PUT 先同时提交，再等待完成；可显式关闭，开启要求双 QP 生效。 |
 | `compute_split` | `None` | `token_wave` 中的计算 Tile 行数。省略时用 256，显式值接受 256 或 512。其他调度要求 `None`。 |
+| `shared_compute_split` | `None` | 共享专家的计算 Tile 行数。显式值为 64 的正整数倍，用于带共享专家的 `token_wave`。设置对应方向为共享全量优先时，使用受支持的 Dense 行块。 |
 | `fuse_token_permute` | `False` | 显式开启 MXFP8 前向输入和反向输出梯度的索引 Dispatch。启用输入重算时，反向输入恢复也复用同一份索引。 |
 | `fuse_token_unpermute` | `False` | 显式开启 MXFP8 前向输出在 MegaMoE kernel 内的 token 顺序还原。 |
-| `forward_dispatch_dtype` | `"bf16"` | 前向输入 Dispatch 的载荷精度。`"mxfp8"` 要求 `ascend950` 的整专家 MXFP8、UDMA、索引 Dispatch 和输入重算。支持 Pull 和 Push。 |
+| `forward_dispatch_dtype` | `"bf16"` | 前向输入 Dispatch 的载荷精度。`"mxfp8"` 要求 `ascend950` 的 MXFP8、UDMA、索引 Dispatch 和输入重算。支持 Pull 和 Push。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |
@@ -514,10 +515,11 @@ experts = MegaMoeExperts(
 
 两个融合开关默认关闭，可在 `ascend950` 的 MXFP8 UDMA 路径上独立开启。两者都要求 FC2 前加权，并使用 Pull 或 `forward_dispatch_dtype="mxfp8"` 的索引 Push。
 `fuse_token_permute=True` 还要求启动前设置 `HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1`。缺少所需配置时构造会报错。
-若实际后端或 SHMEM 引擎不支持已开启的融合，资源绑定会报错。
+若实际后端或 SHMEM 引擎不支持已开启的融合，资源绑定会报错。整专家和 `token_wave` 均可组合两个开关。
+Token Wave 沿用原通信分片。Pull 在接收端发布 Tile 就绪，索引 Push 的 MetaData 生成目标专家的行起点和 Tile 起点。
 索引记录随路由容量分配。MetaData 将逻辑分组分配给已有 AIV，较大的路由表在核内分轮排序。
 Dispatch 沿用配置的通信分片。索引 Dispatch 在 task 内按每批最多 128 条路由搬运，以满足 UDMA gather 的入口上限。
-该 task 的所有批次完成后才触发一次完成事件。实际 token 数可以小于对齐的计算计划，
+整专家在 task 的所有批次完成后触发完成事件。Token Wave 在每批数据写入完成后通知对应的 Tile。实际 token 数可以小于对齐的计算计划，
 冷启动和扩容调用同样使用索引 Dispatch。设备路由要求 EP 组内同长，实际接收量须落在预留容量内。
 元数据暂存须适配设备 UB，原生元素偏移须处于 INT32 范围。
 
@@ -556,7 +558,7 @@ Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPref
 
 ### MXFP8 Dispatch
 
-在已启用设备路由的 `ascend950` UDMA 环境中，可为整专家 MXFP8 执行器设置以下选项。
+在已启用设备路由的 `ascend950` UDMA 环境中，整专家和 Token Wave 均可配置 MXFP8 前向通信。
 低精通信要求 FC2 前加权、输入重算和 Permute 融合。通过 `dispatch_mode` 选择 Pull 或 Push。
 
 ```python
@@ -599,7 +601,8 @@ Pull 的压紧区复用对称源缓冲区，位于两段 token-major 数据之�
 `aclnnMoeTokenPermuteGrad` 选用的 `MoeInitRoutingV2Grad` 完整计算阶段，
 沿用其 tiling 选择、Top-K 累加顺序和 BF16 舍入。该阶段省去一次独立下发，且不占用任务队列。
 MegaMoE profiler 将该阶段显示为 `TokenUnpermute`，CANN profiler 将耗时计入
-`HyperMegaMoeMxfp8`。反向输入梯度的还原仍由 `fuse_backward_epilogue` 控制。
+`HyperMegaMoeMxfp8`。Token Wave 复用本 rank 的 Combine 完成事件，task 和 wave 两种粒度均可采集
+`TokenUnpermute`。反向输入梯度的还原仍由 `fuse_backward_epilogue` 控制。
 
 ### UDMA 双 QP 与成对 PUT
 
@@ -649,7 +652,7 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
 | `prioritize_shared` | `None`（默认），或从 `"forward"` / `"backward"` 到阶段名的映射 | 使用默认值或空映射。 | 启用 MXFP8 共享专家时，可按[共享专家阶段](#共享专家调度)配置各方向的优先调度终点。 |
-| `prioritize_routed` | `True`（默认）、`False` | 使用 `True`。 | [反向路由优化](#反向路由调度)在 MXFP8 Pull 或低精索引 Push 输入重算且窗口为 `8` 时生效。配置 `False` 可关闭。 |
+| `prioritize_routed` | `True`（默认）、`False` | 使用 `True`。 | [反向路由优化](#反向路由调度)用于 MXFP8 Pull 或低精索引 Push 的输入重算。整专家使用窗口 `8`，Token Wave 使用设备就绪窗口。配置 `False` 可关闭。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
 窗口按单个 worker 队列中的任务槽计数，参与执行的 AIV 核数由设备规格和任务放置决定。
@@ -681,10 +684,25 @@ tuning = MegaMoeTuningOptions(
 ```
 
 对于 Ascend 950 的路由专家 MXFP8 路径，可以显式开启正反向 Token Wave。
-该策略要求原生适配器 ABI 9、EP8、32 个 AIC、UDMA Pull、`t6`、`hidden_size=7168`、`intermediate_size=3072`，
-以及 `dispatch_split=combine_split=128`。调度的 `lowering` 用 `"auto"`，
-`queue_ready_lookahead` 用 `None`。同一 EP 组使用相同的有效策略与计算 Tile 行数。
-Token Wave 使用 FC2 后的路由概率加权，并要求关闭选择性重算。
+该策略使用当前构建的原生 MXFP8 适配器，支持 UDMA Pull 和索引 MXFP8 Push，按 EP 拓扑和设备可用 AIC 数建表。
+`hidden_size` 和 `intermediate_size` 须按 64 对齐。GMM 的 N 向基本块为 256 列，
+行块的逻辑 N 块多于物理 AIC 数时，由同一个 AIC 顺次执行多个 N 块。
+通信分片沿用 MegaMoE 的通用规则。调度的 `lowering` 用 `"auto"`，
+`queue_ready_lookahead` 用 `None`。同一 EP 组使用相同的有效策略和分片配置。
+Token Wave 支持 FC2 前后路由概率加权，以及路由专家的 `recompute_options.permute` 和
+`recompute_options.activation`。激活恢复以专家为单位，为 `dW2` 补充列量化数据。
+FC2 前加权时，Dispatch 同时传输 token 和概率。反向激活恢复等待对应专家的概率到齐，
+恢复的未加权激活供该专家的 SwiGLU 梯度使用。Combine 同步返回输入梯度和概率梯度。
+开启融合 Permute 或 `prioritize_routed=True` 时，输入重算在反向主 kernel 内执行。BF16 Pull 在 dY Tile 量化后复用接收区取回输入，
+使用复用源区时，Combine 还等待该专家的恢复 GET 完成。索引 Push 顺次发送 dY 和 X，X 使用独立接收区。
+输入列量化以专家为单位，只为 `dW1` 供数。每个 AIV1 完成自己的发送或恢复读取后进入 Combine 队列。
+该策略按单个 PUT 的 Tile 就绪情况提交，
+默认关闭 `pair_peer_puts`，显式开启会被拒绝。双 QP 仍可使用。
+
+共享专家可独立设置 `shared_compute_split=512`，并通过 `prioritize_shared={"forward": "down", "backward": "dx"}`
+启用两方向的共享 Tile 编排。该选项可与 `shared_single_axis=True` 同时开启。共享单轴训练所需的 X 列表示仍做整段量化，
+共享权重梯度沿用整段归约。若当前方向使用的 Dense 行块无法生成，或行块事件超出已分配容量，该方向使用整段共享任务。
+
 
 ```python
 tuning = MegaMoeTuningOptions(
@@ -696,11 +714,22 @@ tuning = MegaMoeTuningOptions(
 )
 ```
 
+使用索引 MXFP8 Push 时，将 `dispatch_mode` 设为 `"push"`，启用 `fuse_token_permute` 并将
+`forward_dispatch_dtype` 设为 `"mxfp8"`。前向 Dispatch 发送 MXFP8 X 和 scale。
+在 FC2 前加权时再将 `backward_dispatch_dtype` 设为 `"mxfp8"`，可发送行量化后的 dY 和 scale。
+Tile 的 dY、scale 和概率到齐后即可启动 dA。dW2 等同一专家的 dY 列重量化和激活恢复完成，
+输入重放继续发送 BF16 X。
+
 512 行计算 Tile 由最多两个 256 行 Cube M 块执行。短尾按实际行数执行，
 反向输入梯度按 Tile 回传，权重梯度仍按专家归约。稀疏采集见[诊断指南](diagnostics.md#采集配置)。
 运行时用实际路由生成 Tile。默认路由允许同一 EP 组内输入长度不同，以及连续调用间的长度变化。
 启用[设备路由](#设备路由)时，同次调用的各 rank 输入仍须等长。
-EP8 的每个远端 peer 使用独立的 AIV1 owner。Token Wave 的 Combine 按单片的 Tile 就绪条件提交。
+多个远端 peer 可以复用同一个 AIV1 owner，并在该 owner 上按 FIFO 执行。
+Token Wave 的 Combine 按单片的 Tile 就绪条件提交。
+共享专家沿用 Dense BMM。省略 `prioritize_shared` 时，首个共享 Cube 阶段等待本 Cube 的路由工作和共享量化完成。
+设置阶段终点后，AIV0 在等待路由量化时可以执行已就绪的共享候选。正向 AIC 先执行首个路由 Wave，
+之后可在等待下一批路由数据时执行就绪的共享候选。反向终点为 `dx` 且共享反向全部使用普通 Dense BMM 时，
+共享 `da` 和 `dx` 可以在路由行 Wave 未就绪时提前执行，共享 `dw2` 和 `dw1` 接在本核路由工作之后。AIV1 独立推进路由通信。
 
 在 A2、A3 上明确要求 BF16 Push 使用 compact 批处理和 8 槽 Vector 扫描：
 
@@ -733,6 +762,8 @@ MXFP8 路由反向在相应 `dX` 写回后发起 Combine。`dW2`、`dW1` 按整�
 在 `ascend950` 上，给启用 `shared_intermediate_size` 的 MXFP8 `MegaMoeExperts` 实例
 传入 `prioritize_shared`，即可分别指定前向和反向最后一个允许提前调度的共享专家阶段。
 相应方向从入口到指定阶段（含该阶段）的任务可参与提前调度。配置在构造时读取，各 EP rank 应使用一致的配置。
+
+以下窗口和 rank 级尾部汇合规则适用于整专家策略。Token Wave 使用本核的路由工作进度和共享阶段自己的就绪事件。
 
 - 省略某个方向，该方向的所有阶段使用尾部调度。省略整个字段、传入 `None` 或空映射时，两个方向
   都使用尾部调度。默认窗口及显式窗口 `0/1` 下，尾部阶段排在本核路由任务及前序共享任务之后，
@@ -780,8 +811,11 @@ tuning = MegaMoeTuningOptions(
 且两阶段同属候选队列或同属尾部调度，Cube 先计算输入梯度的 partial。全部 partial 完成后，
 Cube 的权重梯度和 AIV0 的归并可以并行。候选前缀切在这两个阶段之间，或权重梯度也命中
 Stream-K 时，这一组仍先执行权重梯度。
+在 Token Wave 中，同组的输入梯度与权重梯度都在优先范围且均使用普通 Dense BMM 时，
+共享 `da` 和 `dw2` 分别等待 dY 量化，共享 `dx` 和 `dw1` 分别等待 SwiGLU 梯度量化。
+共享 `da` 可以先为 SwiGLU 梯度量化供数，共享 `dx` 可以先为融合输出恢复供数。
 
-**窗口选择与通信时序。** 所有受支持的 `queue_ready_lookahead` 值都可以与 `prioritize_shared` 一起使用。
+整专家策略下，所有受支持的 `queue_ready_lookahead` 值都可以与 `prioritize_shared` 一起使用。
 存在共享候选时，`None`、`0` 或 `1` 只检查主队列队首，`8` 检查当前前 8 个槽。路由优先级以
 检查范围内的就绪任务为准。窄窗口下，即使后面的路由任务已经就绪，worker 也可能先选中共享候选。
 **窗口只检查队首时，建议省略 `prioritize_shared`，尤其是需要保证路由任务及时为 Combine 供数的场景。**
@@ -794,7 +828,7 @@ Stream-K 时，这一组仍先执行权重梯度。
 启动或收尾。窗口大小和候选阶段的收益取决于路由分布、共享计算耗时及通信进度。按实际负载比较整层耗时
 和末条有效远端 Combine 的完成时刻，再选择配置。
 
-各段都未就绪时，计算 worker 每隔约 10 微秒重查，可能错过更短的空档。路由持续有就绪任务时，共享候选
+整专家策略各段都未就绪时，计算 worker 每隔约 10 微秒重查，可能错过更短的空档。路由持续有就绪任务时，共享候选
 可能等到路由段结束。非空映射要求启用共享专家。方向键错误或阶段名不属于该方向时，
 构造 `MegaMoeExperts` 会报 `ValueError`。
 实际生成共享候选的配置要求 native 产物支持相应的 worker 队列布局。两类候选同时存在时使用布局 5。
@@ -830,6 +864,8 @@ Pull 输入恢复量化在 AIV0 上优先于共享候选。
 融合反向收尾直接写 FP32 权重梯度、且共享专家优先阶段到达 `dx` 时，主窗口没有就绪的路由
 `dA/dX`，Cube 可优先执行就绪的共享 `dX`，然后再选路由权重梯度。最终 token 梯度归并
 等待共享 `dX` 和 Combine 接收完成，可与路由权重梯度重叠。
+Token Wave 的 AIV0 完成本核路由量化后，可以在排空 FIX 队列期间按同样的事件条件执行融合梯度恢复。
+共享任务按原来的队列推进，退出前仍会完成本核的 FIX 排空。
 
 ## 模型接入
 
@@ -875,7 +911,7 @@ recompute = MegaMoeRecomputeOptions(
 
 | 选项 | 前向释放的保存量 | 反向恢复工作 |
 | --- | --- | --- |
-| `permute` | 专家输入的列量化数据和 scale | 由原始输入、原置换和原计数重复 Dispatch 与输入双轴量化，不重跑路由器或 FC1/FC2 |
+| `permute` | 专家输入的列量化数据和 scale | 由原始输入、原置换和原计数重放 Dispatch 及输入列量化，为 `dW1` 恢复数据 |
 | `activation` | 路由专家激活的列量化数据、scale；前置概率模式下的未加权激活 | 由保存的 FC1 输出恢复 SwiGLU、概率加权及量化；作为反向图中的任务执行 |
 | `shared_activation` | 共享专家激活的列量化数据和 scale | 由保存的共享 FC1 输出恢复 SwiGLU 和量化 |
 | `shared_full` | 共享输入的列量化数据、scale、FC1 输出及激活列量化结果 | 保存原始输入；反向使用当前权重重跑输入量化和 FC1，再在反向图中恢复激活。隐含 `shared_activation=True` |
@@ -886,7 +922,7 @@ recompute = MegaMoeRecomputeOptions(
 这些选项只用于 MXFP8；共享选项要求开启融合共享专家。整模块 checkpoint 仍由外层框架负责，
 不应为了打开选择性重算而同时重复开启相同范围的整模块重算。
 
-MXFP8 使用 native ABI 18 和量化描述版本 3，须配套构建 native payload。
+MXFP8 使用 native ABI 21 和量化描述版本 3，须配套构建 native payload。
 
 恢复 FC1 输入、路由和共享专家激活时，量化 task 只输出列轴数据与 scale，不分配或写回无消费者的行轴 HBM 缓冲。
 这保留 CANN 原有列轴数值及 UB 队列处理，尚未省去内部行轴量化计算。共享整 MLP 的 FC1 重放仍需行轴输入。

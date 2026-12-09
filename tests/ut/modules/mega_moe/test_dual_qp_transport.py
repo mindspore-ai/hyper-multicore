@@ -50,8 +50,11 @@ def _vector_queues(cfg):
 
 @pytest.mark.parametrize('forward', [True, False])
 def test_token_wave_dual_qp_preserves_fragment_ownership(forward):
-    spec = replace(_specification(ep=8, tokens=3584, split=128), intermediate_size=3072,
-                   compute_split=256, schedule_policy='token_wave')
+    paired = replace(_specification(ep=64, tokens=384, split=128), intermediate_size=3072,
+                     compute_split=256, schedule_policy='token_wave')
+    with pytest.raises(ValueError, match='does not support pair_peer_puts'):
+        build_mxfp8_runtime(paired, forward=forward)
+    spec = replace(paired, pair_peer_puts=False)
     plan = build_mxfp8_runtime(spec, forward=forward)
     cfg = plan.config
     vectors = _vector_queues(cfg)

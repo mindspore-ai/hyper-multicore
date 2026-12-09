@@ -56,8 +56,9 @@ def install_strided_worker_queues(cfg: RuntimeConfigC, *, vector_ready_depth: in
 def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: list[list[int]], *,
                           cube_ready_depth: int = 0, vector_ready_depths: list[int] | None = None,
                           candidate_tasks: Collection[int] = (), candidate_depths: Sequence[int] = (),
-                          fifo_candidates: Collection[int] = ()) -> RuntimeConfigC:
-    """Place each task in its worker's main window, candidate window, or candidate FIFO."""
+                          fifo_candidates: Collection[int] = (),
+                          template_tasks: Collection[int] = ()) -> RuntimeConfigC:
+    """Place each executable task in its worker's queues while retaining templates by ID."""
     if cfg.num_workers % 2 or len(cubes) != cfg.num_workers // 2 or len(vectors) != cfg.num_workers:
         raise ValueError("Worker queues must match the runtime's AIC/AIV resources")
     depths = [0] * len(vectors) if vector_ready_depths is None else vector_ready_depths
@@ -69,14 +70,18 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
     ctypes.memmove(ctypes.addressof(result), ctypes.addressof(cfg), ctypes.sizeof(cfg))
     result.__dict__.update(cfg.__dict__)
     records, splits, fifo_begins = [], [], []
+    remaining_templates = set(template_tasks)
     for kind, queues, indices, per_depths in (
         (0, cubes, result.cube_task_indices, [cube_ready_depth] * len(cubes)),
         (1, vectors, result.vector_task_indices, depths),
     ):
-        old = list((cfg.cube_task_indices if kind == 0 else cfg.vector_task_indices)[:cfg.task_index_num[kind]])
+        old = indices[:cfg.task_index_num[kind]]
+        excluded = remaining_templates.intersection(old)
+        remaining_templates.difference_update(excluded)
         flat = [task for queue in queues for task in queue]
-        if Counter(flat) != Counter(old) or len(flat) != len(set(flat)):
-            raise ValueError("Worker queues must cover the original work exactly once")
+        if Counter(flat) != Counter(task for task in old if task not in excluded) or len(flat) != len(set(flat)):
+            raise ValueError("Worker queues must cover each non-template task exactly once")
+        result.task_index_num[kind] = len(flat)
         begin = 0
         for queue, depth in zip(queues, per_depths):
             if not isinstance(depth, int) or isinstance(depth, bool) or not 0 <= depth <= MAX_READY_LOOKAHEAD:
@@ -99,6 +104,10 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
                 indices[position] = task
             records.append(WorkerQueueC(begin, end, depth, 1, RESCAN_WINDOW, 10))
             begin = end
+    if remaining_templates:
+        raise ValueError("Template tasks must belong to the original work")
+    if template_tasks:
+        result.template_task_ids = frozenset(template_tasks)
     if (sum(fifo - split for split, fifo in zip(splits, fifo_begins)) != len(candidate_tasks)
             or sum(record.end - fifo for record, fifo in zip(records, fifo_begins)) != len(fifo_candidates)):
         raise ValueError("Worker queues must cover every candidate task exactly once")

@@ -244,9 +244,9 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
             launch.assert_not_called()
             return
         adapter.forward(hidden, route, torch.ones(2, 1), weight, weight, True)
-    buffers, _, found_events, found_plan = launch.call_args.args
+    buffers, runtime, found_events = launch.call_args.args
     assert launch.call_args.kwargs.get('wave_scratch') is wave_scratch
-    assert found_plan is plan
+    assert runtime is plan.forward
     assert buffers[2] is workspace.source_buffer
     if early:
         assert buffers[0] is prepared.dispatch and found_events is events

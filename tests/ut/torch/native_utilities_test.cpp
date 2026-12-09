@@ -3,6 +3,7 @@
 // Execute the production RouteOffsets callback with host-only launch failures.
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -19,6 +20,7 @@ int selected_arch = 0;
 int callback_status = -1;
 int launch_calls = 0;
 int status_reads = 0;
+int forwarded_compute_rows = 0;
 }  // namespace launch_test
 
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
@@ -51,14 +53,25 @@ extern "C" void HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, ui
 }
 
 extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t) {
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, int32_t) {
   launch_test::selected_arch = 2201;
   ++launch_test::launch_calls;
   launch_test::last_status = launch_test::injected_status;
 }
 extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t) {
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, int32_t) {
   launch_test::selected_arch = 3510;
+  ++launch_test::launch_calls;
+  launch_test::last_status = launch_test::injected_status;
+}
+
+extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t compute_rows) {
+  launch_test::selected_arch = 3510;
+  launch_test::forwarded_compute_rows = compute_rows;
   ++launch_test::launch_calls;
   launch_test::last_status = launch_test::injected_status;
 }
@@ -129,17 +142,33 @@ extern "C" void HmcLaunchPermuteFromMapping_arch3510(unsigned, void*, uint8_t*, 
 
 void CheckRouteLaunch(const std::string& mode) {
   auto counts = at::zeros({2, 4}, at::TensorOptions().dtype(at::kInt));
-  if (mode == "bounded") {
-    using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t,
-                                          int64_t, int64_t, int64_t);
+  if (mode == "bounded" || mode == "indexed") {
+    using Optional = std::optional<at::Tensor>;
+    using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                          int64_t, int64_t, const Optional&, const Optional&, const Optional&,
+                                          const Optional&, int64_t, bool, int64_t);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
     auto payload = at::zeros({2, 7}, counts.options());
+    const bool indexed = mode == "indexed";
+    Optional ids, probabilities, mapping, index;
+    if (indexed) {
+      ids = at::zeros({256}, counts.options());
+      probabilities = at::zeros({256}, counts.options().dtype(at::kFloat));
+      mapping = at::zeros({256}, counts.options());
+      index = at::zeros({8 * 256 + 2 * 4}, counts.options());
+    }
     auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
-                                  0, 262144, 128, 384, 128, 2);
+                                  0, 262144, 128, 384, 128, 2, 0,
+                                  ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0);
     TORCH_CHECK(views.size() == 14 && views[6].numel() == 2 && views[13].numel() == 2,
                 "bounded route must return row and element views");
-    TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
-                views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");
+    if (indexed) {
+      TORCH_CHECK(launch_test::forwarded_compute_rows == 256 && views[0].data_ptr() != views[4].data_ptr(),
+                  "indexed Push must use Dispatch offsets and forward the Wave row split");
+    } else {
+      TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
+                  views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");
+    }
   } else if (mode == "prepare") {
     using Route = std::tuple<at::Tensor, at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::prepare_route", "").typed<Route>();

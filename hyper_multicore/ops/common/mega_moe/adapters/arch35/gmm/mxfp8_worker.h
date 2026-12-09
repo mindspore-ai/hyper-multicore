@@ -50,9 +50,10 @@ struct MxGmmMath {
   };
 };
 
+// Compile each unbatched matrix specialization once for all task queues.
 template <class LayoutA, class LayoutB, class Output>
-__aicore__ inline void ExecuteMxGmmMatrix(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
-                                        GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
+__aicore__ static __attribute__((noinline)) void ExecuteMxGmmMatrix(
+    const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w, GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
   using Math = MxGmmMath<LayoutA, LayoutB, Output>;
   AscendC::TPipe pipe;
   typename Math::MxKernel kernel;
@@ -62,24 +63,58 @@ __aicore__ inline void ExecuteMxGmmMatrix(const MxGmmDescriptor& r, GM_ADDR x, G
 }
 
 template <class LayoutB>
-class MxGmmTileBatch {
+class MxGmmWaveBatch {
   using Math = MxGmmMath<asc::te::nd_ext_layout_ptn, LayoutB, bfloat16_t>;
 
  public:
-  // A wave binds one stage and uses this object only for full M blocks.
+  __aicore__ MxGmmWaveBatch() = default;
+  MxGmmWaveBatch(const MxGmmWaveBatch &) = delete;
+  MxGmmWaveBatch &operator=(const MxGmmWaveBatch &) = delete;
+  __aicore__ inline ~MxGmmWaveBatch() { Finish(); }
+
+  // Full M waves of the same stage have the same Blaze tiling.
+  __aicore__ inline void BeginWave(uint32_t stage) {
+    if (pipeline_ == nullptr) {
+      pipeline_ = new (storage_) Pipeline;
+    } else if (stage != stage_) {
+      // A different K can move the L1 scale windows and change buffer ownership.
+      // Drain the old layout before reinitializing tiling on the same Blaze kernel.
+      AscendC::PipeBarrier<PIPE_ALL>();
+      pipeline_->started = false;
+    }
+    stage_ = stage;
+  }
+
   __aicore__ inline void Run(const MxGmmDescriptor &r, MxGmmBuffers buffers) {
     const auto params = Math::Params(r, buffers);
-    if (started_) {
-      kernel_.RunNextSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
+    if (pipeline_->started) {
+      pipeline_->kernel.RunNextSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
     } else {
-      kernel_.RunSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
-      started_ = true;
+      pipeline_->kernel.RunSingleProblem(params, r.cube_index, r.cube_count, typename Math::Mapping{0}, true);
+      pipeline_->started = true;
+    }
+  }
+
+  // Give back the Cube resources before another GMM creates its own pipeline.
+  __aicore__ inline void Finish() {
+    if (pipeline_ != nullptr) {
+      pipeline_->~Pipeline();
+      pipeline_ = nullptr;
     }
   }
 
  private:
-  typename Math::MxKernel kernel_;
-  bool started_ = false;
+  struct Pipeline {
+    __aicore__ static inline void *operator new(size_t, void *storage) { return storage; }
+
+    AscendC::TPipe pipe;
+    typename Math::MxKernel kernel;
+    bool started = false;
+  };
+
+  alignas(Pipeline) uint8_t storage_[sizeof(Pipeline)];
+  Pipeline *pipeline_ = nullptr;
+  uint32_t stage_ = 0;
 };
 
 template <class Output>
@@ -221,11 +256,11 @@ __aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* input
                                               uint32_t group_slot, uint32_t base_m, uint32_t rows,
                                               uint32_t experts, MxLayout layout) {
   if (task.inputs[2].input_position != group_slot) AscendC::Trap();
-  const auto r = LoadMxGmmTask(task, inputs, launch);
+  auto r = LoadMxGmmTask(task, inputs, launch);
   const uint32_t columns = PartitionCount(r.n, r.base_n);
   if (r.flags != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
       r.group_list_offset != 0 || r.base_m != base_m || r.k == 0 || r.k % 64 != 0 ||
-      r.cube_count != launch->cube_count || columns > r.cube_count ||
+      r.cube_count != launch->cube_count ||
       r.x_offset || r.w_offset || r.y_offset || r.x_scale_offset || r.w_scale_offset ||
       r.output_dtype != static_cast<uint32_t>(MxOutput::BF16)) AscendC::Trap();
   // Expert zero binds packed storage. Validate the full spans before deriving addresses.
@@ -236,6 +271,8 @@ __aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* input
       rows > launch->buffer_bytes[task.outputs[0].input_position] / output_row ||
       experts > launch->buffer_bytes[task.inputs[1].input_position] / weights ||
       experts > launch->buffer_bytes[r.w_scale_position] / (weights / 32)) AscendC::Trap();
+  // AICs can run several logical workers. Each Blaze call still covers one column.
+  if (columns > r.cube_count) r.cube_count = columns;
   return {r, GetMxGmmBuffers(task, r, inputs), weights, columns};
 }
 

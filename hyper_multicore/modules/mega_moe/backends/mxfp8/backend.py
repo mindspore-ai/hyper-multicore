@@ -27,13 +27,15 @@ import torch
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
 from ...resources import _MegaMoeExecutionResources
+from ...schedule import TWO_EXPERT_PIPELINE
 from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
 from .autograd import execute_mxfp8_experts
 from .graph import build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
-from .token_wave import token_wave_route_scratch_bytes, token_wave_storage_bytes, validate_token_wave_device
+from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_bytes, uses_wave_input_replay,
+                         validate_token_wave_device)
 from .input_pipeline import fuse_input_replay
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
@@ -76,7 +78,7 @@ def _device_runtime(host, device, spec):
         with torch.inference_mode(False):
             shared_group = torch.full((1,), host.shared_rows, dtype=torch.int64, device=device)
     wave = _device_bytes(host.wave_descriptor, device) if host.wave_descriptor else None
-    scratch = token_wave_storage_bytes(host.wave_descriptor, spec.local_experts, spec.num_cube_cores) \
+    scratch = token_wave_storage_bytes(host.wave_descriptor, spec.local_experts, spec.num_cube_cores, spec.ep_size) \
         if wave is not None else 0
     return _DeviceRuntime(_device_bytes(serialize_runtime_config(host.config), device),
                           _device_bytes(host.gmm_descriptors, device),
@@ -138,14 +140,15 @@ class Resources(_MegaMoeExecutionResources):
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
 
-    def prepare_bounded_local(self, hidden: torch.Tensor, tokens: int,
-                              shared_tilings: SharedMatmulTilings | None) -> tuple[int, Any]:
-        """Prepare feature-specific storage without waiting for the count exchange."""
-        if self.spec.compute_split is not None:
-            capacity = min(self.spec.ep_size * tokens * self.spec.top_k, (1 << 32) - 1)
-            return token_wave_route_scratch_bytes(self.spec, capacity), None
+    def bounded_wave_scratch_bytes(self, tokens: int) -> int:
+        """Size Wave scratch for initialization by the device metadata kernel."""
+        capacity = min(self.spec.ep_size * tokens * self.spec.top_k, (1 << 32) - 1)
+        return token_wave_route_scratch_bytes(self.spec, capacity)
+
+    def prepare_bounded_shared(self, hidden: torch.Tensor, shared_tilings: SharedMatmulTilings) -> Any:
+        """Allocate shared operands on the caller stream without reading route counts."""
         scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
-        return 0, prepare_shared_forward_buffers(
+        return prepare_shared_forward_buffers(
             hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
 
     def plan_for_capacity(
@@ -167,10 +170,13 @@ class Resources(_MegaMoeExecutionResources):
         key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
         spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
+        fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
+                              and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
+        fuse_wave_replay = uses_wave_input_replay(spec)
 
         def build(forward):
             host = build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings)
-            if not forward and spec.recompute.permute and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute):
+            if not forward and fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             return _device_runtime(host, device, spec)
 
@@ -178,9 +184,12 @@ class Resources(_MegaMoeExecutionResources):
             plan = _MXFP8Plan(spec, build(True))
         if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
             plan = replace(plan, backward=build(False))
-        if (spec.recompute.permute and spec.dispatch_mode != 'pull' and not spec.fuse_token_permute
-                and plan.input_recompute is None):
-            plan = replace(plan, input_recompute=_device_runtime(build_input_recompute_runtime(spec), device, spec))
+        if spec.recompute.permute and not (fuse_expert_replay or fuse_wave_replay) and plan.input_recompute is None:
+            # Standalone replay uses the whole-expert Dispatch and column quantization queues.
+            replay_spec = (replace(spec, schedule_policy=TWO_EXPERT_PIPELINE, compute_split=None)
+                           if spec.compute_split is not None else spec)
+            replay = _device_runtime(build_input_recompute_runtime(replay_spec), device, replay_spec)
+            plan = replace(plan, input_recompute=replay)
         self._plans[key] = plan
         self._plans.move_to_end(key)
         while len(self._plans) > 4:

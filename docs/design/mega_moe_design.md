@@ -111,7 +111,7 @@ Cube 和偶数 AIV。所有 Cube 任务发布完成事件后，偶数 AIV 使用
 共享图仅在两阶段都属于同一候选前缀或尾部，并且权重梯度无需使用 scratch 时分叉，
 其余情况顺序执行。逻辑阶段的候选配置同时应用于它的 partial 和归并。
 每个路由专家的最后一个 GEMM 发布本专家事件，供奇数 AIV 的 Combine 队列独立推进。
-前向和反向在默认窗口及窗口 `0/1` 下，尾部 Vector 任务都排在本核路由任务之后并等待共享前序。
+整专家调度的前向和反向在默认窗口及窗口 `0/1` 下，尾部 Vector 任务都排在本核路由任务之后并等待共享前序。
 每条 Cube 队列在本核路由任务后直接发布完成通知，首个尾部共享 BMM 同时等待这些通知和共享前序。
 所有阶段都是候选时，共享计算链没有路由完成汇合点。窗口 `8` 的尾部共享阶段等待本 rank 的
 路由计算汇合。默认反向等待逐专家 dX。启用 `prioritize_routed` 时，反向 Cube 汇合还需要 Cube 发布的
@@ -189,11 +189,16 @@ normal、profile 和支持 Task dump 的路径复用队列执行逻辑；采集�
 
 共享专家的 `prioritize_shared` 在构造时校验，EP 配置一致性检查使用前后向两个终点。
 MXFP8 任务图按实际阶段顺序选择从入口到终点的候选范围，供 worker 队列编排使用。
-MXFP8 逐专家反向在 Pull 输入重算且主窗口为 `8` 时默认启用路由候选。`prioritize_routed=False` 可关闭，
+MXFP8 逐专家反向在 Pull 或索引 MXFP8 Push 下启用输入重算且主窗口为 `8` 时，默认启用路由候选。`prioritize_routed=False` 可关闭，
 EP 配置一致性检查使用按执行条件解析后的有效值。
-共享候选提升沿事件依赖追溯已获准提前执行的生产者，而不只提升直接生产者。
-例如最终 token 梯度恢复依赖共享 dX 时，共享 dW1 也必须进入就绪候选窗口，避免 dX 被其
-前置 FIFO 阻塞；共享 dA 的前置 dW2 同理。事件依赖、共享优先终点和完成信用保持不变。
+整专家模式提升共享候选时，沿事件依赖追溯已获准提前执行的生产者。
+例如最终 token 梯度恢复依赖共享 dX 时，共享 dW1 也进入就绪候选窗口，以解除 dX 的前置 FIFO 等待。
+共享 dA 的前置 dW2 使用同一规则。
+Token Wave 的 Dense 共享反向允许已获准提前的 dA、dX 与同组的权重梯度依赖同一次量化。
+共享全量优先时，dA 和 dX 可以填补路由行 Wave 的等待窗口，Dense dW2 和 dW1 留在本核路由工作之后。
+显式配置 `shared_compute_split` 时，共享 Dense 的行任务使用 Tile 依赖，继续复用同一套量化和 BMM provider。
+单轴 X 列量化及共享权重梯度保留整段。共享 dW1 汇合各 Tile 的 SwiGLU 梯度量化，
+融合 dX 恢复汇合各共享 dX Tile 和路由 Combine。共享候选在有限窗口内查找已就绪任务。
 
 A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排前生效：
 
@@ -212,15 +217,31 @@ A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，�
 数学队列可以进行独立就绪选择。
 
 MXFP8 Token Wave 复用专家任务描述符作为数学模板，设备根据每次调用的专家实际行数生成 Tile。
-AIV1 执行静态通信队列。完成 GET 后按与各计算 Tile 相交的行数发布信用，PUT 等待其覆盖的 Tile 写回。
-AIC0 按就绪情况发布 Wave。AIV0 和 AIV1 通过各自的 FIX ring 观察 GMM 写回，最后一个块完成后才发布
-Tile 的后继就绪。最后一次 GET 和首阶段 GMM 的最后一次 FIX 信用分别置位。两张位图按调用的 Tile 容量分配，
-AIV0 从中读取窗口内的就绪 Tile，优先执行激活量化。每个 AIV 排空配对的 ring 后发布全局完成信用。
-反向 AIC 在 `dW1`、`dW2` 结束后才关闭
-ring，权重梯度仍进入整次 kernel 的完成条件。
+Pull 的缓存计划按 AIV1 和专家保存 Dispatch 路由，通信核按原 RATR 顺序执行有效 GET 并沿用原 task ID。
+索引 Push 保留发送任务与 QP 的归属，MetaData 生成目标专家的行起点和 Tile 起点供发送端计算信用位置。
+数据写完后，Pull 在本地发布 Tile 行数，Push 给目标 rank 对应的 Tile 发布行数。Combine PUT 等待覆盖的 Tile 写回，
+空 Combine 也发布完成信号。
+AIC0 按就绪情况发布 Wave，执行最后一批之前发布终止包。AIV0 和 AIV1 通过各自的 FIX ring 观察 GMM 写回，
+最后一个块完成后才发布 Tile 的后继就绪。AIV0 通过位图获取收到数据或写回后的就绪 Tile，优先执行激活量化。
+源端已量化的前向 Tile 直接解锁 Up。使用 Pull 时，各 AIV 排空配对的 ring 后发布读完成信用。
+反向 AIC 在 `dW1`、`dW2` 结束后才关闭 ring，权重梯度仍进入整次 kernel 的完成条件。
 
-在整个 Wave 的 M 块均完整时，Cube 复用同一 Blaze batch。只要该 Wave 含短尾，整个 Wave 都走通用 GMM。
-`explain_schedule()` 的 Token Wave 输出列出实际消费的 AIV1 队列、数学模板范围和有效计算分片。
+开启 `recompute_options.permute` 时，Token Wave 复用整专家的 Dispatch 和列量化任务。索引路径在主反向图内恢复输入。
+普通 Pull 按路由优先策略选择主反向内恢复或单独提交。恢复产出的列量化数据由 `dW1` 消费。
+开启 `recompute_options.activation` 时，AIV0 优先执行已就绪的行量化任务，再从已有的 FC1 输出恢复整专家的激活列量化。
+`dW2` 同时等待本专家的激活恢复和全部 dY 量化信用。
+
+使用共享专家尾部调度时，偶数 AIV 完成本核路由量化后接续共享入口量化，再排空 FIX ring、发布路由读完成信用，
+随后执行剩余共享任务。每个 AIC 完成本核路由工作后接续共享队列，首个共享 BMM 等待共享入口量化的数据就绪事件。
+奇数 AIV 独立推进路由 Combine。
+
+连续 Wave 的 M 块均完整时，每个 AIC 保留同一个本地 pipe 和 Blaze batch。同一阶段续用当前 tiling，
+切换行 GMM 阶段时先排空本核流水，再在同一个 batch 上重绑 tiling。遇到含短尾的 Wave、整专家权重梯度
+或路由 Wave 结束时，AIC 释放驻留资源。含短尾的整个 Wave 仍走通用 GMM。
+行 Wave 按实际 M、N 块分配到物理 AIC，每个逻辑块发出一次 FIX 完成信用。Task trace 在事件参数中保留
+逻辑 N 列块 `n_block`，复用模板的详细任务名在 `_tile_` 前附加 `_n_` 标签。
+`explain_schedule()` 的 Token Wave 输出列出静态 AIV1 队列、启用时的共享尾部队列、数学模板范围和计算分片配置。每次调用的
+有效 GET 由当前路由长度决定，可通过 Trace 查看。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
 传输任务，并按本地 rank 错开目标顺序。它调整队列索引，不改变数学计算，用于缓解多源并发写入同一 peer 造成的拥塞；当前实现见
@@ -410,9 +431,11 @@ dW1 等本专家的输入列量化和 SwiGLU 梯度列量化，dW2 等本专家�
 源区在远端读完前保持有效，Combine
 继续写入其独立的结果区。
 
+Token Wave 的索引传输在数据、scale 和概率到齐后发布接收行信用。BF16 Pull 的输入重算等待共用接收区的 QuantDy 读完。
+
 前向走外部 Permute 时，反向也按原映射重排输入，并借用最终 Combine 的 routed 缓冲作为恢复 GET 的源。
-输入重算复用保存的路由，沿用主反向 Dispatch 提供的概率。Push 输入重算使用独立恢复调用。
-激活重算使用保存的 FC1 输出。使用 BF16 Dispatch 且开启 `prioritize_routed` 时，dA 由 QuantDy 直接解锁。
-FC2 前加权的 SwiGLU 梯度还要等恢复未加权激活，以计算概率梯度。
-FC2 前后概率加权继续由 `apply_probs_before_fc2` 决定；
-关闭前移时，概率到连续 FP32 的转换留在核心调用之后。Token Wave 仍遵循其现有的独立支持范围。
+输入重算复用保存的路由，沿用主反向 Dispatch 提供的概率。普通 Push 使用独立恢复调用。索引 MXFP8 Push 在主反向内先发送 dY，
+再用独立的接收区恢复 X。Token Wave 的 Push 由发送端在一批数据、scale 和概率写完后给接收端对应 Tile 补行数，
+前向 Up 直接消费已就绪的行量化结果，BF16 Dispatch 反向 QuantDy 消费完整 Tile。
+激活重算使用保存的 FC1 输出。BF16 Dispatch 开启 `prioritize_routed` 时，dA 由 QuantDy 解锁。低精通信的 dA 可直接消费到达的行量化 dY。FC2 前加权的 SwiGLU 梯度还要等恢复未加权激活，以计算概率梯度。
+FC2 前后概率加权继续由 `apply_probs_before_fc2` 决定。关闭前移时，概率到连续 FP32 的转换留在核心调用之后。

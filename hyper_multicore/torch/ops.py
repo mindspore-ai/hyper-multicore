@@ -1084,12 +1084,12 @@ def bounded_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: 
 def bounded_indexed_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidden_size: int,
                           capacity: int, tokens: int, topk: int, ids: torch.Tensor, probabilities: torch.Tensor,
                           mapping: torch.Tensor, index_storage: torch.Tensor, workers: int, *,
-                          pull: bool = True) -> list[torch.Tensor]:
-    """Build offsets, inverse mapping and indexed Dispatch records on the routing device."""
+                          scratch_bytes: int = 0, pull: bool = True, wave_compute_rows: int = 0) -> list[torch.Tensor]:
+    """Build indexed route metadata and append zeroed Wave scratch when requested."""
     _load_native()
     return torch.ops.hyper_multicore.bounded_route(
-        payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, 0,
-        ids, probabilities, mapping, index_storage, workers, pull)
+        payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, scratch_bytes,
+        ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows)
 
 
 def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...], ...],

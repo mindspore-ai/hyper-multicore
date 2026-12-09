@@ -80,6 +80,7 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
             ${route_sort_options}
         DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_validation.h" VERBATIM)
     set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)

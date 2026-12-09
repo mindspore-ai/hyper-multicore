@@ -58,8 +58,14 @@ TASK_TYPE_DESC_BASE = 0x20000
 GRAPH_STAGE_DESC_BASE = 0x30000
 WAVE_SUBMIT_DESC = 0x10020
 WAVE_FIX_DESC = 0x10021
-WAVE_COMPLETE_DESC = 0x10022
+EXPERT_COMPLETE_DESC = 0x10022
 TILE_BLOCK_DESC = 0x10023
+EXPERT_TASK_COMPLETE_DESC = 0x10024
+TILE_QUANT_DESC = 0x10025
+TILE_READY_WAIT_DESC = 0x10026
+TILE_TRIGGER_DESC = 0x10027
+TILE_FIX_TRIGGER_DESC = 0x10028
+TILE_COLUMN_BLOCK_DESC = 0x10029
 # GetSystemCycle uses the fixed system counter, not the variable AI Core clock.
 _SYSTEM_COUNTER_FREQUENCY_MHZ = {
     "ascend910b": 50.0,
@@ -169,8 +175,8 @@ class _CycleTraceConfig:
     soc_name: str
     task_stage_names: Mapping[int, str] | None = None
     wave_capture: bool = False
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None
     cube_slot_count: int = CUBE_SLOT_COUNT
+    resolve_task_descriptor: Callable[[int], TaskDescC] | None = None
 
 
 def _get_soc_name(device_id: int | None) -> str:
@@ -411,7 +417,6 @@ class _PreparedProfileRuntime:
         )
         self._layout = _configure_profile_layout(profile_runtime_config, self._metadata)
         self._wave_capture = granularity == "wave"
-        self._profile_track = runtime.spec.profile_track if self._wave_capture else None
         self._separate_spans = runtime.spec.profile_separate_spans
         floors = runtime.spec.profile_record_floors or {}
         if granularity in floors:
@@ -486,6 +491,9 @@ class _PreparedProfileRuntime:
         """Return the concrete kernel's task-owner label."""
         return self._metadata.owner_label
 
+    def _resolve_task_descriptor(self, task_id: int) -> TaskDescC:
+        return self._host_config.all_tasks[task_id]
+
     def parse(self, buffer: Any, *, detailed_task_names: bool) -> dict[str, Any]:
         """Decode one completed invocation buffer.
 
@@ -508,8 +516,8 @@ class _PreparedProfileRuntime:
                 soc_name=soc_name,
                 task_stage_names=self._metadata.task_stage_names,
                 wave_capture=self._wave_capture,
-                profile_track=self._profile_track,
                 cube_slot_count=self._layout.cube_slot_count,
+                resolve_task_descriptor=self._resolve_task_descriptor,
             ),
             aic_record_capacity=self._layout.aic_record_capacity,
             aiv_record_capacity=self._layout.aiv_record_capacity,
@@ -616,8 +624,12 @@ def _event_name(
     task_stage_names: Mapping[int, str],
 ) -> str:
     """Build a stage-only or detailed task name while retaining raw IDs in event args."""
-    if desc_id == TILE_BLOCK_DESC:
+    if desc_id in (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, TILE_QUANT_DESC, EXPERT_TASK_COMPLETE_DESC):
         stage_name = task_stage_names.get(task_id, "Compute")
+    elif desc_id == TILE_READY_WAIT_DESC:
+        stage_name = "ReadyQueueWait"
+    elif desc_id == TILE_TRIGGER_DESC:
+        stage_name = f"{task_stage_names.get(task_id, 'Compute')}_TriggerEvent"
     elif desc_id in stage_names:
         stage_name = stage_names[desc_id]
     elif TASK_TYPE_DESC_BASE <= desc_id < GRAPH_STAGE_DESC_BASE:
@@ -794,8 +806,6 @@ def _thread_metadata_events(
     device_id: int,
     kernel_name: str,
     raw_records: list[dict[str, int]],
-    *,
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build process and thread metadata for all cores that emitted records."""
     trace_events = [
@@ -807,14 +817,9 @@ def _thread_metadata_events(
             "args": {"name": f"{kernel_name} rank {rank} device {device_id}"},
         }
     ]
-    used_threads = {(record["core_type"], record["block_id"]) for record in raw_records}
-    tracks = []
+    used_threads = sorted({(record["core_type"], record["block_id"]) for record in raw_records})
     for core_type, block_id in used_threads:
         thread_id = _thread_id(core_type, block_id)
-        name, sort_index = (profile_track(core_type, block_id) if profile_track else
-                            (f"{CORE_TYPE_NAMES[core_type]}/{block_id}", thread_id))
-        tracks.append((sort_index, thread_id, name))
-    for sort_index, thread_id, name in sorted(tracks):
         trace_events.extend(
             [
                 {
@@ -822,14 +827,14 @@ def _thread_metadata_events(
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"name": name},
+                    "args": {"name": f"{CORE_TYPE_NAMES[core_type]}/{block_id}"},
                 },
                 {
                     "name": "thread_sort_index",
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"sort_index": sort_index},
+                    "args": {"sort_index": thread_id},
                 },
             ]
         )
@@ -847,20 +852,40 @@ def _duration_trace_event(
     owner_label: str,
     stage_names: Mapping[int, str],
     task_stage_names: Mapping[int, str],
+    resolve_task_descriptor: Callable[[int], TaskDescC] | None = None,
 ) -> dict[str, Any]:
     """Convert one raw cycle record into a Chrome Trace duration event."""
     desc_id = record["desc_id"]
     task_id = record["task_id"]
     stage_index = record["stage_task_index"]
-    if desc_id == TILE_BLOCK_DESC:
-        stage_index, m_block = divmod(stage_index, 2)
+    graph_desc = desc_id
+    tile_id = None
+    owner_id = record["owner_id"]
+    n_block = None
+    if desc_id == TILE_COLUMN_BLOCK_DESC:
+        n_block, owner_id = owner_id, INVALID_OWNER_ID
+    if desc_id in (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC):
+        tile_id, m_block = divmod(stage_index, 2)
+    elif desc_id in (TILE_QUANT_DESC, TILE_READY_WAIT_DESC, TILE_TRIGGER_DESC):
+        tile_id = stage_index
+    if tile_id is not None:
+        stage_index = tile_id
+    if resolve_task_descriptor is not None and (tile_id is not None or desc_id == EXPERT_TASK_COMPLETE_DESC):
+        task = resolve_task_descriptor(task_id)
+        stage_index, graph_desc = task.task_index, task.profile_desc_id
+        if n_block is not None:
+            owner_id = task.profile_owner_id
+    if desc_id == TILE_READY_WAIT_DESC:
+        graph_desc = 0x10008
+    elif desc_id == TILE_TRIGGER_DESC:
+        graph_desc = 0x10007
     args = {
         "rank": rank,
         "device_id": device_id,
         "core_type": CORE_TYPE_NAMES[record["core_type"]],
         "block_id": record["block_id"],
         "task_id": task_id,
-        "desc_id": desc_id,
+        "desc_id": graph_desc,
         "stage_task_index": stage_index,
         "task_number": stage_index + 1,
         "start_cycle": record["start_cycle"],
@@ -873,25 +898,38 @@ def _duration_trace_event(
         args["task_stage"] = stage_names[desc_id]
     if TASK_TYPE_DESC_BASE <= desc_id < GRAPH_STAGE_DESC_BASE:
         args["task_type"] = desc_id - TASK_TYPE_DESC_BASE
-    if record["owner_id"] != INVALID_OWNER_ID:
-        args["owner_id"] = record["owner_id"]
+    if owner_id != INVALID_OWNER_ID:
+        args["owner_id"] = owner_id
     name = _event_name(
-        desc_id, task_id, stage_index, record["owner_id"], detailed_task_names,
+        desc_id, task_id, stage_index if tile_id is None else tile_id, owner_id, detailed_task_names,
         owner_label, stage_names, task_stage_names,
     )
-    if desc_id == TILE_BLOCK_DESC:
-        args.update(tile_id=stage_index, m_block_in_tile=m_block)
-    elif desc_id in (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, WAVE_COMPLETE_DESC):
+    if tile_id is not None:
+        args["tile_id"] = tile_id
+        if desc_id in (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC):
+            args["m_block_in_tile"] = m_block
+        if n_block is not None:
+            args["n_block"] = n_block
+    elif desc_id == EXPERT_TASK_COMPLETE_DESC:
+        args["end_kind"] = "complete"
+    elif desc_id in (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, EXPERT_COMPLETE_DESC, TILE_FIX_TRIGGER_DESC):
         stage = task_stage_names.get(task_id, "Compute")
         for key in ("task_id", "stage_task_index", "task_number", "owner_id"):
             args.pop(key, None)
-        if desc_id != WAVE_FIX_DESC:
-            args.update(wave_id=record["stage_task_index"], group_count=record["owner_id"],
-                        end_kind="submit" if desc_id == WAVE_SUBMIT_DESC else "complete")
-            name = f"{stage} wave"
+        if desc_id == WAVE_SUBMIT_DESC:
+            args.update(wave_id=stage_index, group_count=record["owner_id"], end_kind="submit")
+            name = f"{stage}_wave{stage_index}" if detailed_task_names else f"{stage} wave"
+        elif desc_id == WAVE_FIX_DESC:
+            args.update(tile_id=stage_index, end_kind="fix_observed")
+            name = f"{stage}_FIX_task{stage_index + 1}_tile_{stage_index}" if detailed_task_names else f"{stage} FIX"
+        elif desc_id == TILE_FIX_TRIGGER_DESC:
+            args.update(desc_id=0x10007, tile_id=stage_index, end_kind="publish")
+            name = f"{stage}_TriggerEvent"
+            if detailed_task_names:
+                name += f"_task{stage_index + 1}"
         else:
-            args.update(tile_id=record["stage_task_index"], end_kind="fix_observed")
-            name = f"{stage} FIX"
+            args.update(schedule_index=stage_index, task_template_id=task_id, end_kind="complete")
+            name = stage
     return {
         "name": name,
         "cat": "MegaKernelInternal",
@@ -1000,8 +1038,7 @@ def _parse_cycle_buffer(
         min(active_entry_cycles) if active_entry_cycles else min(record["start_cycle"] for record in raw_records)
     )
     resolved_device_id = config.rank if config.device_id is None else config.device_id
-    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records,
-                                           profile_track=config.profile_track)
+    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records)
     for record in sorted(
         raw_records,
         key=lambda item: (item["start_cycle"], item["core_type"], item["block_id"]),
@@ -1016,6 +1053,7 @@ def _parse_cycle_buffer(
             owner_label=config.owner_label,
             stage_names=resolved_stage_names,
             task_stage_names=resolved_task_stage_names,
+            resolve_task_descriptor=config.resolve_task_descriptor,
         ))
     return {
         "traceEvents": trace_events,

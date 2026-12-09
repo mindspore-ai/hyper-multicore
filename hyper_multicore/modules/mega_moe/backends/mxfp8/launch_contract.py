@@ -51,11 +51,11 @@ def serialize_mx_launch_metadata(
     for name, value in fields.items():
         setattr(record, name, value)
     record.magic = 0x4D584C47
-    if wave_buffer and indexed_dispatch:
-        raise ValueError("MX token wave does not support permutation fusion")
+    if wave_buffer and not 0 < wave_buffer == len(buffer_sizes) - 2:
+        raise ValueError("MX Wave plan and scratch must follow all operator operands")
     if unpermute_event:
-        if direction != 'forward' or wave_buffer or not 1 <= unpermute_top_k <= 512:
-            raise ValueError("MX fused token unpermute requires whole-expert forward and top_k in [1, 512]")
+        if direction != 'forward' or not 1 <= unpermute_top_k <= 512:
+            raise ValueError("MX fused token unpermute requires forward and top_k in [1, 512]")
         record.unpermute_event = unpermute_event
         record.unpermute_top_k = unpermute_top_k
         record.unpermute_ub_bytes = unpermute_ub_bytes

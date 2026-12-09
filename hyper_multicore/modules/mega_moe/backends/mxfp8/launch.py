@@ -27,7 +27,7 @@ from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 23
+_MXFP8_ABI_VERSION = 24
 
 
 @lru_cache(maxsize=1)
@@ -38,9 +38,10 @@ def mxfp8_backend_version() -> int:
 
 def require_mxfp8_backend() -> None:
     version = mxfp8_backend_version()
-    if version != _MXFP8_ABI_VERSION:
-        raise RuntimeError(f'MXFP8 MegaMoE adapter ABI mismatch (expected {_MXFP8_ABI_VERSION}, found {version}). '
-                           'Rebuild the local multicore component.')
+    if version == _MXFP8_ABI_VERSION:
+        return
+    raise RuntimeError(f'MXFP8 MegaMoE adapter ABI mismatch (expected {_MXFP8_ABI_VERSION}, found {version}). '
+                       'Rebuild the local multicore component.')
 
 
 def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
