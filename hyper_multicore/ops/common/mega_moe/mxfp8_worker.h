@@ -394,6 +394,21 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #ifdef __DAV_CUBE__
   enum class WaveSelection { Rows, Weights, All };
 
+  struct RowWaveOrder {
+    uint32_t preferred = 0;
+    uint32_t warmup = 0;
+    uint32_t tail_begin = UINT32_MAX;
+
+    __aicore__ inline uint32_t FirstStage(uint32_t up_head) const {
+      return warmup != 0 ? 0 : up_head >= tail_begin ? 1 : preferred;
+    }
+
+    __aicore__ inline void Submitted(uint32_t stage) {
+      if (stage == 0 && warmup != 0) --warmup;
+      preferred = stage ^ 1U;
+    }
+  };
+
   __aicore__ inline bool WaveGroupReady(WaveState &state, WaveStage stage, uint32_t group) {
     if (stage == WaveStage::FIRST_GMM || stage == WaveStage::LAST_GMM) {
       const auto ready = stage == WaveStage::FIRST_GMM ? TileEvent::QUANT : TileEvent::ACTIVATION;
@@ -432,12 +447,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 
   __aicore__ inline bool PublishWave(WaveState &state, uint32_t &published, uint32_t &remaining,
-                                    uint32_t &preferred, WaveReadyCursor (&cursors)[4], uint32_t window,
+                                    RowWaveOrder &order, WaveReadyCursor (&cursors)[4], uint32_t window,
                                     WaveSelection selection) {
     WavePacket packet{0, {}, remaining == 0 ? UINT32_MAX : 0};
     if (remaining != 0) {
       const uint32_t start = selection == WaveSelection::Weights ? 2 : 0;
       const uint32_t end = selection != WaveSelection::Rows && state.plan.dw2_task != UINT32_MAX ? 4 : 2;
+      const uint32_t preferred = order.FirstStage(cursors[0].head);
       for (uint32_t i = start; i < end; ++i) {
         const uint32_t stage = i < 2 ? (i ^ preferred) : i;
         packet = FindWave(state, static_cast<WaveStage>(stage), cursors[stage], window);
@@ -445,10 +461,25 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       }
       if (packet.size == 0) return false;
       remaining -= packet.size;
-      if (packet.stage < 2) preferred = packet.stage ^ 1U;
+      if (packet.stage < 2) order.Submitted(packet.stage);
     }
     state.Publish(published++, packet);
     return true;
+  }
+
+  __aicore__ inline WavePacket ReadyLocalWeight(WaveState &state, const WaveReadyCursor (&done)[2]) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint32_t expert = done[i].head;
+      const uint32_t stage = static_cast<uint32_t>(WaveStage::DW2) + i;
+      if (expert < state.experts && WaveGroupReady(state, static_cast<WaveStage>(stage), expert))
+        return {stage, {expert}, 1};
+    }
+    return {0, {}, 0};
+  }
+
+  __aicore__ inline void WaitForWaveOperands() {
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
   }
 
   template <class Batch>
@@ -530,29 +561,39 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     }
     FixRing first_ring(state, WaveStage::FIRST_GMM, worker_id_);
     FixRing last_ring(state, WaveStage::LAST_GMM, worker_id_);
+    RowWaveOrder order;
     if constexpr (Backward) {
-      if (worker_id_ == 0) {
-        wave_activation_event_ = WaveTaskEvent(state.plan.restore_activation_task);
-        wave_input_event_ = WaveTaskEvent(state.plan.restore_input_quant);
-        if (wave_quantized_dy_) wave_dy_column_event_ = WaveTaskEvent(state.plan.quant_task);
+      wave_activation_event_ = WaveTaskEvent(state.plan.restore_activation_task);
+      wave_input_event_ = WaveTaskEvent(state.plan.restore_input_quant);
+      if (wave_quantized_dy_) wave_dy_column_event_ = WaveTaskEvent(state.plan.quant_task);
+    } else if (worker_id_ == 0 && state.experts > 1) {
+      // Build an Up lead when data is available. At the tail, release ready
+      // Down work before taking more Up work from the final nonempty expert.
+      order.warmup = 2;
+      for (uint32_t expert = state.experts; expert != 0; --expert) {
+        const auto tiles = state.ExpertTiles(expert - 1);
+        if (tiles.begin == tiles.end) continue;
+        order.tail_begin = tiles.begin;
+        break;
       }
     }
     uint32_t remaining = 2 * state.tiles + (tasks[2] == UINT32_MAX ? 0 : 2 * state.experts);
-    uint32_t preferred = 0;
     WaveReadyCursor cursors[4]{};
+    WaveReadyCursor local_weights[2]{};
     uint32_t published = 0;
     uint32_t start_lane = 0;
     uint64_t idle_start = 0;
     Batch batch;
-    for (uint32_t ordinal = 0;; ++ordinal) {
-      // Keep every forward lane available until it consumes the first routed wave.
-      const bool allow_shared = Backward || ordinal != 0;
+    for (uint32_t ordinal = 0;;) {
+      const uint32_t wave_id = ordinal;
+      const bool allow_shared = Backward || ordinal != 0 || shared.depth > 1;
+      WavePacket wave{};
       if (worker_id_ == 0 && ordinal == published) {
         for (uint32_t attempt = 0;; ++attempt) {
           const uint32_t window = attempt % 8 == 7 ? kVectorReadyWindow : kCubeReadyWindow;
           const bool try_shared = allow_shared && shared.HasEarlyTask();
           if (try_shared) {
-            if (PublishWave(state, published, remaining, preferred, cursors, window, WaveSelection::Rows)) break;
+            if (PublishWave(state, published, remaining, order, cursors, window, WaveSelection::Rows)) break;
             const auto id = ReadySharedEntry(shared);
             if (id != UINT32_MAX) {
               batch.Finish();
@@ -562,68 +603,90 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
             }
           }
           const auto selection = try_shared ? WaveSelection::Weights : WaveSelection::All;
-          if (PublishWave(state, published, remaining, preferred, cursors, window, selection)) break;
+          if (PublishWave(state, published, remaining, order, cursors, window, selection)) break;
           if (TaskTracing() && idle_start == 0) idle_start = trace_->Stamp();
         }
       } else if (worker_id_ != 0) {
-        while (allow_shared && shared.HasEarlyTask() && !state.WavePublished(ordinal)) {
-          const auto id = ReadySharedEntry(shared);
+        bool try_weight = Backward && (local_weights[0].head < state.experts || local_weights[1].head < state.experts);
+        while (try_weight || (allow_shared && shared.HasEarlyTask())) {
+          wave = state.ReadWave(ordinal, false);
+          if (wave.size != 0) {
+            ++ordinal;
+            break;
+          }
+          const auto id = allow_shared ? ReadySharedEntry(shared) : UINT32_MAX;
           if (id != UINT32_MAX) {
             batch.Finish();
             RunEarlySharedTask(shared, id, mode, recorder, idle_start);
             idle_start = 0;
-          } else if (TaskTracing() && idle_start == 0) {
-            idle_start = trace_->Stamp();
+            continue;
           }
+          if constexpr (Backward) {
+            if (try_weight) wave = ReadyLocalWeight(state, local_weights);
+            try_weight = false;
+            if (wave.size != 0) break;
+          }
+          if (TaskTracing() && idle_start == 0) idle_start = trace_->Stamp();
         }
       }
-      if (TaskTracing() && idle_start == 0 && !state.WavePublished(ordinal)) idle_start = trace_->Stamp();
-      const auto wave = state.ReadWave(ordinal);
+      if (wave.size == 0) {
+        if (TaskTracing() && idle_start == 0 && !state.WavePublished(ordinal)) idle_start = trace_->Stamp();
+        wave = state.ReadWave(ordinal++);
+      }
       if (wave.size == UINT32_MAX) break;
       const uint64_t ready_at = idle_start != 0 ? trace_->Stamp() : 0;
       // Make the next packet, including termination, visible before AIC0 computes.
       if (worker_id_ == 0)
-        PublishWave(state, published, remaining, preferred, cursors, kCubeReadyWindow, WaveSelection::Rows);
-      // Order the Cube operand loads after this lane observes the wave's readiness.
-      AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-      AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+        PublishWave(state, published, remaining, order, cursors, kCubeReadyWindow, WaveSelection::Rows);
       const uint32_t stage = wave.stage;
-      if (stage >= 2) {
-        batch.Finish();
-        TaskDesc task;
-        const uint32_t id = tasks[stage] + wave.groups[0] * core_num + worker_id_;
-        LoadWaveGmmTask(id, task);
-        const uint64_t start = TraceStart();
-        MulticoreMx::ExecuteMxGmmTask(task, input_list, launch);
-        if (!sparse_trace_) TraceTask(id, task.task_index, start);
-        AscendC::PipeBarrier<PIPE_ALL>();
-        if (task.trigger_event != EVENT_INVALID_ID) TriggerEvent(task.trigger_event);
-        if (sparse_trace_)
-          trace_->RecordSparse(CYCLE_TRACE_EXPERT_TASK_COMPLETE, id, task.task_index, task.profile_owner_id, start,
-                               trace_->Stamp());
-        if (idle_start != 0) {
-          RecordTaskInterval(id, task.task_index, idle_start, ready_at, CYCLE_TRACE_READY_QUEUE_WAIT);
-          idle_start = 0;
-        }
-      } else {
-        const uint64_t wave_start = sparse_trace_ ? trace_->Stamp() : 0;
-        uint64_t wave_end = 0;
-        bool active;
-        auto &ring = stage == 0 ? first_ring : last_ring;
-        TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
-        if (BindWaveTiles(state, wave, tiles)) {
-          batch.BeginWave(stage);
-          active = RunRowWave(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, &batch,
-                              idle_start, ready_at);
-        } else {
+      if constexpr (Backward) {
+        if (stage >= 2) {
+          auto &done = local_weights[stage - static_cast<uint32_t>(WaveStage::DW2)];
+          const uint32_t expert = wave.groups[0];
+          // A locally executed slice is also present in the published stream.
+          // Consume its packet without executing the slice or crediting it twice.
+          if (expert < done.head || done.IsIssued(expert - done.head)) continue;
+          WaitForWaveOperands();
           batch.Finish();
-          active = RunRowWave<Batch>(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, nullptr,
-                                     idle_start, ready_at);
+          TaskDesc task;
+          const uint32_t id = tasks[stage] + expert * core_num + worker_id_;
+          LoadWaveGmmTask(id, task);
+          const uint64_t start = TraceStart();
+          MulticoreMx::ExecuteMxGmmTask(task, input_list, launch);
+          if (!sparse_trace_) TraceTask(id, task.task_index, start);
+          AscendC::PipeBarrier<PIPE_ALL>();
+          if (task.trigger_event != EVENT_INVALID_ID) TriggerEvent(task.trigger_event);
+          done.Mark(expert - done.head);
+          done.Advance();
+          if (sparse_trace_)
+            trace_->RecordSparse(CYCLE_TRACE_EXPERT_TASK_COMPLETE, id, task.task_index, task.profile_owner_id, start,
+                                 trace_->Stamp());
+          if (idle_start != 0) {
+            RecordTaskInterval(id, task.task_index, idle_start, ready_at, CYCLE_TRACE_READY_QUEUE_WAIT);
+            idle_start = 0;
+          }
+          continue;
         }
-        if (sparse_trace_) wave_end = trace_->Stamp();
-        if (active && sparse_trace_)
-          trace_->RecordSparse(CYCLE_TRACE_WAVE_SUBMIT, tasks[stage], ordinal, wave.size, wave_start, wave_end);
       }
+      // Order the operand loads after this lane observes the wave's readiness.
+      WaitForWaveOperands();
+      const uint64_t wave_start = sparse_trace_ ? trace_->Stamp() : 0;
+      uint64_t wave_end = 0;
+      bool active;
+      auto &ring = stage == 0 ? first_ring : last_ring;
+      TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
+      if (BindWaveTiles(state, wave, tiles)) {
+        batch.BeginWave(stage);
+        active = RunRowWave(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, &batch,
+                            idle_start, ready_at);
+      } else {
+        batch.Finish();
+        active = RunRowWave<Batch>(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, nullptr,
+                                   idle_start, ready_at);
+      }
+      if (sparse_trace_) wave_end = trace_->Stamp();
+      if (active && sparse_trace_)
+        trace_->RecordSparse(CYCLE_TRACE_WAVE_SUBMIT, tasks[stage], wave_id, wave.size, wave_start, wave_end);
     }
     batch.Finish();
     AscendC::PipeBarrier<PIPE_ALL>();
@@ -706,6 +769,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     WaveReadyCursor activation;
     uint64_t idle_start = 0;
     uint32_t activation_expert = state.plan.restore_activation_task == UINT32_MAX ? state.experts : 0;
+    const bool pair_dy_columns = wave_quantized_dy_ && activation_expert < state.experts;
     uint32_t input_expert = state.plan.restore_input_quant == UINT32_MAX ? state.experts : 0;
     uint32_t dy_expert = wave_quantized_dy_ ? 0 : state.experts;
     const uint32_t activation_input = WaveTaskDependency(state.plan.restore_activation_task);
@@ -728,24 +792,31 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
             TriggerEvent(dispatch_event + received_experts++);
         }
       }
-      if (TryQuantize(state, activation, QuantInput::FIRST_GMM, idle_start, restored) ||
-          TryQuantize(state, quant, QuantInput::DISPATCH, idle_start)) continue;
-      const auto shared_task = ReadySharedEntry(shared);
-      if (shared_task != UINT32_MAX) {
-        RunEarlySharedTask(shared, shared_task, mode, recorder, idle_start);
+      uint32_t restore = UINT32_MAX;
+      // Once activation is restored locally, prioritize its ready dY columns
+      // over later gradient Tiles to finish the whole-expert dW2 input.
+      if (pair_dy_columns && dy_expert < activation_expert && IsEventReady(dispatch_event + dy_expert)) {
+        restore = state.plan.quant_task + dy_expert++ * core_num;
+      } else {
+        if (TryQuantize(state, activation, QuantInput::FIRST_GMM, idle_start, restored) ||
+            TryQuantize(state, quant, QuantInput::DISPATCH, idle_start)) continue;
+        if (activation_expert < state.experts &&
+            (activation_input == EVENT_INVALID_ID || IsEventReady(activation_input + activation_expert))) {
+          restore = state.plan.restore_activation_task + activation_expert++ * core_num;
+        } else if (!pair_dy_columns && dy_expert < state.experts && IsEventReady(dispatch_event + dy_expert)) {
+          restore = state.plan.quant_task + dy_expert++ * core_num;
+        } else if (input_expert < state.experts && IsEventReady(input_ready + input_expert)) {
+          restore = state.plan.restore_input_quant + input_expert++ * core_num;
+        }
+      }
+      if (restore != UINT32_MAX) {
+        ExecuteTask<true>(restore + worker_id_ / 2, mode, recorder);
         idle_start = 0;
         continue;
       }
-      uint32_t restore = UINT32_MAX;
-      if (activation_expert < state.experts &&
-          (activation_input == EVENT_INVALID_ID || IsEventReady(activation_input + activation_expert)))
-        restore = state.plan.restore_activation_task + activation_expert++ * core_num;
-      else if (dy_expert < state.experts && IsEventReady(dispatch_event + dy_expert))
-        restore = state.plan.quant_task + dy_expert++ * core_num;
-      else if (input_expert < state.experts && IsEventReady(input_ready + input_expert))
-        restore = state.plan.restore_input_quant + input_expert++ * core_num;
-      if (restore != UINT32_MAX) {
-        ExecuteTask<true>(restore + worker_id_ / 2, mode, recorder);
+      const auto shared_task = ReadySharedEntry(shared);
+      if (shared_task != UINT32_MAX) {
+        RunEarlySharedTask(shared, shared_task, mode, recorder, idle_start);
         idle_start = 0;
         continue;
       }
