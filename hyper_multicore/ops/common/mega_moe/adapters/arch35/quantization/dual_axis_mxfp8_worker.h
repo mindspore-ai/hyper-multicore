@@ -12,6 +12,9 @@
 #ifndef TPL_SCALE_ALG_0
 #define TPL_SCALE_ALG_0 0
 #endif
+#ifdef HMC_MX_INDEXED_FORWARD
+#include "mxfp8_quant_x_row.h"
+#endif
 #include "dynamic_mx_quant_with_dual_axis/arch35/dynamic_mx_quant_with_dual_axis_base.h"
 #include "swiglu_group_quant_with_dual_axis/arch35/swiglu_group_quant_mx_kernel.h"
 #include "swiglu_backward_group_quant_with_dual_axis/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h"
@@ -23,7 +26,9 @@ __aicore__ inline int64_t MxQuantCeil(int64_t value, int64_t block) {
   return (value + block - 1) / block;
 }
 
-template <bool Clamp>
+enum class MxQuantAxes : uint32_t { DUAL, ROW, COLUMN };
+
+template <bool Clamp, typename AxisPolicy = SwigluGroupQuantMx::DualAxisPolicy>
 __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
                                       GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
                                       GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability, GM_ADDR origin) {
@@ -38,11 +43,33 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
   tiling.dimNTail = (width - 1) % SwigluGroupQuantMx::ONCE_ROW_LEN + 1;
   SwigluGroupQuantMx::SwigluGroupQuantMxKernel<
     bfloat16_t, fp8_e4m3fn_t, TPL_MODE_ROTATE, AscendC::RoundMode::CAST_RINT, 1,
-    TPL_NO_GROUP_INDEX, true, Clamp>
+    TPL_NO_GROUP_INDEX, true, Clamp, AxisPolicy>
     op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, (Clamp ? MX_HAS_CLAMP : 0U) | (probability ? MX_HAS_WEIGHT | MX_OUTPUT_ORIGIN : 0U),
        2U, r.worker_index);
   op.Init(source, probability, nullptr, row, row_scale, column, column_scale, origin);
   op.Process();
+}
+
+template <bool Clamp>
+__aicore__ inline void ExecuteMxSwiGLUAxes(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+                                          GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
+                                          GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability,
+                                          GM_ADDR origin, MxQuantAxes axes) {
+#ifdef HMC_MX_INDEXED_FORWARD
+  if (axes == MxQuantAxes::ROW) {
+    ExecuteMxSwiGLU<Clamp, SwigluGroupQuantMx::SingleAxisPolicy>(
+        r, pipe, count, source, row, row_scale, nullptr, nullptr, probability, origin);
+    return;
+  }
+#endif
+#ifdef HMC_MX_INDEXED_BACKWARD
+  if (axes == MxQuantAxes::COLUMN) {
+    ExecuteMxSwiGLU<Clamp, SwigluGroupQuantMx::ColumnAxisPolicy>(
+        r, pipe, count, source, nullptr, nullptr, column, column_scale, probability, origin);
+    return;
+  }
+#endif
+  ExecuteMxSwiGLU<Clamp>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
 }
 
 template <bool Clamp, bool Weighted = false>
@@ -102,7 +129,8 @@ __aicore__ inline void ExecuteDenseMxSwiGLUGrad(const MxQuantDescriptor& r, Asce
 
 __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                          GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale,
-                                         int64_t expert_start, int64_t row_begin, int64_t count,
+                                         int64_t expert_start, int64_t row_begin, int64_t count, MxQuantAxes axes,
+                                         uint32_t row_quant_ub_bytes,
                                          GM_ADDR probability = nullptr, GM_ADDR origin = nullptr,
                                          GM_ADDR grad_probability = nullptr, GM_ADDR input_scale = nullptr) {
   if (count == 0) return;
@@ -112,9 +140,9 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
   source += start * source_width * (input_scale ? 1 : sizeof(bfloat16_t));
   if (input_scale) input_scale += start * (width / 32);
   if (row) row += start * width;
-  column += start * width;
+  if (column) column += start * width;
   if (row_scale) row_scale += start * (width / 32);
-  column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
+  if (column_scale) column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
 #if (__NPU_ARCH__ == 3510)
   const int64_t overflow_mode = AscendC::GetCtrlSpr<60, 60>();
 #endif
@@ -123,6 +151,13 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
     grad_probability += start * sizeof(float);
     origin += start * (r.task_type == MX_SWIGLU_TASK ? width : width / 2) * sizeof(bfloat16_t);
   }
+#ifdef HMC_MX_INDEXED_FORWARD
+  if (r.task_type == MX_QUANT_TASK && axes == MxQuantAxes::ROW) {
+    if (row_quant_ub_bytes < 4096) AscendC::Trap();
+    QuantizeMxRows(source, row, row_scale, count, width, r.worker_index, r.worker_count, row_quant_ub_bytes);
+    return;
+  }
+#endif
   AscendC::TPipe pipe;
   if (r.task_type == MX_QUANT_TASK) {
     DynamicMxQuantWithDualAxisTilingData tiling{};
@@ -153,13 +188,13 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 #ifdef HMC_MX_INDEXED_BACKWARD
     if (input_scale) op.BindRowMxInput(source, input_scale);
 #endif
-    op.Init(source, row, row_scale, column, column_scale, input_scale != nullptr);
+    op.Init(source, row, row_scale, column, column_scale, input_scale != nullptr || axes == MxQuantAxes::COLUMN);
     op.Process();
   } else if (r.task_type == MX_SWIGLU_TASK) {
     if (r.clamp_limit > 0.0f) {
-      ExecuteMxSwiGLU<true>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
+      ExecuteMxSwiGLUAxes<true>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin, axes);
     } else {
-      ExecuteMxSwiGLU<false>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
+      ExecuteMxSwiGLUAxes<false>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin, axes);
     }
   } else {
     gradient += start * (width / 2) * sizeof(bfloat16_t);
@@ -186,8 +221,8 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                      GM_ADDR group_list, GM_ADDR row, GM_ADDR row_scale,
                                      GM_ADDR column, GM_ADDR column_scale,
-                                     int64_t row_begin, int64_t row_count,
-                                     GM_ADDR probability, GM_ADDR origin,
+                                     int64_t row_begin, int64_t row_count, MxQuantAxes axes,
+                                     uint32_t row_quant_ub_bytes, GM_ADDR probability, GM_ADDR origin,
                                      GM_ADDR grad_probability, uint64_t origin_rows, GM_ADDR input_scale = nullptr) {
   AscendC::GlobalTensor<int64_t> groups;
   groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_list));
@@ -208,16 +243,20 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
     return;
   }
   ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale,
-                      start, row_begin, row_count, probability, origin, grad_probability, input_scale);
+                      start, row_begin, row_count, axes, row_quant_ub_bytes, probability, origin, grad_probability, input_scale);
 }
 
 __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,
                                         const __gm__ MxLaunchDescriptor* launch,
                                         int64_t row_begin = 0, int64_t row_count = -1) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
-  // Two-output restoration keeps only packed column data and scale. Gradient tasks need both axes.
-  const bool column_only = task.num_outputs == 2;
-  if ((task.num_outputs != 4 && !column_only) || (backward && column_only)) {
+  const auto axes = static_cast<MxQuantAxes>(task.extra_value_1);
+  const bool row_only = axes == MxQuantAxes::ROW;
+  // Existing two-output replay also writes only column data, with the dual-axis provider policy.
+  const bool column_only = task.num_outputs == 2 && !row_only;
+  if ((task.num_outputs != 4 && task.num_outputs != 2) ||
+      (axes != MxQuantAxes::DUAL && task.num_outputs != 2) ||
+      (backward && task.num_outputs != 4)) {
     AscendC::Trap();
     return;
   }
@@ -257,9 +296,9 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
     input_list[task.inputs[group_slot].input_position],
     column_only ? nullptr : input_list[task.outputs[0].input_position],
     column_only ? nullptr : input_list[task.outputs[1].input_position],
-    input_list[task.outputs[column_only ? 0 : 2].input_position],
-    input_list[task.outputs[column_only ? 1 : 3].input_position], row_begin, row_count,
-    probability, origin, grad_probability,
+    row_only ? nullptr : input_list[task.outputs[column_only ? 0 : 2].input_position],
+    row_only ? nullptr : input_list[task.outputs[column_only ? 1 : 3].input_position], row_begin, row_count,
+    axes, launch->source_quant_ub_bytes, probability, origin, grad_probability,
     probability ? launch->buffer_bytes[record.origin_position] /
                   ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0,
     requantize ? input_list[task.inputs[1].input_position] : nullptr);

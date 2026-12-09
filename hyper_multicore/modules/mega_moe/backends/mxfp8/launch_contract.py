@@ -36,6 +36,7 @@ def serialize_mx_launch_metadata(
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
+    shared_quant_ub_bytes: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -66,13 +67,13 @@ def serialize_mx_launch_metadata(
         else:
             record.version = INDEXED_MXFP8_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_MXFP8_BACKWARD_VERSION
         record.source_quant_event = source_quant_event
-        record.source_quant_ub_bytes = source_quant_ub_bytes
     elif indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:
         record.version = INDEXED_DISPATCH_VERSION
     else:
         record.version = 2 if wave_buffer else 1
+    record.source_quant_ub_bytes = source_quant_ub_bytes or shared_quant_ub_bytes
     record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):

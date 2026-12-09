@@ -15,6 +15,7 @@
 """Versioned side records for group-aware BF16 MX quantization tasks."""
 
 from dataclasses import dataclass
+from enum import IntEnum
 import struct
 from typing import Any, Iterable
 
@@ -27,6 +28,13 @@ MX_SWIGLU_TASK = 145
 MX_SWIGLU_GRAD_TASK = 146
 MX_QUANT_MAGIC = 0x4D585154
 _RECORD = struct.Struct('<IHH10I2Q')
+
+
+class MxQuantAxes(IntEnum):
+    # TaskDesc.extra_value_1 for MX quantization tasks.
+    DUAL = 0
+    ROW = 1
+    COLUMN = 2
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,7 @@ class Mxfp8QuantFillConfig:
     probability_position: int = 0
     origin_position: int = 0
     probability_stride: int = 0
+    axes: MxQuantAxes = MxQuantAxes.DUAL
 
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime task table and MX quantization records."""
@@ -131,4 +140,8 @@ class Mxfp8QuantFillConfig:
                     probability_position=self.probability_position, origin_position=self.origin_position,
                     probability_stride=self.probability_stride,
                 ))
+        start = tsv.pre_task_num
         fill_expert_compute_tasks(cfg, op, tsv, self.kind, self.workers, self.first, indices, cube=False)
+        if self.axes != MxQuantAxes.DUAL:
+            for task_id in range(start, tsv.pre_task_num):
+                cfg.all_tasks[task_id].extra_value_1 = self.axes

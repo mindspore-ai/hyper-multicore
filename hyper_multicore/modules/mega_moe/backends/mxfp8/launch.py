@@ -27,7 +27,7 @@ from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 22
+_MXFP8_ABI_VERSION = 23
 
 
 @lru_cache(maxsize=1)
@@ -69,10 +69,11 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     unpermute_top_k = spec.top_k if unpermute_event else 0
     transport_dtype = spec.forward_dispatch_dtype if direction == 'forward' else spec.backward_dispatch_dtype
     quantize_source = indexed_dispatch and transport_dtype == "mxfp8"
+    quantize_shared = direction == 'forward' and spec.shared_single_axis
     indexed_push = (indexed_dispatch and spec.dispatch_mode == 'push'
                     and spec.forward_dispatch_dtype == "mxfp8")
     key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event,
-           unpermute_top_k, quantize_source, source_quant_event, indexed_push)
+           unpermute_top_k, quantize_source, quantize_shared, source_quant_event, indexed_push)
     cached = None if cache is None else cache.get(key)
     stream = torch.npu.current_stream(runtime.device) if runtime.device.type == 'npu' else None
     if cached is not None:
@@ -83,13 +84,15 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
             tensor.record_stream(stream)
         cache.move_to_end(key)
         return tensor
+    quant_ub_bytes = device_ub_bytes(runtime.device.index) if quantize_source or quantize_shared else 0
     metadata = serialize_mx_launch_metadata(
         sizes, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
         wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch,
         unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,
         unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0,
-        source_quant_ub_bytes=device_ub_bytes(runtime.device.index) if quantize_source else 0,
+        source_quant_ub_bytes=quant_ub_bytes if quantize_source else 0,
+        shared_quant_ub_bytes=quant_ub_bytes if quantize_shared else 0,
         source_quant_event=source_quant_event, indexed_push=indexed_push)
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
     if cache is not None:
