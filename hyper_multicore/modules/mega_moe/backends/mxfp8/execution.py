@@ -26,7 +26,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
-from .shared_expert import shared_quantized_layout
+from .shared_expert import shared_forward_quantized_layout, shared_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 from ...spec import _COMMUNICATION_SPLIT
@@ -103,16 +103,16 @@ def _shared_quant_buffers(name, rows, columns, device):
             for key, shape, dtype in shared_quantized_layout(name, rows, columns)}
 
 
-def prepare_shared_forward_buffers(hidden, width, scratch_bytes, *, bounded=False):
+def prepare_shared_forward_buffers(hidden, spec, scratch_bytes, *, retain_backward, bounded=False):
     """Allocate this call's shared states before their physical weight binding."""
     h, device = hidden.shape[-1], hidden.device
     source = hidden.reshape(-1, h).contiguous()
     rows = source.shape[0]
+    x_layout, activation_layout = shared_forward_quantized_layout(spec, rows, retain_backward)
     layout = (
-        ('gate_up', (rows, 2 * width), torch.bfloat16),
+        ('gate_up', (rows, 2 * spec.shared_intermediate_size), torch.bfloat16),
         ('output', (rows, h), source.dtype),
-        *shared_quantized_layout('x', rows, h),
-        *shared_quantized_layout('activation', rows, width),
+        *x_layout, *activation_layout,
     )
     if scratch_bytes:
         layout += (('bmm_scratch', (scratch_bytes,), torch.uint8),)
@@ -284,7 +284,7 @@ class MXFP8Execution:
                 shared = route.local_preparation
                 if shared is None:
                     shared = prepare_shared_forward_buffers(
-                        hidden, spec.shared_intermediate_size, plan.forward.host.shared_scratch_bytes)
+                        hidden, spec, plan.forward.host.shared_scratch_bytes, retain_backward=retain_backward)
                 w1, w2 = shared_weights
                 shared.update(group=plan.forward.shared_group, bmm=plan.forward.bmm,
                               w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)

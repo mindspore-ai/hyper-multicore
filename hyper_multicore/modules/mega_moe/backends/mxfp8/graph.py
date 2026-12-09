@@ -358,7 +358,9 @@ def build_mxfp8_runtime(
     if shared_ops:
         # Combine consumes per-expert events. With lookahead, the backward
         # Cube join also aggregates dX and both weight-gradient completions.
-        output_event_base = event_bases[predecessors['combine']]
+        ready = next((op for op in shared_ops if op.name == 'shared_ready'), None) if forward else None
+        routed_stage = ready.predecessors[0].name if ready is not None else predecessors['combine']
+        output_event_base = event_bases[routed_stage]
         routed_events = ((dx_join,) if overlap_weights else
                          range(output_event_base + 1, output_event_base + spec.local_experts + 1))
         shared_tasks, vector_count, shared_candidates, shared_events = fill_shared_expert(

@@ -210,3 +210,15 @@ def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, o
     record = MxLaunchDescriptor.from_buffer_copy(quantized.numpy().tobytes())
     assert (record.version, record.source_quant_event, record.source_quant_ub_bytes) == (quantized_version, 42, 253952)
     assert quantized is prepare_mxfp8_launch(buffers, runtime, events, low, **options)
+
+
+def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch):
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    spec = replace(specification(), shared_single_axis=True, shared_intermediate_size=128)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(256, dtype=torch.uint8)
+    bounds = prepare_mxfp8_launch([torch.empty(64)], runtime, events, spec)
+    record = MxLaunchDescriptor.from_buffer_copy(bounds.numpy().tobytes())
+    assert record.version == 1
+    assert record.source_quant_event == 0
+    assert record.source_quant_ub_bytes == 253952

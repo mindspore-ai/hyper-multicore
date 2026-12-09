@@ -123,6 +123,7 @@ class MegaMoeSpec:
     shared_intermediate_size: int | None = None
     shared_expert_add_order: str = "routed_first"
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
+    shared_single_axis: bool = False
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
     compute_split: int | None = None
     fuse_backward_epilogue: bool = False
@@ -347,6 +348,7 @@ def bind_mega_moe_spec(
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
+        shared_single_axis=specification.get("shared_single_axis", False),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
         compute_split=specification.get("compute_split"),
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),

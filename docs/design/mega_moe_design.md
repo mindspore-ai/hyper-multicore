@@ -97,7 +97,10 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 [execution](../../hyper_multicore/modules/mega_moe/backends/mxfp8/execution.py)及
 [权重绑定](../../hyper_multicore/modules/mega_moe/backends/mxfp8/weights.py)独立维护。
 
-共享专家用独立的单组 group list 绑定双轴量化任务。NT、NN、TN 矩阵乘使用 Dense BMM
+共享专家用独立的单组 group list 绑定量化任务。启用 `shared_single_axis` 时，前向 BMM1 只依赖 X 行量化。
+需要保存 X 列表示时，单独的 AIV0 任务等待共享 SwiGLU，遇到共享 BMM2 的 Stream-K 则等待归并完成。
+前向优先调度终点为 `down` 时，列量化和其他共享阶段一起进入候选队列，否则留在 AIV0 队尾。
+NT、NN、TN 矩阵乘使用 Dense BMM
 任务，描述表保存 CANN tiling key 和原始记录，按实际本地 token 数缓存。
 每个共享矩阵乘在每条 Cube 队列上各放一个任务。普通 BMM 由 Blaze 按逻辑 Cube 数划分
 M/N 输出块。Stream-K 保留 CANN 决定的 K 分片与归并顺序，把原生工作映射到 MegaMoE 的
