@@ -17,8 +17,13 @@ static_assert(sizeof(MxStreamKDescriptor) == MX_STREAMK_RECORD_BYTES &&
               "MXFP8 Stream-K record layout mismatch");
 
 template <class Out, class A, class B>
-__aicore__ inline void RunMxStreamK(const MxStreamKDescriptor &record, uint32_t lane, uint32_t workers,
-                                   GM_ADDR x, GM_ADDR w, GM_ADDR xs, GM_ADDR ws, GM_ADDR out, GM_ADDR scratch) {
+#ifdef __DAV_CUBE__
+__aicore__ static __attribute__((noinline))
+#else
+__aicore__ inline
+#endif
+void RunMxStreamK(const MxStreamKDescriptor &record, uint32_t lane, uint32_t workers,
+                  GM_ADDR x, GM_ADDR w, GM_ADDR xs, GM_ADDR ws, GM_ADDR out, GM_ADDR scratch) {
   using Fp8 = fp8_e4m3fn_t;
   using ND = asc::te::nd_ext_layout_ptn;
   using Shape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;

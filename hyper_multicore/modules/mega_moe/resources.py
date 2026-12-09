@@ -262,7 +262,7 @@ class _MegaMoeExecutionResources:
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
-                  "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
+                  "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split", "shared_compute_split",
                   "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,

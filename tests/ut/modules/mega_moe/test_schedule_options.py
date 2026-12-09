@@ -94,9 +94,9 @@ def test_token_permute_requires_explicit_device_routing(monkeypatch):
     ('pull', 'bf16', False, False, 'mte', None),
     ('pull', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', True, True, 'mte_udma', None),
-    ('push', 'mxfp8', False, True, 'mte_udma', 'requires whole-expert MXFP8'),
-    ('push', 'mxfp8', True, False, 'mte_udma', 'requires whole-expert MXFP8'),
-    ('pull', 'mxfp8', True, True, 'mte', 'requires whole-expert MXFP8'),
+    ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
+    ('push', 'mxfp8', True, False, 'mte_udma', 'requires MXFP8'),
+    ('pull', 'mxfp8', True, True, 'mte', 'requires MXFP8'),
     ('pull', 'fp16', True, True, 'mte_udma', 'forward_dispatch_dtype'),
 ])
 def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, indexed, replay, engine, error):
@@ -159,6 +159,7 @@ def test_token_wave_normalizes_compute_split(split, expected):
     )
     try:
         assert layer._resource_group.specification['compute_split'] == expected
+        assert not layer._resource_group.specification['pair_peer_puts']
     finally:
         layer.close()
 
@@ -170,6 +171,8 @@ def test_token_wave_normalizes_compute_split(split, expected):
                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')), '256 or 512'),
     (MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
         policy='token_wave', queue_ready_lookahead=0)), 'queue_ready_lookahead=None'),
+    (MegaMoeTuningOptions(dispatch_mode='pull', pair_peer_puts=True,
+                          scheduler=MegaMoeSchedulerOptions(policy='token_wave')), 'does not support pair_peer_puts'),
 ])
 def test_token_wave_rejects_incompatible_tuning(tuning, match):
     with pytest.raises(ValueError, match=match):
@@ -177,16 +180,16 @@ def test_token_wave_rejects_incompatible_tuning(tuning, match):
                        precision='mxfp8', tuning_options=tuning)
 
 
-@pytest.mark.parametrize('options', [
-    {'numerics_options': MegaMoeNumericsOptions(apply_probs_before_fc2=True)},
-    {'recompute_options': MegaMoeRecomputeOptions(permute=True)},
-    {'recompute_options': MegaMoeRecomputeOptions(activation=True)},
-])
-def test_token_wave_rejects_unimplemented_mxfp8_execution_combinations(options):
-    tuning = MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
-    with pytest.raises(ValueError, match='token_wave requires post-FC2'):
-        MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
-                       precision='mxfp8', tuning_options=tuning, **options)
+def test_token_wave_accepts_pre_fc2_weighting():
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', fuse_backward_epilogue=True,
+                                  scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
+    layer = MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                           precision='mxfp8', tuning_options=tuning,
+                           numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
+    try:
+        assert layer.apply_probs_before_fc2
+    finally:
+        layer.close()
 
 
 def test_only_explicit_options_apply(monkeypatch):
@@ -239,6 +242,20 @@ def test_prioritize_shared_uses_tail_for_omitted_directions(priority, expected):
         layer.close()
 
 
+@pytest.mark.parametrize('priority, endpoints', [({}, (None, None)), ({'forward': 'up'}, ('up', None)),
+                                                ({'forward': 'down', 'backward': 'dx'}, ('down', 'dx'))])
+def test_token_wave_resolves_shared_priority(priority, endpoints):
+    options = MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+        policy='token_wave', prioritize_shared=priority))
+    kwargs = dict(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                  precision='mxfp8', shared_intermediate_size=3072, tuning_options=options)
+    layer = MegaMoeExperts(**kwargs)
+    try:
+        assert layer._resource_group.specification['shared_stage_endpoints'] == endpoints
+    finally:
+        layer.close()
+
+
 @pytest.mark.parametrize('priority, shared, error, match', [
     ([], 64, TypeError, 'must map'),
     ({'sideways': 'up'}, 64, ValueError, 'Unknown prioritize_shared direction'),
@@ -274,6 +291,9 @@ def test_routed_priority_validates_the_switch():
     pytest.param('mxfp8', 'pull', 8, False, False, {}, False, id='no-replay'),
     pytest.param('mxfp8', 'pull', 8, True, True, dict(prioritize_routed=False), False, id='explicit-off'),
     pytest.param('mxfp8', 'pull', None, True, False, {}, False, id='default-window'),
+    pytest.param('mxfp8', 'pull', None, True, False, dict(policy='token_wave'), True, id='token-wave-replay'),
+    pytest.param('mxfp8', 'pull', None, True, False, dict(policy='token_wave', prioritize_routed=False),
+                 False, id='token-wave-explicit-off'),
     pytest.param('mxfp8', 'pull', 1, True, False, {}, False, id='head-only-window'),
     pytest.param('mxfp8', 'push', 8, True, False, {}, False, id='push'),
     pytest.param('bf16', 'pull', 8, False, False, {}, False, id='bf16'),
@@ -469,7 +489,7 @@ def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_expe
 
     if runtime.wave_descriptor:
         roles = ('quant_input', 'da', 'activation_grad', 'dx', 'dw_down', 'dw_up')
-        assert struct.unpack('<12I', runtime.wave_descriptor)[6:] == tuple(stages[role][0] for role in roles)
+        assert struct.unpack_from('<12I', runtime.wave_descriptor)[6:] == tuple(stages[role][0] for role in roles)
         return
 
     joins = [cfg.all_tasks[tid] for tid, task in plan['tasks'].items()

@@ -25,7 +25,7 @@ from hyper_multicore.scheduler.config import (ATOMIC_ADD_VALUE_LEN, EVENT_INVALI
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, TensorSpec, SplitSpec, TensorEffect
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
-from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
+from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType, ShmemTransferEngine, ShmemTransferOptions
 from hyper_multicore.tasks.gmm_mxfp8 import Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
@@ -34,21 +34,24 @@ from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
+from .launch_contract import INDEXED_INPUT_REPLAY
 from .probability import probability_positions, declare_mx_probability_transport
 from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
-from .token_wave import TOKEN_WAVE_GMM_TILE, serialize_token_wave_plan
-from ...schedule import BUILDER_ORDER, configure_expert_queues
+from .token_wave import (TOKEN_WAVE_GMM_TILE, serialize_token_wave_plan, token_wave_dispatch_table,
+                         uses_wave_input_replay)
+from ...schedule import TOKEN_WAVE, configure_expert_queues
 
 
 @dataclass
 class _MXTaskValues(TaskSplitValue):
     compute_stages: int = 4
+    replay_events: int = 0
 
     @property
     def all_event_num(self) -> int:
         """Count the dispatch and per-expert compute events."""
-        return 1 + self.all_expert_num + self.compute_stages * self.single_rank_expert_num
+        return 1 + self.all_expert_num + self.compute_stages * self.single_rank_expert_num + self.replay_events
 
 
 @dataclass(frozen=True)
@@ -88,22 +91,21 @@ def _add_transport(graph: ComputeGraph, specs: dict[int, TensorSpec], *, forward
     """Add dispatch and combine tasks using the shared transport contract."""
     source, target, size, destination = (13, 14, 15, 12) if forward else (14, 15, 16, 13)
     payload = 11 if forward else 12
-    dispatch_output = (16 if forward else 20) if quantize_source else 0
-    for name, inputs, output, split, kind, group in (
-        ('dispatch', [1, 2, 3, 4], dispatch_output, dispatch_split, AllToAllType.DISPATCH, 'dispatch'),
-        ('combine', [source, payload, target, size], destination, combine_split, AllToAllType.COMBINE, 'combine'),
-    ):
-        fill = AllToAllFillConfig(moe_type=kind, advance='vector', event_group=1)
-        graph.add_op(OperatorNode(
-            name=name, op_type=OpType.ALLTOALL, inputs=[specs[index] for index in inputs],
-            outputs=[specs[output]], param_positions=inputs + [output], split_value=split,
-            split_spec=SplitSpec(split_inputs=None, split_output_dims=[0],
-                                 task_num_fn=lambda tsv, tile=split: (
-                                     tsv.all_expert_num * ((tsv.seq_size + tile - 1) // tile))),
-            tiling_position=-1, fill_config=fill,
-        ))
-        if group == 'dispatch':
-            fill.event_group = specs[1].shape[0]
+    _add_transfer(graph, specs, 'dispatch', [1, 2, 3, 4], (16 if forward else 20) if quantize_source else 0,
+                  dispatch_split, AllToAllType.DISPATCH)
+    _add_transfer(graph, specs, 'combine', [source, payload, target, size], destination,
+                  combine_split, AllToAllType.COMBINE)
+
+
+def _add_transfer(graph, specs, name, inputs, output, split, kind):
+    event_group = specs[1].shape[0] if kind == AllToAllType.DISPATCH else 1
+    graph.add_op(OperatorNode(
+        name=name, op_type=OpType.ALLTOALL, inputs=[specs[index] for index in inputs],
+        outputs=[specs[output]], param_positions=inputs + [output], split_value=split,
+        split_spec=SplitSpec(split_inputs=None, split_output_dims=[0],
+                             task_num_fn=lambda tsv: tsv.all_expert_num * ((tsv.seq_size + split - 1) // split)),
+        tiling_position=-1, fill_config=AllToAllFillConfig(moe_type=kind, advance='vector', event_group=event_group),
+    ))
 
 
 def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
@@ -177,6 +179,10 @@ def build_mxfp8_runtime(
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     wave_rows = spec.compute_split
+    if (wave_rows is not None) != (spec.schedule_policy == TOKEN_WAVE):
+        raise ValueError('MXFP8 compute_split must be set exactly for token_wave')
+    if wave_rows is not None and spec.pair_peer_puts:
+        raise ValueError('token_wave does not support pair_peer_puts')
     epilogue = spec.fuse_backward_epilogue and not forward
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -184,16 +190,20 @@ def build_mxfp8_runtime(
     transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
     quantize_source = transport_dtype == "mxfp8"
     requantize_dy = not forward and quantize_source
+    wave_replay = not forward and uses_wave_input_replay(spec)
+    wave_push = wave_rows is not None and spec.dispatch_mode == "push"
+    compute_stages = (3 if quantize_source else 4) if forward else (7 if spec.recompute.activation else 6)
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
-                           compute_stages=(3 if quantize_source else 4) if forward else (7 if spec.recompute.activation else 6),
+                           compute_stages=compute_stages,
+                           replay_events=spec.num_experts + spec.local_experts if wave_replay else 0,
                            dispatch_mode=spec.dispatch_mode)
     has_shared_expert = include_shared and spec.shared_intermediate_size is not None
-    overlap_weights = not forward and spec.prioritize_routed
-    independent_activation = overlap_weights and spec.recompute.activation
+    overlap_weights = not forward and wave_rows is None and spec.prioritize_routed
+    independent_activation = not forward and spec.recompute.activation and (overlap_weights or wave_rows is not None)
     head_only = (spec.ready_depth or 0) <= 1
     # Keep routed descriptors before shared descriptors when both branches are ready.
-    graph = ComputeGraph(prefer_insertion_order=has_shared_expert)
+    graph = ComputeGraph(prefer_insertion_order=has_shared_expert or wave_replay)
     specs, gmms, quants = _buffer_specs(spec, forward), [], []
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split,
                    combine_split=spec.combine_split, quantize_source=quantize_source)
@@ -252,6 +262,28 @@ def build_mxfp8_runtime(
     for stage, predecessor in predecessors.items():
         graph.add_edge(predecessor, stage)
     routed_names = {'dispatch', *predecessors}
+    def _add_wave_replay(receive, source):
+        graph.get_op('combine').fill_config.advance = 'vector_only'
+        _add_transfer(graph, specs, 'restore_input_dispatch', [1, source, 3, 4], receive,
+                      spec.dispatch_split, AllToAllType.DISPATCH)
+        _quant('restore_input_quant', MX_QUANT_TASK, h, [receive], [17, 30], first=True)
+        if not wave_push and not requantize_dy:
+            graph.add_edge('quant_dy', 'restore_input_dispatch')
+        graph.add_edge('restore_input_dispatch', 'restore_input_quant')
+        graph.add_edge('restore_input_quant', 'dw1')
+        routed_names.update(('restore_input_dispatch', 'restore_input_quant'))
+
+    if wave_replay:
+        if wave_push:
+            # Push keeps replay X independent of received dY and the Combine output.
+            receive = len(specs)
+            source = receive + 1
+            specs[receive] = TensorSpec('replay_receive', [capacity, h], receive, dtype_size=2)
+            specs[source] = TensorSpec('replay_source', [spec.local_num_tokens, h], source, dtype_size=2)
+            _add_wave_replay(receive, source)
+        else:
+            # BF16 Pull waits for readers before reusing the dY receive slot.
+            _add_wave_replay(0, 13)
     if independent_activation:
         routed_names.add('restore_activation')
     if spec.recompute.activation and not forward and (independent_activation or requantize_dy):
@@ -306,8 +338,10 @@ def build_mxfp8_runtime(
         task_count += cubes
         if spec.partial_weight_grad_dtype != "float32":
             task_count += 2 * cubes * (4 if has_shared_expert else 2)
+    shared_tiles = has_shared_expert and bool(shared_tilings.forward_tiles if forward else shared_tilings.backward_tiles)
     event_capacity, shared_event_start = expert_event_layout(
         spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size,
+        shared_events=len(shared_ops) + 1 if shared_tiles else 0,
     )
     cfg = allocate_runtime_config(task_count + 1, event_capacity, spec.local_experts, num_workers=2 * cubes)
     init_task_split_value(values)
@@ -315,8 +349,11 @@ def build_mxfp8_runtime(
     task_starts = {}
     event_bases = {}
     dx_join_tasks = range(0)
+    combine_vector_begin = 0
     for op in routed_ops:
         task_starts[op.name] = values.pre_task_num
+        if op.name == 'combine':
+            combine_vector_begin = values.pre_vector_task_num
         if op.op_type == OpType.BARRIER:
             dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, event_bases['dx'])
             continue
@@ -377,46 +414,90 @@ def build_mxfp8_runtime(
             routed_weight_event=dx_join if overlap_weights else None,
         )
         terminate_values = replace(terminate_values, pre_task_num=vector_epilogue.stop)
+    if wave_replay:
+        # Wave drains the actual Combine transfers even when Combine is filled
+        # before the replay operators in the builder's topological order.
+        terminate_values = replace(terminate_values, pre_pre_event_num=values.all_event_num - 1,
+                                   pre_event_num=values.all_event_num)
     add_terminate(cfg, terminate_values, combine.task_num)
-    middle_vectors = sum(op.task_num for op in routed_ops
-                         if op.op_type in (OpType.QUANTIZE, OpType.SWIGLU_QUANT, OpType.SWIGLU_GRAD_QUANT))
-    revise_task_queue(cfg, values, graph.get_op('dispatch').task_num, middle_vectors, combine.task_num)
+    dispatch_count = graph.get_op('dispatch').task_num
+    revise_task_queue(cfg, values, dispatch_count, combine_vector_begin - dispatch_count, combine.task_num)
     if vector_epilogue:
         start = cfg.task_index_num[1]
         cfg.vector_task_indices[start:start + len(vector_epilogue)] = list(vector_epilogue)
         cfg.task_index_num[1] += len(vector_epilogue)
     add_dynamic_data(cfg, values, glist)
+    replay_gets = range(0)
+    if wave_replay:
+        start = task_starts['restore_input_dispatch']
+        replay_gets = range(start, start + graph.get_op('restore_input_dispatch').task_num)
+        event = cfg.all_tasks[start].trigger_event
+        if not wave_push:
+            cfg.all_event_num_triggers[event:event + spec.local_experts] = [cubes] * spec.local_experts
     cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
     source_quant_event = 0
-    if forward and quantize_source:
+    if quantize_source and (forward or wave_replay):
         source_quant_event = values.all_event_num + 2
         ready_leader = spec.dispatch_mode == 'push' and spec.ep_size > 1 and cubes > 1
         cfg.all_event_num_triggers[source_quant_event] = cubes - int(ready_leader)
     validate_runtime_config(cfg, values, cubes)
-    # The wave worker reuses the transport queues and the expert task templates.
-    queue_spec = spec if wave_rows is None else replace(spec, schedule_policy=BUILDER_ORDER)
     # Give the fused token restore a chance to overlap direct FP32 weight gradients.
     shared_restore_event = EVENT_INVALID_ID
     if epilogue and overlap_weights and spec.partial_weight_grad_dtype == "float32":
         shared_restore_event = shared_events.get('shared_dx', EVENT_INVALID_ID)
-    cfg = configure_expert_queues(cfg, graph, queue_spec, forward=forward, cube_path=cube_path,
+    cfg = configure_expert_queues(cfg, graph, spec, forward=forward, cube_path=cube_path,
                                   deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
                                   shared_candidates=shared_candidates, weight_candidates=weight_candidates,
                                   shared_output_event=shared_restore_event,
-                                  vector_epilogue=vector_epilogue)
+                                  vector_epilogue=vector_epilogue, wave_transfers=replay_gets,
+                                  shared_ready_depth=8 if shared_tiles else 1)
     wave_descriptor = b""
     if wave_rows is not None:
         # Each vector worker drains its paired Cube's FIX ring before completing.
-        cfg.all_event_num_triggers[cfg.completion_event] = 2 * cubes
+        if cfg.completion_event:
+            cfg.all_event_num_triggers[cfg.completion_event] = 2 * cubes
+        if not forward and (not epilogue or spec.partial_weight_grad_dtype == "float32"):
+            for stage in weight_stages:
+                begin = task_starts[stage]
+                for tid in range(begin, begin + graph.get_op(stage).task_num):
+                    cfg.all_tasks[tid].trigger_event = EVENT_INVALID_ID
+        dispatch = graph.get_op('dispatch')
+        dispatch_fragments = dispatch.task_num // spec.num_experts
+        dispatch_routes, dispatch_table = token_wave_dispatch_table(cfg, spec, task_starts['dispatch'],
+                                                                    dispatch_fragments)
+        if requantize_dy or (not forward and spec.apply_probs_before_fc2 and spec.recompute.activation):
+            # Column requantization and weighted activation replay consume the complete expert.
+            stage = 'quant_dy' if requantize_dy else 'restore_activation'
+            event = cfg.all_tasks[task_starts[stage]].dependent_event
+            cfg.all_event_num_triggers[event:event + spec.local_experts] = [1 if wave_push else cubes] * spec.local_experts
+        if wave_replay:
+            transport_flags = ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP
+            for offset, replay_id in enumerate(replay_gets):
+                dispatch_flags = cfg.all_tasks[task_starts['dispatch'] + offset].extra_value_1
+                cfg.all_tasks[replay_id].extra_value_1 |= dispatch_flags & transport_flags
+                if spec.fuse_token_permute:
+                    cfg.all_tasks[replay_id].extra_value_0 = INDEXED_INPUT_REPLAY
         wave_descriptor = serialize_token_wave_plan(
             receive_capacity=capacity, local_experts=spec.local_experts, compute_split=wave_rows,
-            stage_tasks=tuple(task_starts[stage] for stage in (*combine_path, *weight_stages)),
+            stage_tasks=((task_starts['quant_dy'],) if requantize_dy else ()) +
+                        ((0xFFFFFFFF,) if forward and quantize_source else ()) +
+                        tuple(task_starts[stage] for stage in (*combine_path, *weight_stages)),
+            dispatch_task=task_starts['dispatch'], dispatch_split=dispatch.split_value,
+            dispatch_size_slot=dispatch.param_positions[3], dispatch_fragments=dispatch_fragments,
+            dispatch_routes=dispatch_routes, dispatch_table=dispatch_table,
+            restore_activation_task=task_starts.get('restore_activation', 0xFFFFFFFF),
+            restore_input_dispatch=task_starts.get('restore_input_dispatch', 0xFFFFFFFF),
+            restore_input_quant=task_starts.get('restore_input_quant', 0xFFFFFFFF),
         )
         cfg.schedule_info.update(policy=spec.schedule_policy, compute_split=wave_rows,
                                  wave_descriptor_sha256=sha256(wave_descriptor).hexdigest(),
                                  template_stages=cfg.schedule_info.pop('stages'))
+        if shared_tiles:
+            cfg.schedule_info['shared_compute_split'] = spec.shared_compute_split
+        if wave_push:
+            cfg.schedule_info['push_dispatch_tasks'] = (task_starts['dispatch'], dispatch.task_num)
     if epilogue:
         describe_epilogue(graph, epilogue_ops)
     if forward and spec.fuse_token_unpermute:

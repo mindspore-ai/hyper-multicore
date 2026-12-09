@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "kernel_operator.h"
 #include "route_validation.h"
+#include "contracts/mx_token_wave.h"
 
 // Shared lowering of the current [source,expert] count table. The exact-count
 // and bounded entries use the same offsets, units, partitioning and stores.
@@ -218,7 +219,8 @@ __aicore__ inline void LoadDestinationColumns(LocalTensor<int32_t> counts, GM_AD
 template <typename Validation>
 __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, MetadataScratch& scratch,
     GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes, int32_t begin, int32_t owned,
-    int32_t programs, Validation& validation) {
+    int32_t programs, Validation& validation,
+    __gm__ MulticoreMx::WaveDestination *wave_destinations, int32_t compute_rows) {
     const auto& [p, e, rank, hidden, stride, local, row_stride, header, span,
                  offset_unit_bytes, size_unit_bytes] = layout;
     auto& [counts, out, length, groups] = scratch;
@@ -236,6 +238,7 @@ __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, Me
     }
     for (int32_t dest = begin; dest < begin + owned; ++dest) {
         int64_t prefix = 0;
+        uint32_t tile_prefix = 0;
         for (int32_t j = 0; j < local; ++j) {
             int64_t source_prefix = 0;
             const int64_t step = compact_columns ? local_stride : row_stride;
@@ -255,6 +258,12 @@ __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, Me
                 source_prefix = SumCounts(counts, base, step, 0, rank, unchecked);
                 groups.SetValue(j, prefix + source_prefix);
                 source_prefix += SumCounts(counts, base, step, rank, p, unchecked);
+            }
+            if (wave_destinations != nullptr) {
+                auto entry = wave_destinations + dest * local + j;
+                AscendC::WriteGmByPassDCache(&entry->row_begin, static_cast<uint32_t>(prefix));
+                AscendC::WriteGmByPassDCache(&entry->tile_begin, tile_prefix);
+                tile_prefix += source_prefix / compute_rows + (source_prefix % compute_rows != 0);
             }
             prefix += source_prefix;
             if (dest == rank) groups.SetValue(j, prefix);
@@ -281,7 +290,8 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     int32_t p, int32_t e, int32_t rank, int32_t hidden, int32_t stride, int32_t group,
     int32_t programs, int32_t bytes, int32_t row_stride, int32_t header,
     Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0,
-    GM_ADDR index_ranges = nullptr) {
+    GM_ADDR index_ranges = nullptr, __gm__ MulticoreMx::WaveDestination *wave_destinations = nullptr,
+    int32_t compute_rows = 0) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
     pipe.InitBuffer(buffer, bytes);
@@ -304,7 +314,8 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
             BuildSourceMetadata<Summarize>(layout, scratch, input, offsets, sizes, summary, begin, owned, validation,
                                            index_ranges);
         } else {
-            BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation);
+            BuildDestinationMetadata(layout, scratch, input, offsets, sizes, begin, owned, programs, validation,
+                                     wave_destinations, compute_rows);
         }
     }
     if (zero_bytes > 0) {

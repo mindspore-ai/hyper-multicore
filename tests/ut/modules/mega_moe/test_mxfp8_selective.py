@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Weighted MX task ABI and selective replay dependency checks (no device execution)."""
+from collections import OrderedDict
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -25,11 +26,13 @@ import pytest
 import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
@@ -191,6 +194,59 @@ def test_input_recompute_preserves_shared_workspace_generation_offset():
     assert not runtime.shared_buffer_names
 
 
+def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
+    """The public option must reach replay without using the main graph's Wave ABI."""
+    layer = MegaMoeExperts(
+        hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
+        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull',
+                                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
+        recompute_options=MegaMoeRecomputeOptions(permute=True),
+    )
+    try:
+        options = layer._resource_group.specification
+        resources = backend.Resources.__new__(backend.Resources)
+        resources.spec = _spec(schedule_policy=options['schedule_policy'], compute_split=options['compute_split'],
+                               recompute=options['recompute'], transport_engine='udma')
+        resources._token_capacity = 128
+        resources._plans = OrderedDict()
+        resources.launch_cache = OrderedDict()
+        plan = resources.plan_for_capacity(512, torch.device('cpu'))
+        replay = plan.input_recompute
+        assert plan.forward.wave is not None and plan.backward.wave is not None
+        assert replay.wave is None
+        assert replay.event_capacity == plan.forward.event_capacity
+        assert [op.name for op in replay.host.graph.topological_sort()] == ['dispatch', 'quant_x']
+
+        launch = Mock()
+        monkeypatch.setattr(execution, 'launch_mxfp8_experts', launch)
+        adapter = execution.MXFP8Execution(resources)
+        for runtime, direction, expected_version in ((replay, 'forward', 1), (plan.backward, 'backward', 2)):
+            buffers = [torch.empty(1, dtype=torch.uint8)] * runtime.host.buffer_count
+            events = torch.empty(runtime.event_capacity * 4, dtype=torch.uint8)
+            adapter._launch(buffers, runtime, events, direction)
+            assert launch.call_args.kwargs['spec'] is runtime.spec
+            assert launch.call_args.kwargs['direction'] == direction
+            metadata = MxLaunchDescriptor.from_buffer_copy(bytes(launch.call_args.args[-1].tolist()))
+            assert metadata.version == expected_version
+            assert metadata.buffer_count == len(buffers)
+            assert metadata.wave_buffer == (runtime.host.buffer_count if expected_version == 2 else 0)
+    finally:
+        layer.close()
+
+
+def test_indexed_wave_replay_uses_templates_without_routed_priority():
+    """Indexed replay belongs to the backward Wave graph regardless of routed priority."""
+    spec = _spec(
+        schedule_policy='token_wave', compute_split=256, transport_engine='udma',
+        fuse_token_permute=True, apply_probs_before_fc2=True, prioritize_routed=False,
+        recompute=MegaMoeRecomputeOptions(permute=True),
+    )
+    runtime = build_mxfp8_runtime(spec, forward=False)
+    start, count = runtime.config.schedule_info['template_stages']['restore_input_quant']
+    assert count == spec.local_experts * spec.num_cube_cores
+    assert set(range(start, start + count)) <= runtime.config.template_task_ids
+
+
 def test_mismatched_recompute_is_rejected_before_ep_kernel_submission(monkeypatch):
     """Different replay launch counts must converge as a configuration error, not hang."""
 
@@ -273,7 +329,7 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
         seen.append('_allocate_gradients')
         raise StopAfterReplay
     monkeypatch.setattr(execution, '_quantized_buffers', _allocate_gradients)
-    meta = execution._ExecutionMetadata(SimpleNamespace(spec=spec), tuple(hidden.shape), 4, torch.float32)
+    meta = execution._ExecutionMetadata(SimpleNamespace(spec=spec, input_recompute=object()), tuple(hidden.shape), 4, torch.float32)
     with pytest.raises(StopAfterReplay):
         adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
