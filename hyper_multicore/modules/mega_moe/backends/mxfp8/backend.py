@@ -145,7 +145,8 @@ class Resources(_MegaMoeExecutionResources):
             capacity = min(self.spec.ep_size * tokens * self.spec.top_k, (1 << 32) - 1)
             return token_wave_route_scratch_bytes(self.spec, capacity), None
         scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
-        return 0, prepare_shared_forward_buffers(hidden, self.spec.shared_intermediate_size, scratch_bytes, bounded=True)
+        return 0, prepare_shared_forward_buffers(
+            hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
 
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
@@ -161,7 +162,9 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        key = (coverage, capacity, None if shared_tilings is None else shared_tilings.rows)
+        shared_key = None if shared_tilings is None else (
+            shared_tilings.rows, self.spec.shared_single_axis and shared_tilings.backward is not None)
+        key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
         spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
 

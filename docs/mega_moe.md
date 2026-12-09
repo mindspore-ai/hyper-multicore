@@ -538,6 +538,22 @@ Top-K ≥ 2 复用已有的 `workspace token 容量 × top_k` 行。Top-1 预留
 Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPrefetch`，沿用触发该预取的 Dispatch 任务 ID。
 `Dispatch_IndexPrefetch` 的耗时包含索引 GET 和之前的准备，准备耗时可在 `prefix_duration_us` 字段中查看。
 
+### 共享专家单轴量化
+
+在融合 MXFP8 共享专家中，可用 `MegaMoeTuningOptions(shared_single_axis=True)` 按消费者拆分行列量化，默认关闭。
+此选项适用于 Push 和 Pull，复用现有 `shared_activation` 和 `shared_full` 的重算行为。
+
+| 共享重计算 | 前向 X | 前向 SwiGLU | 反向 |
+| --- | --- | --- | --- |
+| 关闭 | 入口行量化，AIV0 单独做列量化并保存 | 双轴量化并保存列结果 | 直接消费保存的 X 和激活列结果 |
+| 选择重计算 | 入口行量化，AIV0 单独做列量化并保存 | 行量化，保存 FC1 输出 | 从 FC1 输出恢复激活列表示 |
+| 全量重计算 | 行量化，保存原始 X | 行量化 | X 双轴量化，行表示供 FC1 重算，列表示供 dW1。随后只恢复激活列表示 |
+
+入口行表示就绪后，共享 BMM1 可以启动。共享 BMM2 等待共享 SwiGLU 的行表示。
+需要保存 `X_col` 时，列量化等待共享 SwiGLU，若共享 BMM2 使用 Stream-K 则等待其 Vector 归并。
+前向优先调度终点为 `down` 时，列量化进入共享候选队列。其他配置下列量化留在 AIV0 队尾。
+前向推理只生成 X 和激活的行表示。共享梯度的 `dY` 和 `dU` 继续做双轴量化。
+
 ### MXFP8 Dispatch
 
 在已启用设备路由的 `ascend950` UDMA 环境中，可为整专家 MXFP8 执行器设置以下选项。
