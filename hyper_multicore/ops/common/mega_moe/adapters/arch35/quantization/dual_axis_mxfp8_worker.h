@@ -246,9 +246,10 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
                       start, row_begin, row_count, axes, row_quant_ub_bytes, probability, origin, grad_probability, input_scale);
 }
 
-__aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list,
-                                        const __gm__ MxLaunchDescriptor* launch,
-                                        int64_t row_begin = 0, int64_t row_count = -1) {
+// Whole-expert and Wave queues share the quantization provider.
+__aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
+    const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch,
+    int64_t row_begin = 0, int64_t row_count = -1) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
   const auto axes = static_cast<MxQuantAxes>(task.extra_value_1);
   const bool row_only = axes == MxQuantAxes::ROW;
@@ -273,6 +274,12 @@ __aicore__ inline void ExecuteMxQuantTask(const MulticoreRuntime::TaskDesc& task
   if (!IsMxQuantDescriptorValid(record) || record.task_type != static_cast<uint32_t>(task.task_type)) {
     AscendC::Trap();
     return;
+  }
+  if (task.task_split_value > 1) {
+    const uint64_t columns = static_cast<uint64_t>(record.columns) * (task.task_type ==
+        MulticoreRuntime::TaskType::TASK_MX_SWIGLU_QUANT ? 2 : 1);
+    row_begin = task.inputs[0].base_ptr_offset / columns;
+    row_count = task.task_split_value - 1;
   }
   GM_ADDR probability = nullptr;
   GM_ADDR origin = nullptr;

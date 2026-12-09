@@ -32,7 +32,6 @@ from hyper_multicore.diagnostics.common.session import _reset_active_session_for
 from hyper_multicore.diagnostics import DiagnosticAction, schedule
 from hyper_multicore.diagnostics.profiler import api as torch_profiler
 from hyper_multicore.diagnostics.profiler.cycle_trace import _thread_metadata_events
-from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import token_wave_track
 from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments
 from hyper_multicore.diagnostics.common.session import _get_active_session
 from hyper_multicore.torch import ops as multicore_adapter
@@ -217,28 +216,78 @@ def test_warmup_reuses_all_pending_buffers_without_exporting_warmup():
     assert all(buffer.cpu_calls == 1 and buffer.storage.released for buffer in buffers)
 
 
+def test_annotation_failures_keep_base_trace_at_pending_limit():
+    runtime = _FakeRuntime()
+    profiler = torch_profiler.mega_kernel_profile(detailed_task_names=True, max_pending_calls=1)
+
+    def capture_failed(_granularity):
+        raise ValueError("missing Wave metadata")
+
+    def annotate_failed(_granularity):
+        def annotate(trace):
+            next(item for item in trace["traceEvents"] if item["ph"] == "X")["name"] = "Partial"
+            raise ValueError("invalid Wave membership")
+
+        return annotate
+
+    def capture_succeeded(granularity):
+        assert granularity == "task"
+
+        def annotate(trace):
+            event = next(item for item in trace["traceEvents"] if item["ph"] == "X")
+            event["name"] += "_tile_6"
+
+        return annotate
+
+    with (
+        patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
+        patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
+        profiler,
+    ):
+        for capture in (capture_failed, annotate_failed, capture_succeeded):
+            call = profiler.acquire_call(runtime, None, "forward")
+            call.capture_trace_annotation = capture
+            call.complete()
+        assert runtime.parse_calls == []
+
+    trace = profiler._last_trace
+    assert trace["megaKernelCycleTrace"]["warnings"] == [
+        "Invocation 0 trace annotation unavailable: missing Wave metadata",
+        "Invocation 1 trace annotation failed: invalid Wave membership",
+    ]
+    assert [(item["args"]["invocation_id"], item["name"]) for item in trace["traceEvents"] if item["ph"] == "X"] == [
+        (0, "Compute"), (1, "Compute"), (2, "Compute_tile_6"),
+    ]
+
+
 def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     ordinary = LaunchArguments(object(), None, None, None)
-    runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")
-    context = SimpleNamespace(runtime=runtime, ordinary_arguments=lambda: ordinary)
+    runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert",
+                              rank=2, device_id=7)
+    context = SimpleNamespace(runtime=runtime, direction="forward", ordinary_arguments=lambda: ordinary)
     with torch_profiler.mega_kernel_profile(granularity="wave") as profiler:
         assert profiler.lightweight is True
-        assert profiler.prepare_call(context).runtime_config is ordinary.runtime_config
+        with profiler.prepare_call(context) as call:
+            assert call.runtime_config is ordinary.runtime_config
+        profiler.prepare_call(context).cancel()
     result = profiler.export_chrome_trace(tmp_path / "trace.json")
     assert result["megaKernelCycleTrace"]["unsupportedWaveCalls"] == {"WholeExpert": 1}
+    assert result["megaKernelCycleTrace"]["skippedInvocations"] == [{
+        "invocationId": 0, "step": 0, "direction": "forward", "kernelName": "WholeExpert", "rank": 2, "deviceId": 7,
+    }]
     assert result["traceEvents"] == []
 
     accumulator = torch_profiler._TraceAccumulator(0)
     for workers in (((1, 0), (2, 5)), ((1, 1), (2, 0), (2, 1), (2, 5))):
         records = [dict(core_type=core, block_id=block) for core, block in workers]
-        events = _thread_metadata_events(0, 0, "TokenWave", records, profile_track=token_wave_track)
+        events = _thread_metadata_events(0, 0, "TokenWave", records)
         accumulator._append_events(events, None, 0)  # Metadata needs no invocation context.
     names = {event["tid"]: event["args"]["name"] for event in accumulator.trace_events
              if event["name"] == "thread_name"}
     order = {names[event["tid"]]: event["args"]["sort_index"] for event in accumulator.trace_events
              if event["name"] == "thread_sort_index"}
     assert len(set(order.values())) == len(order)
-    assert sorted(order, key=order.get) == ["AIC/0", "AIC/1", "AIV0/0", "AIV1/0", "AIV1/2"]
+    assert sorted(order, key=order.get) == ["AIC/0", "AIC/1", "AIV/0", "AIV/1", "AIV/5"]
 
 
 class _FakeNpu:

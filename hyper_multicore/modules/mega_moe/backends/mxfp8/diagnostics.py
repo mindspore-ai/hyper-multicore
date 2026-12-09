@@ -18,13 +18,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
+from itertools import accumulate
 from typing import Any, Callable, Sequence
 
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
+from hyper_multicore.diagnostics.common.graph import operator_diagnostic_name
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
 from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
-from .token_wave import token_wave_profile_records
+from .token_wave import read_token_wave_packets, token_wave_profile_records, uses_wave_input_replay
 
 _SCOPE = ContextVar('mx_profile_scope', default=None)
 
@@ -65,7 +68,7 @@ def resolve_mx_profile_owner(operator: Any, task: Any, context: MxProfileOwnerCo
         expert = task.task_index // tasks_per_expert
         if not 0 <= expert < spec.num_experts:
             raise ValueError('MX transport profiling expert index is out of range.')
-        if operator.name == 'dispatch' and spec.dispatch_mode == 'push':
+        if operator.name != 'combine' and spec.dispatch_mode == 'push':
             return expert
         return base + expert % spec.local_experts
     workers, remainder = divmod(operator.task_num, spec.local_experts)
@@ -95,37 +98,40 @@ def mx_profile_capture_enabled() -> bool:
     return True
 
 
-def token_wave_track(core_type: int, block_id: int) -> tuple[str, int]:
-    """Place Cube lanes before the two Vector workers paired with each Cube."""
-    if core_type == 1:
-        return f"AIC/{block_id}", block_id
-    return f"AIV{block_id % 2}/{block_id // 2}", (1 + block_id % 2) * 32 + block_id // 2
-
-
 _DISPATCH_INDEX_PREFETCH = 0x1000C
 
 
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     """Create the profiler binding for this native graph."""
-    floors = None
-    if host.wave_descriptor:
-        floors = token_wave_profile_records(host.wave_descriptor, spec.local_experts)
-    if ((spec.fuse_token_permute or spec.fuse_token_unpermute)
-            and host.native_operator == 'HyperMegaMoeMxfp8' and not host.wave_descriptor):
-        cfg = host.config
-        queues = [range(q.begin, q.end, q.stride) for q in cfg.worker_queues[spec.num_cube_cores:]]
-        # Reserve records for the worker prologue, prefetch and Unpermute.
-        vector_records = max((4 * len(queue) for queue in queues), default=0)
-        vector_records += (int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
-                           + int(spec.forward_dispatch_dtype == "mxfp8"))
-        floors = {'task': (0, vector_records)}
+    floors = (token_wave_profile_records(host.wave_descriptor, spec.local_experts, host.config, host.gmm_descriptors)
+              if host.wave_descriptor else None)
+    if floors and host.shared_buffer_names:
+        def max_tasks(queues):
+            return max(len(range(queue.begin, queue.end, queue.stride)) for queue in queues)
+
+        cubes = spec.num_cube_cores
+        queues = host.config.worker_queues
+        aic, aiv = max_tasks(queues[:cubes]), max_tasks(queues[cubes::2])
+        early = spec.shared_stage_endpoints[0 if host.config.schedule_info['phase'] == 'forward' else 1] is not None
+        for name, records in (('wave', 1), ('task', 3 + early)):
+            cube_floor, vector_floor = floors[name]
+            floors[name] = (cube_floor + records * aic, vector_floor + records * aiv)
+    if host.native_operator == 'HyperMegaMoeMxfp8':
+        # Each worker emits at most one record per additional forward stage.
+        extra = (int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
+                 + int(spec.forward_dispatch_dtype == "mxfp8"))
+        if extra and floors:
+            floors = {name: (aic, aiv + extra) for name, (aic, aiv) in floors.items()}
+        elif extra:
+            queues = host.config.worker_queues[spec.num_cube_cores:]
+            vector_records = max((4 * len(range(q.begin, q.end, q.stride)) for q in queues), default=0)
+            floors = {'task': (0, vector_records + extra)}
     return prepare_mega_kernel_diagnostics(
         host.graph, host.config, kernel_name=host.native_operator, parameter_count=RUNTIME_INPUT_COUNT, device=device,
         rank=spec.rank_id, owner_label='Expert', owner_resolver=resolve_mx_profile_owner,
         owner_context=MxProfileOwnerContext(spec), execution_mode='event_driven',
         vector_worker_stride=1,
         profile_record_floors=floors,
-        profile_track=token_wave_track if host.wave_descriptor else None,
         profile_stage_names={_DISPATCH_INDEX_PREFETCH: 'Dispatch_IndexPrefetch',
                              0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow',
                              0x1000F: 'ReadyHandshake', 0x10010: 'WaitForDispatchReady',
@@ -135,14 +141,141 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     )
 
 
-def profile_mx_launch(
-    buffers: Sequence[Any], runtime: Any, events: Any, spec: Any, direction: str,
-    prepare: Callable, launch: Callable, *, scope: dict[str, str] | None = None,
-) -> None:
+def _transfer_profile_tiles(args, transport, spec, expert_starts):
+    """Resolve the same expert-local intersection as the transfer worker."""
+    offsets, sizes, split, mode = transport
+    fragments = (spec.local_num_tokens + split - 1) // split
+    route, slot = divmod(args['stage_task_index'], fragments)
+    if mode == 'push' and route // spec.local_experts != spec.rank_id:
+        return ()
+    rows = min(split, sizes[route] // spec.hidden_size - slot * split)
+    if rows <= 0:
+        return ()
+    row_start, tile_start = expert_starts[route % spec.local_experts]
+    offset = offsets[route] // spec.hidden_size + slot * split - row_start
+    first = tile_start + offset // spec.compute_split
+    last = tile_start + (offset + rows - 1) // spec.compute_split
+    return tuple(range(first, last + 1))
+
+
+def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport,
+                               resolve_task_index):
+    """Add exact Wave membership and row-tile labels to a completed invocation."""
+    events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
+    if not events:
+        return
+    detailed = trace['megaKernelCycleTrace']['detailedTaskNames']
+    names = {}
+    tiles_by_wave = {}
+    waves_by_tile = {}
+    experts_by_schedule = {}
+    for wave_id, (stage, members) in enumerate(packets):
+        if stage < 2:
+            name = wave_stages[stage]
+            names[wave_id] = f'{name}_wave{wave_id}'
+            tiles_by_wave[wave_id] = members
+            for tile in members:
+                waves_by_tile[name, tile] = wave_id
+        else:
+            experts_by_schedule[wave_id] = members[0]
+
+    tile_counts = [(end - start + spec.compute_split - 1) // spec.compute_split
+                   for start, end in zip(row_ends, row_ends[1:])]
+    expert_starts = tuple(zip(row_ends, accumulate(tile_counts, initial=0)))
+    for event in events:
+        args = event['args']
+        stage = args.get('task_stage')
+        tiles = ()
+        if args.get('end_kind') == 'fix_observed':
+            tile = args['tile_id']
+            wave = waves_by_tile.get((stage, tile))
+            base = names[wave] if wave is not None else stage
+            if wave is not None:
+                args['wave_id'] = wave
+            if detailed:
+                event['name'] = f'{base}_FIX_task{tile + 1}'
+            tiles = (tile,)
+        elif 'wave_id' in args:
+            wave = args['wave_id']
+            if detailed:
+                event['name'] = names[wave]
+            tiles = tiles_by_wave[wave]
+        elif 'schedule_index' in args:
+            local_expert = experts_by_schedule[args.pop('schedule_index')]
+            expert = spec.rank_id * spec.local_experts + local_expert
+            index = local_expert * spec.num_cube_cores + args['block_id']
+            args.update(task_id=args.pop('task_template_id') + index, owner_id=expert,
+                        stage_task_index=index, task_number=index + 1)
+            if detailed:
+                event['name'] = f'Expert{expert}_{stage}_task{index + 1}'
+        elif 'tile_id' in args:
+            tiles = (args['tile_id'],)
+            if detailed and args.get('n_block', -1) >= spec.num_cube_cores:
+                event['name'] += f"_n_{args['n_block']}"
+        elif stage in quant_stages:
+            tiles = (args['stage_task_index'],)
+            index = resolve_task_index(args['task_id'])
+            args.update(stage_task_index=index, task_number=index + 1)
+        elif stage in transport:
+            tiles = _transfer_profile_tiles(args, transport[stage], spec, expert_starts)
+        if tiles:
+            args['tile_ids'] = list(tiles)
+            if len(tiles) == 1:
+                args['tile_id'] = tiles[0]
+            if detailed:
+                event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
+
+
+def _capture_token_wave_annotation(granularity, *, spec, quant_stages, wave_stages, descriptor, scratch,
+                                   group_list, routes, resolve_task_index, replay_dispatch=None):
+    """Snapshot only per-invocation metadata and release Device tensors at the drain."""
+    packets = read_token_wave_packets(scratch, descriptor, spec.local_experts) if granularity == 'wave' else ()
+    transport = {stage: (offsets.cpu().tolist(), sizes.cpu().tolist(), split, mode)
+                 for stage, (offsets, sizes, split, mode) in routes.items()}
+    if replay_dispatch is not None:
+        replay, dispatch = replay_dispatch
+        transport[replay] = transport[dispatch]
+    return partial(_annotate_token_wave_trace, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
+                   packets=packets, row_ends=[0, *group_list.cpu().tolist()], transport=transport,
+                   resolve_task_index=resolve_task_index)
+
+
+def _token_wave_annotation_capture(buffers, host, spec, direction):
+    """Bind read-only route operands and stage labels from the launch graph."""
+    graph = host.graph
+    quant, activation, first, last = (('quant_x', 'swiglu_quant', 'up', 'down') if direction == 'forward'
+                                      else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
+    quant_ops = (activation,) if direction == 'forward' and spec.forward_dispatch_dtype == 'mxfp8' else (quant, activation)
+    quant_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in quant_ops)
+    wave_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (first, last))
+    transport = {}
+    # A Pull reads its local destination. A Combine writes from its local source.
+    for role, offset_slot in (('dispatch', 0), ('combine', 2)):
+        op = graph.get_op(role)
+        positions = op.param_positions
+        mode = spec.dispatch_mode if role == 'dispatch' else 'combine'
+        transport[operator_diagnostic_name(op)] = (
+            buffers[positions[offset_slot]], buffers[positions[3]], op.split_value, mode)
+    replay_dispatch = None
+    if direction == 'backward' and uses_wave_input_replay(spec):
+        replay_dispatch = tuple(operator_diagnostic_name(graph.get_op(role))
+                                for role in ('restore_input_dispatch', 'dispatch'))
+    return partial(_capture_token_wave_annotation, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
+                   descriptor=host.wave_descriptor, scratch=buffers[-1],
+                   group_list=buffers[graph.get_op(first).param_positions[2]], routes=transport,
+                   replay_dispatch=replay_dispatch,
+                   resolve_task_index=lambda task_id: int(host.config.all_tasks[task_id].task_index))
+
+
+def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any,
+                      direction: str, prepare: Callable, launch: Callable, *, scope=None) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
+    capture = (_token_wave_annotation_capture(buffers, runtime.host, runtime.spec, direction)
+               if runtime.wave is not None else None)
     with runtime.diagnostics.launch(
-            parameters, direction=direction, event_counters=events, tags=scope) as call:
+            parameters, direction=direction, event_counters=events, tags=scope,
+            capture_trace_annotation=capture) as call:
         # Use master's diagnostic lifecycle; normal launches bypass it entirely.
-        descriptor = prepare(buffers, call.runtime_config_tensor, call.event_counters, spec)
+        descriptor = prepare(buffers, call.runtime_config_tensor, call.event_counters, runtime.spec)
         launch(buffers, call.runtime_config_tensor, call.event_counters, call.diagnostic_buffer, descriptor)

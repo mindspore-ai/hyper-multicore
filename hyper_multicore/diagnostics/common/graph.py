@@ -41,7 +41,6 @@ class DiagnosticSpec:
     profile_extra_aic_records_per_task: int = 0
     profile_extra_aiv_records_per_worker: int = 0
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None
     profile_stage_names: Mapping[int, str] | None = None
     profile_separate_spans: frozenset[int] = frozenset()
 
@@ -179,7 +178,7 @@ def _validate_task_ports(
 
 
 def _validate_task_schedule(runtime_config: RuntimeConfigC, graph_task_count: int) -> None:
-    """Reject missing, duplicated or unmapped compute tasks in Device queues."""
+    """Validate Device schedules, including templates addressed directly by workers."""
     queues = (runtime_config.cube_task_indices, runtime_config.vector_task_indices, runtime_config.mix_task_indices)
     scheduled_ids = _scheduled_task_ids(runtime_config)
     seen = set()
@@ -188,7 +187,11 @@ def _validate_task_schedule(runtime_config: RuntimeConfigC, graph_task_count: in
             if task_id in seen:
                 raise ValueError(f"task {task_id} appears more than once in Device schedules")
             seen.add(task_id)
-    missing = set(range(graph_task_count)) - scheduled_ids
+    graph_ids = set(range(graph_task_count))
+    templates = getattr(runtime_config, "template_task_ids", ())
+    if scheduled_ids.intersection(templates) or not graph_ids.issuperset(templates):
+        raise ValueError("Device templates must be unqueued tasks belonging to graph stages")
+    missing = graph_ids.difference(scheduled_ids, templates)
     if missing:
         raise ValueError(f"graph tasks are absent from Device schedules: {sorted(missing)}")
     for task_id in scheduled_ids | set(range(int(runtime_config.task_num))):

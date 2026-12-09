@@ -575,6 +575,68 @@ def test_mxfp8_token_wave():
         dist.destroy_process_group()
 
 
+def test_mxfp8_token_wave_indexed_push():
+    """Compare the complete indexed Push combination against the expert policy."""
+    from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("npu", local_rank)
+    torch.npu.set_device(local_rank)
+    dist.init_process_group("hccl", device_id=device)
+    try:
+        rank, ep = dist.get_rank(), dist.get_world_size()
+        assert ep == 8
+        if not torch.npu.get_device_name(local_rank).startswith("Ascend950"):
+            write_evidence({"rank": rank, "status": "unsupported"})
+            return
+        start_shmem_lifetime()
+        tokens, hidden, width, shared_width, local_experts, top_k = 4096, 2304, 2560, 2304, 8, 6
+        rng = torch.Generator().manual_seed(5587 + rank)
+
+        def sample(shape, scale):
+            return (torch.randn(shape, generator=rng) * scale).to(device=device, dtype=torch.bfloat16)
+
+        x = sample((tokens, hidden), 0.25).requires_grad_()
+        dy = sample(x.shape, 0.25)
+        shapes = ((local_experts, hidden, 2 * width), (local_experts, width, hidden),
+                  (2 * shared_width, hidden), (hidden, shared_width))
+        weights = tuple(_weight_root(sample(shape, 0.02), torch.bfloat16) for shape in shapes)
+        probs = sample((tokens, top_k), 0.5).float().softmax(-1).requires_grad_()
+        num_experts = local_experts * ep
+        ids = (torch.arange(tokens * top_k) + rank * local_experts) % num_experts
+        counts = torch.bincount(ids, minlength=num_experts).to(device=device, dtype=torch.int32)
+        ids = ids.view(tokens, top_k).to(device)
+        results = []
+        for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, None)):
+            scheduler = MegaMoeSchedulerOptions(policy=policy, queue_ready_lookahead=lookahead, prioritize_routed=True,
+                                                prioritize_shared={"forward": "down", "backward": "dx"})
+            with closing(MegaMoeExperts(
+                hidden_size=hidden, intermediate_size=width, num_experts=num_experts, top_k=top_k,
+                precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=shared_width,
+                numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
+                                                      apply_probs_before_fc2=True),
+                recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
+                tuning_options=MegaMoeTuningOptions(
+                    dispatch_mode="push", dispatch_split=128, combine_split=128, compute_split=split,
+                    udma_dual_qp=True, pair_peer_puts=False, forward_dispatch_dtype="mxfp8",
+                    fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                    scheduler=scheduler),
+            )) as layer:
+                values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
+                with torch.no_grad():
+                    output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
+                                   shared_expert_weights=weights[2:])
+                results.append(tuple(value.detach().cpu() for value in (*values, output)))
+
+        expected, actual = results
+        checks = _compare_outputs(actual[:-1], expected[:-1])
+        checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
+        assert all(check["bitwise"] for check in checks), (rank, checks)
+        write_evidence({"rank": rank, "status": "passed", "checks": checks})
+    finally:
+        dist.destroy_process_group()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--poison-weight-gradients', action='store_true')

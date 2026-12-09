@@ -17,9 +17,14 @@ struct TokenTile {
 class TokenWaveState {
  public:
   __aicore__ inline TokenWaveState(const TokenWavePlan &plan, __gm__ uint32_t *storage,
-                                  __gm__ int64_t *group_list, uint32_t experts, uint32_t cubes)
+                                  __gm__ int64_t *group_list, uint32_t experts, uint32_t cubes, uint32_t ep)
       : plan(plan), experts(experts), storage_(storage), group_list_(group_list),
-        layout_(WaveStorage(plan.tile_capacity, experts, cubes)), cubes_(cubes) {}
+        layout_(WaveStorage(plan.tile_capacity, experts, cubes, ep)), cubes_(cubes) {}
+
+  __aicore__ inline __gm__ WaveDispatchCursor *DispatchCursors(uint32_t lane) const {
+    return reinterpret_cast<__gm__ WaveDispatchCursor *>(
+        storage_ + layout_.dispatch_cursors + lane * layout_.dispatch_cursor_stride);
+  }
 
   __aicore__ inline void Init(bool publisher) {
     uint32_t regular_tiles = 0;
@@ -116,12 +121,17 @@ class TokenWaveState {
     AscendC::WriteGmByPassDCache(&dst->header, header);
   }
 
-  __aicore__ inline WavePacket ReadWave(uint32_t index) const {
+  __aicore__ inline bool WavePublished(uint32_t index) const {
+    return AscendC::ReadGmByPassDCache(&Packets()[index].header) != 0;
+  }
+
+  __aicore__ inline WavePacket ReadWave(uint32_t index, bool wait = true) const {
     auto src = Packets() + index;
     uint32_t header;
     do {
       header = AscendC::ReadGmByPassDCache(&src->header);
-    } while (header == 0);
+    } while (header == 0 && wait);
+    if (header == 0) return {};
     if (header == UINT32_MAX) return {0, {}, UINT32_MAX};
     if (header & MX_TOKEN_WAVE_PACKED) return UnpackWave(header);
     WavePacket packet{header >> 2, {}, header & 3};
@@ -178,9 +188,10 @@ class TokenWaveState {
 class TokenWaveFixRing {
  public:
   __aicore__ inline TokenWaveFixRing(TokenWaveState &state, WaveStage stage, uint32_t lane,
-                                    MulticoreRuntime::CycleTraceRecorder *trace = nullptr, uint32_t columns = 0)
+                                    MulticoreRuntime::CycleTraceRecorder *trace = nullptr, uint32_t columns = 0,
+                                    bool sparse_trace = false)
       : state_(state), slots_(state.FixRing(static_cast<uint32_t>(stage), lane)), stage_(stage),
-        trace_(trace), columns_(columns) {}
+        trace_(trace), columns_(columns), sparse_trace_(sparse_trace) {}
 
 #ifdef __DAV_CUBE__
   __aicore__ inline void Submit(uint32_t tile) {
@@ -205,16 +216,23 @@ class TokenWaveFixRing {
     } else {
       AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + slot_);
       const bool first = stage_ == WaveStage::FIRST_GMM;
+      const uint64_t start = trace_ != nullptr && !sparse_trace_ ? trace_->Stamp() : 0;
       const auto done = state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM) + 1;
       if ((first || trace_ != nullptr) && (done == columns_ || done == 2 * columns_)) {
+        const uint64_t last_credit = !first && start != 0 ? trace_->Stamp() : 0;
         const auto rows = state_.Tile(message - 1).rows;
         if (done == PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) {
           if (first) state_.MarkQuantInputReady(message - 1, QuantInput::FIRST_GMM);
           if (trace_ != nullptr) {
-            const uint64_t at = trace_->Stamp();
-            trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX,
-                                 first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task,
-                                 message - 1, UINT32_MAX, at, at);
+            const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
+            const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
+            if (sparse_trace_) {
+              trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
+            } else {
+              // Leave the slot release independent of the recorder's PIPE_ALL flush.
+              trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
+                                   start, end);
+            }
           }
         }
       }
@@ -224,8 +242,10 @@ class TokenWaveFixRing {
     return true;
   }
 
+  __aicore__ inline bool Finished() const { return finished_; }
+
   __aicore__ inline void Drain() {
-    while (!finished_) Poll();
+    while (!Finished()) Poll();
   }
 #endif
 
@@ -242,6 +262,7 @@ class TokenWaveFixRing {
   WaveStage stage_;
   MulticoreRuntime::CycleTraceRecorder *trace_;
   uint32_t columns_;
+  bool sparse_trace_;
   uint32_t slot_ = 0;
   bool finished_ = false;
 };
