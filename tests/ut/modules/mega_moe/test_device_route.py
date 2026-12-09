@@ -99,9 +99,10 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
         route.prepare_topk_route(tensor, object(), object(), spec, None, workspace, select_placement=placement)
 
 
-@pytest.mark.parametrize('initial_tokens,ep', [(0, 64), (4096, 64), (16512, 64), (16512, 1)],
-                         ids=['cold', 'grow', 'warm', 'warm-singleton'])
-def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeypatch):
+@pytest.mark.parametrize('initial_tokens,ep,wave', [(0, 64, False), (4096, 64, True), (16512, 64, True),
+                                                   (16512, 1, False)],
+                         ids=['cold', 'grow-wave', 'warm-wave', 'warm-singleton'])
+def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, monkeypatch):
     """Preserve indexed Dispatch when a large route creates or grows the source buffer."""
     tokens, plan_tokens, experts, top_k = 16385, 16512, 16 * ep, 8
     spec = replace(specification(), device_route_capacity_factor=1.0, ep_size=ep, num_experts=experts,
@@ -132,8 +133,11 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeyp
     submitted_indices = []
     recorded_tensors = []
 
-    def indexed(*operands, pull):
-        assert pull
+    scratch = torch.zeros(256, dtype=torch.uint8) if wave else None
+
+    def indexed(*operands, scratch_bytes, pull, wave_compute_rows):
+        assert pull and wave_compute_rows == 0
+        assert scratch_bytes == (256 if wave else 0)
         if ep == 1:
             workspace.wait_for_reuse.assert_called_once_with(stream=workspace.route_preparation_stream)
         else:
@@ -143,7 +147,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeyp
         assert (payload is workspace.dispatch_indices) == (initial_tokens == plan_tokens)
         submitted_indices.append(payload)
         payload[expected_sort_words:expected_end].fill_(5)
-        return views
+        return [*views, scratch] if wave else views
 
     monkeypatch.setattr(route.torch.npu, 'current_stream', lambda _: Mock())
     monkeypatch.setattr(route.torch.npu, 'stream', lambda _: nullcontext())
@@ -154,8 +158,10 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeyp
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, _: recorded_tensors.append(tensor))
     monkeypatch.setattr('hyper_multicore._device.device_ub_bytes', lambda _: 256 * 1024)
     result = _prepare_bounded_route(hidden, ids, flat_ids, spec, None, workspace, 15, reserve,
+                                    size_launch_scratch=(lambda _: 256) if wave else None,
                                     probabilities=probabilities)
     assert result.indexed_dispatch
+    assert result.launch_scratch is scratch
     assert result.metadata.local_num_tokens == tokens
     assert result.metadata.plan_tokens == plan_tokens
     assert workspace.routed_slots == plan_tokens * top_k
@@ -168,12 +174,13 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, monkeyp
     (False, False, None), (False, True, None), (True, False, None), (True, True, None),
     (False, False, 'wave'), (False, True, 'wave'),
     (False, False, 'shared'), (False, True, 'shared'), (True, False, 'shared'), (False, False, 'invalid_shared'),
+    (False, False, 'shared_wave'), (False, True, 'shared_wave'),
 ])
 def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fail, growth, feature):
     """Overlap steady permutation with count exchange and order scratch with metadata."""
-    wave = feature == 'wave'
+    wave = feature in ('wave', 'shared_wave')
     invalid_shared = feature == 'invalid_shared'
-    shared = feature in ('shared', 'invalid_shared')
+    shared = feature in ('shared', 'shared_wave', 'invalid_shared')
     spec = replace(specification(), device_route_capacity_factor=1.0,
                    shared_intermediate_size=64 if shared else None)
     tokens, plan_tokens = 3, 128
@@ -197,17 +204,14 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
     views = [getattr(metadata.for_kernel(unit), name) for unit in (1, spec.hidden_size) for name in fields]
     prepared = object()
     launch_scratch = Mock() if wave else None
-    shared_buffers = object() if feature == 'shared' else None
+    shared_buffers = object() if shared and not invalid_shared else None
 
-    def _prepare_local(tokens):
-        assert tokens == 128
-        if wave:
-            assert not events
-            return 256, None
+    def _prepare_local():
         events.append('shared')
-        return 0, shared_buffers
+        return shared_buffers
 
-    prepare_local = Mock(side_effect=_prepare_local) if wave or shared_buffers is not None else None
+    size_launch_scratch = Mock(return_value=256) if wave else None
+    prepare_local = Mock(side_effect=_prepare_local) if shared_buffers is not None else None
     def _prepare(*args):
         assert args == (plan_tokens, plan_tokens, tensor)
         events.append('prepare')
@@ -249,7 +253,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
         else:
             result = _prepare_bounded_route(
                 tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
-                prepare_local=prepare_local,
+                prepare_local=prepare_local, size_launch_scratch=size_launch_scratch,
             )
             assert result.forward_preparation is prepared
             assert result.launch_scratch is launch_scratch
@@ -257,8 +261,10 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
             assert result.metadata.expert_capacity == plan_tokens
             torch.testing.assert_close(result.metadata.group_list, torch.tensor([4, 6]))
             if wave:
-                prepare_local.assert_called_once_with(128)
+                size_launch_scratch.assert_called_once_with(128)
                 launch_scratch.record_stream.assert_called_once_with(caller)
+            if prepare_local is not None:
+                prepare_local.assert_called_once_with()
     if growth or invalid_shared:
         stream_scope.assert_called_once_with(side)
         expected = ['gather_wait', 'metadata']

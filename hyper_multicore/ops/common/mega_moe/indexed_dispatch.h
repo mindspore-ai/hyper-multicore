@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/mega_moe/indexed_route_record.h"
+#include "common/mega_moe/contracts/mx_token_wave.h"
 #include "data_plane/dual_qp_rma.h"
 #include "data_plane/udma_gather.h"
 #include "runtime/cycle_trace_recorder.h"
@@ -199,9 +200,27 @@ __simt_vf__ __launch_bounds__(128) inline void PackIndexedScales(
   asc_threadfence();
 }
 
-__aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+struct WavePushCredit {
+  __gm__ int32_t *counters;
+  uint32_t compute_rows;
+};
+
+__aicore__ inline void CreditIndexedPushRows(WavePushCredit credit, WaveDestination expert,
+                                             uint64_t row, uint32_t rows, int32_t peer) {
+  const uint64_t end = row + rows;
+  for (; row < end;) {
+    const uint32_t tile = (row - expert.row_begin) / credit.compute_rows;
+    const uint64_t next = expert.row_begin + static_cast<uint64_t>(tile + 1) * credit.compute_rows;
+    const uint64_t limit = next < end ? next : end;
+    plane::signal_add(credit.counters + expert.tile_begin + tile, limit - row, peer);
+    row = limit;
+  }
+}
+
+__aicore__ inline bool RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR descriptor, GM_ADDR events,
-                                      const __gm__ MxLaunchDescriptor *launch, uint32_t worker) {
+                                      const __gm__ MxLaunchDescriptor *launch, uint32_t worker,
+                                      WavePushCredit credit = {}) {
   using namespace AscendC;
   using namespace MulticoreRuntime;
   const auto route = MulticoreMoE::ResolveTransferRoute(task, descriptor);
@@ -211,15 +230,16 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
   // first carries the empty credits; every populated fragment still waits for its own PUTs.
   const uint32_t empty = first && slice.valid_tiles < static_cast<uint64_t>(route.fragments)
       ? route.fragments - slice.valid_tiles : 0;
+  const bool forward = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION;
+  const bool replay = !forward && task.extra_value_0 == MX_INDEXED_INPUT_REPLAY;
   if (slice.count > 0) {
     CheckIndexedSlice(slice);
-    const bool forward = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION;
-    const bool replay = !forward && task.extra_value_0 == MX_INDEXED_INPUT_REPLAY;
     const bool local = route.peer == plane::my_pe();
     const bool dual_qp = UsesDualQp(task);
+    const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
     const bool quantized = forward || (!replay && IsQuantizedBackward(launch->version));
     const uint32_t scale_slot = forward ? MX_FORWARD_RECEIVED_SCALE : MX_BACKWARD_RECEIVED_SCALE;
-    const uint32_t base = launch->buffer_count -
+    const uint32_t base = operands -
         (forward ? MX_INDEXED_PUSH_OPERANDS : MX_INDEXED_BACKWARD_PUSH_OPERANDS) -
         (IsQuantizedBackward(launch->version) ? MX_QUANT_X_ROW_OPERANDS : 0);
     const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
@@ -229,20 +249,29 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
     const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
     const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
     const uint32_t count = slice.count / slice.hidden;
+    const bool tiled = credit.counters != nullptr && !replay;
+    const uint64_t layout_bytes = credit.counters == nullptr ? 0 : route.experts * sizeof(WaveDestination);
+    const uint64_t record_limit = launch->buffer_bytes[base] - layout_bytes;
     constexpr uint32_t record_bytes = kIndexedRecordWords * sizeof(uint32_t);
     constexpr uint32_t probability_bytes = kDispatchTileRows * sizeof(uint32_t);
-    if ((source_row + count) * record_bytes > launch->buffer_bytes[base] ||
+    if (layout_bytes > launch->buffer_bytes[base] || (source_row + count) * record_bytes > record_limit ||
         (target_row + count) * row_bytes > launch->buffer_bytes[output_slot] ||
         (!local && !replay && (worker / 2 + 1) * probability_bytes > launch->buffer_bytes[base + 1]) ||
         (quantized && ((target_row + count) * scale_bytes > launch->buffer_bytes[scale_slot] ||
             static_cast<uint64_t>(launch->local_tokens) * scale_bytes >
-                launch->buffer_bytes[launch->buffer_count - 1] ||
+                launch->buffer_bytes[operands - 1] ||
             static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot]))) {
       Trap();
     }
+    WaveDestination destination{};
+    if (tiled) {
+      const auto layout = reinterpret_cast<const __gm__ WaveDestination *>(inputs[base] + record_limit);
+      const auto expert = layout + task.task_index / route.fragments;
+      destination = {expert->row_begin, expert->tile_begin};
+    }
     auto scratch = inputs[base + 1] + (worker / 2) * probability_bytes;
     const auto input = inputs[source_slot];
-    const auto input_scale = quantized ? inputs[launch->buffer_count - 1] : nullptr;
+    const auto input_scale = quantized ? inputs[operands - 1] : nullptr;
     const uint32_t scale_tile_bytes = kDispatchTileRows * scale_bytes;
     const uint32_t probability_scratch_bytes = launch->cube_count * probability_bytes;
     if (quantized && !local && (scale_bytes % sizeof(uint16_t) ||
@@ -293,32 +322,36 @@ __aicore__ inline void RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM
       if (remote_probs != nullptr) {
         plane::put_udma<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), route.peer, 0);
       }
+      // A Tile can advance as soon as its part of this transfer is visible.
+      if (tiled) CreditIndexedPushRows(credit, destination, destination_row, rows, route.peer);
     }
   }
+  // Token Wave derives main Dispatch's expert readiness from completed Tiles.
+  if (credit.counters != nullptr && !replay) return slice.count > 0;
   const uint32_t credits = empty + (slice.count > 0);
   if (credits != 0) {
     plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
                   credits, plane::SignalOp::Add, route.peer);
   }
+  return slice.count > 0;
 }
 
-__aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                          GM_ADDR descriptor, const __gm__ MxLaunchDescriptor *launch,
-                                          uint32_t worker, bool &prefetched,
-                                          const DispatchIndexTrace &trace) {
+__aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
+    const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs, const MulticoreMoE::TransferSlice &slice,
+    const __gm__ MxLaunchDescriptor *launch, uint32_t worker, bool &prefetched, const DispatchIndexTrace &trace) {
   using namespace AscendC;
-  const auto route = MulticoreMoE::ResolveTransferRoute(task, descriptor);
-  const auto slice = MulticoreMoE::ResolveTransfer(task, inputs, route);
+  const uint32_t ep = launch->ep;
   if (slice.count == 0) return;
   CheckIndexedSlice(slice);
   const uint32_t total_rows = slice.count / slice.hidden;
   const bool quantized = launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION;
   const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
   const uint32_t scale_bytes = slice.hidden / 32;
-  const uint32_t source_scale_slot = launch->buffer_count - 1;
+  const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
+  const uint32_t source_scale_slot = operands - 1;
   const uint32_t scale_tail = PackedPullScaleOperands(launch);
   const uint32_t packed_scale_slot = PackedPullScaleSlot(launch);
-  const uint32_t base = launch->buffer_count - MX_INDEXED_DISPATCH_OPERANDS -
+  const uint32_t base = operands - MX_INDEXED_DISPATCH_OPERANDS -
                         (quantized ? MX_QUANT_X_ROW_OPERANDS + scale_tail : 0);
   const uint32_t total_routes = launch->buffer_bytes[base] / sizeof(int32_t);
   const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
@@ -326,11 +359,11 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
   constexpr uint32_t kRecordBytes = kIndexedRecordWords * sizeof(uint32_t);
   const uint64_t sort_bytes = IndexedSortWords(total_routes) * sizeof(uint32_t);
   const uint64_t directory_bytes = sort_bytes + IndexedAlignedRoutes(total_routes) * kRecordBytes;
-  const uint32_t lanes = route.ep < launch->cube_count ? route.ep : launch->cube_count;
+  const uint32_t lanes = ep < launch->cube_count ? ep : launch->cube_count;
   if (source_row + total_rows > total_routes ||
       static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[task.inputs[1].input_position] ||
       (target_row + total_rows) * row_bytes > launch->buffer_bytes[task.outputs[0].input_position] ||
-      directory_bytes + 3 * route.ep * sizeof(uint32_t) > launch->buffer_bytes[base + 1])
+      directory_bytes + 3 * ep * sizeof(uint32_t) > launch->buffer_bytes[base + 1])
     AscendC::Trap();
   if (quantized && ((target_row + total_rows) * scale_bytes > launch->buffer_bytes[MX_FORWARD_RECEIVED_SCALE] ||
                     static_cast<uint64_t>(launch->local_tokens) * scale_bytes >
@@ -344,13 +377,13 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
     const auto directory = reinterpret_cast<__gm__ const uint32_t *>(inputs[base + 1] + directory_bytes);
     if (!prefetched) {
       PrefetchDispatchRecords(inputs[base + 2], record_base, directory, total_routes,
-                              launch->buffer_bytes[base + 2], launch->rank, route.ep, worker / 2, lanes, trace);
+                              launch->buffer_bytes[base + 2], launch->rank, ep, worker / 2, lanes, trace);
       prefetched = true;
     }
     const uint32_t begin = directory[2 * slice.peer];
     const uint32_t count = directory[2 * slice.peer + 1];
     if (source_row < begin || source_row + total_rows > static_cast<uint64_t>(begin) + count) AscendC::Trap();
-    fetch = inputs[base + 2] + (directory[2 * route.ep + slice.peer] + source_row - begin) * kRecordBytes;
+    fetch = inputs[base + 2] + (directory[2 * ep + slice.peer] + source_row - begin) * kRecordBytes;
   }
   const bool save_route = launch->buffer_bytes[base + 3] != 0;
   const uint64_t end_bytes = (target_row + total_rows) * sizeof(uint32_t);
@@ -423,12 +456,10 @@ __aicore__ inline void RunIndexedDispatch(const MulticoreRuntime::TaskDesc &task
   }
 }
 
-__aicore__ inline void RunIndexedBackwardGet(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                             GM_ADDR descriptor, const __gm__ MxLaunchDescriptor *launch,
-                                             bool input_replay) {
+__aicore__ inline __attribute__((noinline)) void RunIndexedBackwardGet(
+    const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs, const MulticoreMoE::TransferSlice &slice,
+    const __gm__ MxLaunchDescriptor *launch, bool input_replay) {
   using namespace AscendC;
-  const auto route = MulticoreMoE::ResolveTransferRoute(task, descriptor);
-  const auto slice = MulticoreMoE::ResolveTransfer(task, inputs, route);
   if (slice.count == 0) return;
   CheckIndexedSlice(slice);
   const uint32_t total_rows = slice.count / slice.hidden;
@@ -439,14 +470,15 @@ __aicore__ inline void RunIndexedBackwardGet(const MulticoreRuntime::TaskDesc &t
   const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
   const uint32_t scale_tail = PackedPullScaleOperands(launch);
   const uint32_t packed_scale_slot = PackedPullScaleSlot(launch);
-  const uint32_t base = launch->buffer_count - BackwardIndexedOperands(launch->version) - scale_tail;
+  const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
+  const uint32_t base = operands - BackwardIndexedOperands(launch->version) - scale_tail;
   const uint32_t source_slot = input_replay ? base : task.inputs[1].input_position;
   const uint32_t index_slot = base + 1;
   if ((target_row + total_rows) * sizeof(uint32_t) > launch->buffer_bytes[index_slot] ||
       (target_row + total_rows) * row_bytes > launch->buffer_bytes[task.outputs[0].input_position] ||
       static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot] ||
       (quantized && ((target_row + total_rows) * scale_bytes > launch->buffer_bytes[MX_BACKWARD_RECEIVED_SCALE] ||
-       static_cast<uint64_t>(launch->local_tokens) * scale_bytes > launch->buffer_bytes[launch->buffer_count - 1]))) {
+       static_cast<uint64_t>(launch->local_tokens) * scale_bytes > launch->buffer_bytes[operands - 1]))) {
     AscendC::Trap();
     return;
   }
@@ -477,7 +509,7 @@ __aicore__ inline void RunIndexedBackwardGet(const MulticoreRuntime::TaskDesc &t
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     auto output = output_base + static_cast<uint64_t>(offset) * row_bytes;
     if (quantized) {
-      const auto input_scale = inputs[launch->buffer_count - 1];
+      const auto input_scale = inputs[operands - 1];
       const auto output_scale = inputs[MX_BACKWARD_RECEIVED_SCALE] + (target_row + offset) * scale_bytes;
       if (local) {
         TBuf<TPosition::VECCALC> staging;

@@ -628,7 +628,8 @@ def prepare_topk_route(
     select_placement: Callable | None = None,
     placement_wire_cache: PlacementWireCache | None = None,
     prepare_execution: Callable | None = None,
-    prepare_local: Callable[[int], tuple[int, Any]] | None = None,
+    prepare_local: Callable[[], Any] | None = None,
+    size_launch_scratch: Callable[[int], int] | None = None,
 ) -> PreparedTopKRoute:
     """Overlap Top-K permutation with count exchange and build route metadata.
 
@@ -662,8 +663,8 @@ def prepare_topk_route(
         if select_placement is not None:
             raise ValueError("MegaMoE device routing does not support expert placement")
         return _prepare_bounded_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
-                                      workspace, autograd_mask, prepare_workspace, prepare_execution, prepare_local,
-                                      probabilities=topk_weights)
+                                      workspace, autograd_mask, prepare_workspace, prepare_execution,
+                                      prepare_local, size_launch_scratch, probabilities=topk_weights)
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, select_placement,
@@ -1233,7 +1234,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                            workspace: MegaMoeWorkspace, autograd_mask: int,
                            prepare_workspace: Callable[[int, int], None] | None,
                            prepare_execution: Callable | None = None,
-                           prepare_local: Callable[[int], tuple[int, Any]] | None = None, *,
+                           prepare_local: Callable[[], Any] | None = None,
+                           size_launch_scratch: Callable[[int], int] | None = None, *,
                            probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
     """Keep current counts on Device and size activations from the aligned average load.
 
@@ -1250,6 +1252,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     plan_tokens = max(128, _align_capacity(tokens))
     indexed_dispatch = spec.fuse_token_permute
     quantize_source = spec.forward_dispatch_dtype == "mxfp8"
+    push_wave_rows = 0 if pull else spec.compute_split or 0
 
     def prepare_source():
         prepare_workspace(plan_tokens, capacity)
@@ -1270,7 +1273,6 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
     scratch_bytes, local = 0, None
-    prepare_shared = prepare_local is not None and spec.shared_intermediate_size is not None
     with stream_scope as stream:
         with torch.npu.stream(stream):
             if indexed_dispatch:
@@ -1283,8 +1285,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 hidden, flat_ids, spec, supplied_counts, autograd_mask | layout_bit, workspace, stream=stream)
             gathered, work = _start_dynamic_gather(payload, spec)
             try:
-                if prepare_local is not None and not prepare_shared:
-                    scratch_bytes, _ = prepare_local(plan_tokens)
+                if size_launch_scratch is not None and pull:
+                    scratch_bytes = size_launch_scratch(plan_tokens)
                 if single_stream:
                     # Let the count exchange run while the caller stream permutes into the source buffer.
                     permuted = prepare_source()
@@ -1301,15 +1303,17 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 if not pull or needs_growth:
                     # Validate group geometry on Device before entering the collective Heap growth.
                     # Only the packed records and directory have to survive the rebind.
-                    record_start, index_words = indexed_route_words(flat_ids.numel(), spec.ep_size)
+                    record_start, index_words = indexed_route_words(
+                        flat_ids.numel(), spec.ep_size, wave_experts=spec.num_experts if push_wave_rows else 0)
                     index_storage = torch.empty(index_words, dtype=torch.int32, device=hidden.device)
                 elif not single_stream:
                     # The caller claims the workspace later. Order this side-stream write first.
                     workspace.wait_for_reuse(stream=stream)
                 views = multicore_ops.bounded_indexed_route(
                     *args, flat_ids.contiguous(), probabilities.float().contiguous(),
-                    mapping, index_storage, 2 * spec.num_cube_cores, pull=pull)
-                launch_scratch = None
+                    mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
+                    wave_compute_rows=push_wave_rows)
+                launch_scratch = views.pop() if scratch_bytes else None
             elif scratch_bytes:
                 views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
                 launch_scratch = views.pop()
@@ -1322,8 +1326,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         if needs_growth:
             # Unequal token counts can make only some ranks need collective growth.
             stream.synchronize()
-        if prepare_shared:
-            _, local = prepare_local(plan_tokens)
+        if prepare_local is not None:
+            local = prepare_local()
         if not single_stream:
             permuted = prepare_source()
             if indexed_dispatch:
@@ -1335,7 +1339,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     prepare_execution(plan_tokens, capacity, permuted[0]))
         records = None
         if indexed_dispatch and not pull:
-            records = index_storage[record_start:record_start + 2 * flat_ids.numel()]
+            record_end = index_words if push_wave_rows else record_start + 2 * flat_ids.numel()
+            records = index_storage[record_start:record_end]
             records.record_stream(caller)
     # All metadata views share two allocations. Register each owner once.
     for buffer in (views[0], views[2], counts):

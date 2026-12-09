@@ -142,7 +142,7 @@ WARMUP 完成时会同步并丢弃记录，将采样缓冲回收到本 session �
 | --- | --- | --- |
 | `schedule` | `None` | 采集整个 context；需要控制窗口时传入公共 `schedule()` 的返回值 |
 | `on_trace_ready` | `None` | 每个窗口完成后调用 `callback(capture)` |
-| `detailed_task_names` | `False` | 改为包含 owner/task 的展示名，如 `Expert3_GMM1_task72`；不改变原始 ID |
+| `detailed_task_names` | `False` | 显示 owner 和 task 编号，例如 `Expert3_GMM1_task72`。Token Wave 同时显示行块和 Wave 编号。 |
 | `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
 | `lightweight` | `False` | 去掉 task 打点自身的流水同步；业务依赖及回读前的完成等待保留，trace 输出实际生效的 `lightweight` / `profilingFences` |
 | `granularity` | `"task"` | `"task"` 为逐 task 采集，`"wave"` 为支持路径的稀疏采集 |
@@ -155,17 +155,38 @@ rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。降�
 与 CANN 同轮定位时推荐 `mega_kernel_profile(lightweight=True)`；读 cycle、写 GM 仍有开销。
 
 启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `granularity="wave"`。每个活跃 AIC 对每个
-wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。独立导出的时间线按 AIC、AIV0 和 AIV1
-分轨。AIV 在观察到 Tile 的最后一个
+wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。时间线按 AIC、AIV 的物理核号排列。
+Token Wave 的 AIV0 和 AIV1 分别对应物理偶数核和奇数核。AIV 在观察到 Tile 的最后一个
 FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
 wave 模式始终采用无打点同步的轻量行为，即使没有显式设置 `lightweight=True`，结果也标记
-`lightweight=true`、`profilingFences=false`。稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
-在 `wave` 窗口中，这些调用正常计算，采集摘要 `unsupportedWaveCalls` 列出跳过的 kernel。
-使用与源码配套的原生制品时，Token Wave 的逐 task 记录保留专家模板 `task_id`，用 `tile_id` 和
-`m_block_in_tile` 区分实际 Cube 行块。
+`lightweight=true`、`profilingFences=false`。
+Wave 记录的 `tile_ids` 是整个 Wave 的成员。同一 AIC 的执行区间可能只覆盖其中一部分。
+行 GMM 的 Wave 提交区间包含该 Wave 的 Cube 资源准备和必要的阶段切换同步。
+逐 task 取时间戳和发布记录会同步本核流水，可能影响任务重叠。比较端到端和设备耗时时应另采关闭内部打点的对照。
+FIX 打点记录 AIV 观测时刻。就绪信用发布在打点前，后继任务可以先于该标记出现。
+稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
+轨道上的第一条事件表示最早录到的业务事件。核进入采集的时刻可在事件详情中查看
+`core_entry_cycle`。外层合并对同一次调用的所有轨道加上同一个时间偏移。
+在 `wave` 窗口中，这些调用正常计算。摘要 `unsupportedWaveCalls` 统计跳过的 kernel，
+`skippedInvocations` 保留对应的调用位置。零记录调用也保留在摘要中。合并外层 Trace 时，两类调用均
+占据匹配位置。仅保存了跳过次数而无法确定位置的旧采集，或无法按顺序匹配的多流采集，会报告歧义。
+
+Token Wave 的逐 task 采集在实际等待依赖、等待下一项就绪任务和发布本地行信用时，分别记录
+`WaitDependency`、`ReadyQueueWait` 和 `TriggerEvent`。AIV 收到最后一份 FIX 信用时发布 Tile
+就绪，记录包含 `tile_id`。Cube 行计算和量化保留原描述符字段。
+使用 `tile_id` 和 `m_block_in_tile` 区分实际行块，Cube 记录的 `n_block` 是零基逻辑列块。
+对行流水，详细标签的 `taskN` 是一基行任务编号，详情中的 `task_number` 则是描述符的阶段内编号。
+定位字段在详细命名开关两侧一致。
+
+开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
+逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`。超出物理 AIC 数的逻辑列块复用模板，在
+Tile 标签前补充列号，例如 `Expert14_Up_task7_n_32_tile_6`。稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，
+对应的 FIX 完成点显示 `Up_wave4_FIX_task7_tile_6`。实际覆盖多个 Tile 的通信和 Wave 记录逐个追加
+`_tile_N`。权重梯度按专家归约，两种粒度都用整专家 task 标签，例如 `Expert14_Dw1_task4`。
+详细标签使用调用完成后回读的路由元数据和 Wave 成员表生成。
 
 ```python
-with profiler.mega_kernel_profile(granularity="wave") as capture:
+with profiler.mega_kernel_profile(granularity="wave", detailed_task_names=True) as capture:
     train_step()
 
 capture.export_chrome_trace(f"traces/rank{rank}.json")

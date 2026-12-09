@@ -39,6 +39,16 @@ struct MxLaunchDescriptor {
 };
 static_assert(sizeof(MxLaunchDescriptor) == 680, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
+
+// The Wave plan and scratch are appended after the operator operands.
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+constexpr
+#endif
+uint32_t MxOperatorOperandCount(uint32_t buffer_count, uint32_t wave_buffer) {
+  return wave_buffer ? wave_buffer : buffer_count;
+}
 #ifdef __NPU_ARCH__
 __aicore__ inline
 #else
@@ -67,7 +77,7 @@ __aicore__ inline uint32_t PackedPullScaleOperands(const __gm__ MxLaunchDescript
       ? MX_PACKED_PULL_SCALE_OPERANDS : 0;
 }
 __aicore__ inline uint32_t PackedPullScaleSlot(const __gm__ MxLaunchDescriptor *launch) {
-  return launch->buffer_count - MX_QUANT_X_ROW_OPERANDS - 1;
+  return MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer) - MX_QUANT_X_ROW_OPERANDS - 1;
 }
 #endif
 #ifdef __NPU_ARCH__
@@ -88,6 +98,16 @@ uint32_t BackwardIndexedOperands(uint32_t version) {
 __aicore__ inline
 #else
 inline
+#endif
+bool IsIndexedPush(uint32_t version) {
+  return version == MX_INDEXED_MXFP8_PUSH_VERSION || version == MX_INDEXED_BACKWARD_PUSH_VERSION ||
+         version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
+}
+
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+constexpr
 #endif
 bool IsMxLaunchTopologyValid(int64_t ep, int64_t experts) {
   return ep > 0 && ep <= 0xffffffffLL && experts > 0 && experts <= 0xffffffffLL && experts % ep == 0;

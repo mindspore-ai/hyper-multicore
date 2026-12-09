@@ -53,12 +53,10 @@ def resolve_compute_split(tuning, scheduler, precision):
         if split is not None:
             raise ValueError('compute_split requires MegaMoE policy="token_wave"')
         return None
-    if precision != 'mxfp8' or tuning.dispatch_mode != 'pull':
-        raise ValueError('token_wave requires MXFP8 Pull')
+    if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and tuning.forward_dispatch_dtype != 'mxfp8'):
+        raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
     if scheduler.queue_ready_lookahead is not None or scheduler.lowering != 'auto':
         raise ValueError('token_wave requires queue_ready_lookahead=None and lowering="auto"')
-    if (tuning.dispatch_split, tuning.combine_split) != (128, 128):
-        raise ValueError('token_wave requires dispatch_split=128 and combine_split=128')
     if split is None:
         return 256
     if type(split) is not int or split not in (256, 512):
@@ -138,6 +136,8 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
     for op in graph.topological_sort():
         offsets[op.name] = (offset, op.task_num)
         offset += op.task_num
+    if 'restore_input_quant' in offsets:
+        vectors += ('restore_input_quant',)
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
     def project(indices, roles):
         queues = [[] for _ in range(spec.num_cube_cores)]
@@ -259,22 +259,34 @@ def _shared_cube_producers(cfg, shared_candidates, output_event):
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
                           shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
-                          vector_epilogue=()):
+                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
     stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
     describe_schedule_policy(spec.schedule_policy)
-    cubes, math = _POLICIES[spec.schedule_policy](stages, spec.precision, forward)
+    templates = ()
+    if spec.schedule_policy == TOKEN_WAVE:
+        # Wave workers use routed math descriptors as templates. Their physical
+        # math queues contain only the tasks appended after routed execution.
+        cubes = [[] for _ in range(stages.cores)]
+        math = ()
+        templates = set(chain.from_iterable((*stages.builder_cubes, *stages.builder_vectors)))
+        templates.update(wave_transfers)
+    else:
+        cubes, math = _POLICIES[spec.schedule_policy](stages, spec.precision, forward)
     producers = _shared_cube_producers(cfg, shared_candidates, shared_output_event) if weight_candidates else set()
     window_candidates = set(weight_candidates) | producers
+    if shared_ready_depth > 1:
+        window_candidates.update(shared_candidates)
     if weight_candidates:
         for queue in cubes:
             weights = [tid for tid in queue if tid in weight_candidates]
             queue[:] = [tid for tid in queue if tid not in weight_candidates]
             queue.extend(sorted(weights, key=lambda tid: cfg.all_tasks[tid].task_index))
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
-                     if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+                     if tid not in wave_transfers
+                     and cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
@@ -295,11 +307,13 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     depth = spec.ready_depth or 0
     candidate_depth = min(MAX_READY_LOOKAHEAD, max(
         sum(tid in window_candidates for tid in queue) for queue in cubes)) if window_candidates else 1
+    candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
+                        else [candidate_depth] * len(cubes) + [1] * len(vectors))
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=depth,
         vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],
-        candidate_tasks=window_candidates, candidate_depths=[candidate_depth] * len(cubes) + [1] * len(vectors),
-        fifo_candidates=set(shared_candidates) - window_candidates,
+        candidate_tasks=window_candidates, candidate_depths=candidate_depths,
+        fifo_candidates=set(shared_candidates) - window_candidates, template_tasks=templates,
     )
     result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
                             'phase': 'forward' if forward else 'backward',
@@ -315,9 +329,10 @@ def explain_schedule(cfg):
     cubes = cfg.num_workers // 2
     schedule = getattr(cfg, 'schedule_info', {})
     token_wave = schedule.get('policy') == TOKEN_WAVE
+    dispatch, dispatch_count = schedule.get('push_dispatch_tasks', (0, 0))
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
-        if token_wave and (worker < cubes or (worker - cubes) % 2 == 0):
+        if token_wave and queue.begin == queue.end and (worker < cubes or (worker - cubes) % 2 == 0):
             continue
         indices = cfg.cube_task_indices if worker < cubes else cfg.vector_task_indices
         tasks = [int(tid) for tid in indices[queue.begin:queue.end:queue.stride]]
@@ -342,8 +357,11 @@ def explain_schedule(cfg):
         if token_wave and task.task_type == TaskType.TASK_SHMEM_GET_MEM:
             entry = {'type': int(task.task_type), 'completion': 'tile_rows'}
         elif token_wave and task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
-            entry.pop('dependent_event')
-            entry['readiness'] = 'last_gmm_tiles'
+            if dispatch <= tid < dispatch + dispatch_count:
+                entry = {'type': int(task.task_type), 'completion': 'remote_tile_rows'}
+            else:
+                entry.pop('dependent_event')
+                entry['readiness'] = 'last_gmm_tiles'
         tasks[tid] = entry
     result = {'layout': 'explicit', 'schedule': schedule, 'queues': queues, 'tasks': tasks,
             'event_triggers': list(cfg.all_event_num_triggers[:cfg.event_capacity])}

@@ -28,11 +28,12 @@ class MegaMoeSchedulerOptions:
     Args:
         policy: On arch35, ``None`` uses ``"two_expert_pipeline"`` to interleave
             neighboring experts. ``"builder_order"`` keeps the builder's math order.
-            ``"token_wave"`` selects row-tiled MXFP8 Pull execution in both directions.
+            ``"token_wave"`` selects row-tiled MXFP8 execution for Pull or indexed MXFP8 Push.
             On arch22, use ``None`` to let lowering choose the schedule.
         queue_ready_lookahead: ``0`` runs FIFO, ``1`` checks only the head, and
             ``8`` selects the first ready task within eight slots. ``None`` uses
-            FIFO on arch35 and a 256-slot Vector window on arch22 compact.
+            FIFO for whole experts on arch35 and a 256-slot Vector window on
+            arch22 compact. Token Wave requires ``None`` and uses on-device windows.
         batch_experts: On arch22 BF16, ``True`` batches GMMs by stage and disables
             per-expert pipeline ordering. ``None`` is equivalent to ``False``.
         nominal_schedule: On arch22 BF16 compact, ``True`` limits the lane count
@@ -49,15 +50,15 @@ class MegaMoeSchedulerOptions:
             early scheduling. A narrow window can leave ready routed tasks outside
             the scan. A shared task runs to completion once selected, which can delay
             the routed work that feeds Combine.
-            Prefer omitting this option with a head-only window (``None``, ``0``, or
-            ``1``) when routed work must feed Combine promptly.
-            With a FIFO or head-only window, tail Vector tasks follow local routed work
+            For whole-expert policies, a head-only window can delay routed work that
+            feeds Combine. With a FIFO or head-only window, tail Vector tasks follow local routed work
             and wait for their data. The first tail Cube stage also waits for routed
             math on the rank. Window ``8`` attaches that routed dependency to the first
-            tail stage.
+            tail stage. Token Wave tail tasks use local worker progress and shared-stage readiness.
         prioritize_routed: Allow the MXFP8 backward routing optimization.
-            Defaults to ``True`` and takes effect with Pull or indexed MXFP8 Push,
-            ``permute=True`` input replay, and ``queue_ready_lookahead=8``.
+            Defaults to ``True`` and takes effect with Pull or indexed MXFP8 Push and
+            ``permute=True`` input replay. Token Wave uses its device ready
+            windows. Other policies require ``queue_ready_lookahead=8``.
             This covers input replay alone or combined with activation replay.
             Set ``False`` to disable it on eligible workloads. Activation replay
             alone can be slower and uses the ordinary schedule. Ready routed
@@ -104,6 +105,10 @@ class MegaMoeTuningOptions:
         scheduler: Optional per-instance math scheduling and lowering options.
         compute_split: Token rows per compute tile. ``"token_wave"`` accepts 256
             or 512 and selects 256 when omitted. Other policies require None.
+        shared_compute_split: Rows per local Dense shared expert tile. None
+            retains whole-matrix shared tasks. An explicit positive multiple of 64
+            requires token_wave and a fused shared expert. Full shared priority
+            selects tiles for each direction when its Dense tilings are supported.
         fuse_token_permute: Opt in to MXFP8 indexed Dispatch for forward X,
             backward dY and backward X when input recomputation is enabled.
             Requires FC2 pre-weighting, Pull or indexed MXFP8 Push, and device routing
@@ -140,3 +145,4 @@ class MegaMoeTuningOptions:
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     shared_single_axis: bool = False
+    shared_compute_split: int | None = None

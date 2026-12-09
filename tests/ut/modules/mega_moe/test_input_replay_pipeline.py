@@ -137,7 +137,7 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
     merged = fuse_input_replay(baseline, spec)
     cfg = merged.config
     ranges, old_ranges = _ranges(merged.graph), _ranges(baseline.graph)
-    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, 68)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
     assert serialize_runtime_config(cfg)
     assert merged.buffer_count == baseline.buffer_count <= 64
     assert cfg.event_capacity == baseline.config.event_capacity
@@ -370,7 +370,7 @@ def test_target_eight_local_expert_queues_complete(ep, rank):
     tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
     original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     merged = fuse_input_replay(original, spec)
-    validate_mega_kernel_diagnostic_contract(merged.graph, merged.config, 68)
+    validate_mega_kernel_diagnostic_contract(merged.graph, merged.config, RUNTIME_INPUT_COUNT)
     _drain(merged.config)
 
 

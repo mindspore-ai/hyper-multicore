@@ -160,7 +160,7 @@ Python `RuntimeConfigC` 与 AscendC `RuntimeHeader` 必须保持 64 Byte 固定�
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `diagnostic_mode` | `uint32` | 0=普通/Kernel，1=profiling，2=Task dump |
+| `diagnostic_mode` | `uint32` | 0=普通/Kernel，1=Task profiling，2=Task dump，3=稀疏 Wave profiling，4=轻量 Task profiling |
 | `aic_profile_record_capacity` | `uint32` | 每个 AIC worker 的 record 容量 |
 | `aiv_profile_record_capacity` | `uint32` | 每个 AIV worker 的 record 容量 |
 
@@ -199,6 +199,9 @@ diagnostic_buffer（普通 NPU 显存，仅采集 action 分配）
 `stage_task_index` 和 `owner_id`。profile slot 从 `diagnostic_buffer` 的 offset 0 开始，不占用 symmetric
 heap。
 
+Token Wave 的列块记录使用独立的记录类型并将逻辑 N 列写入 `owner_id`，导出时通过 `task_id`
+读取模板的归属信息。
+
 `diagnostic_buffer` 是 profiling 与 Task Tensor dump 平等使用的公共诊断入参；当前两种工具的 session 互斥。
 profiling 模式写入 cycle trace，Task dump 模式写入 Tensor 快照，普通执行与 Kernel dump 不读取其诊断内容。
 它通过内部 native ABI 传递：正反向 OpProto、OpDef、ACLNN GetWorkspaceSize、L0 和 Device
@@ -218,6 +221,8 @@ capacity = round_up(required_records, 16)
 每个有依赖的普通 task 最多记录 WaitDependency、Compute 和 TriggerEvent 三段。
 SHMEM put 自行发出通信通知，不额外生成公共 TriggerEvent 记录。显式 worker 队列也为就绪等待事件
 预留记录。设备在记录槽满时累计 dropped count。每槽 stride 受设备 ABI 的 32 位范围约束。
+Token Wave 的 task 采集根据各阶段 GMM 描述符中的 N 块数和物理 AIC 数，为一个 AIC 可能执行的多个
+逻辑块及其就绪等待预留记录。
 
 profile buffer 依据运行时计划的槽位数分配，每个槽位包含 core header 和该类 worker 的记录区。
 总字节数为 `AIC 槽位数 * AIC_stride + AIV 槽位数 * AIV_stride`，调度 event workspace 单独分配。

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 class MegaMoeRecomputeOptions:
     """Discard routed input/activation axes or shared activation axes until backward.
 
-    Permute recompute repeats token expansion, Dispatch and input dual-axis quantization.
+    Permute recompute repeats token expansion, Dispatch and input column quantization.
     Activation recompute repeats SwiGLU and quantization from retained FC1 output.
     Routed replay does not run FC1/FC2. Shared full replay rebuilds FC1 using the
     current forward weight axis. No replay retains a forward physical weight view.

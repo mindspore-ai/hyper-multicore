@@ -13,7 +13,7 @@
 namespace MulticoreMx {
 
 constexpr uint32_t MX_TOKEN_WAVE_MAGIC = 0x4D585756;  // MXWV
-constexpr uint32_t MX_TOKEN_WAVE_VERSION = 2;
+constexpr uint32_t MX_TOKEN_WAVE_VERSION = 7;
 constexpr uint32_t MX_TOKEN_WAVE_GROUPS = 3;
 constexpr uint32_t MX_TOKEN_WAVE_FIX_SLOTS = 4;
 constexpr uint32_t MX_TOKEN_WAVE_PACKED = 1U << 31;
@@ -24,19 +24,59 @@ struct TokenWavePlan {
   uint32_t compute_rows;
   uint32_t base_m;
   uint32_t tile_capacity;
-  uint32_t reserved;
+  uint32_t dispatch_task;
   uint32_t quant_task;
   uint32_t first_gmm_task;
   uint32_t activation_task;
   uint32_t last_gmm_task;
   uint32_t dw2_task;
   uint32_t dw1_task;
+  uint32_t dispatch_split;
+  uint32_t dispatch_size_slot;
+  uint32_t dispatch_fragments;
+  uint32_t dispatch_routes;
+  uint32_t restore_activation_task;
+  uint32_t restore_input_dispatch;
+  uint32_t restore_input_quant;
 };
-static_assert(sizeof(TokenWavePlan) == 12 * sizeof(uint32_t));
+static_assert(sizeof(TokenWavePlan) == 19 * sizeof(uint32_t));
 
 MX_WAVE_INLINE bool IsTokenWavePlanValid(const TokenWavePlan &plan) {
   return plan.magic == MX_TOKEN_WAVE_MAGIC && plan.version == MX_TOKEN_WAVE_VERSION &&
-         plan.reserved == 0 && plan.base_m == 256 && (plan.compute_rows == 256 || plan.compute_rows == 512);
+         plan.base_m == 256 && (plan.compute_rows == 256 || plan.compute_rows == 512);
+}
+
+// A sender's view of the destination expert in row space and in the
+// receiver's dense Tile ID space. Both prefixes reset at each peer.
+struct WaveDestination {
+  uint32_t row_begin;
+  uint32_t tile_begin;
+};
+static_assert(sizeof(WaveDestination) == 2 * sizeof(uint32_t));
+
+struct WaveDispatchRoute {
+  uint32_t route;
+  uint32_t first_fragment;
+  uint32_t step;
+};
+
+struct WaveDispatchCursor {
+  uint32_t next_fragment;
+  uint32_t limit;
+  uint32_t elements;
+};
+
+static_assert(sizeof(WaveDispatchRoute) == 3 * sizeof(uint32_t));
+static_assert(sizeof(WaveDispatchCursor) == 3 * sizeof(uint32_t));
+
+// A worker's table holds the original queue position of Combine and cumulative route offsets by expert.
+MX_WAVE_INLINE uint64_t WaveDispatchQueueWords(uint32_t experts, uint32_t cubes) {
+  return (static_cast<uint64_t>(experts) + 2) * cubes;
+}
+
+MX_WAVE_INLINE uint32_t WaveDispatchCursorCount(uint32_t ep, uint32_t cubes) {
+  const uint32_t remote = ep - 1;
+  return remote / cubes + (remote % cubes != 0) + 1;
 }
 
 struct RowRange {
@@ -114,6 +154,8 @@ struct TokenWaveStorage {
   uint32_t waves;
   uint32_t fix_rings;
   uint32_t ready_bitmaps;
+  uint32_t dispatch_cursors;
+  uint32_t dispatch_cursor_stride;
   uint32_t words;
 };
 
@@ -121,12 +163,17 @@ MX_WAVE_INLINE uint32_t ReadyBitmapWords(uint32_t tiles) {
   return tiles / 32 + (tiles % 32 != 0);
 }
 
+MX_WAVE_INLINE uint32_t AlignWaveCacheLine(uint32_t words) {
+  constexpr uint32_t line_words = 64 / sizeof(uint32_t);
+  return (words + line_words - 1) / line_words * line_words;
+}
+
 MX_WAVE_INLINE uint32_t ReadyBitmapWindow(uint32_t first, uint32_t second, uint32_t shift, uint32_t width) {
   const uint32_t bits = (first >> shift) | (shift == 0 ? 0 : second << (32 - shift));
   return bits & (UINT32_MAX >> (32 - width));
 }
 
-MX_WAVE_INLINE TokenWaveStorage WaveStorage(uint32_t tiles, uint32_t experts, uint32_t cubes) {
+MX_WAVE_INLINE TokenWaveStorage WaveStorage(uint32_t tiles, uint32_t experts, uint32_t cubes, uint32_t ep) {
   // Word zero publishes the equal-expert tile stride + 1 after initialization.
   TokenWaveStorage storage{};
   storage.expert_ends = 1;
@@ -135,7 +182,11 @@ MX_WAVE_INLINE TokenWaveStorage WaveStorage(uint32_t tiles, uint32_t experts, ui
   const uint32_t groups = 2 * (tiles + experts);
   storage.fix_rings = storage.waves + (groups + 1) * (sizeof(WaveSlot) / sizeof(uint32_t));
   storage.ready_bitmaps = storage.fix_rings + 2 * cubes * MX_TOKEN_WAVE_FIX_SLOTS;
-  storage.words = storage.ready_bitmaps + 2 * ReadyBitmapWords(tiles);
+  // AIV scalar write-back must never touch another lane's cursors or the ready bitmaps.
+  storage.dispatch_cursors = AlignWaveCacheLine(storage.ready_bitmaps + 2 * ReadyBitmapWords(tiles));
+  storage.dispatch_cursor_stride = AlignWaveCacheLine(WaveDispatchCursorCount(ep, cubes) *
+      (sizeof(WaveDispatchCursor) / sizeof(uint32_t)));
+  storage.words = storage.dispatch_cursors + storage.dispatch_cursor_stride * cubes;
   return storage;
 }
 

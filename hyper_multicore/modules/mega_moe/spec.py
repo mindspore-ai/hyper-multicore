@@ -64,6 +64,7 @@ _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 def expert_event_layout(
     num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
+    *, shared_events: int = _SHARED_EXPERT_EVENTS,
 ) -> tuple[int, int]:
     """Return the capacity and the shared event cursor for either direction."""
     if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
@@ -76,7 +77,7 @@ def expert_event_layout(
         # Keep this geometry identical in forward, replay and backward launches.
         routed_slots += num_experts + num_experts // ep_size + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
-    shared_slots = _SHARED_EXPERT_EVENTS + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
+    shared_slots = max(_SHARED_EXPERT_EVENTS, shared_events) + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
     capacity = align_event_capacity(routed_slots + shared_slots)
     return capacity, capacity - shared_slots if shared_slots else EVENT_INVALID_ID
 
@@ -126,6 +127,7 @@ class MegaMoeSpec:
     shared_single_axis: bool = False
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
     compute_split: int | None = None
+    shared_compute_split: int | None = None
     fuse_backward_epilogue: bool = False
     fuse_token_permute: bool = False
     forward_dispatch_dtype: str = "bf16"
@@ -183,6 +185,12 @@ def _align_capacity(capacity: int) -> int:
         // _COMMUNICATION_SPLIT
         * _COMMUNICATION_SPLIT
     )
+
+
+def token_wave_tile_capacity(receive_capacity: int, local_experts: int, compute_split: int) -> int:
+    """Bound the number of expert-local Tiles in the receive capacity."""
+    active = min(receive_capacity, local_experts)
+    return active + (receive_capacity - active) // compute_split
 
 
 def _resolve_receive_capacity(
@@ -351,6 +359,7 @@ def bind_mega_moe_spec(
         shared_single_axis=specification.get("shared_single_axis", False),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
         compute_split=specification.get("compute_split"),
+        shared_compute_split=specification.get("shared_compute_split"),
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
         fuse_token_permute=specification.get("fuse_token_permute", False),
         forward_dispatch_dtype=specification.get("forward_dispatch_dtype", "bf16"),

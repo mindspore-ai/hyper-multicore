@@ -61,6 +61,7 @@ void Capture(const ByteBuffers&, const at::Tensor&, const at::Tensor&,
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <vector>
 #include "csrc/mxfp8_byte_tensor_list.h"
+#include "common/mega_moe/contracts/mx_launch_descriptor.h"
 namespace launch_test {
 std::vector<at::Tensor> originals;
 int calls = 0;
@@ -85,7 +86,7 @@ void Capture(const ByteBuffers& buffers, const at::Tensor&, const at::Tensor&, c
 int main() {
   using Launch = void(at::TensorList, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&);
   auto runtime = at::zeros({64}, at::TensorOptions().dtype(at::kByte));
-  auto launch = at::zeros({672}, runtime.options());
+  auto launch = at::zeros({sizeof(MulticoreMx::MxLaunchDescriptor)}, runtime.options());
   using Version = int64_t();
   TORCH_CHECK(c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mega_moe_mxfp8_abi_version", "")
               .typed<Version>().call() == EXPECTED_MXFP8_ABI_VERSION);

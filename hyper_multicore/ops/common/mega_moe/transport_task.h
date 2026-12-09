@@ -81,21 +81,14 @@ __aicore__ inline TransferRoute ResolveTransferRoute(const MulticoreRuntime::Tas
   return {ep, experts, hidden, fragments, peer};
 }
 
-// Resolve the actual payload once. A tile scheduler uses these same offsets
-// to find the local rows it can release after a GET or read before a PUT.
 template <bool CheckSlots = false>
-__aicore__ inline TransferSlice ResolveTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                               const TransferRoute &route, uint32_t buffer_count = 0) {
+__aicore__ inline TransferSlice ResolveTransferSlice(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+                                                    const TransferRoute &route, int64_t total,
+                                                    uint32_t buffer_count) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
-  const auto size_slot = task.inputs[3].input_position;
-  if constexpr (CheckSlots) {
-    if (size_slot >= buffer_count) AscendC::Trap();
-  }
-  auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[size_slot]);
-  const int64_t total = sizes[task.inputs[3].base_ptr_offset];
   if (total < 0) AscendC::Trap();
   const uint64_t extent = static_cast<uint64_t>(task.task_split_value) * route.hidden;
   if (extent == 0) AscendC::Trap();
@@ -117,6 +110,18 @@ __aicore__ inline TransferSlice ResolveTransfer(const MulticoreRuntime::TaskDesc
   auto source = reinterpret_cast<__gm__ int64_t *>(inputs[source_slot]);
   return {first, count, source[task.inputs[2].base_ptr_offset], destination[task.inputs[0].base_ptr_offset],
           route.hidden, route.peer, engine, pull, valid_tiles};
+}
+
+// A tile scheduler uses the same offsets to release local rows after a GET or read them before a PUT.
+template <bool CheckSlots = false>
+__aicore__ inline TransferSlice ResolveTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+                                               const TransferRoute &route, uint32_t buffer_count = 0) {
+  const auto size_slot = task.inputs[3].input_position;
+  if constexpr (CheckSlots) {
+    if (size_slot >= buffer_count) AscendC::Trap();
+  }
+  auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[size_slot]);
+  return ResolveTransferSlice<CheckSlots>(task, inputs, route, sizes[task.inputs[3].base_ptr_offset], buffer_count);
 }
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
