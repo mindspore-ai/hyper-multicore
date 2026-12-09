@@ -125,12 +125,13 @@ class TokenWaveState {
     return AscendC::ReadGmByPassDCache(&Packets()[index].header) != 0;
   }
 
-  __aicore__ inline WavePacket ReadWave(uint32_t index) const {
+  __aicore__ inline WavePacket ReadWave(uint32_t index, bool wait = true) const {
     auto src = Packets() + index;
     uint32_t header;
     do {
       header = AscendC::ReadGmByPassDCache(&src->header);
-    } while (header == 0);
+    } while (header == 0 && wait);
+    if (header == 0) return {};
     if (header == UINT32_MAX) return {0, {}, UINT32_MAX};
     if (header & MX_TOKEN_WAVE_PACKED) return UnpackWave(header);
     WavePacket packet{header >> 2, {}, header & 3};
