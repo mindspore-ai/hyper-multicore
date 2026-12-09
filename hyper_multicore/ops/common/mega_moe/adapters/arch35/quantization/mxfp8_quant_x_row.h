@@ -34,23 +34,13 @@ __aicore__ inline void PackScaleRows(GM_ADDR packed, GM_ADDR source, GM_ADDR map
       start, rows, top_k, row_bytes / sizeof(Word));
 }
 
-__aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
-                                         uint32_t lane, uint32_t workers) {
+__aicore__ inline uint64_t QuantizeMxRows(GM_ADDR source, GM_ADDR row, GM_ADDR scale,
+                                         uint64_t rows, uint64_t width, uint32_t lane,
+                                         uint32_t workers, uint32_t ub_bytes) {
   using namespace AscendC;
-  const uint32_t hidden_slot = launch->buffer_count - MX_QUANT_X_ROW_OPERANDS;
-  const uint32_t scale_slot = hidden_slot + 1;
-  const uint64_t width = launch->hidden;
-  const uint64_t source_bytes = launch->buffer_bytes[hidden_slot];
-  if (width == 0 || width % 64 != 0 || source_bytes % (width * sizeof(bfloat16_t)) != 0 ||
-      launch->source_quant_ub_bytes < 4096) Trap();
-  const uint64_t rows = source_bytes / (width * sizeof(bfloat16_t));
-  const uint64_t planned_elements = launch->local_tokens * width;
-  if (rows > static_cast<uint64_t>(launch->local_tokens) ||
-      launch->buffer_bytes[MX_FORWARD_SOURCE_Q] != planned_elements ||
-      launch->buffer_bytes[scale_slot] != planned_elements / 32) Trap();
   const uint64_t rows_per_worker = (rows + workers - 1) / workers;
   const uint64_t row_start = lane * rows_per_worker;
-  if (row_start >= rows) return;
+  if (row_start >= rows) return 0;
   const uint64_t active = (rows + rows_per_worker - 1) / rows_per_worker;
 
   DynamicMxQuantTailAxisTilingData tiling{};
@@ -70,15 +60,37 @@ __aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunch
   constexpr uint32_t kGroupsPerTile = 8;
   constexpr uint32_t kBytesPerTile = 256 * (2 * sizeof(bfloat16_t) + 2) +
                                      kGroupsPerTile * 2 * (sizeof(bfloat16_t) + 1 + sizeof(uint16_t));
-  tiling.maxUbBlockNum = (launch->source_quant_ub_bytes - kUbReserve) / kBytesPerTile * kGroupsPerTile;
+  tiling.maxUbBlockNum = (ub_bytes - kUbReserve) / kBytesPerTile * kGroupsPerTile;
   const int64_t overflow_mode = GetCtrlSpr<60, 60>();
   {
     DynamicMxQuant::DynamicMxQuantTailAxisFP8<bfloat16_t, fp8_e4m3fn_t, 1> quant;
-    quant.Init(inputs[hidden_slot], inputs[MX_FORWARD_SOURCE_Q], inputs[scale_slot], &tiling, lane);
+    quant.Init(source, row, scale, &tiling, lane);
     quant.Process();
     PipeBarrier<PIPE_ALL>();
   }
   SetCtrlSpr<60, 60>(overflow_mode);
+  return rows_per_worker;
+}
+
+__aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+                                         uint32_t lane, uint32_t workers) {
+  using namespace AscendC;
+  const uint32_t hidden_slot = launch->buffer_count - MX_QUANT_X_ROW_OPERANDS;
+  const uint32_t scale_slot = hidden_slot + 1;
+  const uint64_t width = launch->hidden;
+  const uint64_t source_bytes = launch->buffer_bytes[hidden_slot];
+  if (width == 0 || width % 64 != 0 || source_bytes % (width * sizeof(bfloat16_t)) != 0 ||
+      launch->source_quant_ub_bytes < 4096) Trap();
+  const uint64_t rows = source_bytes / (width * sizeof(bfloat16_t));
+  const uint64_t planned_elements = launch->local_tokens * width;
+  if (rows > static_cast<uint64_t>(launch->local_tokens) ||
+      launch->buffer_bytes[MX_FORWARD_SOURCE_Q] != planned_elements ||
+      launch->buffer_bytes[scale_slot] != planned_elements / 32) Trap();
+  const auto rows_per_worker = QuantizeMxRows(inputs[hidden_slot], inputs[MX_FORWARD_SOURCE_Q],
+                                              inputs[scale_slot], rows, width, lane, workers,
+                                              launch->source_quant_ub_bytes);
+  if (rows_per_worker == 0) return;
+  const uint64_t row_start = lane * rows_per_worker;
   if (PackedPullScaleOperands(launch)) {
     const uint32_t packed_slot = PackedPullScaleSlot(launch);
     const uint32_t mapping_slot = packed_slot - 1;

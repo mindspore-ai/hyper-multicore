@@ -258,7 +258,7 @@ class _MegaMoeExecutionResources:
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
-                  "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints",
+                  "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints", "shared_single_axis",
                   "ep_size", "auto_tokens", "device_route_capacity_factor",
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",

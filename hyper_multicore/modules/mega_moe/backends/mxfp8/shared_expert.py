@@ -17,7 +17,7 @@ from hyper_multicore.tasks.bmm_mxfp8 import (
     Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, make_mx_bmm_tiling,
 )
 from hyper_multicore.tasks.quantization_mxfp8 import (
-    MX_QUANT_TASK, MX_SWIGLU_GRAD_TASK, MX_SWIGLU_TASK, Mxfp8QuantFillConfig,
+    MX_QUANT_TASK, MX_SWIGLU_GRAD_TASK, MX_SWIGLU_TASK, Mxfp8QuantFillConfig, MxQuantAxes,
 )
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 
@@ -63,6 +63,17 @@ def shared_quantized_layout(name, rows, columns):
     )
 
 
+def shared_forward_quantized_layout(spec, rows, retain_backward):
+    x = shared_quantized_layout('x', rows, spec.hidden_size)
+    activation = shared_quantized_layout('activation', rows, spec.shared_intermediate_size)
+    if spec.shared_single_axis:
+        if not retain_backward or spec.recompute.shared_full:
+            x = x[:2]
+        if not retain_backward or spec.recompute.shared_activation:
+            activation = activation[:2]
+    return x, activation
+
+
 def _quantized(buffer, name, rows, columns):
     return tuple(buffer(key, shape, dtype.itemsize) for key, shape, dtype in shared_quantized_layout(name, rows, columns))
 
@@ -78,19 +89,28 @@ def _weight(buffer, name, out_channels, in_channels, *, forward):
     return buffer(name, (out_channels, in_channels), 1), buffer(f'{name}_scale', scale, 1)
 
 
-def _add_forward_stages(spec, rows, buffer, quant, matmul):
+def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, *, prioritize_x_col):
     h, width = spec.hidden_size, spec.shared_intermediate_size
     w1 = _weight(buffer, 'w1', 2 * width, h, forward=True)
     w2 = _weight(buffer, 'w2', h, width, forward=True)
     gate_up = buffer('gate_up', (rows, 2 * width))
-    x = _quantized(buffer, 'x', rows, h)
-    activation = _quantized(buffer, 'activation', rows, width)
+    x_layout, activation_layout = shared_forward_quantized_layout(spec, rows, retain_backward)
+    x = tuple(buffer(name, shape, dtype.itemsize) for name, shape, dtype in x_layout)
+    activation = tuple(buffer(name, shape, dtype.itemsize) for name, shape, dtype in activation_layout)
     source = buffer('x', (rows, h))
     output = buffer('output', (rows, h))
-    quant_x = quant(Forward.QUANT_X, MX_QUANT_TASK, h, (source,), x)
+    x_axes = MxQuantAxes.ROW if spec.shared_single_axis else MxQuantAxes.DUAL
+    quant_x = quant(Forward.QUANT_X, MX_QUANT_TASK, h, (source,),
+                    x[:2] if x_axes == MxQuantAxes.ROW else x, axes=x_axes)
     up = matmul(Forward.UP, x[:2], w1, gate_up, quant_x)
-    swiglu = quant(Forward.SWIGLU_QUANT, MX_SWIGLU_TASK, width, (gate_up,), activation, up)
-    matmul(Forward.DOWN, activation[:2], w2, output, swiglu)
+    activation_axes = MxQuantAxes.ROW if len(activation) == 2 else MxQuantAxes.DUAL
+    swiglu = quant(Forward.SWIGLU_QUANT, MX_SWIGLU_TASK, width, (gate_up,), activation, up, axes=activation_axes)
+    down = matmul(Forward.DOWN, activation[:2], w2, output, swiglu)
+    if spec.shared_single_axis and len(x) == 4:
+        # Keep Stream-K's Vector reduction before the saved-X column task.
+        after = down if down.op_type == OpType.REDUCE else swiglu
+        quant(Forward.QUANT_X, MX_QUANT_TASK, h, (source,), x[2:], after,
+              axes=MxQuantAxes.COLUMN, suffix='_col', tail=not prioritize_x_col)
 
 
 def _add_backward_stages(spec, rows, buffer, quant, gradients):
@@ -110,7 +130,8 @@ def _add_backward_stages(spec, rows, buffer, quant, gradients):
     dw2 = buffer('dw2', (h, width), grad_bytes)
     quant_dy = quant(Backward.QUANT_DY, MX_QUANT_TASK, h, (source,), dy)
     if spec.recompute.shared_activation:
-        quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy)
+        axes = MxQuantAxes.COLUMN if spec.shared_single_axis else MxQuantAxes.DUAL
+        quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy, axes=axes)
     da_done = gradients((Backward.DW2, dy[2:], a_col, dw2), (Backward.DA, dy[:2], w2, da), quant_dy)
     swiglu = quant(Backward.SWIGLU_GRAD_QUANT, MX_SWIGLU_GRAD_TASK, 2 * width, (gate_up, da), du, da_done)
     gradients((Backward.DW1, du[2:], x_col, dw1), (Backward.DX, du[:2], w1, dx), swiglu)
@@ -140,23 +161,23 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
     scratch_bytes = max(tiling.scratch_bytes for tiling in matmuls.values())
     scratch = buffer('bmm_scratch', (scratch_bytes,), 1) if scratch_bytes else None
 
-    def stage(name, kind, inputs, outputs, fill, after, *, suffix=''):
+    def stage(name, kind, inputs, outputs, fill, after, *, suffix='', tail=False):
         op = OperatorNode(f'shared_{name.value}{suffix}', kind, list(inputs), list(outputs),
                           [operand.param_position for operand in (*inputs, *outputs)],
                           1, SplitSpec(None, lambda _: fill.workers), -1, fill)
         ops.append(op)
-        if name in candidates:
+        if name in candidates and not tail:
             candidate_ops.add(op.name)
         if after is not None:
             graph.add_edge(after, op)
         return op
 
-    def quant(name, kind, columns, inputs, outputs, after=None):
-        fill = (Mxfp8QuantFillConfig(kind, columns, cubes, False, quants) if kind == MX_QUANT_TASK
-                else Mxfp8SwiGLUFillConfig(kind, columns, cubes, False, quants, clamp_bits))
+    def quant(name, kind, columns, inputs, outputs, after=None, *, axes=MxQuantAxes.DUAL, suffix='', tail=False):
+        fill = (Mxfp8QuantFillConfig(kind, columns, cubes, False, quants, axes=axes) if kind == MX_QUANT_TASK
+                else Mxfp8SwiGLUFillConfig(kind, columns, cubes, False, quants, clamp_bits, axes=axes))
         op_type = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                    MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind]
-        return stage(name, op_type, (*inputs, group, quant_table), outputs, fill, after)
+        return stage(name, op_type, (*inputs, group, quant_table), outputs, fill, after, suffix=suffix, tail=tail)
 
     def cube_matmul(name, lhs, rhs, out, after):
         x, x_scale = lhs
@@ -193,7 +214,8 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         return matmul(grad, grad_lhs, grad_rhs, grad_out, dw_done)
 
     if forward:
-        _add_forward_stages(spec, tilings.rows, buffer, quant, matmul)
+        _add_forward_stages(spec, tilings.rows, tilings.backward is not None, buffer, quant, matmul,
+                            prioritize_x_col=endpoint == Forward.DOWN)
     else:
         _add_backward_stages(spec, tilings.rows, buffer, quant, gradients)
     # Head-only queues already put tail Vector stages behind their routed work.
@@ -204,7 +226,8 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
                                 1 if routed_join else values.single_rank_expert_num)
         ready = OperatorNode('shared_ready', OpType.BARRIER, [], [], [], 1, ready_split, -1, None)
         graph.add_op(ready)
-        graph.add_edge('routed_cube_done' if routed_join else ('down' if forward else 'dx'), ready)
+        routed_stage = 'routed_cube_done' if routed_join else ('down' if forward else 'dx')
+        graph.add_edge(routed_stage, ready)
         graph.add_edge(ready, join)
     for op in ops:
         graph.add_op(op)

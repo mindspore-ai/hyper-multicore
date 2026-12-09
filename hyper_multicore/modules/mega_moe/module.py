@@ -240,6 +240,10 @@ class MegaMoeExperts(MulticoreModule):
         shared_stage_endpoints = resolve_shared_stage_endpoints(
             scheduler, has_shared_expert=shared_intermediate_size is not None,
         )
+        if type(tuning.shared_single_axis) is not bool:
+            raise TypeError("shared_single_axis must be a bool")
+        if tuning.shared_single_axis and shared_intermediate_size is None:
+            raise ValueError("shared_single_axis=True requires a fused shared expert")
         planner = tuning.expert_placement
         if planner is not None and not isinstance(planner, BasePlanner):
             raise TypeError("expert_placement must be a BasePlanner or None")
@@ -291,6 +295,7 @@ class MegaMoeExperts(MulticoreModule):
             "shared_intermediate_size": shared_intermediate_size,
             "shared_expert_add_order": numerics.shared_expert_add_order,
             "shared_stage_endpoints": shared_stage_endpoints,
+            "shared_single_axis": tuning.shared_single_axis,
             "activation_parameters": activation_parameters,
             "apply_probs_before_fc2": numerics.apply_probs_before_fc2,
             "ep_size": ep_size,

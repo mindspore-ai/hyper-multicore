@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe import invocation, workspace
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, shared_expert
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import execute_mxfp8_experts
@@ -25,6 +25,7 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.scheduler.graph import OpType
 from hyper_multicore.tasks import bmm_mxfp8
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, make_mx_bmm_tiling
+from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
 
 
 @pytest.fixture
@@ -190,6 +191,50 @@ def _queues_by_stage(program):
         candidates = worker.get('candidate_tasks', []) + worker.get('fifo_candidate_tasks', [])
         yield (worker, [labels[task] for task in worker['tasks']],
                [labels[task] for task in candidates])
+
+
+@pytest.mark.parametrize("activation,full", [(False, False), (True, False), (True, True)])
+def test_shared_single_axis_follows_the_saved_backward_operands(activation, full, dense_tiler):
+    spec = MegaMoeSpec(384, 512, 128, 32, 2, 1.0, 768, 8, None, 0, 4,
+                       precision='mxfp8', architecture=3510, shared_intermediate_size=128,
+                       shared_single_axis=True, ready_depth=8, shared_stage_endpoints=('down', 'dx'),
+                       recompute=MegaMoeRecomputeOptions(shared_activation=activation, shared_full=full))
+    tilings = shared_expert.prepare_shared_tilings(spec, 257, 'cpu', with_backward=True)
+    forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    stages = _tasks_by_stage(forward)
+    backward = _tasks_by_stage(build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings))
+    assert {t.extra_value_1 for t in stages['shared_quant_x']} == {MxQuantAxes.ROW}
+    assert {t.extra_value_1 for t in stages['shared_swiglu_quant']} == {
+        MxQuantAxes.ROW if activation else MxQuantAxes.DUAL
+    }
+    assert ('x_col' in forward.shared_buffer_names) is not full
+    assert ('activation_col' in forward.shared_buffer_names) is not activation
+    assert {t.extra_value_1 for t in backward['shared_quant_dy'] + backward['shared_swiglu_grad_quant']} == {
+        MxQuantAxes.DUAL
+    }
+    if activation:
+        assert {t.extra_value_1 for t in backward['shared_restore_activation']} == {MxQuantAxes.COLUMN}
+    if full:
+        assert 'shared_quant_x_col' not in stages
+        return
+    swiglu_event = stages['shared_swiglu_quant'][0].trigger_event
+    assert {t.dependent_event for t in stages['shared_down']} == {swiglu_event}
+    assert forward.config.all_event_num_triggers[swiglu_event] == len(stages['shared_swiglu_quant'])
+    assert 'shared_ready' not in stages
+    column = stages['shared_quant_x_col']
+    assert {t.extra_value_1 for t in column} == {MxQuantAxes.COLUMN}
+    assert {t.dependent_event for t in column} == {swiglu_event}
+    for worker, _, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            assert candidates[-1][0] == 'shared_quant_x_col'
+
+    partial = replace(spec, shared_stage_endpoints=('swiglu_quant', 'dx'))
+    forward = build_mxfp8_runtime(partial, forward=True, shared_tilings=tilings)
+    for worker, tasks, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            primary = [task for task in tasks if task not in candidates]
+            assert primary[-1][0] == 'shared_quant_x_col'
+            assert 'shared_quant_x_col' not in {name for name, _ in candidates}
 
 
 def _paired_queues(program, baseline):

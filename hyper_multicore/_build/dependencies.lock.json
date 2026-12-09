@@ -122,6 +122,14 @@
                 "architectures": [
                   "arch35"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_mx_quant_axis_policy.patch",
+                "sha256": "756b078fe97ce8a8eddc2a9971ccf19892df64ebe6429b42f4a118f828bdf7fb",
+                "purpose": "Select the saved row or column representation in fused MXFP8 SwiGLU",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",

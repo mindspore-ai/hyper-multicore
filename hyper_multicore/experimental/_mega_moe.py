@@ -115,6 +115,8 @@ class MegaMoeTuningOptions:
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
             "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
+        shared_single_axis: Schedule row and column MXFP8 quantization separately when
+            their consumers run at different stages. Requires a fused shared expert.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
@@ -137,3 +139,4 @@ class MegaMoeTuningOptions:
     fuse_token_unpermute: bool = False
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
+    shared_single_axis: bool = False
