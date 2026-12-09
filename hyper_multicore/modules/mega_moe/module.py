@@ -595,6 +595,7 @@ class MegaMoeExperts(MulticoreModule):
         tokens_per_expert: torch.Tensor | None = None,
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_grad_buffers: Callable | None = None,
+        routed_up_offload: Callable | None = None,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -612,6 +613,8 @@ class MegaMoeExperts(MulticoreModule):
             weight_grad_buffers: Optional backward callback returning FP32 destination tensors,
                 a bitmask of destinations to accumulate into, and a completion callback.
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.
+            routed_up_offload: Optional MXFP8 callback for the saved routed GMM1 output. It
+                returns a zero-argument restore callback or None to keep the tensor resident.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
@@ -620,6 +623,8 @@ class MegaMoeExperts(MulticoreModule):
         """
         if weight_grad_buffers is not None and not self._resource_group.specification["fuse_backward_epilogue"]:
             raise ValueError("Weight gradient destinations require the fused MXFP8 backward epilogue")
+        if routed_up_offload is not None and self.precision != "mxfp8":
+            raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights) as (
                                           hidden_flat, resources, route):
@@ -628,6 +633,8 @@ class MegaMoeExperts(MulticoreModule):
                 shared["shared_tilings"] = route.shared_tilings
             if weight_grad_buffers is not None:
                 shared["weight_grad_buffers"] = weight_grad_buffers
+            if routed_up_offload is not None:
+                shared["routed_up_offload"] = routed_up_offload
             return self._backend.forward(
                 self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route, **shared,
             )

@@ -74,3 +74,52 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
     with torch.no_grad():
         execute_mxfp8_experts(x, *roots, None, probs, shapes, execution)
     assert not execution.retained
+
+
+def test_routed_up_offload_restores_only_the_saved_gmm1_output():
+    """Restore up before execution and keep other autograd saves on their normal path."""
+    shapes = ((1, 64, 128), (1, 64, 64))
+    roots = tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes)
+    for root, shape in zip(roots, shapes):
+        physical(root, shape)
+    x = torch.ones((4, 64), dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones((4, 1), requires_grad=True)
+    up = torch.full((4, 128), 3, dtype=torch.bfloat16)
+    neighbor = torch.full_like(up, 4)
+    restored = up.clone()
+    offloaded = []
+    restores = []
+
+    def offload(tensor):
+        offloaded.append(tensor)
+
+        def restore():
+            restores.append(True)
+            return restored
+
+        return restore
+
+    class Execution:
+        """Emit enough saved state to distinguish up from another equal-shaped activation."""
+
+        def forward(self, hidden, *args):
+            """Save two distinct activations with identical layouts."""
+            return MXFP8ForwardState(hidden.clone(), (neighbor, up), None, routed_up=up)
+
+        def backward(self, grad, saved, *args):
+            """Consume only the restored copy of up."""
+            assert saved[0] is neighbor
+            assert saved[1] is restored
+            return grad, torch.zeros_like(probs), None, None, None
+
+    execution = Execution()
+    y = execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
+    assert len(offloaded) == 1 and offloaded[0] is up
+    assert y.grad_fn.saved_tensors[1] is None
+    y.sum().backward(retain_graph=True)
+    y.sum().backward()
+    assert restores == [True]
+    assert torch.equal(x.grad, torch.full_like(x, 2))
+    with torch.no_grad():
+        execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
+    assert len(offloaded) == 1

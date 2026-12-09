@@ -32,6 +32,7 @@ class MXFP8ForwardState:
     saved_tensors: tuple[torch.Tensor, ...]
     metadata: Any
     workspace: Any = None
+    routed_up: torch.Tensor | None = None
 
 
 def _weight_gradient_destinations(provider, bindings):
@@ -69,6 +70,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         shared_root2: torch.Tensor | None,
         shared_weights: MXFP8SharedForwardWeights | None,
         weight_grad_buffers: Callable | None,
+        routed_up_offload: Callable[[torch.Tensor], Callable[[], torch.Tensor] | None] | None,
     ) -> torch.Tensor:
         """Run the MX graph and retain this invocation when gradients are required."""
         ctx.weight1 = MXFP8ExpertWeightBinding(root1, shapes[0])
@@ -83,7 +85,15 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         ctx.execution = execution
         ctx.weight_grad_buffers = weight_grad_buffers
         ctx.execution_metadata = state.metadata
-        ctx.save_for_backward(*state.saved_tensors)
+        saved = state.saved_tensors
+        ctx.routed_up_restore = None
+        if retain_backward and routed_up_offload is not None and state.routed_up is not None:
+            restore = routed_up_offload(state.routed_up)
+            if restore is not None:
+                slot = next(index for index, tensor in enumerate(saved) if tensor is state.routed_up)
+                saved = (*saved[:slot], None, *saved[slot + 1:])
+                ctx.routed_up_restore = (slot, restore)
+        ctx.save_for_backward(*saved)
         ctx.workspace = state.workspace if retain_backward else None
         if ctx.workspace is not None:
             ctx.workspace.track_graph(ctx)
@@ -111,8 +121,17 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         if external is not None:
             destinations, accumulate_mask, commit = external
             replay.update(weight_grad_destinations=destinations, accumulate_mask=accumulate_mask)
+        saved = ctx.saved_tensors
+        if ctx.routed_up_restore is not None:
+            slot, restore = ctx.routed_up_restore
+            routed_up = restore()
+            saved = (*saved[:slot], routed_up, *saved[slot + 1:])
+            # An offload handle may be consumed on first restore. Retained graphs reuse the tensor.
+            # pylint: disable-next=protected-access
+            retain = torch._C._autograd._get_current_graph_task_keep_graph()
+            ctx.routed_up_restore = (slot, lambda: routed_up) if retain else None
         dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
-            gradient, ctx.saved_tensors, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
+            gradient, saved, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
         )
         dw_shared1, dw_shared2 = None, None
         if external is not None:
@@ -128,7 +147,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         # pylint: disable-next=protected-access
         if ctx.workspace is not None and not torch._C._autograd._get_current_graph_task_keep_graph():
             ctx.workspace.release_graph(ctx)
-        return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2, None, None
+        return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2, None, None, None
 
 
 def execute_mxfp8_experts(
@@ -142,6 +161,7 @@ def execute_mxfp8_experts(
     *,
     shared_weights: MXFP8SharedForwardWeights | None = None,
     weight_grad_buffers: Callable | None = None,
+    routed_up_offload: Callable[[torch.Tensor], Callable[[], torch.Tensor] | None] | None = None,
 ) -> torch.Tensor:
     """Keep root identity across phases and expose physical execution to autograd.
 
@@ -151,5 +171,5 @@ def execute_mxfp8_experts(
     shared_roots = tuple(binding.root for binding in shared_weights.bindings) if shared_weights else (None, None)
     return _MXFP8ExpertsFunction.apply(
         hidden, root1, root2, route, probs, shapes, execution, torch.is_grad_enabled(),
-        *shared_roots, shared_weights, weight_grad_buffers,
+        *shared_roots, shared_weights, weight_grad_buffers, routed_up_offload,
     )
