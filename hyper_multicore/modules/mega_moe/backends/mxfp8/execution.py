@@ -368,7 +368,7 @@ class MXFP8Execution:
                 output.reshape_as(hidden), saved,
                 _ExecutionMetadata(plan, tuple(hidden.shape), source_rows, probs.dtype,
                                    indexed_dispatch and retain_backward),
-                workspace,
+                workspace, routed_up=up if retain_backward else None,
             )
         finally:
             if not pull:

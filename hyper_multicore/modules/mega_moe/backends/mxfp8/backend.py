@@ -235,6 +235,7 @@ def forward(
     shared_weights: MXFP8SharedForwardWeights | None = None,
     shared_tilings: SharedMatmulTilings | None = None,
     weight_grad_buffers: Callable | None = None,
+    routed_up_offload: Callable | None = None,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
@@ -248,4 +249,6 @@ def forward(
         extras["shared_weights"] = shared_weights
     if weight_grad_buffers is not None:
         extras["weight_grad_buffers"] = weight_grad_buffers
+    if routed_up_offload is not None:
+        extras["routed_up_offload"] = routed_up_offload
     return execute_mxfp8_experts(*args, **extras)

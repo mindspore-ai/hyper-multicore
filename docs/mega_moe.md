@@ -123,10 +123,14 @@ MegaMoE 不接受 TP 大小参数。
 | `expert_weights` | 两个本地权重组成的 tuple | 每次调用必填；BF16 布局见下文，MXFP8 物理权重见精度支持 |
 | `tokens_per_expert` | `[E]` | 可选的 INT32/INT64 精确本 rank histogram |
 | `shared_expert_weights` | `([2I_s,H], [H,I_s])` | 启用共享专家时每次传入当前的 Dense MXFP8 权重根 |
+| `routed_up_offload` | MXFP8 可选回调 | 接收本次保存的路由专家 GMM1 输出，返回无参恢复回调或 `None` |
 | 返回的 `output` | 与 `hidden_states` 相同 | 保持输入 shape 和 BF16 dtype，恢复到原 token 顺序 |
 
 两种精度均按实际输入管理 token，各 rank 可不等长或为空。所有 EP rank 必须按相同顺序进入正反向，
 并使用一致的梯度参与策略。
+
+`routed_up_offload` 由训练框架负责搬运。搬出流需等待前向 kernel 消费完该张量，
+恢复回调须在反向读取前返回内容一致、同形状、同设备的 BF16 张量。该回调面向路由专家。
 
 省略 `tokens_per_expert` 时内部统计；传入时由调用方保证与当前 ID 一致，不会重新统计来验证其内容。
 连续 INT32 可直接使用，INT64 或非连续输入会转换。
