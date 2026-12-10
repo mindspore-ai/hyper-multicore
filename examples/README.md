@@ -18,8 +18,7 @@
 
 ## 运行单层 MoE 示例
 
-将与 wheel 同版本的 [mega_moe_minimal.py](mega_moe_minimal.py) 单独保存到源码外目录；
-脚本不包含在 wheel 中，可从对应源码仓或 sdist 获取，也可单独下载该文件。
+将与 wheel 同版本的 [mega_moe_minimal.py](mega_moe_minimal.py) 放到源码仓外目录（脚本随源码仓或 sdist 提供，不包含在 wheel 中）。
 按[安装与验证](../docs/build.md#安装与验证)准备环境并确认包来源。运行需要两张可用 NPU 和可工作的 HCCL 环境。
 在保存脚本的目录执行以下命令，设备编号 `0,1` 按实际环境调整：
 
@@ -33,7 +32,7 @@
 
 `mega_moe_minimal.py` 检查输出是否有限，以及输入、路由概率和两组专家权重的梯度是否存在。
 成功时 rank 0 输出包含 `world_size`、`shape`、`median_ms` 和 `build_info` 的 JSON。
-这只验证基础执行路径，未验证梯度数值正确性或性能达标，结果中的 `performance_acceptance` 为 `false`。
+该示例用于验证基础前反向及通信路径，不作为数值精度或性能验收（输出中的 `performance_acceptance` 为 `false`）。
 默认 `--warmup=0`、`--iterations=1`；增加这两个参数可进行预热和重复采样。
 
 ## 已有模块与权重迁移
@@ -55,9 +54,8 @@ logits, topk_weights, topk_ids = model.router(hidden_states)
 参数直接绑定，梯度参与策略不变；缺少修正偏置时使用零偏置。
 forward 返回三张量 tuple：`logits`、`topk_weights`、`topk_ids`。
 
-支持 `sqrtsoftplus`、`softmax`、`sigmoid`。NPU `sqrtsoftplus` 可用原生 Route，其余支持场景使用 Torch；
-实现选择保留原网络的评分函数，不能为了原生实现改变网络语义。
-传入 `image_mask` 要求源模块已有视觉偏置，或构造时设置 `vision_enabled=True`，不支持时明确拒绝。
+支持 `sqrtsoftplus`、`softmax`、`sigmoid`：NPU 上的 `sqrtsoftplus` 走原生 Route，其余走 Torch 路径，均保留原模型的评分语义。
+传入 `image_mask` 要求源模块已有视觉偏置，或构造时设置 `vision_enabled=True`。
 
 ### MoE：只替换路由专家执行
 
@@ -90,6 +88,19 @@ class RoutedExperts(torch.nn.Module):
 未指定组仅适用于独立单 rank，分布式进程不会自动猜成 WORLD。token 容量由实际输入维护，无需上限或模式开关；
 首次接入可省略 `tokens_per_expert`；复用 Router 的计数时，它须是当前本 rank、按全局专家编号的精确 `[E]` histogram。
 
+**整网接入时，完成 MoE 层替换后，需要在兼容的串行执行器首次 forward 前显式配置资源共享。**
+例如，假设模型各层均为兼容的 MoE 层：
+
+```python
+MegaMoeExperts.share_execution_resources(
+    layer.mlp.experts.executor for layer in model.layers
+)
+```
+
+未配置共享时，各层独立持有 workspace，可能使通信缓冲等执行资源随层数累积。
+混合 dense/MoE 层或配置不同的模型需按兼容的串行执行器分组调用；单层示例无需共享。
+具体限制见[资源共享与关闭](../docs/mega_moe.md#资源共享与关闭)。
+
 示例中的模块应在 FSDP 包装和优化器创建前安装，调用时经过该模块的 `__call__`，使 FSDP hook
 先 unshard 参数；EP DTensor 由模型 adapter 在此时取出本地专家片段。执行器按两组权重形状自动识别
 EIO/EOI，契约见[输入与权重](../docs/mega_moe.md#输入与权重)。如果原模型的 gate/up 是两个
@@ -106,8 +117,8 @@ EIO/EOI，契约见[输入与权重](../docs/mega_moe.md#输入与权重)。如�
 
 ### mHC：保留四流结构与显式状态
 
-源模块须已采用四流 shifted mHC，提供 `hidden_size`、`hc_eps`、`norm_eps`、`num_iters` 及下列参数。
-`from_module` 绑定原 Parameter 和配置，不把普通残差网络转换成 mHC：
+源模块须为四流 shifted mHC，提供 `hidden_size`、`hc_eps`、`norm_eps`、`num_iters` 及下列参数；
+`from_module` 直接绑定原 Parameter 和配置：
 
 | 参数 | 形状 | 精度 |
 | --- | --- | --- |
@@ -133,9 +144,9 @@ state = (block(block_input), residual, pre, post, mix)  # 下一边界调用 mod
 模型侧模块统一使用 `MegaMhc`；底层 CANN/ACLNN 算子使用 `HyperMegaMhc` ABI 名称。
 
 整网 dtype 转换保护 `phi`、`alpha`、`bias` 以及 Gate 修正偏置的 FP32 原值；普通权重和 `norm_weight` 可用 BF16。
-已被转成 BF16 的控制参数应从原 FP32 权重重新加载，`.float()` 不能恢复丢失精度。
+若控制参数已被转为 BF16，需从原 FP32 权重重新加载。
 训练要求 H 为128的倍数且不超过5760，Sinkhorn 固定20次；本地 token 下限是 `max(40, 当前设备 AIV 核数)`，
-执行前按实际设备校验。CP/SP 切分后的输入也须满足，不自动 padding 或改变数学定义。
+CP/SP 切分后的输入也须满足。
 
 ## Checkpoint与参数归属
 
@@ -143,9 +154,8 @@ state = (block(block_input), residual, pre, post, mix)  # 下一边界调用 mod
 2. 在正确 EP 切片上替换模块并转换布局，再做设备/精度迁移和目标并行包装。
 3. 对最终 Parameter 集合创建优化器；以相同输入检查输出、梯度和更新后，再扩大层数、重算与动态输入。
 
-Gate/mHC 可绑定原 Parameter，MegaMoe 的参数由调用方持有。权重迁移不等于完整续训：
-如模型侧合并/转置并创建新 Parameter，严格续训还需同步转换 FP32 master、`exp_avg`、`exp_avg_sq` 及 checkpoint 元数据；
-gate/up 动量按相同次序转置拼接，down 动量转置，gate/up step 必须一致。不能直接加载旧优化器 state_dict 并宣称等价。
+Gate/mHC 可绑定原 Parameter，MegaMoe 的参数由调用方持有。
+如模型侧合并或转置参数并创建了新 Parameter，严格续训需按相同规则同步转换优化器状态（FP32 master、`exp_avg`、`exp_avg_sq` 及 checkpoint 元数据；gate/up 动量按相同次序转置拼接且 step 一致，down 动量转置），不能直接复用旧优化器 `state_dict`。
 
 保留已有 FSDP/参数管理器时，forward 内通过 `expert_weights=(gate_up, down)`
 传入当前已 unshard 的本地专家；形状和连续性契约见[输入与权重](../docs/mega_moe.md#输入与权重)。
@@ -153,11 +163,12 @@ gate/up 动量按相同次序转置拼接，down 动量转置，gate/up step 必
 
 EP checkpoint 按组内 rank 顺序解释，避免框架和 adapter 重复应用 EP。
 dense FSDP 与专家 EP 可共用设备；owner 独占的专家排除在 dense FSDP 外，有专家副本时仅在同一 owner 副本组分片。
-共享 workspace 只适用于首次 forward 前配置兼容的串行层，不共享参数，也不消除各 autograd 图的普通 HBM 激活。
+共享 workspace 需显式调用 `MegaMoeExperts.share_execution_resources(...)`，只适用于首次 forward 前配置兼容的串行层，
+不共享参数，也不消除各 autograd 图的普通 HBM 激活。
 
 梯度归一化由目标 loss 决定：纯 EP16、无专家副本、目标为16个来源 loss 均值时，owner 专家 dW 只平均一次；
 累积、token 加权及专家副本须重新推导，dense/Router/shared expert 沿用各自归约规则，clip 按唯一参数计数。
-MoE fused 与 AdamW fused/foreach 独立；检查参数、grad、master、moment 的 dtype 和 DTensor layout，不能据普通 Tensor 推断分布式支持。
+MoE fused 与 AdamW fused/foreach 独立；分布式接入时需同步核对参数、grad、master、moment 的 dtype 和 DTensor layout。
 
 ## 独立模型与验证范围
 
@@ -169,7 +180,6 @@ MoE fused 与 AdamW fused/foreach 独立；检查参数、grad、master、moment
 两个模型不互相导入。`_transformer.py` 复用普通 attention/FFN/输出计算，
 `_training.py` 复用优化器和 Tensor 对照；网络结构由各模型定义。
 各 benchmark 对照初始权重、完整输出/梯度/更新，再测 optimizer step。
-MoE 的组件选择只改变 Router/专家实现；已有模型接入无需采用示例的网络或运行规模。
 
 ```bash
 python -m pytest -q tests/ut/examples
@@ -178,8 +188,5 @@ python -m pytest -q tests/ut/examples
 CPU 接线与参数迁移用例的选择和执行方式见[测试指南](../tests/README.md)。
 真实设备组件检查分别见 [MegaGate](../tests/torch/test_mega_gate.py)、
 [MegaMoe](../tests/torch/test_mega_moe.py)、[MegaMhc](../tests/torch/test_mega_mhc.py)。
-CPU 接线、设备组件 ST 和完整模型 benchmark 各自验证不同范围。
 
-普通网络层、all-to-all EP 和 FP32 master AdamW 位于 `_layers.py`、`_native.py`、`_optimizer.py`，
-仅服务示例，不提供完整 DTensor、FSDP、模型替换或通用优化器框架。普通 EP 对照使用本地专家分片，
-不使用收集全部权重的 correctness reference。DTensor 专属类型/全局布局测试由消费方框架维护。
+`_layers.py`、`_native.py`、`_optimizer.py` 中的普通网络层、all-to-all EP 和 FP32 master AdamW 仅服务于本目录示例。

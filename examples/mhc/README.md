@@ -44,24 +44,19 @@ AdamW 使用 FP32 master 参数。无需 `torchrun`，多 rank 启动会在设�
 | `--seed` / `--device-index` | 42 / 0 | 初始权重/输入和可见 NPU 序号 |
 | `--output` | `output/mhc_transformer_benchmark.json` | 结果路径 |
 
-本例没有 `--mega-kernels`、`--dispatch-mode` 或 EP 参数。底层形状约束见
-[mHC 参数与状态](../README.md#mhc保留四流结构与显式状态)。
+底层形状约束见[mHC 参数与状态](../README.md#mhc保留四流结构与显式状态)。
 
 ## 已知精度限制
 
-默认 BF16、两层、128 token、H=512、seed=42 的完整网络对照可能在 logits 检查处失败。
-单边界输出/梯度检查通过不代表完整网络精度通过。benchmark 保留
-`rtol=0.02, atol=0.002` 的逐元素检查并明确报错，不跳过失败或继续输出成功结论。
+默认配置（BF16、两层、128 token、H=512、seed=42）下，完整网络对照可能在 logits 检查处失败（逐元素阈值为 `rtol=0.02, atol=0.002`，触发时直接报错）。
 
 ## 验证范围
 
 先对照一个边界的五项输出和全部九组输入/参数梯度，再对照完整 dense 模型的初始参数、logits/loss、
-全部梯度及 AdamW 更新。完整训练时原生 mHC 始终开启，不经过改为普通边界的中间模式。
-不相等会明确报出 Tensor 名称及误差；没有离散路由可以掩盖或放大边界误差。
+全部梯度及 AdamW 更新，不相等时报告 Tensor 名称及误差。
 
-JSON 记录两个后端的完整本地 optimizer-step 样本、median 和比值。验证/预热不作稳态耗时；
-性能顺序为 common → mega，正式比较需固定源/制品、形状与精度并排除设备污染。
-精度及性能结果仅适用于对应的模型结构、形状、dtype 和运行环境。
+JSON 记录两个后端的完整本地 optimizer-step 样本、median 和比值。验证和预热步不计入稳态耗时；
+性能顺序为 common → mega，正式比较需固定源码/制品、形状与精度。
 
-CPU 训练及隔离测试见 [test_mhc_model.py](../../tests/ut/examples/mhc/test_mhc_model.py)。
-CPU 用例用独立数学 oracle 替代原生边界，验证接线、梯度和优化器；真实 NPU 数值及性能仍需单独执行。
+CPU 训练及隔离测试见 [test_mhc_model.py](../../tests/ut/examples/mhc/test_mhc_model.py)，
+使用数学参考替代原生边界验证接线、梯度和优化器；设备数值及性能需运行上述 NPU benchmark。

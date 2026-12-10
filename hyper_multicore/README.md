@@ -25,23 +25,14 @@ from hyper_multicore.diagnostics import dumper, profiler
 
 使用 native 路径前需准备 CANN 并安装或构建、激活匹配的 payload，具体步骤见[构建与安装](../docs/build.md)。
 设备、形状、精度与分布式要求见各特性文档；SHMEM 由需要通信的实现内部使用，不提供独立用户接口。
+多层 MegaMoE 模型接入时，兼容的串行专家执行器需要在首次 forward 前显式调用
+`MegaMoeExperts.share_execution_resources(...)` 以复用 workspace，见[资源共享与关闭](../docs/mega_moe.md#资源共享与关闭)。
 
 ## 接口稳定性
 
-`MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters` 与 `SiTUGLUParameters` 是公开稳定 API。
-激活参数类型的公开不代表对应设备实现已经可用，支持范围见 MegaMoE 特性指南。
-
-`MegaGate`、`MegaMhc` 和诊断采集接口是公开使用入口；当前文档未为其单独声明跨版本兼容性保证。
-公开导出本身不等于稳定 API 承诺。
-
-`MegaKernelDiagnostics` 仍从 `hyper_multicore.diagnostics` 公开导出，用于组件接入诊断运行时，
-不是用户开启采集的入口，也未单独承诺跨版本兼容性。接入方式见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
-
-`MegaMoeTuningOptions` 与 `MegaMoeSchedulerOptions` 从 `hyper_multicore.experimental` 导入，属于公开实验 API。
-字段、可选值及默认执行策略不保证跨版本兼容，升级时需要重新验证。配置入口与支持范围见
-[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
-
-稳定与实验 API 都校验参数及支持范围；API 稳定性不代表跨硬件或跨版本逐 bit 数值一致。
+- **公开稳定 API**：`MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters`、`SiTUGLUParameters`，支持范围见 [MegaMoE 特性指南](../docs/mega_moe.md)。
+- **公开入口（不承诺跨版本兼容）**：`MegaGate`、`MegaMhc` 与诊断采集接口（`profiler`、`dumper`、`schedule`）。`MegaKernelDiagnostics` 用于组件接入诊断运行时，见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
+- **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions` 与 `MegaMoeSchedulerOptions`，字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
 
 ## 阅读源码
 
