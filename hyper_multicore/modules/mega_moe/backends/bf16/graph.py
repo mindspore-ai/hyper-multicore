@@ -117,8 +117,8 @@ def _backward(
     dy: Tensor, probs: Tensor, w1: Tensor, w2: Tensor, state: list[Tensor], handle: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Compute gradients using activations and routing state from the forward op."""
-    dispatch, up, activation, mapping, *descriptors, schedule = state
-    plan_tokens, all_experts_active = schedule.tolist()
+    dispatch, up, activation, mapping, groups, *offsets, schedule = state
+    plan_tokens = int(schedule[0])
     executor = _executors[handle.item()]
     hidden = dy.reshape(-1, executor.hidden_size)
     resources = executor._get_execution_resources(hidden)
@@ -126,11 +126,12 @@ def _backward(
     invocation = SimpleNamespace(
         plan=plan, workspace=resources.workspace, weight_binding=None,
         source_rows=mapping.numel(), token_rows=hidden.shape[0],
-        has_permutation=True, has_unpermute=True, all_experts_active=bool(all_experts_active),
+        has_permutation=True, has_unpermute=True,
         topk_dtype=probs.dtype, needs_input_grad=(True,) * 8,
     )
     saved = _SavedBackwardState(
-        dispatch, up, activation, _native_weight_operand(w1, plan), _native_weight_operand(w2, plan), *descriptors,
+        dispatch, up, activation, _native_weight_operand(w1, plan), _native_weight_operand(w2, plan),
+        groups, schedule[1].bool(), *offsets,
     )
     dx, dw1, dw2, dp = _backward_with_state(invocation, hidden, saved, (mapping, probs.float().contiguous()))
     return dx.reshape_as(dy), dp, dw1.to(w1.dtype), dw2.to(w2.dtype)

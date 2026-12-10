@@ -15,17 +15,54 @@
 """MegaMoe-owned diagnostic names and expert resolution tests."""
 
 import unittest
+from types import SimpleNamespace
+
+import torch
 
 from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, build_graph_metadata
+from hyper_multicore.diagnostics.profiler.cycle_trace import _calculate_event_driven_profile_layout
 from hyper_multicore.modules.mega_moe.diagnostics import _mega_moe_owner_options
+from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _diagnostic_runtime
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_forward_graph
-from hyper_multicore.scheduler.config import TaskDescC, TaskSplitValue, TaskType
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import ReplicaPipeline
+from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskSplitValue, TaskType
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from tests.common.mark_utils import arg_mark
 
 
 class TestMegaMoeDiagnostics(unittest.TestCase):
     """Keep business-specific diagnostic rules outside generic tool tests."""
+
+    def test_profiler_retains_replica_launch_suffix(self):
+        """Preserve both runtime images and the device's extension offset."""
+        ordinary = torch.zeros(64, dtype=torch.uint8)
+        profiler = ordinary.clone()
+        mode = RuntimeConfigC.diagnostic_mode.offset
+        profiler[mode] = 1
+        pipeline = ReplicaPipeline(SimpleNamespace(device=ordinary.device))
+        extended = pipeline.runtime(ordinary, SimpleNamespace(launch=tuple(range(9))))
+        self.assertEqual(extended[RuntimeConfigC.extension_offset.offset].item(), 64)
+        self.assertEqual(extended[RuntimeConfigC.extension_version.offset].item(), 1)
+        self.assertEqual(ordinary.count_nonzero().item(), 0)
+        expected = extended.clone()
+        expected[mode] = 1
+        torch.testing.assert_close(_diagnostic_runtime(profiler, ordinary, extended), expected)
+        assert extended[mode].item() == 0
+        self.assertIs(_diagnostic_runtime(profiler, ordinary, None), profiler)
+        with self.assertRaisesRegex(RuntimeError, "runtime extension offset"):
+            _diagnostic_runtime(profiler[:2], ordinary, extended)
+
+    def test_replica_intervals_have_record_budget(self):
+        """Reserve records for the wait and return events checked by the device trace."""
+        config = allocate_runtime_config(16)
+        config.num_workers = 48
+        config.task_index_num[0] = 1
+        layout = _calculate_event_driven_profile_layout(
+            config, extra_aic_records_per_task=1, extra_aiv_records_per_worker=2 * (4 + 8),
+        )
+        self.assertEqual(layout.aiv_required_records, 24)
+        self.assertEqual(layout.aic_required_records,
+                         _calculate_event_driven_profile_layout(config).aic_required_records + 1)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

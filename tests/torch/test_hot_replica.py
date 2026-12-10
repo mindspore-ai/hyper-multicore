@@ -15,6 +15,7 @@
 """Launch the HotReplica two-rank device regression."""
 from pathlib import Path
 
+import pytest
 
 from tests.common.mark_utils import arg_mark
 
@@ -23,21 +24,46 @@ from tests.common.multicore._test_env import prepare_multicore_test_environment,
 from tests.common.port_utils import allocate_port
 
 
-@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_placement_checkpoint_and_close(monkeypatch):
+def _run(monkeypatch, tmp_path, case, *, ranks=2, timeout=420, edge=False):
     prepare_multicore_test_environment()
+    monkeypatch.setenv("EDGE_OUT" if edge else "HOT_REPLICA_TEST_RESULTS", str(tmp_path))
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT", f"tcp://127.0.0.1:{allocate_port()}")
+    worker = "_test_hot_replica_edge_cases.py" if edge else "_test_hot_replica.py"
     with without_inherited_rank_environment():
-        run_multicore_case(str(Path(__file__).with_name("_test_hot_replica.py")),
-                           "test_placement_checkpoint_and_close", num_proc=2, timeout=420)
+        run_multicore_case(str(Path(__file__).with_name(worker)), case, num_proc=ranks, timeout=timeout)
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_placement_edge_cases(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("dispatch_mode", "layout"),
+                         [("push", "EIO"), ("push", "EOI"), ("pull", "EIO"), ("pull", "EOI")])
+def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, layout):
+    """Run the checkpoint and bank cleanup regression for one transport and weight layout."""
+    monkeypatch.setenv("HOT_REPLICA_DISPATCH_MODE", dispatch_mode)
+    monkeypatch.setenv("HOT_REPLICA_WEIGHT_LAYOUT", layout)
+    monkeypatch.setenv("HYPER_MULTICORE_HOT_REPLICA_CHECKPOINT_BYTES", str(2 << 30))
+    _run(monkeypatch, tmp_path, "test_placement_checkpoint_and_close")
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
+    """Exercise non-reentrant layout reuse and all-rank input rejection on two A3 devices."""
+    _run(monkeypatch, tmp_path, "test_nonreentrant_checkpoint_replay")
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_wide_placement_and_hard_receive_limit(monkeypatch, tmp_path):
+    """Exercise both transports with the same explicit limits and a wide fused placement."""
+    _run(monkeypatch, tmp_path, "test_wide_placement_and_hard_receive_limit", timeout=360)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_placement_diagnostics(monkeypatch, tmp_path):
+    """Validate the EP dump protocol and real fused replica trace events."""
+    _run(monkeypatch, tmp_path, "test_placement_diagnostics", timeout=360)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_placement_edge_cases(monkeypatch, tmp_path, ranks):
     """Exercise both layouts, probability positions, splits and graph lifetimes."""
-    prepare_multicore_test_environment()
-    monkeypatch.setenv("EDGE_OUT", str(tmp_path / "edge-results"))
-    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT", f"tcp://127.0.0.1:{allocate_port()}")
-    with without_inherited_rank_environment():
-        run_multicore_case(str(Path(__file__).with_name("_test_hot_replica_edge_cases.py")),
-                           "main", num_proc=2, timeout=600)
+    _run(monkeypatch, tmp_path / "edge-results", "test_placement_edge_cases", ranks=ranks, timeout=600, edge=True)

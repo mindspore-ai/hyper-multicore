@@ -290,11 +290,12 @@ class TestMegaMoeRoute(unittest.TestCase):
         payload = torch.cat((header, counts), dim=1)
         for rank in range(2):
             spec = replace(self._spec(ep_size=2, rank_id=rank), max_local_num_tokens=257)
-            capacity, plan_tokens, maximum = _dynamic_summary(payload, spec)
-            self.assertEqual((capacity, plan_tokens), ((4, 128) if rank == 0 else (2, 128)))
-            self.assertEqual(maximum, 4)
+            summary = _dynamic_summary(payload, spec)
+            self.assertEqual((summary.capacity, summary.plan_tokens), (4, 128) if rank == 0 else (2, 128))
+            self.assertEqual(summary.maximum, 4)
+            self.assertEqual(summary.all_experts_active, rank == 0)
             received = counts[:, rank * 2:rank * 2 + 2]
-            meta = _compute_route_metadata(counts[rank], counts, received, spec, capacity)
+            meta = _compute_route_metadata(counts[rank], counts, received, spec, summary.capacity)
             self.assertEqual(meta.dispatch_src_off.tolist(), [0, 0, 0, 0] if rank == 0 else [0, 3, 4, 6])
             self.assertEqual(meta.group_list.tolist(), [3, 4] if rank == 0 else [2, 2])
             self.assertEqual(int(meta.dispatch_size.sum()), 0 if rank == 0 else 6)
@@ -410,10 +411,12 @@ class TestMegaMoeRoute(unittest.TestCase):
         flat_ids = torch.tensor([0, 1, 1, 3], dtype=torch.int32)
         supplied_counts = torch.tensor([4, 0, 0, 0], dtype=torch.int32)
 
-        with patch.object(torch, "bincount") as mock_bincount:
+        with (patch.object(torch, "bincount") as mock_bincount,
+              patch.object(torch, "histc") as mock_histc):
             supplied = _resolve_counts(flat_ids, supplied_counts, spec)
 
         mock_bincount.assert_not_called()
+        mock_histc.assert_not_called()
         self.assertIs(supplied, supplied_counts)
         computed = _resolve_counts(flat_ids, None, spec)
         expected = torch.tensor([1, 2, 0, 1], dtype=torch.int32)
@@ -421,6 +424,53 @@ class TestMegaMoeRoute(unittest.TestCase):
             torch.equal(computed, expected),
             f"computed counts mismatch: expected={expected}, got={computed}",
         )
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_placed_push_counts_before_materializing_full_width_rows(self) -> None:
+        """Use the single-column metadata launch only when placement is enabled."""
+        spec = replace(self._spec(ep_size=1), auto_tokens=True)
+        hidden = torch.empty((2, 4), dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 1], [0, 2]], dtype=torch.int32)
+        mapping = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+        counts = torch.tensor([2, 1, 1, 0], dtype=torch.int32)
+        vendor = Mock()
+        vendor.npu_moe_init_routing_v2.return_value = (torch.empty((4, 1)), mapping, counts, None)
+        with (
+            patch.object(route_module, "_can_fuse_count", return_value=True),
+            patch.object(route_module, "load_torch_npu", return_value=vendor),
+            patch.object(route_module, "_stage_dynamic_permutation") as stage,
+            patch.object(route_module, "_prepare_placed_route") as place,
+        ):
+            route = _prepare_dynamic_route(
+                hidden, ids, ids.flatten(), spec, None, None, 0, select_placement=Mock(),
+            )
+
+        self.assertIs(route, place.return_value)
+        self.assertIsNone(place.call_args.args[4])
+        self.assertIs(place.call_args.args[5], counts)
+        torch.testing.assert_close(place.call_args.kwargs["inverse"], mapping)
+        self.assertEqual(vendor.npu_moe_init_routing_v2.call_args.args[0].shape, (2, 1))
+        stage.assert_not_called()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_large_npu_histogram_accumulates_exact_integer_counts(self) -> None:
+        """Drop the invalid bin and preserve the low bit of a large count."""
+        spec = replace(self._spec(ep_size=1), auto_tokens=True)
+        limit = 2**24
+        flat_ids = Mock(device=SimpleNamespace(type="npu"))
+        flat_ids.numel.return_value = limit + 2
+        flat_ids.split.return_value = (Mock(), Mock())
+        chunks = (torch.tensor([limit, 0, 0, 0, 0], dtype=torch.float32),
+                  torch.tensor([1, 0, 0, 0, 1], dtype=torch.float32))
+        with patch.object(torch, "histc", side_effect=chunks) as histc:
+            counts = _resolve_counts(flat_ids, None, spec)
+
+        flat_ids.split.assert_called_once_with(limit)
+        self.assertEqual(histc.call_count, len(chunks))
+        torch.testing.assert_close(counts, torch.tensor([limit + 1, 0, 0, 0], dtype=torch.int32))
+        self.assertTrue(counts.is_contiguous())
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -608,13 +658,15 @@ class TestMegaMoeDynamicMetadata(unittest.TestCase):
         return torch.tensor(rows, dtype=dtype)
 
     @staticmethod
-    def _reference(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[int, int, int]:
+    def _reference(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[int, int, int, bool]:
         """Use tensor reductions to independently check the Host list implementation."""
         counts = payload[:, 3:]
         loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum((0, 2))
         maximum_tokens = int(payload[:, 1].max())
         schedule = max(128, (maximum_tokens + 127) // 128 * 128)
-        return max(1, int(loads[spec.rank_id])), schedule, int(loads.max())
+        first = spec.rank_id * spec.local_experts
+        incoming = counts[:, first:first + spec.local_experts].sum(0)
+        return max(1, int(loads[spec.rank_id])), schedule, int(loads.max()), bool((incoming > 0).all())
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="allcards", essential_mark="essential"
@@ -623,7 +675,7 @@ class TestMegaMoeDynamicMetadata(unittest.TestCase):
         """Feature: dynamic count summary.
 
         Description: Cross table sizes, integer widths, transports and empty-source ranks.
-        Expectation: Every policy preserves exact destination loads and aligned schedules.
+        Expectation: Every policy preserves destination loads, aligned schedules and expert activity.
         """
         for experts in (24, 256, 260, 512, 1024, 2048):
             for dtype in (torch.int32, torch.int64):
@@ -1030,29 +1082,35 @@ class TestMegaMoeDynamicMetadata(unittest.TestCase):
         spec = self._spec(experts, rank=1)
         payload = self._payload(experts, torch.int32)
         workspace = SimpleNamespace(route_cache=None, route_cache_probe_after=0)
-        summary, raw, _ = _read_cached_route(payload, spec, workspace, "cpu")
-        metadata = _dynamic_route_metadata(payload[1, 3:], payload, raw, spec, summary[0])
-        _cache_host_route(workspace, spec, raw, summary, metadata, "cpu")
+
+        def _prepare(wire):
+            count = wire[spec.rank_id, 3:]
+            summary, raw, metadata = _read_cached_route(wire, spec, workspace, "cpu")
+            permuted = torch.empty(0, 16), torch.empty(0, dtype=torch.int32)
+            return route_module._finalize_dynamic_route(  # pylint: disable=protected-access
+                permuted, count, summary, raw, metadata, None, wire, spec, workspace, "cpu", int(wire[1, 1]),
+            ).metadata
+
+        _prepare(payload)
         payload[1, 3 + 3] -= 1
         payload[1, 3 + 5] += 1
-        changed, raw, _ = _read_cached_route(payload, spec, workspace, "cpu")
-        metadata = _dynamic_route_metadata(payload[1, 3:], payload, raw, spec, changed[0])
-        _cache_host_route(workspace, spec, raw, changed, metadata, "cpu")
+        metadata = _prepare(payload)
         self.assertEqual(workspace.route_cache_probe_after, _ROUTE_CACHE_REPROBE_STEPS)
-        with (patch.object(payload, "tolist", side_effect=AssertionError("unexpected full Host table read")),
-              patch.object(route_module, "_dynamic_summary", wraps=_dynamic_summary) as device_summary):
+        empty = payload.clone()
+        expert = spec.rank_id * spec.local_experts
+        empty[:, 3 + expert - 1] += empty[:, 3 + expert]
+        empty[:, 3 + expert] = 0
+        with patch.object(route_module, "_dynamic_summary", wraps=_dynamic_summary) as device_summary:
             for remaining in range(_ROUTE_CACHE_REPROBE_STEPS - 1, -1, -1):
-                observed, host, cached = _read_cached_route(payload, spec, workspace, "cpu")
-                self.assertEqual(observed, changed)
-                self.assertIsNone(host)
-                self.assertIsNone(cached)
+                wire = empty if remaining % 2 else payload
+                with patch.object(wire, "tolist", side_effect=AssertionError("unexpected full Host table read")):
+                    # A changing route must not inherit the previous route's activity.
+                    observed = _prepare(wire)
+                self.assertEqual(observed.all_experts_active, wire is payload)
+                self.assertEqual(observed.for_kernel(spec.hidden_size).all_experts_active, wire is payload)
                 self.assertEqual(workspace.route_cache_probe_after, remaining)
             self.assertEqual(device_summary.call_count, _ROUTE_CACHE_REPROBE_STEPS)
-        _, raw, cached = _read_cached_route(payload, spec, workspace, "cpu")
-        self.assertIs(cached, metadata)
-        _cache_host_route(workspace, spec, raw, changed, metadata, "cpu")
-        _, _, cached = _read_cached_route(payload, spec, workspace, "cpu")
-        self.assertIs(cached, metadata)
+        self.assertIs(_prepare(payload), metadata)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -1120,7 +1178,6 @@ class TestMegaMoeDynamicMetadata(unittest.TestCase):
         exchange.assert_called_once()
         callback.assert_not_called()
         permute.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

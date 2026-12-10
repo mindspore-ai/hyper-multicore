@@ -22,7 +22,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field
+from enum import Enum
 import threading
 import weakref
 from typing import Any
@@ -32,24 +33,28 @@ import torch
 from hyper_multicore import _collective, shmem
 from hyper_multicore.shmem import _lifecycle
 
-from .bank_ops import prefetch_banks, reduce_banks
-from .placement import ExpertPlacement
+from hyper_multicore.modules.mega_moe.workspace import agree_symmetric_teardown
+
+from ..placement import _LoweredPlacement
+from .pipeline import ReplicaPipeline, projection_shapes
+from .weight_prefetch import prefetch_banks
 
 @contextmanager
-def _ordered_transfers(pool: Any):
-    """Order same-root collective transfers without holding native compute."""
+def _ordered_transfers(pool: Any, binding: ExpertWeightBinding | None = None):
+    """Publish collective and copy-lane completion before another bank can submit."""
     with pool.access():
-        previous, event = _ROOT_TRANSFER_EVENTS.get(pool.root, (None, None))
-        # The bank lease already waits for all transfers from the same pool.
+        previous, events = _ROOT_TRANSFER_EVENTS.get(pool.root, (None, ()))
+        stream = torch.npu.current_stream(pool.device)
         if previous is not None and previous() is not pool:
-            torch.npu.current_stream(pool.device).wait_event(event)
+            for event in events:
+                stream.wait_event(event)
         try:
             yield
         finally:
-            if event is None:
-                event = torch.npu.Event()
-            event.record(torch.npu.current_stream(pool.device))
-            _ROOT_TRANSFER_EVENTS[pool.root] = (weakref.ref(pool), event)
+            event = torch.npu.Event()
+            event.record(stream)
+            copies = () if binding is None else binding.transfers
+            _ROOT_TRANSFER_EVENTS[pool.root] = (weakref.ref(pool), (event, *copies))
 
 
 _ROOT_TRANSFER_EVENTS = weakref.WeakKeyDictionary()
@@ -58,15 +63,18 @@ _ROOT_TRANSFER_EVENTS = weakref.WeakKeyDictionary()
 class SharedExpertPool:
     """Lease expert storage under an active SHMEM lifecycle."""
 
+    pool_kind = "hot_replica_expert_bank"
+
     def __init__(
         self, hidden: torch.Tensor, group: torch.distributed.ProcessGroup,
         local_experts: int, intermediate_size: int, blocks: int, layout: str, *,
-        root: Any, access: Callable[[], AbstractContextManager],
+        root: Any, access: Callable[[], AbstractContextManager], pipeline: bool = False,
     ) -> None:
         """Describe a bank that either EP backend can allocate and lease."""
         self.group = group
         self.rank, self.ranks = torch.distributed.get_rank(group), torch.distributed.get_world_size(group)
         self.local_experts = local_experts
+        self.bank_experts = 2 * local_experts
         self.hidden, self.intermediate = hidden.shape[-1], intermediate_size
         self.blocks = blocks
         self.device, self.dtype = hidden.device, hidden.dtype
@@ -76,25 +84,23 @@ class SharedExpertPool:
         self.leased_banks = ()
         self.completion_event = None
         self.completion_stream = None
-        self._replay_stream = None
         self.used = False
         self.generation = 0
         self.in_use = False
         self.closed = False
         self.lock = threading.RLock()
         self.graphs = weakref.WeakSet()
-        self.statistics = {
-            "prefetches": 0, "gradient_returns": 0, "remote_prefetches": 0, "remote_gradient_returns": 0,
-            "checkpoint_restores": 0, "backward_cache_hits": 0,
-            "early_restores": 0, "early_restore_hits": 0,
-        }
+        self.statistics = {"prefetches": 0, "remote_prefetches": 0}
         self.capacity_floor = local_experts
         self.expert_weight_layout = layout
+        self.pipeline = ReplicaPipeline(self) if pipeline else None
 
     @property
     def allocation_bytes(self) -> int:
-        """Report the aligned combined weight-bank requirement."""
-        return 6 * self.local_experts * self.hidden * self.intermediate * self.dtype.itemsize + 1024
+        """Report the aligned combined bank and optional peer-event requirement."""
+        weights = 3 * self.bank_experts * self.hidden * self.intermediate * self.dtype.itemsize + 1024
+        signal_bytes = 0 if self.pipeline is None else 4 * self.pipeline.signal_words + 512
+        return weights + signal_bytes
 
     def allocate(self) -> None:
         """Allocate after the caller has acquired the runtime and reserved capacity."""
@@ -112,9 +118,23 @@ class SharedExpertPool:
                 self.weights = tuple(allocated)
             if self.completion_event is None:
                 self.completion_event = torch.npu.Event()
+            if self.pipeline is not None:
+                self.pipeline.allocate()
+                self._record_ready_stream()
+
+    def _record_ready_stream(self) -> None:
+        """Order first cross-stream claim after non-blocking pipeline bind."""
+        stream = torch.npu.current_stream(self.device)
+        if self.completion_event is None:
+            self.completion_event = torch.npu.Event()
+        self.completion_event.record(stream)
+        self.completion_stream = stream
+        self.used = True
 
     def _free(self) -> None:
         self._alternate_banks = ()
+        if self.pipeline is not None:
+            self.pipeline.free()
         # A later collective free can fail. Retire each successful allocation
         # immediately so a retry does not free the same SHMEM storage twice.
         while self.weights:
@@ -123,15 +143,16 @@ class SharedExpertPool:
         self.completion_stream = None
 
     def _bank_shapes(self, layout=None):
-        if (layout or self.expert_weight_layout) == "EOI":
-            return (
-                (2 * self.local_experts, 2 * self.intermediate, self.hidden),
-                (2 * self.local_experts, self.hidden, self.intermediate),
-            )
-        return (
-            (2 * self.local_experts, self.hidden, 2 * self.intermediate),
-            (2 * self.local_experts, self.intermediate, self.hidden),
+        return tuple(
+            (self.bank_experts, *shape)
+            for shape in projection_shapes(self.hidden, self.intermediate, layout or self.expert_weight_layout)
         )
+
+    def _allocations(self, dtype):
+        specs = tuple((shape, dtype) for shape in self._bank_shapes())
+        if self.pipeline is None:
+            return self.weights, specs
+        return (*self.weights, self.pipeline.storage), (*specs, ((self.pipeline.signal_words,), torch.int32))
 
     def describe_restart_allocations(
         self,
@@ -141,11 +162,12 @@ class SharedExpertPool:
     ) -> tuple[Any, ...]:
         """Participate in HyperMulticore's atomic allocation replacement, without rebuilding runtime."""
         del spec, receive_capacity
+        tensors, specs = self._allocations(dtype)
         return tuple(
             _lifecycle._AllocationReplacement(  # pylint: disable=protected-access
-                tensor, _lifecycle._AllocationSpec(shape, dtype, 512)  # pylint: disable=protected-access
+                tensor, _lifecycle._AllocationSpec(shape, tensor_dtype, 512)  # pylint: disable=protected-access
             )
-            for tensor, shape in zip(self.weights, self._bank_shapes())
+            for tensor, (shape, tensor_dtype) in zip(tensors, specs)
         )
 
     def validate_restart_allocations(
@@ -159,10 +181,11 @@ class SharedExpertPool:
         del spec, current_capacity
         if self.in_use:
             raise RuntimeError("Active HotReplica bank prevents heap growth")
-        if len(replacements) != len(self.weights):
+        tensors, specs = self._allocations(dtype)
+        if len(replacements) != len(tensors):
             raise RuntimeError("HotReplica bank restart allocation mapping changed")
-        for tensor, replacement, shape in zip(self.weights, replacements, self._bank_shapes()):
-            if replacement.current is not tensor or tuple(tensor.shape) != shape or tensor.dtype != dtype:
+        for tensor, replacement, (shape, tensor_dtype) in zip(tensors, replacements, specs):
+            if replacement.current is not tensor or tuple(tensor.shape) != shape or tensor.dtype != tensor_dtype:
                 raise RuntimeError("HotReplica bank restart mapping does not match committed storage")
         return bool(self.weights)
 
@@ -175,10 +198,12 @@ class SharedExpertPool:
     ) -> None:
         """Validate every replacement before the HeapManager commits any owner."""
         del spec, receive_capacity
-        if len(tensors) != len(self._bank_shapes()):
+        _, specs = self._allocations(dtype)
+        if len(tensors) != len(specs):
             raise RuntimeError("HotReplica bank restart returned incomplete storage")
         if any(
-            tuple(tensor.shape) != shape or tensor.dtype != dtype for tensor, shape in zip(tensors, self._bank_shapes())
+            tuple(tensor.shape) != shape or tensor.dtype != tensor_dtype
+            for tensor, (shape, tensor_dtype) in zip(tensors, specs)
         ):
             raise RuntimeError("HotReplica bank restart returned an incompatible allocation")
 
@@ -193,11 +218,16 @@ class SharedExpertPool:
         """Bind new bank tensors after HMC replaces the symmetric heap."""
         del spec, dtype, device, receive_capacity
         self._alternate_banks = ()
-        self.weights = tuple(tensors)
+        count = len(self._bank_shapes())
+        self.weights = tensors[:count]
         self.generation += 1
-        # The heap transaction retired the previous bank. Retain its completion
-        # event as a conservative first-use dependency, but forget its stream.
-        self.completion_stream = None
+        if self.pipeline is not None:
+            self.pipeline.bind(tensors[count])
+            self._record_ready_stream()
+        else:
+            # The heap transaction retired the previous bank. Retain its completion
+            # event as a conservative first-use dependency, but forget its stream.
+            self.completion_stream = None
 
     def claim(self, layout: str) -> None:
         """Order bank reuse after compute and all peer gradient reads."""
@@ -238,91 +268,40 @@ class SharedExpertPool:
             self.in_use = False
             self.leased_banks = ()
 
-    def active_weights(self, extra: int) -> tuple[torch.Tensor, ...]:
-        """Return the logical prefix of the leased bank."""
-        return tuple(bank[:self.local_experts + extra] for bank in self.leased_banks)
+    def _generic_banks(self):
+        """Expose the original 2L geometry to the two-stage transfer kernels."""
+        extent = 2 * self.local_experts
+        if self.bank_experts == extent:
+            return self.leased_banks
+        return tuple(bank[:extent] for bank in self.leased_banks)
 
-    def stage_snapshot(self, layout: str, snapshot: tuple[tuple[torch.Tensor, ...], Any]) -> int | None:
-        """Submit a local suffix restore and retire its lease on the copy stream."""
-        tails, _ = snapshot
-        if not tails[0].shape[0]:
-            return None
-        with self.access(), self.lock:
-            if self.closed or self.in_use:
-                return None
-            if self._replay_stream is None:
-                self._replay_stream = torch.npu.Stream(device=self.device)
-            with torch.npu.stream(self._replay_stream):
-                self.claim(layout)
-                try:
-                    # Invalidate old tickets before a write, including a failed copy.
-                    self.generation += 1
-                    self._restore_suffix(snapshot)
-                    self.statistics["early_restores"] += 1
-                    return self.generation
-                finally:
-                    self.release()
-
-    def _restore_suffix(self, snapshot: tuple[tuple[torch.Tensor, ...], Any]) -> None:
+    def restore_snapshot(self, snapshot: tuple[tuple[torch.Tensor, ...], Any]) -> None:
+        """Restore the saved guest prefix for a fused replay."""
         tails, ready = snapshot
         stream = torch.npu.current_stream(self.device)
         stream.wait_event(ready)
         for bank, tail in zip(self.leased_banks, tails):
-            bank[self.local_experts:self.local_experts + tail.shape[0]].copy_(tail)
+            bank[:tail.shape[0]].copy_(tail)
             tail.record_stream(stream)
 
     def prefetch(
         self, weights: tuple[torch.Tensor, ...], copies: torch.Tensor, extra: int,
-        *, snapshot: tuple[tuple[torch.Tensor, ...], Any] | None = None,
-        staged_generation: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Publish current owner weights and fill borrowed slots on the lease stream."""
         if not self.in_use:
             raise RuntimeError("HotReplica prefetch requires an active bank lease")
+        if self.pipeline is not None:
+            self.pipeline.invalidate()
         with _ordered_transfers(self):
-            if snapshot is None:
-                prefetch_banks(weights, self.leased_banks, copies, self.rank, self.blocks)
-                self.statistics["remote_prefetches"] += int(bool(extra))
-            else:
-                for bank, home in zip(self.leased_banks, weights):
-                    bank[:self.local_experts].copy_(home)
-                if staged_generation is not None and staged_generation == self.generation:
-                    self.statistics["early_restore_hits"] += 1
-                else:
-                    self._restore_suffix(snapshot)
-                self.statistics["checkpoint_restores"] += 1
+            prefetch_banks(weights, self._generic_banks(), copies, self.rank, self.blocks)
+            self.statistics["remote_prefetches"] += int(bool(extra))
         self.generation += 1
         self.statistics["prefetches"] += 1
-        return self.active_weights(extra)
+        return tuple(bank[:self.local_experts + extra] for bank in self.leased_banks)
 
     def can_close(self) -> bool:
         """Reject cleanup while a call or retained backward needs the bank."""
         return not self.in_use and not self.graphs
-
-    def return_generated_gradients(
-        self,
-        gradients: tuple[torch.Tensor, ...],
-        copies: torch.Tensor,
-        active: bool = True,
-        *,
-        output_dtypes: tuple[torch.dtype, ...] | None = None,
-        published_slots: int | None = None,
-    ) -> tuple[torch.Tensor, ...]:
-        """Sum borrowed gradients into the expert producer's home gradients."""
-        with _ordered_transfers(self):
-            home = reduce_banks(
-                gradients,
-                self.leased_banks,
-                copies,
-                self.rank,
-                self.blocks,
-                output_dtypes,
-                published_slots=published_slots,
-            )
-        self.generation += 1
-        self.statistics["gradient_returns"] += 1
-        self.statistics["remote_gradient_returns"] += int(active)
-        return tuple(home)
 
     def track_graph(self, ctx: Any) -> None:
         """Keep the bank's owner alive while its autograd graph can replay."""
@@ -330,8 +309,10 @@ class SharedExpertPool:
 
     def release_graph(self, ctx: Any) -> None:
         """Retain explicit retained graphs and release completed graph ownership."""
-        keep = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)  # pylint: disable=protected-access
-        if keep is not None and not keep():
+        autograd = getattr(torch._C, "_autograd", None)  # pylint: disable=protected-access
+        keep = getattr(autograd, "_get_current_graph_task_keep_graph", None)
+        # The optional C++ callable is not visible to static inference.
+        if callable(keep) and not keep():  # pylint: disable=not-callable
             self.graphs.discard(ctx)
 
     def _wait_for_close(self):
@@ -346,9 +327,20 @@ class SharedExpertPool:
             return
         with self.access():
             _collective.collective_call(self._wait_for_close, stage="HotReplica bank drain", group=self.group)
+            allocated = (self.pipeline is not None and self.pipeline.storage is not None,
+                         *(index < len(self.weights) for index in range(len(self._bank_shapes()))))
+            agree_symmetric_teardown(self.group, allocated, owner="HotReplica bank")
             shmem.host_barrier()
             self._free()
             self.closed = True
+
+
+class ReplicaExecutionMode(Enum):
+    """The weight and dW protocol selected before an invocation launches."""
+
+    STAGED = "staged"
+    FP32_BAND = "fp32_band"
+    BF16_BAND = "bf16_band"
 
 
 @dataclass
@@ -356,57 +348,86 @@ class ExpertWeightBinding:
     """Per-call ownership; the autograd function saves current owner parameters."""
 
     pool: SharedExpertPool
-    placement: ExpertPlacement
+    placement: _LoweredPlacement
     layout: str
     snapshot: Any = None
-    generation: int | None = None
-    staged_generation: int | None = None
+    mandatory: bool = False
+    token: object = field(default_factory=object)
+    transfers: tuple = ()
+    gradient_storage: tuple = ()
+    execution_mode: InitVar[ReplicaExecutionMode] = ReplicaExecutionMode.STAGED
+    fused_slots: InitVar[int | None] = None
 
-    def prepare_replay(self) -> None:
-        """Restore the saved suffix while the framework replays attention and routing."""
-        if self.snapshot is not None:
-            self.staged_generation = self.pool.stage_snapshot(self.layout, self.snapshot)
+    def __post_init__(self, execution_mode, fused_slots):
+        self._mode = execution_mode
+        self.edges = self.pool.pipeline.plan(self.placement, fused_slots) if self.fused else None
 
-    def acquire(self, weights: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    @property
+    def mode(self) -> ReplicaExecutionMode:
+        """Return the protocol fixed when this binding was created."""
+        return self._mode
+
+    @property
+    def fused(self) -> bool:
+        """Report whether this binding uses an in-kernel band protocol."""
+        return self.mode is not ReplicaExecutionMode.STAGED
+
+    @property
+    def owns_returns(self) -> bool:
+        """Report whether this rank merges remote partial gradients."""
+        return self.fused and bool(self.edges[2])
+
+    def acquire(
+        self, weights: tuple[torch.Tensor, ...], *, backward: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """Lease reusable banks and publish this graph's saved owner weights."""
+        if backward and not self.fused:
+            raise RuntimeError("HotReplica training requires a fused dW band protocol")
         self.pool.claim(self.layout)
         try:
-            if self.generation is not None and self.generation == self.pool.generation:
-                self.pool.statistics["backward_cache_hits"] += 1
-                return self.pool.active_weights(self.placement.borrowed_capacity)
-            staged_generation, self.staged_generation = self.staged_generation, None
-            borrowed = self.pool.prefetch(
-                weights, self.placement.copies, self.placement.borrowed_capacity,
-                snapshot=self.snapshot, staged_generation=staged_generation,
-            )
-            self.generation = self.pool.generation
-            return borrowed
+            if self.fused:
+                with _ordered_transfers(self.pool, self):
+                    result = self.pool.pipeline.begin(weights, self, backward)
+                stats = self.pool.statistics
+                stats["fused_prefetches"] = stats.get("fused_prefetches", 0) + 1
+                return result
+            return self.pool.prefetch(weights, self.placement.copies, self.placement.borrowed_capacity)
         except BaseException:
-            self.pool.release()
+            try:
+                if self.fused:
+                    self.pool.pipeline.resident = None
+                    self.pool.pipeline.complete(self)
+            finally:
+                self.pool.release()
             raise
 
+    def runtime(self, ordinary: torch.Tensor, gradients: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor | None:
+        """Select split weights and optional in-kernel dW for this launch."""
+        if not self.fused:
+            return None
+        return self.pool.pipeline.runtime(
+            ordinary, self, gradients,
+            bf16_partials=self.mode is ReplicaExecutionMode.BF16_BAND,
+        )
+
     def save_snapshot(self, weights: tuple[torch.Tensor, ...]) -> None:
-        """Keep only the borrowed suffix from the original checkpoint forward."""
-        start = self.pool.local_experts
+        """Retain borrowed weights for the reentrant checkpoint path."""
         used = self.placement.published_slots
-        stop = start + (self.placement.borrowed_capacity if used is None else used)
-        tails = tuple(weight[start:stop].detach().clone() for weight in weights)
+        stop = self.placement.borrowed_capacity if used is None else used
+        tails = tuple(weight[:stop].detach().clone() for weight in weights)
         ready = torch.npu.Event()
         ready.record(torch.npu.current_stream(tails[0].device))
         self.snapshot = tails, ready
-        self.generation = None
 
-    def gradients(
-        self, gradients: tuple[torch.Tensor, ...], weights: tuple[torch.Tensor, ...]
-    ) -> tuple[torch.Tensor, ...]:
-        """Return partial expert gradients to owners before casting parameter gradients."""
-        return self.pool.return_generated_gradients(
-            gradients, self.placement.copies, output_dtypes=tuple(w.dtype for w in weights),
-            published_slots=self.placement.published_slots,
-        )
+    def record_gradient_return(self) -> None:
+        """Count the fused return already submitted by the backward kernel."""
+        stats = self.pool.statistics
+        stats["fused_gradient_returns"] = stats.get("fused_gradient_returns", 0) + 1
 
     def release(self) -> None:
         """Record completion after both expert compute and peer gradient reads."""
+        if self.fused:
+            self.pool.pipeline.complete(self)
         self.pool.release()
 
     def track_graph(self, ctx: Any) -> None:

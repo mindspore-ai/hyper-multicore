@@ -12,21 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Placement policy for a MegaMoE executor."""
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Literal
-
-from ..base_planner import BasePlanner
-
-
-@dataclass(frozen=True)
-class MegaMoePlacementOptions:
-    """Select ordinary routing or cost-based replication of hot experts.
-
-    Use "adaptive" with a BasePlanner to consider a new placement for
-    each fresh route. Use "none" without a planner to keep ordinary routing.
-    """
-    strategy: Literal["none", "adaptive"] = "none"
-    planner: BasePlanner | None = None
+"""A3 BF16 expert placement and execution inside MegaMoE."""

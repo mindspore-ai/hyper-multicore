@@ -46,6 +46,9 @@ bash build.sh --jobs 24
 默认构建不安装或升级框架，也不读取框架矩阵。构建成功后，`dist/` 中生成适用于当前 Torch/TorchNpu 版本组合的 wheel，
 payload 位于 `build/native/payload/hyper_multicore/`。
 生成的 wheel 可安装到运行环境，本地 payload 可直接用于源码验证。
+A3 wheel 按其 Python ABI 打包一份 Host 规划器 `host/_replica_host.so`，供各 Torch/PTA 适配共用。
+其源码和副本执行制品的[构建入口](../hyper_multicore/modules/mega_moe/hot_replica/build.py)位于 MegaMoE 的 HotReplica 模块。
+设备 kernel 和执行桥随对应架构和框架适配选择。副本能力由清单中该架构的 `capabilities` 记录。
 
 ## 安装与验证
 
@@ -466,7 +469,7 @@ python -c 'from hyper_multicore import MegaMoeExperts; print(MegaMoeExperts.__na
 [MegaMoeExperts](mega_moe.md#基本用法)。
 
 `ascend950` 的 SHMEM 默认启用 `mte_udma`。如需让专家通信使用 MTE，在各 rank 启动前设置
-`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte`。固定堆预算和日志均沿用
+`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte`。SHMEM 堆预算和日志均沿用
 [SHMEM 配置](shmem.md#6-配置与日志)，默认设置足以运行常规示例。
 
 ### 独立回放与队列诊断

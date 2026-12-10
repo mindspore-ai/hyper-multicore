@@ -62,6 +62,7 @@ source "$(command -v hyper_multicore_set_env.bash)"
 | 选择公开接口与配置 | [Python 接口](hyper_multicore/README.md) |
 | 准备环境、构建和安装 | [构建指南](docs/build.md) |
 | 接入已有模型与保留参数 | [模型接入与示例](examples/README.md) |
+| 启用 MegaMoE 热点专家副本 | [HotReplica 指南](docs/hot_replica.md)、[设计](docs/design/hot_replica_design.md) |
 | 理解框架的职责与执行方式 | [系统架构](docs/architecture.md) |
 | 了解多核并行与通算融合 | [HyperMulticore 技术博客](docs/blog/hyper_multicore.md) |
 | 采集时间线与检查张量值 | [诊断指南](docs/diagnostics.md) |

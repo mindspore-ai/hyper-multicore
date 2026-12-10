@@ -14,21 +14,222 @@
 # ============================================================================
 """Exercise the placement and resource cleanup without starting a device runtime."""
 
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
-from hyper_multicore.modules.hot_replica import shmem_transfer
+from hyper_multicore.experimental import ExpertPlacement
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, resources as replica_resources
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ExpertWeightBinding, ReplicaExecutionMode
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import PlacementResources
+from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
+from hyper_multicore.modules.mega_moe import invocation, route
+from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+
+
+# These regressions drive the private placement agreement and allocation boundaries.
+# pylint: disable=protected-access
 
 
 def test_retry_free_skips_an_already_released_symmetric_allocation(monkeypatch):
-    pool = SimpleNamespace(weights=("first", "second"))
+    pool = SimpleNamespace(weights=("first", "second"), pipeline=None)
     free = Mock(side_effect=[None, RuntimeError("busy"), None])
-    monkeypatch.setattr(shmem_transfer.shmem, "free", free)
+    monkeypatch.setattr(bank.shmem, "free", free)
     with pytest.raises(RuntimeError, match="busy"):
-        shmem_transfer.SharedExpertPool._free(pool)  # pylint: disable=protected-access
+        bank.SharedExpertPool._free(pool)  # pylint: disable=protected-access
     assert pool.weights == ("second",)
-    shmem_transfer.SharedExpertPool._free(pool)  # pylint: disable=protected-access
+    bank.SharedExpertPool._free(pool)  # pylint: disable=protected-access
     assert [c.args for c in free.call_args_list] == [("first",), ("second",), ("second",)]
     assert not pool.weights
+
+
+def _exercise_quota_agreement(rank, rendezvous):
+    """Exercise quota and error consensus in both ranks of the Gloo group."""
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    try:
+        spec = SimpleNamespace(rank_id=rank, ep_size=2, ep_group=dist.group.WORLD, local_experts=1,
+                               architecture=2201, num_experts=2, num_cube_cores=24, batch_experts=False,
+                               hidden_size=64, intermediate_size=32, expert_weight_layout="EOI",
+                               transport_engine="mte", dispatch_mode="push", partial_weight_grad_dtype="native",
+                               apply_probs_before_fc2=True)
+        resources = PlacementResources(SimpleNamespace(spec=spec, workspace=SimpleNamespace(capacity_floor=384)),
+                                       {}, False)
+        ids = torch.tensor([[0, 1]], dtype=torch.int32)
+        hidden = torch.zeros((1, 64), dtype=torch.bfloat16)
+        wire = torch.tensor([[0, 2, 1, 1, 1]] * 2, dtype=torch.int32)
+        with ReplayCheckpoint(lambda: 1).scope(False), patch.object(resources, "_select_custom", return_value=None) as select:
+            resources.select(hidden, ids, wire, route._RouteSummary(2, 128, 2), [2, 2], None, 0, planner=Mock())
+        request = select.call_args.args[1]
+        assert request.training and request.checkpointing and request.ordinary_receive_capacity == 384
+        good = ExpertPlacement(((1,), (0,)), ((1, 1, 0, 0), (0, 0, 1, 1)))
+        mismatched = replace(good, dispatch_counts=tuple(reversed(good.dispatch_counts)))
+        wrong_expert = replace(good, dispatch_counts=((2, 0, 0, 0), (0, 0, 1, 1)))
+        cases = (
+            (mismatched, "differs across EP ranks"),
+            (None, "differs across EP ranks"),
+            (RuntimeError("planner failed"), "rank=1.*planner failed"),
+            (wrong_expert, "rank=1.*conserve every source/logical-expert count"),
+        )
+        planner = Mock()
+        for rejected, match in cases:
+            planner.plan.return_value = good if rank == 0 else rejected
+            planner.plan.side_effect = rejected if rank == 1 and isinstance(rejected, Exception) else None
+            with pytest.raises(ValueError, match=match):
+                resources._select_custom(planner, request, hidden, ids, None, None, mandatory=False)
+            assert resources.pool is None
+
+        lower = replica_resources._Geometry.lower
+
+        def _wrong_position(geometry, *args):
+            result = lower(geometry, *args)
+            return replace(result, virtual_ids=result.virtual_ids.flip(-1)) if rank == 0 else result
+
+        planner.plan.return_value = good
+        with (
+            patch.object(replica_resources._Geometry, "lower", _wrong_position),
+            pytest.raises(ValueError, match="rank=0.*logical expert at a source Top-K position"),
+        ):
+            resources._select_custom(planner, request, hidden, ids, None, None, mandatory=False)
+        result = resources._select_custom(planner, request, hidden, ids, None, None, mandatory=False)
+        assert result.virtual_ids.tolist() == ([[0, 1]] if rank == 0 else [[3, 2]])
+        assert result.counts_by_source.tolist() == [[1, 1, 0, 0], [0, 0, 1, 1]]
+        assert result.copies.tolist() == [[1], [0]]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU/Gloo")
+def test_custom_planner_converges_quota_and_token_errors(tmp_path):
+    """Reject asymmetric dispatch and wrong token identities before binding a bank."""
+    mp.start_processes(_exercise_quota_agreement, args=((tmp_path / "rendezvous").as_uri(),),
+                       nprocs=2, start_method="fork")
+
+
+@pytest.mark.parametrize("mandatory", [False, True])
+def test_existing_bank_growth_respects_hard_receive_limit(mandatory):
+    """A failed placed growth may retry the original route only when allowed."""
+    hidden = torch.empty((1, 4))
+    ids = torch.zeros((1, 1), dtype=torch.int32)
+    spec = SimpleNamespace(dispatch_mode="push", auto_tokens=True)
+    binding = SimpleNamespace(placement=SimpleNamespace(receive_capacity=4), mandatory=mandatory)
+    prepare = Mock(side_effect=[_HeapCapacityError("fixed heap"), None])
+    original = route._RouteSummary(2, 128, 2)
+    home = SimpleNamespace(tensor_dump=False, weight_binding=None)
+    owner = SimpleNamespace(
+        spec=spec, workspace=object(), prepare_auto_workspace=prepare,
+        placement=SimpleNamespace(select=Mock(return_value=binding), wire_cache=None,
+                                  statistics={"heap_rejections": 0, "placements": 0}),
+    )
+
+    def _exchanged(*_args, **options):
+        return route._prepare_placed_route(
+            hidden, ids, spec, None, None, None, None, None, None,
+            options["prepare_workspace"], options["select_placement"],
+        )
+
+    with (
+        patch.object(invocation, "prepare_topk_route", side_effect=_exchanged),
+        patch.object(route, "_read_cached_route", return_value=(original, None, None)),
+        patch.object(route, "_materialize_route_permutation", return_value=(hidden, ids)),
+        patch.object(route, "_finalize_dynamic_route", return_value=home) as finalize,
+    ):
+        call = invocation.prepare_expert_invocation(hidden, ids, hidden, None, (hidden, hidden), owner, planner=Mock())
+        if mandatory:
+            with pytest.raises(_HeapCapacityError, match="fixed heap"), call:
+                pytest.fail("required placement exceeded the heap")
+            prepare.assert_called_once_with(128, 4, hidden)
+            finalize.assert_not_called()
+        else:
+            with call as prepared:
+                assert prepared is home
+            assert [entry.args for entry in prepare.call_args_list] == [(128, 4, hidden), (128, 2, hidden)]
+    assert owner.placement.statistics == {"heap_rejections": 1, "placements": 0}
+
+
+@pytest.mark.parametrize("placement_wire", [False, True])
+def test_mismatched_dump_mode_rejects_cached_counts_before_placement(placement_wire):
+    """Both route readers revalidate control flags even when counts repeat."""
+    spec = MegaMoeSpec(128, 8, 4, 4, 1, 1.25, 256, 2, None, 0, 24)
+    spec = replace(spec, auto_tokens=True)
+    workspace = SimpleNamespace()
+    hidden, ids = torch.empty(2, 8), torch.zeros(2, 1, dtype=torch.int32)
+    gathered = torch.tensor([[0, 2, 1, 2, 0, 0, 0], [0, 2, 1, 0, 0, 0, 2]])
+    cache = route.PlacementWireCache() if placement_wire else None
+    if cache is not None:
+        initial = cache.read(gathered, spec, None)
+        assert cache.read(gathered, spec, None) is initial
+        gathered[0, 3], gathered[0, 4] = 0, 2
+        latest = cache.read(gathered, spec, None)
+        assert latest is not initial and initial.wire[0, 3] == 2
+    else:
+        summary = route._summarize_host_route(gathered.tolist(), spec)
+        route._cache_host_route(workspace, spec, gathered.tolist(), summary, None, hidden.device)
+    gathered[1, 2] |= route._TENSOR_DUMP_MASK
+    prepare, select = Mock(), Mock()
+    with pytest.raises(RuntimeError, match="Tensor Dump mode differs across EP ranks"):
+        route._prepare_placed_route(
+            hidden, ids, spec, workspace, None, gathered[0, 3:], gathered, None,
+            None, prepare, select, placement_wire_cache=cache,
+        )
+    prepare.assert_not_called()
+    select.assert_not_called()
+    if cache is not None:
+        assert cache.snapshot is latest
+
+
+@pytest.mark.parametrize("mode", [ReplicaExecutionMode.STAGED, ReplicaExecutionMode.BF16_BAND])
+@pytest.mark.parametrize("replay", [False, True])
+def test_active_replica_dump_is_rejected_before_forward(mode, replay):
+    """Reject both protocols without launching or mutating the binding, including on replay."""
+    pool = Mock()
+    snapshot = object()
+    binding = ExpertWeightBinding(pool, Mock(), "EOI", snapshot=snapshot, execution_mode=mode)
+    hidden, ids = torch.empty(2, 8), torch.zeros(2, 1, dtype=torch.int32)
+    prepared = route.PreparedTopKRoute(hidden, ids, ids, ids, Mock(), weight_binding=binding, tensor_dump=True)
+    record = SimpleNamespace(route=replace(prepared, tensor_dump=False), allow_activation=True) if replay else None
+    workspace = Mock()
+    placement = SimpleNamespace(statistics={"placements": 0, "route_replays": 0})
+    resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=False),
+                                workspace=workspace, placement=placement)
+    launch = Mock()
+    with (
+        patch.object(invocation, "is_tensor_dump_active", return_value=True),
+        patch.object(invocation, "route_record", return_value=(record, replay)),
+        patch.object(invocation, "agree_replay", return_value=True),
+        patch.object(invocation, "prepare_topk_route", return_value=prepared),
+        pytest.raises(RuntimeError, match="Active HotReplica does not support Tensor Dump"),
+    ):
+        with invocation.prepare_expert_invocation(hidden, ids, hidden, None, (hidden, hidden), resources):
+            launch()
+    launch.assert_not_called()
+    pool.claim.assert_not_called()
+    assert binding.mode is mode and binding.snapshot is snapshot
+    assert placement.statistics["placements"] == 0
+    if replay:
+        assert record.allow_activation and record.route.weight_binding is binding
+        workspace.claim.assert_not_called()
+        workspace.release.assert_not_called()
+    else:
+        workspace.claim.assert_called_once()
+        workspace.release.assert_called_once()
+
+
+def test_root_serializes_copy_lanes_before_another_bank_submits(monkeypatch):
+    """A second bank waits for the first bank's auxiliary streams before its release."""
+    root, current = Mock(), Mock()
+    first, second = (Mock(root=root, access=nullcontext), Mock(root=root, access=nullcontext))
+    copy_done, root_done = Mock(), Mock()
+    npu = SimpleNamespace(current_stream=Mock(return_value=current), Event=Mock(return_value=root_done))
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    with bank._ordered_transfers(first, SimpleNamespace(transfers=(copy_done,))):
+        pass
+    with bank._ordered_transfers(second):
+        assert [call.args[0] for call in current.wait_event.call_args_list] == [root_done, copy_done]

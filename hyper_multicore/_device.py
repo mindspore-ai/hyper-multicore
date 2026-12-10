@@ -15,14 +15,10 @@
 """Cached device capabilities shared by execution and placement kernels."""
 import ctypes
 from functools import lru_cache
-from typing import Any
 
 import torch
 
 from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
-
-# Public enum from CANN's acl/acl_platform.h.
-_ACL_PLATFORM_AICORE_UB_SIZE = 1
 
 
 @lru_cache(maxsize=None)
@@ -40,38 +36,6 @@ def device_ub_bytes(device_index: int) -> int | None:
     with torch.npu.device(device_index):
         soc = name()
     return by_soc.get(soc.decode("ascii", errors="replace").lower()) if soc else None
-
-
-@lru_cache(maxsize=1)
-def _platform_query() -> Any:
-    """Resolve the legacy platform query for HotReplica payloads without a matching entry."""
-    library = ctypes.CDLL("libascendcl.so")
-    query = getattr(library, "aclplatformGetDeviceInfo", None)
-    if query is None:
-        raise RuntimeError("The selected CANN runtime must provide the platform-query API matching its native build")
-    query.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-    query.restype = ctypes.c_int
-    return query
-
-
-@lru_cache(maxsize=None)
-def require_device_ub_bytes(device_index: int) -> int:
-    """Supply HotReplica's mandatory UB budget for both current and older payloads."""
-    size = device_ub_bytes(device_index)
-    if size is not None:
-        return size
-    value = ctypes.create_string_buffer(32)
-    with torch.npu.device(device_index):
-        status = _platform_query()(_ACL_PLATFORM_AICORE_UB_SIZE, value, ctypes.sizeof(value))
-    if status:
-        raise RuntimeError(f"CANN UB query failed for device {device_index}: status={status}")
-    try:
-        size = int(value.value)
-    except ValueError as error:
-        raise RuntimeError(f"CANN returned an invalid UB size: {value.value!r}") from error
-    if size <= 0:
-        raise RuntimeError(f"CANN returned a nonpositive UB size for device {device_index}: {size}")
-    return size
 
 
 def device_core_limit(device: torch.device, name: str) -> int:

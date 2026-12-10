@@ -15,6 +15,7 @@
 """CPU storage-lifetime tests for the MegaMoe autograd bridge."""
 
 import unittest
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -43,14 +44,14 @@ class TestMegaMoeFunction(unittest.TestCase):
         executor._fx_id, executor._fx_handle = graph_module.register_executor(executor)
         ids = torch.zeros(4, 1, dtype=torch.long)
 
-        def joint(hidden, ids, probs, w1, w2):
+        def _joint(hidden, ids, probs, w1, w2):
             output = graph_module.forward_fx(executor, hidden, ids, probs, (w1, w2))
             return output, torch.autograd.grad(output.sum(), (hidden, probs, w1, w2))
 
         hidden, probs, w1, w2 = [
             torch.empty(shape, requires_grad=True) for shape in ((4, 8), (4, 1), (2, 8, 8), (2, 8, 4))
         ]
-        traced = make_fx(joint, tracing_mode="symbolic")(hidden, ids, probs, w1, w2)
+        traced = make_fx(_joint, tracing_mode="symbolic")(hidden, ids, probs, w1, w2)
         ops = torch.ops.hyper_multicore
         forward, = [node for node in traced.graph.nodes if node.target == ops.mega_moe_bf16_forward.default]
         backward, = [node for node in traced.graph.nodes if node.target == ops.mega_moe_bf16_backward.default]
@@ -59,6 +60,34 @@ class TestMegaMoeFunction(unittest.TestCase):
         for tensor in state:
             self.assertIs(tensor.args[0].args[0], forward)
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_fx_backward_restores_expert_activity_with_route_descriptors(self) -> None:
+        """Pass the same backward state layout to the eager and FX kernel launch."""
+        executor = Mock(hidden_size=8)
+        _, handle = graph_module.register_executor(executor)
+        hidden = torch.empty(4, 8)
+        probs = torch.empty(4, 1)
+        weights = (torch.empty(2, 8, 8), torch.empty(2, 8, 4))
+        dispatch, up, act = (torch.empty(4, width) for width in (8, 8, 4))
+        mapping = torch.arange(4, dtype=torch.int32)
+        groups = torch.tensor([2, 4], dtype=torch.int64)
+        offsets = [torch.full((2,), idx, dtype=torch.int64) for idx in range(6)]
+        gradients = tuple(torch.empty_like(x) for x in (hidden, *weights, probs))
+        for is_active in (False, True):
+            schedule = torch.tensor([4, int(is_active)], dtype=torch.int64)
+            state = [dispatch, up, act, mapping, groups, *offsets, schedule]
+            with (self.subTest(is_active=is_active),
+                  patch.object(graph_module, "_native_weight_operand", side_effect=lambda weight, _: weight),
+                  patch.object(graph_module, "_backward_with_state", return_value=gradients) as launch):
+                graph_module._backward(hidden, probs, *weights, state, handle)
+            saved = launch.call_args.args[2]
+            self.assertIs(saved.group_list, groups)
+            self.assertEqual(saved.all_experts_active.dtype, torch.bool)
+            self.assertEqual(saved.all_experts_active.item(), is_active)
+            self.assertIs(saved.dispatch_src_off, offsets[0])
+            self.assertIs(saved.combine_size, offsets[-1])
+
     def test_plan_stream_identity_preserves_registration(self) -> None:
         """Register plan storage without requesting a queue-draining stream handle."""
         device = Mock(type="npu")
@@ -66,7 +95,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         for tensor in (forward, backward, tiling, diagnostic):
             tensor.device = device
         plan = function_module.MegaMoePlan(
-            spec=None, forward_graph=None,
+            spec=None, forward_graph=None, event_counter_bytes=4096,
             fwd_diagnostics=SimpleNamespace(runtime_config_tensor=forward),
             up_proj_tiling=tiling, swiglu_tiling=None, down_proj_tiling=None,
             backward_graph=None, bwd_diagnostics=SimpleNamespace(runtime_config_tensor=backward),
@@ -181,9 +210,10 @@ class TestMegaMoeFunction(unittest.TestCase):
         Description: Checkpoint unpack hooks must only be consumed once per backward call.
         Expectation: Backward unpacks saved tensors once.
         """
-        tensors = tuple(torch.ones(1) for _ in range(13))
+        tensors = tuple(torch.ones(1) for _ in range(14))
         context = Mock()
         context.weight_binding = None
+        context.has_unpermute = False
         context.needs_input_grad = (False,) * 9
         gradient = torch.ones(1)
         context.plan.spec.dispatch_mode = "push"
@@ -203,7 +233,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         ):
             result = _MegaMoeFunction.backward(context, gradient)
         unpack.assert_called_once_with()
-        restore.assert_called_once_with(context, execution.grad_x, tensors[12:])
+        restore.assert_called_once_with(context, execution.grad_x, tensors[13:])
         self.assertIs(result[0], gradient)
         self.assertIs(result[1], execution.intermediates.grad_weight1)
         self.assertIs(result[2], execution.intermediates.grad_weight2)
@@ -245,7 +275,9 @@ class TestMegaMoeFunction(unittest.TestCase):
         # CPU-only inputs must not select an installed accelerator for autocast replay.
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
-        self._check_deferred_backward(permuted=False, replay=True)
+        for permuted in (False, True):
+            with self.subTest(permuted=permuted):
+                self._check_deferred_backward(permuted=permuted, replay=True)
 
     def _check_deferred_forward(
         self, source: Any, weight1: Any, weight2: Any, route: Any, plan: Any, workspace: Any,
@@ -256,23 +288,32 @@ class TestMegaMoeFunction(unittest.TestCase):
         tokens = source.shape[0]
         if permuted:
             ids = torch.tensor([[0, 1]] * tokens, dtype=torch.int32)
-            prepared = SimpleNamespace(
-                routed_tokens=source.detach().repeat_interleave(2, dim=0),
-                metadata=route,
-                unpermute_mapping=(torch.arange(tokens * 2, dtype=torch.int32) if vary_tokens
-                                   else torch.tensor([0, 2, 1, 3], dtype=torch.int32)),
-            )
-            output = function_module.execute_mega_moe_with_permutation(
-                source, ids, weight1, weight2, prepared, plan, workspace
-            )
-        elif replay:
-            operation = partial(function_module.execute_mega_moe, route=route, plan=plan, workspace=workspace)
-            output = checkpoint(operation, source, weight1, weight2, use_reentrant=False)
+            mapping = (torch.arange(tokens * 2, dtype=torch.int32) if vary_tokens
+                       else torch.tensor([0, 2, 1, 3], dtype=torch.int32))
+
+            def operation(values: Any, first: Any, second: Any, *, route: Any = route) -> Any:
+                """Bind the test inputs to the current prepared route."""
+                prepared = SimpleNamespace(
+                    routed_tokens=values.detach().repeat_interleave(2, dim=0),
+                    metadata=route, unpermute_mapping=mapping,
+                )
+                return function_module.execute_mega_moe_with_permutation(
+                    values, ids, first, second, prepared, plan, workspace,
+                )
         else:
-            output = function_module.execute_mega_moe(source, weight1, weight2, route, plan, workspace)
+            operation = partial(function_module.execute_mega_moe, route=route, plan=plan, workspace=workspace)
+        if replay:
+            # Only the recomputed route has an empty expert; backward must use its activity.
+            active = replace(route, all_experts_active=True,
+                             group_list=route.group_list.new_tensor([1, route.expert_capacity]))
+            routes = iter((active if route.expert_capacity > 1 else route, route))
+            output = checkpoint(lambda *weights: operation(*weights, route=next(routes)),
+                                source, weight1, weight2, use_reentrant=False)
+        else:
+            output = operation(source, weight1, weight2)
         if not replay:
             saved = output.grad_fn.saved_tensors
-            self.assertEqual(len(saved), 13 if permuted and source.requires_grad else 12)
+            self.assertEqual(len(saved), 14 if permuted and source.requires_grad else 13)
             self.assertEqual(saved[0].data_ptr(), down_pointers[-1])
             self.assertNotEqual(saved[0].data_ptr(), workspace.expert_buffer.data_ptr())
             self.assertEqual(saved[0].untyped_storage().nbytes(), route.expert_capacity * 4 * source.element_size())
@@ -387,8 +428,8 @@ class TestMegaMoeFunction(unittest.TestCase):
                 "mega_moe_grad",
                 side_effect=backward_kernel,
             ),
-            patch.object(function_module.multicore_ops, "moe_token_permute_grad",
-                         side_effect=permutation_gradient) as mock_permutation,
+             patch.object(function_module.multicore_ops, "moe_token_permute_grad",
+                          side_effect=permutation_gradient) as mock_permutation,
         ):
             for tag, capacity in enumerate(capacities, start=1):
                 tokens = (1, 3, 2, 4)[tag - 1] if vary_tokens else 2

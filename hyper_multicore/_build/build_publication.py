@@ -106,7 +106,7 @@ def validate_wheel(wheel: Path, payload: Path, info: dict) -> None:
         validate_wheel_payload(archive, names, payload, info)
 
 
-def wheel_identity_members(archive):
+def wheel_identity_members(archive: zipfile.ZipFile) -> tuple[list[str], str, str]:
     """Require unique safe entries and exactly one distribution identity."""
     names = archive.namelist()
     if len(names) != len(set(names)) or any(Path(n).is_absolute() or ".." in Path(n).parts for n in names):
@@ -118,7 +118,7 @@ def wheel_identity_members(archive):
     return names, records[0], metas[0]
 
 
-def validate_wheel_record(archive, record_path, names):
+def validate_wheel_record(archive: zipfile.ZipFile, record_path: str, names: list[str]) -> None:
     """Require RECORD to cover every archive member with its correct size and digest."""
     entries = list(csv.reader(io.StringIO(archive.read(record_path).decode())))
     if len(entries) != len({row[0] for row in entries}) or {row[0] for row in entries} != set(names):
@@ -132,7 +132,7 @@ def validate_wheel_record(archive, record_path, names):
             raise ValueError(f"Wheel RECORD mismatch: {name}")
 
 
-def validate_wheel_metadata(archive, metadata_path, info):
+def validate_wheel_metadata(archive: zipfile.ZipFile, metadata_path: str, info: dict) -> None:
     """Verify the component identity and unconstrained framework dependency."""
     metadata = BytesParser().parsebytes(archive.read(metadata_path))
     if metadata["Name"].replace("_", "-") != "hyper-multicore" or metadata["Version"] != info["artifact_version"]:
@@ -142,13 +142,13 @@ def validate_wheel_metadata(archive, metadata_path, info):
         raise ValueError("Wheel must declare Torch without a version constraint or direct URL")
 
 
-def validate_wheel_payload(archive, names, payload, info):
+def validate_wheel_payload(archive: zipfile.ZipFile, names: list[str], payload: Path, info: dict) -> None:
     """Check complete native membership, resource hashes and assembled identity bytes."""
     expected = {"hyper_multicore/" + n for n in info["payload_sha256"]}
     actual = {
         n
         for n in names
-        if any(n.startswith("hyper_multicore/" + prefix + "/") for prefix in ("lib", "shmem/lib", "adapters"))
+        if any(n.startswith("hyper_multicore/" + prefix + "/") for prefix in MANIFEST.NATIVE_PAYLOAD_DIRS)
     }
     if actual != expected:
         raise ValueError("Wheel native payload membership mismatch")
@@ -163,11 +163,12 @@ def validate_wheel_payload(archive, names, payload, info):
 class SourceGuard:
     """Reject mixed repository sources before and after formal publication."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path) -> None:
+        """Capture the build inputs before invoking any compiler."""
         self.root = root
         self.frozen = self.observe()
 
-    def observe(self):
+    def observe(self) -> tuple[dict, dict[str, tuple[int, int, int, int]]]:
         """Record content and file generations, including edit-and-restore changes."""
         paths = []
         for name in ("hyper_multicore", "scripts"):
@@ -183,6 +184,7 @@ class SourceGuard:
                 generations[str(path)] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         return _source_identity(self.root), generations
 
-    def check_source(self):
+    def check_source(self) -> None:
+        """Reject a build if any of its original inputs changed."""
         if self.observe() != self.frozen:
             raise RuntimeError("Source inputs changed during build; refusing mixed-source payload")
