@@ -30,6 +30,7 @@ from .numerics import SiTUGLUParameters, SwiGLUParameters
 
 
 _COMMUNICATION_SPLIT = 128
+_ROCE_COMMUNICATION_SPLIT = 4096
 _DEFAULT_CAPACITY_FACTOR = 1.25
 
 

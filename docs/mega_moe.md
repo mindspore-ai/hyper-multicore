@@ -384,8 +384,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `dispatch_mode` | `"push"` | `"push"` 用 PUT 分发，`"pull"` 用 GET 分发；两者的 combine 均使用 PUT。 |
 | `initial_capacity_factor` | `None`，Push 为 `1.25`，Pull 为 `1.0` | Push 的初始接收行数相对预留 source 路由行数的倍率，或 Pull 的初始 source token 预留倍率。 |
 | `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
-| `dispatch_split` | `128` | 正反向 dispatch 的通信分片行数，须为 `128` 的正整数倍。 |
-| `combine_split` | `128` | 正反向 combine 的通信分片行数，须为 `128` 的正整数倍。 |
+| `dispatch_split` | `None`，`mte_roce` 为 `4096`，其他模式的基础值为 `128` | 正反向 dispatch 的通信分片行数，显式值须为 `128` 的正整数倍。 |
+| `combine_split` | `None`，`mte_roce` 为 `4096`，其他模式的基础值为 `128` | 正反向 combine 的通信分片行数，显式值须为 `128` 的正整数倍。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |

@@ -464,6 +464,27 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_roce_communication_split_defaults_preserve_explicit_overrides(self) -> None:
+        """Resolve omitted dispatch and combine sizes independently."""
+        cases = (
+            (None, MegaMoeTuningOptions(), (128, 128)),
+            ("mte", MegaMoeTuningOptions(), (128, 128)),
+            ("udma", MegaMoeTuningOptions(), (128, 128)),
+            ("roce", MegaMoeTuningOptions(), (4096, 4096)),
+            ("roce", MegaMoeTuningOptions(dispatch_mode="pull", dispatch_split=128), (128, 4096)),
+            ("roce", MegaMoeTuningOptions(combine_split=512), (4096, 512)),
+        )
+        for engine, tuning, expected in cases:
+            with self.subTest(engine=engine, tuning=tuning), patch.object(
+                    mega_moe_module, "requested_transport", return_value=engine):
+                layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                                       tuning_options=tuning)
+                self.addCleanup(layer.close)
+                spec = layer._resource_group.specification
+                self.assertEqual((spec["dispatch_split"], spec["combine_split"]), expected)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_default_options_share_the_same_module_and_resources(self) -> None:
         """Feature: One model-facing executor type.
         Description: Compare implicit, explicit and normalized numerical and tuning defaults.
