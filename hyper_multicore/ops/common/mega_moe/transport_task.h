@@ -33,6 +33,15 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
   }
 }
 
+template <typename T>
+__aicore__ inline void ValidateTransferOffsets(uint64_t first, int64_t source, int64_t destination) {
+  const uint64_t limit = ~uint64_t{0} / sizeof(T);
+  if (first > limit || source < 0 || destination < 0 || static_cast<uint64_t>(source) > limit - first ||
+      static_cast<uint64_t>(destination) > limit - first) {
+    AscendC::Trap();
+  }
+}
+
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
@@ -63,9 +72,7 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     auto source_offsets = reinterpret_cast<__gm__ int64_t *>(inputs[task.inputs[2].input_position]);
     const int64_t destination = destination_offsets[task.inputs[0].base_ptr_offset];
     const int64_t source = source_offsets[task.inputs[2].base_ptr_offset];
-    const uint64_t limit = ~uint64_t{0} / sizeof(T);
-    if (first > limit || source < 0 || destination < 0 || static_cast<uint64_t>(source) > limit - first ||
-        static_cast<uint64_t>(destination) > limit - first) AscendC::Trap();
+    ValidateTransferOffsets<T>(first, source, destination);
     const auto &output = task.outputs[0];
     const auto &input = task.inputs[1];
     auto dst = inputs[output.input_position] + ((roce ? output.base_ptr_offset : 0) + destination + first) * sizeof(T);

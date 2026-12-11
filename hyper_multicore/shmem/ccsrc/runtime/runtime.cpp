@@ -93,7 +93,8 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
   }
   if (config.data_engine == DataEngine::MteRoce && device_identity_->npu_arch != kArch22NpuArch) {
     return FailInitialization(DfxPhase::Validation, root.root_rank,
-      MakeError(ErrorCode::UnsupportedCapability, "MTE/RoCE requires the Ascend 910 SHMEM backend"), __FILE__, __LINE__);
+      MakeError(ErrorCode::UnsupportedCapability, "MTE/RoCE requires the Ascend 910 SHMEM backend"),
+      __FILE__, __LINE__);
   }
 
   allocations_.emplace(device_identity_->device_index, next_allocation_id_);

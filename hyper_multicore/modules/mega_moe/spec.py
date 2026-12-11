@@ -163,6 +163,27 @@ def _resolve_capacity_factors(
     return float(factors["initial_capacity_factor"]), float(factors["capacity_growth_factor"])
 
 
+def _validate_device_options(
+    specification: Mapping[str, Any], architecture: int,
+) -> tuple[SwiGLUParameters | SiTUGLUParameters, str | None]:
+    """Bind activation parameters and transport supported on the input device."""
+    activation = specification["activation_parameters"]
+    if isinstance(activation, SiTUGLUParameters):
+        if architecture not in (2201, 3510):
+            raise ValueError("SiTUGLU requires arch22 or arch35")
+        activation.validate_bf16()
+        if specification["intermediate_size"] % 16:
+            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+    transport_engine = specification.get("transport_engine", "mte")
+    if transport_engine == "udma" and architecture != 3510:
+        raise ValueError("UDMA expert transport requires arch35")
+    if transport_engine == "roce" and (
+        architecture != 2201 or specification.get("precision", "bf16") != "bf16" or specification.get("hot_replica")
+    ):
+        raise ValueError("MTE/RoCE expert transport requires arch22 BF16 with expert placement disabled")
+    return activation, transport_engine
+
+
 def bind_mega_moe_spec(
     specification: Mapping[str, Any],
     tensor: torch.Tensor,
@@ -213,20 +234,7 @@ def bind_mega_moe_spec(
     )
     core_spec = get_device_core_spec(device_index)
     architecture = query_npu_arch(device_index)
-    activation = specification["activation_parameters"]
-    if isinstance(activation, SiTUGLUParameters):
-        if architecture not in (2201, 3510):
-            raise ValueError("SiTUGLU requires arch22 or arch35")
-        activation.validate_bf16()
-        if specification["intermediate_size"] % 16:
-            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
-    transport_engine = specification.get("transport_engine", "mte")
-    if transport_engine == "udma" and architecture != 3510:
-        raise ValueError("UDMA expert transport requires arch35")
-    if transport_engine == "roce" and (
-        architecture != 2201 or specification.get("precision", "bf16") != "bf16" or specification.get("hot_replica")
-    ):
-        raise ValueError("MTE/RoCE expert transport requires arch22 BF16 with expert placement disabled")
+    activation, transport_engine = _validate_device_options(specification, architecture)
 
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]

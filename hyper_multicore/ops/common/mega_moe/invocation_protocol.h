@@ -19,7 +19,11 @@ struct InvocationProtocol {
   template <class Worker>
   __aicore__ static inline int32_t ReceivedCredits(Worker &worker, uint32_t event) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
-    using namespace MulticoreRuntime;
+    using MulticoreRuntime::EventDesc;
+    using MulticoreRuntime::EventType;
+    using MulticoreRuntime::getAllEventsOffset;
+    using MulticoreRuntime::getExtraValueFromTiling;
+    using MulticoreRuntime::usesRoceCredits;
     if (usesRoceCredits(worker.runtimeConfigPtr)) {
       const auto *events = reinterpret_cast<__gm__ EventDesc *>(
           worker.runtimeConfigPtr + getAllEventsOffset(worker.runtimeConfigPtr));
@@ -41,7 +45,9 @@ struct InvocationProtocol {
   template <typename T, class Worker>
   __aicore__ static inline bool TransferRoce(Worker &worker, const MulticoreRuntime::TaskDesc &task) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__)
-    using namespace MulticoreRuntime;
+    using MulticoreRuntime::getExtraValueFromTiling;
+    using MulticoreRuntime::TaskType;
+    using MulticoreRuntime::usesRoceCredits;
     const bool put = task.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL;
     if (!usesRoceCredits(worker.runtimeConfigPtr) || (!put && task.task_type != TaskType::TASK_SHMEM_GET_MEM)) {
       return false;
@@ -110,11 +116,12 @@ struct InvocationProtocol {
       if (MulticoreRuntime::usesRoceCredits(worker.runtimeConfigPtr) && plane::uses_roce(target)) {
         plane::put_complete<int32_t>(reinterpret_cast<GM_ADDR>(round_ready),
             reinterpret_cast<GM_ADDR>(ready + generation_index), 1, target, plane::TransferEngine::Roce);
-      } else
+      } else {
 #endif
-      {
         aclshmemx_signal_op(round_ready, generation, ACLSHMEM_SIGNAL_SET, static_cast<int>(target));
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
       }
+#endif
       aclshmem_signal_wait_until(round_ready, ACLSHMEM_CMP_GE, generation);
     }
     if (!completion) {
