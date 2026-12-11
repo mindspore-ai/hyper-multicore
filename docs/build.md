@@ -292,9 +292,9 @@ pybind11 头文件使用 Torch 提供的版本，无需独立安装 `pybind11` P
 
 ### 制品内容与兼容性
 
-默认 wheel 的版本号包含 TorchNpu 版本标识，例如 `0.1.0.dev0+pt.2.12.0`。
+默认 wheel 的版本号包含 TorchNpu 版本标识，例如 `0.5.0+pt.2.12.0`。
 特殊字符或过长框架版本标识使用可读前缀和摘要，原文保存在 `build_info.json`。
-全量 wheel 使用组件版本，例如 `hyper_multicore-0.1.0.dev0-cp310-cp310-linux_aarch64.whl`。
+全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-linux_aarch64.whl`。
 Python ABI 和 CPU 架构由 wheel 标签约束。
 
 运行时按 Torch/TorchNpu 的 `X.Y.Z` 三段版本号、Python ABI、CPU 架构和 C++ ABI 唯一选择框架适配库。
