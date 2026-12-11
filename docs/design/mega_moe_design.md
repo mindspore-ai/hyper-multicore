@@ -161,6 +161,8 @@ A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
+副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
+
 A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
@@ -276,6 +278,14 @@ BF16 缓存按 token 桶和 partial dW 精度组织；MXFP8 按覆盖范围与�
 否则各层独立持有 workspace。资源共享、显式关闭和自动清理的用户约定见[资源共享与关闭](../mega_moe.md#资源共享与关闭)，
 物理重建见 [SHMEM restart](../shmem.md#runtime-restart)。
 
+### 专家放置适配
+
+MegaMoE 接收专家放置策略给出的逻辑配额，校验逻辑专家身份与 EP 全组一致性，再生成物理专家路由。
+执行器将原属及副本槽组织到同一执行计划，并管理投影权重就绪、梯度归并、通信完成和资源生命周期。
+普通路径与副本路径共用通信 workspace。
+
+放置策略、成本模型、回退条件、训练协议及重算见 [HotReplica 设计](hot_replica_design.md)。
+
 ### 自动回收与清理接入
 
 自动清理适配在首次绑定时安装：拦截 Torch `ProcessGroup.shutdown`（旧版本使用
@@ -293,7 +303,8 @@ SHMEM Python 层通过进程级引用计数管理通信 runtime 的生命周期�
 单个资源组关闭时释放自己的 workspace，资源池完成全部集体清理后再调用一次 `shmem.release()`。
 
 因此，替换不同配置的孤儿 workspace 不会触发通信 runtime 反复关闭和初始化。
-更大模型首次绑定时，可以在这份独占引用内按实际 heap 容量重启 runtime。
+更大模型首次绑定时，Heap Manager 先核对布局能否满足显式堆上限，再在需要时使用独占引用重启 runtime。
+未设置堆上限时，目标堆大小按实际布局增长。
 其他组件直接使用 SHMEM 时持有各自的引用；存在其他使用者时，MegaMoE 不能独占并重启 runtime。
 
 ## 扩展与验证

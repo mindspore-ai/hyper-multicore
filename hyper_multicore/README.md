@@ -10,6 +10,7 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | 计算 token 的专家路由 | `MegaGate` | [MegaGate](../docs/mega_gate.md) |
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
+| 动态放置热点专家副本 | `HotReplicaPlanner` | [HotReplica](../docs/hot_replica.md) |
 | 采集任务时间线 | `profiler.profile()` | [诊断指南](../docs/diagnostics.md#采集任务时间线) |
 | 采集调用或任务边界的张量 | `dumper.dump()` | [诊断指南](../docs/diagnostics.md#采集张量快照) |
 
@@ -32,7 +33,7 @@ from hyper_multicore.diagnostics import dumper, profiler
 
 - **公开稳定 API**：`MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters`、`SiTUGLUParameters`，支持范围见 [MegaMoE 特性指南](../docs/mega_moe.md)。
 - **公开入口（不承诺跨版本兼容）**：`MegaGate`、`MegaMhc` 与诊断采集接口（`profiler`、`dumper`、`schedule`）。`MegaKernelDiagnostics` 用于组件接入诊断运行时，见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
-- **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions` 与 `MegaMoeSchedulerOptions`，字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
+- **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions`、`MegaMoeSchedulerOptions` 和 HotReplica planner 协议，字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
 
 ## 阅读源码
 

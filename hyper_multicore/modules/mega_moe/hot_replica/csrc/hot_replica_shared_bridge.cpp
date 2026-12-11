@@ -8,11 +8,6 @@
 #include "shmem.h"   // NOLINT(build/include_subdir)
 #include "csrc/launch.h"
 
-extern "C" int hmc_hot_replica_grad_return_fp32(
-    void* stream, const void* source, void* output, void* slots,
-    const int32_t* plan, int32_t experts, int32_t hidden, int32_t projection,
-    int32_t ranks, int32_t rank, int32_t blocks, int32_t borrowed, bool bf16, bool publish, bool finish);
-
 static void check_runtime(int64_t rank, int64_t ranks) {
     TORCH_CHECK(rank == aclshmem_my_pe(), "expert-transfer rank differs from active MegaMoE SHMEM PE");
     TORCH_CHECK(ranks == aclshmem_n_pes(), "expert-transfer world differs from active MegaMoE SHMEM root");
@@ -64,38 +59,9 @@ static void prefetch(torch::Tensor home, torch::Tensor slots, torch::Tensor copi
     at_npu::native::OpCommand::RunOpApi("HyperMulticoreHotReplicaPrefetch", run);
 }
 
-static void reduce(torch::Tensor source, torch::Tensor home, torch::Tensor slots,
-                   torch::Tensor copies, int64_t rank, int64_t blocks, bool publish, bool finish) {
-    check_runtime(rank, copies.size(0));
-    TORCH_CHECK(source.is_contiguous() && home.is_contiguous() && slots.is_contiguous()
-                    && copies.is_contiguous(),
-                "gradient transfer requires contiguous tensors");
-    TORCH_CHECK(source.scalar_type() == at::kFloat
-                    && (home.scalar_type() == at::kFloat || home.scalar_type() == at::kBFloat16)
-                    && slots.scalar_type() == at::kFloat,
-                "expert partial gradients and owner reduction must remain FP32");
-    TORCH_CHECK(copies.scalar_type() == at::kInt && copies.dim() == 2,
-                "gradient copy plan must be INT32 [root, slots]");
-    TORCH_CHECK(home.sizes() == source.sizes() && home.dim() == 3 && slots.dim() == 3
-                    && slots.size(0) == copies.size(1) && slots.size(0) <= home.size(0)
-                    && slots.size(1) == home.size(1) && slots.size(2) == home.size(2),
-                "gradient transfer shape changed");
-    auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    auto run = [=]() -> int {
-        return hmc_hot_replica_grad_return_fp32(stream, source.data_ptr(), home.data_ptr(), slots.data_ptr(),
-            copies.data_ptr<int32_t>(), home.size(0), home.size(1), home.size(2),
-            copies.size(0), rank, blocks, copies.size(1), home.scalar_type() == at::kBFloat16, publish, finish);
-    };
-    at_npu::native::OpCommand::RunOpApi("HyperMulticoreHotReplicaGradReduce", run);
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def("prefetch", &prefetch, pybind11::arg("home"), pybind11::arg("slots"),
                pybind11::arg("copies"), pybind11::arg("rank"), pybind11::arg("ranks"),
-               pybind11::arg("blocks"),
-               pybind11::arg("publish") = true, pybind11::arg("finish") = true);
-    module.def("reduce", &reduce, pybind11::arg("source"), pybind11::arg("home"),
-               pybind11::arg("slots"), pybind11::arg("copies"), pybind11::arg("rank"),
                pybind11::arg("blocks"),
                pybind11::arg("publish") = true, pybind11::arg("finish") = true);
     module.def("runtime_state", []() { return std::vector<int>{aclshmem_my_pe(), aclshmem_n_pes()}; });

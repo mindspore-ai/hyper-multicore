@@ -30,6 +30,11 @@ SHMEM_DEPENDENCIES = (
 )
 SHMEM_RESOURCES = (*SHMEM_DEPENDENCIES,
                    "shmem/aclshmem_bootstrap_uid.so", "shmem/aclshmem_bootstrap_config_store.so")
+HOT_REPLICA_HOST_PLANNER = "host/_replica_host.so"
+NATIVE_PAYLOAD_DIRS = ("lib", "shmem/lib", "adapters", "host")
+HOT_REPLICA_BF16_TARGETS = {
+    "arch22": ("ascend910_93", "hot_replica"),
+}
 
 
 def framework_package(package: str) -> dict:
@@ -109,6 +114,16 @@ def variant_selection_key(variant: dict) -> tuple[str, tuple[str, str, bool]]:
     return identifier, key
 
 
+def hot_replica_bf16_paths(identifier: str, backend: str) -> dict[str, str]:
+    """Describe one architecture's BF16 replica bank and Torch bridge."""
+    return {
+        "soc": HOT_REPLICA_BF16_TARGETS[backend][0],
+        "kernels": f"shmem/lib/{backend}/hot_replica/libhmc_hot_replica_kernels.so",
+        "bridge": f"adapters/{identifier}/shmem/{backend}/hot_replica/_hot_replica_shared_bridge.so",
+        "planner": HOT_REPLICA_HOST_PLANNER,
+    }
+
+
 def validate_adapter_paths(root: Path, variant: dict, backends: dict) -> None:
     """Require the shared Torch adapter and one binding for each packaged backend."""
     expected_torch = f"adapters/{variant['id']}/libhyper_multicore_torch.so"
@@ -121,19 +136,30 @@ def validate_adapter_paths(root: Path, variant: dict, backends: dict) -> None:
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing adapter resource: {expected}")
 
-    replica = variant.get("hot_replica")
-    if replica is not None:
-        expected = {
-            "soc": "ascend910_93", "kernels": "shmem/lib/arch22/hot_replica/libhmc_hot_replica_kernels.so",
-            "allocator": f"adapters/{variant['id']}/shmem/arch22/hot_replica/_a3_allocator.so",
-            "bridge": f"adapters/{variant['id']}/shmem/arch22/hot_replica/_hot_replica_shared_bridge.so",
-        }
-        if replica != expected or "ascend910_93" not in backends.get("arch22", {}).get("soc_list", []):
-            raise ValueError("Invalid HotReplica adapter capability or artifact paths")
-        for key in ("allocator", "bridge", "kernels"):
-            path = resource_path(root, replica[key])
-            if not path.is_file() or not path.stat().st_size:
-                raise ValueError(f"Missing HotReplica artifact: {key}")
+    for backend, (_, key) in HOT_REPLICA_BF16_TARGETS.items():
+        replica = variant.get(key)
+        if replica is not None:
+            _validate_replica_adapter(root, variant["id"], backend, backends.get(backend, {}), replica)
+
+
+def _validate_replica_adapter(root: Path, identifier: str, backend: str, architecture: dict, replica: dict) -> None:
+    """Check the replica payload, including the supported older manifest layouts."""
+    expected = hot_replica_bf16_paths(identifier, backend)
+    if isinstance(replica, dict):
+        # Older compatible adapters can omit the native planner and package the A3 allocator instead.
+        legacy_planner = f"adapters/{identifier}/shmem/{backend}/hot_replica/_replica_host.so"
+        if replica.get("planner") == legacy_planner:
+            expected["planner"] = legacy_planner
+        elif "planner" not in replica:
+            expected.pop("planner")
+            if backend == "arch22" and "allocator" in replica:
+                expected["allocator"] = f"adapters/{identifier}/shmem/arch22/hot_replica/_a3_allocator.so"
+    if replica != expected or expected["soc"] not in architecture.get("soc_list", []):
+        raise ValueError("Invalid HotReplica adapter capability or artifact paths")
+    for key in (key for key in expected if key != "soc"):
+        path = resource_path(root, expected[key])
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing HotReplica artifact: {key}")
 
 
 def validate_architecture(root: Path, name: str, backend: dict) -> None:
@@ -161,6 +187,9 @@ def validate_architectures(root: Path, backends: dict) -> None:
         raise ValueError("Missing SHMEM backends")
     for name, backend in backends.items():
         validate_architecture(root, name, backend)
+        capabilities = backend.get("capabilities", {})
+        if not isinstance(capabilities, dict) or any(not isinstance(flag, bool) for flag in capabilities.values()):
+            raise ValueError(f"Invalid native capabilities: {name}")
     arches = [backend["npu_arch"] for backend in backends.values()]
     socs = [soc for backend in backends.values() for soc in backend["soc_list"]]
     if len(set(arches)) != len(arches) or len(set(socs)) != len(socs):
@@ -248,8 +277,9 @@ def validate_variant_provenance(record: dict, variant: dict) -> None:
     if (release(record["torch_version"]) != variant["torch_release"]
             or release(record["pta_version"]) != variant["pta_release"]):
         raise ValueError(f"Adapter branch disagrees with actual build: {variant['id']}")
-    if any(record.get(k) != variant.get(k)
-           for k in ("torch_release", "pta_release", "torch_cxx11_abi", "torch_so", "shmem_so", "hot_replica")):
+    paths = ("torch_release", "pta_release", "torch_cxx11_abi", "torch_so", "shmem_so",
+             *(key for _, key in HOT_REPLICA_BF16_TARGETS.values()))
+    if any(record.get(key) != variant.get(key) for key in paths):
         raise ValueError(f"Adapter provenance mismatch: {variant['id']}")
 
 
@@ -258,7 +288,7 @@ def payload_members(root: Path, info: dict) -> tuple[dict[str, str], set[str]]:
     recorded = info.get("payload_sha256")
     if not isinstance(recorded, dict) or not recorded:
         raise ValueError("Missing complete payload checksum manifest: payload_sha256")
-    actual = {p.relative_to(root).as_posix() for prefix in ("lib", "shmem/lib", "adapters")
+    actual = {p.relative_to(root).as_posix() for prefix in NATIVE_PAYLOAD_DIRS
               for p in (root / prefix).rglob("*") if p.is_file()}
     if actual != set(recorded):
         raise ValueError(f"Payload file set mismatch: missing={sorted(set(recorded)-actual)}, "

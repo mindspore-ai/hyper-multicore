@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Load the HotReplica placement kernels independently of expert execution."""
+"""Load the private HotReplica communication and count kernels."""
 
 import ctypes
 import importlib
@@ -22,33 +22,56 @@ from pathlib import Path
 import sys
 from types import ModuleType
 
-import torch
-from hyper_multicore._device import require_device_ub_bytes as _device_ub_bytes
-from hyper_multicore._loader import validate_native_compatibility
-from hyper_multicore._native_manifest import SHMEM_DEPENDENCIES
+from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
+from hyper_multicore._native_manifest import HOT_REPLICA_BF16_TARGETS, SHMEM_DEPENDENCIES, select_shmem_backend
+
+from ..planner.receive import load_replica_planner
+
+
+@lru_cache(maxsize=None)
+def _selection(npu_arch: int) -> tuple[Path, str, dict, dict]:
+    """Resolve artifact paths and capabilities from the same validated variant."""
+    selected = validate_native_compatibility()
+    backend, sdk = select_shmem_backend(selected["manifest"], npu_arch)
+    target = HOT_REPLICA_BF16_TARGETS.get(backend)
+    artifacts = selected["variant"].get(target[1]) if target is not None else None
+    if artifacts is None or artifacts.get("soc") != target[0]:
+        raise RuntimeError(f"Selected HMC adapter has no {backend} BF16 HotReplica capability")
+    for key in ("bridge", "kernels"):
+        if not (selected["root"] / artifacts[key]).is_file():
+            raise RuntimeError(f"Selected HotReplica artifact is missing: {key}")
+    capabilities = sdk.get("capabilities")
+    if capabilities is None:
+        info = selected["build_info"]
+        capabilities = {"bf16_replica_partials": info.get("a3_replica_bf16_partials", False),
+                        "bf16_pull_runtime_rows": info.get("a3_bf16_pull_runtime_rows", False)}
+    return selected["root"], sdk["shmem_root"], artifacts, capabilities
+
+
+def load_replica_capabilities(npu_arch: int) -> dict[str, bool]:
+    """Validate and load the optional host planner before device execution."""
+    root, _, artifacts, capabilities = _selection(npu_arch)
+    if "planner" in artifacts:
+        load_replica_planner(root / artifacts["planner"])
+    return capabilities
 
 
 def native_library_path(filename: str) -> Path:
-    """Resolve HotReplica only from the selected, integrity-validated framework artifact."""
-
-    selected = validate_native_compatibility()
-    artifacts = selected["variant"].get("hot_replica")
-    if artifacts is None:
-        raise RuntimeError("Selected HMC adapter has no Atlas A3 HotReplica capability")
+    """Resolve HotReplica from the framework variant and active SHMEM backend."""
+    root, _, artifacts, _ = _selection(query_npu_arch())
     key = {
-        "_a3_allocator.so": "allocator",
         "_hot_replica_shared_bridge.so": "bridge",
         "libhmc_hot_replica_kernels.so": "kernels",
     }[filename]
-    return selected["root"] / artifacts[key]
+    return root / artifacts[key]
 
 
 @lru_cache(maxsize=1)
 def _load_kernels():
     """Load the selected private dependencies without initializing a SHMEM root."""
 
-    selected = validate_native_compatibility()
-    root = selected["root"] / selected["manifest"]["architectures"]["arch22"]["shmem_root"]
+    root, sdk, _, _ = _selection(query_npu_arch())
+    root = root / sdk
     handles = tuple(ctypes.CDLL(str(root / name), mode=ctypes.RTLD_LOCAL) for name in SHMEM_DEPENDENCIES)
     return handles, ctypes.CDLL(str(native_library_path("libhmc_hot_replica_kernels.so")), mode=ctypes.RTLD_GLOBAL)
 
@@ -70,16 +93,3 @@ def load_native_extension(name: str) -> ModuleType:
     spec.loader.exec_module(module)
     sys.modules[module_name] = module
     return module
-
-
-@lru_cache(maxsize=1)
-def load_allocator() -> ModuleType:
-    """Load the device allocator without initializing another SHMEM runtime."""
-    return load_native_extension("_a3_allocator")
-
-
-def allocate_experts(counts: torch.Tensor, capacity: int) -> list[torch.Tensor]:
-    """Run expert placement with the current device's UB budget."""
-    if counts.device.type != "npu":
-        raise ValueError("HotReplica placement requires counts on an Ascend NPU")
-    return load_allocator().allocate(counts, capacity, _device_ub_bytes(counts.device.index))

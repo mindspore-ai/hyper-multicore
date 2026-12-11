@@ -1,0 +1,125 @@
+// Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#ifndef HMC_MOE_REPLICA_WEIGHT_READY_H
+#define HMC_MOE_REPLICA_WEIGHT_READY_H
+
+#include "kernel_operator.h"
+#include "gradient_band_producer.h"
+#include "runtime/cycle_trace_recorder.h"
+#include "runtime/runtime_config.hpp"
+
+namespace MulticoreMoE {
+
+using MulticoreRuntime::kReplicaFlagLineBytes;
+using MulticoreRuntime::WaitReplicaEpoch;
+
+// Each pair is W13 then W2. Keep in sync with MegaMoE's diagnostic stage names.
+enum class ReplicaTraceStage : uint32_t {
+  WEIGHT_WAIT = 0x10100,
+  OWNER_REDUCE = 0x10102,
+  LONGEST_READY_WAIT = 0x10104,
+  OWNER_DRAIN = 0x10106,
+  ACK_PUBLISH = 0x10108,
+  GUEST_ACK_WAIT = 0x1010a,
+};
+
+__aicore__ inline uint64_t ReplicaTraceCycle(const MulticoreRuntime::CycleTraceRecorder *trace) {
+  return trace == nullptr ? 0 : static_cast<uint64_t>(AscendC::GetSystemCycle());
+}
+
+__aicore__ inline void RecordReplicaStage(MulticoreRuntime::CycleTraceRecorder *trace, ReplicaTraceStage stage,
+                                          uint32_t projection, uint64_t start, uint64_t end,
+                                          uint32_t index = 0, uint32_t owner = UINT32_MAX) {
+  if (trace == nullptr) return;
+  trace->Record(static_cast<uint32_t>(stage) + projection, UINT32_MAX, index, owner, start, end);
+}
+
+struct ReplicaGradientTrace {
+  MulticoreRuntime::CycleTraceRecorder *recorder;
+  uint32_t projection, physical_base;
+  uint64_t longest_start = 0, longest_end = 0;
+  uint32_t longest_band = 0, longest_owner = 0;
+
+  __aicore__ inline uint64_t Now() const { return ReplicaTraceCycle(recorder); }
+  __aicore__ inline void ObserveReadyWait(uint64_t start, uint32_t band, uint32_t owner) {
+    if (recorder == nullptr) return;
+    const auto end = Now();
+    if (longest_start == 0 || end - start > longest_end - longest_start) {
+      longest_start = start;
+      longest_end = end;
+      longest_band = band;
+      longest_owner = owner;
+    }
+  }
+  __aicore__ inline void Record(ReplicaTraceStage stage, uint64_t start, uint64_t end,
+                                uint32_t index = 0, uint32_t owner = UINT32_MAX) const {
+    RecordReplicaStage(recorder, stage, projection, start, end, index, owner);
+  }
+  __aicore__ inline void RecordReduction(uint64_t start, uint64_t end) const {
+    Record(ReplicaTraceStage::OWNER_REDUCE, start, end);
+    if (longest_start != 0) {
+      Record(ReplicaTraceStage::LONGEST_READY_WAIT, longest_start, longest_end,
+             longest_band, physical_base + longest_owner);
+    }
+  }
+};
+
+// Appended after the intact runtime and its explicit worker queues.
+struct ReplicaLaunch {
+  uint64_t magic, home, epoch;
+  uint64_t ready[2], local[2], guest[2];
+  uint64_t gradient;
+};
+constexpr uint64_t kReplicaLaunch = 0x4d4f4f4e45505752ULL;
+constexpr uint32_t kReplicaLaunchVersion = 1;
+static_assert(sizeof(ReplicaLaunch) == 80);
+
+__aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
+  using MulticoreRuntime::RuntimeHeader;
+  using MulticoreRuntime::WorkerQueue;
+  using MulticoreRuntime::getAtomicAddValuesOffset;
+  using MulticoreRuntime::getExtraValueFromTiling;
+  using MulticoreRuntime::usesExplicitWorkerQueues;
+  const auto header = reinterpret_cast<const __gm__ RuntimeHeader *>(runtime);
+  uint64_t offset = getAtomicAddValuesOffset(runtime) + ATOMIC_ADD_VALUE_LEN * sizeof(int32_t);
+  if (usesExplicitWorkerQueues(runtime)) {
+    offset += (header->num_workers / 2 + header->num_workers) * sizeof(WorkerQueue);
+  }
+  offset = (offset + 7) & ~7ULL;
+  constexpr uint32_t kRuntimeBytesTilingIndex = 6;
+  const uint64_t bytes = getExtraValueFromTiling(tiling, kRuntimeBytesTilingIndex);
+  if (header->extension_offset == 0 && header->extension_version == 0 && bytes <= offset) return nullptr;
+  if (header->extension_version != kReplicaLaunchVersion || header->extension_offset != offset ||
+      bytes < offset + sizeof(ReplicaLaunch)) AscendC::Trap();
+  const auto record = reinterpret_cast<const __gm__ ReplicaLaunch *>(runtime + offset);
+  if (record->magic != kReplicaLaunch) AscendC::Trap();
+  return record;
+#else
+  return nullptr;
+#endif
+}
+
+__aicore__ inline GM_ADDR ReplicaWeight(GM_ADDR ordinary, uint64_t matrix_bytes, uint32_t expert,
+                                       uint32_t projection, const __gm__ ReplicaLaunch *launch,
+                                       bool single_group, MulticoreRuntime::CycleTraceRecorder *trace,
+                                       uint32_t profile_owner) {
+  if (launch == nullptr) return ordinary;
+  if (!single_group || launch->epoch == 0 || launch->epoch > 0x7fffffff ||
+      launch->local[projection] == 0 || launch->guest[projection] == 0 ||
+      launch->ready[projection] == 0) AscendC::Trap();
+  if (expert < launch->home) {
+    return reinterpret_cast<GM_ADDR>(launch->local[projection] + expert * matrix_bytes);
+  }
+  const uint32_t slot = expert - launch->home;
+  const auto start = ReplicaTraceCycle(trace);
+  WaitReplicaEpoch(launch->ready[projection] + slot * kReplicaFlagLineBytes, launch->epoch);
+  RecordReplicaStage(trace, ReplicaTraceStage::WEIGHT_WAIT, projection, start, ReplicaTraceCycle(trace),
+                     slot, profile_owner);
+  return reinterpret_cast<GM_ADDR>(launch->guest[projection] + slot * matrix_bytes);
+}
+
+}  // namespace MulticoreMoE
+
+#endif  // HMC_MOE_REPLICA_WEIGHT_READY_H

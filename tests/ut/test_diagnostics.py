@@ -48,6 +48,7 @@ from hyper_multicore.diagnostics.dumper import api as dump_api
 from hyper_multicore import validate_mega_kernel_diagnostic_contract
 from hyper_multicore import diagnostics as diagnostics_module
 from hyper_multicore.diagnostics import profiler as multicore_profiler
+from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.diagnostics.dumper import _task as task_dump
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import build_mega_moe_plan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -334,13 +335,17 @@ class TestMegaKernelDiagnostics(unittest.TestCase):
             with dump_api.dump(dump_api.DumpConfig(directory),
                                          schedule=diagnostics_module.schedule(wait=1, warmup=1, active=1)) as dumper:
                 self.assertFalse(adapter.requires_diagnostic_launch)
+                self.assertFalse(is_tensor_dump_active())
                 with adapter.launch([], direction="unused", event_counters=torch_zeros(16)) as call:
                     self.assertIs(call.runtime_config_tensor, adapter.runtime_config_tensor)
                 dumper.step()
                 self.assertFalse(adapter.requires_diagnostic_launch)
+                self.assertFalse(is_tensor_dump_active())
                 owner.assert_not_called()
                 dumper.step()
                 self.assertTrue(adapter.requires_diagnostic_launch)
+                self.assertTrue(is_tensor_dump_active())
+        self.assertFalse(is_tensor_dump_active())
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

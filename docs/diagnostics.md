@@ -92,6 +92,29 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 
 采集会增加执行和显存开销；性能对比请关闭诊断，按[测试指南](../tests/README.md)测量。
 
+### A3 BF16 HotReplica 流水线
+
+当一次调用实际启用融合副本时，前反向 trace 带有 `replica_mode`、`replica_ep_rank`、
+`replica_home_slots`、`replica_physical_slots` 和 `replica_guest_experts`。最后一个字段按本 rank
+的 guest 槽顺序记录逗号分隔的逻辑专家 ID，`-1` 表示空槽。用 `owner_id % replica_physical_slots`
+得到 rank 内物理槽，减去 `replica_home_slots` 后可索引 guest 表。跨 rank 的 token Dispatch
+使用目的端的落位表。
+
+| 事件 | 时间边界 |
+| --- | --- |
+| `ReplicaW13WeightWait`、`ReplicaW2WeightWait` | Guest AIC 读取权重前的 epoch 检查，嵌在相应 GMM 任务内。`stage_task_index` 是 guest 槽号。 |
+| `ReplicaDW13OwnerReduce`、`ReplicaDW2OwnerReduce` | Owner AIV 的分带阶段，包括 producer flag 等待、远端读取和归并写回。 |
+| `ReplicaDW13LongestBandReadyWait`、`ReplicaDW2LongestBandReadyWait` | 每个 AIV、每个投影最长一次 producer flag 等待，包含本地 owner 与相关 guest。`owner_id` 是该 owner 的物理专家 ID，`stage_task_index` 是 band。 |
+| `ReplicaDW13OwnerDrain`、`ReplicaDW2OwnerDrain` | Owner 的 ACK 发起 worker 等待本 rank 的归并 worker 全部完成。 |
+| `ReplicaDW13AckPublish`、`ReplicaDW2AckPublish` | Owner 发出该投影的 ACK 信号。 |
+| `ReplicaDW13GuestAckWait`、`ReplicaDW2GuestAckWait` | Guest 的 ACK worker 检查或等待单个槽的 ACK。`stage_task_index` 是 guest 槽号。 |
+
+同一 rank、同一次反向先找到最后的普通计算和 token 通信结束点，再看 `OwnerReduce`、
+`OwnerDrain` 或 `GuestAckWait` 是否越过该点，定位露在流水线末尾的阶段。最长 ready 等待
+嵌在归并区间里，不宜把两段时长相加。结合该次调用的 CANN trace 中 owner 的 SDMA 复制流，
+可判断分投影权重搬运与 guest GMM 消费的重叠。普通无梯度前向走 staged 路径时，在 CANN
+trace 中查看独立的权重预取 kernel；训练的 dW 归并在融合反向中完成。
+
 ### 采集配置
 
 `profiler.profile()` 接受以下关键字参数：
@@ -271,8 +294,15 @@ dump 则自动写文件，可向 `dumper.dump(config, schedule=..., on_dump_read
 通过回调参数的 `last_manifest_paths` 处理刚写出的文件。两种回调都应在数据已就绪时处理结果，而不是再次
 调用 `step()`。
 
+### 分布式采集
+
 分布式采集需区分诊断选择与业务参与。dump 的 `ranks` 只过滤采集结果；Profiler 没有 rank 筛选参数，
 可由应用只在目标进程启用 context。无论是否采集，所有相关 rank 都必须继续参与同一业务通信序列。
+配置 [HotReplica](hot_replica.md) 后，EP 组内所有 rank 须在相同前向调用和窗口启用 Tensor Dump；路由交换会校验活动状态。
+普通 MegaMoE（包括 planner 最终选择或回退到原属布局）照常支持采集。
+若最终绑定了活跃副本，整个 EP 组在前向 kernel 启动前报错，该规则不受 `ranks` 或其他过滤条件影响。
+若前向已完成、仅反向开启 Tensor Dump，活跃副本沿用原绑定正常计算，记录跳过该次采集的日志。
+要采集对应场景的普通 MegaMoE 张量，可关闭 `expert_placement`。活跃 HotReplica 仍支持 [Profiler](#a3-bf16-hotreplica-流水线)。
 每个 rank 使用独立的 trace 文件。稳态分析应先在 context 外用等价 shape 做真实 warmup，
 同步 NPU，并在需要比较 rank 启动时序时让所有参与 rank 完成 barrier。
 

@@ -73,15 +73,18 @@ class TestNativeLoading(unittest.TestCase):
                      "payload_sha256": hashes,
                      "native_sha256": {name: value for name, value in hashes.items() if name.endswith(".so")}}
 
-    def _add_hot_replica_artifacts(self):
+    def _add_hot_replica_artifacts(self, *, with_allocator=False, planner_path=None):
         """Extend the ordinary fixture with signed common kernels and variant bridges."""
         replica = {
             "soc": "ascend910_93", "kernels": "shmem/lib/arch22/hot_replica/libhmc_hot_replica_kernels.so",
-            "allocator": "adapters/fixture/shmem/arch22/hot_replica/_a3_allocator.so",
             "bridge": "adapters/fixture/shmem/arch22/hot_replica/_hot_replica_shared_bridge.so",
         }
+        if with_allocator:
+            replica["allocator"] = "adapters/fixture/shmem/arch22/hot_replica/_a3_allocator.so"
+        if planner_path is not None:
+            replica["planner"] = planner_path
         self.variant["hot_replica"] = replica
-        for key in ("kernels", "allocator", "bridge"):
+        for key in (key for key in replica if key != "soc"):
             path = self.root / replica[key]
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"synthetic HotReplica")
@@ -92,14 +95,29 @@ class TestNativeLoading(unittest.TestCase):
                          native_sha256={k: v for k, v in hashes.items() if k.endswith(".so")})
         return replica
 
-    def test_hot_replica_common_kernel_is_integrity_checked(self):
-        """A replaced shared device kernel must fail before any host adapter loads."""
-        replica = self._add_hot_replica_artifacts()
+    def test_hot_replica_common_artifacts_are_integrity_checked(self):
+        """Reject a replaced shared device kernel or Host Planner before loading."""
+        replica = self._add_hot_replica_artifacts(planner_path=manifest.HOT_REPLICA_HOST_PLANNER)
         index = manifest.read_manifest(self.root)
-        manifest.check_integrity(self.root, self.info, index)
-        (self.root / replica["kernels"]).write_bytes(b"unexpected replacement")
-        with self.assertRaisesRegex(ValueError, "Changed payload"):
-            manifest.check_integrity(self.root, self.info, index)
+        for artifact in ("kernels", "planner"):
+            with self.subTest(artifact=artifact):
+                manifest.check_integrity(self.root, self.info, index)
+                path = self.root / replica[artifact]
+                original = path.read_bytes()
+                path.write_bytes(b"unexpected replacement")
+                with self.assertRaisesRegex(ValueError, "Changed payload"):
+                    manifest.check_integrity(self.root, self.info, index)
+                path.write_bytes(original)
+
+    def test_hot_replica_still_loads_packaged_allocator_manifests(self):
+        """Retain support for existing wheels during the source transition."""
+        self._add_hot_replica_artifacts(with_allocator=True)
+        manifest.check_integrity(self.root, self.info, manifest.read_manifest(self.root))
+
+    def test_hot_replica_still_loads_per_adapter_planner_manifests(self):
+        """Retain support for wheels built before sharing the Host Planner."""
+        self._add_hot_replica_artifacts(planner_path="adapters/fixture/shmem/arch22/hot_replica/_replica_host.so")
+        manifest.check_integrity(self.root, self.info, manifest.read_manifest(self.root))
 
     def test_hot_replica_requires_complete_selected_artifacts(self):
         """The capability cannot claim support when its framework bridge is missing."""

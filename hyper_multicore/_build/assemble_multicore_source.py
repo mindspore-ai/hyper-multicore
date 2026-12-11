@@ -142,7 +142,7 @@ def main() -> int:
     _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
     _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
-    _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"])
+    _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"], architecture=args.architecture)
     _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
 
     source_root = work_dir / "source"

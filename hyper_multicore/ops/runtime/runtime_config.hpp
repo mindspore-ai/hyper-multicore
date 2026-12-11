@@ -198,8 +198,11 @@ struct RuntimeHeader {
   uint32_t protocol_version;
   uint32_t queue_layout;
   uint32_t worker_queue_offset;
-  uint32_t padding[4];
+  uint32_t extension_offset;
+  uint32_t extension_version;
+  uint32_t padding[2];
 };
+static_assert(sizeof(RuntimeHeader) == 64);
 
 // One queue contract for contiguous and strided task views.
 struct WorkerQueue {

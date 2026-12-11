@@ -241,7 +241,9 @@ class RuntimeConfigC(ctypes.Structure):
         ("protocol_version", ctypes.c_uint32),
         ("queue_layout", ctypes.c_uint32),
         ("worker_queue_offset", ctypes.c_uint32),
-        ("_padding", ctypes.c_uint32 * 4),
+        ("extension_offset", ctypes.c_uint32),
+        ("extension_version", ctypes.c_uint32),
+        ("_padding", ctypes.c_uint32 * 2),
     ]
 
 

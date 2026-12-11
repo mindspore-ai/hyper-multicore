@@ -68,6 +68,7 @@ For single-NPU usage, start with [MegaGate](docs/mega_gate.md#基本用法) or [
 | Select public APIs and configuration | [Python APIs](hyper_multicore/README.md) |
 | Prepare the environment, build and install | [Build guide](docs/build.md) |
 | Integrate existing models and preserve parameters | [Model integration and examples](examples/README.md) |
+| Enable hot expert replicas in MegaMoE | [HotReplica guide](docs/hot_replica.md), [design](docs/design/hot_replica_design.md) |
 | Understand framework responsibilities and execution | [Architecture](docs/architecture.md) |
 | Read about multicore parallelism and compute-communication fusion | [HyperMulticore technical blog](docs/blog/hyper_multicore.md) |
 | Capture timelines and inspect tensor values | [Diagnostics](docs/diagnostics.md) |

@@ -97,6 +97,9 @@ class MegaMoeNumericsOptions:
     Numerical choices are fixed for the executor. Before-FC2 weighting rounds
     activations to BF16, multiplies FP32 probabilities, then rounds to BF16
     again. Activation-specific parameters belong to the activation object.
+    For A3 BF16 HotReplica, None or "native" always uses BF16 split-expert
+    partials; "float32" always uses FP32 partials. Both merge in FP32 and
+    preserve the final parameter gradient dtype.
     """
 
     partial_weight_grad_dtype: Literal["native", "float32"] | None = None
