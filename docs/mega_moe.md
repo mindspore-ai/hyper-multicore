@@ -226,6 +226,9 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 
 SiTUGLU 使用 BF16，专家中间维度须为 16 的倍数。启用的 beta 及其倒数须落在 FP32 正常数范围内。
 
+BF16 根据是否启用裁剪选择普通 SwiGLU 或 CANN 9.2 ClippedSwiglu。两种裁剪位置均支持前向、重算和反向。
+具体内核与对应的计算顺序见 [MegaMoE 设计](design/mega_moe_design.md#辅助计算与诊断)。
+
 MXFP8 使用 CANN 9.2 SwiGLU GroupQuant 前反向。通过
 `SwiGLUParameters(clamp_limit=7.0)` 启用 SiLU 前裁剪，SiLU 后裁剪和 FC2 前概率加权限于 BF16。
 

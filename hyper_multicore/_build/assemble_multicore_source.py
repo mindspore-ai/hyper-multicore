@@ -42,6 +42,16 @@ _OPS_NN_PATHS = (
     "norm/rms_norm_grad/op_kernel",
     "index/linear_index/op_host/op_api",
 )
+_CLIPPED_SWIGLU_FILES = {
+    "arch22": {
+        "clipped_swiglu": ("clipped_swiglu.hpp",),
+        "clipped_swiglu_grad": ("clipped_swiglu_grad.h", "clipped_swiglu_grad_base.h"),
+    },
+    "arch35": {
+        "clipped_swiglu": ("arch35/clipped_swiglu_kernel.h", "arch35/clipped_swiglu_tiling_data.h"),
+        "clipped_swiglu_grad": ("arch35/clipped_swiglu_grad_kernel.h", "clipped_swiglu_grad_base.h"),
+    },
+}
 _OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel",)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
@@ -102,7 +112,8 @@ def main() -> int:
 
     nn_common = nn_revisions["common"]
     verify_git_dependency(nn_common, ops_nn_source, dependency_name="ops_nn.common")
-    verify_git_dependency(nn_revisions["situ"], ops_nn_source, dependency_name="ops_nn.situ")
+    activations = nn_revisions["activations"]
+    verify_git_dependency(activations, ops_nn_source, dependency_name="ops_nn.activations")
     verify_git_dependency(
         transformer_revisions["gmm"],
         ops_transformer_source,
@@ -117,7 +128,7 @@ def main() -> int:
         verify_git_dependency(lock["ops_tensor"], ops_tensor_source, dependency_name="ops_tensor")
 
     ops_nn_copy = work_dir / "adapter-inputs" / "ops-nn"
-    situ_copy = work_dir / "adapter-inputs" / "ops-nn-situ"
+    activation_copy = work_dir / "adapter-inputs" / "ops-nn-activations"
     transformer_copy = work_dir / "adapter-inputs" / "ops-transformer"
     transformer_mhc_copy = work_dir / "adapter-inputs" / "ops-transformer-mhc"
     _export_git_tree(
@@ -138,9 +149,10 @@ def main() -> int:
         transformer_revisions["mhc"]["commit"],
         _OPS_TRANSFORMER_MHC_PATHS,
     )
-    situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
-    _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
-    _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
+    activation_paths = tuple(f"activation/{name}/op_kernel" for name in
+                             ("situ_glu", "situ_glu_grad", "clipped_swiglu", "clipped_swiglu_grad"))
+    _export_git_tree(ops_nn_source, activation_copy, activations["commit"], activation_paths)
+    _apply_locked_adapters(activation_copy, activations, architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
     _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"])
     _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
@@ -152,12 +164,13 @@ def main() -> int:
         transformer_copy,
         transformer_mhc_copy,
     )
+    task_activations = {"situ_glu": ("situ_glu.hpp",), "situ_glu_grad": ("situ_glu_grad.hpp",)}
+    if args.architecture == "arch22":
+        task_activations.update(_CLIPPED_SWIGLU_FILES["arch22"])
     for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
-        kernel = source_root / operator / "op_kernel"
-        for name in ("situ_glu", "situ_glu_grad"):
-            (kernel / name).mkdir()
-            shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
+        _copy_activation_headers(activation_copy, source_root / operator / "op_kernel", task_activations)
     if ops_tensor_source is not None:
+        _copy_activation_headers(activation_copy, source_root / "arch35", _CLIPPED_SWIGLU_FILES["arch35"])
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
@@ -168,10 +181,20 @@ def main() -> int:
         _apply_locked_adapters(mxfp8_copy, nn_mxfp8, architecture="arch35")
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
+            "ops_nn_activations": activations,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
+
+
+def _copy_activation_headers(source: Path, target: Path, headers: dict[str, tuple[str, ...]]) -> None:
+    """Stage only the upstream headers consumed by MegaMoE tasks."""
+    for operator, names in headers.items():
+        for name in names:
+            destination = target / operator / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / "activation" / operator / "op_kernel" / name, destination)
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,
