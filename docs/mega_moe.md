@@ -211,6 +211,11 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 `push` / `pull` 独立选择分发方向。堆预算和日志也沿用
 [SHMEM 配置](shmem.md#6-配置与日志)。
 
+在装有 RoCE 设备链路的 `ascend910_93` 或 `ascend910b` 上，可在所有 EP rank 启动前设置
+`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_roce`。BF16 MegaMoE Push 和 Pull 对每个 peer 优先使用 MTE，
+在 MTE 不可达时使用 RDMA。此模式使用稠密逐专家任务和各 peer 独占的 QP，
+要求关闭专家放置。SHMEM 堆会额外预留 RDMA 所需的对称缓冲区。
+
 调度可选项见 [MegaMoeSchedulerOptions](#调度选项)。完整构建、回放及免编译部署见
 [A5 构建指南](build.md#ascend950-megamoe-源码构建)。
 

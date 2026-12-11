@@ -112,11 +112,16 @@ Result<Config> ParseConfig(const ConfigInput &input) {
   config.data_engine = kBackendNpuArch == kArch35NpuArch ? DataEngine::MteUdma : DataEngine::Mte;
   if (input.data_engine.has_value()) {
     const auto &engine = *input.data_engine;
-    if (engine != "mte" && engine != "mte_udma") {
+    if (engine == "mte") {
+      config.data_engine = DataEngine::Mte;
+    } else if (engine == "mte_udma") {
+      config.data_engine = DataEngine::MteUdma;
+    } else if (engine == "mte_roce") {
+      config.data_engine = DataEngine::MteRoce;
+    } else {
       return Result<Config>::Failure(InvalidConfig(std::string(kDataEngineEnv) +
-                                                   " only accepts 'mte' or 'mte_udma', but got '" + engine + "'"));
+        " only accepts 'mte', 'mte_udma' or 'mte_roce', but got '" + engine + "'"));
     }
-    config.data_engine = engine == "mte_udma" ? DataEngine::MteUdma : DataEngine::Mte;
   }
 
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
@@ -132,6 +137,15 @@ Result<Config> ParseConfig(const ConfigInput &input) {
 }
 
 }  // namespace
+
+std::string_view DataEngineName(DataEngine engine) {
+  switch (engine) {
+    case DataEngine::Mte: return "mte";
+    case DataEngine::MteUdma: return "mte_udma";
+    case DataEngine::MteRoce: return "mte_roce";
+  }
+  return {};
+}
 
 Result<Config> LoadConfigFromEnvironment() {
   ConfigInput input;

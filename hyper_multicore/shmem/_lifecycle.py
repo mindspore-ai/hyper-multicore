@@ -21,6 +21,7 @@ __all__ = [
     "release",
 ]
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -201,6 +202,10 @@ def _validate_active_root(selected_group: Any, dist: Any, heap_size_bytes: int |
         config = _load_native()._debug_state()["config"]  # pylint: disable=protected-access
         if config["heap_size_bytes"] < heap_size_bytes:
             raise RuntimeError("active SHMEM heap is smaller than the requested managed layout")
+        active_engine = config.get("data_engine")
+        requested_engine = os.getenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE")
+        if "mte_roce" in (active_engine, requested_engine) and active_engine != requested_engine:
+            raise RuntimeError("Set mte_roce before creating MegaMoE and acquiring its SHMEM Root")
     if dist.is_initialized() != _root_uses_distributed:
         raise RuntimeError("torch.distributed state changed during the active SHMEM Runtime lifecycle")
     if dist.is_initialized() and selected_group is not _root_group:

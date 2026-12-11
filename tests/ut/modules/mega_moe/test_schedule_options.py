@@ -32,7 +32,7 @@ from hyper_multicore.modules.mega_moe.schedule import (
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources as bf16
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import EventType, MOE_ROCE_PROTOCOL, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
@@ -85,6 +85,34 @@ def test_arch22_rejects_ineffective_explicit_options():
         _build_runtime_artifacts(replace(spec, schedule_policy='builder_order'))
     with pytest.raises(ValueError, match='compact lowering is unavailable'):
         _build_runtime_artifacts(replace(spec, lowering='compact', dispatch_mode='pull'))
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_arch22_roce_routes_keep_a_single_qp_owner_and_mark_remote_credits(mode):
+    """Every PUT, including an empty tile, feeds the original receive dependency."""
+    spec = MegaMoeSpec(4096, 5120, 1792, 96, 8, 1.25, 8192, 32, None, 1, 24,
+                       dispatch_mode=mode, transport_engine="roce")
+    _, forward, _, backward = _build_runtime_artifacts(spec)
+    for config in (forward, backward):
+        assert config.protocol_version & MOE_ROCE_PROTOCOL
+        assert config.ready_event
+        assert bool(config.completion_event) == (mode == "pull")
+        owners, puts = {}, set()
+        for worker, queue in enumerate(config.worker_queues[spec.num_cube_cores:]):
+            for tid in config.vector_task_indices[queue.begin:queue.end]:
+                task = config.all_tasks[tid]
+                if task.task_type not in (TaskType.TASK_SHMEM_GET_MEM, TaskType.TASK_SHMEM_PUT_MEM_SIGNAL):
+                    continue
+                peer = task.task_index // (task.task_split_num // spec.ep_size)
+                if peer != spec.rank_id:
+                    assert owners.setdefault(peer, worker) == worker
+                if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+                    puts.add(task.trigger_event)
+        assert len(owners) == spec.ep_size - 1
+        assert puts
+        assert puts == {event for event, record in enumerate(config.all_events)
+                        if record.event_type == EventType.EVENT_ROCE_CREDIT}
+        assert serialize_runtime_config(config)
 
 
 @pytest.mark.parametrize("compact_pull", [False, True])

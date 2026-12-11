@@ -100,7 +100,7 @@ std::string_view ToString(State state) {
 }
 
 std::string_view ToString(DataEngine engine) {
-  return engine == DataEngine::Mte ? "mte" : (engine == DataEngine::MteUdma ? "mte_udma" : "Unknown");
+  return runtime::DataEngineName(engine);
 }
 
 std::string_view ToString(DfxOperation operation) {
@@ -476,6 +476,7 @@ void Free(const at::Tensor &tensor) {
  * torch_npu's task queue and device completion is not Host-visible.
  */
 void Barrier(bool blocking) {
+  RequireRuntimeOk(Runtime::Instance().ValidateMappedStreamOperations(), DfxOperation::Barrier);
   const int32_t device_index = CurrentDeviceIndex();
   const auto stream = c10_npu::getCurrentNPUStream(device_index);
   const uintptr_t stream_handle = StreamHandle(stream);
@@ -574,6 +575,7 @@ void Put(const at::Tensor &remote_dst, const at::Tensor &local_src, int64_t targ
   if (bytes == 0) {
     return;
   }
+  RequireRuntimeOk(Runtime::Instance().ValidateMappedStreamOperations(), kOperation);
   const StreamView stream = PrepareTensorStream(remote_dst.device(), kOperation);
   HP_SM_LOG_DEBUG(UnwrapRuntime(Runtime::Instance().RootRank(), kOperation), "Put", "Enqueue",
                   "target_pe=%d bytes=%" PRIu64 " remote_addr=%p local_addr=%p", root_pe, bytes, remote_dst.data_ptr(),
@@ -603,6 +605,7 @@ void Get(const at::Tensor &local_dst, const at::Tensor &remote_src, int64_t sour
   if (bytes == 0) {
     return;
   }
+  RequireRuntimeOk(Runtime::Instance().ValidateMappedStreamOperations(), kOperation);
   const StreamView stream = PrepareTensorStream(local_dst.device(), kOperation);
   HP_SM_LOG_DEBUG(UnwrapRuntime(Runtime::Instance().RootRank(), kOperation), "Get", "Enqueue",
                   "source_pe=%d bytes=%" PRIu64 " local_addr=%p remote_addr=%p", root_pe, bytes, local_dst.data_ptr(),
@@ -625,6 +628,7 @@ void Signal(const at::Tensor &remote_signal, int64_t value, int64_t target_pe, c
   const int32_t signal_value = ValidateSignalValue(value);
   ValidateSignalTensor(remote_signal, kOperation);
   const int32_t root_pe = ValidateRootPe(target_pe, "target_pe", kOperation);
+  RequireRuntimeOk(Runtime::Instance().ValidateMappedStreamOperations(), kOperation);
   const StreamView stream = PrepareTensorStream(remote_signal.device(), kOperation);
   HP_SM_LOG_DEBUG(UnwrapRuntime(Runtime::Instance().RootRank(), kOperation), "Signal", "Enqueue",
                   "target_pe=%d value=%d signal_op=%d remote_addr=%p", root_pe, signal_value,
@@ -647,6 +651,7 @@ void WaitSignal(const at::Tensor &signal, int64_t value, const py::object &compa
 
 void AllGather(const at::Tensor &output, const at::Tensor &input) {
   constexpr std::string_view kOperation = "all_gather";
+  RequireRuntimeOk(Runtime::Instance().ValidateMappedStreamOperations(), kOperation);
 
   const int32_t root_rank = UnwrapRuntime(Runtime::Instance().RootRank(), kOperation);
   const int32_t root_size = UnwrapRuntime(Runtime::Instance().RootSize(), kOperation);

@@ -24,6 +24,7 @@ from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.tasks.alltoall import set_transfer_engine
 
 TRANSPORT_TASKS = (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)
+DATA_ENGINES = {"mte": "mte", "mte_udma": "udma", "mte_roce": "roce"}
 
 
 @lru_cache(maxsize=1)
@@ -39,14 +40,24 @@ def require_queue_backend() -> None:
         raise RuntimeError("Explicit worker queues require a matching rebuilt native payload")
 
 
+@lru_cache(maxsize=1)
+def require_roce_backend() -> None:
+    """Check that the native worker understands the RoCE completion protocol."""
+    require_queue_backend()
+    import torch  # pylint: disable=import-outside-toplevel
+    version = getattr(torch.ops.hyper_multicore, "mega_moe_roce_version", None)
+    if version is None or version() != 1:
+        raise RuntimeError("MegaMoE mte_roce requires a matching rebuilt native payload")
+
+
 def requested_transport() -> str | None:
     """Read an explicit override or defer to the active SHMEM engine."""
     engine = os.environ.get("HYPER_MULTICORE_SHMEM_DATA_ENGINE")
     if engine is None:
         return None
-    if engine not in ("mte", "mte_udma"):
-        raise ValueError("SHMEM data engine must be mte or mte_udma")
-    return "udma" if engine == "mte_udma" else "mte"
+    if engine not in DATA_ENGINES:
+        raise ValueError("SHMEM data engine must be mte, mte_udma or mte_roce")
+    return DATA_ENGINES[engine]
 
 
 def _transport_worker(
@@ -90,7 +101,8 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any) -> list[list[int]]:
         if task.task_type not in TRANSPORT_TASKS:
             raise ValueError("Transport queue contains a math task")
         worker = _transport_worker(task, spec, peer_owners, self_workers, read_lanes)
-        set_transfer_engine(task, spec.transport_engine)
+        # The RoCE worker selects MTE or RoCE for the peer at execution time.
+        set_transfer_engine(task, "mte" if spec.transport_engine == "roce" else spec.transport_engine)
         # Preserve the previously effective runtime wait, without borrowing the engine bit.
         task.dependency_poll_interval_us = 1 if spec.transport_engine == 'udma' else 0
         vectors[worker].append(tid)

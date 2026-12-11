@@ -18,10 +18,15 @@
 namespace hyper_multicore::shmem::data_plane {
 
 /** @brief Backend selected by the caller after Host capability validation. */
-enum class TransferEngine : uint32_t { Mte = 0, Udma = 1 };
+enum class TransferEngine : uint32_t { Mte = 0, Udma = 1, Roce = 2 };
 
 /** @brief Return the calling PE's Root rank. */
 ACLSHMEM_DEVICE int32_t my_pe() { return cann::device::my_pe(); }
+
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__)
+/** @brief Whether dispatch to this peer needs the RoCE fallback. */
+ACLSHMEM_DEVICE bool uses_roce(int32_t peer) { return cann::device::uses_roce(peer); }
+#endif
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 /** @brief Return the initialized number of UDMA QPs per peer. */
@@ -183,6 +188,12 @@ __aicore__ inline void get_complete(GM_ADDR destination, GM_ADDR source, int64_t
     get_pipelined<T>(destination, source, elements, peer);
     return;
   }
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__)
+  if (engine == TransferEngine::Roce) {
+    cann::device::transfer_roce<true>(destination, source, elements * sizeof(T), peer);
+    return;
+  }
+#endif
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
   if (engine == TransferEngine::Udma) {
     get_udma<T>(destination, source, elements, peer, 0);
@@ -216,6 +227,12 @@ __aicore__ inline void put_complete(GM_ADDR destination, GM_ADDR source, int64_t
     }
     return;
   }
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__)
+  if (engine == TransferEngine::Roce) {
+    cann::device::transfer_roce<false>(destination, source, elements * sizeof(T), peer);
+    return;
+  }
+#endif
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
   if (engine == TransferEngine::Udma) {
     put_udma<T>(destination, source, elements, peer, 0);

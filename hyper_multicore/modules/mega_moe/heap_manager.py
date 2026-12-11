@@ -143,8 +143,13 @@ def _workspace_layout(
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:
+        pull = specification.get("dispatch_mode") == "pull"
+        factor = None if pull else specification["initial_capacity_factor"]
+        if pull and specification.get("transport_engine") == "roce" and not specification.get("auto_tokens"):
+            # Static Pull publishes its source under a lease before count exchange.
+            factor = specification["ep_size"]
         capacity = _resolve_receive_capacity(
-            specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
+            factor,
             physical["local_num_tokens"] * specification["top_k"],
             specification["ep_size"],
         )
@@ -417,7 +422,8 @@ class _HeapManager:
             raise RuntimeError("Automatic token growth requires an automatic workspace")
         grow_source = tokens > spec.local_num_tokens
         preferred = max(received, preferred_receive or 0)
-        grow_receive = spec.dispatch_mode == "push" and preferred > entry.layout.receive_capacity
+        symmetric_receive = spec.dispatch_mode == "push" or spec.transport_engine == "roce"
+        grow_receive = symmetric_receive and preferred > entry.layout.receive_capacity
         if not grow_source and not grow_receive:
             return None
         factor = spec.capacity_growth_factor or _DEFAULT_CAPACITY_FACTOR

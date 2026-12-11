@@ -64,7 +64,8 @@ combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件
 公开 `activation` 在构造时确定，内部以不可变 `activation_parameters` 经资源配置传入 spec 和 plan。
 [BF16 激活模块](../../hyper_multicore/modules/mega_moe/backends/bf16/activation.py) 负责前后向节点构建和在线 tiling，现有 DAG 继续连接相同的张量端口。
 BF16 worker 使用对应的上游激活内核。SiTUGLU 前反向任务通过各自的激活 tiling 读取两个 FP32 参数，动态尾块只调整任务内的实际行数。
-任务描述符保持 576 字节；普通计划的 push/pull 协议号为 0/1，包含 SiTUGLU 的计划为 2/3。EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
+任务描述符保持 576 字节。协议位 0 表示 Pull，位 1 表示 SiTUGLU，位 2 表示启用 RoCE 完成计数。
+EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
 
 BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
@@ -173,6 +174,10 @@ BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目�
 MoE 跨 rank 的 source-ready/read-complete 协议由
 [组件调用协议](../../hyper_multicore/ops/common/mega_moe/invocation_protocol.h)持有；
 设备 runtime 通过协议 hook 处理本地 task、依赖事件及队列执行结束后的通信协议。
+
+启用 `mte_roce` 时，各 peer 的通信任务交给独立的 QP 所有者。设备优先用 MTE 直接访问对端，
+对无直接映射的 peer 则通过 RDMA 访问注册缓冲区。Push 在数据完成后把每个来源的累计计数写入
+接收端的独立槽位，接收端将这些计数与 MTE 的原子加结果相加。每次调用先清零计数，再交换就绪信号。
 通信方向由 `dispatch_mode` 选择，引擎选择独立于分发方向。
 有效调优入口见[调度选项](../mega_moe.md#调度选项)，
 队列导出和比较见[独立回放与队列诊断](../build.md#独立回放与队列诊断)。

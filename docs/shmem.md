@@ -401,13 +401,18 @@ flowchart TB
 | `HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT` | `tcp://127.0.0.1:8662` | 普通WORLD或单进程初始化endpoint；子组及显式heap初始化使用独立unique ID |
 | `SHMEM_UID_SOCK_IFNAME` | CANN自动选择 | 子组UID bootstrap使用的Host网卡，所有group成员必须可达 |
 | `HYPER_MULTICORE_SHMEM_TIMEOUT_SEC` | 120 | Runtime超时秒数 |
-| `HYPER_MULTICORE_SHMEM_DATA_ENGINE` | `ascend950` 为 `mte_udma`，`ascend910b`、`ascend910_93` 为 `mte` | 数据搬移引擎。两种后端都支持 `mte`，只有 `ascend950` 支持 `mte_udma`。 |
+| `HYPER_MULTICORE_SHMEM_DATA_ENGINE` | `ascend950` 为 `mte_udma`，`ascend910b`、`ascend910_93` 为 `mte` | 两种后端都支持 `mte`。`ascend950` 支持 `mte_udma`，`ascend910b`、`ascend910_93` 的 BF16 MegaMoE 支持 `mte_roce`。 |
 | `SHMEM_LOG_LEVEL` | `ERROR` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
 | `SHMEM_LOG_TO_STDOUT` | `0` | `1`输出到stdout且不落盘；其他值使用文件sink |
 | `SHMEM_LOG_PATH` | `${HOME}/shmem/log` | CANN及HP SHMEM日志的统一落盘目录 |
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
 沿用已初始化的 SHMEM 引擎。`mte_udma` 的 UDMA QP 数固定为 1，算子的具体传输路径由设备代码决定。
+
+`mte_roce` 为不可直接访问的 peer 建立 RoCE 通信。此模式的设备侧传输由
+[BF16 MegaMoE](mega_moe.md#通信与诊断支持) 管理，并为 RDMA 分配已注册的源和目的缓冲区。
+多 rank Root 中，Python 的 `put`、`get`、`signal`、`all_gather` 和设备 `barrier` 会拒绝此模式。
+Host 侧同步使用 `host_barrier()`。
 
 CANN和HP日志共用SHMEM原生sink，由它统一补充时间戳、级别、TID和PID，并负责级别过滤、stdout选择及文件
 轮转。原始CANN正文保持`[SHM_SHMEM file:line]`格式；HP正文使用

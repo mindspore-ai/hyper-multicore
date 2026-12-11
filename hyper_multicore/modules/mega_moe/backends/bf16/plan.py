@@ -49,8 +49,11 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
 )
 from hyper_multicore.modules.mega_moe.schedule import configure_expert_queues
 from hyper_multicore.scheduler.config import (
+    EventType,
     FAST_DEPENDENCY_POLL_INTERVAL_US,
+    MOE_ROCE_PROTOCOL,
     TaskSplitValue,
+    TaskType,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
@@ -153,10 +156,10 @@ def _build_task_values(spec: MegaMoeSpec) -> TaskSplitValue:
 
 def _uses_explicit_queues(spec: MegaMoeSpec) -> bool:
     """Validate the device-specific queue and lowering contract."""
-    explicit_queues = spec.architecture == 3510
+    explicit_queues = spec.architecture == 3510 or spec.transport_engine == "roce"
     if explicit_queues and (spec.batch_experts or spec.nominal_schedule or spec.lowering == "compact"):
-        raise ValueError("arch35 requires dense per-expert lowering")
-    if not explicit_queues and spec.schedule_policy != "auto":
+        raise ValueError("Explicit peer queues require dense per-expert lowering")
+    if spec.architecture != 3510 and spec.schedule_policy != "auto":
         raise ValueError("Named MegaMoE schedule policies require arch35")
     return explicit_queues
 
@@ -238,10 +241,19 @@ def _build_runtime_artifacts(
         spec.num_cube_cores,
     )
     if explicit_queues:
-        forward_data = configure_expert_queues(
-            forward_data, forward_graph, spec, forward=True)
-        backward_data = configure_expert_queues(
-            backward_data, backward_graph, spec, forward=False)
+        queue_spec = spec
+        if spec.transport_engine == "roce":
+            # Preserve the builder's math dependencies while assigning one AIV to each peer's QP.
+            queue_spec = replace(spec, schedule_policy="builder_order")
+            if spec.ep_size > 1:
+                for config in (forward_data, backward_data):
+                    config.protocol_version |= MOE_ROCE_PROTOCOL
+                    for task_id in config.vector_task_indices[:config.task_index_num[1]]:
+                        task = config.all_tasks[task_id]
+                        if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+                            config.all_events[task.trigger_event].event_type = EventType.EVENT_ROCE_CREDIT
+        forward_data = configure_expert_queues(forward_data, forward_graph, queue_spec, forward=True)
+        backward_data = configure_expert_queues(backward_data, backward_graph, queue_spec, forward=False)
     else:
         _schedule_arch22(
             spec, task_values, forward_graph, forward_data, backward_graph, backward_data,

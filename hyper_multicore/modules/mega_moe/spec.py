@@ -212,6 +212,10 @@ def bind_mega_moe_spec(
     transport_engine = specification.get("transport_engine", "mte")
     if transport_engine == "udma" and architecture != 3510:
         raise ValueError("UDMA expert transport requires arch35")
+    if transport_engine == "roce" and (
+        architecture != 2201 or specification.get("precision", "bf16") != "bf16" or specification.get("hot_replica")
+    ):
+        raise ValueError("MTE/RoCE expert transport requires arch22 BF16 with expert placement disabled")
 
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]

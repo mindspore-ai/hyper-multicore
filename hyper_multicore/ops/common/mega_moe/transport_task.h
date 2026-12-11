@@ -1,6 +1,7 @@
 /* Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
  * Licensed under the Apache License, Version 2.0. */
-#pragma once
+#ifndef HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_TRANSPORT_TASK_H_
+#define HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_TRANSPORT_TASK_H_
 #include "data_plane/rma.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/task_options.h"
@@ -35,7 +36,7 @@ __aicore__ inline void TransferProbability(const MulticoreRuntime::TaskDesc &tas
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                      GM_ADDR metadata, GM_ADDR events) {
+                                      GM_ADDR metadata, GM_ADDR events, bool roce = false) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
@@ -45,7 +46,8 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   if (fragments <= 0) AscendC::Trap();
   const int32_t peer = task.task_index / ((experts / ep) * fragments);
   if (peer >= ep) AscendC::Trap();
-  const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
+  const auto engine = roce ? plane::TransferEngine::Roce :
+      static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
   auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[task.inputs[3].input_position]);
   const int64_t total = sizes[task.inputs[3].base_ptr_offset];
@@ -64,8 +66,10 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
     const uint64_t limit = ~uint64_t{0} / sizeof(T);
     if (first > limit || source < 0 || destination < 0 || static_cast<uint64_t>(source) > limit - first ||
         static_cast<uint64_t>(destination) > limit - first) AscendC::Trap();
-    auto dst = inputs[task.outputs[0].input_position] + (destination + first) * sizeof(T);
-    auto src = inputs[task.inputs[1].input_position] + (source + first) * sizeof(T);
+    const auto &output = task.outputs[0];
+    const auto &input = task.inputs[1];
+    auto dst = inputs[output.input_position] + ((roce ? output.base_ptr_offset : 0) + destination + first) * sizeof(T);
+    auto src = inputs[input.input_position] + ((roce ? input.base_ptr_offset : 0) + source + first) * sizeof(T);
     if (pull) plane::get_complete<T>(dst, src, count, peer, engine);
     else plane::put_complete<T>(dst, src, count, peer, engine);
     // Finish every payload before the original data credit. The RMA provider
@@ -74,7 +78,8 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   }
   // Empty Push fragments still satisfy the original multi-source ADD contract.
   // Pull completion is published locally by the runtime after this function returns.
-  if (!pull) plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
+  if (!pull && !roce) plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
                            1, plane::SignalOp::Add, peer);
 }
 }  // namespace MulticoreMoE
+#endif  // HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_TRANSPORT_TASK_H_

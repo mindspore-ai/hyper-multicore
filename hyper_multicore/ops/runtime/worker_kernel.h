@@ -67,6 +67,9 @@ enum class RuntimeStorageBoundsPolicy : uint32_t {
 // Default workers have only local events; distributed operators supply a protocol.
 struct LocalInvocationProtocol {
   template <class Worker>
+  __aicore__ static inline int32_t ReceivedCredits(Worker &, uint32_t) { return 0; }
+
+  template <class Worker>
   __aicore__ static inline void Publish(Worker &worker, const ReadyHandshakeMeta &meta, bool completion) {
     if (!completion) worker.TriggerEvent(meta.ready_event);
   }
@@ -197,7 +200,14 @@ class KernelWorkerBase {
     }
     DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
       all_event_counters[dependent]);
-    return all_event_counters.GetValue(dependent) >= all_event_num_triggers.GetValue(dependent);
+    const int32_t needed = all_event_num_triggers.GetValue(dependent);
+    return ReadEventCounter(dependent, needed) >= needed;
+  }
+
+  __aicore__ inline int32_t ReadEventCounter(uint32_t event, int32_t needed) {
+    const int32_t local = all_event_counters.GetValue(event);
+    if (local >= needed) return local;
+    return local + InvocationProtocol::ReceivedCredits(*static_cast<Derived *>(this), event);
   }
 
   struct ReadyExecution {
@@ -433,7 +443,7 @@ class KernelWorkerBase {
     int32_t needed = all_event_num_triggers.GetValue(event_index);
     DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
       all_event_counters[event_index]);
-    int32_t current = all_event_counters.GetValue(event_index);
+    int32_t current = ReadEventCounter(event_index, needed);
     PipeBarrier<PIPE_ALL>();
     int64_t previous_cycle = AscendC::GetSystemCycle();
     while (current < needed) {
@@ -441,7 +451,7 @@ class KernelWorkerBase {
       if (elapsed_cycles / cycles_per_us > poll_interval_us) {
         DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
           all_event_counters[event_index]);
-        current = all_event_counters.GetValue(event_index);
+        current = ReadEventCounter(event_index, needed);
         previous_cycle = AscendC::GetSystemCycle();
       }
     }

@@ -107,6 +107,11 @@ def _workspace_tensor(tensor: Any | None, name: str) -> Any:
 
 def _dispatch_and_source(spec: Any, workspace: Any, rows: Any, capacity: int) -> tuple[Any, Any]:
     """Select transport storage while retaining a source-ready stream dependency."""
+    if spec.transport_engine == "roce":
+        source = _workspace_tensor(workspace.source_buffer, "source_buffer")[:rows.shape[0]]
+        if source.data_ptr() != rows.data_ptr():
+            source.copy_(rows)
+        return _workspace_tensor(workspace.expert_buffer, "expert_buffer"), source
     if getattr(spec, "dispatch_mode", "push") == "push":
         return _workspace_tensor(workspace.expert_buffer, "expert_buffer"), rows
     source = _workspace_tensor(workspace.source_buffer, "source_buffer")[:rows.shape[0]]
@@ -144,7 +149,8 @@ def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple
     if ctx.plan.spec.apply_probs_before_fc2:
         mapping, probs = permutation_inputs
         source = (ctx.workspace.source_buffer[:ctx.source_rows]
-                  if ctx.plan.spec.dispatch_mode == "pull" else grad_output.new_empty(
+                  if ctx.plan.spec.dispatch_mode == "pull" or ctx.plan.spec.transport_engine == "roce"
+                  else grad_output.new_empty(
                       (ctx.source_rows, ctx.plan.spec.hidden_size)))
         if ctx.source_rows:
             # Consume the saved exact permutation instead of sorting expert IDs again.
@@ -153,6 +159,10 @@ def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple
                 ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
         return source, None
     if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
+        if ctx.plan.spec.transport_engine == "roce":
+            source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
+            source.copy_(grad_output)
+            return source, None
         return grad_output, None
     source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
     if not ctx.has_unpermute:
@@ -170,6 +180,7 @@ def _allocate_forward_intermediates(
     capacity: int,
     routed_tokens: Any,
     dispatch: Any,
+    return_source: Any | None = None,
 ) -> _ForwardIntermediates:
     """Allocate outputs whose received rows are overwritten before use."""
     # GMM and SwiGLU cover the received prefix; an empty rank reads no rows.
@@ -183,7 +194,8 @@ def _allocate_forward_intermediates(
         dtype=routed_tokens.dtype,
         device=routed_tokens.device,
     )
-    return _ForwardIntermediates(up_proj, activation, torch.empty_like(dispatch[:capacity]))
+    down_proj = torch.empty_like(dispatch[:capacity]) if return_source is None else return_source[:capacity]
+    return _ForwardIntermediates(up_proj, activation, down_proj)
 
 
 def _allocate_backward_intermediates(
@@ -267,6 +279,7 @@ def _prepare_forward_execution(
             capacity,
             routed_tokens,
             dispatch,
+            workspace.return_source_buffer if plan.spec.transport_engine == "roce" else None,
         ),
     )
 
@@ -280,10 +293,17 @@ def _prepare_backward_execution(
 ) -> _BackwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for backward."""
     dispatch = (torch.empty_like(saved.dispatch) if plan.spec.dispatch_mode == "pull"
+                and plan.spec.transport_engine != "roce"
                 else _workspace_tensor(workspace.expert_buffer, "expert_buffer"))
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
     groups = saved.group_list if owner_weights is None else saved.group_list[:weights[0].shape[0]]
+    capacity = saved.dispatch.shape[0]
+    return_source = None
+    if plan.reuse_backward_dispatch:
+        return_source = dispatch[:capacity]
+    elif plan.spec.transport_engine == "roce":
+        return_source = _workspace_tensor(workspace.return_source_buffer, "return_source_buffer")[:capacity]
     return _BackwardExecution(
         dispatch=dispatch,
         grad_x=grad_x,
@@ -295,10 +315,10 @@ def _prepare_backward_execution(
         ),
         intermediates=_allocate_backward_intermediates(
             plan.spec,
-            saved.dispatch.shape[0],
+            capacity,
             grad_output,
             *weights,
-            dispatch[:saved.dispatch.shape[0]] if plan.reuse_backward_dispatch else None,
+            return_source,
             weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
                                else weights[0].dtype),
             group_list=groups,
@@ -341,7 +361,9 @@ def _save_forward_state(
     if not spec.apply_probs_before_fc2:
         output = output.clone()
     intermediates = execution.intermediates
-    if spec.dispatch_mode == "pull":
+    if spec.transport_engine == "roce":
+        saved_dispatch = execution.dispatch[:metadata.expert_capacity].clone()
+    elif spec.dispatch_mode == "pull":
         saved_dispatch = execution.dispatch
     else:
         # Combine has consumed down_proj before SHMEM dispatch is reused.
@@ -925,7 +947,9 @@ def _finish_no_grad_output(
         if save_activation is not None:
             parts = execution.intermediates
             dispatch = execution.dispatch
-            if plan.spec.dispatch_mode == "push":
+            if plan.spec.transport_engine == "roce":
+                dispatch = dispatch[:route.metadata.expert_capacity].clone()
+            elif plan.spec.dispatch_mode == "push":
                 # Push's dispatch aliases the leased symmetric receive buffer.
                 parts.down_proj.copy_(dispatch[:route.metadata.expert_capacity])
                 dispatch = parts.down_proj

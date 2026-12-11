@@ -117,16 +117,20 @@ class _MegaMoeExecutionResources:
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
                 transport = self.spec.transport_engine
-                if transport in (None, "udma"):
+                if transport in (None, "udma", "roce"):
                     config = shmem.debug_state()["config"]
-                    active_udma = config["data_engine"] == "mte_udma"
-                    if transport == "udma" and not active_udma:
+                    active_engine = moe_transport.DATA_ENGINES[config["data_engine"]]
+                    if transport == "udma" and active_engine != "udma":
                         raise ValueError("UDMA tasks require SHMEM initialized with mte_udma")
+                    if "roce" in (transport, active_engine) and transport != active_engine:
+                        raise ValueError("Set mte_roce before creating MegaMoE and acquiring its SHMEM Root")
                     if transport is None:
-                        transport = "udma" if active_udma else "mte"
+                        transport = active_engine
                         self.spec = replace(self.spec, transport_engine=transport)
                 if transport == "udma":
                     moe_transport.require_queue_backend()
+                if transport == "roce":
+                    moe_transport.require_roce_backend()
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,

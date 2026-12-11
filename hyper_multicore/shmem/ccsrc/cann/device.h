@@ -21,6 +21,42 @@ namespace hyper_multicore::shmem::cann::device {
 /** @brief Return the calling PE's Root rank. */
 ACLSHMEM_DEVICE int32_t my_pe() { return aclshmem_my_pe(); }
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__)
+/** @brief A peer with a mapped MTE heap always uses MTE. */
+ACLSHMEM_DEVICE bool uses_roce(int32_t peer) {
+  const auto *state = aclshmemi_get_state();
+  if (peer < 0 || peer >= state->npes) AscendC::Trap();
+  const auto transports = state->topo_list[peer];
+  return (transports & ACLSHMEM_TRANSPORT_MTE) == 0 && (transports & ACLSHMEM_TRANSPORT_ROCE) != 0;
+}
+
+/** @brief Complete one transfer on the worker's exclusively owned peer QP0. */
+template <bool Get>
+ACLSHMEM_DEVICE void transfer_roce(GM_ADDR destination, GM_ADDR source, uint64_t bytes, int32_t peer) {
+  const auto *state = aclshmemi_get_state();
+  const auto base = reinterpret_cast<uint64_t>(state->heap_base);
+  const auto dst = reinterpret_cast<uint64_t>(destination);
+  const auto src = reinterpret_cast<uint64_t>(source);
+  if (bytes > state->heap_size || dst < base || src < base ||
+      dst - base > state->heap_size - bytes || src - base > state->heap_size - bytes) AscendC::Trap();
+  // Peer owners have exclusive use of the SDK copy buffer until quiet.
+  if (state->mte_config.ub_size < ACLSHMEM_RDMA_MTE_STAGING_UB_SIZE) AscendC::Trap();
+  auto *scratch = reinterpret_cast<__ubuf__ uint8_t *>(state->mte_config.aclshmem_ub);
+  const uint32_t event = state->rdma_config.sync_id;
+  // CANN posts using the registered peer base plus the symmetric offset.
+  // Passing an already translated address would apply the offset twice.
+  while (bytes != 0) {
+    const uint32_t chunk = bytes < (1ULL << 28) ? bytes : (1ULL << 28);
+    if constexpr (Get) aclshmemx_roce_get_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
+    else aclshmemx_roce_put_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
+    aclshmemx_roce_quiet(peer, scratch, event);
+    bytes -= chunk;
+    destination += chunk;
+    source += chunk;
+  }
+}
+#endif
+
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 /** @brief Return the initialized number of UDMA QPs per peer. */
 ACLSHMEM_DEVICE uint32_t udma_qp_count() { return aclshmemi_udma_qp_info_fetch()->qp_num; }

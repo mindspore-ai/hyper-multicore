@@ -118,7 +118,8 @@ class TestMegaMoeFunction(unittest.TestCase):
         """Forward and backward retain SHMEM addresses while exposing only actual rows."""
         buffer = torch.full((256, 4), float("nan"))
         workspace = SimpleNamespace(source_buffer=buffer)
-        spec = SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="pull", hidden_size=4)
+        spec = SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="pull", hidden_size=4,
+                               transport_engine="mte")
         rows = torch.arange(12).reshape(3, 4).float()
         dispatch, source = function_module._dispatch_and_source(spec, workspace, rows, 7)
         self.assertEqual(tuple(dispatch.shape), (7, 4))
@@ -324,6 +325,7 @@ class TestMegaMoeFunction(unittest.TestCase):
                                 vary_tokens: bool = False, replay: bool = False) -> None:
         """Exercise delayed backward with an optional input permutation boundary."""
         spec = SimpleNamespace(apply_probs_before_fc2=False, hidden_size=4, intermediate_size=2, rank_id=0,
+                               transport_engine="mte",
                                ep_size=2, num_experts=4, local_num_tokens=2, top_k=2,
                                dispatch_mode="push", expert_weight_layout="EIO", auto_tokens=False)
         plan = SimpleNamespace(
