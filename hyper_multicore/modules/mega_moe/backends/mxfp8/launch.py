@@ -27,7 +27,7 @@ from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 24
+_MXFP8_ABI_VERSION = 25
 
 
 @lru_cache(maxsize=1)

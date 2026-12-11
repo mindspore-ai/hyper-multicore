@@ -32,7 +32,7 @@ from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
 from .autograd import execute_mxfp8_experts
-from .graph import build_mxfp8_runtime
+from .graph import MXFP8Runtime, build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
 from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_bytes, uses_wave_input_replay,
                          validate_token_wave_device)
@@ -60,7 +60,7 @@ class _DeviceRuntime:
     quant: torch.Tensor
     bmm: torch.Tensor | None
     event_capacity: int
-    host: object
+    host: MXFP8Runtime
     spec: object
     shared_group: torch.Tensor | None
     wave: torch.Tensor | None = None
@@ -72,11 +72,15 @@ class _DeviceRuntime:
         return prepare_mx_diagnostics(self.host, self.spec, self.runtime.device)
 
 
+def _shared_group(rows, device):
+    if rows is None:
+        return None
+    with torch.inference_mode(False):
+        return torch.full((1,), rows, dtype=torch.int64, device=device)
+
+
 def _device_runtime(host, device, spec):
-    shared_group = None
-    if host.shared_rows is not None:
-        with torch.inference_mode(False):
-            shared_group = torch.full((1,), host.shared_rows, dtype=torch.int64, device=device)
+    shared_group = _shared_group(host.shared_rows, device)
     wave = _device_bytes(host.wave_descriptor, device) if host.wave_descriptor else None
     scratch = token_wave_storage_bytes(host.wave_descriptor, spec.local_experts, spec.num_cube_cores, spec.ep_size) \
         if wave is not None else 0
@@ -85,6 +89,20 @@ def _device_runtime(host, device, spec):
                           _device_bytes(host.quant_descriptors, device),
                           _device_bytes(host.bmm_descriptors, device) if host.bmm_descriptors else None,
                           host.config.event_capacity, host, spec, shared_group, wave, scratch)
+
+
+def _bind_shared_tilings(template: _DeviceRuntime, matmuls, rows: int) -> _DeviceRuntime:
+    """Reuse whole-expert queues while binding exact local Dense tilings."""
+    host = template.host
+    records = bytearray(host.bmm_descriptors)
+    for stage, tiling in matmuls.items():
+        suffix = "_partial" if tiling.native_cubes else ""
+        op = host.graph.get_op(f"shared_{stage.value}{suffix}")
+        op.fill_config.bind(records, tiling, op.outputs[0].dtype_size)
+    shared_rows = rows if host.shared_rows is not None else None
+    device = template.runtime.device
+    host = replace(host, bmm_descriptors=bytes(records), shared_rows=shared_rows)
+    return replace(template, host=host, bmm=_device_bytes(records, device), shared_group=_shared_group(shared_rows, device))
 
 
 @dataclass(frozen=True)
@@ -112,6 +130,7 @@ class Resources(_MegaMoeExecutionResources):
             active_specifications=active_specifications,
         )
         self._plans = OrderedDict()
+        self._shared_templates = OrderedDict()
         # Only immutable launch bounds are cached; route contents and pointers
         # belong to each invocation and never participate in this cache.
         self.launch_cache = OrderedDict()
@@ -120,6 +139,8 @@ class Resources(_MegaMoeExecutionResources):
         """Release shared resources and clear the launch cache."""
         super().close()
         self.launch_cache.clear()
+        self._plans.clear()
+        self._shared_templates.clear()
 
     def _initial_plan(self, tensor):
         # Capability rejection participates in the common construction collective.
@@ -155,7 +176,7 @@ class Resources(_MegaMoeExecutionResources):
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
         shared_tilings: SharedMatmulTilings | None = None,
     ) -> _MXFP8Plan:
-        """Cache pointer-free Pull plans independently of the live per-expert loads."""
+        """Cache pointer-free plans independently of the live per-expert loads."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
         if coverage > self._token_capacity:
             raise ValueError("MX plan exceeds committed source capacity")
@@ -175,10 +196,25 @@ class Resources(_MegaMoeExecutionResources):
         fuse_wave_replay = uses_wave_input_replay(spec)
 
         def build(forward):
+            if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
+                matmuls = shared_tilings.forward if forward else shared_tilings.backward
+                topology = tuple(tiling.native_cubes for tiling in matmuls.values())
+                template_key = coverage, capacity, forward, shared_key[1], topology
+                template = self._shared_templates.get(template_key)
+                if template is not None:
+                    self._shared_templates.move_to_end(template_key)
+                    return _bind_shared_tilings(template, matmuls, shared_tilings.rows)
+            else:
+                template_key = None
             host = build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings)
             if not forward and fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
-            return _device_runtime(host, device, spec)
+            runtime = _device_runtime(host, device, spec)
+            if template_key is not None:
+                self._shared_templates[template_key] = runtime
+                if len(self._shared_templates) > 8:
+                    self._shared_templates.popitem(last=False)
+            return runtime
 
         if plan is None:
             plan = _MXFP8Plan(spec, build(True))

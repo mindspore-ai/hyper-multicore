@@ -15,7 +15,7 @@ from hyper_multicore.modules.mega_moe.spec import (
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskType
 from hyper_multicore.scheduler.graph import OperatorNode, OpType, SplitSpec, TensorSpec
 from hyper_multicore.tasks.bmm_mxfp8 import (
-    Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, make_mx_bmm_tiling,
+    Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, make_mx_bmm_tiling, mx_bmm_tiling_scope,
 )
 from hyper_multicore.tasks.quantization_mxfp8 import (
     MX_QUANT_TASK, MX_SWIGLU_GRAD_TASK, MX_SWIGLU_TASK, Mxfp8QuantFillConfig, MxQuantAxes,
@@ -41,6 +41,11 @@ class SharedRows:
 
 def prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
     """Resolve the local matmuls before EP route agreement."""
+    with mx_bmm_tiling_scope(device, spec.num_cube_cores):
+        return _prepare_shared_tilings(spec, rows, device, with_backward=with_backward)
+
+
+def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
 
@@ -349,11 +354,14 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         candidate_ops.add(op.name)
         return op
 
+    # Whole-expert workers read live rows from the group tensor or the BMM tiling.
+    # Only tiled tasks encode row geometry in the queues.
+    rows = tilings.rows if spec.compute_split is not None else 0
     if forward:
-        _add_forward_stages(spec, tilings.rows, tilings.backward is not None, buffer, quant, matmul, tiles,
+        _add_forward_stages(spec, rows, tilings.backward is not None, buffer, quant, matmul, tiles,
                             prioritize_x_col=endpoint == Forward.DOWN)
     else:
-        _add_backward_stages(spec, tilings.rows, buffer, quant, matmul, gradients, join_tiles, tiles)
+        _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles)
     # Each Wave Cube holds the shared tail until its own routed work has finished.
     join = None
     if spec.compute_split is None:

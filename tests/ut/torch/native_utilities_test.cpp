@@ -21,6 +21,7 @@ int callback_status = -1;
 int launch_calls = 0;
 int status_reads = 0;
 int forwarded_compute_rows = 0;
+int forwarded_source_token_bound = 0;
 }  // namespace launch_test
 
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
@@ -69,9 +70,10 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t compute_rows) {
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t compute_rows, int32_t source_token_bound) {
   launch_test::selected_arch = 3510;
   launch_test::forwarded_compute_rows = compute_rows;
+  launch_test::forwarded_source_token_bound = source_token_bound;
   ++launch_test::launch_calls;
   launch_test::last_status = launch_test::injected_status;
 }
@@ -146,7 +148,7 @@ void CheckRouteLaunch(const std::string& mode) {
     using Optional = std::optional<at::Tensor>;
     using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
                                           int64_t, int64_t, const Optional&, const Optional&, const Optional&,
-                                          const Optional&, int64_t, bool, int64_t);
+                                          const Optional&, int64_t, bool, int64_t, int64_t);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
     auto payload = at::zeros({2, 7}, counts.options());
     const bool indexed = mode == "indexed";
@@ -159,12 +161,14 @@ void CheckRouteLaunch(const std::string& mode) {
     }
     auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
                                   0, 262144, 128, 384, 128, 2, 0,
-                                  ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0);
+                                  ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
+                                  indexed ? 192 : 0);
     TORCH_CHECK(views.size() == 14 && views[6].numel() == 2 && views[13].numel() == 2,
                 "bounded route must return row and element views");
     if (indexed) {
-      TORCH_CHECK(launch_test::forwarded_compute_rows == 256 && views[0].data_ptr() != views[4].data_ptr(),
-                  "indexed Push must use Dispatch offsets and forward the Wave row split");
+      TORCH_CHECK(launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
+                  views[0].data_ptr() != views[4].data_ptr(),
+                  "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
     } else {
       TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
                   views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");

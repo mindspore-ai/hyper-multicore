@@ -1239,7 +1239,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                            probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
     """Keep current counts on Device and size activations from the aligned average load.
 
-    All EP ranks must have the same input length for this invocation.
+    Indexed Push can use a common source bound for unequal input lengths.
     Actual counts, input lengths and gradient participation are validated by the
     metadata kernel before expert execution. No exact receive count is cached.
     """
@@ -1248,8 +1248,10 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         raise RuntimeError("MegaMoE device routing requires automatic workspace management")
     from hyper_multicore._device import device_ub_bytes  # pylint: disable=import-outside-toplevel
     tokens = hidden.shape[0]
-    capacity = _device_route_capacity(spec, tokens)
-    plan_tokens = max(128, _align_capacity(tokens))
+    token_bound = spec.device_route_token_bound
+    reserved_tokens = tokens if token_bound is None else token_bound
+    capacity = _device_route_capacity(spec, reserved_tokens)
+    plan_tokens = max(128, _align_capacity(reserved_tokens))
     indexed_dispatch = spec.fuse_token_permute
     quantize_source = spec.forward_dispatch_dtype == "mxfp8"
     push_wave_rows = 0 if pull else spec.compute_split or 0
@@ -1312,7 +1314,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 views = multicore_ops.bounded_indexed_route(
                     *args, flat_ids.contiguous(), probabilities.float().contiguous(),
                     mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
-                    wave_compute_rows=push_wave_rows)
+                    wave_compute_rows=push_wave_rows, source_token_bound=token_bound or 0)
                 launch_scratch = views.pop() if scratch_bytes else None
             elif scratch_bytes:
                 views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
@@ -1324,7 +1326,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             stream.synchronize()
             raise RuntimeError("MegaMoE device route rejected local expert preparation")
         if needs_growth:
-            # Unequal token counts can make only some ranks need collective growth.
+            # Check the gathered route before entering collective heap growth.
             stream.synchronize()
         if prepare_local is not None:
             local = prepare_local()

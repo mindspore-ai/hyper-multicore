@@ -22,13 +22,14 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, SwiGLUParameters
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe import invocation, route as route_module
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _prepare_forward_buffers
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks import bmm_mxfp8
 from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK
 
@@ -181,6 +182,54 @@ def test_mx_plan_cache_distinguishes_committed_token_coverage():
         assert small.forward.graph.get_op('dispatch').task_num < large.forward.graph.get_op('dispatch').task_num
         with pytest.raises(ValueError, match='committed'):
             resources.plan_for_capacity(8192, 'cpu', tokens=2048)
+
+
+@pytest.mark.parametrize("streamk", [False, True])
+def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, streamk):
+    """Fresh Dense and Stream-K plans agree byte for byte with template reuse."""
+    spec = MegaMoeSpec(
+        256, 512, 128, 8, 2, 1.25, 512, 2, None, 0, 32, architecture=3510, precision="mxfp8",
+        transport_engine="udma", shared_intermediate_size=128, shared_stage_endpoints=("down", "dx"),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True), apply_probs_before_fc2=True,
+        fuse_token_permute=True, forward_dispatch_dtype="mxfp8", shared_single_axis=True,
+    )
+
+    def make_tiling(layout, m, n, k, *_args, **_kwargs):
+        key = {"NT": 0x20014, "NN": 0x20010, "TN": 0x20011}[layout]
+        if streamk and layout == "NN":
+            return bmm_mxfp8.MxBmmTiling(key | (11 << 8), struct.pack("<3I156x", m, n, k), 16)
+        return bmm_mxfp8.MxBmmTiling(key, struct.pack("<3I52x", m, n, k))
+
+    monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling", make_tiling)
+    device = torch.device("cpu")
+
+    def new_resources():
+        resources = backend.Resources.__new__(backend.Resources)
+        resources.spec = spec
+        resources._token_capacity = 256
+        resources._plans = OrderedDict()
+        resources._shared_templates = OrderedDict()
+        return resources
+
+    resources = new_resources()
+    first_tilings = backend.prepare_shared_tilings(spec, 255, device, with_backward=True)
+    next_tilings = backend.prepare_shared_tilings(spec, 250, device, with_backward=True)
+    first = resources.plan_for_capacity(512, device, shared_tilings=first_tilings)
+    with patch.object(backend, "build_mxfp8_runtime", side_effect=AssertionError("rebuilt whole-expert queues")):
+        rebound = resources.plan_for_capacity(512, device, shared_tilings=next_tilings)
+        assert resources.plan_for_capacity(512, device, shared_tilings=first_tilings) is first
+    fresh = new_resources().plan_for_capacity(512, device, shared_tilings=next_tilings)
+    for original, actual, expected in ((first.forward, rebound.forward, fresh.forward),
+                                       (first.backward, rebound.backward, fresh.backward)):
+        assert actual.runtime is original.runtime
+        assert actual.bmm is not original.bmm
+        assert serialize_runtime_config(actual.host.config) == serialize_runtime_config(expected.host.config)
+        assert actual.host.shared_buffer_names == expected.host.shared_buffer_names
+        assert actual.host.shared_scratch_bytes == expected.host.shared_scratch_bytes
+        assert actual.host.bmm_descriptors == expected.host.bmm_descriptors
+        assert not torch.equal(actual.bmm, original.bmm)
+    assert first.forward.shared_group.item() == 255
+    assert rebound.forward.shared_group.item() == 250
 
 
 def test_mx_early_preparation_preserves_pending_invocation_buffers():

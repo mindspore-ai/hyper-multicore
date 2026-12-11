@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Verify local shared-expert task edges and the public weight/gradient contract."""
 
+import json
 import struct
 import sys
 from contextlib import contextmanager, nullcontext
@@ -26,7 +27,7 @@ from hyper_multicore.scheduler.config import (
     TaskAiCoreType, TaskType,
 )
 from hyper_multicore.scheduler.graph import OpType
-from hyper_multicore.tasks import bmm_mxfp8
+from hyper_multicore.tasks import _cann_tiling, bmm_mxfp8
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, make_mx_bmm_tiling
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
 
@@ -113,6 +114,89 @@ def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platf
         assert newer.data != older.data
         assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
         assert active_device.index == 0
+    finally:
+        make_mx_bmm_tiling.cache_clear()
+
+
+def test_bmm_tiler_reuses_cann_registration_for_a_new_shape(monkeypatch, compile_platform):
+    first = (4096, 2560, 3584)
+    second = (4094, 2560, 3584)
+    tbe_tiling = Mock(return_value={"tiling_key": 0x20914, "tiling_data": _bmm_data(first)})
+
+    def compile_tiling(op, compile_info, compile_hash, inputs, outputs, attrs, result, size, timer, options):
+        assert op == b"QuantBatchMatmulV3"
+        assert json.loads(inputs)[0]["shape"] == [4094, 3584]
+        assert json.loads(outputs)[0]["shape"] == list(second[:2])
+        assert json.loads(options) == {"op_name": "", "deterministic": True, "deterministic_level": 2}
+        result.value = json.dumps({"tiling_key": 0x20914, "tiling_data": _bmm_data(second).hex()}).encode()
+        return b'{"ret_code": 0}'
+
+    entry = Mock(side_effect=compile_tiling)
+    register = Mock(return_value=SimpleNamespace(DoOpTilingForCompile=entry))
+    options = {"enable_deterministic_mode": True, "deterministic_level": "2"}
+    tbe = SimpleNamespace(
+        do_op_tiling=tbe_tiling, _RT_BANK_CACHE="", get_op_context=lambda: None,
+        op_context=SimpleNamespace(get_context=lambda: None), OpContext=type("OpContext", (), {}),
+        get_current_build_config=options.__getitem__,
+    )
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", tbe)
+    monkeypatch.setattr(_cann_tiling.ctypes, "CDLL", register)
+    monkeypatch.setattr(torch.npu, "device", nullcontext)
+    try:
+        assert make_mx_bmm_tiling("NT", *first, 2, 32, device="npu:0").data == _bmm_data(first)
+        assert make_mx_bmm_tiling("NT", *second, 2, 32, device="npu:0").data == _bmm_data(second)
+        register.assert_called_once_with("libregister.so")
+        tbe_tiling.assert_called_once()
+        entry.assert_called_once()
+        assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
+    finally:
+        make_mx_bmm_tiling.cache_clear()
+        _cann_tiling._compile_tiler.cache_clear()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_shared_tilings_switch_platform_once_on_cache_miss(monkeypatch, compile_platform, fail):
+    target = ("Ascend950DT_9582", "AiCore", 32)
+    previous = tuple(compile_platform.values())
+    platform = sys.modules["tbe.common"].platform
+    switch = Mock(wraps=platform.set_current_compile_soc_info)
+    monkeypatch.setattr(platform, "set_current_compile_soc_info", switch)
+    enter_device = Mock(side_effect=nullcontext)
+    monkeypatch.setattr(torch.npu, "device", enter_device)
+    spec = SimpleNamespace(hidden_size=3584, shared_intermediate_size=1792,
+                           partial_weight_grad_dtype="float32", num_cube_cores=32, shared_compute_split=None)
+    calls = []
+
+    def cann_tiler(inputs, output, attrs):
+        assert tuple(compile_platform.values()) == target
+        if fail and calls:
+            raise RuntimeError("CANN tiling failed")
+        m, n = output["shape"]
+        params = {attr["name"]: attr["value"] for attr in attrs}
+        if params["transpose_x1"]:
+            k = inputs[0]["shape"][0]
+        elif params["transpose_x2"]:
+            k = inputs[1]["shape"][1]
+        else:
+            k = inputs[1]["shape"][0]
+        key = 0x20011 if params["transpose_x1"] else 0x20014 if params["transpose_x2"] else 0x20010
+        calls.append((m, n, k))
+        return {"tiling_key": key, "tiling_data": _bmm_data(calls[-1])}
+
+    monkeypatch.setattr(bmm_mxfp8, "quant_batch_matmul_tiling", cann_tiler)
+    make_mx_bmm_tiling.cache_clear()
+    try:
+        if fail:
+            with pytest.raises(ValueError, match=r"Shared expert down.*CANN tiling failed"):
+                shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True)
+        else:
+            cold = shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True)
+            assert len(calls) == 6
+            assert shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True) == cold
+            assert len(calls) == 6
+        assert [call.args for call in switch.call_args_list] == [target, previous]
+        enter_device.assert_called_once_with("npu:0")
+        assert tuple(compile_platform.values()) == previous
     finally:
         make_mx_bmm_tiling.cache_clear()
 
