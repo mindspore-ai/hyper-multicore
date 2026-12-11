@@ -109,6 +109,7 @@ class MegaMoeSpec:
     expert_weight_layout: str = "EIO"
     auto_tokens: bool = False
     device_route_capacity_factor: float | None = None
+    device_route_token_bound: int | None = None
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False
@@ -134,6 +135,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
+    input_replay_quant: str = "deferred"
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -341,6 +343,7 @@ def bind_mega_moe_spec(
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         auto_tokens=specification.get("auto_tokens", False),
         device_route_capacity_factor=specification.get("device_route_capacity_factor"),
+        device_route_token_bound=specification.get("device_route_token_bound"),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
@@ -366,4 +369,5 @@ def bind_mega_moe_spec(
         backward_dispatch_dtype=specification.get("backward_dispatch_dtype", "bf16"),
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
+        input_replay_quant=specification.get("input_replay_quant", "deferred"),
     )
