@@ -33,7 +33,7 @@ from ._bootstrap import load_module
 from .build_utils import version_label
 from .soc_selection import DEFAULT_SOC_LIST, SOC_ARCHITECTURES, SUPPORTED_SOCS
 
-COMPONENT_VERSION = "0.1.0.dev0"
+COMPONENT_VERSION = "0.5.0"
 _MANIFEST = load_module("native_manifest")
 REQUIRED_LIBRARIES = (
     "lib/vendors/hyper_multicore_nn/op_api/lib/libcust_opapi.so",
