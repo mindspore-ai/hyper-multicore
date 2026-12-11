@@ -305,6 +305,8 @@ runtime::Status initialize(const InitOptions &options) {
                                          : initialization_failure(options, init_status, memory, init_detail);
 }
 
+bool all_peers_mte_reachable() { return hpshmem_all_peers_mte_reachable() != 0; }
+
 runtime::Status finalize() {
   log::ErrorCapture capture;
   const int32_t status = aclshmem_finalize();

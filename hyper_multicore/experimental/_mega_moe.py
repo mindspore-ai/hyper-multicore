@@ -64,7 +64,7 @@ class MegaMoeTuningOptions:
             receive reservation. ``None`` selects 1.25; 1.0 grows to the aligned demand. Explicit
             factors must be finite numbers at least 1, excluding bool.
         dispatch_split: Dispatch tile rows in forward and backward. None selects
-            4096 for mte_roce and 128 otherwise. Explicit values must be positive
+            4096 for EP groups that require RoCE and 128 otherwise. Explicit values must be positive
             integer multiples of 128, excluding bool.
         combine_split: Combine tile rows, with the same constraints as dispatch.
         scheduler: Optional per-instance math scheduling and lowering options.

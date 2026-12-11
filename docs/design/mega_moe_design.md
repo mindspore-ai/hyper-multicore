@@ -175,7 +175,8 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 [组件调用协议](../../hyper_multicore/ops/common/mega_moe/invocation_protocol.h)持有；
 设备 runtime 通过协议 hook 处理本地 task、依赖事件及队列执行结束后的通信协议。
 
-启用 `mte_roce` 时，各 peer 的通信任务交给独立的 QP 所有者。设备优先用 MTE 直接访问对端，
+`mte_roce` 在分配工作区和建计划前交换各 rank 的 MTE 可达性。全组 peer 均可通过 MTE 互访时沿用
+MTE 计划。组内含 MTE 不可达的 peer 时，各 peer 的通信任务交给独立的 QP 所有者。设备优先用 MTE 直接访问对端，
 对无直接映射的 peer 则通过 RDMA 访问注册缓冲区。Push 在数据完成后把每个来源的累计计数写入
 接收端的独立槽位，接收端将这些计数与 MTE 的原子加结果相加。每次调用先清零计数，再交换就绪信号。
 通信方向由 `dispatch_mode` 选择，引擎选择独立于分发方向。

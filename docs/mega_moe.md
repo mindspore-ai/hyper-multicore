@@ -212,9 +212,11 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 [SHMEM 配置](shmem.md#6-配置与日志)。
 
 在装有 RoCE 设备链路的 `ascend910_93` 或 `ascend910b` 上，可在所有 EP rank 启动前设置
-`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_roce`。BF16 MegaMoE Push 和 Pull 对每个 peer 优先使用 MTE，
-在 MTE 不可达时使用 RDMA。此模式使用稠密逐专家任务和各 peer 独占的 QP，
-要求关闭专家放置。SHMEM 堆会额外预留 RDMA 所需的对称缓冲区。
+`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_roce`，并关闭专家放置。建计划前，各 EP rank 汇报 SHMEM
+探测到的 MTE 可达性。全组 peer 均可通过 MTE 互访时，Push 和 Pull 沿用 MTE 调度、对称缓冲区和
+128 行默认通信分片。组内存在 MTE 不可达的 peer 时，启用稠密逐专家任务和各 peer 独占的 QP，
+只对 MTE 不可达的 peer 使用 RDMA，并预留相应的对称缓冲区。首次确认需要 RDMA 时，自动堆可在
+创建执行计划前扩容。显式指定的通信分片始终生效。
 
 调度可选项见 [MegaMoeSchedulerOptions](#调度选项)。完整构建、回放及免编译部署见
 [A5 构建指南](build.md#ascend950-megamoe-源码构建)。
@@ -384,8 +386,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `dispatch_mode` | `"push"` | `"push"` 用 PUT 分发，`"pull"` 用 GET 分发；两者的 combine 均使用 PUT。 |
 | `initial_capacity_factor` | `None`，Push 为 `1.25`，Pull 为 `1.0` | Push 的初始接收行数相对预留 source 路由行数的倍率，或 Pull 的初始 source token 预留倍率。 |
 | `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
-| `dispatch_split` | `None`，`mte_roce` 为 `4096`，其他模式的基础值为 `128` | 正反向 dispatch 的通信分片行数，显式值须为 `128` 的正整数倍。 |
-| `combine_split` | `None`，`mte_roce` 为 `4096`，其他模式的基础值为 `128` | 正反向 combine 的通信分片行数，显式值须为 `128` 的正整数倍。 |
+| `dispatch_split` | `None`，EP 组需要 RDMA 时为 `4096`，其他情况下为 `128` | 正反向 dispatch 的通信分片行数，显式值须为 `128` 的正整数倍。 |
+| `combine_split` | `None`，EP 组需要 RDMA 时为 `4096`，其他情况下为 `128` | 正反向 combine 的通信分片行数，显式值须为 `128` 的正整数倍。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 | `expert_placement` | `None` | 可选 [HotReplicaPlanner](hot_replica.md#hotreplicaplanner) 或自定义 `BasePlanner`，省略时使用原属路由。 |
 | `replica_bank` | `"shared"` | `"shared"` 串行共用兼容副本 bank；`"dedicated"` 预留独占 bank，须同时设置 `expert_placement`。 |

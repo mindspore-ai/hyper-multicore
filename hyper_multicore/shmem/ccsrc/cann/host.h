@@ -48,6 +48,9 @@ runtime::Result<std::string> get_unique_id();
  */
 runtime::Status initialize(const InitOptions &options);
 
+/** @brief Check whether the active Root's local PE can reach every remote PE by MTE. */
+bool all_peers_mte_reachable();
+
 /** @brief Finalize the initialized process-local CANN SHMEM Runtime. */
 runtime::Status finalize();
 

@@ -48,7 +48,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _resolve_communication_splits
 from hyper_multicore.scheduler.config import TaskSplitValue
 from tests.common.mark_utils import arg_mark
 
@@ -481,7 +481,12 @@ class TestMegaMoeExperts(unittest.TestCase):
                                        tuning_options=tuning)
                 self.addCleanup(layer.close)
                 spec = layer._resource_group.specification
-                self.assertEqual((spec["dispatch_split"], spec["combine_split"]), expected)
+                self.assertEqual(_resolve_communication_splits(spec, engine), expected)
+                if engine == "roce":
+                    self.assertEqual((spec["dispatch_split"], spec["combine_split"]),
+                                     (tuning.dispatch_split, tuning.combine_split))
+                    self.assertEqual(_resolve_communication_splits(spec, "mte"),
+                                     (tuning.dispatch_split or 128, tuning.combine_split or 128))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

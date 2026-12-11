@@ -187,7 +187,7 @@
         "commit": "ed07fa687d1ca30e636b5a86e1e6ceba82d88535",
         "tree": "4de052f7d50cecf19da4dbbc89102879aba69b05",
         "git_archive_tar_sha256": "6216bf7f2281627d5e792d9b329d033883f528d2a524155b89ea2aa0c151da96",
-        "resolution": "Exact v1.8.0 plus runtime symbol, RA socket ABI and private logging adapters",
+        "resolution": "Exact v1.8.0 plus runtime symbol, RA socket ABI, peer topology and private logging adapters",
         "patches": [
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_runtime_symbols.patch",
@@ -198,6 +198,11 @@
             "path": "hyper_multicore/shmem/_build/patches/cann_roce_socket_layout.patch",
             "sha256": "863d486dd4c9ab813cf5b15a10200faebb6d7f62828aa621d7971a0891a9126d",
             "purpose": "adapt RA socket setup for runtimes whose V2 ABI omits the layout marker"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_mte_reachability.patch",
+            "sha256": "fdcfe2e4b67f310f332a9d6b8f012c3d7132bde7f3285d5e2dfc61afd843f820",
+            "purpose": "expose local MTE reachability from the Root peer topology"
           },
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_log_api.patch",

@@ -55,6 +55,7 @@ struct DfxSnapshot {
   std::optional<RootWorldInfo> root;
   std::optional<DeviceIdentity> device_identity;
   std::optional<Config> config;
+  std::optional<bool> all_peers_mte_reachable;
   std::optional<uint64_t> allocated_count;
   std::optional<uint64_t> allocated_bytes;
   std::optional<uint64_t> max_allocated_bytes;

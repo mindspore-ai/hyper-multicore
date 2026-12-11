@@ -293,6 +293,9 @@ DfxSnapshot Runtime::DebugState() const {
   snapshot.root = root_;
   snapshot.device_identity = device_identity_;
   snapshot.config = config_;
+  if (state_ == State::Ready && config_->data_engine == DataEngine::MteRoce) {
+    snapshot.all_peers_mte_reachable = cann::host::all_peers_mte_reachable();
+  }
   snapshot.latest_failure = latest_failure_;
   if (allocations_.has_value()) {
     snapshot.allocated_count = allocations_->allocated_count();

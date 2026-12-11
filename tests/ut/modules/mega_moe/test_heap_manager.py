@@ -412,6 +412,33 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         first._runtime_attached = False
         self.assertIsNot(_get_heap_manager(None, self.reference), first)
 
+    def test_roce_requested_pull_heap_follows_all_root_ranks(self) -> None:
+        """Use MTE storage when all ranks can reach every peer and grow when any rank needs RoCE."""
+        specification = {"local_num_tokens": 128, "hidden_size": 4096, "num_experts": 4, "top_k": 2,
+                         "ep_size": 2, "dispatch_mode": "pull", "initial_capacity_factor": 1.0,
+                         "transport_engine": "roce"}
+        direct = _workspace_layout({**specification, "transport_engine": "mte"}, torch.bfloat16)
+        fallback = _workspace_layout(specification, torch.bfloat16)
+        for peer_mte in (True, False):
+            with self.subTest(peer_mte=peer_mte):
+                manager = self._manager_with_reservation(specification, fallback)
+                self.assertEqual(manager.entries[0].layout, direct)
+                native_state = {"all_peers_mte_reachable": True, "config": {
+                    "data_engine": "mte_roce", "heap_size_bytes": manager.heap_bytes,
+                }}
+                reports = [(True, manager.heap_bytes, None), (peer_mte, manager.heap_bytes, None)]
+                with (
+                    patch.object(shmem, "acquire"),
+                    patch.object(shmem, "debug_state", return_value=native_state),
+                    patch.object(shmem, "_restart", side_effect=self._cpu_restart) as restart,
+                    patch.object(_collective, "exchange", return_value=reports),
+                ):
+                    self.assertTrue(manager.attach_runtime())
+                    self.assertFalse(manager.attach_runtime())
+                self.assertEqual(manager.roce_fallback, not peer_mte)
+                self.assertEqual(manager.entries[0].layout, direct if peer_mte else fallback)
+                self.assertEqual(restart.call_count, int(not peer_mte))
+
     def test_restart_binds_materialized_workspaces_and_preserves_lazy_entries(self) -> None:
         """Bind ordered result slices for shared and private workspaces around one lazy entry."""
         specifications = ({"name": "push"}, {"name": "lazy"}, {"name": "pull"})

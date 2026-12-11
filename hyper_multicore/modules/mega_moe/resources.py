@@ -26,7 +26,7 @@ from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
-from .spec import MegaMoeSpec, bind_mega_moe_spec
+from .spec import MegaMoeSpec, _resolve_communication_splits, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
@@ -130,7 +130,12 @@ class _MegaMoeExecutionResources:
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 if transport == "roce":
-                    moe_transport.require_roce_backend()
+                    if self.heap_manager.roce_fallback:
+                        moe_transport.require_roce_backend()
+                    else:
+                        dispatch_split, combine_split = _resolve_communication_splits(specification, "mte")
+                        self.spec = replace(self.spec, transport_engine="mte", dispatch_split=dispatch_split,
+                                            combine_split=combine_split)
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,

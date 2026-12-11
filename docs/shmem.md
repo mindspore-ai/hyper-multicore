@@ -410,7 +410,7 @@ flowchart TB
 沿用已初始化的 SHMEM 引擎。`mte_udma` 的 UDMA QP 数固定为 1，算子的具体传输路径由设备代码决定。
 
 `mte_roce` 为不可直接访问的 peer 建立 RoCE 通信。此模式的设备侧传输由
-[BF16 MegaMoE](mega_moe.md#通信与诊断支持) 管理，并为 RDMA 分配已注册的源和目的缓冲区。
+[BF16 MegaMoE](mega_moe.md#通信与诊断支持) 管理，需要 RDMA 的 EP 组分配已注册的源和目的缓冲区。
 多 rank Root 中，Python 的 `put`、`get`、`signal`、`all_gather` 和设备 `barrier` 会拒绝此模式。
 Host 侧同步使用 `host_barrier()`。
 

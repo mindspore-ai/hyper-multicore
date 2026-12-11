@@ -34,6 +34,16 @@ _ROCE_COMMUNICATION_SPLIT = 4096
 _DEFAULT_CAPACITY_FACTOR = 1.25
 
 
+def _resolve_communication_splits(
+    specification: Mapping[str, Any], transport_engine: str | None,
+) -> tuple[int, int]:
+    """Resolve omitted splits for the selected transport, preserving explicit values."""
+    default = _ROCE_COMMUNICATION_SPLIT if transport_engine == "roce" else _COMMUNICATION_SPLIT
+    dispatch = specification.get("dispatch_split")
+    combine = specification.get("combine_split")
+    return default if dispatch is None else dispatch, default if combine is None else combine
+
+
 @dataclass(frozen=True)
 class MegaMoeSpec:
     """Shape, capacity, topology, and Device core limits bound on first use."""
@@ -220,6 +230,7 @@ def bind_mega_moe_spec(
 
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
+    dispatch_split, combine_split = _resolve_communication_splits(specification, transport_engine)
     initial_capacity_factor = specification["initial_capacity_factor"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     receive_capacity = _resolve_receive_capacity(
@@ -244,8 +255,8 @@ def bind_mega_moe_spec(
         dispatch_mode=dispatch_mode,
         expert_weight_layout=specification.get("expert_weight_layout", "EIO"),
         capacity_growth_factor=specification.get("capacity_growth_factor", _DEFAULT_CAPACITY_FACTOR),
-        dispatch_split=specification.get("dispatch_split", _COMMUNICATION_SPLIT),
-        combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
+        dispatch_split=dispatch_split,
+        combine_split=combine_split,
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         auto_tokens=specification.get("auto_tokens", False),
         batch_experts=specification.get("batch_experts", False),
