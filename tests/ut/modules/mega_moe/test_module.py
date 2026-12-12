@@ -1036,6 +1036,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 return_value=bound_spec,
             ),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(
                 bf16_resources, "build_mega_moe_plan", return_value=object()
             ) as mock_build_plan,
@@ -1093,6 +1094,31 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_lazy_bind_rejects_unrequested_roce_root(self) -> None:
+        """An explicit MTE or default layer cannot inherit a RoCE Root acquired after construction."""
+        tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
+        for requested in ("mte", None):
+            spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, None, 0, 24,
+                               architecture=2201, transport_engine=requested)
+            manager = Mock(root_group=None, workspaces=[])
+            with (
+                self.subTest(requested=requested),
+                patch.object(common_resources, "bind_mega_moe_spec", return_value=spec),
+                patch.object(common_resources, "_get_heap_manager", return_value=manager),
+                patch.object(common_resources.shmem, "debug_state",
+                             return_value={"config": {"data_engine": "mte_roce"}}),
+                patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
+                self.assertRaisesRegex(RuntimeError, "Set mte_roce"),
+            ):
+                bf16_resources.BF16Resources(
+                    {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+                )
+            build_plan.assert_not_called()
+            manager.rollback_reservations.assert_called_once()
+            manager.detach_runtime.assert_called_once_with()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_execution_resource_construction_failure_rolls_back_manager_state(self) -> None:
         """Feature: construction failure rolls back manager state.
         Description: Fail plan creation after attaching the sole Runtime reference.
@@ -1113,6 +1139,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 return_value=bound_spec,
             ),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(
                 bf16_resources, "build_mega_moe_plan",
                 side_effect=RuntimeError("plan failed"),
@@ -1160,6 +1187,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             patch.object(common_resources, "bind_mega_moe_spec", return_value=bound_spec),
             patch.object(common_resources, "_workspace_layout", return_value=object()),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(bf16_resources, "build_mega_moe_plan", side_effect=RuntimeError("plan failed")),
             self.assertRaisesRegex(RuntimeError, "plan failed"),
         ):
