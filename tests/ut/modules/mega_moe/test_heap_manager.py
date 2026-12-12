@@ -518,6 +518,31 @@ class TestMegaMoeHeapManager(unittest.TestCase):
             manager.ensure_token_capacity(self._bind_roce_workspace(manager, 0), 128, 0)
             restart.assert_not_called()
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_roce_receive_growth_absorbs_jitter_but_honors_limits(self) -> None:
+        """Bound mixed receive slack, retain exact growth and retry at minimum capacity for fixed heaps."""
+        for mode in ("push", "pull"):
+            for factor, limit in ((1.25, None), (1.0, None), (1.25, 1030)):
+                with (self.subTest(mode=mode, factor=factor, limit=limit),
+                      patch.dict(heap_manager_module.os.environ, {}, clear=True),
+                      patch.object(shmem, "_restart", side_effect=self._cpu_restart)):
+                    if limit:
+                        heap_manager_module.os.environ["HYPER_MULTICORE_SHMEM_HEAP_SIZE"] = str(limit * 1024**2)
+                    manager = self._lazy_roce_root(mode)
+                    workspace = self._bind_roce_workspace(manager, 0, factor)
+                    spec = manager.ensure_token_capacity(workspace, 4096, 33014)
+                    self.assertEqual(spec.local_num_tokens, 4096)
+                    if limit or factor == 1.0:
+                        self.assertEqual(spec.receive_capacity, 33024)
+                        continue
+                    self.assertLessEqual(spec.receive_capacity, 33024 + 256)
+                    for rows in (33038, 32901, 33149):
+                        self.assertIs(manager.ensure_token_capacity(workspace, 4096, rows), spec)
+                    self.assertEqual(manager.epoch, 1)
+                    hot = manager.ensure_token_capacity(workspace, 8192, 8192 * 8 * 8)
+                    self.assertEqual(hot.receive_capacity, 8192 * 8 * 8)
+
     def test_restart_binds_materialized_workspaces_and_preserves_lazy_entries(self) -> None:
         """Bind ordered result slices for shared and private workspaces around one lazy entry."""
         specifications = ({"name": "push"}, {"name": "lazy"}, {"name": "pull"})

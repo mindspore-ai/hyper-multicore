@@ -131,6 +131,17 @@ def _grow_receive_capacity(spec: MegaMoeSpec, current: int, required: int) -> in
     return min(upper, _align_capacity(requested))
 
 
+def _grow_automatic_receive_capacity(spec: MegaMoeSpec, current: int, required: int, tokens: int) -> int:
+    """Absorb small route fluctuations after large source jumps in registered receive buffers."""
+    factor = spec.capacity_growth_factor or _DEFAULT_CAPACITY_FACTOR
+    geometric = math.ceil(min(2**31 - 1, current * factor))
+    if spec.transport_engine == "roce" and tokens > spec.local_num_tokens and required > geometric:
+        # A large first batch can exhaust all geometric slack. Bound the extra space in both buffers.
+        upper = min(tokens * spec.top_k * spec.ep_size, 2**31 - _COMMUNICATION_SPLIT)
+        geometric = math.ceil(min(upper, required * factor, required + 2 * _COMMUNICATION_SPLIT))
+    return _align_capacity(max(required, geometric))
+
+
 def _grow_source_capacity(current: int, required: int, factor: float, hidden_size: int, top_k: int) -> int:
     """Size the source token reservation within the descriptor's INT32 range."""
     limit = ((2**31 - 1) // max(hidden_size, top_k) // _COMMUNICATION_SPLIT) * _COMMUNICATION_SPLIT

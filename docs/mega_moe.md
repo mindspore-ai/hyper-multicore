@@ -325,7 +325,10 @@ d_a = BF16(FP32(d_fc2_input) * p)
 通信模式、容量倍数和切分大小通过[公开实验性调优配置](#公开实验性调优配置)设置；省略 `tuning_options`
 或传入默认的 `MegaMoeTuningOptions()` 使用相同的有效配置。
 
-即使 token 数固定，热点也可能触发 push 接收区扩容。扩容可能集体重启同一 SHMEM root 的 runtime，
+即使 token 数固定，热点也可能触发 Push 或 RDMA Pull 的对称接收区扩容。需要 RDMA 时，若 source
+扩容且接收需求超过按原容量倍增的行数，执行器会在对齐后额外预留最多 256 行，应对小幅路由波动。
+余量受增长倍数和路由总行数限制。固定堆空间不足时会尝试仅保留本次所需的对齐容量。
+扩容可能集体重启同一 SHMEM root 的 runtime，
 再恢复受管 workspace；外部专家参数不移动。
 `HYPER_MULTICORE_SHMEM_HEAP_SIZE` 为每 rank 的 SHMEM 堆大小上限（字节数，须为 2 MiB 的整数倍）。
 设置后 MegaMoE 按该大小建立固定堆。路由和新增资源仍可在堆内调整布局。若本次布局的最小容量超过上限，
@@ -385,7 +388,7 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | --- | --- | --- |
 | `dispatch_mode` | `"push"` | `"push"` 用 PUT 分发，`"pull"` 用 GET 分发；两者的 combine 均使用 PUT。 |
 | `initial_capacity_factor` | `None`，Push 为 `1.25`，Pull 为 `1.0` | Push 的初始接收行数相对预留 source 路由行数的倍率，或 Pull 的初始 source token 预留倍率。 |
-| `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及 Push 对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
+| `capacity_growth_factor` | `None`，实际为 `1.25` | 两种模式的 source token 及对称接收区的扩容倍率。`1.0` 按当次需求对齐扩容。 |
 | `dispatch_split` | `None`，EP 组需要 RDMA 时为 `4096`，其他情况下为 `128` | 正反向 dispatch 的通信分片行数，显式值须为 `128` 的正整数倍。 |
 | `combine_split` | `None`，EP 组需要 RDMA 时为 `4096`，其他情况下为 `128` | 正反向 combine 的通信分片行数，显式值须为 `128` 的正整数倍。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |

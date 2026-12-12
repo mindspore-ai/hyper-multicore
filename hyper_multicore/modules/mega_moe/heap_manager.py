@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import threading
 import time
@@ -34,6 +33,7 @@ from .spec import (
     _DEFAULT_CAPACITY_FACTOR,
     MegaMoeSpec,
     _align_capacity,
+    _grow_automatic_receive_capacity,
     _grow_receive_capacity,
     _grow_source_capacity,
     _resolve_receive_capacity,
@@ -493,7 +493,7 @@ class _HeapManager:
             token_capacity = _grow_source_capacity(token_capacity, tokens, factor, spec.hidden_size, spec.top_k)
         receive_capacity = entry.layout.receive_capacity
         if grow_receive:
-            receive_capacity = _align_capacity(max(preferred, math.ceil(min(2**31 - 1, receive_capacity * factor))))
+            receive_capacity = _grow_automatic_receive_capacity(spec, receive_capacity, preferred, token_capacity)
         minimum_tokens = _align_capacity(tokens) if grow_source else spec.local_num_tokens
         minimum_received = (max(entry.layout.receive_capacity, _align_capacity(received))
                             if grow_receive else entry.layout.receive_capacity)
