@@ -65,8 +65,11 @@ struct InvocationProtocol {
       auto *credits = Credits(worker, peers);
       auto *sent = credits + (peers + peer) * stride + task.trigger_event;
       dcci_cachelines(reinterpret_cast<GM_ADDR>(sent), sizeof(int32_t));
-      ++*sent;
+      const uint32_t completed = static_cast<uint32_t>(++*sent);
       dcci_cachelines(reinterpret_cast<GM_ADDR>(sent), sizeof(int32_t));
+      // A zero threshold publishes immediately. Combine counts even empty fragments
+      // but publishes only after this peer's final payload and optional probability.
+      if (completed < task.extra_value_0) return true;
       AscendC::PipeBarrier<PIPE_ALL>();
       auto *received = credits + plane::my_pe() * stride + task.trigger_event;
       plane::put_complete<int32_t>(

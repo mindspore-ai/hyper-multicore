@@ -99,6 +99,10 @@ def test_arch22_roce_routes_keep_a_single_qp_owner_and_mark_remote_credits(mode)
         assert config.ready_event
         assert bool(config.completion_event) == (mode == "pull")
         owners, puts = {}, set()
+        vector_ids = config.vector_task_indices[:config.task_index_num[1]]
+        terminal, = (config.all_tasks[i].dependent_event for i in vector_ids
+                     if config.all_tasks[i].task_type == TaskType.TASK_TERMINATE)
+        fragments = [0] * spec.ep_size
         for worker, queue in enumerate(config.worker_queues[spec.num_cube_cores:]):
             for tid in config.vector_task_indices[queue.begin:queue.end]:
                 task = config.all_tasks[tid]
@@ -109,6 +113,13 @@ def test_arch22_roce_routes_keep_a_single_qp_owner_and_mark_remote_credits(mode)
                     assert owners.setdefault(peer, worker) == worker
                 if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
                     puts.add(task.trigger_event)
+                    if task.trigger_event == terminal:
+                        fragments[peer] += 1
+                        assert task.extra_value_0 == task.task_split_num // spec.ep_size
+                    else:
+                        assert mode == "push" and task.extra_value_0 == 0
+        assert len(set(fragments)) == 1 and fragments[0] > 1
+        assert config.all_event_num_triggers[terminal] >= sum(fragments)
         assert len(owners) == spec.ep_size - 1
         assert puts
         assert puts == {event for event, record in enumerate(config.all_events)

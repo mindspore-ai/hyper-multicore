@@ -165,13 +165,16 @@ def _uses_explicit_queues(spec: MegaMoeSpec) -> bool:
     return explicit_queues
 
 
-def _set_roce_credits(config: RuntimeConfigC) -> None:
+def _set_roce_credits(config: RuntimeConfigC, topology: TaskSplitValue) -> None:
     """Mark peer PUT completion events for the RoCE credit protocol."""
     config.protocol_version |= MOE_ROCE_PROTOCOL
     for task_id in config.vector_task_indices[:config.task_index_num[1]]:
         task = config.all_tasks[task_id]
         if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
             config.all_events[task.trigger_event].event_type = EventType.EVENT_ROCE_CREDIT
+            # All Combine fragments share the terminal event. Dispatch still releases each expert separately.
+            if task.trigger_event == topology.all_event_num:
+                task.extra_value_0 = task.task_split_num // topology.ep
 
 
 def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int, int]:
@@ -261,8 +264,8 @@ def _build_runtime_artifacts(
             # Preserve the builder's math dependencies while assigning one AIV to each peer's QP.
             queue_spec = replace(spec, schedule_policy="builder_order")
             if spec.ep_size > 1:
-                _set_roce_credits(forward_data)
-                _set_roce_credits(backward_data)
+                _set_roce_credits(forward_data, task_values)
+                _set_roce_credits(backward_data, task_values)
         forward_data = configure_expert_queues(forward_data, forward_graph, queue_spec, forward=True)
         backward_data = configure_expert_queues(backward_data, backward_graph, queue_spec, forward=False)
     else:
