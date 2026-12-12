@@ -38,6 +38,8 @@ def validate_schedule_options(options):
         raise ValueError('MegaMoE queue ready lookahead must be 0, 1 or 8')
     if not isinstance(options.prioritize_routed, bool):
         raise TypeError('prioritize_routed must be a boolean')
+    if options.input_replay_quant not in ('deferred', 'first_expert'):
+        raise ValueError('input_replay_quant must be deferred or first_expert')
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):

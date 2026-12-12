@@ -102,6 +102,10 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 前向优先调度终点为 `down` 时，列量化和其他共享阶段一起进入候选队列，否则留在 AIV0 队尾。
 NT、NN、TN 矩阵乘使用 Dense BMM
 任务，描述表保存 CANN tiling key 和原始记录，按实际本地 token 数缓存。
+Eager Dense tiling 首次通过 TBE 注册当前 OPP 的 tiling 库，后续新 shape 复用进程内的 CANN 注册入口，
+继续按实际矩阵形状生成描述符。图编译上下文和 tuning bank 沿用 TBE 入口。
+共享专家从首个缓存 miss 开始复用同一个 CANN 编译平台上下文，贯穿当次各阶段的 tiling 生成。
+进程内的 Dense tiling LRU 保存最多 1024 份描述符。
 每个共享矩阵乘在每条 Cube 队列上各放一个任务。普通 BMM 由 Blaze 按逻辑 Cube 数划分
 M/N 输出块。Stream-K 保留 CANN 决定的 K 分片与归并顺序，把原生工作映射到 MegaMoE 的
 Cube 和偶数 AIV。所有 Cube 任务发布完成事件后，偶数 AIV 使用 FP32 scratch 做归并。
@@ -424,6 +428,12 @@ dW1 等本专家的输入列量化和 SwiGLU 梯度列量化，dW2 等本专家�
 开启 `prioritize_routed` 时，每个专家的 Combine 同时等待 dX 和读取对应源区域的全部恢复 GET 完成，输入恢复量化继续使用接收端的本地副本。
 此时输入恢复量化使用 AIV0 候选区，让就绪的路由 dY 量化与 SwiGLU 梯度量化先推进。
 输入恢复量化使用独立于共享候选的 FIFO 顺序。恢复量化与共享候选同时就绪时，优先运行恢复量化。
+整专家的 `input_replay_quant="first_expert"` 将首个本地专家的两份输入列量化从数学 Vector 候选区移入主队列，
+位置紧随该专家在本 worker 的最后一个 SwiGLU 梯度量化任务。主队列扫描覆盖全部主任务，防止尚未就绪的输入恢复挡住梯度生产者。
+该策略也允许已就绪的共享 SwiGLU 梯度量化优先于 AIV0 候选区里的其余输入恢复量化，以提前释放共享 dX。
+BF16 反向 Push 将其余专家的输入列量化放入配对 AIV1 的候选区。dY Dispatch 和 X replay Dispatch 使用已满足的入口事件，
+因此在 FIFO 中先于量化候选执行。Combine 就绪时继续优先执行，等待 dX 时允许消费已收到的 X。若通信 worker 的 Dispatch 有额外依赖，
+该 worker 对应的量化任务留在 AIV0。输入列量化仍沿用恢复 Dispatch 的信用，任务描述符、事件计数和传输 owner 保持原有配置。
 
 索引 Dispatch 在前向按接收行保存源 token 行号和 FP32 路由概率，每次调用独立持有。反向将 `dY` 的 BF16 数据或行量化结果写入 Pull
 源缓冲区的首段，启用输入重算时将 `X` 写入下一段。低精 scale 在源端按路由槽位压紧后，由远端按片读取。

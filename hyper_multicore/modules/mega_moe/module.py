@@ -268,8 +268,16 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError('Shared activation recomputation requires a fused shared expert')
         ep_size = _resolve_ep_size(ep_group)
         device_route = _device_route_capacity_factor()
+        device_route_token_bound = tuning.device_route_token_bound
+        if device_route_token_bound is not None:
+            if type(device_route_token_bound) is not int or device_route_token_bound <= 0:
+                raise ValueError("device_route_token_bound must be a positive integer")
+            if tuning.dispatch_mode != "push" or tuning.forward_dispatch_dtype != "mxfp8":
+                raise ValueError("device_route_token_bound requires indexed MXFP8 Push")
+            device_route = 1.0
         if tuning.fuse_token_permute and device_route is None:
-            raise ValueError("fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1")
+            raise ValueError("fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1 "
+                             "or device_route_token_bound")
         transport = requested_transport()
         dispatch_dtype = tuning.forward_dispatch_dtype
         if dispatch_dtype not in ("bf16", "mxfp8"):
@@ -290,6 +298,7 @@ class MegaMoeExperts(MulticoreModule):
         specification = {
             'recompute': recompute,
             "device_route_capacity_factor": device_route,
+            "device_route_token_bound": device_route_token_bound,
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
@@ -328,10 +337,16 @@ class MegaMoeExperts(MulticoreModule):
                 and recompute.permute and (compute_split is not None or scheduler.queue_ready_lookahead == 8)
             ),
             "schedule_policy": scheduler.policy or "auto",
+            "input_replay_quant": scheduler.input_replay_quant,
             "batch_experts": bool(scheduler.batch_experts),
             "nominal_schedule": bool(scheduler.nominal_schedule),
             "lowering": scheduler.lowering,
         }
+        if scheduler.input_replay_quant != 'deferred' and (
+            not specification['prioritize_routed'] or compute_split is not None
+        ):
+            raise ValueError('input_replay_quant=first_expert requires whole-expert MXFP8 input replay, '
+                             'routed priority and queue_ready_lookahead=8')
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
         compatibility_key = tuple(

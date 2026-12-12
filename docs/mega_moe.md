@@ -225,6 +225,11 @@ scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元
 Cube 单独执行。前向或反向选中 Stream-K 时，Cube 计算 partial，AIV0 等全部 partial 就绪后
 按原生顺序归并 FP32 分片，再转换为输出 dtype。同一个共享阶段的计算和归并使用同一调度配置。
 运行环境需要提供 `tbe.common.utils.op_tiling` 和与 worker 兼容的 tiling。
+训练包可通过 `HYPER_MULTICORE_MXFP8_TYPED_TILING=1` 启用可选的 CANN C++ tiler。
+使用目标 CANN SDK 执行 `bash scripts/build_qbmm_tiling.sh`，将生成的库放在
+`hyper_multicore/tasks/`。该路径按实际 M/N/K 取同一算子的描述符，继续使用现有描述符校验。
+库不可用、CANN 图或调优上下文启用、当前描述符无法生成或校验失败时，沿用 CANN 编译路径。
+
 推理校验前向各阶段，带梯度的调用在路由前一并校验反向。若 tiling 失败，出错 rank 的异常
 包含共享专家阶段、布局和矩阵形状。多卡运行时，EP 组各 rank 都会收到失败类别和出错 rank。
 共享专家反向量化沿用 PanGu Native 的 CANN `SwigluBackwardGroupQuantWithDualAxis`
@@ -413,16 +418,22 @@ export HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1
 各 EP rank 须使用相同的设置，并在同一次调用中提供相同数量的输入 token。
 接收空间按每 rank 的平均路由行数 `输入 token 数 × top_k` 向上对齐到 128 行分配，
 最少 128 行。每个 rank 的实际接收量均须放入该空间，并受原生 INT32 元素偏移范围约束。
-固定路由也需要满足这些条件。
+等长模式下，固定路由也需要满足这些条件。
+
+MXFP8 索引 Push 可设置 `MegaMoeTuningOptions(device_route_token_bound=...)` 启用变长设备路由。
+各 EP rank 配置同一个最大输入行数。接收空间按 `token bound × top_k` 向上对齐到 128 行预留，
+每个目标 rank 的实际接收行数必须在这一空间内。设备使用现有 AllGather 的头部校验各源的实际行数和计数，
+实际行数继续用于索引、量化、传输和恢复输出。例如 16K、CP4、Top-K 8 的均衡固定路由可配置 4096，
+每个目标 rank 预留 32768 路由行。
 
 该选项适用于 BF16 Pull、MXFP8 Pull 和 MXFP8 低精索引 Push。HotReplica 不支持设备路由。
-输入长度不一致、计数非法或接收量超出可用空间时，设备执行会报错并终止作业。
+不满足相应模式的行数约束、计数非法或接收量超出可用空间时，设备执行会报错并终止作业。
 元数据超过设备可用空间时，调用会报错。
 启用 MXFP8 共享专家时，有界 metadata 算子检查各 rank 的参与状态及权重和 tiling 错误标记，
 正常路径不回读路由头。任一 rank 的准备失败会使本次设备执行报错并终止作业。
 专家计数和偏移留在设备上，接收空间沿用上述固定上界。
 
-默认值为 `0`，按实际接收量分配，支持各 EP rank 输入长度不同的场景。
+环境开关为 `0` 且未配置 token 上限时，按实际接收量分配，也支持各 EP rank 输入长度不同的场景。
 
 ### 资源共享与关闭
 
@@ -518,13 +529,13 @@ experts = MegaMoeExperts(
 ### 正反向 Permute 与索引 Dispatch
 
 两个融合开关默认关闭，可在 `ascend950` 的 MXFP8 UDMA 路径上独立开启。两者都要求 FC2 前加权，并使用 Pull 或 `forward_dispatch_dtype="mxfp8"` 的索引 Push。
-`fuse_token_permute=True` 还要求启动前设置 `HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1`。缺少所需配置时构造会报错。
+`fuse_token_permute=True` 还要求启用[设备路由](#设备路由)。缺少所需配置时构造会报错。
 若实际后端或 SHMEM 引擎不支持已开启的融合，资源绑定会报错。整专家和 `token_wave` 均可组合两个开关。
 Token Wave 沿用原通信分片。Pull 在接收端发布 Tile 就绪，索引 Push 的 MetaData 生成目标专家的行起点和 Tile 起点。
 索引记录随路由容量分配。MetaData 将逻辑分组分配给已有 AIV，较大的路由表在核内分轮排序。
 Dispatch 沿用配置的通信分片。索引 Dispatch 在 task 内按每批最多 128 条路由搬运，以满足 UDMA gather 的入口上限。
 整专家在 task 的所有批次完成后触发完成事件。Token Wave 在每批数据写入完成后通知对应的 Tile。实际 token 数可以小于对齐的计算计划，
-冷启动和扩容调用同样使用索引 Dispatch。设备路由要求 EP 组内同长，实际接收量须落在预留容量内。
+冷启动和扩容调用同样使用索引 Dispatch。设备路由的实际接收量须落在预留容量内。
 元数据暂存须适配设备 UB，原生元素偏移须处于 INT32 范围。
 
 Pull 需要反向且本轮前向使用索引 Dispatch 时，前向为每条接收行保存源端 token 行号（`int32`）和路由概率（FP32）。
@@ -657,10 +668,17 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
 | `prioritize_shared` | `None`（默认），或从 `"forward"` / `"backward"` 到阶段名的映射 | 使用默认值或空映射。 | 启用 MXFP8 共享专家时，可按[共享专家阶段](#共享专家调度)配置各方向的优先调度终点。 |
 | `prioritize_routed` | `True`（默认）、`False` | 使用 `True`。 | [反向路由优化](#反向路由调度)用于 MXFP8 Pull 或低精索引 Push 的输入重算。整专家使用窗口 `8`，Token Wave 使用设备就绪窗口。配置 `False` 可关闭。 |
+| `input_replay_quant` | `"deferred"`（默认）、`"first_expert"` | 使用默认值。 | `"first_expert"` 将首个本地专家的输入列量化插入其 SwiGLU 梯度量化之后，为 dW1 提前供数。要求整专家 MXFP8 输入重算、`prioritize_routed=True` 和窗口 `8`；Token Wave 不支持。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
+`input_replay_quant="first_expert"` 在数学 Vector 的主队列插入两个首专家列量化任务，并将该主队列的扫描范围扩大到完整队列，
+避免等待输入恢复的任务挡住后续梯度生产者。反向使用 BF16 Push 时，其余专家的输入列量化可以在对应通信 worker 完成
+`dY Dispatch` 和 `X replay Dispatch` 后插入 Combine 的空档。队首已就绪的通信任务始终优先，传输 owner 和 FIFO 顺序保持原配置。
+该选项为每实例显式调优参数，不按池子自动选择；EP64 的性能收益需按实际输入与部署环境复核。
+
 窗口按单个 worker 队列中的任务槽计数，参与执行的 AIV 核数由设备规格和任务放置决定。
 A2、A3 的 Compact Vector 窗口内部默认值为 `256`，通过 `None` 选择。
+Compact 使用持久 lane 遍历运行时有效分片，nominal_schedule 调整参与分片的 lane 数，所有有效行仍会处理。
 
 三项任务粒度优化的作用如下：
 

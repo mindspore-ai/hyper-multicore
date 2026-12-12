@@ -23,19 +23,24 @@ struct BoundedRouteValidation {
     int64_t capacity;
     int32_t tokens;
     int32_t topk;
+    int32_t source_token_bound = 0;
+    int32_t source_tokens = 0;
 
-    __aicore__ inline void Source(LocalTensor<int32_t> counts, int64_t base) const {
+    __aicore__ inline void Source(LocalTensor<int32_t> counts, int64_t base) {
         // Bits 0–4 describe routed participation, 12–13 shared weight gradients, 14 indexed source rows, and 15 MXFP8 source data.
         constexpr int32_t routeMask = 0x1f | (3 << 12) | (3 << 14);
         const int32_t mask = counts.GetValue(2);
+        source_tokens = counts.GetValue(base + 1);
+        const bool valid_tokens = source_token_bound == 0 ? source_tokens == tokens :
+            static_cast<uint32_t>(source_tokens) <= static_cast<uint32_t>(source_token_bound);
         if ((mask & ~routeMask) != 0 || counts.GetValue(base) != 0 ||
-            counts.GetValue(base + 1) != tokens || counts.GetValue(base + 2) != mask) AscendC::Trap();
+            !valid_tokens || counts.GetValue(base + 2) != mask) AscendC::Trap();
     }
     __aicore__ inline void Count(int32_t n) const {
-        if (static_cast<uint32_t>(n) > static_cast<uint32_t>(tokens)) AscendC::Trap();
+        if (static_cast<uint32_t>(n) > static_cast<uint32_t>(source_tokens)) AscendC::Trap();
     }
     __aicore__ inline void SourceTotal(int64_t total) const {
-        if (total != static_cast<int64_t>(tokens) * topk) AscendC::Trap();
+        if (total != static_cast<int64_t>(source_tokens) * topk) AscendC::Trap();
     }
     __aicore__ inline void DestinationTotal(int64_t total) const {
         if (total > capacity) AscendC::Trap();

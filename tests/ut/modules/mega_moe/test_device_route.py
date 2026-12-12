@@ -135,8 +135,8 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
 
     scratch = torch.zeros(256, dtype=torch.uint8) if wave else None
 
-    def indexed(*operands, scratch_bytes, pull, wave_compute_rows):
-        assert pull and wave_compute_rows == 0
+    def indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+        assert pull and wave_compute_rows == source_token_bound == 0
         assert scratch_bytes == (256 if wave else 0)
         if ep == 1:
             workspace.wait_for_reuse.assert_called_once_with(stream=workspace.route_preparation_stream)
@@ -168,6 +168,49 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     assert any(tensor is submitted_indices[0] for tensor in recorded_tensors) == (initial_tokens < plan_tokens)
     assert int(workspace.dispatch_indices[expected_sort_words]) == 5
     assert int(workspace.dispatch_indices[expected_end - 1]) == 5
+
+
+@pytest.mark.parametrize("tokens", [4045, 4096])
+def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkeypatch):
+    """Hold the EP workspace constant without padding the mapping or adding a synchronization."""
+    bound, topk = 4096, 8
+    spec = replace(specification(), dispatch_mode="push", ep_size=32, num_experts=256, top_k=topk,
+                   fuse_token_permute=True, forward_dispatch_dtype="mxfp8", device_route_capacity_factor=1.0,
+                   device_route_token_bound=bound)
+    hidden = torch.empty((tokens, spec.hidden_size), dtype=torch.bfloat16)
+    flat_ids = torch.arange(tokens * topk, dtype=torch.int32) % spec.num_experts
+    ids = flat_ids.view(tokens, topk)
+    counts = torch.zeros(spec.num_experts, dtype=torch.int32)
+    payload = object()
+    workspace = SimpleNamespace(routed_slots=bound * topk, expert_capacity=bound * topk, dispatch_indices=None)
+    caller = Mock()
+    gather = Mock(return_value=(payload, Mock()))
+    prepare_workspace = Mock()
+
+    def bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+        assert operands[0] is payload
+        assert operands[4:7] == (bound * topk, tokens, topk)
+        assert operands[7].numel() == operands[9].numel() == tokens * topk
+        assert not pull and not scratch_bytes and not wave_compute_rows and source_token_bound == bound
+        return [counts] * 14
+
+    monkeypatch.setattr(route.torch.npu, "current_stream", lambda _: caller)
+    monkeypatch.setattr(route.torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(route, "_dynamic_route_payload", lambda *_, **__: (counts, payload, False))
+    monkeypatch.setattr(route, "_start_dynamic_gather", gather)
+    monkeypatch.setattr(route.multicore_ops, "bounded_indexed_route", bind)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    monkeypatch.setattr("hyper_multicore._device.device_ub_bytes", lambda _: 256 * 1024)
+    meta = _prepare_bounded_route(
+        hidden, ids, flat_ids, spec, None, workspace, 15, prepare_workspace,
+        probabilities=torch.ones_like(ids, dtype=torch.float32),
+    )
+    assert meta.metadata.local_num_tokens == tokens
+    assert meta.metadata.plan_tokens == bound and meta.metadata.expert_capacity == bound * topk
+    assert meta.dispatch_records.numel() == 2 * tokens * topk
+    prepare_workspace.assert_called_once_with(bound, bound * topk)
+    gather.assert_called_once_with(payload, spec)
+    caller.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize('fail,growth,feature', [

@@ -1,0 +1,98 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+"""Optional eager MXFP8 tiling through the installed CANN C++ operator registry."""
+
+import ctypes as c
+from functools import lru_cache
+import logging
+import os
+from pathlib import Path
+from threading import Lock
+from weakref import finalize
+
+_LOG = logging.getLogger(__name__)
+_LOCK = Lock()
+
+
+class _Request(c.Structure):
+    _fields_ = [("m", c.c_int64), ("n", c.c_int64), ("k", c.c_int64),
+                ("transpose_a", c.c_int32), ("transpose_b", c.c_int32), ("output_bytes", c.c_int32)]
+
+
+class _Record(c.Structure):
+    _fields_ = [("key", c.c_uint64), ("block_dim", c.c_uint32), ("size", c.c_uint32),
+                ("workspace_count", c.c_uint32), ("workspaces", c.c_uint64 * 8), ("data", c.c_uint8 * 512)]
+
+    def descriptor(self):
+        return dict(tiling_key=self.key, tiling_data=bytes(self.data[:self.size]), block_dim=self.block_dim,
+                    workspaces=list(self.workspaces[:self.workspace_count]))
+
+
+@lru_cache(maxsize=1)
+def _library():
+    lib = c.CDLL(str(Path(__file__).with_name("libhyper_multicore_qbmm_tiling.so")))
+    lib.hmc_qbmm_tiler_create.argtypes = (c.c_char_p, c.c_int32, c.c_char_p, c.POINTER(c.c_int))
+    lib.hmc_qbmm_tiler_create.restype = c.c_void_p
+    lib.hmc_qbmm_tiler_run.argtypes = (c.c_void_p, c.POINTER(_Request), c.c_int32, c.c_int32, c.POINTER(_Record))
+    lib.hmc_qbmm_tiler_run.restype = c.c_int
+    lib.hmc_qbmm_tiler_destroy.argtypes = (c.c_void_p,)
+    lib.hmc_qbmm_tiler_destroy.restype = None
+    return lib
+
+
+class _Tiler:
+    def __init__(self, soc, cubes, opp_path):
+        self.lib = _library()
+        host = Path(opp_path) / "built-in/op_impl/ai_core/tbe/op_host/lib/linux/aarch64/libophost_nn.so"
+        status = c.c_int()
+        self.handle = self.lib.hmc_qbmm_tiler_create(soc.encode(), cubes, os.fsencode(host), c.byref(status))
+        if not self.handle:
+            raise RuntimeError(f"CANN typed tiler initialization returned {status.value}")
+        self._release = finalize(self, self.lib.hmc_qbmm_tiler_destroy, self.handle)
+
+    def tile(self, request, deterministic, level):
+        record = _Record()
+        status = self.lib.hmc_qbmm_tiler_run(self.handle, c.byref(request), deterministic, level, c.byref(record))
+        if status:
+            raise RuntimeError(f"CANN typed tiler returned {status}")
+        return record.descriptor()
+
+
+@lru_cache(maxsize=32)
+def _tiler(device, cubes, opp_path):
+    import torch
+
+    try:
+        return _Tiler(torch.npu.get_device_name(device), cubes, opp_path)
+    except (OSError, AttributeError, RuntimeError) as error:
+        _LOG.warning("CANN typed MXFP8 tiling unavailable on %s. Using compile tiling: %s", device, error)
+        return None
+
+
+@lru_cache(maxsize=32)
+def _announce(device, fallback):
+    if fallback:
+        _LOG.warning("CANN typed MXFP8 descriptor failed on %s. Using compile tiling for the affected shape.", device)
+    else:
+        _LOG.info("Shared expert MXFP8 tiling uses the CANN typed provider on %s", device)
+
+
+def tile(device, cubes, layout, m, n, k, output_bytes, options):
+    """Return CANN's descriptor for the live shape or request the compile fallback."""
+    deterministic = str(options["deterministic"]).lower()
+    if deterministic not in ("0", "1", "false", "true"):
+        return None
+    request = _Request(m, n, k, layout[0] == "T", layout[1] == "T", output_bytes)
+    with _LOCK:
+        provider = _tiler(device, cubes, os.environ.get("ASCEND_OPP_PATH", ""))
+        if provider is None:
+            return None
+        try:
+            return provider.tile(request, deterministic in ("1", "true"), options["deterministic_level"])
+        except RuntimeError:
+            _announce(device, fallback=True)
+            return None
+
+
+def announce_result(device, valid):
+    """Log the selected provider after checking the returned descriptor."""
+    _announce(device, fallback=not valid)
