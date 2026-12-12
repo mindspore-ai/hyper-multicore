@@ -5,28 +5,21 @@
  #define shmem_ptr aclshmem_ptr
  
 +/* HyperMulticore private SDK query for the active Root's local MTE reachability. */
-+ACLSHMEM_HOST_API int32_t hpshmem_all_peers_mte_reachable(void);
++ACLSHMEM_HOST_API int32_t hpshmem_peer_mte_reachable(int32_t pe);
 +
  /**
   * @brief  Automatically generates aclshmem put functions for different data types (e.g., float, int8_t).
   *        The macro parameters: NAME is the function name suffix, TYPE is the operation data type.
 --- a/src/host/data_plane/shmem_host_rma.cpp
 +++ b/src/host/data_plane/shmem_host_rma.cpp
-@@ -56,6 +56,19 @@
+@@ -56,6 +56,12 @@
      return nullptr;
  }
  
-+int32_t hpshmem_all_peers_mte_reachable(void)
++int32_t hpshmem_peer_mte_reachable(int32_t pe)
 +{
-+    if (!g_state.is_aclshmem_initialized) {
-+        return 0;
-+    }
-+    for (int32_t pe = 0; pe < g_state.npes; ++pe) {
-+        if (pe != g_state.mype && (g_state.topo_list[pe] & ACLSHMEM_TRANSPORT_MTE) == 0) {
-+            return 0;
-+        }
-+    }
-+    return 1;
++    return g_state.is_aclshmem_initialized && pe >= 0 && pe < g_state.npes &&
++           (g_state.topo_list[pe] & ACLSHMEM_TRANSPORT_MTE) != 0;
 +}
 +
  // Set Memcpy Interfaces necessary UB Buffer.

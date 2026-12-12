@@ -61,7 +61,7 @@ def requested_transport() -> str | None:
 
 
 def _transport_worker(
-    task: Any, spec: Any, peer_owners: dict[int, int], self_workers: list[int], read_lanes: int,
+    task: Any, spec: Any, peer_owners: dict[int, int], direct_workers: dict[int, list[int]], read_lanes: int,
 ) -> int:
     """Assign one transport task to its owning odd AIV worker."""
     width = task.task_split_num // spec.ep_size
@@ -70,8 +70,9 @@ def _transport_worker(
         raise ValueError("Invalid MoE transport partition")
     peer, local_slot = divmod(task.task_index, width)
     expert, tile = divmod(local_slot, tiles)
-    if peer == spec.rank_id:
-        return self_workers[(expert + tile) % len(self_workers)]
+    if peer in direct_workers:
+        workers = direct_workers[peer]
+        return workers[(expert + tile) % len(workers)]
     if read_lanes > 1 and spec.transport_engine == "mte" and task.task_type == TaskType.TASK_SHMEM_GET_MEM:
         stripe = (expert + tile) % read_lanes
         position = (peer - spec.rank_id) % spec.ep_size + stripe * spec.ep_size
@@ -82,16 +83,20 @@ def _transport_worker(
 def transport_queues(cfg: Any, spec: Any, task_ids: Any) -> list[list[int]]:
     """Preserve RATR order on each QP0 owner and distribute independent copies.
 
-    This is a MoE planning policy, not a SHMEM hardware requirement. Different
-    peers remain independent; all posts and quiet calls for one UDMA peer share
-    one odd AIV owner. MTE Pull can parallelize disjoint reads of a remote source.
+    Each UDMA or RoCE peer keeps one odd AIV owner for posts and quiet.
+    In mixed groups, directly mapped peers can stripe disjoint copies across
+    the remaining AIVs. MTE Pull can also parallelize independent reads.
     """
     lanes = spec.num_cube_cores
     vectors = [[] for _ in range(2 * lanes)]
+    direct = (spec.rank_id,)
+    if spec.transport_engine == "roce" and lanes >= spec.ep_size:
+        direct += spec.mte_peers
     peer_owners = {peer: 2 * (((peer - spec.rank_id) % spec.ep_size) % lanes) + 1
-                   for peer in range(spec.ep_size) if peer != spec.rank_id}
+                   for peer in range(spec.ep_size) if peer not in direct}
     idle = [worker for worker in range(1, 2 * lanes, 2) if worker not in peer_owners.values()]
-    self_workers = idle or list(range(1, 2 * lanes, 2))
+    available = idle or list(range(1, 2 * lanes, 2))
+    direct_workers = {peer: available[i::len(direct)] for i, peer in enumerate(direct)}
     read_lanes = max(1, lanes // spec.ep_size)
     for tid in task_ids:
         task = cfg.all_tasks[tid]
@@ -100,7 +105,7 @@ def transport_queues(cfg: Any, spec: Any, task_ids: Any) -> list[list[int]]:
             continue
         if task.task_type not in TRANSPORT_TASKS:
             raise ValueError("Transport queue contains a math task")
-        worker = _transport_worker(task, spec, peer_owners, self_workers, read_lanes)
+        worker = _transport_worker(task, spec, peer_owners, direct_workers, read_lanes)
         # The RoCE worker selects MTE or RoCE for the peer at execution time.
         set_transfer_engine(task, "mte" if spec.transport_engine == "roce" else spec.transport_engine)
         # Preserve the previously effective runtime wait, without borrowing the engine bit.
@@ -121,7 +126,7 @@ def validate_transport_owners(cfg: Any, spec: Any, vectors: list[list[int]]) -> 
             if task.task_type == TaskType.TASK_SHMEM_GET_MEM and spec.transport_engine == "mte":
                 continue
             peer = task.task_index // (task.task_split_num // spec.ep_size)
-            if peer == spec.rank_id:
+            if peer == spec.rank_id or (spec.transport_engine == "roce" and peer in spec.mte_peers):
                 continue
             if owners.setdefault(peer, worker) != worker:
                 raise ValueError(f"Multiple AIV owners of peer {peer}/QP0")

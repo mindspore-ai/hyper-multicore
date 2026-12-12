@@ -80,6 +80,7 @@ class MegaMoeSpec:
     schedule_policy: str = "auto"
     lowering: str = "auto"
     compact_pull: bool = False
+    mte_peers: tuple[int, ...] = ()
 
     @property
     def dynamic_tokens(self) -> bool:

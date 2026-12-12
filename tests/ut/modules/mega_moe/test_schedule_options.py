@@ -128,6 +128,30 @@ def test_arch22_roce_routes_keep_a_single_qp_owner_and_mark_remote_credits(mode)
 
 
 @pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("lanes", [4, 24])
+def test_mixed_roce_queues_stripe_only_direct_peers(mode, lanes):
+    """Only the rank-local, non-contiguous set of mapped peers may share transport work."""
+    spec = MegaMoeSpec(4096, 4096, 1408, 48, 8, 1.25, 33280, 8, None, 3, lanes,
+                       dispatch_mode=mode, transport_engine="roce", mte_peers=(0, 2, 6),
+                       dispatch_split=4096, combine_split=4096)
+    _, forward, _, backward = _build_runtime_artifacts(spec)
+    for config in (forward, backward):
+        owners = [set() for _ in range(spec.ep_size)]
+        for worker, queue in enumerate(config.worker_queues[lanes:3 * lanes]):
+            for tid in config.vector_task_indices[queue.begin:queue.end:queue.stride]:
+                task = config.all_tasks[tid]
+                if task.task_type in (TaskType.TASK_SHMEM_GET_MEM, TaskType.TASK_SHMEM_PUT_MEM_SIGNAL):
+                    assert worker % 2 == 1
+                    owners[task.task_index // (task.task_split_num // spec.ep_size)].add(worker)
+        assert all(len(owners[peer]) == 1 for peer in (1, 4, 5, 7))
+        if lanes >= spec.ep_size:
+            assert all(len(owners[peer]) == 5 for peer in (0, 2, 3, 6))
+            assert len(set.union(*owners)) == lanes
+        else:
+            assert all(len(owners[peer]) == 1 for peer in spec.mte_peers)
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
 @pytest.mark.parametrize("activation", [SwiGLUParameters(), SiTUGLUParameters(beta=4)])
 def test_roce_auto_compacts_only_large_activation_queues(mode, activation):
     """Keep dense transport and math ownership, with one activation producer per even AIV and expert."""

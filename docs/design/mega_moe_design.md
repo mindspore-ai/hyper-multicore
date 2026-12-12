@@ -176,7 +176,9 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 设备 runtime 通过协议 hook 处理本地 task、依赖事件及队列执行结束后的通信协议。
 
 `mte_roce` 在分配工作区和建计划前交换各 rank 的 MTE 可达性。全组 peer 均可通过 MTE 互访时沿用
-MTE 计划。组内含 MTE 不可达的 peer 时，各 peer 的通信任务交给独立的 QP 所有者。设备优先用 MTE 直接访问对端，
+MTE 计划。混合组中，每个 RoCE peer 的 QP 由一个奇数 AIV 按队列顺序操作。通信核数达到 EP 大小时，
+本地和有 MTE 映射的 peer 按专家和分片在剩余通信核上并行拷贝。映射来自当前 rank 的 SHMEM 拓扑，
+堆重建时逐 rank 检查已用的 MTE 映射仍然可用。设备优先用 MTE 直接访问对端，
 对无直接映射的 peer 则通过 RDMA 访问注册缓冲区。每个来源将累计完成数写入接收端的独立槽位，
 接收端将这些计数与 MTE 的原子加结果相加。Push 的 Dispatch 按分片通知，保留每个专家的启动条件。
 两种模式的 Combine 都只触发结束事件，因此同一目标的最后一个分片完成后才发布累计数。空分片也计数，

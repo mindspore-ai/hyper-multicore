@@ -214,8 +214,8 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 在装有 RoCE 设备链路的 `ascend910_93` 或 `ascend910b` 上，可在所有 EP rank 启动前设置
 `HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_roce`，并关闭专家放置。建计划前，各 EP rank 汇报 SHMEM
 探测到的 MTE 可达性。全组 peer 均可通过 MTE 互访时，Push 和 Pull 沿用 MTE 调度、对称缓冲区和
-128 行默认通信分片。组内存在 MTE 不可达的 peer 时，启用稠密逐专家通信任务和各 peer 独占的 QP，
-只对 MTE 不可达的 peer 使用 RDMA，并预留相应的对称缓冲区。自动堆在首次路由计数交换后、分配对称张量前，
+128 行默认通信分片。组内存在 MTE 不可达的 peer 时，保留稠密逐专家通信任务，
+按实际映射并行执行 MTE 拷贝，只对其余 peer 使用 RDMA，并预留相应的对称缓冲区。自动堆在首次路由计数交换后、分配对称张量前，
 一并满足 RDMA 缓冲区和实际路由的容量需求。显式指定的通信分片始终生效。
 
 调度可选项见 [MegaMoeSchedulerOptions](#调度选项)。完整构建、回放及免编译部署见

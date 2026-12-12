@@ -1119,6 +1119,28 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_mixed_root_binds_local_peer_mappings_before_planning(self) -> None:
+        """Freeze directly mapped Root ranks in each plan without inferring from rank order."""
+        tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
+        spec = MegaMoeSpec(128, 16, 8, 8, 2, None, 256, 4, None, 1, 24, transport_engine="roce")
+        manager = Mock(root_group=None, roce_fallback=True)
+        manager.workspace_spec.side_effect = lambda _: manager.bind.call_args.args[1]
+        root = {"config": {"data_engine": "mte_roce"}, "mte_peers": [0, 3]}
+        with (
+            patch.object(common_resources, "bind_mega_moe_spec", return_value=spec),
+            patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value=root),
+            patch.object(common_transport, "require_roce_backend"),
+            patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
+        ):
+            resources = bf16_resources.BF16Resources(
+                {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+            )
+        build_plan.assert_called_once_with(replace(spec, mte_peers=(0, 3)), tensor.device)
+        self.assertEqual(resources.spec.mte_peers, (0, 3))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_execution_resource_construction_failure_rolls_back_manager_state(self) -> None:
         """Feature: construction failure rolls back manager state.
         Description: Fail plan creation after attaching the sole Runtime reference.

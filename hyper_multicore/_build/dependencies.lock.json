@@ -201,7 +201,7 @@
           },
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_mte_reachability.patch",
-            "sha256": "fdcfe2e4b67f310f332a9d6b8f012c3d7132bde7f3285d5e2dfc61afd843f820",
+            "sha256": "b5f504384b49aec9f7f93232893b460bc5cafbd0ec5b232edf268aff107d331e",
             "purpose": "expose local MTE reachability from the Root peer topology"
           },
           {

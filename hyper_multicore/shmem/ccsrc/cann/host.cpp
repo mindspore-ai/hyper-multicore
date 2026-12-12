@@ -305,7 +305,15 @@ runtime::Status initialize(const InitOptions &options) {
                                          : initialization_failure(options, init_status, memory, init_detail);
 }
 
-bool all_peers_mte_reachable() { return hpshmem_all_peers_mte_reachable() != 0; }
+std::vector<int32_t> mte_peers(int32_t root_rank, int32_t root_size) {
+  std::vector<int32_t> peers;
+  for (int32_t pe = 0; pe < root_size; ++pe) {
+    if (pe != root_rank && hpshmem_peer_mte_reachable(pe) != 0) {
+      peers.push_back(pe);
+    }
+  }
+  return peers;
+}
 
 runtime::Status finalize() {
   log::ErrorCapture capture;

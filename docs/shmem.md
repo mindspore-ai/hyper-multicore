@@ -413,7 +413,8 @@ flowchart TB
 该引擎。首次绑定时，若只有一方使用 `mte_roce`，各 rank 一起报错。此模式的设备侧传输由
 [BF16 MegaMoE](mega_moe.md#通信与诊断支持) 管理，需要 RDMA 的 EP 组分配已注册的源和目的缓冲区。
 多 rank Root 中，Python 的 `put`、`get`、`signal`、`all_gather` 和设备 `barrier` 会拒绝此模式。
-Host 侧同步使用 `host_barrier()`。
+Host 侧同步使用 `host_barrier()`。处于 Ready 状态的 `mte_roce` Root 通过 `debug_state()["mte_peers"]`
+返回当前 rank 能直接访问的远端 Root rank 列表。堆重建后若丢失已有映射，各 rank 在恢复分配前一起报错。
 
 CANN和HP日志共用SHMEM原生sink，由它统一补充时间戳、级别、TID和PID，并负责级别过滤、stdout选择及文件
 轮转。原始CANN正文保持`[SHM_SHMEM file:line]`格式；HP正文使用

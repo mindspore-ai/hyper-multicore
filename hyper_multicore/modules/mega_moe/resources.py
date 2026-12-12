@@ -117,7 +117,8 @@ class _MegaMoeExecutionResources:
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
                 transport = self.spec.transport_engine
-                active_engine = moe_transport.DATA_ENGINES[shmem.debug_state()["config"]["data_engine"]]
+                root = shmem.debug_state()
+                active_engine = moe_transport.DATA_ENGINES[root["config"]["data_engine"]]
                 if "roce" in (transport, active_engine) and transport != active_engine:
                     raise ValueError("Set mte_roce before creating MegaMoE and acquiring its SHMEM Root")
                 if transport == "udma" and active_engine != "udma":
@@ -130,6 +131,7 @@ class _MegaMoeExecutionResources:
                 if transport == "roce":
                     if self.heap_manager.roce_fallback:
                         moe_transport.require_roce_backend()
+                        self.spec = replace(self.spec, mte_peers=tuple(root["mte_peers"]))
                     else:
                         dispatch_split, combine_split = _resolve_communication_splits(specification, "mte")
                         self.spec = replace(self.spec, transport_engine="mte", dispatch_split=dispatch_split,

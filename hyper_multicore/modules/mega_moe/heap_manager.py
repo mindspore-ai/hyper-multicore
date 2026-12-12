@@ -215,6 +215,11 @@ class _HeapManager:
         finally:
             self._lock.release()
 
+    @staticmethod
+    def _all_automatic(layouts: list[_WorkspaceLayout]) -> bool:
+        """Only automatic owners reach a shared route preflight before their first allocation."""
+        return all(layout.token_capacity is not None for layout in layouts)
+
     def reserve(
         self,
         reservations: tuple[tuple[Mapping[str, Any], _WorkspaceLayout], ...],
@@ -255,7 +260,7 @@ class _HeapManager:
                         value=tuple(layouts),
                     )
                     required = self._required_bytes(layouts)
-                    defer = self._pending_roce_growth and all(layout.token_capacity is not None for layout in layouts)
+                    defer = self._pending_roce_growth and self._all_automatic(layouts)
                     if growth is not None or (required > self.heap_bytes and not defer):
                         heap_bytes = self._budget(required)
                         if self.workspaces and not allow_resize:
@@ -339,8 +344,8 @@ class _HeapManager:
                 raise
             return True
 
-    def _resolve_roce_fallback(self) -> None:
-        """Agree on peer reachability before sizing any RoCE-only allocations."""
+    def _roce_root_state(self) -> tuple[bool, int]:
+        """Agree on direct reachability and available heap capacity across the Root."""
         local_error = None
         all_mte, active_bytes = None, 0
         try:
@@ -363,15 +368,20 @@ class _HeapManager:
         if any(failure is not None for failure in failures):
             details = _collective.format_collective_failures(failures)
             raise RuntimeError(f"MegaMoE transport discovery failed on {details}") from local_error
-        if all(peer[0] for peer in peers):
+        return all(peer[0] for peer in peers), min(peer[1] for peer in peers)
+
+    def _resolve_roce_fallback(self) -> None:
+        """Account for RoCE-only allocations once the Root topology is known."""
+        all_mte, active_bytes = self._roce_root_state()
+        if all_mte:
             self._roce_fallback = False
             return
 
         layouts = [_workspace_layout(entry.specification, self.dtype) for entry in self.entries]
         heap_bytes = self._budget(self._required_bytes(layouts))
-        needs_growth = heap_bytes > min(peer[1] for peer in peers)
+        needs_growth = heap_bytes > active_bytes
         # Automatic owners agree on their first route before allocating or leasing any storage.
-        self._pending_roce_growth = needs_growth and all(layout.token_capacity is not None for layout in layouts)
+        self._pending_roce_growth = needs_growth and self._all_automatic(layouts)
         if needs_growth and not self._pending_roce_growth:
             self._restart(layouts, heap_bytes)
         else:
@@ -702,7 +712,6 @@ class _HeapManager:
                 heap_size_bytes=heap_bytes,
                 replacements=replacements,
                 preflight_hook=lambda: self._restart_preflight(layouts, replacements, bindings, agreement),
-                require_all_mte_peers=self._roce_fallback is False,
             )
         except Exception:
             if not _lifecycle._runtime_is_healthy():  # pylint: disable=protected-access

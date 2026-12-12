@@ -194,6 +194,22 @@ def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int
     return dispatch_split, combine_split
 
 
+def _lower_forward_graph(
+    graph: Any, task_values: TaskSplitValue, spec: MegaMoeSpec, explicit_queues: bool,
+) -> tuple[bool, bool]:
+    """Select full or activation-only compaction and mirror that choice in backward."""
+    compact_dispatch = spec.dispatch_mode == "push" or spec.compact_pull
+    compact = (not explicit_queues and spec.lowering != "dense" and compact_dispatch
+               and spec.intermediate_size < 2048
+               and compact_graph(graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule))
+    if not compact and (spec.lowering == "compact" or spec.nominal_schedule):
+        raise ValueError("The requested compact lowering is unavailable for this MegaMoE configuration")
+    # Explicit RoCE queues reserve the even AIVs for activation. Keep every peer fragment and credit.
+    compact_activation = (spec.transport_engine == "roce" and spec.lowering == "auto"
+                          and compact_graph(graph, task_values, spec.num_cube_cores, activation_only=True))
+    return compact, compact_activation
+
+
 def _build_runtime_artifacts(
     spec: MegaMoeSpec, weight_grad_dtype: torch.dtype | None = None, *,
     replica_pipeline: bool = False, reserve_merge_workers: bool = False,
@@ -214,15 +230,7 @@ def _build_runtime_artifacts(
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
     )
-    compact_dispatch = spec.dispatch_mode == "push" or spec.compact_pull
-    compact = (not explicit_queues and spec.lowering != "dense" and compact_dispatch
-               and spec.intermediate_size < 2048
-               and compact_graph(forward_graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule))
-    if not compact and (spec.lowering == "compact" or spec.nominal_schedule):
-        raise ValueError("The requested compact lowering is unavailable for this MegaMoE configuration")
-    # Explicit RoCE queues reserve the even AIVs for activation. Keep every peer fragment and credit.
-    compact_activation = (spec.transport_engine == "roce" and spec.lowering == "auto"
-                          and compact_graph(forward_graph, task_values, spec.num_cube_cores, activation_only=True))
+    compact, compact_activation = _lower_forward_graph(forward_graph, task_values, spec, explicit_queues)
     forward_graph.propagate_splits(task_values)
     attach_view_resolver(forward_graph)
     forward_data = build_forward_config(
@@ -261,7 +269,7 @@ def _build_runtime_artifacts(
     if explicit_queues:
         queue_spec = spec
         if spec.transport_engine == "roce":
-            # Preserve the builder's math dependencies while assigning one AIV to each peer's QP.
+            # Preserve the builder's math dependencies while striping directly mapped copies.
             queue_spec = replace(spec, schedule_policy="builder_order")
             if spec.ep_size > 1:
                 _set_roce_credits(forward_data, task_values)

@@ -295,7 +295,7 @@ DfxSnapshot Runtime::DebugState() const {
   snapshot.device_identity = device_identity_;
   snapshot.config = config_;
   if (state_ == State::Ready && config_->data_engine == DataEngine::MteRoce) {
-    snapshot.all_peers_mte_reachable = cann::host::all_peers_mte_reachable();
+    snapshot.mte_peers = cann::host::mte_peers(root_->root_rank, root_->root_size);
   }
   snapshot.latest_failure = latest_failure_;
   if (allocations_.has_value()) {

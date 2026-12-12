@@ -768,7 +768,10 @@ py::dict DebugState() {
   result["device_soc_name"] =
     snapshot.device_identity.has_value() ? py::cast(snapshot.device_identity->device_soc_name) : py::none();
   result["config"] = ConfigObject(snapshot.config);
-  result["all_peers_mte_reachable"] = OptionalValue(snapshot.all_peers_mte_reachable);
+  result["mte_peers"] = OptionalValue(snapshot.mte_peers);
+  result["all_peers_mte_reachable"] =
+      snapshot.mte_peers ? py::cast(static_cast<int32_t>(snapshot.mte_peers->size()) + 1 == snapshot.root->root_size)
+                         : py::none();
   result["allocated_count"] = OptionalValue(snapshot.allocated_count);
   result["allocated_bytes"] = OptionalValue(snapshot.allocated_bytes);
   result["remaining_bytes"] = snapshot.config.has_value() && snapshot.allocated_bytes.has_value()

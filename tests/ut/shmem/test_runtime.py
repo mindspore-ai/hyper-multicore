@@ -615,17 +615,20 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.assertTrue(_lifecycle._runtime_is_healthy())  # pylint: disable=protected-access
 
     def test_restart_rejects_lost_mte_reachability_for_direct_plans(self) -> None:
-        """Fail the Root at initialization before restoring allocations for retained MTE plans."""
-        _lifecycle.acquire()
-        initial = {**self.native._debug_state.return_value, "all_peers_mte_reachable": True,
-                   "config": {"heap_size_bytes": 128, "data_engine": "mte_roce"}}
-        changed = {**initial, "all_peers_mte_reachable": False}
-        self.native._debug_state.side_effect = [initial, initial, changed]
-        with (patch.dict(os.environ, {"HYPER_MULTICORE_SHMEM_DATA_ENGINE": "mte_roce"}),
-              self.assertRaisesRegex(RuntimeError, "Initialize.*lost MTE reachability")):
-            _lifecycle._restart(heap_size_bytes=256, replacements=(), preflight_hook=lambda: None,
-                                require_all_mte_peers=True)
-        self.assertFalse(_lifecycle._runtime_is_healthy())
+        """Reject lost direct mappings, including a different set of the same size in a mixed Root."""
+        for before, after in (([1, 2, 3], [1, 3]), ([1, 3], [1, 2])):
+            with self.subTest(before=before):
+                self._reset_runtime()
+                self.native._debug_state.reset_mock(side_effect=True)
+                _lifecycle.acquire()
+                initial = {**self.native._debug_state.return_value, "mte_peers": before,
+                           "config": {"heap_size_bytes": 128, "data_engine": "mte_roce"}}
+                changed = {**initial, "mte_peers": after}
+                self.native._debug_state.side_effect = [initial, initial, changed]
+                with (patch.dict(os.environ, {"HYPER_MULTICORE_SHMEM_DATA_ENGINE": "mte_roce"}),
+                      self.assertRaisesRegex(RuntimeError, "Initialize.*lost MTE reachability")):
+                    _lifecycle._restart(heap_size_bytes=256, replacements=(), preflight_hook=lambda: None)
+                self.assertFalse(_lifecycle._runtime_is_healthy())
 
     def test_restart_collective_failure_reports_current_stage_and_invalidates_runtime(self) -> None:
         """A convergence failure reports its stage and stops further Runtime use."""
