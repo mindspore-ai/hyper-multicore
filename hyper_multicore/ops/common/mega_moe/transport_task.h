@@ -42,6 +42,13 @@ __aicore__ inline void ValidateTransferOffsets(uint64_t first, int64_t source, i
   }
 }
 
+__aicore__ inline int64_t TransferFragments(int64_t ep, int64_t experts, int64_t hidden, uint32_t splits) {
+  if (ep <= 0 || experts <= 0 || experts % ep || hidden <= 0 || splits == 0 || splits % experts) {
+    AscendC::Trap();
+  }
+  return splits / experts;
+}
+
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
 __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
@@ -50,9 +57,7 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
   const int64_t ep = topology[1], experts = topology[2], hidden = topology[3];
-  if (ep <= 0 || experts <= 0 || experts % ep || hidden <= 0 || task.task_split_num % experts) AscendC::Trap();
-  const int64_t fragments = task.task_split_num / experts;
-  if (fragments <= 0) AscendC::Trap();
+  const int64_t fragments = TransferFragments(ep, experts, hidden, task.task_split_num);
   const int32_t peer = task.task_index / ((experts / ep) * fragments);
   if (peer >= ep) AscendC::Trap();
   const auto engine = roce ? plane::TransferEngine::Roce :
