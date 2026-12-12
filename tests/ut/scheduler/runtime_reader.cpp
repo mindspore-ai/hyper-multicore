@@ -69,6 +69,8 @@ extern "C" void read_device_diagnostic_modes(uint32_t *result) {
   result[0] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::DISABLED);
   result[1] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::CYCLE_PROFILE);
   result[2] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::TASK_TENSOR_DUMP);
+  result[3] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::WAVE_PROFILE);
+  result[4] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::PROFILE_LIGHTWEIGHT);
 }
 
 extern "C" void read_probability_layout(uint32_t *result) {

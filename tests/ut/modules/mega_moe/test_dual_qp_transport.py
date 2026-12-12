@@ -18,7 +18,6 @@ from dataclasses import replace
 
 import pytest
 
-from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
@@ -185,12 +184,8 @@ def test_probability_payload_keeps_independent_transfer(forward):
         assert not task.extra_value_1 & PAIR_MASK
 
 
-@pytest.mark.parametrize('options,error', [
-    (MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=True), ValueError),
-    (MegaMoeTuningOptions(udma_dual_qp=1), TypeError),
-    (MegaMoeTuningOptions(pair_peer_puts='yes'), TypeError),
-])
-def test_public_transport_options_are_explicit(options, error):
-    """Invalid settings fail before device discovery or SHMEM acquisition."""
-    with pytest.raises(error):
-        MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=512, top_k=8, tuning_options=options)
+@pytest.mark.parametrize("name", ["udma_dual_qp", "pair_peer_puts"])
+def test_transport_options_are_selected_by_the_backend(name):
+    """The public tuning surface has no transfer-policy overrides."""
+    with pytest.raises(TypeError, match=name):
+        MegaMoeTuningOptions(**{name: True})

@@ -30,7 +30,7 @@ class TestMegaMoeTuningOptions(unittest.TestCase):
         """Create an independent override without changing an existing layer's options."""
         default = MegaMoeTuningOptions()
         tuned = replace(default, dispatch_mode="pull", dispatch_split=256)
-        self.assertEqual((default.dispatch_mode, default.dispatch_split), ("push", 128))
+        self.assertEqual((default.dispatch_mode, default.dispatch_split), (None, 4096))
         self.assertEqual((tuned.dispatch_mode, tuned.dispatch_split), ("pull", 256))
         for options in (default, tuned):
             with self.subTest(options=options), self.assertRaises(FrozenInstanceError):

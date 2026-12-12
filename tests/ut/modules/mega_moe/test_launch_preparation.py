@@ -166,7 +166,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     def diagnostic_call(parameters, **_):
         # Profile metadata has independent storage but identical ABI byte bounds.
         assert parameters[-4] is normal
-        yield SimpleNamespace(runtime_config=profiled, event_counters=events,
+        yield SimpleNamespace(runtime_config_tensor=profiled, event_counters=events,
                               diagnostic_buffer=diagnostic)
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0

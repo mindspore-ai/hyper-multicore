@@ -20,7 +20,6 @@ from itertools import product
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -32,12 +31,12 @@ from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
 )
-from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import as_placement
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import select_replica_plan
+from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 
 
 class SkewPlanner(BasePlanner):
@@ -313,11 +312,10 @@ def _check_split_weight_gradients(geometry, rank, inputs, ids, upstream, dtype, 
     numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype=dtype)
     shadow = _expert(hidden.shape[1], weights[1].shape[1], home + geometry.width, ids.shape[1], numerics=numerics)
     try:
-        with patch.dict(os.environ, HP_MEGA_MOE_CAPTURE_DW="1"):
+        with capture_bf16_weight_grads() as observations:
             out = shadow(hidden, virtual_ids, probs, expert_weights=tuple(operands))
             torch.autograd.grad(out, operands, upstream)
-            partials = bf16_autograd._CAPTURED_WEIGHT_GRADS  # pylint: disable=protected-access
-        assert partials is not None
+        (partials,) = observations
         for actual, partial in zip(observed, partials, strict=True):
             assert partial.dtype == (torch.bfloat16 if dtype is None else torch.float32)
             peers = gather(partial)
@@ -328,7 +326,6 @@ def _check_split_weight_gradients(geometry, rank, inputs, ids, upstream, dtype, 
                         merged[expert % home].add_(peer[home + slot].float())
             torch.testing.assert_close(actual, merged.to(actual.dtype).cpu(), rtol=0, atol=0)
     finally:
-        bf16_autograd._CAPTURED_WEIGHT_GRADS = None  # pylint: disable=protected-access
         shadow.close()
 
 

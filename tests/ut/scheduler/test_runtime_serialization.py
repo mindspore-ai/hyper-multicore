@@ -259,12 +259,12 @@ class TestRuntimeCppReader(unittest.TestCase):
 
     def test_device_diagnostic_modes_match_cpp(self) -> None:
         """Device path names retain the existing Host/C++ wire values."""
-        values = (ctypes.c_uint32 * 3)()
+        values = (ctypes.c_uint32 * 5)()
         self.reader.read_device_diagnostic_modes.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
         self.reader.read_device_diagnostic_modes.restype = None
         self.reader.read_device_diagnostic_modes(values)
         expected = tuple(int(mode) for mode in DeviceDiagnosticMode)
-        self.assertEqual(expected, (0, 1, 2))
+        self.assertEqual(expected, (0, 1, 2, 3, 4))
         self.assertEqual(tuple(values), expected)
 
     def test_mega_moe_task_encodings_match_cpp(self) -> None:

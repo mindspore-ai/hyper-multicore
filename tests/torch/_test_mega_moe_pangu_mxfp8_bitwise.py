@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch_npu
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+from hyper_multicore.diagnostics.profiler import profile as mega_kernel_profile
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 
@@ -255,7 +256,6 @@ def _run(args):
     if not device_name.startswith("Ascend950"):
         raise RuntimeError(f"This replay requires Ascend950, found {device_name}.")
     import cann_ops_nn  # pylint: disable=unused-import
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
 
     device = torch.device("npu", args.device)
     bf16, fp32 = torch.bfloat16, torch.float32
@@ -310,7 +310,7 @@ def _run(args):
         ),
         recompute_options=MegaMoeRecomputeOptions(
             permute=args.recompute_permute, activation=args.recompute_activation,
-            shared_full=args.recompute_shared_full,
+            shared="full" if args.recompute_shared_full else "none",
         ),
     )
     transport = dict(dispatch_mode="pull", dispatch_split=4096, combine_split=4096)
@@ -386,7 +386,6 @@ def _streamk_token_case(tail, prioritized, roots, shared, tokens, *, trace_path=
     dy = torch.randn_like(x).mul_(0.1)
     probs = torch.randn((tokens, 2), device=device).softmax(-1).requires_grad_()
     ids, counts = _streamk_routes(tokens, rank, device)
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
 
     expected = _outputs_and_grads(tail, x, ids, probs, dy, counts, roots, shared)
     if recover_tiler_failure:
@@ -453,10 +452,10 @@ def test_mxfp8_shared_streamk():
                            precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=2048,
                            numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype=precision))
             tail = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
-                dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=0)))
+                dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=1)))
             prioritized = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
                 dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(
-                    queue_ready_lookahead=0, prioritize_shared={"forward": "up", "backward": "da"})))
+                    queue_ready_lookahead=1, prioritize_shared={"forward": "up", "backward": "da"})))
             try:
                 cases = []
                 for step, tokens in enumerate((255, 0 if rank == 1 else 255, 255)):
@@ -476,7 +475,13 @@ def test_mxfp8_shared_streamk():
 def test_mxfp8_selective_oracle():
     """Compare pre-FC2 and selective replay with independent CANN operation composition."""
     from types import SimpleNamespace
-    from tests.common.multicore._mega_moe_utils import write_evidence
+    # Keep the distributed test helper out of the standalone replay entry point.
+    # pylint: disable-next=import-outside-toplevel
+    from tests.common.multicore._mega_moe_utils import mxfp8_test_device_supported, write_evidence
+
+    torch.npu.set_device(0)
+    if not mxfp8_test_device_supported():
+        return
     reports = []
     for weighted, permute, activation, shared in (
         (False, False, False, False), (True, False, False, False),
@@ -498,7 +503,6 @@ def test_mxfp8_selective_oracle():
 
 def test_mxfp8_token_wave():
     """Keep exact outputs and gradients across grow, shrink, and empty-source calls."""
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
     from tests.common.multicore._mega_moe_utils import write_evidence
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -513,7 +517,6 @@ def test_mxfp8_token_wave():
             return
         torch.npu.manual_seed(5587 + rank)
         h, width = 7168, 3072
-        dual_qp = int(os.environ["HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"]) > 1
         roots = tuple(_weight_root(torch.randn(shape, dtype=torch.bfloat16, device=device).mul_(0.02), torch.float32)
                       for shape in ((2, h, 2 * width), (2, width, h)))
         inputs = []
@@ -534,16 +537,17 @@ def test_mxfp8_token_wave():
             inputs.append((x, ids.to(device=device, dtype=torch.int32), probs, dy, counts.to(device)))
 
         expected = []
-        for split in ((None, 256, 512) if dual_qp else (None, 512)):
+        for split in (None, 256, 512):
             scheduler = MegaMoeSchedulerOptions(policy="token_wave") if split is not None else None
             layer = MegaMoeExperts(
                 hidden_size=h, intermediate_size=width, num_experts=2 * ep, top_k=2, precision="mxfp8",
                 ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(
-                    dispatch_mode="pull", scheduler=scheduler, compute_split=split, udma_dual_qp=dual_qp),
+                    dispatch_mode="pull", dispatch_split=128, combine_split=128,
+                    scheduler=scheduler, compute_split=split),
             )
             try:
                 for step, args in enumerate(inputs):
-                    granularity = "wave" if dual_qp else "task"
+                    granularity = "wave" if split == 256 else "task"
                     capture = mega_kernel_profile(granularity=granularity) if split and step == 1 else nullcontext()
                     with capture as trace:
                         result = _outputs_and_grads(layer, *args, roots)
@@ -561,7 +565,7 @@ def test_mxfp8_token_wave():
                         events = [event["args"] for event in data["traceEvents"] if event["ph"] == "X"]
                         for direction in ("forward", "backward"):
                             phase = [args for args in events if args["direction"] == direction]
-                            if dual_qp:
+                            if granularity == "wave":
                                 kinds = {"submit", "fix_observed"}
                                 if direction == "backward":
                                     kinds.add("complete")
@@ -607,7 +611,7 @@ def test_mxfp8_token_wave_indexed_push():
         counts = torch.bincount(ids, minlength=num_experts).to(device=device, dtype=torch.int32)
         ids = ids.view(tokens, top_k).to(device)
         results = []
-        for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, None)):
+        for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, 8)):
             scheduler = MegaMoeSchedulerOptions(policy=policy, queue_ready_lookahead=lookahead, prioritize_routed=True,
                                                 prioritize_shared={"forward": "down", "backward": "dx"})
             with closing(MegaMoeExperts(
@@ -617,9 +621,9 @@ def test_mxfp8_token_wave_indexed_push():
                                                       apply_probs_before_fc2=True),
                 recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
                 tuning_options=MegaMoeTuningOptions(
-                    dispatch_mode="push", dispatch_split=128, combine_split=128, compute_split=split,
-                    udma_dual_qp=True, pair_peer_puts=False, forward_dispatch_dtype="mxfp8",
-                    fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                    dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,
+                    combine_split=128, compute_split=split,
+                    forward_dispatch_dtype="mxfp8",
                     scheduler=scheduler),
             )) as layer:
                 values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])

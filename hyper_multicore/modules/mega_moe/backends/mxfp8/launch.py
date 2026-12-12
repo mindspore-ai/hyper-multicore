@@ -23,7 +23,6 @@ import torch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
-from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
@@ -109,13 +108,11 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
 
 def launch_mxfp8_experts(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                            events: torch.Tensor, diagnostic: torch.Tensor, launch: torch.Tensor,
-                           *, spec: MegaMoeSpec, direction: str = 'forward') -> None:
+                           *, direction: str = 'forward') -> None:
     """Run the native fused MoE with alias-preserving physical arguments."""
     require_mxfp8_backend()
     if direction not in ('forward', 'backward'):
         raise ValueError('MX native direction must be forward or backward')
     primary = (torch.ops.hyper_multicore.mega_moe_mxfp8_grad if direction == 'backward'
                else torch.ops.hyper_multicore.mega_moe_mxfp8)
-    if direction == 'backward':
-        _synchronize_backward_ep(spec, runtime.device)
     primary(buffers, runtime, events, diagnostic, launch)

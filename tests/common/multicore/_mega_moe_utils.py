@@ -19,7 +19,10 @@ import hashlib
 import json
 import os
 import platform
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -27,9 +30,25 @@ import torch_npu
 
 from hyper_multicore import shmem
 from hyper_multicore._core_spec import get_device_core_spec
-from hyper_multicore._loader import get_multicore_paths, validate_native_compatibility
+from hyper_multicore._loader import get_multicore_paths, query_npu_arch, validate_native_compatibility
+from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
 from tests.common.multicore._evidence_helpers import source_revision
 from tests.common.port_utils import allocate_port
+
+
+@contextmanager
+def capture_bf16_weight_grads() -> Iterator[list[tuple[torch.Tensor, ...]]]:
+    """Capture native weight gradients before autograd converts them to the parameter dtype."""
+    captured = []
+    backward = bf16_autograd._backward_with_state  # pylint: disable=protected-access
+
+    def _capture(*args, **kwargs):
+        result = backward(*args, **kwargs)
+        captured.append(tuple(gradient.detach().clone() for gradient in result[1:3]))
+        return result
+
+    with patch.object(bf16_autograd, "_backward_with_state", side_effect=_capture):
+        yield captured
 
 
 def start_shmem_lifetime() -> None:
@@ -107,6 +126,15 @@ def environment_identity() -> dict:
             str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in native_files
         },
     }
+
+
+def mxfp8_test_device_supported() -> bool:
+    """Record unsupported worker devices before entering any MXFP8 execution."""
+    if query_npu_arch(torch.npu.current_device()) == 3510:
+        return True
+    result = Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"])
+    result.with_suffix(f".unsupported-{os.environ.get('RANK', '0')}").touch()
+    return False
 
 
 def write_evidence(result: dict) -> None:

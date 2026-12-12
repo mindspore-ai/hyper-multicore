@@ -93,12 +93,12 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
     if forward_priority == Forward.DOWN:
         forward_tiles = dense_tiles(((Forward.UP, 'NT', 2 * width, h), (Forward.DOWN, 'NT', h, width)),
                                     4 * tiles + (spec.shared_single_axis and with_backward
-                                                 and not spec.recompute.shared_full))
+                                                 and spec.recompute.shared != "full"))
     backward_tiles = None
     if (backward is not None and backward_priority == Backward.DX
             and not any(tiling.native_cubes for tiling in backward.values())):
         backward_tiles = dense_tiles(((Backward.DA, 'NN', width, h), (Backward.DX, 'NN', h, 2 * width)),
-                                     3 * tiles + 5 + spec.recompute.shared_activation)
+                                     3 * tiles + 5 + (spec.recompute.shared != "none"))
     return SharedMatmulTilings(rows, forward, backward, forward_tiles, backward_tiles)
 
 
@@ -116,9 +116,9 @@ def shared_forward_quantized_layout(spec, rows, retain_backward):
     x = shared_quantized_layout('x', rows, spec.hidden_size)
     activation = shared_quantized_layout('activation', rows, spec.shared_intermediate_size)
     if spec.shared_single_axis:
-        if not retain_backward or spec.recompute.shared_full:
+        if not retain_backward or spec.recompute.shared == "full":
             x = x[:2]
-        if not retain_backward or spec.recompute.shared_activation:
+        if not retain_backward or spec.recompute.shared != "none":
             activation = activation[:2]
     return x, activation
 
@@ -181,7 +181,7 @@ def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tile
     dw1 = buffer('dw1', (2 * width, h), grad_bytes)
     dw2 = buffer('dw2', (h, width), grad_bytes)
     quant_dy = quant(Backward.QUANT_DY, MX_QUANT_TASK, h, (source,), dy)
-    if spec.recompute.shared_activation:
+    if spec.recompute.shared != "none":
         axes = MxQuantAxes.COLUMN if spec.shared_single_axis else MxQuantAxes.DUAL
         quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy, axes=axes)
     if not tiles:
@@ -284,7 +284,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
             diagnostic_name = f'Shared{label}{suffix}'
         op = OperatorNode(f'shared_{name.value}{suffix}', kind, list(inputs), list(outputs),
                           [operand.param_position for operand in (*inputs, *outputs)],
-                          1, SplitSpec(None, lambda _: fill.workers), -1, fill, diagnostic_name=diagnostic_name)
+                          1, SplitSpec(None, lambda _: fill.workers), -1, fill, diagnostic_stage_name=diagnostic_name)
         ops.append(op)
         # Let shared dX unblock the output restore while keeping weight gradients in the tail.
         if name in candidates and not tail and (

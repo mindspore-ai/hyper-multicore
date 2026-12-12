@@ -39,7 +39,6 @@ def test_bounded_metadata(monkeypatch, tmp_path):
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_bounded_training(monkeypatch, tmp_path):
     monkeypatch.setenv("HP_MEGA_MOE_LEVEL1_RESULT", str(tmp_path / "result.json"))
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '1')
     run_multicore_case(_WORKER, 'test_bounded_training', num_proc=2, timeout=360)
 
 
@@ -54,10 +53,21 @@ def test_bounded_rejection(monkeypatch, tmp_path, kind):
     assert json.loads(result.read_text())['rejected']
 
 
-@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+def _run_mxfp8(monkeypatch, tmp_path, worker, case, *, cards, timeout):
+    """Launch on supported devices and require a result from each worker."""
+    result = tmp_path / "mxfp8.json"
+    monkeypatch.setenv("HP_MEGA_MOE_LEVEL1_RESULT", str(result))
+    run_multicore_case(worker, case, num_proc=cards, timeout=timeout)
+    unsupported = [result.with_suffix(f".unsupported-{rank}").is_file() for rank in range(cards)]
+    if all(unsupported):
+        pytest.skip("MXFP8 device test requires Ascend950")
+    assert not any(unsupported), "MXFP8 ranks must use the same supported architecture"
+    assert len(json.loads(result.read_text(encoding="utf-8"))["ranks"]) == cards
+
+
+@arg_mark(plat_marks=['platform_ascend'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_mxfp8_bounded_training(monkeypatch, tmp_path):
-    monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(tmp_path / 'mx-result.json'))
-    run_multicore_case(_WORKER, 'test_mxfp8_bounded_training', num_proc=2, timeout=600)
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_bounded_training', cards=2, timeout=600)
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
@@ -65,14 +75,18 @@ def test_repeated_metadata_launches():
     run_multicore_case(_WORKER, 'test_repeated_metadata_launches', num_proc=1, timeout=240)
 
 
-@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+@arg_mark(plat_marks=['platform_ascend'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_mxfp8_selective_recompute(monkeypatch, tmp_path):
-    monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(tmp_path / 'mx-selective.json'))
-    run_multicore_case(_WORKER, 'test_mxfp8_selective_recompute', num_proc=2, timeout=900)
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_selective_recompute', cards=2, timeout=900)
 
 
-@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+@arg_mark(plat_marks=['platform_ascend'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_mxfp8_selective_oracle(monkeypatch, tmp_path):
-    monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(tmp_path / 'mx-selective-oracle.json'))
     worker = str(Path(__file__).with_name('_test_mega_moe_pangu_mxfp8_bitwise.py'))
-    run_multicore_case(worker, 'test_mxfp8_selective_oracle', num_proc=1, timeout=900)
+    _run_mxfp8(monkeypatch, tmp_path, worker, 'test_mxfp8_selective_oracle', cards=1, timeout=900)
+
+
+@arg_mark(plat_marks=['platform_ascend'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
+def test_mxfp8_permutation_fusion(monkeypatch, tmp_path):
+    """Compare exact indexed routes and ordinary permutation across unequal EP input lengths."""
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_permutation_fusion', cards=2, timeout=900)

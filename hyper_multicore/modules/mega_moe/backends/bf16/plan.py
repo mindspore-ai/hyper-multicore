@@ -255,8 +255,6 @@ def _schedule_arch22(
     compact, replica_pipeline, reserve_merge_workers,
 ) -> None:
     """Configure dependency lookahead, projection waves and replica consumers."""
-    if not compact and spec.ready_depth not in (None, 0):
-        raise ValueError("Ready lookahead on arch22 requires compact lowering")
     policy = MegaMoeSchedulePolicy(
         vector_ready_queue=bool(compact),
         vector_ready_depth=256 if spec.ready_depth is None else spec.ready_depth,

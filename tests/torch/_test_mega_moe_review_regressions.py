@@ -16,7 +16,6 @@
 """Device regressions requested by the MegaMoE review."""
 import ctypes
 from functools import partial
-import os
 from typing import Any
 from unittest.mock import patch
 
@@ -25,12 +24,12 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from hyper_multicore import SwiGLUParameters
-from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources as resources_module
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import MegaMoePlan, build_mega_moe_plan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from tests.common.mark_utils import arg_mark
+from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 from tests.common.multicore._test_env import prepare_multicore_test_environment
 from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts
 from tests.common.multicore.fp32_expert_reference import fp32_expert_reference
@@ -110,16 +109,13 @@ def test_fp32_native_weight_gradients_before_autograd_cast() -> None:
                 """Request native FP32 partial weight gradients."""
                 return build_mega_moe_plan(spec, dev, weight_grad_dtype=torch.float32)
 
-            os.environ["HP_MEGA_MOE_CAPTURE_DW"] = "1"
-            function_module._CAPTURED_WEIGHT_GRADS = None  # pylint: disable=protected-access
-            try:
-                with patch.object(resources_module, "build_mega_moe_plan", side_effect=fp32_plan):
-                    out = layer(x, ids, probs)
-                    out.float().square().mean().backward()
-            finally:
-                os.environ.pop("HP_MEGA_MOE_CAPTURE_DW", None)
-            captured = function_module._CAPTURED_WEIGHT_GRADS  # pylint: disable=protected-access
-            assert captured is not None
+            with (
+                capture_bf16_weight_grads() as observations,
+                patch.object(resources_module, "build_mega_moe_plan", side_effect=fp32_plan),
+            ):
+                out = layer(x, ids, probs)
+                out.float().square().mean().backward()
+            (captured,) = observations
             assert captured[0].dtype == torch.float32
             assert captured[1].dtype == torch.float32
             assert torch.count_nonzero(captured[0]).item() > 0
@@ -192,13 +188,13 @@ def test_fp32_native_dw_matches_cpu_fp32_reference() -> None:
                 """Request native FP32 partial weight gradients."""
                 return build_mega_moe_plan(spec, dev, weight_grad_dtype=torch.float32)
 
-            with patch.dict(os.environ, HP_MEGA_MOE_CAPTURE_DW="1"):
-                function_module._CAPTURED_WEIGHT_GRADS = None  # pylint: disable=protected-access
-                with patch.object(resources_module, "build_mega_moe_plan", side_effect=fp32_plan):
-                    out = layer(x, ids, probs)
-                    out.float().square().mean().backward()
-            captured = function_module._CAPTURED_WEIGHT_GRADS  # pylint: disable=protected-access
-            assert captured is not None
+            with (
+                capture_bf16_weight_grads() as observations,
+                patch.object(resources_module, "build_mega_moe_plan", side_effect=fp32_plan),
+            ):
+                out = layer(x, ids, probs)
+                out.float().square().mean().backward()
+            (captured,) = observations
             expected_output, first, second = fp32_expert_reference(
                 x, layer.gate_up_weight[0], layer.down_weight[0], layout)
             torch.testing.assert_close(out.cpu(), expected_output, rtol=0, atol=0)

@@ -48,6 +48,7 @@ def _spec(**kwargs):
 
 
 def test_selective_options_validate_before_resource_allocation():
+    """Reject invalid or unsupported recompute options before allocating workspace."""
     with pytest.raises(TypeError):
         MegaMoeRecomputeOptions(activation=1)
     with pytest.raises(ValueError, match='requires MXFP8'):
@@ -55,8 +56,9 @@ def test_selective_options_validate_before_resource_allocation():
                        recompute_options=MegaMoeRecomputeOptions(activation=True))
     with pytest.raises(ValueError, match='requires a fused shared'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
-                       recompute_options=MegaMoeRecomputeOptions(shared_full=True))
-    assert MegaMoeRecomputeOptions(shared_full=True).shared_activation
+                       recompute_options=MegaMoeRecomputeOptions(shared="full"))
+    with pytest.raises(ValueError, match="shared recompute"):
+        MegaMoeRecomputeOptions(shared="unsupported")
 
 
 def test_forward_unpermute_is_a_logical_stage_without_queue_tasks():
@@ -224,7 +226,6 @@ def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
             buffers = [torch.empty(1, dtype=torch.uint8)] * runtime.host.buffer_count
             events = torch.empty(runtime.event_capacity * 4, dtype=torch.uint8)
             adapter._launch(buffers, runtime, events, direction)
-            assert launch.call_args.kwargs['spec'] is runtime.spec
             assert launch.call_args.kwargs['direction'] == direction
             metadata = MxLaunchDescriptor.from_buffer_copy(bytes(launch.call_args.args[-1].tolist()))
             assert metadata.version == expected_version
@@ -267,7 +268,7 @@ def test_mismatched_recompute_is_rejected_before_ep_kernel_submission(monkeypatc
 def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
     """Constructor choices must reach the physical plan, not stop at frontend metadata."""
 
-    options = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=True)
+    options = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
     layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
                            precision='mxfp8', shared_intermediate_size=128, recompute_options=options)
     try:
@@ -308,7 +309,8 @@ def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
 def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch):
 
     spec = replace(_spec(), dispatch_mode='push', shared_intermediate_size=128 if shared else None,
-                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared))
+                   recompute=MegaMoeRecomputeOptions(
+                       permute=True, activation=True, shared="full" if shared else "none"))
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     empty = torch.empty(0)
     saved = (hidden, empty, empty, empty, torch.zeros((4, 2 * spec.intermediate_size)), empty,

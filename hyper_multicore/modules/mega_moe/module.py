@@ -45,7 +45,6 @@ from .spec import (
     _COMMUNICATION_SPLIT,
     _grow_source_capacity,
     _resolve_capacity_factors,
-    _device_route_capacity_factor,
 )
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
@@ -89,14 +88,6 @@ def _resolve_activation_parameters(
     return activation_parameters
 
 
-def _validate_transport_options(tuning: MegaMoeTuningOptions) -> None:
-    for name in ('udma_dual_qp', 'pair_peer_puts'):
-        if getattr(tuning, name) is not None and not isinstance(getattr(tuning, name), bool):
-            raise TypeError(f'{name} must be a boolean or None')
-    if tuning.pair_peer_puts and tuning.udma_dual_qp is False:
-        raise ValueError('pair_peer_puts requires udma_dual_qp')
-
-
 def _resolve_expert_options(precision, activation, numerics_options, tuning_options):
     """Validate options that bind numerical semantics and scheduling for the module."""
     if numerics_options is not None and not isinstance(numerics_options, MegaMoeNumericsOptions):
@@ -111,9 +102,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     if numerics.partial_weight_grad_dtype not in (None, "native", "float32"):
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
-    if numerics.shared_expert_add_order not in ("routed_first", "shared_first"):
-        raise ValueError("shared_expert_add_order must be routed_first or shared_first")
-    _validate_transport_options(tuning)
+    if tuning.dispatch_mode is None:
+        tuning = replace(tuning, dispatch_mode="push" if tuning.expert_placement is not None else "pull")
     scheduler = validate_schedule_options(tuning.scheduler)
     _validate_precision_schedule(precision, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
@@ -225,18 +215,6 @@ class MegaMoeExperts(MulticoreModule):
             if type(shared_compute_split) is not int or shared_compute_split <= 0 or shared_compute_split % 64:
                 raise ValueError('shared_compute_split must be a positive multiple of 64')
         indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
-        for name, enabled in (("fuse_token_permute", tuning.fuse_token_permute),
-                              ("fuse_token_unpermute", tuning.fuse_token_unpermute)):
-            if not isinstance(enabled, bool):
-                raise TypeError(f"{name} must be a boolean")
-            if enabled and not numerics.apply_probs_before_fc2:
-                raise ValueError(f"{name}=True requires FC2 pre-weighting (apply_probs_before_fc2=True)")
-            if enabled and tuning.dispatch_mode != "pull" and not indexed_push:
-                raise ValueError(f"{name}=True requires Pull dispatch or indexed MXFP8 Push")
-        if tuning.fuse_backward_epilogue and precision != "mxfp8":
-            raise ValueError("Fused backward epilogue requires MXFP8")
-        if compute_split is not None and tuning.pair_peer_puts:
-            raise ValueError('token_wave does not support pair_peer_puts')
         if shared_intermediate_size is not None:
             if precision != "mxfp8":
                 raise ValueError("The shared expert requires MXFP8 precision")
@@ -246,10 +224,6 @@ class MegaMoeExperts(MulticoreModule):
         shared_stage_endpoints = resolve_shared_stage_endpoints(
             scheduler, has_shared_expert=shared_intermediate_size is not None,
         )
-        if type(tuning.shared_single_axis) is not bool:
-            raise TypeError("shared_single_axis must be a bool")
-        if tuning.shared_single_axis and shared_intermediate_size is None:
-            raise ValueError("shared_single_axis=True requires a fused shared expert")
         planner = tuning.expert_placement
         if planner is not None and not isinstance(planner, BasePlanner):
             raise TypeError("expert_placement must be a BasePlanner or None")
@@ -262,32 +236,32 @@ class MegaMoeExperts(MulticoreModule):
         recompute = MegaMoeRecomputeOptions() if recompute_options is None else recompute_options
         if not isinstance(recompute, MegaMoeRecomputeOptions):
             raise TypeError('recompute_options must be MegaMoeRecomputeOptions or None')
-        if precision != 'mxfp8' and any((recompute.permute, recompute.activation, recompute.shared_activation)):
+        if precision != 'mxfp8' and any((recompute.permute, recompute.activation, recompute.shared != "none")):
             raise ValueError('Selective MegaMoE recomputation requires MXFP8')
-        if recompute.shared_activation and shared_intermediate_size is None:
+        if recompute.shared != "none" and shared_intermediate_size is None:
             raise ValueError('Shared activation recomputation requires a fused shared expert')
-        ep_size = _resolve_ep_size(ep_group)
-        device_route = _device_route_capacity_factor()
+        if tuning.route_mode not in ("exact", "bounded_device"):
+            raise ValueError("route_mode must be exact or bounded_device")
+        device_route = 1.0 if tuning.route_mode == "bounded_device" else None
         device_route_token_bound = tuning.device_route_token_bound
         if device_route_token_bound is not None:
+            if device_route is None:
+                raise ValueError("device_route_token_bound requires bounded_device route_mode")
             if type(device_route_token_bound) is not int or device_route_token_bound <= 0:
                 raise ValueError("device_route_token_bound must be a positive integer")
             if tuning.dispatch_mode != "push" or tuning.forward_dispatch_dtype != "mxfp8":
                 raise ValueError("device_route_token_bound requires indexed MXFP8 Push")
-            device_route = 1.0
-        if tuning.fuse_token_permute and device_route is None:
-            raise ValueError("fuse_token_permute=True requires HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1 "
-                             "or device_route_token_bound")
         transport = requested_transport()
+        indexed = (precision == "mxfp8" and numerics.apply_probs_before_fc2
+                   and (tuning.dispatch_mode == "pull" or indexed_push) and transport != "mte")
         dispatch_dtype = tuning.forward_dispatch_dtype
         if dispatch_dtype not in ("bf16", "mxfp8"):
             raise ValueError('forward_dispatch_dtype must be "bf16" or "mxfp8"')
         if dispatch_dtype == "mxfp8" and (
-            precision != "mxfp8" or not tuning.fuse_token_permute or not recompute.permute
-            or transport == "mte"
+            not indexed or not recompute.permute
         ):
             raise ValueError('MXFP8 forward Dispatch requires MXFP8, UDMA, '
-                             'fuse_token_permute=True and input recomputation')
+                             'FC2 preweighting and input recomputation')
         backward_dtype = tuning.backward_dispatch_dtype
         if backward_dtype not in ("bf16", "mxfp8"):
             raise ValueError('backward_dispatch_dtype must be "bf16" or "mxfp8"')
@@ -306,9 +280,8 @@ class MegaMoeExperts(MulticoreModule):
             "top_k": top_k,
             "partial_weight_grad_dtype": numerics.partial_weight_grad_dtype,
             "shared_intermediate_size": shared_intermediate_size,
-            "shared_expert_add_order": numerics.shared_expert_add_order,
             "shared_stage_endpoints": shared_stage_endpoints,
-            "shared_single_axis": tuning.shared_single_axis,
+            "shared_single_axis": shared_intermediate_size is not None,
             "activation_parameters": activation_parameters,
             "apply_probs_before_fc2": numerics.apply_probs_before_fc2,
             "ep_size": ep_size,
@@ -320,16 +293,16 @@ class MegaMoeExperts(MulticoreModule):
             "combine_split": tuning.combine_split,
             "compute_split": compute_split,
             "shared_compute_split": shared_compute_split,
-            "fuse_backward_epilogue": tuning.fuse_backward_epilogue,
-            "fuse_token_permute": tuning.fuse_token_permute,
-            "fuse_token_unpermute": tuning.fuse_token_unpermute,
+            "fuse_backward_epilogue": precision == "mxfp8",
+            "fuse_token_permute": indexed,
+            "fuse_token_unpermute": indexed,
             "forward_dispatch_dtype": dispatch_dtype,
             "backward_dispatch_dtype": backward_dtype,
             "precision": precision,
             **placement_options,
             "transport_engine": transport,
-            "udma_dual_qp": tuning.udma_dual_qp,
-            "pair_peer_puts": tuning.pair_peer_puts if compute_split is None else False,
+            "udma_dual_qp": None,
+            "pair_peer_puts": None if compute_split is None else False,
             "ready_depth": scheduler.queue_ready_lookahead,
             "prioritize_routed": (
                 scheduler.prioritize_routed and precision == "mxfp8"
@@ -643,9 +616,9 @@ class MegaMoeExperts(MulticoreModule):
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights) as (
                                           hidden_flat, resources, route):
-            shared = {} if route.shared_weights is None else {"shared_weights": route.shared_weights}
-            if route.shared_tilings is not None:
-                shared["shared_tilings"] = route.shared_tilings
+            shared = {}
+            if shared_expert_weights is not None:
+                shared.update(shared_weights=route.shared_weights, shared_tilings=route.shared_tilings)
             if weight_grad_buffers is not None:
                 shared["weight_grad_buffers"] = weight_grad_buffers
             if routed_up_offload is not None:
@@ -696,15 +669,21 @@ class MegaMoeExperts(MulticoreModule):
                 tiling_error = error
         prepare_execution = None
         prepare_local = None
-        if shared_tilings is not None and resources.spec.device_route_capacity_factor is not None:
-            prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
-            prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+        if shared_tilings is not None:
+            bounded = resources.spec.device_route_capacity_factor is not None
+            indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
+            if bounded or indexed_pull:
+                prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
+            if bounded:
+                prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
             weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,
             prepare_execution=prepare_execution, prepare_local=prepare_local, **shared,
         ) as route:
-            yield hidden_flat, resources, replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)
+            if shared_weights is not None:
+                route = replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)
+            yield hidden_flat, resources, route
 
     def _create_execution_resources(
         self,

@@ -27,7 +27,7 @@ def _expected(payload, peers, experts, capacity, tokens, topk, bound):
     """Evaluate the bounded routing checks independently on the host."""
     rows = [payload[i * (experts + 3):(i + 1) * (experts + 3)] for i in range(peers)]
     mask = rows[0][2]
-    if mask & ~(0x1f | (3 << 6) | (3 << 9)):
+    if mask & ~(0x1f | (3 << 12) | (3 << 14)):
         return False
     for row in rows:
         source_tokens = row[1]
@@ -135,14 +135,14 @@ def _validation_cases():
             invalid_mask = rows.copy()
             invalid_mask[2] = 32
             cases.append((args, invalid_mask))
-            for flag in (1 << 8, 1 << 9):
+            for flag in (1 << 16, 1 << 14):
                 flagged = rows.copy()
                 for pos in range(2, len(rows), experts + 3):
                     flagged[pos] |= flag
                 cases.append((args, flagged))
             if peers > 1:
                 mixed = rows.copy()
-                mixed[-experts - 1] |= 1 << 9
+                mixed[-experts - 1] |= 1 << 14
                 cases.append((args, mixed))
             if tokens:
                 cases.append(((peers, experts, capacity - 1, tokens, topk, 0), rows))
@@ -157,13 +157,13 @@ def _validation_cases():
     source_lengths = [4045, 4088, 4089, 4090] + [4096] * (peers - 4)
     for tokens in source_lengths:
         whole, extra = divmod(tokens * topk, experts)
-        rows.extend([0, tokens, 15 | (3 << 9), *(whole + (expert < extra) for expert in range(experts))])
+        rows.extend([0, tokens, 15 | (3 << 14), *(whole + (expert < extra) for expert in range(experts))])
     cases.append(((peers, experts, bound * topk, source_lengths[0], topk, bound), rows))
     cases.append(((peers, experts, bound * topk, source_lengths[0], topk, 0), rows))
     cases.append(((peers, experts, source_lengths[0] * topk, source_lengths[0], topk, bound), rows))
     cases.append(((peers, experts, bound * topk, source_lengths[0], topk, bound - 1), rows))
     empty = rows.copy()
-    empty[:experts + 3] = [0, 0, 15 | (3 << 9), *([0] * experts)]
+    empty[:experts + 3] = [0, 0, 15 | (3 << 14), *([0] * experts)]
     cases.append(((peers, experts, bound * topk, 0, topk, bound), empty))
     negative = rows.copy()
     negative[1] = -1

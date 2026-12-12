@@ -138,7 +138,7 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 #if defined(HMC_UTILITY_ARCH3510)
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t);
 #endif
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
@@ -228,9 +228,10 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
               "invalid route scratch size");
   TORCH_CHECK(wave_compute_rows == 0 || (!pull && ids && (wave_compute_rows == 256 || wave_compute_rows == 512)),
               "invalid indexed Push Wave row split");
-  TORCH_CHECK(source_token_bound == 0 || (ids && !pull && source_token_bound > 0 &&
+  TORCH_CHECK(source_token_bound == 0 || (ids && source_token_bound > 0 &&
               source_token_bound <= INT32_MAX / std::max(hidden_size, topk)),
-              "invalid indexed Push source token bound");
+              "invalid indexed source token bound");
+  const int64_t layout_routes = pull && source_token_bound ? source_token_bound * topk : tokens * topk;
   at::Tensor scratch;
   if (scratch_bytes) {
     scratch = at::empty({scratch_bytes}, payload.options().dtype(at::kByte));
@@ -241,12 +242,14 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     TORCH_CHECK(probabilities && mapping && index_scratch &&
                 workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
     const int64_t routes = tokens * topk;
+    const int64_t index_words = 8 * ((layout_routes + 7) / 8 * 8) +
+        (wave_compute_rows ? 2 * g.experts : 3 * g.peers);
+    TORCH_CHECK(index_words <= INT32_MAX, "indexed route layout exceeds int32 addressable words");
     TORCH_CHECK((ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
                 probabilities->scalar_type() == at::kFloat && mapping->scalar_type() == at::kInt &&
                 index_scratch->scalar_type() == at::kInt && ids->numel() == routes &&
                 probabilities->numel() == routes && mapping->numel() == routes &&
-                index_scratch->numel() >= 8 * ((routes + 7) / 8 * 8) +
-                    (wave_compute_rows ? 2 * g.experts : 3 * g.peers),
+                index_scratch->numel() >= index_words,
                 "invalid indexed route operands");
     for (const auto* tensor : {&*ids, &*probabilities, &*mapping, &*index_scratch}) {
       TORCH_CHECK(tensor->device() == payload.device() && tensor->is_contiguous(),
@@ -262,7 +265,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
-          wave_compute_rows, source_token_bound);
+          wave_compute_rows, source_token_bound, layout_routes);
       return;
 #else
       TORCH_CHECK(false, "indexed route requires Ascend950");

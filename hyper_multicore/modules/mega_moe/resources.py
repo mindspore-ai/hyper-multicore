@@ -140,11 +140,10 @@ class _MegaMoeExecutionResources:
                     if transport is None:
                         transport = "udma" if active_udma else "mte"
                         self.spec = replace(self.spec, transport_engine=transport)
-                if self.spec.fuse_token_permute or self.spec.fuse_token_unpermute:
-                    if self.spec.precision != "mxfp8" or transport != "udma":
-                        raise ValueError(
-                            f"Token permutation fusion requires MXFP8 with UDMA, got {self.spec.precision}/{transport}"
-                        )
+                if transport != "udma" and (self.spec.fuse_token_permute or self.spec.fuse_token_unpermute):
+                    if self.spec.forward_dispatch_dtype == "mxfp8":
+                        raise ValueError("MXFP8 forward Dispatch requires the UDMA runtime")
+                    self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
                 # Resolve automatic defaults from the active runtime before compiling plans.
                 if specification.get("udma_dual_qp", False) is None:
                     enabled = (self.spec.architecture == 3510 and transport == "udma"
@@ -155,7 +154,7 @@ class _MegaMoeExecutionResources:
                 if self.spec.udma_dual_qp:
                     config = shmem.debug_state()["config"]
                     if transport != "udma" or config["udma_qp_count"] < 2:
-                        raise ValueError("udma_dual_qp requires mte_udma and HYPER_MULTICORE_SHMEM_UDMA_QP_NUM>=2")
+                        raise ValueError("Dual-QP transport requires a SHMEM runtime with both UDMA queues")
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 self.plan = self._initial_plan(tensor)
@@ -258,7 +257,7 @@ class _MegaMoeExecutionResources:
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
-                  "shared_intermediate_size", "shared_expert_add_order", "shared_stage_endpoints", "shared_single_axis",
+                  "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
                   "ep_size", "auto_tokens", "device_route_capacity_factor", "device_route_token_bound",
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",

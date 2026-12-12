@@ -189,7 +189,7 @@ def test_warmup_reuses_all_pending_buffers_without_exporting_warmup():
     with (
         patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
         patch.object(torch_profiler.torch, "empty", side_effect=buffers) as allocate,
-        torch_profiler.mega_kernel_profile(
+        torch_profiler.profile(
             schedule=schedule(wait=0, warmup=1, active=1, repeat=1),
             max_pending_calls=16,
         ) as profiler,
@@ -218,7 +218,7 @@ def test_warmup_reuses_all_pending_buffers_without_exporting_warmup():
 
 def test_annotation_failures_keep_base_trace_at_pending_limit():
     runtime = _FakeRuntime()
-    profiler = torch_profiler.mega_kernel_profile(detailed_task_names=True, max_pending_calls=1)
+    profiler = torch_profiler.profile(detailed_task_names=True, max_pending_calls=1)
 
     def capture_failed(_granularity):
         raise ValueError("missing Wave metadata")
@@ -265,10 +265,10 @@ def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert",
                               rank=2, device_id=7)
     context = SimpleNamespace(runtime=runtime, direction="forward", ordinary_arguments=lambda: ordinary)
-    with torch_profiler.mega_kernel_profile(granularity="wave") as profiler:
+    with torch_profiler.profile(granularity="wave") as profiler:
         assert profiler.lightweight is True
         with profiler.prepare_call(context) as call:
-            assert call.runtime_config is ordinary.runtime_config
+            assert call.runtime_config_tensor is ordinary.runtime_config_tensor
         profiler.prepare_call(context).cancel()
     result = profiler.export_chrome_trace(tmp_path / "trace.json")
     assert result["megaKernelCycleTrace"]["unsupportedWaveCalls"] == {"WholeExpert": 1}
@@ -718,7 +718,7 @@ def test_lightweight_mode_reaches_runtime_and_trace_metadata():
             patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
             patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
             patch.object(torch_profiler, "_PreparedProfileRuntime", return_value=runtime) as prepare,
-            torch_profiler.mega_kernel_profile(lightweight=lightweight) as capture,
+            torch_profiler.profile(lightweight=lightweight) as capture,
         ):
             for _ in range(2):
                 capture.prepare_call(context).complete()
@@ -727,4 +727,4 @@ def test_lightweight_mode_reaches_runtime_and_trace_metadata():
         assert capture._last_trace["megaKernelCycleTrace"]["lightweight"] is lightweight
         assert capture._last_trace["megaKernelCycleTrace"]["profilingFences"] is (not lightweight)
     with unittest.TestCase().assertRaisesRegex(TypeError, "lightweight must be bool"):
-        torch_profiler.mega_kernel_profile(lightweight="true")
+        torch_profiler.profile(lightweight="true")

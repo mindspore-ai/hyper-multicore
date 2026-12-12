@@ -147,7 +147,7 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 | [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
 | [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2 或 4 | A3 BF16 HotReplica Push/Pull、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
-| [test_mega_moe_mxfp8_token_wave](torch/test_mega_moe.py) | 8 张 Ascend 950，32 AIC/卡 | 双 QP 的 256/512 行流水及 Wave 采集，单 QP 的 512 行流水及 task 采集，变长和零 token 的逐字节对照 |
+| [test_mega_moe_mxfp8_token_wave](torch/test_mega_moe.py) | 8 张 Ascend 950，32 AIC/卡 | 256/512 行流水、Wave 和 task 采集、变长和零 token 的逐字节对照 |
 | [test_mega_moe_device_route.py](torch/test_mega_moe_device_route.py) | 按用例为 1 或 2 | 默认/摘要/预算描述一致性、合成 EP64、连续下发、非法计数拒绝及 BF16/MXFP8 预算训练；MXFP8 需要 arch35 |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |
 | [test_mega_moe_profiling.py](torch/test_mega_moe_profiling.py)、[test_mega_moe_tensor_dump.py](torch/test_mega_moe_tensor_dump.py) | 2 | kernel trace 和 tensor dump |

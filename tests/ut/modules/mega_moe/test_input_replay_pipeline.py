@@ -323,11 +323,11 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
 @pytest.mark.parametrize("prioritize_routed", [False, True])
 def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, prioritize_routed):
     """Preserve replay reads, Combine writes, and the local token-gradient read."""
-    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared)
+    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if shared else "none")
     layer = MegaMoeExperts(
         hidden_size=512, intermediate_size=128, num_experts=32, top_k=2, precision="mxfp8",
         shared_intermediate_size=128 if shared else None, recompute_options=recompute,
-        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull", fuse_backward_epilogue=True),
+        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"),
     )
     layer.close()
     spec = MegaMoeSpec(128, 512, 128, 32, 2, None, 2048, 8, None, 7, 32,

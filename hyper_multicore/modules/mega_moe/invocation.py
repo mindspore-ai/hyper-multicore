@@ -109,7 +109,8 @@ def prepare_expert_invocation(
             options["placement_wire_cache"] = placement.wire_cache
         if resources.spec.auto_tokens:
             options["prepare_workspace"] = prepare_workspace
-            if resources.spec.device_route_capacity_factor is not None:
+            if (resources.spec.device_route_capacity_factor is not None
+                    or getattr(resources.spec, "fuse_token_permute", False)):
                 options["prepare_execution"] = prepare_execution or resources.prepare_forward
                 if resources.spec.compute_split is not None:
                     options["size_launch_scratch"] = resources.bounded_wave_scratch_bytes

@@ -406,8 +406,7 @@ def test_push_wave_trace_uses_destination_expert_and_only_labels_local_tiles():
 
 
 @pytest.mark.parametrize(('ep', 'cores', 'rank'), [(8, 32, 2), (64, 24, 63)])
-def test_token_wave_dispatch_matches_filtered_worker_queues(monkeypatch, ep, cores, rank):
-    monkeypatch.setenv('HYPER_MULTICORE_MX_GMM_TILE', 'baseline')
+def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
     scheduler = MegaMoeSchedulerOptions(policy='token_wave')
     tuning = MegaMoeTuningOptions(dispatch_mode='pull', dispatch_split=256, scheduler=scheduler)
     spec = MegaMoeSpec(

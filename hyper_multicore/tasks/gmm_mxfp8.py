@@ -2,7 +2,6 @@
 """Versioned MX GMM side records; the existing runtime task ABI stays unchanged."""
 
 import ctypes
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -45,7 +44,7 @@ class MxGmmDescriptor(ctypes.LittleEndianStructure):
 
 def resolve_mx_gmm_tile(tile: str | None = None) -> str:
     """Resolve the configured GMM tile before encoding a descriptor."""
-    tile = os.environ.get('HYPER_MULTICORE_MX_GMM_TILE', 't6') if tile is None else tile
+    tile = 't6' if tile is None else tile
     if tile not in MX_GMM_TILES:
         raise ValueError(f'Unsupported MX GMM tile: {tile}; expected one of {tuple(MX_GMM_TILES)}')
     return tile
@@ -63,7 +62,7 @@ def make_mx_gmm_descriptor(
 
     Group-list offset selects an expert endpoint in the original cumulative list.
     The worker replaces M (NN/NT) or K (TN) with that expert's actual received rows.
-    Set HYPER_MULTICORE_MX_GMM_TILE before plan construction, or pass an explicit tile choice.
+    The task builder may supply an explicit tile; the standard path uses t6.
     """
     if layout not in MX_GMM_LAYOUTS:
         raise ValueError(f'Unsupported MX GMM layout: {layout}')

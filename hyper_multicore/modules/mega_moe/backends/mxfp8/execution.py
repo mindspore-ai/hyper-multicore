@@ -187,7 +187,7 @@ class MXFP8Execution:
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
-        launch_graph = partial(launch_mxfp8_experts, spec=runtime.spec, direction=direction)
+        launch_graph = partial(launch_mxfp8_experts, direction=direction)
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
@@ -306,7 +306,10 @@ class MXFP8Execution:
                     received_probs = torch.empty(capacity, dtype=torch.float32, device=device)
                 else:
                     token_ids = received_probs = route.unpermute_mapping[:0]
-                buffers.extend((route.unpermute_mapping, workspace.dispatch_indices, index_staging,
+                index_layout = route.indexed_layout_mapping
+                if index_layout is None:
+                    index_layout = route.unpermute_mapping
+                buffers.extend((index_layout, workspace.dispatch_indices, index_staging,
                                 token_ids, received_probs))
             if quantize_source:
                 if pull and pack_scales:
@@ -347,13 +350,12 @@ class MXFP8Execution:
                       kernel_metadata.combine_src_off, kernel_metadata.combine_size) if retain_backward else ())
             if shared is not None:
                 shared_output = shared['output']
-                output = (output + shared_output if spec.shared_expert_add_order == 'routed_first'
-                          else shared_output + output)
+                output = output + shared_output
                 if retain_backward:
-                    if spec.recompute.shared_activation:
+                    if spec.recompute.shared != "none":
                         shared['activation_col'] = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
                         shared['activation_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
-                    if spec.recompute.shared_full:
+                    if spec.recompute.shared == "full":
                         shared['x_col'] = hidden
                         shared['x_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
                         shared['gate_up'] = hidden.new_empty(0)
@@ -445,7 +447,7 @@ class MXFP8Execution:
                     multicore_ops.moe_token_permute_from_mapping_out(
                         original_hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs,
                         workspace.routed_buffer[:probs.numel()], probs.new_empty(probs.numel()))
-            if shared_weights is not None and spec.recompute.shared_full:
+            if shared_weights is not None and spec.recompute.shared == "full":
                 sx, scale, gate_up = _replay_shared_up(shared_saved[1], shared_forward_weight1,
                                                       spec.shared_intermediate_size)
                 shared_saved[1], shared_saved[2], shared_saved[5] = sx, scale, gate_up
@@ -523,7 +525,7 @@ class MXFP8Execution:
                     dy, spec.shared_intermediate_size, partial_dtype, shared_saved, *shared_weights,
                     destinations=direct[2:],
                 )
-                if spec.recompute.shared_activation:
+                if spec.recompute.shared != "none":
                     shared['activation_col'], shared['activation_col_scale'] = _column_buffers(
                         dy.shape[0], spec.shared_intermediate_size, 1, device)
                 shared['bmm'] = plan.backward.bmm

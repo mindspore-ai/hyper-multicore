@@ -23,7 +23,7 @@ from itertools import accumulate
 from typing import Any, Callable, Sequence
 
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
-from hyper_multicore.diagnostics.common.graph import operator_diagnostic_name
+from hyper_multicore.diagnostics.common.graph import operator_stage_name
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
 from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
@@ -246,19 +246,19 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
     quant, activation, first, last = (('quant_x', 'swiglu_quant', 'up', 'down') if direction == 'forward'
                                       else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
     quant_ops = (activation,) if direction == 'forward' and spec.forward_dispatch_dtype == 'mxfp8' else (quant, activation)
-    quant_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in quant_ops)
-    wave_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (first, last))
+    quant_stages = tuple(operator_stage_name(graph.get_op(op)) for op in quant_ops)
+    wave_stages = tuple(operator_stage_name(graph.get_op(op)) for op in (first, last))
     transport = {}
     # A Pull reads its local destination. A Combine writes from its local source.
     for role, offset_slot in (('dispatch', 0), ('combine', 2)):
         op = graph.get_op(role)
         positions = op.param_positions
         mode = spec.dispatch_mode if role == 'dispatch' else 'combine'
-        transport[operator_diagnostic_name(op)] = (
+        transport[operator_stage_name(op)] = (
             buffers[positions[offset_slot]], buffers[positions[3]], op.split_value, mode)
     replay_dispatch = None
     if direction == 'backward' and uses_wave_input_replay(spec):
-        replay_dispatch = tuple(operator_diagnostic_name(graph.get_op(role))
+        replay_dispatch = tuple(operator_stage_name(graph.get_op(role))
                                 for role in ('restore_input_dispatch', 'dispatch'))
     return partial(_capture_token_wave_annotation, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
                    descriptor=host.wave_descriptor, scratch=buffers[-1],

@@ -127,6 +127,7 @@ class PreparedTopKRoute:
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
+    indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -657,7 +658,7 @@ def prepare_topk_route(
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
-    if spec.device_route_capacity_factor is not None:
+    if spec.device_route_capacity_factor is not None or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
         if select_placement is not None:
@@ -1237,27 +1238,34 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                            prepare_local: Callable[[], Any] | None = None,
                            size_launch_scratch: Callable[[int], int] | None = None, *,
                            probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
-    """Keep current counts on Device and size activations from the aligned average load.
+    """Prepare indexed or bounded route operands from the current count exchange.
 
-    Indexed Push can use a common source bound for unequal input lengths.
-    Actual counts, input lengths and gradient participation are validated by the
-    metadata kernel before expert execution. No exact receive count is cached.
+    Exact routing reads its invocation summary before allocating, while bounded routing
+    validates its configured envelope on Device. Indexed Pull uses equal physical
+    record strides across the EP group even when actual input lengths differ.
     """
     pull = spec.dispatch_mode == "pull"
     if prepare_workspace is None:
         raise RuntimeError("MegaMoE device routing requires automatic workspace management")
     from hyper_multicore._device import device_ub_bytes  # pylint: disable=import-outside-toplevel
     tokens = hidden.shape[0]
+    exact = spec.device_route_capacity_factor is None
     token_bound = spec.device_route_token_bound
     reserved_tokens = tokens if token_bound is None else token_bound
-    capacity = _device_route_capacity(spec, reserved_tokens)
     plan_tokens = max(128, _align_capacity(reserved_tokens))
+    capacity = 0 if exact else _device_route_capacity(spec, reserved_tokens)
+    maximum = capacity
     indexed_dispatch = spec.fuse_token_permute
     quantize_source = spec.forward_dispatch_dtype == "mxfp8"
     push_wave_rows = 0 if pull else spec.compute_split or 0
+    index_layout_mapping = mapping = None
+
+    def _workspace_needs_growth() -> bool:
+        return (workspace.routed_slots < plan_tokens * spec.top_k
+                or (workspace.source_buffer is None if pull else workspace.expert_capacity < maximum))
 
     def prepare_source():
-        prepare_workspace(plan_tokens, capacity)
+        prepare_workspace(plan_tokens, maximum)
         if indexed_dispatch:
             if not pull:
                 return None, mapping
@@ -1267,17 +1275,16 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             return source[:flat_ids.numel()], mapping
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     caller = torch.npu.current_stream(hidden.device)
-    needs_growth = (workspace.routed_slots < plan_tokens * spec.top_k
-                    or (workspace.source_buffer is None if pull else workspace.expert_capacity < capacity))
+    needs_growth = not exact and _workspace_needs_growth()
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
-    single_stream = spec.ep_size > 1 and not needs_growth and not invalid_preparation
+    single_stream = not exact and spec.ep_size > 1 and not needs_growth and not invalid_preparation
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
     scratch_bytes, local = 0, None
     with stream_scope as stream:
         with torch.npu.stream(stream):
-            if indexed_dispatch:
+            if indexed_dispatch and not (exact and pull):
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
             # The existing device validation also checks that every source uses the same row layout.
             layout_bit = _INDEXED_SOURCE_MASK if indexed_dispatch else 0
@@ -1287,7 +1294,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                 hidden, flat_ids, spec, supplied_counts, autograd_mask | layout_bit, workspace, stream=stream)
             gathered, work = _start_dynamic_gather(payload, spec)
             try:
-                if size_launch_scratch is not None and pull:
+                if size_launch_scratch is not None and pull and not exact:
                     scratch_bytes = size_launch_scratch(plan_tokens)
                 if single_stream:
                     # Let the count exchange run while the caller stream permutes into the source buffer.
@@ -1295,9 +1302,19 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             finally:
                 if work is not None:
                     work.wait()  # Metadata must see the completed count exchange.
-            if spec.shared_intermediate_size is not None:
-                # Converge tiling errors before preparing a local plan or launching the bounded kernel.
-                _validate_route_flags(gathered[:, :3].tolist())
+            if exact:
+                summary, _ = _read_dynamic_route(gathered, spec)
+                capacity, plan_tokens, maximum = summary[:3]
+                token_bound = plan_tokens
+                if maximum > (2**31 - 1) // spec.hidden_size:
+                    raise RuntimeError("MegaMoE receive capacity exceeds native INT32 size limits")
+                needs_growth = _workspace_needs_growth()
+                if pull:
+                    index_layout_mapping = torch.empty(
+                        plan_tokens * spec.top_k, dtype=torch.int32, device=hidden.device)
+                    mapping = index_layout_mapping[:flat_ids.numel()]
+                    if size_launch_scratch is not None:
+                        scratch_bytes = size_launch_scratch(plan_tokens)
             args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
                     capacity, tokens, spec.top_k)
             if indexed_dispatch:
@@ -1306,7 +1323,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     # Validate group geometry on Device before entering the collective Heap growth.
                     # Only the packed records and directory have to survive the rebind.
                     record_start, index_words = indexed_route_words(
-                        flat_ids.numel(), spec.ep_size, wave_experts=spec.num_experts if push_wave_rows else 0)
+                        plan_tokens * spec.top_k if exact and pull else flat_ids.numel(), spec.ep_size,
+                        wave_experts=spec.num_experts if push_wave_rows else 0)
                     index_storage = torch.empty(index_words, dtype=torch.int32, device=hidden.device)
                 elif not single_stream:
                     # The caller claims the workspace later. Order this side-stream write first.
@@ -1353,14 +1371,14 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     elements = (None if spec.hidden_size == 1 else
                 (spec.hidden_size, RouteMetadata(*views[7:], *geometry)))
     metadata = RouteMetadata(*views[:7], *geometry, _elements=elements)
-    # Cold-expert gradient clearing stays Device-side; no active-expert summary
-    # is read back just to bypass that small kernel.
+    if exact:
+        metadata = metadata.with_active_experts(summary.all_experts_active, tokens, plan_tokens)
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
         received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
-        maximum_received_slots=capacity, metadata=metadata, forward_preparation=prepared,
+        maximum_received_slots=maximum, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
-        indexed_dispatch=indexed_dispatch, dispatch_records=records)
+        indexed_dispatch=indexed_dispatch, dispatch_records=records, indexed_layout_mapping=index_layout_mapping)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

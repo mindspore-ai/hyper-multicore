@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe import invocation, workspace
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, shared_expert
@@ -331,7 +331,8 @@ def test_shared_single_axis_follows_the_saved_backward_operands(activation, full
     spec = MegaMoeSpec(384, 512, 128, 32, 2, 1.0, 768, 8, None, 0, 4,
                        precision='mxfp8', architecture=3510, shared_intermediate_size=128,
                        shared_single_axis=True, ready_depth=8, shared_stage_endpoints=('down', 'dx'),
-                       recompute=MegaMoeRecomputeOptions(shared_activation=activation, shared_full=full))
+                       recompute=MegaMoeRecomputeOptions(
+                           shared="full" if full else "activation" if activation else "none"))
     tilings = shared_expert.prepare_shared_tilings(spec, 257, 'cpu', with_backward=True)
     forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
     stages = _tasks_by_stage(forward)
@@ -727,8 +728,6 @@ def test_shared_expert_public_configuration_and_weight_shapes():
         MegaMoeExperts(**sizes, shared_intermediate_size=64)
     with pytest.raises(ValueError, match='positive multiple of 64'):
         MegaMoeExperts(**sizes, precision='mxfp8', shared_intermediate_size=63)
-    with pytest.raises(ValueError, match='shared_expert_add_order'):
-        MegaMoeExperts(**sizes, numerics_options=MegaMoeNumericsOptions(shared_expert_add_order='invalid'))
     layer = MegaMoeExperts(**sizes, precision='mxfp8', shared_intermediate_size=256)
     try:
         hidden = torch.empty(1, 64, dtype=torch.bfloat16)

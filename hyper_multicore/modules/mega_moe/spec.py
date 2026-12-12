@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -123,7 +122,6 @@ class MegaMoeSpec:
     lowering: str = "auto"
     compact_pull: bool = False
     shared_intermediate_size: int | None = None
-    shared_expert_add_order: str = "routed_first"
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
     shared_single_axis: bool = False
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
@@ -156,16 +154,6 @@ class MegaMoeSpec:
     def routed_slots(self) -> int:
         """Return routed rows produced by local Top-K expansion."""
         return self.local_num_tokens * self.top_k
-
-
-def _device_route_capacity_factor() -> float | None:
-    """Resolve the device routing capacity factor once per executor."""
-    enabled = os.environ.get("HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE", "0")
-    if enabled not in ("0", "1"):
-        raise ValueError("HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE must be 0 or 1")
-    # The supported device-routing contract uses the average receive load.
-    # Keep the effective bound internal to the execution specification.
-    return 1.0 if enabled == "1" else None
 
 
 def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
@@ -357,7 +345,6 @@ def bind_mega_moe_spec(
         lowering=specification.get("lowering", "auto"),
         compact_pull=specification.get("compact_pull", False),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
-        shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
         shared_single_axis=specification.get("shared_single_axis", False),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),

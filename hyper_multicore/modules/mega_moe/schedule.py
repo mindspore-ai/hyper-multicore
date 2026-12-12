@@ -34,8 +34,8 @@ def validate_schedule_options(options):
     if options.policy is not None:
         describe_schedule_policy(options.policy)
     value = options.queue_ready_lookahead
-    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1, 8)):
-        raise ValueError('MegaMoE queue ready lookahead must be 0, 1 or 8')
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_READY_LOOKAHEAD:
+        raise ValueError(f"MegaMoE queue ready lookahead must be an integer in [1, {MAX_READY_LOOKAHEAD}]")
     if not isinstance(options.prioritize_routed, bool):
         raise TypeError('prioritize_routed must be a boolean')
     if options.input_replay_quant not in ('deferred', 'first_expert'):
@@ -57,8 +57,8 @@ def resolve_compute_split(tuning, scheduler, precision):
         return None
     if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and tuning.forward_dispatch_dtype != 'mxfp8'):
         raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
-    if scheduler.queue_ready_lookahead is not None or scheduler.lowering != 'auto':
-        raise ValueError('token_wave requires queue_ready_lookahead=None and lowering="auto"')
+    if scheduler.lowering != 'auto':
+        raise ValueError('token_wave requires lowering="auto"')
     if split is None:
         return 256
     if type(split) is not int or split not in (256, 512):
@@ -220,7 +220,7 @@ def describe_schedule_policy(name):
     if name not in _POLICIES:
         raise ValueError(f'Unknown MegaMoE schedule policy {name!r}; available: {list_schedule_policies()}')
     return {'name': name, 'precision': ['bf16', 'mxfp8'], 'phases': ['forward', 'backward'],
-            'queue_ready_lookahead': [0, 1, 8], 'transport_fifo': True,
+            'queue_ready_lookahead': list(range(1, MAX_READY_LOOKAHEAD + 1)), 'transport_fifo': True,
             'architecture': 'arch35'}
 
 

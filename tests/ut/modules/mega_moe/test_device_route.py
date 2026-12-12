@@ -25,37 +25,36 @@ from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.route import _prepare_bounded_route, _unpack_route_offsets
-from hyper_multicore.modules.mega_moe.spec import _device_route_capacity, _device_route_capacity_factor
+from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
 from tests.ut.modules.mega_moe.test_preparation import specification, packed_metadata
 
 
-def test_device_route_is_opt_in_and_resolved_once(monkeypatch):
-    """Resolve the device routing option when constructing the module."""
-    monkeypatch.delenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', raising=False)
-    assert _device_route_capacity_factor() is None
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '1')
-    module = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
-                           tuning_options=MegaMoeTuningOptions(dispatch_mode='pull'))
-    assert _device_route_capacity_factor() == 1.0
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '0')
-    assert _device_route_capacity_factor() is None
-    # The resolved option is internal and has no public accessor.
-    specification_at_creation = module._resource_group.specification  # pylint: disable=protected-access
-    assert specification_at_creation['device_route_capacity_factor'] == 1.0
-    assert not hasattr(module, 'device_route_capacity_factor')
+def test_device_route_is_opt_in_and_resolved_once():
+    """Keep exact and bounded selection local to the executor configuration."""
+    kwargs = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 2}
+    # pylint: disable=protected-access
+    exact = MegaMoeExperts(**kwargs)
+    bounded = MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(route_mode="bounded_device"))
+    try:
+        assert exact._resource_group.specification['device_route_capacity_factor'] is None
+        assert bounded._resource_group.specification['device_route_capacity_factor'] == 1.0
+    finally:
+        exact.close()
+        bounded.close()
 
 
-def test_device_route_rejects_push(monkeypatch):
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', '1')
+def test_device_route_rejects_bf16_push():
     with pytest.raises(ValueError, match='requires Pull'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
-                       tuning_options=MegaMoeTuningOptions(dispatch_mode='push'))
+                       tuning_options=MegaMoeTuningOptions(dispatch_mode='push', route_mode='bounded_device'))
 
 
-def test_invalid_device_route_setting_is_rejected(monkeypatch):
-    monkeypatch.setenv('HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE', 'true')
-    with pytest.raises(ValueError, match='must be 0 or 1'):
-        _device_route_capacity_factor()
+def test_invalid_device_route_setting_is_rejected():
+    kwargs = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 2}
+    with pytest.raises(ValueError, match='route_mode must be exact or bounded_device'):
+        MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(route_mode='invalid'))
+    with pytest.raises(ValueError, match='token_bound requires bounded_device'):
+        MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(device_route_token_bound=4096))
 
 
 def test_receive_bound_uses_known_input_not_received_counts():
@@ -112,7 +111,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     ids = flat_ids.view(tokens, top_k)
     probabilities = torch.ones_like(ids, dtype=torch.float32)
     counts = torch.zeros((ep, experts), dtype=torch.int32)
-    metadata = _unpack_route_metadata(*packed_metadata(counts, spec), spec, plan_tokens)
+    metadata = _unpack_route_offsets(*packed_metadata(counts, spec), spec, plan_tokens)
     fields = ('dispatch_src_off', 'dispatch_target_off', 'dispatch_size', 'combine_src_off',
               'combine_target_off', 'combine_size', 'group_list')
     views = [getattr(metadata.for_kernel(unit), attr) for unit in (1, spec.hidden_size) for attr in fields]
@@ -168,6 +167,54 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     assert any(tensor is submitted_indices[0] for tensor in recorded_tensors) == (initial_tokens < plan_tokens)
     assert int(workspace.dispatch_indices[expected_sort_words]) == 5
     assert int(workspace.dispatch_indices[expected_end - 1]) == 5
+
+
+def test_exact_indexed_pull_keeps_actual_mapping_and_common_record_stride(monkeypatch):
+    """Different source lengths share a record stride while retaining only real token slots."""
+    spec = replace(specification(), fuse_token_permute=True, device_route_capacity_factor=None)
+    hidden = torch.ones((3, spec.hidden_size), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+    wire = torch.tensor([[0, 3, 15, 3, 3, 0, 0], [0, 129, 15, 10, 10, 119, 119]], dtype=torch.int32)
+    counts = wire[:, 3:]
+    metadata = _unpack_route_offsets(*packed_metadata(counts, spec), spec, 256)
+    fields = ('dispatch_src_off', 'dispatch_target_off', 'dispatch_size', 'combine_src_off',
+              'combine_target_off', 'combine_size', 'group_list')
+    views = [getattr(metadata.for_kernel(unit), name) for unit in (1, spec.hidden_size) for name in fields]
+    workspace = SimpleNamespace(routed_slots=0, source_buffer=None, dispatch_indices=None,
+                                route_preparation_stream=Mock())
+    extent = 256 * spec.top_k
+    record_begin, scratch_words = 6 * extent, 8 * extent + 3 * spec.ep_size
+
+    def _reserve(tokens, maximum):
+        assert (tokens, maximum) == (256, 238)
+        workspace.routed_slots = extent
+        workspace.source_buffer = torch.empty((extent, spec.hidden_size), dtype=hidden.dtype)
+        workspace.dispatch_indices = torch.zeros(scratch_words, dtype=torch.int32)
+
+    def _indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+        assert operands[4:7] == (26, 3, 2)
+        assert pull and not scratch_bytes and not wave_compute_rows and source_token_bound == 256
+        assert operands[9].numel() == ids.numel()
+        storage = operands[10]
+        assert storage.numel() == scratch_words
+        storage[record_begin:].fill_(5)
+        return views
+
+    monkeypatch.setattr(route.torch.npu, 'current_stream', lambda _: Mock())
+    monkeypatch.setattr(route.torch.npu, 'stream', lambda _: nullcontext())
+    monkeypatch.setattr(route, '_dynamic_route_payload', lambda *_, **__: (counts[0], wire, False))
+    monkeypatch.setattr(route, '_start_dynamic_gather', lambda *_: (wire, Mock()))
+    monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', _indexed)
+    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda *_: None)
+    monkeypatch.setattr('hyper_multicore._device.device_ub_bytes', lambda _: 256 * 1024)
+    result = _prepare_bounded_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, _reserve,
+                                    probabilities=torch.ones_like(ids, dtype=torch.float32))
+    assert result.indexed_dispatch and result.maximum_received_slots == 238
+    assert result.metadata.expert_capacity == 26
+    assert result.unpermute_mapping.numel() == ids.numel()
+    assert result.indexed_layout_mapping.numel() == extent
+    assert result.unpermute_mapping.data_ptr() == result.indexed_layout_mapping.data_ptr()
+    assert int(workspace.dispatch_indices[record_begin]) == 5
 
 
 @pytest.mark.parametrize("tokens", [4045, 4096])

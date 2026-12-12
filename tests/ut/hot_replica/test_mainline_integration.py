@@ -49,7 +49,7 @@ def test_unsupported_configuration_fails_before_binding(precision, mode, planner
         )
 
 
-@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("mode", [None, "push", "pull"])
 def test_bf16_transports_accept_the_same_placement_limits(mode):
     """Both transports bind explicit topology, receive and guest-slot settings."""
     with patch.object(module, "_resolve_ep_size", return_value=2):
@@ -60,7 +60,7 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
         )
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access
-        assert spec["dispatch_mode"] == mode and spec["hot_replica"]
+        assert spec["dispatch_mode"] == (mode or "push") and spec["hot_replica"]
         limits = spec["replica_slots_per_rank"], spec["receive_capacity_percent"], spec["cross_node_cost"]
         owner = SimpleNamespace(spec=MegaMoeSpec(128, 128, 128, 16, 2, None, 256, 2, None, 0, 24))
         owner.placement = PlacementResources(owner, spec, False)
