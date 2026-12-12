@@ -181,6 +181,7 @@ class _HeapManager:
         self._configured = False
         self._runtime_attached = False
         self._roce_fallback: bool | None = None
+        self._pending_roce_growth = False
         self._lock = threading.RLock()
 
     @property
@@ -254,7 +255,8 @@ class _HeapManager:
                         value=tuple(layouts),
                     )
                     required = self._required_bytes(layouts)
-                    if required > self.heap_bytes or growth is not None:
+                    defer = self._pending_roce_growth and all(layout.token_capacity is not None for layout in layouts)
+                    if growth is not None or (required > self.heap_bytes and not defer):
                         heap_bytes = self._budget(required)
                         if self.workspaces and not allow_resize:
                             raise RuntimeError("Cannot grow SHMEM while a static Pull workspace is bound")
@@ -367,12 +369,16 @@ class _HeapManager:
 
         layouts = [_workspace_layout(entry.specification, self.dtype) for entry in self.entries]
         heap_bytes = self._budget(self._required_bytes(layouts))
-        if heap_bytes > min(peer[1] for peer in peers):
+        needs_growth = heap_bytes > min(peer[1] for peer in peers)
+        # Automatic owners agree on their first route before allocating or leasing any storage.
+        self._pending_roce_growth = needs_growth and all(layout.token_capacity is not None for layout in layouts)
+        if needs_growth and not self._pending_roce_growth:
             self._restart(layouts, heap_bytes)
         else:
             for entry, layout in zip(self.entries, layouts):
                 entry.layout = layout
-            self.heap_bytes = heap_bytes
+            if not needs_growth:
+                self.heap_bytes = heap_bytes
         self._roce_fallback = True
 
     def detach_runtime(self) -> None:
@@ -385,6 +391,7 @@ class _HeapManager:
             shmem.release()
             self._runtime_attached = False
             self._roce_fallback = None
+            self._pending_roce_growth = False
 
     def bind(
         self,
@@ -459,9 +466,9 @@ class _HeapManager:
         with self.access():
             entry = self._entry_for_workspace(workspace)
             growth = self._token_growth_layouts(entry, tokens, received)
-            if growth is None:
+            if growth is None and not self._pending_roce_growth:
                 return entry.bound_spec
-            _, layouts = growth
+            layouts = growth[1] if growth is not None else [item.layout for item in self.entries]
             required = self._required_bytes(layouts)
             heap_bytes = self._budget(required)
             self._restart(layouts, heap_bytes)
@@ -718,6 +725,7 @@ class _HeapManager:
             if entry.workspace is not None:
                 entry.workspace.capacity_floor = layout.receive_capacity
         self.heap_bytes = heap_bytes
+        self._pending_roce_growth = False
         self._record_growth(started, old_bytes, stages_ms=stages_ms)
 
     def _record_growth(self, started: float, old_bytes: int, **details: Any) -> None:

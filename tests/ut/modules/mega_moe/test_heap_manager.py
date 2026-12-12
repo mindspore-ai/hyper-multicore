@@ -439,6 +439,85 @@ class TestMegaMoeHeapManager(unittest.TestCase):
                 self.assertEqual(manager.entries[0].layout, direct if peer_mte else fallback)
                 self.assertEqual(restart.call_count, int(not peer_mte))
 
+    def _lazy_roce_root(self, *modes: str) -> _HeapManager:
+        """Reserve automatic workspaces before discovering a mixed EP group."""
+        manager = _HeapManager(self.root_group, self.reference)
+        specs = [{"local_num_tokens": 128, "hidden_size": 4096, "num_experts": 48, "top_k": 8,
+                  "ep_size": 8, "dispatch_mode": mode, "initial_capacity_factor": 1.25 if mode == "push" else 1.0,
+                  "transport_engine": "roce", "auto_tokens": True} for mode in modes]
+        manager.reserve(tuple((spec, _workspace_layout(spec, torch.bfloat16)) for spec in specs), allow_resize=True)
+        state = {"all_peers_mte_reachable": False,
+                 "config": {"data_engine": "mte_roce", "heap_size_bytes": manager.heap_bytes}}
+        with patch.object(shmem, "acquire"), patch.object(shmem, "debug_state", return_value=state):
+            manager.attach_runtime()
+        return manager
+
+    @staticmethod
+    def _bind_roce_workspace(manager: _HeapManager, index: int, factor: float = 1.25) -> MegaMoeWorkspace:
+        """Bind without allocating any buffers, as on the first automatic forward."""
+        entry = manager.entries[index]
+        spec = MegaMoeSpec(**entry.specification, intermediate_size=1408, ep_group=None, rank_id=0,
+                           num_cube_cores=24, receive_capacity=entry.layout.receive_capacity,
+                           capacity_growth_factor=factor)
+        workspace = MegaMoeWorkspace(shared=True)
+        workspace.transport_engine = spec.transport_engine
+        workspace.capacity_floor = manager.bind(workspace, spec, entry.specification)
+        return workspace
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_first_roce_route_commits_all_lazy_reservations(self) -> None:
+        """Merge discovery and first route growth, including an empty or already fitting first route."""
+        for mode, other in (("push", "pull"), ("pull", "push")):
+            for tokens, received in ((0, 0), (128, 32), (4096, 33014)):
+                with (self.subTest(mode=mode, tokens=tokens),
+                      patch.object(shmem, "_restart", side_effect=self._cpu_restart) as restart):
+                    manager = self._lazy_roce_root(mode, other)
+                    self.assertTrue(manager.roce_fallback)
+                    initial = manager.heap_bytes
+                    workspace = self._bind_roce_workspace(manager, 0)
+                    restart.assert_not_called()
+                    spec = manager.ensure_token_capacity(workspace, tokens, received)
+                    self.assertGreaterEqual(spec.local_num_tokens, tokens)
+                    self.assertGreaterEqual(spec.receive_capacity, received)
+                    self.assertGreater(manager.heap_bytes, initial)
+                    self.assertEqual(manager.heap_bytes, manager._required_bytes([e.layout for e in manager.entries]))
+                    self.assertEqual(manager.entries[1].layout,
+                                     _workspace_layout(manager.entries[1].specification, torch.bfloat16))
+                    second = self._bind_roce_workspace(manager, 1)
+                    manager.ensure_token_capacity(second, 128, 0)
+                    manager.ensure_token_capacity(workspace, tokens, received)
+                    self.assertEqual(restart.call_count, 1)
+
+    def test_retry_deferred_roce_growth_after_preflight_failure(self) -> None:
+        """A second lazy binding and a failed preflight cannot silently consume pending growth."""
+        with (patch.object(shmem, "_restart", side_effect=self._cpu_restart) as restart,
+              patch.object(_lifecycle, "_runtime_is_healthy", return_value=True)):
+            manager = self._lazy_roce_root("push", "pull")
+            workspace = self._bind_roce_workspace(manager, 0)
+            manager.reserve((), allow_resize=True)
+            self._bind_roce_workspace(manager, 1)
+            restart.assert_not_called()
+            workspace.in_use = True
+            with self.assertRaisesRegex(RuntimeError, "active workspace lease"):
+                manager.ensure_token_capacity(workspace, 128, 0)
+            self.assertEqual(manager.epoch, 0)
+            workspace.in_use = False
+            manager.ensure_token_capacity(workspace, 128, 0)
+            self.assertEqual(manager.epoch, 1)
+
+    def test_roce_discovery_checks_fixed_heap_before_binding(self) -> None:
+        """Reject an insufficient cap immediately and reuse an adequate fixed heap for tiny routes."""
+        with (patch.dict(heap_manager_module.os.environ, {"HYPER_MULTICORE_SHMEM_HEAP_SIZE": str(20 * 1024**2)}),
+              patch.object(shmem, "release") as release, patch.object(shmem, "_restart") as restart):
+            with self.assertRaisesRegex(RuntimeError, "HEAP_SIZE"):
+                self._lazy_roce_root("pull")
+            release.assert_called_once()
+            heap_manager_module.os.environ["HYPER_MULTICORE_SHMEM_HEAP_SIZE"] = str(64 * 1024**2)
+            manager = self._lazy_roce_root("pull")
+            manager.ensure_token_capacity(self._bind_roce_workspace(manager, 0), 128, 0)
+            restart.assert_not_called()
+
     def test_restart_binds_materialized_workspaces_and_preserves_lazy_entries(self) -> None:
         """Bind ordered result slices for shared and private workspaces around one lazy entry."""
         specifications = ({"name": "push"}, {"name": "lazy"}, {"name": "pull"})
