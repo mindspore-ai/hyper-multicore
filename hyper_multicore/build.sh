@@ -195,6 +195,12 @@ function validate_multicore_vendor() {
         aclnnHyperMegaGateRouteGetWorkspaceSize
         aclnnHyperMegaGateRouteGrad
         aclnnHyperMegaGateRouteGradGetWorkspaceSize
+        aclnnHyperMegaKda
+        aclnnHyperMegaKdaGetWorkspaceSize
+        aclnnHyperMegaKdaGrad
+        aclnnHyperMegaKdaGradGetWorkspaceSize
+        aclnnHyperMegaKdaDecode
+        aclnnHyperMegaKdaDecodeGetWorkspaceSize
     )
 
     if [[ -n "${build_log}" ]]; then
@@ -232,8 +238,14 @@ function validate_multicore_vendor() {
         if [[ "${kernel_layout}" == "architecture" ]]; then
             read -r kernel_id _ <<< "$("${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/soc_selection.py" --groups "${soc}")"
         fi
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
+        local -a expected_ops=(
+            hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad
+            hyper_mega_gate_route hyper_mega_gate_route_grad
+        )
+        if [[ "${soc}" != "ascend950" ]]; then
+            expected_ops+=(hyper_mega_kda hyper_mega_kda_grad hyper_mega_kda_decode)
+        fi
+        for op_name in "${expected_ops[@]}"; do
             mapfile -t artifacts < <(
                 find "${vendor_root}/op_impl/ai_core/tbe/kernel/${kernel_id}/${op_name}" \
                     -maxdepth 1 -type f -name '*.o' -print 2>/dev/null
@@ -263,8 +275,7 @@ function validate_multicore_vendor() {
         require_nonempty_artifact \
             "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/binary_info_config.json" \
             "${soc} binary index"
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
+        for op_name in "${expected_ops[@]}"; do
             require_nonempty_artifact \
                 "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/${op_name}.json" \
                 "${soc} ${op_name} binary config"

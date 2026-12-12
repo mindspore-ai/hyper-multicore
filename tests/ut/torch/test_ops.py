@@ -130,3 +130,67 @@ with patch.object(torch.ops, 'load_library') as load:
         result = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[3],
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_mega_kda_ops_wrappers_and_varlen_guard(self):
+        """Feature: MegaKda torch.ops wrappers and varlen metadata guard.
+        Description: Forward mega_kda, mega_kda_grad, and mega_kda_decode through mocked ops and test has_varlen guard.
+        Expectation: Wrappers forward exact arguments and reject has_varlen=True when varlen_meta is None.
+        """
+        dummy = ops.torch.zeros((1,), dtype=ops.torch.bfloat16)
+        with (
+            patch.object(ops, "_load_native") as load_native,
+            patch("hyper_multicore.modules.mega_kda.graph.device_core_limit", return_value=20),
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda", create=True) as fwd_op,
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda_grad", create=True) as bwd_op,
+            patch.object(ops.torch.ops.hyper_multicore, "mega_kda_decode", create=True) as dec_op,
+        ):
+            fwd_args = (dummy,) * 19
+            with self.assertRaisesRegex(ValueError, "varlen_meta is required"):
+                ops.mega_kda(
+                    *fwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    head_groups=1, num_segs=1, has_lower_bound=True, lower_bound=-5.0,
+                    norm_eps=1e-6, scale=0.088, has_varlen=True,
+                )
+            self.assertIs(
+                ops.mega_kda(
+                    *fwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    head_groups=1, num_segs=1, has_lower_bound=True, lower_bound=-5.0,
+                    norm_eps=1e-6, scale=0.088,
+                ),
+                fwd_op.return_value,
+            )
+            bwd_args = (dummy,) * 17
+            with self.assertRaisesRegex(ValueError, "varlen_meta is required"):
+                ops.mega_kda_grad(
+                    *bwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    cp_mode=0, has_lower_bound=True, lower_bound=-5.0, norm_eps=1e-6, scale=0.088,
+                    has_varlen=True,
+                )
+            self.assertIs(
+                ops.mega_kda_grad(
+                    *bwd_args, num_heads=2, head_dim=128, chunk_size=64, cp_size=1, cp_rank=0,
+                    cp_mode=0, has_lower_bound=True, lower_bound=-5.0, norm_eps=1e-6, scale=0.088,
+                ),
+                bwd_op.return_value,
+            )
+            meta = ops.torch.zeros((1,), dtype=ops.torch.int32)
+            dec_args = (dummy,) * 15 + (meta, meta, meta.new_zeros(2))
+            self.assertIs(ops.mega_kda_decode(*dec_args, num_heads=2, head_dim=128), dec_op.return_value)
+            for op in (bwd_op, dec_op):
+                config = op.call_args.args[18]
+                self.assertEqual(config.dtype, ops.torch.uint8)
+                self.assertGreater(config.numel(), 64)
+            self.assertEqual(load_native.call_count, 5)
+            with self.assertRaisesRegex(ValueError, "chunk_size=64"):
+                ops.mega_kda_grad(
+                    *bwd_args, num_heads=2, head_dim=128, chunk_size=0, cp_size=1, cp_rank=0,
+                    cp_mode=0, has_lower_bound=True, lower_bound=-5.0, norm_eps=1e-6, scale=0.088,
+                )
+            for invalid in ((meta.view(1, 1), meta, meta.new_zeros(2)), (meta, meta.new_empty(1, 0), meta),
+                            (meta, meta, meta), (meta, meta, meta.new_empty(2, 1))):
+                with self.assertRaisesRegex(ValueError, "slot_indices"):
+                    ops.mega_kda_decode(*dec_args[:15], *invalid, num_heads=2, head_dim=128)
+            bwd_op.assert_called_once()
+            dec_op.assert_called_once()

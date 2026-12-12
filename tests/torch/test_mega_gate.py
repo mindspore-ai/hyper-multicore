@@ -33,7 +33,7 @@ def _run_worker(case: str, *, timeout: float = 420) -> None:
     if not multicore_adapter_is_available():
         raise RuntimeError("MegaGate ST requires a wheel or PYTHONPATH payload built with bash build.sh")
     with without_inherited_rank_environment():
-        run_multicore_case(_WORKER, case, num_proc=1, timeout=timeout)
+        run_multicore_case(_WORKER, case, num_proc=1, timeout=timeout, device_timeout=900)
 
 
 @arg_mark(

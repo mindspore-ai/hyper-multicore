@@ -27,10 +27,13 @@ if TYPE_CHECKING:
     from hyper_multicore.modules.mega_gate.module import MegaGate
     from hyper_multicore.modules.mega_mhc.module import MegaMhc
     from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
+    from hyper_multicore.modules.mega_kda.chunk_replay import KdaChunkReplayEngine, KdaChunkReplayPool
+    from hyper_multicore.modules.mega_kda.module import MegaKda
 
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions",
+    "MegaKda", "KdaChunkReplayEngine", "KdaChunkReplayPool",
     "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
@@ -50,6 +53,14 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules.mega_moe.module import (  # pylint: disable=import-outside-toplevel
             MegaMoeExperts as value,
         )
+    elif name == "MegaKda":
+        from hyper_multicore.modules.mega_kda.module import (  # pylint: disable=import-outside-toplevel
+            MegaKda as value,
+        )
+    elif name in ("KdaChunkReplayEngine", "KdaChunkReplayPool"):
+        from hyper_multicore.modules.mega_kda import chunk_replay  # pylint: disable=import-outside-toplevel
+
+        value = getattr(chunk_replay, name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value

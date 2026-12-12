@@ -45,6 +45,7 @@ class OpType(Enum):
     MHC_MAPPING = "mhc_mapping"
     MHC_INPUT_MIX = "mhc_input_mix"
     MHC_PIPELINE = "mhc_pipeline"
+    KDA_STAGE = "kda_stage"
     RMS_NORM = "rms_norm"
 
 
