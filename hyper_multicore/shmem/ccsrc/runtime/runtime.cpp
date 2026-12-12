@@ -92,9 +92,10 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
       MakeError(ErrorCode::UnsupportedCapability, "MTE/UDMA requires Ascend950"), __FILE__, __LINE__);
   }
   if (config.data_engine == DataEngine::MteRoce && device_identity_->npu_arch != kArch22NpuArch) {
-    return FailInitialization(DfxPhase::Validation, root.root_rank,
-      MakeError(ErrorCode::UnsupportedCapability, "MTE/RoCE requires the Ascend 910 SHMEM backend"),
-      __FILE__, __LINE__);
+    return FailInitialization(
+      DfxPhase::Validation, root.root_rank,
+      MakeError(ErrorCode::UnsupportedCapability, "MTE/RoCE requires the Ascend 910 SHMEM backend"), __FILE__,
+      __LINE__);
   }
 
   allocations_.emplace(device_identity_->device_index, next_allocation_id_);

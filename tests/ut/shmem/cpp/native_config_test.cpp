@@ -33,7 +33,9 @@ void test_data_engine_configuration() {
   const struct {
     const char *engine;
     DataEngine expected;
-  } cases[] = {{nullptr, default_engine}, {"mte", DataEngine::Mte}, {"mte_udma", DataEngine::MteUdma},
+  } cases[] = {{nullptr, default_engine},
+               {"mte", DataEngine::Mte},
+               {"mte_udma", DataEngine::MteUdma},
                {"mte_roce", DataEngine::MteRoce}};
   for (const auto &entry : cases) {
     unsetenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE");

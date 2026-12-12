@@ -173,7 +173,7 @@ runtime::Result<data_op_engine_type_t> DataEngineMask(const InitOptions &options
   }
   if (options.data_engine == runtime::DataEngine::MteRoce) {
     return runtime::Result<data_op_engine_type_t>::Success(
-        static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE));
+      static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE));
   }
   return runtime::Result<data_op_engine_type_t>::Failure(
     InvalidArgument("data_engine must be a supported Runtime DataEngine value"));

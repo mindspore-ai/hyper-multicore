@@ -140,9 +140,12 @@ Result<Config> ParseConfig(const ConfigInput &input) {
 
 std::string_view DataEngineName(DataEngine engine) {
   switch (engine) {
-    case DataEngine::Mte: return "mte";
-    case DataEngine::MteUdma: return "mte_udma";
-    case DataEngine::MteRoce: return "mte_roce";
+    case DataEngine::Mte:
+      return "mte";
+    case DataEngine::MteUdma:
+      return "mte_udma";
+    case DataEngine::MteRoce:
+      return "mte_roce";
   }
   return {};
 }

@@ -51,8 +51,8 @@ __aicore__ inline int64_t TransferFragments(int64_t ep, int64_t experts, int64_t
 
 /** Translate expert routing descriptors; transport mechanisms remain in SHMEM. */
 template <typename T>
-__aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
-                                      GM_ADDR metadata, GM_ADDR events, bool roce = false) {
+__aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs, GM_ADDR metadata,
+                                       GM_ADDR events, bool roce = false) {
   using MulticoreRuntime::GetShmemTransferEngine;
   using MulticoreRuntime::TaskType;
   auto topology = reinterpret_cast<__gm__ int64_t *>(metadata);
@@ -60,8 +60,9 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   const int64_t fragments = TransferFragments(ep, experts, hidden, task.task_split_num);
   const int32_t peer = task.task_index / ((experts / ep) * fragments);
   if (peer >= ep) AscendC::Trap();
-  const auto engine = roce ? plane::TransferEngine::Roce :
-      static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
+  const auto engine = roce
+                        ? plane::TransferEngine::Roce
+                        : static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
   auto sizes = reinterpret_cast<__gm__ int32_t *>(inputs[task.inputs[3].input_position]);
   const int64_t total = sizes[task.inputs[3].base_ptr_offset];
@@ -90,8 +91,8 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
   }
   // Empty Push fragments still satisfy the original multi-source ADD contract.
   // Pull completion is published locally by the runtime after this function returns.
-  if (!pull && !roce) plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event,
-                           1, plane::SignalOp::Add, peer);
+  if (!pull && !roce)
+    plane::signal(reinterpret_cast<__gm__ int32_t *>(events) + task.trigger_event, 1, plane::SignalOp::Add, peer);
 }
 }  // namespace MulticoreMoE
 #endif  // HYPER_MULTICORE_OPS_COMMON_MEGA_MOE_TRANSPORT_TASK_H_

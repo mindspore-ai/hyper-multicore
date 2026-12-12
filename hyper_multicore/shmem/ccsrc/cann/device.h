@@ -37,8 +37,9 @@ ACLSHMEM_DEVICE void transfer_roce(GM_ADDR destination, GM_ADDR source, uint64_t
   const auto base = reinterpret_cast<uint64_t>(state->heap_base);
   const auto dst = reinterpret_cast<uint64_t>(destination);
   const auto src = reinterpret_cast<uint64_t>(source);
-  if (bytes > state->heap_size || dst < base || src < base ||
-      dst - base > state->heap_size - bytes || src - base > state->heap_size - bytes) AscendC::Trap();
+  if (bytes > state->heap_size || dst < base || src < base || dst - base > state->heap_size - bytes ||
+      src - base > state->heap_size - bytes)
+    AscendC::Trap();
   // Peer owners have exclusive use of the SDK copy buffer until quiet.
   if (state->mte_config.ub_size < ACLSHMEM_RDMA_MTE_STAGING_UB_SIZE) AscendC::Trap();
   auto *scratch = reinterpret_cast<__ubuf__ uint8_t *>(state->mte_config.aclshmem_ub);
@@ -47,8 +48,10 @@ ACLSHMEM_DEVICE void transfer_roce(GM_ADDR destination, GM_ADDR source, uint64_t
   // Passing an already translated address would apply the offset twice.
   while (bytes != 0) {
     const uint32_t chunk = bytes < (1ULL << 28) ? bytes : (1ULL << 28);
-    if constexpr (Get) aclshmemx_roce_get_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
-    else aclshmemx_roce_put_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
+    if constexpr (Get)
+      aclshmemx_roce_get_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
+    else
+      aclshmemx_roce_put_nbi<uint8_t>(destination, source, scratch, chunk, peer, event);
     aclshmemx_roce_quiet(peer, scratch, event);
     bytes -= chunk;
     destination += chunk;

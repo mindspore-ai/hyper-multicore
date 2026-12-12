@@ -25,8 +25,8 @@ struct InvocationProtocol {
     using MulticoreRuntime::getExtraValueFromTiling;
     using MulticoreRuntime::usesRoceCredits;
     if (usesRoceCredits(worker.runtimeConfigPtr)) {
-      const auto *events = reinterpret_cast<__gm__ EventDesc *>(
-          worker.runtimeConfigPtr + getAllEventsOffset(worker.runtimeConfigPtr));
+      const auto *events =
+        reinterpret_cast<__gm__ EventDesc *>(worker.runtimeConfigPtr + getAllEventsOffset(worker.runtimeConfigPtr));
       if (events[event].event_type == EventType::EVENT_ROCE_CREDIT) {
         const uint64_t peers = getExtraValueFromTiling(worker.input_list[Worker::TILING_IDX], 1);
         auto *credit = Credits(worker, peers) + event;
@@ -72,8 +72,8 @@ struct InvocationProtocol {
       if (completed < task.extra_value_0) return true;
       AscendC::PipeBarrier<PIPE_ALL>();
       auto *received = credits + plane::my_pe() * stride + task.trigger_event;
-      plane::put_complete<int32_t>(
-          reinterpret_cast<GM_ADDR>(received), reinterpret_cast<GM_ADDR>(sent), 1, peer, plane::TransferEngine::Roce);
+      plane::put_complete<int32_t>(reinterpret_cast<GM_ADDR>(received), reinterpret_cast<GM_ADDR>(sent), 1, peer,
+                                   plane::TransferEngine::Roce);
     }
     return true;
 #else
@@ -118,7 +118,8 @@ struct InvocationProtocol {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
       if (MulticoreRuntime::usesRoceCredits(worker.runtimeConfigPtr) && plane::uses_roce(target)) {
         plane::put_complete<int32_t>(reinterpret_cast<GM_ADDR>(round_ready),
-            reinterpret_cast<GM_ADDR>(ready + generation_index), 1, target, plane::TransferEngine::Roce);
+                                     reinterpret_cast<GM_ADDR>(ready + generation_index), 1, target,
+                                     plane::TransferEngine::Roce);
       } else {
 #endif
         aclshmemx_signal_op(round_ready, generation, ACLSHMEM_SIGNAL_SET, static_cast<int>(target));

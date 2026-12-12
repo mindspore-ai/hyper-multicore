@@ -67,7 +67,9 @@ enum class RuntimeStorageBoundsPolicy : uint32_t {
 // Default workers have only local events; distributed operators supply a protocol.
 struct LocalInvocationProtocol {
   template <class Worker>
-  __aicore__ static inline int32_t ReceivedCredits(Worker &, uint32_t) { return 0; }
+  __aicore__ static inline int32_t ReceivedCredits(Worker &, uint32_t) {
+    return 0;
+  }
 
   template <class Worker>
   __aicore__ static inline void Publish(Worker &worker, const ReadyHandshakeMeta &meta, bool completion) {
