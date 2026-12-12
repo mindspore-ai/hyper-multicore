@@ -70,7 +70,7 @@ def test_compact_header_uses_normal_ready_queue() -> None:
     for layout in _LAYOUTS:
         for clamp in (False, True):
             options = {"activation": SwiGLUParameters(clamp_limit=0.5, clamp_after_silu=True)} if clamp else {}
-            layer = _layer(layout, **options).to(device=device, dtype=torch.bfloat16)
+            layer = _layer(layout, dispatch_mode="push", **options).to(device=device, dtype=torch.bfloat16)
             try:
                 tokens = 393216
                 x = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -79,9 +79,9 @@ def test_compact_header_uses_normal_ready_queue() -> None:
                 out = layer(x, ids, probs)
                 resources = layer._get_execution_resources(x.reshape(-1, 128))  # pylint: disable=protected-access
                 header = _header(resources.plan_for_tokens(tokens, device))
+                out.float().square().mean().backward()
                 assert int(header.queue_layout) == 2
                 assert int(header.diagnostic_mode) == 0
-                out.float().square().mean().backward()
                 assert x.grad is not None and torch.isfinite(x.grad).all()
                 assert torch.count_nonzero(x.grad).item() > 0
             finally:

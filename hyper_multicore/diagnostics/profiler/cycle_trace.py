@@ -492,7 +492,7 @@ class _PreparedProfileRuntime:
         return self._metadata.owner_label
 
     def _resolve_task_descriptor(self, task_id: int) -> TaskDescC:
-        return self._host_config.all_tasks[task_id]
+        return self._profile_runtime_config.all_tasks[task_id]
 
     def parse(self, buffer: Any, *, detailed_task_names: bool) -> dict[str, Any]:
         """Decode one completed invocation buffer.

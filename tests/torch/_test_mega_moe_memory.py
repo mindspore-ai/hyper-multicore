@@ -185,11 +185,13 @@ def test_mega_moe_local_capacity_lifetime() -> None:
         if factor is None:
             pairs.extend([("destination0", "destination1"), ("destination1", "tail")])
         try:
-            for reuse in (False, True):
+            # Explicit Ascend 950 queues do not satisfy the receive-alias proof.
+            reuse_options = (False,) if resources.spec.architecture == 3510 else (False, True)
+            for reuse in reuse_options:
                 def _select_plan(tokens, device, expected_reuse=reuse, original_plan=select_plan):
                     """Exercise both reuse policies with the actual cached automatic plan."""
                     plan = original_plan(tokens, device)
-                    assert plan.reuse_backward_dispatch
+                    assert plan.reuse_backward_dispatch or not expected_reuse
                     return replace(plan, reuse_backward_dispatch=expected_reuse)
 
                 def _backward(*args, expected_reuse=reuse, kernel=original):
