@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Launch the HotReplica two-rank device regression."""
+"""Launch the HotReplica device regressions."""
 from pathlib import Path
 
 import pytest
@@ -31,6 +31,13 @@ def _run(monkeypatch, tmp_path, case, *, ranks=2, timeout=420, edge=False):
     worker = "_test_hot_replica_edge_cases.py" if edge else "_test_hot_replica.py"
     with without_inherited_rank_environment():
         run_multicore_case(str(Path(__file__).with_name(worker)), case, num_proc=ranks, timeout=timeout)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_compact_replica_backward(monkeypatch, tmp_path):
+    """Run the compact HotReplica backward regression on eight A3 devices."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    _run(monkeypatch, tmp_path, "test_compact_replica_backward", ranks=8, timeout=120)
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")

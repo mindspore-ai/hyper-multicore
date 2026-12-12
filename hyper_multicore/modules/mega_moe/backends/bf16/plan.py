@@ -265,8 +265,13 @@ def _schedule_arch22(
         batch_experts=spec.batch_experts,
         dependency_poll_interval=FAST_DEPENDENCY_POLL_INTERVAL_US,
     )
-    # Complete backward projection waves in builder order for replica gradient returns.
-    backward_policy = replace(policy, pipeline_cube=False) if replica_pipeline else policy
+    backward_policy = policy
+    if replica_pipeline:
+        # Replica gradients require complete Cube projection waves. Interleaving
+        # can hide peer dispatches behind tasks that depend on those waves.
+        workers = spec.num_cube_cores if reserve_merge_workers else backward_data.num_workers
+        fits_window = backward_data.task_index_num[1] <= workers * policy.vector_ready_depth
+        backward_policy = replace(policy, pipeline_cube=False, pipeline_vector=policy.pipeline_vector and fits_window)
     for graph, config, schedule, forward in (
         (forward_graph, forward_data, policy, True), (backward_graph, backward_data, backward_policy, False),
     ):
