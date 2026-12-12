@@ -75,6 +75,102 @@ def _internal_event(
     }
 
 
+def test_wave_merge_preserves_empty_and_skipped_calls(tmp_path):
+    name = "HyperMegaMoeMxfp8"
+    outer = {"traceEvents": [_outer_event(name, ts, 100) for ts in (1000, 2000, 3000)]}
+    trace = {
+        "traceEvents": [_internal_event("Up_wave0", 12, 5, invocation_id=2)],
+        "megaKernelCycleTrace": {
+            "schemaVersion": 1, "captureMode": "wave",
+            "invocations": [
+                {"invocationId": 0, "kernelName": name, "recordCount": 0},
+                {"invocationId": 2, "kernelName": name, "recordCount": 1},
+            ],
+            "skippedInvocations": [{"invocationId": 1, "kernelName": name}],
+            "unsupportedWaveCalls": {name: 1},
+        },
+    }
+    result = merge_chrome_traces(outer, trace, tmp_path / "merged.json")["megaKernelTraceMerge"]
+    assert result["mergedInvocationCount"] == 1
+    assert result["alignments"][0]["outerKernelTs"] == 3000
+    assert result["unrecordedInvocations"] == [
+        {"invocationId": 0, "outerKernelTs": 1000, "reason": "empty"},
+        {"invocationId": 1, "outerKernelTs": 2000, "reason": "skipped"},
+    ]
+    ambiguous = copy.deepcopy(outer)
+    ambiguous["traceEvents"][1]["tid"] = 99
+    with unittest.TestCase().assertRaisesRegex(ValueError, "multiple outer streams"):
+        merge_chrome_traces(ambiguous, trace, tmp_path / "unordered.json")
+
+    backward = {"traceEvents": [_outer_event(f"{name}_Grad", ts, 100) for ts in (1000, 2000, 3000)]}
+    with unittest.TestCase().assertRaisesRegex(ValueError, "Cannot align a Wave trace"):
+        merge_chrome_traces(backward, trace, tmp_path / "backward.json")
+    with unittest.TestCase().assertRaisesRegex(ValueError, "Cannot match Wave invocation"):
+        merge_chrome_traces(backward, trace, tmp_path / "backward.json", kernel_pattern=name)
+    wrong_prefix = {"traceEvents": [_outer_event(f"Not{name}", ts, 100) for ts in (1000, 2000, 3000)]}
+    with unittest.TestCase().assertRaisesRegex(ValueError, "Cannot align a Wave trace"):
+        merge_chrome_traces(wrong_prefix, trace, tmp_path / "wrong-prefix.json")
+
+    trace["traceEvents"] = []
+    trace["megaKernelCycleTrace"]["invocations"][1]["recordCount"] = 0
+    result = merge_chrome_traces(outer, trace, tmp_path / "empty.json")["megaKernelTraceMerge"]
+    assert result["mergedInvocationCount"] == 0 and len(result["unrecordedInvocations"]) == 3
+
+    del trace["megaKernelCycleTrace"]["skippedInvocations"]
+    with unittest.TestCase().assertRaisesRegex(ValueError, "skipped calls without invocation order"):
+        merge_chrome_traces(outer, trace, tmp_path / "legacy.json")
+
+
+def test_wave_merge_rejects_ambiguous_nonempty_calls_across_streams(tmp_path):
+    """Report ambiguity for same-name calls from separate streams."""
+    name = "HyperMegaMoeMxfp8"
+    outer = {"traceEvents": [_outer_event(name, 2000, 100, tid=11), _outer_event(name, 1000, 100, tid=12)]}
+    trace = {
+        "traceEvents": [_internal_event(f"Up_wave{i}", 12, 5, invocation_id=i) for i in range(2)],
+        "megaKernelCycleTrace": {
+            "schemaVersion": 1, "captureMode": "wave",
+            "invocations": [{"invocationId": i, "kernelName": name, "recordCount": 1} for i in range(2)],
+        },
+    }
+    with unittest.TestCase().assertRaisesRegex(ValueError, "multiple outer streams"):
+        merge_chrome_traces(outer, trace, tmp_path / "unordered.json")
+
+
+def test_legacy_wave_with_disjoint_skipped_names_requires_named_outer_kernels(tmp_path):
+    name = "HyperMegaMoeMxfp8"
+    trace = {
+        "traceEvents": [_internal_event("Up_wave0", 12, 5, invocation_id=0)],
+        "megaKernelCycleTrace": {
+            "schemaVersion": 1,
+            "granularity": "wave",
+            "invocations": [{"invocationId": 0, "kernelName": name, "recordCount": 1}],
+            "unsupportedWaveCalls": {"OtherKernel": 1},
+        },
+    }
+    outer = {"traceEvents": [_outer_event("opaque_0", 1000, 50), _outer_event("opaque_1", 2000, 100)]}
+    with unittest.TestCase().assertRaisesRegex(ValueError, "Cannot align a Wave trace"):
+        merge_chrome_traces(outer, trace, tmp_path / "opaque.json")
+    outer["traceEvents"][1]["name"] = "hyper_mega_moe_mxfp8_op_123"
+    result = merge_chrome_traces(outer, trace, tmp_path / "named.json")["megaKernelTraceMerge"]
+    assert result["alignments"][0]["outerKernelTs"] == 2000
+
+
+def test_merge_keeps_physical_aiv_order_and_first_event_offsets(tmp_path):
+    name = "HyperMegaMoeMxfp8"
+    events = [_internal_event("FIX", 600, 1, core_type="AIV", block_id=3),
+              _internal_event("QuantX", 12, 5, core_type="AIV", block_id=2),
+              _internal_event("Dispatch", 9, 3, core_type="AIV", block_id=1)]
+    trace = {"traceEvents": events, "megaKernelCycleTrace": {"schemaVersion": 1, "kernelName": name}}
+    outer = {"traceEvents": [_outer_event(name, 1000, 900)]}
+    merged = merge_chrome_traces(outer, trace, tmp_path / "physical.json")["traceEvents"]
+    timestamps = {event["args"]["block_id"]: event["ts"] for event in merged
+                  if event.get("cat") == "MegaKernelInternal"}
+    assert timestamps == {1: 1000, 2: 1003, 3: 1591}
+    assert [event["args"]["name"] for event in merged if event["name"] == "thread_name"] == [
+        f"{name}/AIV/{index}" for index in (1, 2, 3)
+    ]
+
+
 def _window_trace():
     return {
         "traceEvents": [

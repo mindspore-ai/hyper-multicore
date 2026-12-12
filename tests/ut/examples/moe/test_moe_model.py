@@ -370,7 +370,7 @@ class TestMoeTransformerExample(unittest.TestCase):
         self.assertEqual(result["topology"], {"world_size": 16, "tp": 1, "ep": 16})
         self.assertEqual((result["shape"]["num_experts"], result["shape"]["top_k"]), (96, 8))
         names = ("dispatch_mode", "initial_capacity_factor", "capacity_growth_factor")
-        self.assertEqual(tuple(result["shape"][name] for name in names), ("push", 1.25, 1.25))
+        self.assertEqual(tuple(result["shape"][name] for name in names), ("pull", 1.0, 1.25))
         self.assertEqual(tuple(native_result["shape"][name] for name in names), (None, None, None))
 
 

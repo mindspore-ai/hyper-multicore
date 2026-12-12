@@ -18,12 +18,14 @@ struct MxQuantDescriptor {
   uint32_t columns, expert_index, worker_index, worker_count;
   uint32_t block_rows, block_columns, task_type, size;
   float clamp_limit;
-  uint32_t reserved;
-  uint64_t padding[2];
+  uint32_t dense_swiglu_grad;
+  uint32_t probability_position, origin_position;
+  uint64_t probability_stride;
 };
 static_assert(sizeof(MxQuantDescriptor) == 64, "MX quant descriptor size mismatch");
 static_assert(offsetof(MxQuantDescriptor, columns) == 8, "MX quant column offset mismatch");
 static_assert(offsetof(MxQuantDescriptor, clamp_limit) == 40, "MX quant clamp offset mismatch");
+static_assert(offsetof(MxQuantDescriptor, dense_swiglu_grad) == 44, "MX SwiGLU variant offset mismatch");
 
 #ifdef __NPU_ARCH__
 __aicore__
@@ -45,8 +47,15 @@ inline bool IsMxQuantTaskShapeValid(const MxQuantDescriptor& r) {
 __aicore__
 #endif
 inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
-  return r.magic == MX_QUANT_MAGIC && r.version == 2 && r.size == sizeof(r) && r.input_bytes == 2
+  return r.magic == MX_QUANT_MAGIC && r.version == 3 && r.size == sizeof(r) && r.input_bytes == 2
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
+    && (r.dense_swiglu_grad == 0 ||
+        (r.dense_swiglu_grad == 1 && r.task_type == MX_SWIGLU_GRAD_TASK && r.clamp_limit == 0.0f))
+    && (r.probability_position == 0
+        ? (r.origin_position == 0 && r.probability_stride == 0)
+        : (r.probability_position < 64 && r.origin_position > 0 && r.origin_position < 64 &&
+           r.probability_position != r.origin_position && r.probability_stride > 0 &&
+           r.task_type != MX_QUANT_TASK && r.dense_swiglu_grad == 0))
     && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);
 }
 }  // namespace MulticoreMx

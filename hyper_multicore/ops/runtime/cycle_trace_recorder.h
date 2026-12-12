@@ -22,8 +22,10 @@
 using namespace AscendC;  // NOLINT(build/namespaces)
 
 namespace MulticoreRuntime {
+constexpr uint32_t PROFILE_TASK_INVALID_ID = 0xFFFFFFFF;
 
 constexpr uint32_t CYCLE_TRACE_RESERVED_WORDS = 9;
+constexpr uint32_t CYCLE_TRACE_READY_QUEUE_WAIT = 0x10008;
 
 struct CycleTraceCoreHeader {
   uint64_t entryCycle;
@@ -53,7 +55,7 @@ class CycleTraceRecorder {
     ((0xFFFFFFFFU - sizeof(CycleTraceCoreHeader)) / sizeof(CycleTraceRecord) / 16) * 16;
 
   __aicore__ inline void Init(uint32_t worker_id, GM_ADDR profile_buffer, uint32_t aic_record_capacity,
-                              uint32_t aiv_record_capacity, uint32_t cube_slot_count) {
+                              uint32_t aiv_record_capacity, uint32_t cube_slot_count, bool lightweight = false) {
     if (aic_record_capacity > MAX_RECORDS_PER_CORE || aiv_record_capacity > MAX_RECORDS_PER_CORE ||
         aic_record_capacity % 16 != 0 || aiv_record_capacity % 16 != 0) {
       AscendC::Trap();
@@ -74,6 +76,7 @@ class CycleTraceRecorder {
 #endif
     profile_header_ = reinterpret_cast<__gm__ CycleTraceCoreHeader *>(profile_slot_ptr);
     record_count_ = 0;
+    lightweight_ = lightweight;
     profile_header_->entryCycle = Now();
     profile_header_->recordCount = 0;
     profile_header_->droppedCount = 0;
@@ -86,15 +89,24 @@ class CycleTraceRecorder {
   }
 
   __aicore__ inline uint64_t Now() const {
-    PipeBarrier<PIPE_ALL>();
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
+    return Stamp();
+  }
+
+  __aicore__ static inline uint64_t Stamp() {
     return static_cast<uint64_t>(AscendC::GetSystemCycle());
   }
 
   __aicore__ inline void Record(uint32_t desc_id, uint32_t task_id, uint32_t stage_task_index, uint32_t owner_id,
                                 uint64_t start_cycle, uint64_t end_cycle) {
+    if (RecordSparse(desc_id, task_id, stage_task_index, owner_id, start_cycle, end_cycle)) Flush();
+  }
+
+  __aicore__ inline bool RecordSparse(uint32_t desc_id, uint32_t task_id, uint32_t stage_task_index,
+                                      uint32_t owner_id, uint64_t start_cycle, uint64_t end_cycle) {
     if (record_count_ >= record_capacity_) {
       profile_header_->droppedCount = profile_header_->droppedCount + 1;
-      return;
+      return false;
     }
     GM_ADDR record_ptr = reinterpret_cast<GM_ADDR>(profile_header_) + sizeof(CycleTraceCoreHeader) +
                          record_count_ * sizeof(CycleTraceRecord);
@@ -105,16 +117,22 @@ class CycleTraceRecorder {
     record->taskId = task_id;
     record->stageTaskIndex = stage_task_index;
     record->ownerId = owner_id;
-    PipeBarrier<PIPE_ALL>();
     record_count_++;
+    return true;
+  }
+
+  __aicore__ inline void Flush() {
+    // Lightweight buffers are read only after kernel completion at Host drain.
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
     profile_header_->recordCount = record_count_;
-    PipeBarrier<PIPE_ALL>();
+    if (!lightweight_) PipeBarrier<PIPE_ALL>();
   }
 
  private:
   __gm__ CycleTraceCoreHeader *profile_header_ = nullptr;
   uint32_t record_count_ = 0;
   uint32_t record_capacity_ = 0;
+  bool lightweight_ = false;
 };
 
 }  // namespace MulticoreRuntime

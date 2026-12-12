@@ -18,11 +18,12 @@ from __future__ import annotations
 
 __all__ = ["ProfilerSession", "profile"]
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -30,8 +31,10 @@ from hyper_multicore.diagnostics.common.session import (
     _activate_session,
     _deactivate_session,
 )
-from hyper_multicore.diagnostics.profiler.cycle_trace import _PreparedProfileRuntime
-from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments, LaunchContext
+from hyper_multicore.diagnostics.profiler.cycle_trace import CaptureMode, _PreparedProfileRuntime
+from hyper_multicore.diagnostics.common.call import (
+    DiagnosticCall, LaunchArguments, LaunchContext, TraceAnnotationCapture, TraceAnnotator,
+)
 from hyper_multicore.diagnostics.common.schedule import DiagnosticAction
 
 
@@ -45,6 +48,8 @@ class _RawInvocation:
     step: int
     invocation_id: int
     tags: dict[str, str] = field(default_factory=dict)
+    trace_annotator: TraceAnnotator | None = None
+    annotation_warning: str | None = None
 
 
 @dataclass
@@ -143,6 +148,7 @@ class _ProfileCall(DiagnosticCall):
         self.invocation_id = invocation_id
         self.finished = False
         self.tags: dict[str, str] = {}
+        self.capture_trace_annotation: TraceAnnotationCapture | None = None
 
     def complete(self) -> None:
         """Mark the direct-write profile buffer as complete after a successful launch."""
@@ -161,6 +167,19 @@ class _ProfileCall(DiagnosticCall):
         self.finished = True
 
 
+class _SkippedWaveCall(DiagnosticCall):
+    """Record an ordinary launch's place in a sparse capture window."""
+
+    def __init__(self, arguments: LaunchArguments, complete: Callable[[], None]) -> None:
+        super().__init__(arguments)
+        self._record = complete
+
+    def complete(self) -> None:
+        if not self.finished:
+            self._record()
+            super().complete()
+
+
 class ProfilerSession:
     """Standalone schedule-driven MegaKernel internal profiler for Torch."""
 
@@ -171,6 +190,7 @@ class ProfilerSession:
         on_trace_ready: Callable[[Any], None] | None,
         detailed_task_names: bool,
         max_pending_calls: int,
+        capture_mode: CaptureMode = "task",
     ) -> None:
         # pylint: disable=redefined-outer-name
         """Validate options and initialize the schedule-driven capture state."""
@@ -182,6 +202,9 @@ class ProfilerSession:
             raise TypeError("detailed_task_names must be bool")
         if not isinstance(max_pending_calls, int) or isinstance(max_pending_calls, bool) or max_pending_calls <= 0:
             raise ValueError("max_pending_calls must be a positive integer, " f"got {max_pending_calls!r}")
+        if capture_mode not in ("task", "task_unfenced", "wave"):
+            raise ValueError('capture_mode must be "task", "task_unfenced", or "wave"')
+        self._capture_mode = capture_mode
         self._schedule = schedule
         self._on_trace_ready = on_trace_ready
         self._detailed_task_names = detailed_task_names
@@ -196,6 +219,17 @@ class ProfilerSession:
         self._raw_invocations: list[_RawInvocation] = []
         self._last_trace: dict[str, Any] | None = None
         self._window_index = 0
+        self._skipped_invocations: list[dict[str, Any]] = []
+
+    @property
+    def capture_mode(self) -> CaptureMode:
+        """Return the selected capture mode."""
+        return self._capture_mode
+
+    @property
+    def _record_kind(self) -> Literal["task", "wave"]:
+        """Select the record granularity independently of the profiler fences."""
+        return "wave" if self._capture_mode == "wave" else "task"
 
     @property
     def step_num(self) -> int:
@@ -228,6 +262,7 @@ class ProfilerSession:
             self._release_profile_buffer_pool()
             _deactivate_session(self)
             self._profile_runtimes.clear()
+            self._skipped_invocations.clear()
             self._entered = False
 
     def step(self) -> None:
@@ -288,11 +323,25 @@ class ProfilerSession:
         """
         if not self.should_prepare_call():
             return DiagnosticCall(context.ordinary_arguments())
+        if self._capture_mode == "wave" and "wave" not in (context.runtime.spec.profile_record_floors or {}):
+            arguments = context.ordinary_arguments()
+            if self._action is DiagnosticAction.WARMUP:
+                return DiagnosticCall(arguments)
+            runtime = context.runtime
+            skipped = {
+                "invocationId": self._next_invocation_id, "step": self._step, "direction": context.direction,
+                "kernelName": runtime.kernel_name, "rank": runtime.rank, "deviceId": runtime.device_id,
+            }
+            self._next_invocation_id += 1
+            return _SkippedWaveCall(arguments, lambda: self._skipped_invocations.append(skipped))
         runtime = self._profile_runtimes.get(context.runtime)
         if runtime is None:
-            runtime = _PreparedProfileRuntime(context.runtime)
+            runtime = _PreparedProfileRuntime(
+                context.runtime, capture_mode=self._capture_mode,
+            )
             self._profile_runtimes[context.runtime] = runtime
         call = self.acquire_call(runtime, context.event_counters, context.direction)
+        call.capture_trace_annotation = context.capture_trace_annotation
         tags = getattr(context, "tags", None)
         if tags is not None:
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in tags.items()):
@@ -415,6 +464,12 @@ class ProfilerSession:
             profile_buffer = call.diagnostic_buffer
             if keep and runtime is not None and profile_buffer is not None:
                 host_data = profile_buffer.cpu().numpy().tobytes()
+                annotation = warning = None
+                if call.capture_trace_annotation is not None:
+                    try:
+                        annotation = call.capture_trace_annotation(self._record_kind)
+                    except Exception as error:  # The underlying trace remains usable.
+                        warning = f"Invocation {call.invocation_id} trace annotation unavailable: {error}"
                 self._raw_invocations.append(
                     _RawInvocation(
                         runtime=runtime,
@@ -423,6 +478,8 @@ class ProfilerSession:
                         step=call.step,
                         invocation_id=call.invocation_id,
                         tags=dict(call.tags),
+                        trace_annotator=annotation,
+                        annotation_warning=warning,
                     )
                 )
             self._release_profile_buffer(call, cache=True)
@@ -434,16 +491,25 @@ class ProfilerSession:
         if self._action is DiagnosticAction.WARMUP:
             self._drain(keep=False)
             return
-        if self._pending or self._raw_invocations:
+        if self._pending or self._raw_invocations or self._skipped_invocations:
             self._drain(keep=True)
-            if self._raw_invocations:
+            if self._raw_invocations or self._skipped_invocations:
                 self._finalize_window()
 
     def _finalize_window(self) -> None:
         try:
             self._last_trace = self._build_trace(self._raw_invocations)
+            info = self._last_trace["megaKernelCycleTrace"]
+            info["captureMode"] = self._capture_mode
+            info["granularity"] = self._record_kind
+            info["profilingFences"] = self._capture_mode == "task"
+            info["lightweight"] = not info["profilingFences"]
+            if self._skipped_invocations:
+                info["skippedInvocations"] = sorted(self._skipped_invocations, key=lambda item: item["invocationId"])
+                info["unsupportedWaveCalls"] = dict(Counter(item["kernelName"] for item in self._skipped_invocations))
         finally:
             self._raw_invocations.clear()
+            self._skipped_invocations.clear()
         self._window_index += 1
         if self._on_trace_ready is not None:
             self._on_trace_ready(self)
@@ -477,8 +543,20 @@ class ProfilerSession:
         ]
         global_anchor = min(trace["megaKernelCycleTrace"]["anchorCycle"] for _, trace in parsed_invocations)
         accumulator = _TraceAccumulator(global_anchor)
+        warnings = []
         for invocation, trace in parsed_invocations:
+            if invocation.annotation_warning is not None:
+                warnings.append(invocation.annotation_warning)
+            if invocation.trace_annotator is not None:
+                try:
+                    invocation.trace_annotator(trace)
+                except Exception as error:
+                    warnings.append(f"Invocation {invocation.invocation_id} trace annotation failed: {error}")
+                    # A failed annotator may have already changed some events.
+                    trace = invocation.runtime.parse(invocation.data, detailed_task_names=self._detailed_task_names)
             accumulator.append(invocation, trace)
+        if accumulator.dropped_count:
+            warnings.append(f"Device dropped {accumulator.dropped_count} cycle trace records")
 
         metadata_events = [event for event in accumulator.trace_events if event["ph"] == "M"]
         duration_events = sorted(
@@ -496,11 +574,7 @@ class ProfilerSession:
                 "droppedRecordCount": accumulator.dropped_count,
                 "detailedTaskNames": self._detailed_task_names,
                 "invocations": accumulator.invocation_metadata,
-                "warnings": (
-                    []
-                    if accumulator.dropped_count == 0
-                    else [f"Device dropped {accumulator.dropped_count} cycle trace records"]
-                ),
+                "warnings": warnings,
             },
         }
 
@@ -512,6 +586,7 @@ def profile(
     on_trace_ready: Callable[[Any], None] | None = None,
     detailed_task_names: bool = False,
     max_pending_calls: int = 16,
+    capture_mode: CaptureMode = "task",
 ) -> ProfilerSession:
     # pylint: disable=redefined-outer-name
     """Create the standalone MegaKernel profiler.
@@ -526,6 +601,9 @@ def profile(
         detailed_task_names: Include owner and task numbers in event names.
         max_pending_calls: Maximum in-flight invocation buffers before an
             intermediate D2H drain and reuse.
+        capture_mode: "task" (default), "task_unfenced" for task events without
+            profiling fences, or "wave" for sparse Wave intervals. All modes
+            preserve execution dependencies and buffer draining.
 
     Returns:
         Standalone MegaKernel profiler context manager.
@@ -535,4 +613,5 @@ def profile(
         on_trace_ready=on_trace_ready,
         detailed_task_names=detailed_task_names,
         max_pending_calls=max_pending_calls,
+        capture_mode=capture_mode,
     )

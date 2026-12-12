@@ -66,7 +66,7 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-当前交付 A3 BF16 MTE Push/Pull（不含 A5/MXFP8/UDMA/FX）。bank 以 BF16 专家记录为容量单位：BF16 partial 分配 `2L`、FP32 partial 分配 `3L` 量级（必要时补齐对齐），两种协议 guest 上限均为 `L`。副本 Pull 按实际有效行数切分 GET（空分片亦发完成事件，连续分片达 4 MiB 用 32 KiB 块）；上游版本见 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)。
+当前交付 A3 BF16 MTE Push/Pull（不含 Ascend 950/MXFP8/UDMA/FX）。bank 以 BF16 专家记录为容量单位：BF16 partial 分配 `2L`、FP32 partial 分配 `3L` 量级（必要时补齐对齐），两种协议 guest 上限均为 `L`。副本 Pull 按实际有效行数切分 GET（空分片亦发完成事件，连续分片达 4 MiB 用 32 KiB 块）；上游版本见 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)。
 
 | 职责 | 当前入口 |
 | --- | --- |

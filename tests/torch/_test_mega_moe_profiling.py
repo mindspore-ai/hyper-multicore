@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import os
-from collections import Counter
 from pathlib import Path
 
 import torch
@@ -40,7 +39,6 @@ _PROFILE_SHAPE = common.MoeShape(
     top_k=8,
     ep_size=2,
 )
-_EXPECTED_AIV_RECORD_COUNT = 451
 
 
 def _build_profile_layer() -> MegaMoeExperts:
@@ -54,36 +52,39 @@ def _build_profile_layer() -> MegaMoeExperts:
     ).to(device=common.DEVICE, dtype=torch.bfloat16)
 
 
+def _assert_gmm_records(internal_events: list[dict], cube_slots: int) -> None:
+    """Require wait, compute and trigger records for each local expert projection."""
+    local_experts = _PROFILE_SHAPE.num_experts // _PROFILE_SHAPE.ep_size
+    expected_per_stage = cube_slots * local_experts * 3
+    for stage in ("GMM1", "GMM2"):
+        records = [event for event in internal_events if event["args"]["core_type"] == "AIC"
+                   and event["args"].get("task_stage") == stage and "_ReadyQueueWait_" not in event["name"]]
+        assert len(records) == expected_per_stage, (stage, len(records), expected_per_stage)
+        names = {event["name"] for event in records}
+        assert any(f"{stage}_WaitDependency" in name for name in names)
+        assert any(f"{stage}_TriggerEvent" in name for name in names)
+
+
 def _assert_complete_forward_trace(trace: dict) -> None:
     """Reject incomplete or ambiguously named device records."""
     metadata = trace["megaKernelCycleTrace"]
-    # Two GMM stages per local expert, each recording wait, compute and trigger.
     cube_slots = get_device_core_spec(common.DEVICE.index).num_cube_cores
-    cube_records = cube_slots * (_PROFILE_SHAPE.num_experts // _PROFILE_SHAPE.ep_size) * 2 * 3
-    expected_core_records = {"AIC": cube_records, "AIV": _EXPECTED_AIV_RECORD_COUNT}
-    expected_record_count = sum(expected_core_records.values())
     assert metadata["invocations"][0]["workerCapacities"]["cubeSlots"] == cube_slots
     internal_events = [event for event in trace["traceEvents"] if event.get("cat") == "MegaKernelInternal"]
-    core_record_counts = Counter(event["args"]["core_type"] for event in internal_events)
 
     assert metadata["invocationCount"] == 1, f"rank={common.RANK}: expected one forward invocation, got {metadata}."
-    assert (
-        metadata["recordCount"] == expected_record_count
-    ), f"rank={common.RANK}: incomplete record count: {metadata}."
+    assert metadata["recordCount"] == len(internal_events)
     assert metadata["droppedRecordCount"] == 0, f"rank={common.RANK}: profiling dropped records: {metadata}."
-    assert (
-        core_record_counts == expected_core_records
-    ), f"rank={common.RANK}: unexpected AIC/AIV records: {core_record_counts}."
+    _assert_gmm_records(internal_events, cube_slots)
+    # Transport fragmentation depends on the selected backend and routing counts.
+    vector_stages = {event["args"].get("task_stage") for event in internal_events
+                     if event["args"]["core_type"] == "AIV"}
+    assert {"Dispatch", "SwiGLU", "Combine"} <= vector_stages
     assert all(
         0 < event["args"]["start_cycle"] <= event["args"]["end_cycle"]
         for event in internal_events
     ), f"rank={common.RANK}: profiling exported an invalid cycle record."
     assert {event["args"]["direction"] for event in internal_events} == {"forward"}
-    event_names = {event["name"] for event in internal_events}
-    assert any("GMM1_WaitDependency" in name for name in event_names)
-    assert any("GMM1_TriggerEvent" in name for name in event_names)
-    assert any("GMM2_WaitDependency" in name for name in event_names)
-    assert any("GMM2_TriggerEvent" in name for name in event_names)
 
 
 def test_mega_moe_forward_profiling() -> None:

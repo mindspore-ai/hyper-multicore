@@ -23,7 +23,9 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS, validate_transport_owners
 from hyper_multicore.shmem._ordering import SubmissionOrder
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, PRIORITY_QUEUE_LAYOUT
 
 
 @pytest.mark.parametrize('ep,mode', [(4, 'push'), (8, 'pull'), (64, 'push')])
@@ -77,24 +79,62 @@ def test_qp0_submission_order_reuses_completion_event():
 
 
 @pytest.mark.parametrize('ep,mode', [(4, 'push'), (8, 'pull'), (64, 'push'), (64, 'pull')])
-def test_mx_graph_coverage_and_shared_protocol(ep, mode):
+@pytest.mark.parametrize('prioritize_routed', [False, True])
+def test_mx_graph_coverage_and_shared_protocol(ep, mode, prioritize_routed):
     """Verify MX graph task coverage and transport protocol."""
     spec = MegaMoeSpec(local_num_tokens=4096, hidden_size=5120, intermediate_size=1792,
                        num_experts=ep * 6, top_k=8, initial_capacity_factor=1.25,
                        receive_capacity=40960, ep_size=ep, ep_group=None, rank_id=0,
                        num_cube_cores=32, dispatch_mode=mode, dispatch_split=4096, combine_split=4096,
-                       architecture=3510, transport_engine='udma', ready_depth=8, precision='mxfp8')
-    phases = [build_mxfp8_runtime(spec, forward=True),
-              build_mxfp8_runtime(spec, forward=False)]
-    for plan in phases:
+                       architecture=3510, transport_engine='udma', ready_depth=8, precision='mxfp8',
+                       prioritize_routed=prioritize_routed)
+    forward = build_mxfp8_runtime(spec, forward=True)
+    backward = build_mxfp8_runtime(spec, forward=False)
+    assert forward.config.queue_layout == EXPLICIT_QUEUE_LAYOUT
+    assert backward.config.queue_layout == (PRIORITY_QUEUE_LAYOUT if prioritize_routed else EXPLICIT_QUEUE_LAYOUT)
+    for plan in (forward, backward):
         cfg = plan.config
-        assert cfg.queue_layout == 2
         assert serialize_runtime_config(cfg)
         assert len(plan.gmm_descriptors) > 0
-        vectors = [list(cfg.vector_task_indices[q.begin:q.end]) for q in cfg.worker_queues[32:]]
+        vectors = [list(cfg.vector_task_indices[q.begin:q.end]) for q in cfg.worker_queues[spec.num_cube_cores:]]
         validate_transport_owners(cfg, spec, vectors)
         # Persistent ready/completion lanes have the same positions in F/R/B.
-        assert cfg.event_capacity == phases[0].config.event_capacity
+        assert cfg.event_capacity == forward.config.event_capacity
+
+
+@pytest.mark.parametrize('mode, ep, rank, cubes', [
+    ('pull', 1, 0, 32), ('pull', 4, 2, 32), ('pull', 64, 32, 32),
+    ('push', 1, 0, 32), ('push', 8, 4, 1), ('push', 8, 4, 32), ('push', 64, 32, 32),
+])
+def test_mx_forward_dispatch_feeds_gmm_and_preserves_bf16_replay(mode, ep, rank, cubes):
+    """Check the quantization join, rank-local Dispatch credits, and BF16 replay."""
+    spec = MegaMoeSpec(local_num_tokens=512, hidden_size=512, intermediate_size=128,
+                       num_experts=4 * ep, top_k=2, initial_capacity_factor=1.25 if mode == 'push' else None,
+                       receive_capacity=2048, ep_size=ep, ep_group=None, rank_id=rank,
+                       num_cube_cores=cubes, dispatch_mode=mode, architecture=3510, transport_engine='udma',
+                       precision='mxfp8', ready_depth=8, apply_probs_before_fc2=True, fuse_token_permute=True,
+                       forward_dispatch_dtype='mxfp8')
+    plan = build_mxfp8_runtime(spec, forward=True)
+    assert 'quant_x' not in {op.name for op in plan.graph.topological_sort()}
+    cfg = plan.config
+    quant_done = plan.combine_event + 2
+    ready_leader = mode == 'push' and ep > 1 and cubes > 1
+    assert cfg.all_event_num_triggers[quant_done] == cubes - ready_leader
+    if ep > 1:
+        assert cfg.ready_event == quant_done + 1
+    up = plan.graph.get_op('up')
+    dispatch = plan.graph.get_op('dispatch')
+    assert up.predecessors == [dispatch]
+    first_cube = cfg.all_tasks[cfg.cube_task_indices[0]]
+    assert first_cube.dependent_event == spec.rank_id * spec.local_experts + 1
+    producers = sum(task.trigger_event == first_cube.dependent_event
+                    for task in cfg.all_tasks[:dispatch.task_num])
+    # Pull waits for this rank's GET tasks. Push collects a credit from each source rank.
+    expected = producers * ep if mode == 'push' else producers
+    assert expected > 0 and cfg.all_event_num_triggers[first_cube.dependent_event] == expected
+    replay = build_input_recompute_runtime(spec)
+    assert replay.graph.get_op('quant_x').outputs[0].param_position == 18
+    assert replay.config.event_capacity == cfg.event_capacity
 
 
 @pytest.mark.parametrize('tokens', [128, 256, 768, 4096])

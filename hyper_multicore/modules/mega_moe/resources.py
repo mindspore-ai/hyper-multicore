@@ -20,7 +20,7 @@ import socket
 from typing import Any
 import torch
 import torch.distributed as dist
-from hyper_multicore import _collective, shmem
+from hyper_multicore import _collective
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
@@ -70,6 +70,7 @@ def require_capability(
     labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
     return all(capabilities), tuple(labels[node] for node in nodes)
 
+
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
 
@@ -101,7 +102,12 @@ class _MegaMoeExecutionResources:
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
-        reservations = tuple((item, _workspace_layout(item, tensor.dtype)) for item in active_specifications)
+        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
+        allow_indexed_dispatch = not has_indexed_dispatch or moe_transport.can_reserve_indexed_dispatch()
+        reservations = tuple(
+            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
+            for item in active_specifications
+        )
         self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
         added_specifications = self.heap_manager.reserve(
             reservations,
@@ -116,17 +122,11 @@ class _MegaMoeExecutionResources:
 
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
-                transport = self.spec.transport_engine
-                if transport in (None, "udma"):
-                    config = shmem.debug_state()["config"]
-                    active_udma = config["data_engine"] == "mte_udma"
-                    if transport == "udma" and not active_udma:
-                        raise ValueError("UDMA tasks require SHMEM initialized with mte_udma")
-                    if transport is None:
-                        transport = "udma" if active_udma else "mte"
-                        self.spec = replace(self.spec, transport_engine=transport)
-                if transport == "udma":
-                    moe_transport.require_queue_backend()
+                self.spec = moe_transport.bind_runtime_transport(
+                    self.spec,
+                    dual_qp=specification.get("udma_dual_qp", False),
+                    paired_put=specification.get("pair_peer_puts", False),
+                )
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -187,10 +187,13 @@ class _MegaMoeExecutionResources:
             self.spec.receive_capacity, self.spec.ep_size, self.spec.dispatch_mode,
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
-            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth,
-            self.spec.schedule_policy, self.spec.lowering,
+            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
+            self.spec.udma_dual_qp, self.spec.pair_peer_puts,
+            self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_quant,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
-            self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens, self.spec.auto_tokens,
+            self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
+            self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.route_mode,
+            self.spec.device_route_token_bound, self.spec.fuse_token_permute, self.spec.recompute.permute,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -207,6 +210,10 @@ class _MegaMoeExecutionResources:
         if self.spec.dispatch_mode == "pull":
             self.workspace.claim()
 
+    def prepare_forward(self, tokens: int, capacity: int, rows: torch.Tensor) -> Any:
+        """Optionally prepare backend-owned, count-independent per-call storage."""
+        del tokens, capacity, rows
+
     def can_close(self) -> bool:
         """Report whether neither an active call nor a backward graph needs buffers."""
         return ((self._workspace_closed or self.workspace.can_close())
@@ -220,9 +227,12 @@ class _MegaMoeExecutionResources:
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
-                  "ep_size", "auto_tokens",
-                  "precision", "transport_engine", "ready_depth", "schedule_policy", "lowering",
-                  "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank")
+                  "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
+                  "ep_size", "auto_tokens", "route_mode", "device_route_token_bound",
+                  "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
+                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
+                  "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split", "shared_compute_split",
+                  "input_replay_quant", "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

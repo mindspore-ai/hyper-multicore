@@ -2,7 +2,18 @@
 """MoE byte-list launch bounds; independent of the GMM task contract."""
 import ctypes
 from collections.abc import Sequence
-MAX_GRAPH_BUFFERS = 64
+MAX_GRAPH_BUFFERS = 72
+RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
+# The indexed forward tail now also carries received probabilities for backward.
+INDEXED_DISPATCH_VERSION = 9
+INDEXED_BACKWARD_VERSION = 11
+INDEXED_MXFP8_DISPATCH_VERSION = 12
+INDEXED_MXFP8_PUSH_VERSION = 13
+INDEXED_BACKWARD_PUSH_VERSION = 14
+INDEXED_MXFP8_BACKWARD_VERSION = 15
+INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16
+# TaskDesc.extra_value_0 on indexed replay transfers.
+INDEXED_INPUT_REPLAY = 1
 
 class MxLaunchDescriptor(ctypes.LittleEndianStructure):
     """Launch bounds and the rank/topology prefix consumed by SHMEM workers."""
@@ -11,18 +22,25 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         'rank', 'ep', 'experts', 'hidden', 'local_tokens', 'cube_count',
     )] + [('runtime_bytes', ctypes.c_uint64), ('event_bytes', ctypes.c_uint64)] + [
         ('magic', ctypes.c_uint32), ('version', ctypes.c_uint32),
-        ('buffer_count', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+        ('buffer_count', ctypes.c_uint32), ('wave_buffer', ctypes.c_uint32),
         ('buffer_bytes', ctypes.c_uint64 * MAX_GRAPH_BUFFERS),
+        ('unpermute_event', ctypes.c_uint32), ('unpermute_top_k', ctypes.c_uint32),
+        ('unpermute_ub_bytes', ctypes.c_uint32), ('source_quant_ub_bytes', ctypes.c_uint32),
+        ('source_quant_event', ctypes.c_uint32),
     ]
 
 
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
-    local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int,
+    local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
+    direction: str = 'forward', indexed_dispatch: bool = False,
+    unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
+    source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
+    shared_quant_ub_bytes: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
-        raise ValueError('MXFP8 MoE launch requires 1..64 nonnegative byte-buffer sizes')
+        raise ValueError(f'MXFP8 MoE launch requires 1..{MAX_GRAPH_BUFFERS} nonnegative byte-buffer sizes')
     if min(ep, experts, hidden, local_tokens, cube_count, runtime_bytes, event_bytes) <= 0:
         raise ValueError('MX launch topology and runtime bounds must be positive')
     if experts % ep or rank < 0:
@@ -33,7 +51,30 @@ def serialize_mx_launch_metadata(
     for name, value in fields.items():
         setattr(record, name, value)
     record.magic = 0x4D584C47
-    record.version, record.reserved = 1, 0
+    if wave_buffer and not 0 < wave_buffer == len(buffer_sizes) - 2:
+        raise ValueError("MX Wave plan and scratch must follow all operator operands")
+    if unpermute_event:
+        if direction != 'forward' or not 1 <= unpermute_top_k <= 512:
+            raise ValueError("MX fused token unpermute requires forward and top_k in [1, 512]")
+        record.unpermute_event = unpermute_event
+        record.unpermute_top_k = unpermute_top_k
+        record.unpermute_ub_bytes = unpermute_ub_bytes
+    if source_quant_ub_bytes:
+        if not indexed_dispatch or direction not in ('forward', 'backward'):
+            raise ValueError("MXFP8 Dispatch requires an indexed launch")
+        if direction == 'forward':
+            record.version = INDEXED_MXFP8_PUSH_VERSION if indexed_push else INDEXED_MXFP8_DISPATCH_VERSION
+        else:
+            record.version = INDEXED_MXFP8_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_MXFP8_BACKWARD_VERSION
+        record.source_quant_event = source_quant_event
+    elif indexed_dispatch and direction == 'backward':
+        record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
+    elif indexed_dispatch:
+        record.version = INDEXED_DISPATCH_VERSION
+    else:
+        record.version = 2 if wave_buffer else 1
+    record.source_quant_ub_bytes = source_quant_ub_bytes or shared_quant_ub_bytes
+    record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size

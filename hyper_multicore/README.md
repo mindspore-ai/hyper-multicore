@@ -32,7 +32,7 @@ from hyper_multicore.diagnostics import dumper, profiler
 ## 接口稳定性
 
 - **公开稳定 API**：`MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters`、`SiTUGLUParameters`，支持范围见 [MegaMoE 特性指南](../docs/mega_moe.md)。
-- **公开入口（不承诺跨版本兼容）**：`MegaGate`、`MegaMhc` 与诊断采集接口（`profiler`、`dumper`、`schedule`）。`MegaKernelDiagnostics` 用于组件接入诊断运行时，见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
+- **公开入口（不承诺跨版本兼容）**：`MegaGate`、`MegaMhc`、`MegaMoeRecomputeOptions` 与诊断采集接口（`profiler`、`dumper`、`schedule`）。`MegaKernelDiagnostics` 用于组件接入诊断运行时，见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
 - **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions`、`MegaMoeSchedulerOptions` 和 HotReplica planner 协议，字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
 
 ## 阅读源码

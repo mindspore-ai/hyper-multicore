@@ -1,0 +1,789 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+"""Verify local shared-expert task edges and the public weight/gradient contract."""
+
+import json
+import struct
+import sys
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
+from hyper_multicore.modules.mega_moe import invocation, workspace
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, shared_expert
+from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
+from hyper_multicore.modules.mega_moe.schedule import explain_schedule
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
+from hyper_multicore.scheduler.config import (
+    ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, EVENT_PAIR_FLAG, MIN_EVENT_CAPACITY, READY_CACHE_LINE_BYTES,
+    TaskAiCoreType, TaskType,
+)
+from hyper_multicore.scheduler.graph import OpType
+from hyper_multicore.tasks import _cann_tiling, bmm_mxfp8
+from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, clear_mx_bmm_tiling_cache, make_mx_bmm_tiling
+from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
+
+
+@pytest.fixture
+def dense_tiler(monkeypatch):
+    calls = []
+
+    def tiling(layout, m, n, k, output_bytes, cubes, *, device):
+        calls.append((layout, m, n, k, output_bytes))
+        return MxBmmTiling(0x20010, struct.pack("<3I52x", m, n, k))
+
+    monkeypatch.setattr(shared_expert, "make_mx_bmm_tiling", tiling)
+    return calls
+
+
+@pytest.fixture
+def compile_platform(monkeypatch):
+    state = {"SOC_VERSION": "Ascend310B1", "AICORE_TYPE": "AiCore", "CORE_NUM": 1}
+
+    def switch(*settings):
+        state.update(zip(state, settings))
+
+    platform = SimpleNamespace(get_soc_spec=state.__getitem__, set_current_compile_soc_info=switch)
+    opts = {"enable_deterministic_mode": False, "deterministic_level": 0}
+    tbe = SimpleNamespace(
+        _RT_BANK_CACHE="", get_op_context=lambda: None,
+        op_context=SimpleNamespace(get_context=lambda: None), OpContext=type("OpContext", (), {}),
+        get_current_build_config=opts.__getitem__,
+    )
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", tbe)
+    monkeypatch.setitem(sys.modules, "tbe.common", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda _: "Ascend950DT_9582")
+    return state
+
+
+def _bmm_data(dims, window=0):
+    data = bytearray(struct.pack("<3I44xI4x", *dims, window))
+    struct.pack_into("<3H", data, 24, 256, 256, 128)
+    struct.pack_into("<4H", data, 36, 1, 1, 1, 1)
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    "layout,dims,output_bytes,key,shapes",
+    [
+        ("NT", (4096, 2560, 3584), 2, 0x20914, ((4096, 3584), (2560, 3584), (2560, 56, 2), (4096, 56, 2))),
+        ("NN", (4096, 1280, 3584), 2, 0x20910, ((4096, 3584), (3584, 1280), (56, 1280, 2), (4096, 56, 2))),
+        ("TN", (3584, 1280, 4096), 4, 0x20011, ((4096, 3584), (4096, 1280), (64, 1280, 2), (64, 3584, 2))),
+    ],
+)
+def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platform, layout, dims,
+                                                    output_bytes, key, shapes):
+    active_device = torch.device("npu", 0)
+    target_device = torch.device("npu", 1)
+
+    @contextmanager
+    def use_device(device):
+        nonlocal active_device
+        previous, active_device = active_device, device
+        try:
+            yield
+        finally:
+            active_device = previous
+
+    def cann_tiler(op, compile_info, inputs, outputs, *, attrs):
+        del compile_info
+        assert active_device == target_device
+        assert tuple(compile_platform.values()) == ("Ascend950DT_9582", "AiCore", 32)
+        assert op == "QuantBatchMatmulV3"
+        assert tuple(desc["shape"] for desc in inputs if desc is not None) == shapes
+        assert outputs[0]["dtype"] == ("float32" if output_bytes == 4 else "bfloat16")
+        params = {attr["name"]: attr["value"] for attr in attrs}
+        assert params["transpose_x1"] == (layout[0] == "T")
+        assert params["transpose_x2"] == (layout[1] == "T")
+        assert params["group_size"] == 4295032864
+        window_len = 4 if target_device.index == 1 else 0
+        data = _bmm_data(dims, window_len)
+        return {"tiling_key": key, "block_dim": 32, "tiling_data": data}
+
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", SimpleNamespace(do_op_tiling=cann_tiler))
+    monkeypatch.setattr(torch.npu, "device", use_device)
+    clear_mx_bmm_tiling_cache()
+    try:
+        newer = make_mx_bmm_tiling(layout, *dims, output_bytes, 32, device=target_device)
+        assert newer.key == key
+        assert active_device.index == 0
+        target_device = torch.device("npu", 2)
+        older = make_mx_bmm_tiling(layout, *dims, output_bytes, 32, device=target_device)
+        assert older.key == key
+        assert newer.data != older.data
+        assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
+        assert active_device.index == 0
+    finally:
+        clear_mx_bmm_tiling_cache()
+
+
+def test_bmm_tiler_reuses_cann_registration_for_a_new_shape(monkeypatch, compile_platform):
+    first = (4096, 2560, 3584)
+    second = (4094, 2560, 3584)
+    tbe_tiling = Mock(return_value={"tiling_key": 0x20914, "tiling_data": _bmm_data(first)})
+
+    def compile_tiling(op, compile_info, compile_hash, inputs, outputs, attrs, result, size, timer, options):
+        assert op == b"QuantBatchMatmulV3"
+        assert json.loads(inputs)[0]["shape"] == [4094, 3584]
+        assert json.loads(outputs)[0]["shape"] == list(second[:2])
+        assert json.loads(options) == {"op_name": "", "deterministic": True, "deterministic_level": 2}
+        result.value = json.dumps({"tiling_key": 0x20914, "tiling_data": _bmm_data(second).hex()}).encode()
+        return b'{"ret_code": 0}'
+
+    entry = Mock(side_effect=compile_tiling)
+    register = Mock(return_value=SimpleNamespace(DoOpTilingForCompile=entry))
+    options = {"enable_deterministic_mode": True, "deterministic_level": "2"}
+    tbe = SimpleNamespace(
+        do_op_tiling=tbe_tiling, _RT_BANK_CACHE="", get_op_context=lambda: None,
+        op_context=SimpleNamespace(get_context=lambda: None), OpContext=type("OpContext", (), {}),
+        get_current_build_config=options.__getitem__,
+    )
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", tbe)
+    monkeypatch.setattr(_cann_tiling.ctypes, "CDLL", register)
+    monkeypatch.setattr(torch.npu, "device", nullcontext)
+    try:
+        assert make_mx_bmm_tiling("NT", *first, 2, 32, device="npu:0").data == _bmm_data(first)
+        assert make_mx_bmm_tiling("NT", *second, 2, 32, device="npu:0").data == _bmm_data(second)
+        register.assert_called_once_with("libregister.so")
+        tbe_tiling.assert_called_once()
+        entry.assert_called_once()
+        assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
+    finally:
+        clear_mx_bmm_tiling_cache()
+        _cann_tiling._compile_tiler.cache_clear()
+
+
+def test_default_build_config_shortcut_respects_live_cann_context(monkeypatch):
+    """Only an empty live config can use the CANN default-value reader."""
+    default = Mock(side_effect={"enable_deterministic_mode": False, "deterministic_level": 0}.__getitem__)
+    scoped = Mock(side_effect={"enable_deterministic_mode": True, "deterministic_level": 2}.__getitem__)
+    context = SimpleNamespace(config={})
+    monkeypatch.setattr(_cann_tiling, "_tbe_build_config", lambda: (scoped, default, lambda: context))
+    tbe = SimpleNamespace(get_current_build_config=scoped)
+    assert _cann_tiling._deterministic_config(tbe) == (False, 0)
+    scoped.assert_not_called()
+    context.config = {"tir.deterministic_level": 2}
+    assert _cann_tiling._deterministic_config(tbe) == (True, 2)
+
+
+def test_bmm_tiler_revisits_dynamic_shapes_and_separates_contexts(monkeypatch, compile_platform):
+    """Reuse recurrent shapes and recompute results from a different CANN context."""
+    tbe = sys.modules["tbe.common.utils.op_tiling"]
+    options = {"enable_deterministic_mode": False, "deterministic_level": 0}
+    monkeypatch.setattr(tbe, "get_current_build_config", options.__getitem__)
+    calls = []
+
+    def provider(_device, _cubes, inputs, output, _attrs):
+        shape = (*output["shape"], inputs[0]["shape"][1])
+        calls.append((shape, options["enable_deterministic_mode"], tbe._RT_BANK_CACHE))
+        return {"tiling_key": 0x20014, "tiling_data": _bmm_data(shape)}
+
+    monkeypatch.setattr(bmm_mxfp8, "_native_tiling", provider)
+    clear_mx_bmm_tiling_cache()
+    try:
+        def tile(rows):
+            return make_mx_bmm_tiling("NT", rows, 2560, 3584, 2, 32, device="npu:0")
+
+        base = tile(4096)
+        tail = tile(4094)
+        assert tile(4096) is base and tile(4094) is tail and len(calls) == 2
+        options["enable_deterministic_mode"] = True
+        assert tile(4096) is not base and len(calls) == 3
+        monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/different-opp")
+        assert tile(4096) is not base and len(calls) == 4
+        monkeypatch.setattr(tbe, "_RT_BANK_CACHE", "tuning-bank")
+        assert tile(4096) is not tile(4096) and len(calls) == 6
+    finally:
+        clear_mx_bmm_tiling_cache()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_shared_tilings_switch_platform_once_on_cache_miss(monkeypatch, compile_platform, fail):
+    target = ("Ascend950DT_9582", "AiCore", 32)
+    previous = tuple(compile_platform.values())
+    platform = sys.modules["tbe.common"].platform
+    switch = Mock(wraps=platform.set_current_compile_soc_info)
+    monkeypatch.setattr(platform, "set_current_compile_soc_info", switch)
+    enter_device = Mock(side_effect=nullcontext)
+    monkeypatch.setattr(torch.npu, "device", enter_device)
+    spec = SimpleNamespace(hidden_size=3584, shared_intermediate_size=1792,
+                           partial_weight_grad_dtype="float32", num_cube_cores=32, shared_compute_split=None)
+    calls = []
+
+    def cann_tiler(inputs, output, attrs):
+        assert tuple(compile_platform.values()) == target
+        if fail and calls:
+            raise RuntimeError("CANN tiling failed")
+        m, n = output["shape"]
+        params = {attr["name"]: attr["value"] for attr in attrs}
+        if params["transpose_x1"]:
+            k = inputs[0]["shape"][0]
+        elif params["transpose_x2"]:
+            k = inputs[1]["shape"][1]
+        else:
+            k = inputs[1]["shape"][0]
+        key = 0x20011 if params["transpose_x1"] else 0x20014 if params["transpose_x2"] else 0x20010
+        calls.append((m, n, k))
+        return {"tiling_key": key, "tiling_data": _bmm_data(calls[-1])}
+
+    monkeypatch.setattr(bmm_mxfp8, "quant_batch_matmul_tiling", cann_tiler)
+    clear_mx_bmm_tiling_cache()
+    try:
+        if fail:
+            with pytest.raises(ValueError, match=r"Shared expert down.*CANN tiling failed"):
+                shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True)
+        else:
+            cold = shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True)
+            assert len(calls) == 6
+            assert shared_expert.prepare_shared_tilings(spec, 4094, "npu:0", with_backward=True) == cold
+            assert len(calls) == 6
+        assert [call.args for call in switch.call_args_list] == [target, previous]
+        enter_device.assert_called_once_with("npu:0")
+        assert tuple(compile_platform.values()) == previous
+    finally:
+        clear_mx_bmm_tiling_cache()
+
+
+@pytest.mark.parametrize("field_format,offset,value,message", [
+    ("<I", 56, 8, r"window=8, L0=\(0, 0\)"),
+    ("<H", 60, 128, r"window=0, L0=\(128, 0\)"),
+    ("<H", 24, 0, r"base=\(0, 256, 128\)"),
+])
+def test_bmm_rejects_tiling_the_worker_cannot_execute(monkeypatch, field_format, offset, value, message):
+    dims = (4096, 2560, 3584)
+    data = bytearray(_bmm_data(dims))
+    struct.pack_into(field_format, data, offset, value)
+    monkeypatch.setattr(bmm_mxfp8, '_native_tiling', lambda *args: {"tiling_key": 0x20914, "tiling_data": data})
+    clear_mx_bmm_tiling_cache()
+    try:
+        with pytest.raises(ValueError, match=message):
+            make_mx_bmm_tiling("NT", *dims, 2, 32, device='cpu')
+    finally:
+        clear_mx_bmm_tiling_cache()
+
+
+def test_bmm_tiling_ignores_the_native_block_count(monkeypatch):
+    dims = (129, 1280, 3584)
+    payload = _bmm_data(dims)
+    provider = Mock(return_value={"tiling_key": 0x20010, "block_dim": 1, "tiling_data": payload})
+    monkeypatch.setattr(bmm_mxfp8, '_native_tiling', provider)
+    clear_mx_bmm_tiling_cache()
+    try:
+        assert make_mx_bmm_tiling('NN', *dims, 2, 32, device='cpu') == MxBmmTiling(0x20010, payload)
+    finally:
+        clear_mx_bmm_tiling_cache()
+
+
+def test_shared_inference_skips_unsupported_backward(monkeypatch):
+    spec = MegaMoeSpec(128, 512, 256, 12, 8, None, 1024, 4, None, 0, 32,
+                       precision='mxfp8', shared_intermediate_size=128)
+
+    def tiling(layout, m, n, k, output_bytes, cubes, *, device):
+        if layout == 'TN':
+            raise OSError("Unable to load CANN tiling")
+        return MxBmmTiling(0x20914, struct.pack("<3I52x", m, n, k))
+
+    monkeypatch.setattr(shared_expert, "make_mx_bmm_tiling", tiling)
+    assert shared_expert.prepare_shared_tilings(spec, 129, 'cpu', with_backward=False).backward is None
+    with pytest.raises(ValueError, match=r"Shared expert dw2.*Unable to load CANN tiling"):
+        shared_expert.prepare_shared_tilings(spec, 129, 'cpu', with_backward=True)
+
+
+@pytest.mark.parametrize("error", [RuntimeError("tiling failed"), AttributeError("missing DoOpTilingForCompile")])
+def test_tbe_platform_restored_on_provider_failure(monkeypatch, compile_platform, error):
+    cann_tiler = Mock(side_effect=error)
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", SimpleNamespace(do_op_tiling=cann_tiler))
+    monkeypatch.setattr(torch.npu, "device", nullcontext)
+    with pytest.raises(RuntimeError if isinstance(error, RuntimeError) else ValueError, match=str(error)):
+        make_mx_bmm_tiling("NT", 10, 2560, 3584, 2, 32, device=torch.device("npu", 1))
+    assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
+
+
+def _shared_runtime(spec, forward, rows=None):
+    rows = spec.local_num_tokens if rows is None else rows
+    tilings = shared_expert.prepare_shared_tilings(spec, rows, 'cpu', with_backward=not forward)
+    return build_mxfp8_runtime(spec, forward=forward, shared_tilings=tilings)
+
+
+def _tasks_by_stage(program):
+    offset = 0
+    stages = {}
+    for op in program.graph.topological_sort():
+        stages[op.name] = list(program.config.all_tasks[offset:offset + op.task_num])
+        offset += op.task_num
+    return stages
+
+
+
+def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tiler):
+    rows, hidden, split = 1025, 2304, 512
+    spec = MegaMoeSpec(
+        rows, hidden, 2560, 64, 6, None, 8192, 8, None, 0, 32,
+        precision='mxfp8', architecture=3510, transport_engine='udma', dispatch_mode='push',
+        schedule_policy='token_wave', compute_split=256, shared_compute_split=split,
+        shared_single_axis=True, shared_intermediate_size=hidden, shared_stage_endpoints=('down', 'dx'),
+        prioritize_routed=True, apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        fuse_backward_epilogue=True, forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8',
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True),
+    )
+    tilings = shared_expert.prepare_shared_tilings(spec, rows, 'cpu', with_backward=True)
+    forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    assert forward.config.schedule_info['shared_compute_split'] == split
+    stages = _tasks_by_stage(forward)
+    assert any(queue.get('candidate_ready_depth') == 8
+               for queue in explain_schedule(forward.config)['queues'])
+    assert len(stages['shared_quant_x_col']) == spec.num_cube_cores
+    assert all(t.extra_value_1 == MxQuantAxes.COLUMN and t.task_split_value == 1
+               for t in stages['shared_quant_x_col'])
+    for index, count in enumerate((512, 512, 1)):
+        quant = stages[f'shared_quant_x_tile_{index}'][0]
+        up = stages[f'shared_up_tile_{index}'][0]
+        assert quant.extra_value_1 == MxQuantAxes.ROW
+        assert quant.inputs[0].base_ptr_offset == index * split * hidden
+        assert quant.task_split_value == count + 1
+        assert up.dependent_event == quant.trigger_event
+        assert up.inputs[0].base_ptr_offset == index * split * hidden
+    backward = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    stages = _tasks_by_stage(backward)
+    for join_name, tile_name, consumer in (('shared_swiglu_grad_done', 'shared_swiglu_grad_quant', 'shared_dw1'),
+                                          ('shared_dx', 'shared_dx', 'backward_restore_dx')):
+        join = stages[join_name]
+        event = join[0].trigger_event
+        assert backward.config.all_event_num_triggers[event] == 3
+        assert {t.dependent_event for t in join} == {
+            stages[f'{tile_name}_tile_{index}'][0].trigger_event for index in range(3)}
+        dependency = stages[consumer][0].dependent_event
+        if consumer == 'shared_dw1':
+            assert dependency == event
+        else:
+            pair = backward.config.all_events[dependency & ~EVENT_PAIR_FLAG]
+            assert event in (pair.first_event, pair.second_event)
+
+
+def _queues_by_stage(program):
+    labels = [(op.name, lane) for op in program.graph.topological_sort() for lane in range(op.task_num)]
+    labels.append(('terminate', 0))
+    for worker in explain_schedule(program.config)['queues']:
+        candidates = worker.get('candidate_tasks', []) + worker.get('fifo_candidate_tasks', [])
+        yield (worker, [labels[task] for task in worker['tasks']],
+               [labels[task] for task in candidates])
+
+
+@pytest.mark.parametrize("activation,full", [(False, False), (True, False), (True, True)])
+def test_shared_single_axis_follows_the_saved_backward_operands(activation, full, dense_tiler):
+    spec = MegaMoeSpec(384, 512, 128, 32, 2, 1.0, 768, 8, None, 0, 4,
+                       precision='mxfp8', architecture=3510, shared_intermediate_size=128,
+                       shared_single_axis=True, ready_depth=8, shared_stage_endpoints=('down', 'dx'),
+                       recompute=MegaMoeRecomputeOptions(
+                           shared="full" if full else "activation" if activation else "none"))
+    tilings = shared_expert.prepare_shared_tilings(spec, 257, 'cpu', with_backward=True)
+    forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    stages = _tasks_by_stage(forward)
+    backward = _tasks_by_stage(build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings))
+    assert {t.extra_value_1 for t in stages['shared_quant_x']} == {MxQuantAxes.ROW}
+    assert {t.extra_value_1 for t in stages['shared_swiglu_quant']} == {
+        MxQuantAxes.ROW if activation else MxQuantAxes.DUAL
+    }
+    assert ('x_col' in forward.shared_buffer_names) is not full
+    assert ('activation_col' in forward.shared_buffer_names) is not activation
+    assert {t.extra_value_1 for t in backward['shared_quant_dy'] + backward['shared_swiglu_grad_quant']} == {
+        MxQuantAxes.DUAL
+    }
+    if activation:
+        assert {t.extra_value_1 for t in backward['shared_restore_activation']} == {MxQuantAxes.COLUMN}
+    if full:
+        assert 'shared_quant_x_col' not in stages
+        return
+    swiglu_event = stages['shared_swiglu_quant'][0].trigger_event
+    assert {t.dependent_event for t in stages['shared_down']} == {swiglu_event}
+    assert forward.config.all_event_num_triggers[swiglu_event] == len(stages['shared_swiglu_quant'])
+    assert 'shared_ready' not in stages
+    column = stages['shared_quant_x_col']
+    assert {t.extra_value_1 for t in column} == {MxQuantAxes.COLUMN}
+    assert {t.dependent_event for t in column} == {swiglu_event}
+    for worker, _, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            assert candidates[-1][0] == 'shared_quant_x_col'
+
+    partial = replace(spec, shared_stage_endpoints=('swiglu_quant', 'dx'))
+    forward = build_mxfp8_runtime(partial, forward=True, shared_tilings=tilings)
+    for worker, tasks, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            primary = [task for task in tasks if task not in candidates]
+            assert primary[-1][0] == 'shared_quant_x_col'
+            assert 'shared_quant_x_col' not in {name for name, _ in candidates}
+
+
+def _paired_queues(program, baseline):
+    """Compare transport once and expose queue order without task ID renumbering."""
+    for (worker, tasks, candidates), (old, original, original_candidates) in zip(
+        _queues_by_stage(program), _queues_by_stage(baseline), strict=True,
+    ):
+        kind, lane = worker['kind'], worker['worker']
+        assert (kind, lane) == (old['kind'], old['worker'])
+        if kind == 'aiv' and lane % 2:
+            assert worker['queue_ready_lookahead'] == 0
+            assert tasks == original and not candidates
+            assert [bytes(program.config.all_tasks[i]) for i in worker['tasks']] == [
+                bytes(baseline.config.all_tasks[i]) for i in old['tasks']
+            ]
+        yield worker, tasks, candidates, original, original_candidates
+
+
+def _assert_tail_join(spec, program, join, routed_tail, first_tail, previous=()):
+    """Check the aggregate credit at the first tail task."""
+    cfg = program.config
+    head_only = (spec.ready_depth or 0) <= 1
+    event = join[0].trigger_event
+    assert {task.trigger_event for task in join} == {event}
+    assert {task.dependent_event for task in first_tail} == {event}
+    if previous:
+        assert {task.trigger_event for task in previous} == {event}
+    assert cfg.all_event_num_triggers[event] == len(join) + len(previous)
+
+    kind = TaskAiCoreType.TASK_AICORE_CUBE if head_only else TaskAiCoreType.TASK_AICORE_VECTOR
+    dependencies = {EVENT_INVALID_ID} if head_only else {task.trigger_event for task in routed_tail}
+    if any(op.name == 'routed_cube_done' for op in program.graph.topological_sort()):
+        done = program.graph.get_op('routed_cube_done')
+        assert {op.name for op in done.predecessors} == {'dx', 'dw1', 'dw2'}
+        stages = _tasks_by_stage(program)
+        credits = stages[done.name] + stages['dw1'] + stages['dw2']
+        assert {task.dependent_event for task in stages[done.name]} == dependencies
+        dependencies = {task.trigger_event for task in credits}
+        assert len(dependencies) == 1
+        assert cfg.all_event_num_triggers[next(iter(dependencies))] == len(credits)
+    assert len(join) == (spec.num_cube_cores if head_only else len(dependencies))
+    assert {task.task_aicore_type for task in join} == {kind}
+    assert {task.dependent_event for task in join} == dependencies
+
+
+@pytest.mark.parametrize("lookahead,endpoint,split_dw2", [
+    (1, None, False), (8, None, False), (8, "dw2", False), (8, "da", False),
+    (1, "swiglu_grad_quant", False), (8, "dw1", False), (8, "dx", False), (8, None, True),
+])
+def test_shared_streamk_backward_overlap_preserves_stage_priority(lookahead, endpoint, split_dw2, dense_tiler):
+    spec = MegaMoeSpec(128, 3584, 1280, 8, 2, None, 256, 2, None, 0, 32,
+                       precision="mxfp8", architecture=3510, shared_intermediate_size=1280,
+                       dispatch_mode="pull", ready_depth=lookahead, shared_stage_endpoints=(None, endpoint))
+    tilings = shared_expert.prepare_shared_tilings(spec, 65, "cpu", with_backward=True)
+    backward = dict(tilings.backward)
+    for stage in ("da", "dx", "dw2") if split_dw2 else ("da", "dx"):
+        tiling = backward[stage]
+        backward[stage] = replace(tiling, key=tiling.key | 0xB00, native_cubes=32, data=bytes(168))
+    program = build_mxfp8_runtime(spec, forward=False, shared_tilings=replace(tilings, backward=backward))
+    stages = _tasks_by_stage(program)
+    cfg = program.config
+
+    queues = list(_queues_by_stage(program))
+    _, cube, cube_candidates = queues[0]
+    _, aiv0, vector_candidates = queues[spec.num_cube_cores]
+
+    # Mixed records use one slot for Dense and three for Stream-K. Each reduce
+    # must point at its own partial, even with other records interleaved.
+    record_slots = 0
+    for name, tasks in stages.items():
+        task = tasks[0]
+        if task.task_type not in (TaskType.TASK_MX_BMM, TaskType.TASK_MX_BMM_PARTIAL, TaskType.TASK_MX_BMM_REDUCE):
+            continue
+        if task.task_type == TaskType.TASK_MX_BMM_REDUCE:
+            assert task.extra_value_0 == stages[name.replace("_reduce", "_partial")][0].extra_value_0
+            continue
+        assert task.extra_value_0 == record_slots
+        key, _, _, _, native_cubes = struct.unpack_from("<Q4I", program.bmm_descriptors, record_slots * 88)
+        assert ((key >> 8) & 0xff == 11) == bool(native_cubes)
+        record_slots += 3 if native_cubes else 1
+    assert len(program.bmm_descriptors) == record_slots * 88
+
+    reductions = (('shared_da_reduce', 0), ('shared_dx_reduce', 0))
+    assert all(task in aiv0 and task not in cube for task in reductions)
+    for dw, grad, consumer in (("dw2", "da", "shared_swiglu_grad_quant"), ("dw1", "dx", None)):
+        partial = stages[f"shared_{grad}_partial"][0]
+        reduce = stages[f"shared_{grad}_reduce"][0]
+        assert reduce.dependent_event == partial.trigger_event
+        assert cfg.all_event_num_triggers[partial.trigger_event] == spec.num_cube_cores
+        if consumer:
+            assert stages[consumer][0].dependent_event == reduce.trigger_event
+        if dw == "dw2" and split_dw2:
+            assert partial.dependent_event == stages["shared_dw2_reduce"][0].trigger_event
+            continue
+        weight_grad = stages[f"shared_{dw}"][0]
+        weight_task, partial_task = (f'shared_{dw}', 0), (f'shared_{grad}_partial', 0)
+        if endpoint == dw:
+            assert partial.dependent_event == weight_grad.trigger_event
+            assert weight_task in cube_candidates and partial_task not in cube_candidates
+        else:
+            assert weight_grad.dependent_event == partial.trigger_event
+            assert cube.index(partial_task) < cube.index(weight_task)
+
+    logical_order = [stage.value for stage in SharedBackwardStage]
+    candidates = logical_order[:logical_order.index(endpoint) + 1] if endpoint else ()
+    for grad in ("da", "dx"):
+        assert ((f'shared_{grad}_partial', 0) in cube_candidates) == (grad in candidates)
+        assert ((f'shared_{grad}_reduce', 0) in vector_candidates) == (grad in candidates)
+
+
+@pytest.mark.parametrize('ep, experts, lookahead', [(1, 148, None), (4, 12, 8)])
+@pytest.mark.parametrize('forward, clamp_limit', [(True, None), (False, None), (False, 0.5)])
+def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, forward, clamp_limit, lookahead,
+                                                                  dense_tiler):
+    spec = MegaMoeSpec(128, 512, 256, experts, 8, None, 1024, ep, None, 0, 32,
+                       dispatch_mode='pull', precision='mxfp8', architecture=3510,
+                       shared_intermediate_size=128, partial_weight_grad_dtype='float32',
+                       activation_parameters=SwiGLUParameters(clamp_limit=clamp_limit), ready_depth=lookahead)
+    program = _shared_runtime(spec, forward, 65)
+    routed = build_mxfp8_runtime(replace(spec, shared_intermediate_size=None), forward=forward)
+    cfg = program.config
+    assert (cfg.event_capacity > MIN_EVENT_CAPACITY) == (ep == 1)
+    event_bytes = cfg.event_capacity * 4 + (2 * (ep + 1) * READY_CACHE_LINE_BYTES if ep > 1 else 0)
+    owner = workspace.MegaMoeWorkspace(shared=False)
+    allocations = dict(owner._allocation_specs(spec, torch.bfloat16, spec.receive_capacity))
+    assert allocations['forward_event_counters'].shape == allocations['backward_event_counters'].shape == (event_bytes,)
+    assert program.buffer_count <= 64
+    assert program.gmm_descriptors == routed.gmm_descriptors
+    assert program.quant_descriptors.startswith(routed.quant_descriptors)
+    assert all(bytes(cfg.all_tasks[i]) == bytes(routed.config.all_tasks[i])
+               for i in range(routed.config.task_num))
+    stages = _tasks_by_stage(program)
+    routed_names = [op.name for op in routed.graph.topological_sort()]
+    assert list(stages)[:len(routed_names)] == routed_names
+    if forward:
+        assert dense_tiler == [('NT', 65, 256, 512, 2), ('NT', 65, 512, 128, 2)]
+        dense_stages = ('shared_up', 'shared_down')
+    else:
+        assert dense_tiler[2:] == [('TN', 512, 128, 65, 4), ('NN', 65, 128, 512, 2),
+                               ('TN', 256, 512, 65, 4), ('NN', 65, 512, 256, 2)]
+        dense_stages = ('shared_dw2', 'shared_da', 'shared_dw1', 'shared_dx')
+        for task in stages['shared_swiglu_grad_quant']:
+            offset = 64 * task.extra_value_0 + 44
+            assert struct.unpack_from('<I', program.quant_descriptors, offset) == (0,)
+    for index, name in enumerate(dense_stages):
+        tasks = stages[name]
+        assert program.graph.get_op(name).op_type is OpType.BMM
+        assert len(tasks) == spec.num_cube_cores
+        assert all(task.task_type == TaskType.TASK_MX_BMM and task.extra_value_0 == index for task in tasks)
+        assert cfg.all_event_num_triggers[tasks[0].trigger_event] == len(tasks)
+    assert len(program.bmm_descriptors) == 88 * len(dense_stages)
+    last_routed = stages['down' if forward else 'dx']
+    join = stages['shared_ready']
+    entry_name = 'shared_quant_x' if forward else 'shared_quant_dy'
+    entry = stages[entry_name]
+    assert join[0].trigger_event >= cfg.completion_event + ATOMIC_ADD_VALUE_LEN
+    shared_triggers = (task.trigger_event for name, tasks in stages.items() if name.startswith('shared_')
+                       for task in tasks if task.trigger_event != EVENT_INVALID_ID)
+    assert max(shared_triggers) + ATOMIC_ADD_VALUE_LEN <= cfg.event_capacity
+    head_only = (lookahead or 0) <= 1
+    if head_only:
+        assert {task.dependent_event for task in entry} == {EVENT_INVALID_ID}
+        _assert_tail_join(spec, program, join, last_routed, stages[dense_stages[0]], entry)
+    else:
+        _assert_tail_join(spec, program, join, last_routed, entry)
+    for worker, tasks, candidates, original, original_candidates in _paired_queues(program, routed):
+        tail = [task for task in tasks if task[0].startswith('shared_')]
+        assert [task for task in tasks if not task[0].startswith('shared_')] == original
+        assert candidates == original_candidates
+        if head_only and worker['kind'] == 'aic':
+            assert tail == [(name, worker['worker']) for name in ('shared_ready', *dense_stages)]
+        elif head_only and tail:
+            assert len(tail) == 2 and tail[0] == (entry_name, worker['worker'] // 2)
+
+
+@pytest.mark.parametrize('forward', [True, False])
+def test_token_wave_shared_tail_uses_local_routed_completion(forward, dense_tiler):
+    spec = MegaMoeSpec(128, 7168, 3072, 56, 6, 128, 0, 8, None, 0, 32,
+                       dispatch_mode='pull', precision='mxfp8', architecture=3510,
+                       shared_intermediate_size=3072)
+    whole = _shared_runtime(spec, forward, 128)
+    wave = _shared_runtime(replace(spec, schedule_policy='token_wave', compute_split=256), forward, 128)
+    validate_mega_kernel_diagnostic_contract(wave.graph, wave.config, RUNTIME_INPUT_COUNT)
+    stages = _tasks_by_stage(wave)
+    first_cube = 'shared_up' if forward else 'shared_dw2'
+    entry = 'shared_quant_x' if forward else 'shared_quant_dy'
+    quant_tasks = stages[entry]
+    event = quant_tasks[0].trigger_event
+    assert 'shared_ready' not in stages
+    assert {task.dependent_event for task in quant_tasks} == {EVENT_INVALID_ID}
+    assert {task.trigger_event for task in quant_tasks} == {event}
+    assert {task.dependent_event for task in stages[first_cube]} == {event}
+    assert wave.config.all_event_num_triggers[event] == len(quant_tasks) == spec.num_cube_cores
+    for worker, tasks, candidates, original, original_candidates in _paired_queues(wave, whole):
+        assert not candidates and not original_candidates
+        if worker['kind'] == 'aic' or worker['worker'] % 2 == 0:
+            assert tasks == [task for task in original if task[0].startswith('shared_') and task[0] != 'shared_ready']
+            assert tasks[0][0] == (first_cube if worker['kind'] == 'aic' else entry)
+
+
+@pytest.mark.parametrize('forward, endpoint, lookahead', [
+    (True, 'quant_x', 8),
+    (True, 'up', None),
+    (True, 'down', 8),
+    (False, 'da', 1),
+    (False, 'da', 8),
+    (False, 'dx', None),
+])
+def test_shared_gap_fill_keeps_data_edges_routed_precedence_and_transport(
+    forward, endpoint, lookahead, dense_tiler,
+):
+    spec = MegaMoeSpec(128, 512, 256, 64, 8, None, 4096, 8, None, 0, 32,
+                       dispatch_mode='push', precision='mxfp8', architecture=3510,
+                       shared_intermediate_size=128, ready_depth=lookahead)
+    stages = (('quant_x', 'up', 'swiglu_quant', 'down') if forward else
+              ('quant_dy', 'dw2', 'da', 'swiglu_grad_quant', 'dw1', 'dx'))
+    prefix_size = stages.index(endpoint) + 1
+    endpoints = (endpoint, None) if forward else (None, endpoint)
+    baseline = _shared_runtime(spec, forward)
+    program = _shared_runtime(replace(spec, shared_stage_endpoints=endpoints), forward)
+    cfg = program.config
+    tasks = _tasks_by_stage(program)
+    join = tasks.get('shared_ready', [])
+    shared = [tasks['shared_' + name] for name in stages]
+    head_only = (lookahead or 0) <= 1
+    assert {task.dependent_event for task in shared[0]} == {EVENT_INVALID_ID}
+    for previous, following in zip(shared, shared[1:]):
+        assert {task.trigger_event for task in previous} == {task.dependent_event for task in following}
+    if prefix_size == len(stages):
+        assert not join
+    else:
+        cube_stages = (1, 3) if forward else (1, 2, 4, 5)
+        join_stage = next(index for index in cube_stages if index >= prefix_size) if head_only else prefix_size
+        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
+    assert cfg.event_capacity == baseline.config.event_capacity
+
+    early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
+    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
+        assert candidates == original_candidates + [task for task in original if task[0] in early_stages]
+        primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
+        assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
+        kind, lane = worker['kind'], worker['worker']
+        if head_only and join and kind == 'aic':
+            marker = ('shared_ready', lane)
+            assert current.index(marker) == sum(not name.startswith('shared_') for name, _ in primary)
+            assert marker not in candidates
+        if kind == 'aic' or lane % 2 == 0:
+            assert worker['queue_ready_lookahead'] == (lookahead or 0)
+
+
+def test_shared_weight_gradients_participate_in_existing_route_agreement():
+    """A rank with only a shared gradient must still participate in backward."""
+    weights = (torch.ones(1), torch.ones(1))
+    shared = (torch.ones(1, requires_grad=True), torch.ones(1))
+    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact")
+    resources = SimpleNamespace(spec=spec, workspace=Mock(), placement=None)
+    with patch.object(invocation, 'prepare_topk_route', return_value=object()) as route:
+        with invocation.prepare_expert_invocation(
+            weights[0], weights[0], weights[0], None, weights, resources, shared_expert_weights=shared,
+        ):
+            assert route.call_args.kwargs['autograd_mask'] == (1 | 1 << 12)
+
+
+def _root(shape):
+    root = torch.nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16))
+    m, n = shape[-2:]
+    root.row_data = torch.empty(shape, dtype=torch.float8_e4m3fn)
+    root.col_data = torch.empty(shape, dtype=torch.float8_e4m3fn)
+    root.row_scale = torch.empty((*shape[:-2], m, n // 64, 2), dtype=torch.uint8)
+    root.col_scale = torch.empty((*shape[:-2], m // 64, n, 2), dtype=torch.uint8)
+    return root
+
+
+@pytest.mark.parametrize('rows, scale_rows', [(0, 1), (65, 3)])
+def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, scale_rows, monkeypatch, dense_tiler):
+    spec = MegaMoeSpec(128, 64, 64, 1, 1, None, 128, 1, None, 0, 32,
+                       dispatch_mode='pull', precision='mxfp8', architecture=3510,
+                       shared_intermediate_size=128, partial_weight_grad_dtype='float32')
+    tilings = shared_expert.prepare_shared_tilings(spec, rows, 'cpu', with_backward=True)
+    forward = backend._device_runtime(build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings), 'cpu', spec)
+    backward = backend._device_runtime(build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings), 'cpu', spec)
+    plan = SimpleNamespace(spec=spec, forward=forward, backward=backward)
+    workspace = Mock(source_buffer=torch.zeros((rows, 64), dtype=torch.bfloat16),
+                     routed_buffer=torch.zeros((rows, 64), dtype=torch.bfloat16))
+    resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
+    offsets = torch.zeros(1, dtype=torch.long)
+    counts = torch.tensor([rows])
+    metadata = RouteMetadata(offsets, offsets, offsets, offsets, offsets, offsets, counts,
+                             expert_capacity=max(1, rows), plan_tokens=128)
+    route = PreparedTopKRoute(workspace.source_buffer, torch.arange(rows, dtype=torch.int32),
+                              counts, counts.view(1, 1), metadata)
+    h = torch.full((rows, 64), 1, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones(rows, 1, requires_grad=True)
+    shapes = ((1, 64, 128), (1, 64, 64))
+    routed = tuple(_root(shape) for shape in shapes)
+    shared = _root((256, 64)), _root((64, 128))
+    fresh_col_data = [torch.zeros_like(root.col_data) for root in shared]
+
+    def launch(buffers, runtime, events, direction='forward', *, indexed_dispatch=False):
+        del events
+        assert not indexed_dispatch
+        names = runtime.host.shared_buffer_names
+        assert len(buffers) == runtime.host.buffer_count
+        binds = dict(zip(names, buffers[-len(names):]))
+        assert binds['group'].tolist() == [rows]
+        assert binds['bmm'] is runtime.bmm
+        axis = 'row' if direction == 'forward' else 'col'
+        assert binds['w1'].data_ptr() == getattr(shared[0], f'{axis}_data').data_ptr()
+        assert binds['w2_scale'].data_ptr() == getattr(shared[1], f'{axis}_scale').data_ptr()
+        if direction == 'forward':
+            assert binds['x'].data_ptr() == h.data_ptr()
+            assert binds['x_col_scale'].shape == (scale_rows, h.shape[1], 2)
+            binds['output'].fill_(5)
+            workspace.routed_buffer.fill_(2)
+        else:
+            assert torch.equal(binds['dy'], torch.full_like(h, 11))
+            assert binds['dy_col_scale'].shape == (scale_rows, h.shape[1], 2)
+            assert binds['dw1'].dtype == binds['dw2'].dtype == torch.float32
+            binds['dx'].fill_(3)
+            binds['dw1'].fill_(6)
+            binds['dw2'].fill_(7)
+            buffers[6].fill_(8)
+            buffers[18].fill_(9)
+            workspace.routed_buffer.fill_(4)
+
+    runner = execution.MXFP8Execution(resources, shared_tilings=tilings)
+    monkeypatch.setattr(runner, '_launch', launch)
+    monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute',
+                        lambda output, mapping, probs: output.clone())
+    monkeypatch.setattr(execution.multicore_ops, 'mega_moe_unpermute_grad_out',
+                        lambda output, dy, mapping, probs, source, dp: dp.fill_(10))
+    monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad',
+                        lambda output, mapping, rows, top_k: output.clone())
+
+    layer = SimpleNamespace(hidden_size=64, shared_intermediate_size=128)
+    prepared_weights = backend.prepare_shared_weights(layer, shared, h)
+    resolve = backend.MXFP8ExpertWeightBinding.resolve
+
+    def resolve_current(binding, phase):
+        assert phase != 'forward' or binding.forward_axis != 'row'
+        return resolve(binding, phase)
+
+    monkeypatch.setattr(backend.MXFP8ExpertWeightBinding, 'resolve', resolve_current)
+    y = execute_mxfp8_experts(h, *routed, route, probs, shapes, runner, shared_weights=prepared_weights)
+    torch.testing.assert_close(y, torch.full_like(h, 7))
+    for root, col_data in zip(shared, fresh_col_data):
+        root.row_data = root.row_scale = None
+        root.col_data = col_data
+    grads = torch.autograd.grad(y, (h, probs, *routed, *shared), grad_outputs=torch.full_like(h, 11))
+    for grad, value in zip(grads, (7, 10, 9, 8, 6, 7)):
+        torch.testing.assert_close(grad, torch.full_like(grad, value))
+
+
+def test_shared_expert_public_configuration_and_weight_shapes():
+    sizes = dict(hidden_size=64, intermediate_size=128, num_experts=1, top_k=1)
+    with pytest.raises(ValueError, match='requires MXFP8'):
+        MegaMoeExperts(**sizes, shared_intermediate_size=64)
+    with pytest.raises(ValueError, match='positive multiple of 64'):
+        MegaMoeExperts(**sizes, precision='mxfp8', shared_intermediate_size=63)
+    layer = MegaMoeExperts(**sizes, precision='mxfp8', shared_intermediate_size=256)
+    try:
+        hidden = torch.empty(1, 64, dtype=torch.bfloat16)
+        backend.prepare_shared_weights(layer, (_root((512, 64)), _root((64, 256))), hidden)
+        with pytest.raises(ValueError, match='Dense roots'):
+            backend.prepare_shared_weights(layer, (_root((64, 512)), _root((64, 256))), hidden)
+    finally:
+        layer.close()

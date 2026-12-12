@@ -14,7 +14,7 @@
 # ============================================================================
 """AllToAll fill config: dispatch and combine (forward + backward)."""
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, IntFlag
 
 import numpy as np
 
@@ -154,6 +154,18 @@ class AllToAllFillConfig(FillConfig):
             advance_tsv_vector(tsv, task_num, event_group_size=self.event_group)
         else:   # "vector_only"
             advance_tsv_vector_only(tsv, task_num)
+
+
+class ShmemTransferOptions(IntFlag):
+    """Independent payload-striping and paired-PUT roles in extra_value_1.
+
+    A paired task stores its partner's route index in extra_value_0. The planner
+    proves equal readiness and a common FIFO owner before emitting these roles.
+    """
+    SINGLE = 0
+    DUAL_QP = 32
+    PAIR_LEADER = 64
+    PAIR_FOLLOWER = 128
 
 
 class ShmemTransferEngine(IntEnum):

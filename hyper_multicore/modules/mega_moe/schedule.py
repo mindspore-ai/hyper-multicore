@@ -1,19 +1,29 @@
 """MoE scheduling policies; task mathematics, transport and runtime remain separate."""
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 from types import MappingProxyType
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskAiCoreType, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
-from hyper_multicore.scheduler.worker_queues import install_worker_queues
+from hyper_multicore.scheduler.worker_queues import (
+    EXPLICIT_QUEUE_LAYOUTS, MAX_READY_LOOKAHEAD, install_worker_queues, worker_queue_bounds,
+)
+from .spec import SharedBackwardStage, SharedForwardStage
 from .transport import TRANSPORT_TASKS, transport_queues
 
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
+TOKEN_WAVE = 'token_wave'
+_SHARED_EXPERT_STAGES = {
+    'forward': frozenset(stage.value for stage in SharedForwardStage),
+    'backward': frozenset(stage.value for stage in SharedBackwardStage),
+}
 
 
 def validate_schedule_options(options):
@@ -24,27 +34,77 @@ def validate_schedule_options(options):
     if options.policy is not None:
         describe_schedule_policy(options.policy)
     value = options.queue_ready_lookahead
-    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1, 8)):
-        raise ValueError('MegaMoE queue ready lookahead must be 0, 1 or 8')
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_READY_LOOKAHEAD:
+        raise ValueError(f"MegaMoE queue ready lookahead must be an integer in [1, {MAX_READY_LOOKAHEAD}]")
+    if not isinstance(options.prioritize_routed, bool):
+        raise TypeError('prioritize_routed must be a boolean')
+    if options.input_replay_quant not in ('deferred', 'first_expert'):
+        raise ValueError('input_replay_quant must be deferred or first_expert')
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
+    if options.policy == TOKEN_WAVE:
+        # The Wave graph uses device windows. Standalone replay uses the ordinary default.
+        return replace(options, queue_ready_lookahead=MegaMoeSchedulerOptions.queue_ready_lookahead)
     return options
+
+
+def resolve_compute_split(tuning, scheduler, precision):
+    """Resolve the row granularity before the execution configuration is shared."""
+    split = tuning.compute_split
+    if scheduler.policy != TOKEN_WAVE:
+        if split is not None:
+            raise ValueError('compute_split requires MegaMoE policy="token_wave"')
+        return None
+    if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and tuning.forward_dispatch_dtype != 'mxfp8'):
+        raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
+    if scheduler.lowering != 'auto':
+        raise ValueError('token_wave requires lowering="auto"')
+    if split is None:
+        return 256
+    if type(split) is not int or split not in (256, 512):
+        raise ValueError('token_wave compute_split must be 256 or 512')
+    return split
+
+
+def resolve_shared_stage_endpoints(
+    options: MegaMoeSchedulerOptions, *, has_shared_expert: bool,
+) -> tuple[str | None, str | None]:
+    """Validate and snapshot the forward and backward endpoints."""
+    priority = options.prioritize_shared
+    if priority is None:
+        return None, None
+    if not isinstance(priority, Mapping):
+        raise TypeError("prioritize_shared must map 'forward' or 'backward' to a shared expert stage")
+    if priority and not has_shared_expert:
+        raise ValueError("prioritize_shared requires an enabled MXFP8 shared expert")
+    endpoints = {}
+    for direction, endpoint in priority.items():
+        if not isinstance(direction, str) or direction not in _SHARED_EXPERT_STAGES:
+            raise ValueError(f"Unknown prioritize_shared direction {direction!r}. Use 'forward' or 'backward'.")
+        stages = _SHARED_EXPERT_STAGES[direction]
+        if not isinstance(endpoint, str) or endpoint not in stages:
+            raise ValueError(
+                f"Invalid prioritize_shared {direction} stage {endpoint!r}. Expected one of {sorted(stages)}."
+            )
+        endpoints[direction] = endpoint
+    return endpoints.get('forward'), endpoints.get('backward')
 
 
 @dataclass(frozen=True)
 class ExpertStages:
     """Bind logical math roles to existing task ranges, without changing the DAG."""
     ranges: dict
-    cubes: tuple
+    front_cubes: tuple
+    tail_cubes: tuple
+    deferred_cubes: tuple
     vectors: tuple
     cores: int
     experts: int
-    forward: bool
-    original_cubes: tuple
-    original_vectors: tuple
+    builder_cubes: tuple
+    builder_vectors: tuple
 
     def tasks(self, role, expert, lane):
         """Return the tasks for an expert stage and worker."""
@@ -55,7 +115,7 @@ class ExpertStages:
         return range(begin + expert * width + lane, begin + (expert + 1) * width, self.cores)
 
 
-def _expert_stages(graph, spec, forward, cfg):
+def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
     """Identify which expert and math stage own each scheduled task."""
     # These are mathematical roles, not descriptor ports or physical worker IDs.
     if spec.precision == 'bf16':
@@ -67,15 +127,22 @@ def _expert_stages(graph, spec, forward, cfg):
         aliases = {'activation': 'swiglu_quant', 'dw_down': 'dw2', 'dw_up': 'dw1',
                    'quant_input': 'quant_x' if forward else 'quant_dy', 'activation_grad': 'swiglu_grad_quant'}
     cubes = ('up', 'down') if forward else ('dw_down', 'da', 'dx', 'dw_up')
+    front = 1 if forward else 2
+    tail = len(cubes)
+    if cube_path:
+        cube_roles = {aliases.get(role, role): role for role in cubes}
+        cubes = tuple(cube_roles[op] for op in (*cube_path, *deferred_cubes))
+        front, tail = 1, len(cube_path)
     vectors = ('activation',) if forward else ('activation_grad',)
-    if spec.precision == 'mxfp8':
-        if not forward:
-            cubes = ('dw_down', 'da', 'dw_up', 'dx')
-        vectors = ('quant_input', *vectors)
+    if spec.precision == 'mxfp8' and (not forward or spec.forward_dispatch_dtype == 'bf16'):
+        restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
+        vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0
     for op in graph.topological_sort():
         offsets[op.name] = (offset, op.task_num)
         offset += op.task_num
+    if 'restore_input_quant' in offsets:
+        vectors += ('restore_input_quant',)
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
     def project(indices, roles):
         queues = [[] for _ in range(spec.num_cube_cores)]
@@ -87,40 +154,56 @@ def _expert_stages(graph, spec, forward, cfg):
                     queues[(tid - begin) % width % spec.num_cube_cores].append(int(tid))
                     break
         return tuple(tuple(queue) for queue in queues)
-    return ExpertStages(MappingProxyType(ranges), cubes, vectors, spec.num_cube_cores,
-                        spec.local_experts, forward,
-                        project(cfg.cube_task_indices[:cfg.task_index_num[0]], cubes),
+    cube_indices = cfg.cube_task_indices[:cfg.task_index_num[0]]
+    if cube_path:
+        # The routed plan supplies the stage order; tasks within each stage keep their builder order.
+        cube_ranges = (ranges[role] for role in cubes)
+        cube_indices = chain.from_iterable(range(begin, begin + count) for begin, count in cube_ranges)
+    return ExpertStages(MappingProxyType(ranges), cubes[:front], cubes[front:tail], cubes[tail:], vectors,
+                        spec.num_cube_cores, spec.local_experts,
+                        project(cube_indices, cubes),
                         project(cfg.vector_task_indices[:cfg.task_index_num[1]], vectors))
 
 
-def _two_expert_pipeline(stages):
-    """Interleave adjacent experts; leave task coverage and dependencies intact."""
+def _two_expert_pipeline(stages, precision, forward):
+    """Interleave adjacent experts while preserving their dependencies."""
+    advance_tail = forward and precision == 'mxfp8' and stages.experts > 2
     cubes = [[] for _ in range(stages.cores)]
     vectors = [[] for _ in range(2 * stages.cores)]
-    front = 1 if stages.forward else 2
+    cube_order = []
+    for expert in range(stages.experts + 1):
+        front = [(role, expert) for role in stages.front_cubes] if expert < stages.experts else []
+        tail = [(role, expert - 1) for role in stages.tail_cubes] if expert else []
+        if advance_tail and expert == stages.experts - 1:
+            # Release the penultimate Combine while the last expert computes.
+            cube_order.extend(tail + front)
+        else:
+            cube_order.extend(front + tail)
     for lane in range(stages.cores):
-        for expert in range(stages.experts + 1):
-            if expert < stages.experts:
-                for role in stages.cubes[:front]:
-                    cubes[lane].extend(stages.tasks(role, expert, lane))
-            if expert:
-                for role in stages.cubes[front:]:
-                    cubes[lane].extend(stages.tasks(role, expert - 1, lane))
-        if len(stages.vectors) == 2:
-            vectors[2 * lane].extend(stages.tasks(stages.vectors[0], 0, lane))
+        for role, expert in cube_order:
+            cubes[lane].extend(stages.tasks(role, expert, lane))
+        for role in stages.deferred_cubes:
+            for expert in range(stages.experts):
+                cubes[lane].extend(stages.tasks(role, expert, lane))
+        # Prepare the next expert before finishing this expert's activation
+        # gradient, including the optional activation restoration stage.
+        preparation = stages.vectors[:-1]
+        for role in preparation:
+            vectors[2 * lane].extend(stages.tasks(role, 0, lane))
         for expert in range(stages.experts):
-            if len(stages.vectors) == 2 and expert + 1 < stages.experts:
-                vectors[2 * lane].extend(stages.tasks(stages.vectors[0], expert + 1, lane))
+            if expert + 1 < stages.experts:
+                for role in preparation:
+                    vectors[2 * lane].extend(stages.tasks(role, expert + 1, lane))
             vectors[2 * lane].extend(stages.tasks(stages.vectors[-1], expert, lane))
     return cubes, vectors
 
 
-def _builder_order(stages):
-    """Keep builder math order on the shared fixed owners; communication owner queues remain fixed."""
+def _builder_order(stages, _precision, _forward):
+    """Traverse the builder's stage ranges on the fixed math owners."""
     vectors = [[] for _ in range(2 * stages.cores)]
-    for lane, queue in enumerate(stages.original_vectors):
+    for lane, queue in enumerate(stages.builder_vectors):
         vectors[2 * lane] = list(queue)
-    return [list(queue) for queue in stages.original_cubes], vectors
+    return [list(queue) for queue in stages.builder_cubes], vectors
 
 
 # Add implemented policies here; no placeholder strategies or dynamic plugins.
@@ -129,33 +212,114 @@ _POLICIES = {TWO_EXPERT_PIPELINE: _two_expert_pipeline, BUILDER_ORDER: _builder_
 
 def list_schedule_policies():
     """List the supported explicit scheduling policies."""
-    return tuple(_POLICIES)
+    return (*_POLICIES, TOKEN_WAVE)
 
 
 def describe_schedule_policy(name):
     """Describe the requested scheduling policy."""
+    if name == TOKEN_WAVE:
+        return {'name': name, 'precision': ['mxfp8'], 'phases': ['forward', 'backward'],
+                'queue_ready_lookahead': None, 'transport_fifo': True, 'architecture': 'arch35'}
     if name not in _POLICIES:
         raise ValueError(f'Unknown MegaMoE schedule policy {name!r}; available: {list_schedule_policies()}')
     return {'name': name, 'precision': ['bf16', 'mxfp8'], 'phases': ['forward', 'backward'],
-            'queue_ready_lookahead': [0, 1, 8], 'transport_fifo': True,
+            'queue_ready_lookahead': list(range(1, MAX_READY_LOOKAHEAD + 1)), 'transport_fifo': True,
             'architecture': 'arch35'}
 
 
-def configure_expert_queues(cfg, graph, spec, *, forward):
+def _shared_cube_producers(cfg, shared_candidates, output_event):
+    """Keep eligible shared producers of Vector work reachable before routed dW drains."""
+    def dependencies(task):
+        event = task.dependent_event
+        if event == EVENT_INVALID_ID:
+            return ()
+        if event & EVENT_PAIR_FLAG:
+            pair = cfg.all_events[event & ~EVENT_PAIR_FLAG]
+            return pair.first_event, pair.second_event
+        return (event,)
+
+    producers = {}
+    for tid in shared_candidates:
+        event = cfg.all_tasks[tid].trigger_event
+        if event != EVENT_INVALID_ID:
+            producers.setdefault(event, []).append(tid)
+    pending = [event for tid in shared_candidates
+               if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_VECTOR
+               for event in dependencies(cfg.all_tasks[tid])]
+    if output_event != EVENT_INVALID_ID:
+        pending.append(output_event)
+    visited, cubes = set(), set()
+    while pending:
+        event = pending.pop()
+        if event in visited:
+            continue
+        visited.add(event)
+        for tid in producers.get(event, ()):
+            task = cfg.all_tasks[tid]
+            if task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE:
+                cubes.add(tid)
+            pending.extend(dependencies(task))
+    return cubes
+
+
+def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
+                          shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
+                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
-    stages = _expert_stages(graph, spec, forward, cfg)
+    stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
     describe_schedule_policy(spec.schedule_policy)
-    cubes, math = _POLICIES[spec.schedule_policy](stages)
+    templates = ()
+    if spec.schedule_policy == TOKEN_WAVE:
+        # Wave workers use routed math descriptors as templates. Their physical
+        # math queues contain only the tasks appended after routed execution.
+        cubes = [[] for _ in range(stages.cores)]
+        math = ()
+        templates = set(chain.from_iterable((*stages.builder_cubes, *stages.builder_vectors)))
+        templates.update(wave_transfers)
+    else:
+        cubes, math = _POLICIES[spec.schedule_policy](stages, spec.precision, forward)
+    producers = _shared_cube_producers(cfg, shared_candidates, shared_output_event) if weight_candidates else set()
+    window_candidates = set(weight_candidates) | producers
+    if shared_ready_depth > 1:
+        window_candidates.update(shared_candidates)
+    if weight_candidates:
+        for queue in cubes:
+            weights = [tid for tid in queue if tid in weight_candidates]
+            queue[:] = [tid for tid in queue if tid not in weight_candidates]
+            queue.extend(sorted(weights, key=lambda tid: cfg.all_tasks[tid].task_index))
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
-                     if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+                     if tid not in wave_transfers
+                     and cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
-    result = install_worker_queues(cfg, cubes, vectors, cube_ready_depth=spec.ready_depth or 0,
-                                   vector_ready_depths=[(spec.ready_depth or 0) if i % 2 == 0 else 0
-                                                        for i in range(2 * stages.cores)])
+    for task_id in tail_tasks:
+        task = cfg.all_tasks[task_id]
+        lane = task.task_index % spec.num_cube_cores
+        on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
+        queue = cubes[lane] if on_cube else vectors[2 * lane]
+        queue.append(task_id)
+    if producers:
+        # Unlock shared Vector work and dX restore while routed dW can still run.
+        for queue in cubes:
+            queue.sort(key=lambda tid: tid not in producers)
+    for task_id in vector_epilogue:
+        task = cfg.all_tasks[task_id]
+        lane = 2 * task.task_index if task.task_type == TaskType.TASK_MX_RESTORE_DX else task.task_index
+        vectors[lane].append(task_id)
+    depth = spec.ready_depth or 0
+    candidate_depth = min(MAX_READY_LOOKAHEAD, max(
+        sum(tid in window_candidates for tid in queue) for queue in cubes)) if window_candidates else 1
+    candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
+                        else [candidate_depth] * len(cubes) + [1] * len(vectors))
+    result = install_worker_queues(
+        cfg, cubes, vectors, cube_ready_depth=depth,
+        vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],
+        candidate_tasks=window_candidates, candidate_depths=candidate_depths,
+        fifo_candidates=set(shared_candidates) - window_candidates, template_tasks=templates,
+    )
     result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
                             'phase': 'forward' if forward else 'backward',
                             'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
@@ -164,22 +328,47 @@ def configure_expert_queues(cfg, graph, spec, *, forward):
 
 
 def explain_schedule(cfg):
-    """Export static queues and actual dependencies without device reads or logging."""
-    if cfg.queue_layout != 2:
+    """Export static execution queues and identify any device-scheduled math templates."""
+    if cfg.queue_layout not in EXPLICIT_QUEUE_LAYOUTS:
         return {'layout': 'implicit'}
     cubes = cfg.num_workers // 2
+    schedule = getattr(cfg, 'schedule_info', {})
+    token_wave = schedule.get('policy') == TOKEN_WAVE
+    dispatch, dispatch_count = schedule.get('push_dispatch_tasks', (0, 0))
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
+        if token_wave and queue.begin == queue.end and (worker < cubes or (worker - cubes) % 2 == 0):
+            continue
         indices = cfg.cube_task_indices if worker < cubes else cfg.vector_task_indices
         tasks = [int(tid) for tid in indices[queue.begin:queue.end:queue.stride]]
-        queues.append({'kind': 'aic' if worker < cubes else 'aiv',
-                       'worker': worker if worker < cubes else worker - cubes,
-                       'queue_ready_lookahead': queue.ready_depth, 'tasks': tasks})
-    ids = [tid for queue in queues for tid in queue['tasks']]
-    result = {'layout': 'explicit', 'schedule': getattr(cfg, 'schedule_info', {}), 'queues': queues,
-            'tasks': {tid: {'type': int(cfg.all_tasks[tid].task_type),
-                            'dependent_event': int(cfg.all_tasks[tid].dependent_event),
-                            'trigger_event': int(cfg.all_tasks[tid].trigger_event)} for tid in ids},
+        entry = {'kind': 'aic' if worker < cubes else 'aiv',
+                 'worker': worker if worker < cubes else worker - cubes,
+                 'queue_ready_lookahead': queue.ready_depth, 'tasks': tasks}
+        split, fifo_begin = worker_queue_bounds(cfg, worker)
+        if split < fifo_begin:
+            entry['candidate_tasks'] = tasks[split - queue.begin:fifo_begin - queue.begin]
+            entry['candidate_ready_depth'] = cfg.worker_candidate_depths[worker] if cfg.worker_candidate_depths else 1
+        if fifo_begin < queue.end:
+            entry['fifo_candidate_tasks'] = tasks[fifo_begin - queue.begin:]
+        queues.append(entry)
+    tasks = {}
+    for tid in (tid for queue in queues for tid in queue['tasks']):
+        task = cfg.all_tasks[tid]
+        entry = {'type': int(task.task_type), 'dependent_event': int(task.dependent_event),
+                 'trigger_event': int(task.trigger_event)}
+        if task.dependent_event != EVENT_INVALID_ID and task.dependent_event & EVENT_PAIR_FLAG:
+            pair = cfg.all_events[entry.pop('dependent_event') & ~EVENT_PAIR_FLAG]
+            entry['dependent_events'] = [pair.first_event, pair.second_event]
+        if token_wave and task.task_type == TaskType.TASK_SHMEM_GET_MEM:
+            entry = {'type': int(task.task_type), 'completion': 'tile_rows'}
+        elif token_wave and task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+            if dispatch <= tid < dispatch + dispatch_count:
+                entry = {'type': int(task.task_type), 'completion': 'remote_tile_rows'}
+            else:
+                entry.pop('dependent_event')
+                entry['readiness'] = 'last_gmm_tiles'
+        tasks[tid] = entry
+    result = {'layout': 'explicit', 'schedule': schedule, 'queues': queues, 'tasks': tasks,
             'event_triggers': list(cfg.all_event_num_triggers[:cfg.event_capacity])}
     result['plan_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     result['runtime_sha256'] = hashlib.sha256(serialize_runtime_config(cfg)).hexdigest()

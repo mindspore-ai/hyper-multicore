@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import Any
 import torch
 from ...resources import _MegaMoeExecutionResources
+from ...spec import expert_event_layout
 from .plan import build_mega_moe_plan
 
 class BF16Resources(_MegaMoeExecutionResources):
@@ -26,6 +27,12 @@ class BF16Resources(_MegaMoeExecutionResources):
         dtype = torch.float32 if self.spec.partial_weight_grad_dtype == "float32" else None
         options = {} if dtype is None else {"weight_grad_dtype": dtype}
         return build_mega_moe_plan(self.spec, tensor.device, **options) if not self.spec.dynamic_tokens else None
+
+    def prepare_forward(self, tokens: int, capacity: int, rows: torch.Tensor) -> Any:
+        """Reuse the immutable plan and allocate this invocation's own activations."""
+        from .autograd import _prepare_forward_execution  # pylint: disable=import-outside-toplevel
+        plan = self.plan_for_tokens(tokens, rows.device)
+        return plan, _prepare_forward_execution(self.workspace, plan, rows, capacity)
 
     def plan_for_tokens(
         self, tokens: int, device: Any, *, weight_grad_dtype: torch.dtype | None = None,

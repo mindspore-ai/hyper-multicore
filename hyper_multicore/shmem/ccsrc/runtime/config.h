@@ -35,12 +35,15 @@ enum class DataEngine : uint8_t {
   MteUdma,
 };
 
+inline bool IsValidUdmaQpCount(uint32_t count) { return count == 1 || count == 2 || count == 4; }
+
 /** @brief Validated, framework-independent Runtime configuration. */
 struct Config {
   uint64_t heap_size_bytes;
   uint32_t timeout_seconds;
   DataEngine data_engine;
   std::string bootstrap_endpoint_base;
+  uint32_t udma_qp_count{1U};
 };
 
 /**

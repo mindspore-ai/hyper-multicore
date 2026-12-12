@@ -21,6 +21,10 @@ MegaMoE 将专家分发、计算和结果恢复结合起来，使不同专家或
 [调用准备](../../hyper_multicore/modules/mega_moe/invocation.py)和
 [共享资源管理](../../hyper_multicore/modules/mega_moe/resources.py)沿调用链阅读。
 
+绑定实际 SHMEM runtime 后，[传输策略](../../hyper_multicore/modules/mega_moe/transport.py) 确定引擎、
+索引传输和双队列选项。绑定前的 workspace 容量估算只用于预留。精确与有界路由共用真实计数和容量验证，
+索引描述在本轮路由及资源准备完成后发布。
+
 ## 分布式计算与数据流
 
 EP 子组内部交换各自的 CANN bootstrap ID，建立对应的通信域，不使用共享 WORLD rendezvous 端口。
@@ -64,19 +68,19 @@ combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件
 公开 `activation` 在构造时确定，内部以不可变 `activation_parameters` 经资源配置传入 spec 和 plan。
 [BF16 激活模块](../../hyper_multicore/modules/mega_moe/backends/bf16/activation.py) 负责前后向节点构建和在线 tiling，现有 DAG 继续连接相同的张量端口。
 BF16 worker 使用对应的上游激活内核。SiTUGLU 前反向任务通过各自的激活 tiling 读取两个 FP32 参数，动态尾块只调整任务内的实际行数。
-任务描述符保持 576 字节；普通计划的 push/pull 协议号为 0/1，包含 SiTUGLU 的计划为 2/3。EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
+EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
 
 BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
 [反向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/tiling_tables.py)
-按任务分块选择模板并填入尺寸；A5 还通过计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，具体支持的尺寸范围因架构而异。
+按任务分块选择模板并填入尺寸；Ascend 950 还通过计算适配器解释实际 GMM 问题与 SwiGLUGrad 参数，具体支持的尺寸范围因架构而异。
 
 两种精度共用公开调用入口、外部参数持有方式、路由准备、资源生命周期及传输机制，
 数学图、物理参数与保存方式仍各自实现。
 
 | 内部状态 | BF16 | MXFP8 |
 | --- | --- | --- |
-| 梯度存储 | 按 counts 处理冷专家 dW；已消费的 dispatch 暂存可以用于 dX | 预先清零 partial dW，dX 单独分配 |
+| 梯度存储 | 按 counts 处理冷专家 dW；已消费的 dispatch 暂存可以用于 dX | 梯度可直接写入本轮的 FP32 目标，空专家的梯度遵循清零语义 |
 | 反向保存 | 保存对应调用的激活、映射和 plan | 保存反向所需结果及原始权重 root，反向重新解析物理存储 |
 
 BF16 前向的任务图由组件生成。FC2 前概率加权的反向需要恢复未加权激活，数值关系见
@@ -86,10 +90,10 @@ BF16 前向的任务图由组件生成。FC2 前概率加权的反向需要恢�
 
 ### MXFP8 计算与保存
 
-MXFP8 在分发后的专家输入及中间激活上准备量化数据，GMM 使用相应数据与 scale 描述符。
+MXFP8 在专家计算前准备输入量化数据。显式选择低精度分发时，通信同时携带数据和 scale。GMM 通过相应描述符消费这些数据。
 模型提供当前权重 root 的前向列布局和反向行布局；反向重新解析当前物理存储，不能依赖之前的临时权重 view。
 后端单独管理量化张量、计算中间结果、partial dW 与反向需要的状态。
-Ascend950 的动态双轴量化和 SwiGLU GroupQuant 前反向使用锁定的 CANN 9.2 源码。
+Ascend 950 的动态双轴量化和 SwiGLU GroupQuant 前反向使用锁定的 CANN 9.2 源码。
 SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入行向、列向数据及 scale。
 
 这一后端仍使用公共的路由、传输与结果恢复机制；量化步骤、task 划分和 native 算子 buffer-list 由
@@ -133,6 +137,10 @@ BF16 后端先建立由算子和张量依赖组成的数学图。算子的 `Spli
 这些描述形成执行配置，设备 runtime 按队列和就绪条件消费；MXFP8 后端生成自己的计算任务与量化描述，
 再接入共享的专家队列策略。下面说明各步骤中必须保持的关系。
 
+在 Token Wave 路径，MegaMoE 管理专家分片、行进度及其信用，通用就绪队列继续以任务范围和事件推进。
+Wave 记录及解释跟随组件状态，公共诊断负责采集窗口、时间戳、容量和调用关联。
+需要与外层 Trace 对齐时按 rank 和可唯一识别的设备流处理，见[诊断指南](../diagnostics.md)。
+
 ### 从组件图到任务
 
 公共的图、task 与执行配置关系见[任务与执行配置](../architecture.md#任务与执行配置)。
@@ -163,7 +171,7 @@ A2、A3 的 BF16 路径支持三项任务粒度优化，前两项在队列编排
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
 副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
 
-A5 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
+Ascend 950 的 BF16 与 MXFP8 将各自数学阶段映射到共享专家调度策略，通信采用固定 owner 和 FIFO 队列，
 数学队列可以进行独立就绪选择。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
@@ -175,7 +183,7 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 设备 runtime 通过协议 hook 处理本地 task、依赖事件及队列执行结束后的通信协议。
 通信方向由 `dispatch_mode` 选择，引擎选择独立于分发方向。
 有效调优入口见[调度选项](../mega_moe.md#调度选项)，
-队列导出和比较见[独立回放与队列诊断](../build.md#独立回放与队列诊断)。
+队列检查和离线比较见本页[离线工具](#离线工具)及[诊断指南](../diagnostics.md)。
 
 计算与通信重叠依靠不同核上的任务在依赖满足后并行执行。单边通信通过对称存储地址直接发起远端读写，
 并通过通知与完成协议保证数据可见性和存储复用。
@@ -207,6 +215,17 @@ python -m hyper_multicore.modules.mega_moe.backends.bf16.backward.gen_runtime_da
 [反向生成器](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/gen_runtime_data.py)
 核对图传播、`build_config_for_rank` 和序列化顺序；这些函数按具体 MoE 节点补齐终止、队列和通信握手配置。
 
+Ascend 950 原生制品激活后，可在源码根目录使用预置的 MXFP8 单卡对照入口。
+该用例需要匹配 CANN 的 `cann_ops_nn` 扩展，比较前向结果及各项梯度。
+
+```bash
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --output /tmp/mxfp8-routed-shared.json
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --case shared-swiglu --output /tmp/mxfp8-swiglu.json
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --case shared-streamk --output /tmp/mxfp8-streamk.json
+```
+
+正反向概率位置与选择性重算的单卡、分布式验证见[测试指南](../../tests/README.md#mxfp8-概率及选择性重算验收)。
+
 ## 参数绑定与执行接口
 
 ### 概率数据与任务绑定
@@ -236,7 +255,7 @@ Push 在发布 token 通信通知之前完成概率 PUT，Pull 在更新本地 d
 
 物理 bit、端口及 descriptor 数量由对应定义维护。Host 与 Device 分别在其边界校验编码和存储，
 未知或冲突选项、缺失 operand、错误单位与方向不能被默认值掩盖。
-概率存储与传输要求属于这条 BF16 数值路径，MXFP8 当前使用 FC2 后加权。
+上文的四个概率区域描述 BF16 前加权路径。MXFP8 也支持 FC2 前后加权，前加权在激活量化前应用概率。
 
 ### 精度后端的 native 算子接入
 
@@ -266,7 +285,9 @@ source 容量、调度行数与实际 owner 接收量分别维护：source/返�
 借用所需通信存储并组织数学计算。Pull 的源发布与消费处于同一租约内，自动扩容发生在占用租约之前。
 各后端独立管理 plan 缓存；反向保留原调用需要的 plan 和状态，不使用模块后来一次调用的“最新结果”。
 
-BF16 缓存按 token 桶和 partial dW 精度组织；MXFP8 按覆盖范围与接收容量组织，Pull 按容量上界复用 plan。
+BF16 缓存按 token 桶和 partial dW 精度组织。MXFP8 按覆盖范围、接收容量和共享 Dense 描述绑定计划。
+共享专家的 CANN tiling 还取决于设备、实际矩阵形状及生效的编译配置。兼容队列可为当次共享 Dense 重新绑定描述符。
+每轮使用当前权重、梯度目标和动态路由。跨流复用前等待上一次使用的完成事件。
 
 通信存储中的依赖事件计数与跨调用握手状态具有不同生命周期。每次 kernel 执行前清理依赖计数不能破坏仍用于
 跨 rank 协调的 generation；源存储复用还要等待远端读取完成。
@@ -314,6 +335,10 @@ SHMEM Python 层通过进程级引用计数管理通信 runtime 的生命周期�
 资源生命周期修改还需覆盖连续调用、共享层、跨 stream、待反向图与关闭失败后的状态。
 
 构建和制品准备见[构建指南](../build.md)，用例选择与设备执行见[测试指南](../../tests/README.md)。
+
+新增计算或通信能力需检验其数值、路由和资源契约。用相同输入比对前向结果、输入与权重梯度、概率梯度，
+并覆盖空输入、负载不均、动态尺寸、重算和兼容层资源复用。对计划或缓冲区的改动分别验证首次使用、
+热缓存、形状交替及容量变化后的执行，区分准备、下发和设备运行耗时。
 
 ### 问题定位
 

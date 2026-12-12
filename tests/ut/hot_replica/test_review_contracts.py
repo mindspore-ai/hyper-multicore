@@ -118,7 +118,7 @@ def test_existing_bank_growth_respects_hard_receive_limit(mandatory):
     """A failed placed growth may retry the original route only when allowed."""
     hidden = torch.empty((1, 4))
     ids = torch.zeros((1, 1), dtype=torch.int32)
-    spec = SimpleNamespace(dispatch_mode="push", auto_tokens=True)
+    spec = SimpleNamespace(dispatch_mode="push", auto_tokens=True, route_mode="exact")
     binding = SimpleNamespace(placement=SimpleNamespace(receive_capacity=4), mandatory=mandatory)
     prepare = Mock(side_effect=[_HeapCapacityError("fixed heap"), None])
     original = route._RouteSummary(2, 128, 2)

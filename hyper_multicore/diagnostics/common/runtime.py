@@ -35,6 +35,8 @@ class DeviceDiagnosticMode(IntEnum):
     DISABLED = 0
     CYCLE_PROFILE = 1
     TASK_TENSOR_DUMP = 2
+    WAVE_PROFILE = 3
+    PROFILE_LIGHTWEIGHT = 4
 
 
 class PreparedDiagnosticRuntime:

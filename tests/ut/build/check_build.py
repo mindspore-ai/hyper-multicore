@@ -54,6 +54,8 @@ ARTIFACTS = BOOTSTRAP.load_module("artifacts")
 MERGE = BOOTSTRAP.load_module("merge_multicore_vendors")
 DEPENDENCIES = BOOTSTRAP.load_module("prepare_dependencies")
 SOC_SELECTION = BOOTSTRAP.load_module("soc_selection")
+with patch.dict(sys.modules, prepare_dependencies=DEPENDENCIES):
+    ASSEMBLY = BOOTSTRAP.load_module("assemble_multicore_source")
 
 
 def write(path: Path, text: str = "fixture") -> Path:
@@ -107,6 +109,36 @@ class BuildChecks(unittest.TestCase):
         self.root = Path(self.resources.enter_context(
             tempfile.TemporaryDirectory(prefix="hyper-multicore-build-check-")))
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
+
+    def test_assembled_vendor_keeps_transitive_transport_headers(self):
+        """Device transport includes must resolve inside the isolated vendor source tree."""
+        ops = self.root / "ops"
+        shmem = self.root / "shmem"
+        write(ops / "runtime/worker.h")
+        write(ops / "common/mega_moe/adapters/arch35/backward_epilogue.h")
+        write(ops / "common/mega_moe/transport_task.h", '#include "data_plane/dual_qp_rma.h"\n')
+        for operator in (*ASSEMBLY._HYPER_OPERATORS, "hyper_mega_mhc", "hyper_mega_mhc_grad"):
+            write(ops / operator / "op_kernel/task.h")
+        for name in ("device.h", "signal.h"):
+            write(shmem / "cann" / name)
+        for name in ("rma.h", "sync.h"):
+            write(shmem / "data_plane" / name)
+        dual = '#include "data_plane/rma.h"\n#include "data_plane/dual_qp_split.h"\n'
+        write(shmem / "data_plane/dual_qp_rma.h", dual)
+        write(shmem / "data_plane/dual_qp_split.h", "stripe fixture\n")
+        nn, transformer, mhc = (self.root / name for name in ("nn", "transformer", "mhc"))
+        for root, paths in ((nn, ASSEMBLY._OPS_NN_PATHS),
+                            (transformer, ASSEMBLY._OPS_TRANSFORMER_PATHS),
+                            (mhc, ASSEMBLY._OPS_TRANSFORMER_MHC_PATHS)):
+            for relative in paths:
+                path = root / relative
+                write(path if path.suffix == ".h" else path / "fixture.h")
+        output = self.root / "assembled"
+        with patch.object(ASSEMBLY, "_MULTICORE_OPS", ops), patch.object(ASSEMBLY, "_SHMEM_CCSRC", shmem):
+            ASSEMBLY._compose_hyper_multicore_ops(output, nn, transformer, mhc)
+        self.assertTrue((output / "common/mega_moe/adapters/arch35/moe_token_permute_grad.h").is_file())
+        self.assertEqual((output / "shmem/data_plane/dual_qp_rma.h").read_text(), dual)
+        self.assertEqual((output / "shmem/data_plane/dual_qp_split.h").read_text(), "stripe fixture\n")
 
     def test_arch22_does_not_acquire_the_arch35_mxfp8_revision(self):
         """Keep arch22 builds usable with their required ops-nn revisions."""

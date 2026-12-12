@@ -48,12 +48,14 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import (
     build_forward_graph,
 )
 from hyper_multicore.scheduler.config import (
+    EVENT_PAIR_FLAG,
     MIN_CUBE_WORKER_CAPACITY,
     RuntimeConfigC,
     TaskDescC,
     TaskSplitValue,
     TaskType,
     configure_ready_handshake,
+    event_pair,
     event_workspace_bytes,
 )
 from hyper_multicore.scheduler.runtime import (
@@ -64,6 +66,9 @@ from hyper_multicore.scheduler.runtime import (
     runtime_config_task_capacity,
     runtime_cube_worker_capacity,
     serialize_runtime_config,
+)
+from hyper_multicore.scheduler.worker_queues import (
+    FIFO_CANDIDATE_QUEUE_LAYOUT, MAX_READY_LOOKAHEAD, PRIORITY_QUEUE_LAYOUT, install_worker_queues,
 )
 from tests.common.mark_utils import arg_mark
 
@@ -232,6 +237,10 @@ class TestRuntimeCppReader(unittest.TestCase):
         cls.reader.read_ready_event.restype = ctypes.c_uint32
         cls.reader.read_protocol_profile.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.read_task.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        cls.reader.read_priority_dependencies.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        cls.reader.read_priority_dependencies.restype = None
         cls.reader.read_layout.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.group_list_offset.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         cls.reader.group_list_offset.restype = ctypes.c_uint32
@@ -250,12 +259,12 @@ class TestRuntimeCppReader(unittest.TestCase):
 
     def test_device_diagnostic_modes_match_cpp(self) -> None:
         """Device path names retain the existing Host/C++ wire values."""
-        values = (ctypes.c_uint32 * 3)()
+        values = (ctypes.c_uint32 * 5)()
         self.reader.read_device_diagnostic_modes.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
         self.reader.read_device_diagnostic_modes.restype = None
         self.reader.read_device_diagnostic_modes(values)
         expected = tuple(int(mode) for mode in DeviceDiagnosticMode)
-        self.assertEqual(expected, (0, 1, 2))
+        self.assertEqual(expected, (0, 1, 2, 3, 4))
         self.assertEqual(tuple(values), expected)
 
     def test_mega_moe_task_encodings_match_cpp(self) -> None:
@@ -411,6 +420,39 @@ class TestRuntimeCppReader(unittest.TestCase):
                     cfg.task_num = tasks
                     self._round_trip(cfg)
 
+    def test_priority_queue_and_event_pair_round_trip(self) -> None:
+        cfg = allocate_runtime_config(4, num_workers=2)
+        cfg.task_num = 4
+        cfg.task_index_num[:2] = [2, 2]
+        cfg.cube_task_indices[:2] = [0, 1]
+        cfg.vector_task_indices[:2] = [2, 3]
+        cfg.all_tasks[2].dependent_event = event_pair(cfg, 7, 2, 5)
+        depths = (1, 3, 1)
+        events = event_workspace_bytes(1, cfg.event_capacity)
+        for layout, fifo_candidates, split, fifo_begin in (
+            (PRIORITY_QUEUE_LAYOUT, (), 1, 2), (FIFO_CANDIDATE_QUEUE_LAYOUT, {3}, 0, 1),
+        ):
+            with self.subTest(layout=layout):
+                queued = install_worker_queues(cfg, [[0, 1]], [[2, 3], []], candidate_tasks={1, 2},
+                                               candidate_depths=depths, fifo_candidates=fifo_candidates)
+                image = serialize_runtime_config(queued)
+                buffer = ctypes.create_string_buffer(image)
+                self.assertTrue(self.reader.valid_runtime(buffer, len(image), events))
+                values = (ctypes.c_uint32 * 7)()
+                self.reader.read_priority_dependencies(buffer, 1, 2, values)
+                self.assertEqual(tuple(values), (layout, split, 3, EVENT_PAIR_FLAG | 7, 2, 5, fifo_begin))
+                self.assertFalse(self.reader.valid_runtime(buffer, len(image) - 1, events))
+                word = ctypes.sizeof(ctypes.c_uint32)
+                depths_end = len(image) - (len(depths) * word if fifo_candidates else 0)
+                vector_depth = depths_end - (len(depths) - 1) * word
+                invalid = [(vector_depth, 0), (vector_depth, MAX_READY_LOOKAHEAD + 1)]
+                if fifo_candidates:
+                    invalid.extend([(depths_end, 0), (depths_end + word, 3)])
+                for offset, value in invalid:
+                    buffer = ctypes.create_string_buffer(image)
+                    struct.pack_into('<I', buffer, offset, value)
+                    self.assertFalse(self.reader.valid_runtime(buffer, len(image), events))
+
     def test_group_lists_own_complete_cache_lines_within_existing_storage(self) -> None:
         """Prevent adjacent workers' full-line writebacks from corrupting expert counts."""
         for experts in (1, 16, 17, 31, 32, 33, 64, 128, 257):
@@ -531,6 +573,20 @@ class TestRuntimeCppReader(unittest.TestCase):
                     ctypes.create_string_buffer(bytes(invalid)), queue_end, stages,
                 ))
 
+    def test_task_profile_modes_match_python_and_cpp(self) -> None:
+        """Both task capture modes reach profiled workers; other modes do not."""
+        from hyper_multicore.diagnostics.common.runtime import DeviceDiagnosticMode
+        self.reader.task_profile_enabled.argtypes = [ctypes.c_void_p]
+        self.reader.task_profile_enabled.restype = ctypes.c_bool
+        cfg = allocate_runtime_config(1)
+        for mode in DeviceDiagnosticMode:
+            with self.subTest(mode=mode):
+                cfg.diagnostic_mode = mode
+                buffer = ctypes.create_string_buffer(serialize_runtime_config(cfg))
+                self.assertEqual(self.reader.task_profile_enabled(buffer), mode in (
+                    DeviceDiagnosticMode.CYCLE_PROFILE, DeviceDiagnosticMode.PROFILE_LIGHTWEIGHT,
+                ))
+
     def test_header_padding_has_no_format_semantics(self) -> None:
         """The reader uses capacities directly and does not inspect format tags."""
         cfg = allocate_runtime_config(17)
@@ -559,7 +615,7 @@ class TestRuntimeCppReader(unittest.TestCase):
                 cfg.aic_profile_record_capacity, cfg.aiv_profile_record_capacity = 101, 203
                 data = serialize_runtime_config(cfg)
                 buffer = ctypes.create_string_buffer(data)
-                event_bytes = event_workspace_bytes(ep_size, experts)
+                event_bytes = event_workspace_bytes(ep_size, events)
                 fields = (ctypes.c_uint32 * 5)()
                 self.reader.read_protocol_profile(buffer, fields)
                 self.assertEqual(list(fields), [cfg.ready_event, cfg.completion_event, 1, 101, 203])

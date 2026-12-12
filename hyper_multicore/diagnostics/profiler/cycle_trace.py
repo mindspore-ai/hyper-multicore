@@ -18,11 +18,11 @@ from __future__ import annotations
 
 __all__ = []
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import Enum
 import struct
-from typing import Any
+from typing import Any, Literal
 
 from hyper_multicore.scheduler.config import (
     EVENT_INVALID_ID,
@@ -33,10 +33,14 @@ from hyper_multicore.scheduler.config import (
     TaskDescC,
     TaskType,
 )
-from hyper_multicore.diagnostics.common.graph import _scheduled_task_ids
+from hyper_multicore.diagnostics.common.graph import ProfileRecordFormatter, _scheduled_task_ids
 from hyper_multicore.diagnostics.common.runtime import DeviceDiagnosticMode, PreparedDiagnosticRuntime
 from hyper_multicore.scheduler.runtime import runtime_cube_worker_capacity
 from hyper_multicore.scheduler.worker_queues import WorkerQueueC
+from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUTS
+
+
+CaptureMode = Literal["task", "task_unfenced", "wave"]
 
 
 # Minimum AIC/AIV profile slots.
@@ -163,7 +167,10 @@ class _CycleTraceConfig:
     stage_names: Mapping[int, str]
     soc_name: str
     task_stage_names: Mapping[int, str] | None = None
+    wave_capture: bool = False
     cube_slot_count: int = CUBE_SLOT_COUNT
+    resolve_task_descriptor: Callable[[int], TaskDescC] | None = None
+    format_profile_record: ProfileRecordFormatter | None = None
 
 
 def _get_soc_name(device_id: int | None) -> str:
@@ -304,7 +311,7 @@ def _calculate_event_driven_profile_layout(
         int(runtime_config.task_index_num[1]),
         num_workers // vector_worker_stride,
     )
-    if runtime_config.queue_layout == 2:
+    if runtime_config.queue_layout in EXPLICIT_QUEUE_LAYOUTS:
         def queue_records(record: WorkerQueueC, indices: Sequence[int], extra_records_per_task: int = 0) -> int:
             """Count task records and one possible idle episode between completed tasks."""
             return sum(_records_for_task(runtime_config.all_tasks[indices[i]]) + 1 + extra_records_per_task
@@ -362,9 +369,10 @@ def _resolve_stage_names(stage_names: Mapping[int, str] | None) -> dict[int, str
     return resolved_stage_names
 
 
-def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any) -> _ProfileMetadata:
+def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any,
+                              stage_names: Mapping[int, str] | None = None) -> _ProfileMetadata:
     """Encode trace-specific descriptor IDs in an independent profiling configuration."""
-    stages = dict(DEFAULT_STAGE_NAMES)
+    stages = _resolve_stage_names(stage_names)
     stages.update({GRAPH_STAGE_DESC_BASE + key: name for key, name in metadata.stage_names.items()})
     task_names = dict(metadata.task_stage_names)
     for task_id in set(range(int(runtime_config.task_num))) | _scheduled_task_ids(runtime_config):
@@ -388,24 +396,46 @@ def _configure_trace_metadata(runtime_config: RuntimeConfigC, metadata: Any) -> 
 class _PreparedProfileRuntime:
     """Own profiling-specific preparation and trace decoding for one runtime."""
 
-    def __init__(self, runtime: PreparedDiagnosticRuntime) -> None:
+    def __init__(
+        self, runtime: PreparedDiagnosticRuntime, *, capture_mode: CaptureMode = "task",
+    ) -> None:
         """Build only profiling-owned metadata, layout and Device configuration."""
         profile_runtime_config = runtime.copy_diagnostic_runtime_config()
-        self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata)
+        self._metadata = _configure_trace_metadata(profile_runtime_config, runtime.metadata, runtime.spec.profile_stage_names)
         self._metadata = _ProfileMetadata(
             self._metadata.kernel_name, self._metadata.owner_label,
             self._metadata.stage_names | dict(runtime.spec.profile_extra_stages or {}),
             self._metadata.task_stage_names, _TaskExecutionMode(runtime.spec.execution_mode),
-            1 if profile_runtime_config.queue_layout == 2 else runtime.spec.vector_worker_stride,
+            1 if profile_runtime_config.queue_layout in EXPLICIT_QUEUE_LAYOUTS else runtime.spec.vector_worker_stride,
             runtime.spec.profile_extra_aic_records_per_task, runtime.spec.profile_extra_aiv_records_per_worker,
         )
         self._layout = _configure_profile_layout(profile_runtime_config, self._metadata)
+        self._wave_capture = capture_mode == "wave"
+        self._separate_spans = runtime.spec.profile_separate_spans
+        self._format_profile_record = runtime.spec.format_profile_record
+        floors = runtime.spec.profile_record_floors or {}
+        record_kind = "wave" if self._wave_capture else "task"
+        if record_kind in floors:
+            aic, aiv = floors[record_kind]
+            aic = max(aic, self._layout.aic_required_records)
+            aiv = max(aiv, self._layout.aiv_required_records)
+            self._layout = replace(
+                self._layout, aic_required_records=aic, aiv_required_records=aiv,
+                aic_record_capacity=_round_up_record_capacity(aic),
+                aiv_record_capacity=_round_up_record_capacity(aiv),
+            )
+            profile_runtime_config.aic_profile_record_capacity = self._layout.aic_record_capacity
+            profile_runtime_config.aiv_profile_record_capacity = self._layout.aiv_record_capacity
         self._rank = runtime.rank
         self._device_id = runtime.device_id
         self._profile_runtime_config = profile_runtime_config
         self._runtime_config_tensor = runtime.runtime_config_tensor
         self._device = getattr(runtime.runtime_config_tensor, "device", None)
-        profile_runtime_config.diagnostic_mode = DeviceDiagnosticMode.CYCLE_PROFILE
+        profile_runtime_config.diagnostic_mode = {
+            "task": DeviceDiagnosticMode.CYCLE_PROFILE,
+            "task_unfenced": DeviceDiagnosticMode.PROFILE_LIGHTWEIGHT,
+            "wave": DeviceDiagnosticMode.WAVE_PROFILE,
+        }[capture_mode]
         self._profile_runtime_config_tensor = runtime.tensor_from_config(profile_runtime_config)
 
     @property
@@ -458,6 +488,9 @@ class _PreparedProfileRuntime:
         """Return the concrete kernel's task-owner label."""
         return self._metadata.owner_label
 
+    def _resolve_task_descriptor(self, task_id: int) -> TaskDescC:
+        return self._profile_runtime_config.all_tasks[task_id]
+
     def parse(self, buffer: Any, *, detailed_task_names: bool) -> dict[str, Any]:
         """Decode one completed invocation buffer.
 
@@ -466,23 +499,30 @@ class _PreparedProfileRuntime:
             detailed_task_names: Whether event names include owner and task details.
         """
         soc_name = _get_soc_name(self._device_id)
+        cycle_frequency_mhz = _resolve_cycle_frequency_mhz(soc_name)
         trace = _parse_cycle_buffer(
             buffer,
             _CycleTraceConfig(
                 rank=self._rank,
                 device_id=self._device_id,
-                cycle_frequency_mhz=_resolve_cycle_frequency_mhz(soc_name),
+                cycle_frequency_mhz=cycle_frequency_mhz,
                 detailed_task_names=detailed_task_names,
                 kernel_name=self._metadata.kernel_name,
                 owner_label=self._metadata.owner_label,
                 stage_names=self._metadata.stage_names,
                 soc_name=soc_name,
                 task_stage_names=self._metadata.task_stage_names,
+                wave_capture=self._wave_capture,
                 cube_slot_count=self._layout.cube_slot_count,
+                resolve_task_descriptor=self._resolve_task_descriptor,
+                format_profile_record=self._format_profile_record,
             ),
             aic_record_capacity=self._layout.aic_record_capacity,
             aiv_record_capacity=self._layout.aiv_record_capacity,
         )
+        if self._separate_spans:
+            trace["traceEvents"] = _separate_task_spans(trace["traceEvents"], self._separate_spans,
+                                                       cycle_frequency_mhz)
         workers = int(self._profile_runtime_config.num_workers)
         pipeline = self._metadata.execution_mode is _TaskExecutionMode.AIV_PIPELINE
         trace["megaKernelCycleTrace"]["workerCapacities"] = {
@@ -592,10 +632,8 @@ def _event_name(
     task_stage_name = task_stage_names.get(task_id)
     if desc_id in (0x10000, 0x10007) and task_stage_name is not None:
         stage_name = f"{task_stage_name}_{stage_name}"
-    if not detailed_task_names:
+    if not detailed_task_names or task_id == NO_TASK_ID:
         return stage_name
-    if task_id == NO_TASK_ID:
-        return stage_name if owner_id == INVALID_OWNER_ID else f"{owner_label}{owner_id}_{stage_name}"
     task_name = f"{stage_name}_task{stage_task_index + 1}"
     if owner_id == INVALID_OWNER_ID:
         return task_name
@@ -716,7 +754,7 @@ def _decode_profile_slot(
         reserved,
     )
     if record_count == 0:
-        return [], None, dropped_count
+        return [], entry_cycle or None, dropped_count
     return (
         _decode_slot_records(
             raw_buffer,
@@ -737,6 +775,8 @@ def _decode_cycle_records(
     aic_record_capacity: int,
     aiv_record_capacity: int,
     cube_slot_count: int = CUBE_SLOT_COUNT,
+    *,
+    include_idle_entry: bool = False,
 ) -> tuple[list[dict[str, int]], list[int], int]:
     """Decode all initialized AIC/AIV slots and aggregate drop counters."""
     raw_records = []
@@ -745,7 +785,7 @@ def _decode_cycle_records(
     for slot, layout in enumerate(_profile_slot_layouts(aic_record_capacity, aiv_record_capacity, cube_slot_count)):
         records, entry_cycle, dropped_count = _decode_profile_slot(raw_buffer, slot, layout)
         dropped_records += dropped_count
-        if entry_cycle is not None:
+        if entry_cycle is not None and (records or include_idle_entry):
             active_entry_cycles.append(entry_cycle)
         raw_records.extend(records)
     return raw_records, active_entry_cycles, dropped_records
@@ -768,7 +808,7 @@ def _thread_metadata_events(
         }
     ]
     used_threads = sorted({(record["core_type"], record["block_id"]) for record in raw_records})
-    for sort_index, (core_type, block_id) in enumerate(used_threads):
+    for core_type, block_id in used_threads:
         thread_id = _thread_id(core_type, block_id)
         trace_events.extend(
             [
@@ -784,7 +824,7 @@ def _thread_metadata_events(
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"sort_index": sort_index},
+                    "args": {"sort_index": thread_id},
                 },
             ]
         )
@@ -806,6 +846,8 @@ def _duration_trace_event(
     """Convert one raw cycle record into a Chrome Trace duration event."""
     desc_id = record["desc_id"]
     task_id = record["task_id"]
+    stage_index = record["stage_task_index"]
+    owner_id = record["owner_id"]
     args = {
         "rank": rank,
         "device_id": device_id,
@@ -813,8 +855,8 @@ def _duration_trace_event(
         "block_id": record["block_id"],
         "task_id": task_id,
         "desc_id": desc_id,
-        "stage_task_index": record["stage_task_index"],
-        "task_number": record["stage_task_index"] + 1,
+        "stage_task_index": stage_index,
+        "task_number": stage_index + 1,
         "start_cycle": record["start_cycle"],
         "end_cycle": record["end_cycle"],
         "core_entry_cycle": record["entry_cycle"],
@@ -825,19 +867,14 @@ def _duration_trace_event(
         args["task_stage"] = stage_names[desc_id]
     if TASK_TYPE_DESC_BASE <= desc_id < GRAPH_STAGE_DESC_BASE:
         args["task_type"] = desc_id - TASK_TYPE_DESC_BASE
-    if record["owner_id"] != INVALID_OWNER_ID:
-        args["owner_id"] = record["owner_id"]
+    if owner_id != INVALID_OWNER_ID:
+        args["owner_id"] = owner_id
+    name = _event_name(
+        desc_id, task_id, stage_index, owner_id, detailed_task_names,
+        owner_label, stage_names, task_stage_names,
+    )
     return {
-        "name": _event_name(
-            desc_id,
-            task_id,
-            record["stage_task_index"],
-            record["owner_id"],
-            detailed_task_names,
-            owner_label,
-            stage_names,
-            task_stage_names,
-        ),
+        "name": name,
         "cat": "MegaKernelInternal",
         "ph": "X",
         "pid": rank,
@@ -845,6 +882,65 @@ def _duration_trace_event(
         "ts": (record["start_cycle"] - anchor_cycle) / cycle_frequency_mhz,
         "dur": (record["end_cycle"] - record["start_cycle"]) / cycle_frequency_mhz,
         "args": args,
+    }
+
+
+def _separate_task_spans(
+    events: list[dict[str, Any]], span_descriptors: frozenset[int], cycle_frequency_mhz: float,
+) -> list[dict[str, Any]]:
+    """Display nested spans on the same track without double-counting the enclosing task."""
+    def task_key(event):
+        args = event["args"]
+        return event["pid"], event["tid"], args.get("invocation_id"), args["task_id"]
+
+    spans = {}
+    for event in events:
+        args = event["args"]
+        if event["ph"] == "X" and args["desc_id"] in span_descriptors:
+            spans.setdefault(task_key(event), []).append(event)
+    if not spans:
+        return events
+
+    result = []
+    prefixed_spans = {}
+    for event in events:
+        args = event["args"]
+        if event["ph"] != "X" or args["desc_id"] < TASK_TYPE_DESC_BASE:
+            result.append(event)
+            continue
+        intervals = spans.get(task_key(event))
+        if intervals is None:
+            result.append(event)
+            continue
+        start, end = args["start_cycle"], args["end_cycle"]
+        cursor = start
+        for span in sorted(intervals, key=lambda item: item["args"]["start_cycle"]):
+            begin, stop = span["args"]["start_cycle"], span["args"]["end_cycle"]
+            if not start <= begin < stop <= end:
+                continue
+            if cursor == start and start < begin:
+                # Charge the task's initial preparation to its first detached span.
+                prefixed = _task_span(span, start, stop, cycle_frequency_mhz)
+                prefixed["args"]["prefix_duration_us"] = (begin - start) / cycle_frequency_mhz
+                prefixed_spans[id(span)] = prefixed
+            elif cursor < begin:
+                result.append(_task_span(event, cursor, begin, cycle_frequency_mhz))
+            cursor = max(cursor, stop)
+        if cursor == start:
+            result.append(event)
+        elif cursor < end:
+            result.append(_task_span(event, cursor, end, cycle_frequency_mhz))
+    return [prefixed_spans.get(id(event), event) for event in result]
+
+
+def _task_span(event: dict[str, Any], start: int, end: int, cycle_frequency_mhz: float) -> dict[str, Any]:
+    """Keep the original task identity while adjusting the displayed interval."""
+    args = event["args"]
+    return {
+        **event,
+        "ts": event["ts"] + (start - args["start_cycle"]) / cycle_frequency_mhz,
+        "dur": (end - start) / cycle_frequency_mhz,
+        "args": {**args, "start_cycle": start, "end_cycle": end},
     }
 
 
@@ -874,8 +970,9 @@ def _parse_cycle_buffer(
         aic_record_capacity,
         aiv_record_capacity,
         config.cube_slot_count,
+        include_idle_entry=config.wave_capture,
     )
-    if not raw_records:
+    if not raw_records and not (config.wave_capture and active_entry_cycles):
         raise ValueError(
             "MegaKernel cycle profile buffer contains no records; verify that the current profiler schedule is active "
             "and that the profiled operator completed"
@@ -889,7 +986,7 @@ def _parse_cycle_buffer(
         raw_records,
         key=lambda item: (item["start_cycle"], item["core_type"], item["block_id"]),
     ):
-        trace_events.append(_duration_trace_event(
+        event = _duration_trace_event(
             record,
             rank=config.rank,
             device_id=resolved_device_id,
@@ -899,7 +996,12 @@ def _parse_cycle_buffer(
             owner_label=config.owner_label,
             stage_names=resolved_stage_names,
             task_stage_names=resolved_task_stage_names,
-        ))
+        )
+        if config.format_profile_record is not None:
+            config.format_profile_record(
+                event, config.detailed_task_names, config.owner_label, config.resolve_task_descriptor,
+            )
+        trace_events.append(event)
     return {
         "traceEvents": trace_events,
         "megaKernelCycleTrace": {

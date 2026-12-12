@@ -76,9 +76,14 @@ __aicore__ inline bool IsTransportTaskOptionsValid(const TaskDesc &task, uint32_
   constexpr uint32_t scalar_bits = static_cast<uint32_t>(MegaMoeTransportPayload::TOKENS_WITH_PROBABILITIES) |
       static_cast<uint32_t>(MegaMoeTransportPayload::TOKENS_WITH_PROBABILITY_GRADIENTS);
   constexpr uint32_t allowed = static_cast<uint32_t>(ShmemTaskPartition::RUNTIME_ROWS) | scalar_bits |
-      static_cast<uint32_t>(ShmemTransferEngine::UDMA);
+      static_cast<uint32_t>(ShmemTransferEngine::UDMA) | 32U | 64U | 128U;
   if ((task.extra_value_1 & ~allowed) != 0) return false;
   const auto payload = GetMegaMoeTransportPayload(task);
+  const auto role = GetShmemPairRole(task);
+  if (UsesDualQp(task) && GetShmemTransferEngine(task) != ShmemTransferEngine::UDMA) return false;
+  if (role && (role == 192U || !UsesDualQp(task) || task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
+      payload != MegaMoeTransportPayload::TOKENS || GetShmemTaskPartition(task) != ShmemTaskPartition::FIXED_ROWS ||
+      task.extra_value_0 >= task.task_split_num || task.extra_value_0 == task.task_index)) return false;
   if (static_cast<uint32_t>(payload) == scalar_bits) return false;
   if (task.task_type == TaskType::TASK_SHMEM_GET_MEM &&
       payload == MegaMoeTransportPayload::TOKENS_WITH_PROBABILITY_GRADIENTS) return false;

@@ -131,7 +131,7 @@ bash build.sh --all --jobs 24
 | --- | --- | --- |
 | A2 | 910B | `ascend910b` |
 | A3 | 910C | `ascend910_93` |
-| A5 | 950 | `ascend950` |
+| Ascend 950 | 950 | `ascend950` |
 
 其他文档使用产品系列名称，构建时须传入表中的 SoC 构建目标。
 
@@ -310,7 +310,7 @@ vendor 位于 `lib/vendors/`，SHMEM 资源位于 `shmem/lib/<arch>/`。
 源码构建将正反向 kernel 放入同一个 `hyper_multicore_nn` vendor，连同匹配构建环境的框架适配库
 进入 wheel 或本地 native payload。Torch adapter 是通过 `torch.ops.load_library()` 加载的普通共享库。
 每个 `adapters/<ID>/` 包含一份 Torch 库和 `shmem/<arch>/` 下的 binding。
-vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。A2、A3 共用一套内核后端，A5 使用独立后端。
+vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。A2、A3 共用一套内核后端，Ascend 950 使用独立后端。
 CANN 注册和查找索引按所选 SoC 保存，并指向对应架构的 kernel。
 
 首次使用 SHMEM 时，查询可见逻辑设备 0 的 NPU 架构，按绝对路径加载一套后端，不创建 NPU 上下文。
@@ -490,4 +490,7 @@ python -m hyper_multicore.modules.mega_moe.schedule compare plan-left.json plan-
 ```
 
 对已有 host runtime config 调用 `explain_schedule(cfg)` 并保存 JSON，可用 `compare`
-检查任务、依赖、每核队列和指纹。计划导出不读取设备张量。
+检查任务、依赖、每核队列和指纹。`candidate_tasks` 和 `fifo_candidate_tasks` 分别列出窗口候选和
+FIFO 候选。在 MegaMoE 中，这两段对应路由候选和共享候选。
+任务同时等待两个事件时，`dependent_events` 列出实际的两个事件编号，并参与 `plan_sha256` 的计算。
+计划导出不读取设备张量。

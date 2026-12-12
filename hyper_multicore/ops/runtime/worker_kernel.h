@@ -46,8 +46,6 @@ constexpr uint32_t VECTOR_WORKER_STRIDE = 2;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 // GetSystemCycle uses the fixed system counter, independent of AI Core clocks.
 constexpr int64_t SYSTEM_CYCLES_PER_US = 1000;
-constexpr int64_t CUBE_EVENT_REFRESH_INTERVAL_US = 50;
-constexpr int64_t VECTOR_EVENT_REFRESH_INTERVAL_US = 150;
 #else
 constexpr int64_t EVENT_REFRESH_TIME_UNIT_CYCLES = 50;
 constexpr int64_t CUBE_EVENT_REFRESH_INTERVAL_UNITS = 50;     // 2,500 system cycles.
@@ -66,6 +64,9 @@ enum class RuntimeStorageBoundsPolicy : uint32_t {
 
 // Default workers have only local events; distributed operators supply a protocol.
 struct LocalInvocationProtocol {
+  static constexpr uint32_t CUBE_DEPENDENCY_POLL_INTERVAL_US = 50;
+  static constexpr uint32_t VECTOR_DEPENDENCY_POLL_INTERVAL_US = 150;
+
   template <class Worker>
   __aicore__ static inline void Publish(Worker &worker, const ReadyHandshakeMeta &meta, bool completion) {
     if (!completion) worker.TriggerEvent(meta.ready_event);
@@ -147,23 +148,34 @@ class KernelWorkerBase {
     ReadyHandshakeMeta meta;
     bool has_ready = LoadReadyHandshakeMeta(&meta);
     pull_protocol_ = meta.completion_event != 0;
-    if (has_ready) {
-      WaitForDeviceReady(meta);
-    }
     const auto mode = getDiagnosticMode(this->runtimeConfigPtr);
-    if (mode == DeviceDiagnosticMode::CYCLE_PROFILE) {
+    if (isTaskProfileMode(mode)) {
       recorder.Init(this->worker_id_, this->input_list[Derived::DIAGNOSTIC_IDX],
                     getAicProfileRecordCapacity(this->runtimeConfigPtr),
                     getAivProfileRecordCapacity(this->runtimeConfigPtr),
-                    getCubeWorkerCapacity(this->runtimeConfigPtr));
+                    getCubeWorkerCapacity(this->runtimeConfigPtr),
+                    mode == DeviceDiagnosticMode::PROFILE_LIGHTWEIGHT);
     }
+    static_cast<Derived *>(this)->PrepareTasks(meta, has_ready, mode, recorder);
     ProcessTasks(mode, recorder);
+    static_cast<Derived *>(this)->ProcessEpilogue(mode, recorder);
     if (meta.completion_event != 0) {
       CompleteDeviceReads(meta);
     }
   }
 
  protected:
+  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DeviceDiagnosticMode,
+                                      CycleTraceRecorder &) {
+    if (has_ready) WaitForDeviceReady(meta);
+  }
+
+  __aicore__ inline void ProcessEpilogue(DeviceDiagnosticMode, CycleTraceRecorder &) {}
+
+  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId, uint32_t, CycleTraceRecorder *) {
+    static_cast<Derived *>(this)->ExecuteComputeKernel(task);
+  }
+
   // Share the compute call site across diagnostics. Replicating the entire
   // inlined task dispatcher for each mode exceeds the AIV scalar stack limit.
   __aicore__ inline void ProcessTasks(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
@@ -192,9 +204,23 @@ class KernelWorkerBase {
     if (dependent == EVENT_INVALID_ID) {
       return true;
     }
-    if (dependent >= runtime_event_capacity) {
-      AscendC::Trap();
+    if (dependent & EVENT_PAIR_FLAG) {
+      const auto pair = LoadEventPair(dependent);
+      return IsEventReady(pair->first_event) && IsEventReady(pair->second_event);
     }
+    return IsEventReady(dependent);
+  }
+
+  __aicore__ inline __gm__ EventDesc *LoadEventPair(uint32_t dependent) {
+    const uint32_t index = dependent & ~EVENT_PAIR_FLAG;
+    if (index >= runtime_event_capacity) AscendC::Trap();
+    const auto pair = getEventPair(runtimeConfigPtr, index);
+    if (pair->first_event >= runtime_event_capacity || pair->second_event >= runtime_event_capacity) AscendC::Trap();
+    return pair;
+  }
+
+  __aicore__ inline bool IsEventReady(uint32_t dependent) {
+    if (dependent >= runtime_event_capacity) AscendC::Trap();
     DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
       all_event_counters[dependent]);
     return all_event_counters.GetValue(dependent) >= all_event_num_triggers.GetValue(dependent);
@@ -209,7 +235,7 @@ class KernelWorkerBase {
     __aicore__ inline TaskId TaskAt(uint32_t index) { return worker.GetTaskIndex(index); }
     __aicore__ inline bool IsReady(TaskId task) { return worker.IsQueuedTaskReady(task); }
     __aicore__ inline void Execute(TaskId task) {
-      if (mode == DeviceDiagnosticMode::CYCLE_PROFILE && idle_start != 0) {
+      if (isTaskProfileMode(mode) && idle_start != 0) {
         TaskDesc desc;
         getTaskDesc(worker.runtimeConfigPtr, &desc, task);
         recorder.Record(0x10008, task, desc.task_index, getTaskProfileOwnerId(worker.runtimeConfigPtr, task),
@@ -224,7 +250,7 @@ class KernelWorkerBase {
           getAllTasksOffset(worker.runtimeConfigPtr) + task * sizeof(TaskDesc) + offsetof(TaskDesc, dependent_event));
         worker.WaitForDependency(dependent, view.poll_interval_us);
       } else {
-        if (mode == DeviceDiagnosticMode::CYCLE_PROFILE && idle_start == 0) idle_start = recorder.Now();
+        if (isTaskProfileMode(mode) && idle_start == 0) idle_start = recorder.Now();
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
         constexpr auto cycles_per_us = SYSTEM_CYCLES_PER_US;
 #else
@@ -244,7 +270,15 @@ class KernelWorkerBase {
 #endif
     const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
     ReadyExecution execution{*this, mode, recorder, view};
-    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth);
+    const uint32_t layout = getQueueLayout(this->runtimeConfigPtr);
+    const uint32_t split = layout >= SPLIT_WORKER_QUEUES
+        ? getWorkerQueueField(this->runtimeConfigPtr, index, 0)
+        : view.end;
+    const uint32_t candidate_depth = layout >= PRIORITY_WORKER_QUEUES
+        ? getWorkerQueueField(this->runtimeConfigPtr, index, 1) : 1;
+    const uint32_t fifo_count = layout == FIFO_CANDIDATE_WORKER_QUEUES
+        ? view.end - getWorkerQueueField(this->runtimeConfigPtr, index, 2) : 0;
+    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split, candidate_depth, fifo_count);
   }
 
   __aicore__ inline bool LoadReadyHandshakeMeta(ReadyHandshakeMeta *meta) {
@@ -361,18 +395,22 @@ class KernelWorkerBase {
       AscendC::Trap();
     }
     getTaskDesc(this->runtimeConfigPtr, &task_desc, task_id);
-    if ((task_desc.dependent_event != EVENT_INVALID_ID && task_desc.dependent_event >= runtime_event_capacity) ||
-        static_cast<uint64_t>(task_desc.trigger_event) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) {
+    if ((task_desc.dependent_event != EVENT_INVALID_ID &&
+         (task_desc.dependent_event & ~EVENT_PAIR_FLAG) >= runtime_event_capacity) ||
+        (task_desc.trigger_event != EVENT_INVALID_ID &&
+         static_cast<uint64_t>(task_desc.trigger_event) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity)) {
       AscendC::Trap();
     }
   }
 
+  template <bool AllowSparse = false>
   __aicore__ inline void ExecuteTask(TaskId task_id, DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     TaskDesc task_desc;
     LoadTaskDescriptor(task_id, task_desc);
-    const bool profile = mode == DeviceDiagnosticMode::CYCLE_PROFILE;
+    const bool profile = isTaskProfileMode(mode);
+    const bool sparse = AllowSparse && mode == DeviceDiagnosticMode::WAVE_PROFILE;
     const bool dump = mode == DeviceDiagnosticMode::TASK_TENSOR_DUMP;
-    const uint32_t owner_id = profile ? getTaskProfileOwnerId(this->runtimeConfigPtr, task_id) : 0;
+    const uint32_t owner_id = (profile || sparse) ? getTaskProfileOwnerId(this->runtimeConfigPtr, task_id) : 0;
     if (task_desc.dependent_event != EVENT_INVALID_ID) {
       const uint64_t start = profile ? recorder.Now() : 0;
       WaitForDependency(task_desc.dependent_event, task_desc.dependency_poll_interval_us);
@@ -382,21 +420,25 @@ class KernelWorkerBase {
       }
     }
     if (dump) CaptureTaskTensors(task_id, TASK_DUMP_PHASE_BEFORE);
-    const uint64_t compute_start = profile ? recorder.Now() : 0;
-    static_cast<Derived *>(this)->ExecuteComputeKernel(task_desc);
-    if (profile) {
-      const uint64_t compute_end = recorder.Now();
+    const uint64_t compute_start = sparse ? recorder.Stamp() : (profile ? recorder.Now() : 0);
+    static_cast<Derived *>(this)->ExecuteTaskKernel(task_desc, task_id, owner_id, profile ? &recorder : nullptr);
+    if (profile || sparse) {
+      const uint64_t compute_end = sparse ? recorder.Stamp() : recorder.Now();
       uint32_t desc_id = getTaskProfileDescId(this->runtimeConfigPtr, task_id);
       if (desc_id == PROFILE_DESC_INVALID_ID) {
         desc_id = PROFILE_DESC_TASK_TYPE_BASE + static_cast<uint32_t>(task_desc.task_type);
       }
-      recorder.Record(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
+      if (sparse) {
+        recorder.RecordSparse(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
+      } else {
+        recorder.Record(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
+      }
     }
     if (dump) {
       PipeBarrier<PIPE_ALL>();
       CaptureTaskTensors(task_id, TASK_DUMP_PHASE_AFTER);
     }
-    if (task_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) {
+    if (task_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL && task_desc.trigger_event != EVENT_INVALID_ID) {
       const uint64_t start = profile ? recorder.Now() : 0;
       TriggerEvent(task_desc.trigger_event);
       if (profile) {
@@ -407,13 +449,25 @@ class KernelWorkerBase {
   }
 
   __aicore__ inline void WaitForDependency(uint32_t event_index, uint32_t poll_interval_us = 0) {
-    // Pull producers signal locally after MTE3 completion. Observe short-lived
-    // GMM/SwiGLU dependencies promptly while retaining a bounded refresh rate.
+    uint32_t next = EVENT_INVALID_ID;
+    if (event_index & EVENT_PAIR_FLAG) {
+      const auto pair = LoadEventPair(event_index);
+      event_index = pair->first_event;
+      next = pair->second_event;
+    }
+    while (event_index != EVENT_INVALID_ID) {
+      WaitForEvent(event_index, poll_interval_us);
+      event_index = next;
+      next = EVENT_INVALID_ID;
+    }
+  }
+
+  __aicore__ inline void WaitForEvent(uint32_t event_index, uint32_t poll_interval_us) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 #ifdef HMC_RUNTIME_CUBE
-    const uint32_t default_poll_interval_us = pull_protocol_ ? 10 : CUBE_EVENT_REFRESH_INTERVAL_US;
+    constexpr uint32_t default_poll_interval_us = InvocationProtocol::CUBE_DEPENDENCY_POLL_INTERVAL_US;
 #else
-    const uint32_t default_poll_interval_us = pull_protocol_ ? 30 : VECTOR_EVENT_REFRESH_INTERVAL_US;
+    constexpr uint32_t default_poll_interval_us = InvocationProtocol::VECTOR_DEPENDENCY_POLL_INTERVAL_US;
 #endif
 #else
 #ifdef HMC_RUNTIME_CUBE

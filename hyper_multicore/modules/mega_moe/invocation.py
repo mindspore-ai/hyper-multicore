@@ -16,15 +16,15 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any
 import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
-    _CHECKPOINT_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
-    _materialize_route_permutation, prepare_topk_route,
+    _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
+    _SHARED_TILING_ERROR_MASK, _SharedTilingError, _materialize_route_permutation, prepare_topk_route,
 )
 
 if TYPE_CHECKING:
@@ -34,15 +34,21 @@ if TYPE_CHECKING:
 
 def _route_participation_mask(
     hidden: torch.Tensor, probs: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor],
-    weight_error: bool, tensor_dump: bool,
+    weight_error: bool, tensor_dump: bool, *, tiling_error: bool,
+    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> int:
     """Encode autograd, input-error, and dump participation for the route collective."""
     if weight_error:
         mask = _INVALID_WEIGHT_MASK
+    elif tiling_error:
+        mask = _SHARED_TILING_ERROR_MASK
     else:
         mask = (int(torch.is_grad_enabled()) | (int(hidden.requires_grad) << 1)
                 | (int(weights[0].requires_grad) << 2) | (int(weights[1].requires_grad) << 3)
                 | (int(probs.requires_grad) << 4))
+        if shared_expert_weights is not None:
+            w1, w2 = shared_expert_weights
+            mask |= int(w1.requires_grad) << 12 | int(w2.requires_grad) << 13
     return mask | _TENSOR_DUMP_MASK if tensor_dump else mask
 
 
@@ -51,9 +57,13 @@ def prepare_expert_invocation(
     hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
-    planner: "BasePlanner | None" = None,
+    tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
+    shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    prepare_execution: Callable | None = None,
+    prepare_local: Callable[[], Any] | None = None,
+    framework_callbacks: int = 0,
 ) -> Iterator[PreparedTopKRoute]:
-    """Converge input errors on the existing route collective before physical binding.
+    """Converge preflight errors on the existing route collective before physical binding.
 
     Pull source publication and consumption share one lease. Automatic capacity
     changes happen before claiming that lease. No precision implementation may
@@ -61,7 +71,11 @@ def prepare_expert_invocation(
     """
     placement = getattr(resources, "placement", None)
     tensor_dump = placement is not None and is_tensor_dump_active()
-    mask = _route_participation_mask(hidden, probs, weights, weight_error, tensor_dump)
+    mask = _route_participation_mask(
+        hidden, probs, weights, weight_error, tensor_dump,
+        tiling_error=tiling_error is not None, shared_expert_weights=shared_expert_weights,
+    )
+    mask |= (framework_callbacks << 17) & _FRAMEWORK_CALLBACKS_MASK
     pull = resources.spec.dispatch_mode == "pull"
     leased_workspace = None
 
@@ -97,14 +111,27 @@ def prepare_expert_invocation(
             options["placement_wire_cache"] = placement.wire_cache
         if resources.spec.auto_tokens:
             options["prepare_workspace"] = prepare_workspace
+            if (resources.spec.route_mode == "bounded_device"
+                    or getattr(resources.spec, "fuse_token_permute", False)):
+                options["prepare_execution"] = prepare_execution or resources.prepare_forward
+                if resources.spec.compute_split is not None:
+                    options["size_launch_scratch"] = resources.bounded_wave_scratch_bytes
+                if prepare_local is not None:
+                    options["prepare_local"] = prepare_local
         elif pull:
             with torch.inference_mode(False):
                 resources.workspace.ensure(resources.spec, hidden.dtype, hidden.device)
             resources.workspace.claim()
             leased_workspace = resources.workspace
-        with torch.inference_mode(False), torch.no_grad():
-            route = prepare_topk_route(hidden, ids, probs, resources.spec, counts,
-                                        workspace=resources.workspace, **options)
+        try:
+            # Routing may allocate or replace persistent SHMEM owners.
+            with torch.inference_mode(False), torch.no_grad():
+                route = prepare_topk_route(hidden, ids, probs, resources.spec, counts,
+                                           workspace=resources.workspace, **options)
+        except _SharedTilingError as error:
+            if tiling_error is not None:
+                raise _SharedTilingError(f"{error}: {tiling_error}") from tiling_error
+            raise
         if tensor_dump:
             _reject_active_replica_dump(route)
         if not pull and not resources.spec.auto_tokens:

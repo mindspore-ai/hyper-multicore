@@ -46,6 +46,7 @@ class _InvocationTrace:
     rank: Any
     device_id: Any
     direction: str | None
+    skipped: bool = False
 
     @property
     def anchor_us(self) -> float:
@@ -259,10 +260,17 @@ def _camel_case_pattern(kernel_name: str) -> str:
     return r"[_]?".join(re.escape(word) for word in words) if words else re.escape(kernel_name)
 
 
-def _default_kernel_pattern(invocations: list[_InvocationTrace]) -> str:
+def _ordered_kernel_pattern(kernel_name: str) -> str:
+    # CANN can separate the Grad suffix with an underscore or concatenate it.
+    return (rf"(?<![A-Za-z0-9])(?:aclnn_?)?{_camel_case_pattern(kernel_name)}"
+            rf"(?!_?grad(?:[^A-Za-z0-9]|$))(?![A-Za-z0-9])")
+
+
+def _default_kernel_pattern(invocations: list[_InvocationTrace], *, ordered: bool = False) -> str:
     patterns = []
+    make_pattern = _ordered_kernel_pattern if ordered else _camel_case_pattern
     for invocation in invocations:
-        pattern = _camel_case_pattern(invocation.kernel_name)
+        pattern = make_pattern(invocation.kernel_name)
         if pattern and pattern not in patterns:
             patterns.append(pattern)
     if not patterns:
@@ -307,9 +315,16 @@ def _load_cycle_trace(mega_kernel_trace: Any) -> tuple[dict[str, Any], list[dict
         for event in _events_from_trace(mega_kernel_trace, "mega_kernel_trace")
         if event.get("ph") == "X" and event.get("cat") == INTERNAL_EVENT_CATEGORY
     ]
-    if not internal_events:
+    if not internal_events and not (
+        _is_wave_trace(metadata) and (metadata.get("invocations") or metadata.get("skippedInvocations"))
+    ):
         raise ValueError("mega_kernel_trace contains no complete MegaKernel internal events")
     return metadata, internal_events
+
+
+def _is_wave_trace(metadata: dict[str, Any]) -> bool:
+    """Recognize Wave captures, including traces exported before captureMode."""
+    return metadata.get("captureMode", metadata.get("granularity")) == "wave"
 
 
 def _group_invocation_events(internal_events: list[dict[str, Any]]) -> dict[Any, list[dict[str, Any]]]:
@@ -352,19 +367,48 @@ def _build_invocation(
         rank=invocation_item.get("rank", metadata.get("rank")),
         device_id=invocation_item.get("deviceId", metadata.get("deviceId")),
         direction=None if raw_direction is None else str(raw_direction),
+        skipped=invocation_item.get("skipped", False),
     )
 
 
-def _load_invocations(mega_kernel_trace: Any) -> list[_InvocationTrace]:
+def _load_invocations(mega_kernel_trace: Any, kernel_pattern: str | None = None) -> tuple[list[_InvocationTrace], bool]:
     """Validate and group standalone internal events into invocations."""
     metadata, internal_events = _load_cycle_trace(mega_kernel_trace)
     grouped_events = _group_invocation_events(internal_events)
 
     metadata_by_invocation = _invocation_metadata(metadata)
+    legacy_skips_without_order = False
+    if _is_wave_trace(metadata):
+        skipped = _invocation_metadata({"invocations": metadata.get("skippedInvocations", [])})
+        legacy_skips = metadata.get("unsupportedWaveCalls")
+        if legacy_skips and not skipped:
+            legacy_skips_without_order = True
+            recorded = [_build_invocation(key, events, metadata, metadata_by_invocation)
+                        for key, events in grouped_events.items()]
+            if kernel_pattern or not recorded or any(
+                re.search(_default_kernel_pattern(recorded, ordered=True), name) for name in legacy_skips
+            ):
+                raise ValueError(
+                    "Legacy Wave trace has skipped calls without invocation order; capture again to merge safely"
+                )
+        if metadata_by_invocation.keys() & skipped.keys():
+            raise ValueError("Wave trace assigns the same invocationId to a recorded and skipped call")
+        metadata_by_invocation.update({key: {**item, "skipped": True} for key, item in skipped.items()})
+        if skipped or any(item.get("recordCount") == 0 for item in metadata_by_invocation.values()):
+            if grouped_events.keys() - metadata_by_invocation.keys() or any(
+                (item.get("recordCount", 0) and key not in grouped_events)
+                or ((item.get("recordCount") == 0 or item.get("skipped")) and key in grouped_events)
+                for key, item in metadata_by_invocation.items()
+            ):
+                raise ValueError("Wave trace invocation metadata does not match its recorded events")
+            return [
+                _build_invocation(key, grouped_events.get(key, []), metadata, metadata_by_invocation)
+                for key in sorted(metadata_by_invocation)
+            ], legacy_skips_without_order
     return [
         _build_invocation(invocation_id, events, metadata, metadata_by_invocation)
         for invocation_id, events in grouped_events.items()
-    ]
+    ], legacy_skips_without_order
 
 
 def _core_key(event: dict[str, Any]) -> tuple[str, int]:
@@ -567,6 +611,7 @@ def _select_kernel_candidates(
     resolved_kernel_pattern: str,
     outer_pid: str | None,
     kernel_index: int,
+    require_kernel_names: bool,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
     """Select outer kernels by name, falling back to duration similarity."""
     try:
@@ -576,10 +621,21 @@ def _select_kernel_candidates(
                 "Not enough outer MegaKernel events: requested indexes "
                 f"{kernel_index}..{kernel_index + len(invocations) - 1}, found {len(candidates)}"
             )
-        return candidates[kernel_index:kernel_index + len(invocations)], False, []
+        selected = candidates[kernel_index:kernel_index + len(invocations)]
+        if require_kernel_names:
+            for invocation, event in zip(invocations, selected):
+                if not re.search(_ordered_kernel_pattern(invocation.kernel_name),
+                                 str(event.get("name", "")), re.IGNORECASE):
+                    raise ValueError(
+                        f"Cannot match Wave invocation {invocation.invocation_id!r} to outer kernel "
+                        f"{event.get('name')!r}; check kernel_pattern and kernel_index"
+                    )
+        return selected, False, []
     except ValueError as exc:
         if kernel_pattern is not None or "No complete MegaKernel event matched" not in str(exc):
             raise
+    if require_kernel_names:
+        raise ValueError("Cannot align a Wave trace with unrecorded calls by duration; specify matching kernel names")
     selected = _fallback_kernel_candidates(outer_events, invocations, outer_pid, kernel_index)
     warning = (
         f"No outer kernel name matched inferred pattern {resolved_kernel_pattern!r}; "
@@ -615,6 +671,13 @@ def _append_aligned_invocations(
     """Append aligned invocation events and diagnostics to the merged trace."""
     next_sort_indexes = _initial_thread_sort_indexes(outer_events, selected_candidates, invocations)
     for invocation, outer_event in zip(invocations, selected_candidates):
+        if not invocation.events:
+            report.setdefault("unrecordedInvocations", []).append({
+                "invocationId": invocation.invocation_id,
+                "reason": "skipped" if invocation.skipped else "empty",
+                "outerKernelTs": _number(outer_event.get("ts"), "ts"),
+            })
+            continue
         outer_pid = outer_event.get("pid", 0)
         metadata_events, aligned_events, alignment, next_sort_index = _align_invocation(
             outer_events,
@@ -647,9 +710,12 @@ def _merge_trace_objects(
     _validate_merge_options(kernel_pattern, kernel_index, allow_host_wrapper)
     merged_trace = _normalize_framework_trace(framework_trace)
     outer_events = merged_trace["traceEvents"]
-    invocations = _load_invocations(mega_kernel_trace)
+    invocations, legacy_skips_without_order = _load_invocations(mega_kernel_trace, kernel_pattern)
+    require_kernel_names = legacy_skips_without_order or any(not invocation.events for invocation in invocations)
     resolved_outer_pid = None if outer_pid is None else str(outer_pid)
-    resolved_kernel_pattern = kernel_pattern or _default_kernel_pattern(invocations)
+    resolved_kernel_pattern = kernel_pattern or _default_kernel_pattern(
+        invocations, ordered=require_kernel_names
+    )
     selected_candidates, used_fallback_selection, warnings = _select_kernel_candidates(
         outer_events,
         invocations,
@@ -657,7 +723,11 @@ def _merge_trace_objects(
         resolved_kernel_pattern=resolved_kernel_pattern,
         outer_pid=resolved_outer_pid,
         kernel_index=kernel_index,
+        require_kernel_names=require_kernel_names,
     )
+    is_wave = _is_wave_trace(mega_kernel_trace["megaKernelCycleTrace"])
+    if is_wave and len({(event.get("pid"), event.get("tid")) for event in selected_candidates}) > 1:
+        raise ValueError("Cannot pair Wave calls across multiple outer streams by launch order")
     warnings.extend(_validate_selected_candidates(selected_candidates, allow_host_wrapper))
     report = {
         "schemaVersion": MERGE_SCHEMA_VERSION,
@@ -665,7 +735,7 @@ def _merge_trace_objects(
         "kernelIndex": kernel_index,
         "usedFallbackKernelSelection": used_fallback_selection,
         "allowHostWrapperAlignment": allow_host_wrapper,
-        "mergedInvocationCount": len(invocations),
+        "mergedInvocationCount": sum(bool(invocation.events) for invocation in invocations),
         "mergedEventCount": 0,
         "alignments": [],
         "warnings": warnings,

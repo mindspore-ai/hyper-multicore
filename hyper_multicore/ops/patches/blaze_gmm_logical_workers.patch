@@ -28,16 +28,33 @@
      __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
 --- a/include/blaze/gemm/kernel/kernel_qgmm_mx.h
 +++ b/include/blaze/gemm/kernel/kernel_qgmm_mx.h
-@@ -134,6 +134,23 @@
-
+@@ -134,7 +134,40 @@
+ 
      __aicore__ inline void operator()(const Params& params) { Run(params); }
-
+ 
 +    // The caller resolves one group; preserve standard balancing and mathematics.
 +    template <class WorkerMapping>
 +    __aicore__ inline void RunSingleProblem(const Params& params, uint32_t lane, uint32_t cores,
-+                                            WorkerMapping mapping)
++                                            WorkerMapping mapping, bool useWeightL2Cache = false)
 +    {
 +        Init(params);
++        RunResolvedProblem(params, lane, cores, mapping, useWeightL2Cache);
++    }
++
++    // Retain the initialized BlockMmad pipeline for another problem of the same geometry.
++    template <class WorkerMapping>
++    __aicore__ inline void RunNextSingleProblem(const Params& params, uint32_t lane, uint32_t cores,
++                                                WorkerMapping mapping, bool useWeightL2Cache)
++    {
++        SetTensorBases(params.mmadParams);
++        RunResolvedProblem(params, lane, cores, mapping, useWeightL2Cache);
++    }
++
+ private:
++    template <class WorkerMapping>
++    __aicore__ inline void RunResolvedProblem(const Params& params, uint32_t lane, uint32_t cores,
++                                               WorkerMapping mapping, bool useWeightL2Cache)
++    {
 +        const auto& t = params.gmmParams;
 +        BlockScheduler scheduler(t.baseM, t.baseN, t.baseK);
 +        SetSchedulerTailAlign(scheduler);
@@ -46,12 +63,63 @@
 +                                ((t.n + t.baseN - 1) / t.baseN);
 +        scheduler.SetLogicalWorkers(mapping(lane, cores, blocks), cores);
 +        scheduler.UpdateNextProblem(SchedulerProblemShape{t.m, t.n, t.k, 0});
-+        ProcessSingleGroup<false>(scheduler, 0);
++        ProcessSingleGroup<false>(scheduler, 0, useWeightL2Cache);
 +    }
 +
- private:
      static constexpr uint32_t C0_SIZE = IsFp4<AType>() ? C0_SIZE_B4 : C0_SIZE_B8;
      using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<C0_SIZE>>;
+     using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<C0_SIZE>>;
+@@ -253,17 +286,22 @@
+         }
+     }
+ 
++    __aicore__ inline void SetTensorBases(const BlockMmadParams& buffers)
++    {
++        aBasePtr_ = reinterpret_cast<__gm__ AType*>(buffers.aGmAddr);
++        bBasePtr_ = reinterpret_cast<__gm__ BType*>(buffers.bGmAddr);
++        cBasePtr_ = reinterpret_cast<__gm__ CType*>(buffers.cGmAddr);
++        scaleABasePtr_ = reinterpret_cast<__gm__ fp8_e8m0_t*>(buffers.scaleAGmAddr);
++        scaleBBasePtr_ = reinterpret_cast<__gm__ fp8_e8m0_t*>(buffers.scaleBGmAddr);
++    }
++
+     __aicore__ inline void Init(const Params& params)
+     {
+         if ASCEND_IS_AIV {
+             return;
+         }
+         const auto& gmmParams = params.gmmParams;
+-        aBasePtr_ = reinterpret_cast<__gm__ AType*>(params.mmadParams.aGmAddr);
+-        bBasePtr_ = reinterpret_cast<__gm__ BType*>(params.mmadParams.bGmAddr);
+-        cBasePtr_ = reinterpret_cast<__gm__ CType*>(params.mmadParams.cGmAddr);
+-        scaleABasePtr_ = reinterpret_cast<__gm__ fp8_e8m0_t*>(params.mmadParams.scaleAGmAddr);
+-        scaleBBasePtr_ = reinterpret_cast<__gm__ fp8_e8m0_t*>(params.mmadParams.scaleBGmAddr);
++        SetTensorBases(params.mmadParams);
+         singleW_ = params.gmmParams.singleW == 1;
+         if (gmmParams.isBias == 1) {
+             biasBasePtr_ = reinterpret_cast<__gm__ BiasType*>(params.mmadParams.biasGmAddr);
+@@ -401,7 +439,7 @@
+     }
+ 
+     template <bool isLastGroupAndNeedSplit>
+-    __aicore__ inline void ProcessSingleGroup(BlockScheduler& scheduler, uint32_t groupIdx)
++    __aicore__ inline void ProcessSingleGroup(BlockScheduler& scheduler, uint32_t groupIdx, bool useWeightL2Cache = false)
+     {
+         BlockCoord blockCoord;
+         if (!scheduler.GetNextBlockCoord(blockCoord)) {
+@@ -440,7 +478,12 @@
+         auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasPtr), layoutBias);
+ 
+         if constexpr (!isLastGroupAndNeedSplit) {
+-            SetL2CacheHint(gmB, gmScaleB, problemM, static_cast<int64_t>(curBaseM_), static_cast<int64_t>(baseN_));
++            if (useWeightL2Cache) {
++                gmB.set_l2_cache_hint(asc::te::cache_mode::normal);
++                gmScaleB.set_l2_cache_hint(asc::te::cache_mode::normal);
++            } else {
++                SetL2CacheHint(gmB, gmScaleB, problemM, static_cast<int64_t>(curBaseM_), static_cast<int64_t>(baseN_));
++            }
+         }
+ 
+         do {
 --- a/include/blaze/gemm/kernel/kernel_grouped_matmul.h
 +++ b/include/blaze/gemm/kernel/kernel_grouped_matmul.h
 @@ -119,6 +119,23 @@

@@ -77,6 +77,59 @@
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
                 "sha256": "01389388e3b5d58cfee47f1325c70e93c1a9c5d58dcc5ee7019784b67d2f80a6",
                 "purpose": "bind task-local vector worker indices for dynamic MX quantization and SwiGLU GroupQuant"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_quant_tail_axis_logical_worker.patch",
+                "sha256": "bc16fdc3d3b3d97daefb168fc6c7324d912d57c72f67a9df2400c36c3f52f0f5",
+                "purpose": "bind the logical AIV1 worker for row-only MXFP8 quantization",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_quant_column_writeback.patch",
+                "sha256": "32120e8d00542d70f87f223e2305b713c6d054f258e52a5b7994f789ca30e29e",
+                "purpose": "Allow column-only GM writeback for selective replay, retaining standard column arithmetic and queue draining",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_quant_requantize_column.patch",
+                "sha256": "25b303347118075979fbaa5b2b61a552d3b0d4a3f2cf4e8bfd9061f451cc744e",
+                "purpose": "Reuse AntiMxQuant in UB before column-only quantization",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_backward_mx_quant_fusion.patch",
+                "sha256": "1b74a6e5b5909e8b2426f8028396f532ee78c516dd7def5e797ff3b628fa5c4f",
+                "purpose": "bind the task-local vector index for dense SwiGLU backward MXFP8 quantization"
+              },
+              {
+                "path": "hyper_multicore/ops/patches/quant_batch_matmul_v3_fusion.patch",
+                "sha256": "230444c744e16a254758a7eb053dfdd13a6389479a7ecac567da5a16eac0bac9",
+                "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_swiglu_tile_order.patch",
+                "sha256": "a585ecf981f7de291d965f7b09a05ab0138a7d8413e3367dc94c577fc3df5908",
+                "purpose": "Order UB producer/consumer transitions and tile writeback in fused MXFP8 SwiGLU",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_mx_quant_axis_policy.patch",
+                "sha256": "756b078fe97ce8a8eddc2a9971ccf19892df64ebe6429b42f4a118f828bdf7fb",
+                "purpose": "Select the saved row or column representation in fused MXFP8 SwiGLU",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
@@ -138,9 +191,26 @@
                 "architectures": [
                   "arch22"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/moe_token_permute_grad_logical_worker.patch",
+                "sha256": "5eb72eaaa2af1dd90d0424bf75d8d2923e1675bfc9479004b39ed20c2a8701f7",
+                "purpose": "take the logical vector worker index when restoring token gradients inside a megakernel"
               }
             ],
             "upgrade_policy": "a version change must rebase the adapter and pass the full multicore kernel matrix"
+          },
+          "token_permute": {
+            "version": "ec5717916",
+            "fetch_ref": "ec57179167dcd47d5d3bc37b41f4dd9123bbedd8",
+            "tag_object": null,
+            "commit": "ec57179167dcd47d5d3bc37b41f4dd9123bbedd8",
+            "tree": "01e1956b487d5529dc2f7915a42fe45b45ccb720",
+            "git_archive_tar_sha256": "640902e1edc2fcc5d3c7a07d2d3f634dca80ebb59e36b0883fceb43016634d83",
+            "resolution": "Ascend950 MoeInitRoutingV2 stable route-index sort",
+            "architectures": [
+              "arch35"
+            ]
           },
           "mhc": {
             "version": "58b4a6bde",
@@ -232,8 +302,16 @@
         "patches": [
           {
             "path": "hyper_multicore/ops/patches/blaze_gmm_logical_workers.patch",
-            "sha256": "76cd743f4ce1f41cdde5ae1ba8953a32d2535f58f64dcaaa6a56821bd3fd9f36",
+            "sha256": "5b724d1773a2d9f9f87e79c6f21959cb5b269585ece0c7b10c48cf0cf7a0e8f1",
             "purpose": "BF16 and MXFP8 GMM task-local entry and logical-worker binding for arch35; standard mathematics unchanged",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/blaze_bmm_logical_workers.patch",
+            "sha256": "3d165317c17ceed8251e9d9e4e16bd6291b59211e1f33f85909d7b3d6c236aa0",
+            "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
             "architectures": [
               "arch35"
             ]

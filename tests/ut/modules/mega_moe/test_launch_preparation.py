@@ -1,0 +1,230 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Immutable launch bounds must not retain a previous invocation's operands."""
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import replace
+import ctypes
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+
+
+def specification() -> MegaMoeSpec:
+    """Return the fixed launch geometry for the test."""
+    return MegaMoeSpec(local_num_tokens=4096,hidden_size=5120,intermediate_size=1792,
+                       num_experts=384,top_k=8,initial_capacity_factor=None,
+                       receive_capacity=32768,ep_size=64,ep_group=None,rank_id=48,
+                       num_cube_cores=32,precision='mxfp8',architecture=3510)
+
+
+def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
+    """Reuse cached bounds only for matching storage sizes."""
+    cache=OrderedDict()
+    runtime=torch.empty(128,dtype=torch.uint8)
+    events=torch.empty(256,dtype=torch.uint8)
+    spec=specification()
+    first=prepare_mxfp8_launch([torch.empty(64)],runtime,events,spec,cache=cache)
+    same=prepare_mxfp8_launch([torch.ones(64)],runtime,events,spec,cache=cache)
+    assert first is same
+    larger=prepare_mxfp8_launch([torch.empty(65)],runtime,events,spec,cache=cache)
+    assert larger is not first
+    record=MxLaunchDescriptor.from_buffer_copy(larger.numpy().tobytes())
+    assert record.buffer_bytes[0]==65*4
+    changed=prepare_mxfp8_launch([torch.empty(65)],runtime,events,replace(spec,rank_id=49),cache=cache)
+    assert changed is not larger
+    assert len(cache)==3
+
+
+def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
+    """Keep live descriptors valid after cache eviction."""
+    cache=OrderedDict()
+    runtime=torch.empty(128,dtype=torch.uint8)
+    events=torch.empty(256,dtype=torch.uint8)
+    spec=specification()
+    retained=prepare_mxfp8_launch([torch.empty(1)],runtime,events,spec,cache=cache)
+    for count in range(2,16):
+        prepare_mxfp8_launch([torch.empty(count)],runtime,events,spec,cache=cache)
+    assert len(cache)==8
+    assert retained.numel()==ctypes.sizeof(MxLaunchDescriptor)
+    assert MxLaunchDescriptor.from_buffer_copy(retained.numpy().tobytes()).buffer_bytes[0]==4
+
+
+def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds():
+    """Serialize again when the launch bounds change."""
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    spec = specification()
+    with patch.object(launch, "serialize_mx_launch_metadata", wraps=launch.serialize_mx_launch_metadata) as serialize:
+        first = launch.prepare_mxfp8_launch([torch.empty(64)], runtime, events, spec, cache=cache)
+        same = launch.prepare_mxfp8_launch([torch.ones(64)], runtime, events, spec, cache=cache)
+        assert same is first and serialize.call_count == 1
+        other = launch.prepare_mxfp8_launch([torch.ones(64)], runtime, events[:128], spec, cache=cache)
+        assert other is not first and serialize.call_count == 2
+        record = MxLaunchDescriptor.from_buffer_copy(other.numpy().tobytes())
+        assert record.event_bytes == 128
+        changed = launch.prepare_mxfp8_launch(
+            [torch.ones(64)], runtime, events, replace(spec, local_num_tokens=8192), cache=cache,
+        )
+        assert changed is not first and serialize.call_count == 3
+
+
+def test_launch_cache_distinguishes_wave_metadata():
+    """Use each launch format even when all operand sizes match."""
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64), torch.empty(48, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)]
+    spec = specification()
+    baseline = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
+    wave_spec = replace(spec, compute_split=256)
+    wave = prepare_mxfp8_launch(buffers, runtime, events, wave_spec, cache=cache)
+    assert wave is prepare_mxfp8_launch(buffers, runtime, events, wave_spec, cache=cache)
+    assert wave is not baseline
+    record = MxLaunchDescriptor.from_buffer_copy(wave.numpy().tobytes())
+    assert (record.version, record.wave_buffer) == (2, 1)
+
+
+def test_indexed_backward_has_its_own_launch_format():
+    """Separate the indexed bindings by direction even when byte sizes match."""
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 41
+    spec = specification()
+    forward = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, indexed_dispatch=True)
+    backward = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                    indexed_dispatch=True, direction='backward')
+    assert backward is not forward
+    assert MxLaunchDescriptor.from_buffer_copy(backward.numpy().tobytes()).version == 11
+    assert MxLaunchDescriptor.from_buffer_copy(forward.numpy().tobytes()).version == 9
+    assert backward is prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                            indexed_dispatch=True, direction='backward')
+    with_wave = prepare_mxfp8_launch(buffers, runtime, events, replace(spec, compute_split=256),
+                                    indexed_dispatch=True, direction='backward')
+    record = MxLaunchDescriptor.from_buffer_copy(with_wave.numpy().tobytes())
+    assert (record.version, record.wave_buffer, record.buffer_count) == (11, len(buffers) - 2, len(buffers))
+
+
+def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
+    """Bind the forward stage to this graph's Combine event and Top-K."""
+    monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 253952)
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 36
+    spec = specification()
+    disabled = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, indexed_dispatch=True)
+    enabled = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                   indexed_dispatch=True, unpermute_event=32)
+    assert enabled is not disabled
+    record = MxLaunchDescriptor.from_buffer_copy(enabled.numpy().tobytes())
+    assert (record.version, record.unpermute_event, record.unpermute_top_k) == (9, 32, spec.top_k)
+    assert record.unpermute_ub_bytes == 253952
+    assert enabled is prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                          indexed_dispatch=True, unpermute_event=32)
+    wave = prepare_mxfp8_launch([*buffers, *buffers[:2]], runtime, events, replace(spec, compute_split=256),
+                                 indexed_dispatch=True, unpermute_event=32)
+    record = MxLaunchDescriptor.from_buffer_copy(wave.numpy().tobytes())
+    assert (record.version, record.wave_buffer, record.unpermute_event) == (9, len(buffers), 32)
+    with pytest.raises(ValueError, match='requires forward'):
+        prepare_mxfp8_launch(buffers, runtime, events, spec, direction='backward', unpermute_event=32)
+
+
+@pytest.mark.parametrize('direction,indexed,unpermute', [
+    ('forward', False, 0), ('backward', True, 0), ('forward', True, 32),
+])
+@pytest.mark.parametrize('dispatch_mode', ['pull', 'push'])
+def test_profiled_execution_reuses_bounds_without_retaining_operands(
+        monkeypatch, direction, indexed, unpermute, dispatch_mode):
+    """Entering profiling must not bypass bounds caching or reuse stale operands."""
+    spec = replace(specification(), dispatch_mode=dispatch_mode,
+                   forward_dispatch_dtype="mxfp8" if direction == "forward" and indexed else "bf16")
+    normal = torch.empty(128, dtype=torch.uint8)
+    profiled = torch.empty_like(normal)
+    events = torch.empty(256, dtype=torch.uint8)
+    diagnostic = torch.empty(64, dtype=torch.uint8)
+
+    @contextmanager
+    def diagnostic_call(parameters, **_):
+        # Profile metadata has independent storage but identical ABI byte bounds.
+        assert parameters[-4] is normal
+        yield SimpleNamespace(runtime_config_tensor=profiled, event_counters=events,
+                              diagnostic_buffer=diagnostic)
+
+    expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
+    runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
+                              host=SimpleNamespace(source_quant_event=expected_ready),
+                              diagnostics=SimpleNamespace(launch=diagnostic_call))
+    resources = SimpleNamespace(launch_cache=OrderedDict())
+    runner = execution.MXFP8Execution(resources)
+    enabled = False
+    calls = []
+
+    def submit(buffers, config, counters, trace, descriptor, **_):
+        assert counters is events
+        calls.append((buffers[0], config, trace, descriptor))
+
+    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: enabled)
+    monkeypatch.setattr(execution, 'launch_mxfp8_experts', submit)
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    first, fresh, larger = torch.empty(64), torch.ones(64), torch.empty(65)
+    arguments = dict(direction=direction, indexed_dispatch=indexed, unpermute_event=unpermute)
+    with patch.object(launch, 'serialize_mx_launch_metadata', wraps=launch.serialize_mx_launch_metadata) as serialize:
+        runner._launch([first], runtime, events, **arguments)
+        enabled = True
+        runner._launch([fresh], runtime, events, **arguments)
+        assert serialize.call_count == 1
+        assert calls[0][3] is calls[1][3]
+        assert calls[1][:3] == (fresh, profiled, diagnostic)
+        runner._launch([larger], runtime, events, **arguments)
+        assert serialize.call_count == 2
+        assert calls[2][3] is not calls[1][3]
+        record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
+        assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
+        assert record.source_quant_event == expected_ready
+
+@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
+def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    cache = OrderedDict()
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 46
+    spec = replace(specification(), dispatch_mode=mode, forward_dispatch_dtype='mxfp8')
+    options = {'cache': cache, 'direction': 'backward', 'indexed_dispatch': True, 'source_quant_event': 42}
+    ordinary = prepare_mxfp8_launch(buffers, runtime, events, spec, **options)
+    low = replace(spec, backward_dispatch_dtype='mxfp8')
+    quantized = prepare_mxfp8_launch(buffers, runtime, events, low, **options)
+    assert MxLaunchDescriptor.from_buffer_copy(ordinary.numpy().tobytes()).version == ordinary_version
+    record = MxLaunchDescriptor.from_buffer_copy(quantized.numpy().tobytes())
+    assert (record.version, record.source_quant_event, record.source_quant_ub_bytes) == (quantized_version, 42, 253952)
+    assert quantized is prepare_mxfp8_launch(buffers, runtime, events, low, **options)
+
+
+def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch):
+    monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
+    spec = replace(specification(), shared_single_axis=True, shared_intermediate_size=128)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(256, dtype=torch.uint8)
+    bounds = prepare_mxfp8_launch([torch.empty(64)], runtime, events, spec)
+    record = MxLaunchDescriptor.from_buffer_copy(bounds.numpy().tobytes())
+    assert record.version == 1
+    assert record.source_quant_event == 0
+    assert record.source_quant_ub_bytes == 253952

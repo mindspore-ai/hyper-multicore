@@ -16,39 +16,212 @@
 
 # The assertions verify internal ownership and the native ABI.
 # pylint: disable=protected-access
+from contextlib import closing
 from dataclasses import replace
 import json
+import struct
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from hyper_multicore import MegaMoeExperts
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import (
     describe_schedule_policy, explain_schedule, list_schedule_policies, validate_schedule_options,
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources as bf16
-from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.config import EVENT_PAIR_FLAG, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
 
 def test_only_implemented_policies_are_available():
     """Expose only the implemented scheduling policies."""
-    assert list_schedule_policies() == ('two_expert_pipeline', 'builder_order')
+    assert list_schedule_policies() == ('two_expert_pipeline', 'builder_order', 'token_wave')
     assert describe_schedule_policy('two_expert_pipeline')['transport_fifo']
     with pytest.raises(ValueError, match='Unknown'):
         validate_schedule_options(MegaMoeSchedulerOptions(policy='half16'))
 
 
+def test_input_replay_quant_rejects_unknown_policies():
+    with pytest.raises(ValueError, match='input_replay_quant'):
+        validate_schedule_options(MegaMoeSchedulerOptions(input_replay_quant='communication'))
+
+
+@pytest.mark.parametrize('precision,replay,lookahead,policy', [
+    ('bf16', False, 8, None), ('mxfp8', False, 8, None),
+    ('mxfp8', True, 1, None), ('mxfp8', True, 8, 'token_wave'),
+])
+def test_input_replay_quant_requires_whole_expert_routed_replay(precision, replay, lookahead, policy):
+    with pytest.raises(ValueError, match='input_replay_quant=first_expert requires'):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision=precision,
+                       recompute_options=MegaMoeRecomputeOptions(permute=replay),
+                       tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+                           policy=policy, queue_ready_lookahead=lookahead, input_replay_quant='first_expert')))
+
+
+def test_input_replay_quant_separates_resource_groups(monkeypatch):
+    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: 64)
+    layers = [MegaMoeExperts(hidden_size=3584, intermediate_size=1792, num_experts=256, top_k=8,
+                            precision='mxfp8', recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
+                            tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+                                queue_ready_lookahead=8, input_replay_quant=mode)))
+              for mode in ('deferred', 'first_expert')]
+    try:
+        assert layers[0]._resource_group is not layers[1]._resource_group
+        assert layers[1]._resource_group.specification['input_replay_quant'] == 'first_expert'
+    finally:
+        for layer in layers:
+            layer.close()
+
+
+def test_input_replay_quant_must_agree_across_ep_ranks():
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.spec = SimpleNamespace(ep_size=2, ep_group=None, expert_weight_layout='EIO', architecture=3510)
+    def gather(manifests: list, value: tuple, **_kwargs: object) -> None:
+        """Supply a peer with a different replay policy before allocation."""
+        fields = value[-1][0]
+        assert 'deferred' in fields
+        peer_fields = tuple('first_expert' if item == 'deferred' else item for item in fields)
+        peer = (*value[:-1], (peer_fields,))
+        manifests[:] = [value, peer]
+    with patch('hyper_multicore.modules.mega_moe.resources.dist.all_gather_object', side_effect=gather):
+        with pytest.raises(ValueError, match='configurations differ'):
+            resources._validate_distributed_configuration(({'input_replay_quant': 'deferred'},))
+
+
+@pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])
+@pytest.mark.parametrize("before_fc2, transport, expected", [
+    (True, "mte_udma", True), (False, "mte_udma", False), (True, "mte", False),
+])
+def test_permutation_fusion_follows_effective_capability(monkeypatch, route_mode, before_fc2, transport, expected):
+    """Select indexed routing only when the configured math and transport support it."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", transport)
+    with closing(MegaMoeExperts(
+        hidden_size=7168, intermediate_size=2560, num_experts=64, top_k=8, precision="mxfp8",
+        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull", route_mode=route_mode),
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
+    )) as layer:
+        spec = layer._resource_group.specification
+        assert (spec["fuse_token_permute"], spec["fuse_token_unpermute"]) == (expected, expected)
+        assert spec["route_mode"] == route_mode
+
+
+@pytest.mark.parametrize("name", ["fuse_token_permute", "fuse_token_unpermute"])
+def test_permutation_fusion_has_no_public_toggle(name):
+    with pytest.raises(TypeError, match=name):
+        MegaMoeTuningOptions(**{name: True})
+
+
+@pytest.mark.parametrize('mode, dtype, before_fc2, replay, engine, error', [
+    ('pull', 'bf16', False, False, 'mte', None),
+    ('pull', 'mxfp8', True, True, 'mte_udma', None),
+    ('push', 'mxfp8', True, True, 'mte_udma', None),
+    ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
+    ('push', 'mxfp8', True, False, 'mte_udma', 'requires MXFP8'),
+    ('pull', 'mxfp8', True, True, 'mte', 'requires MXFP8'),
+    ('pull', 'fp16', True, True, 'mte_udma', 'forward_dispatch_dtype'),
+])
+def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, before_fc2, replay, engine, error):
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', engine)
+    options = dict(
+        hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
+        recompute_options=MegaMoeRecomputeOptions(permute=replay),
+        tuning_options=MegaMoeTuningOptions(
+            dispatch_mode=mode, route_mode='bounded_device',
+            forward_dispatch_dtype=dtype, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=8),
+        ),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            MegaMoeExperts(**options)
+        return
+    layer = MegaMoeExperts(**options)
+    try:
+        spec = layer._resource_group.specification
+        assert spec['dispatch_mode'] == mode and spec['forward_dispatch_dtype'] == dtype
+        if mode == 'push':
+            assert spec['fuse_token_permute'] and spec['fuse_token_unpermute'] and spec['prioritize_routed']
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('mode,forward,backward,error', [
+    ('pull', 'bf16', 'mxfp8', 'requires indexed MXFP8 forward Dispatch'),
+    ('pull', 'mxfp8', 'fp16', 'backward_dispatch_dtype'),
+    ('pull', 'mxfp8', 'mxfp8', None),
+    ('push', 'mxfp8', 'mxfp8', None),
+])
+def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backward, error):
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    options = dict(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                   recompute_options=MegaMoeRecomputeOptions(permute=True),
+                   numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+                   tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, route_mode='bounded_device',
+                                                       forward_dispatch_dtype=forward, backward_dispatch_dtype=backward))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            MegaMoeExperts(**options)
+        return
+    layer = MegaMoeExperts(**options)
+    try:
+        assert layer._resource_group.specification['backward_dispatch_dtype'] == 'mxfp8'
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])
+def test_token_wave_normalizes_compute_split(split, expected):
+    layer = MegaMoeExperts(
+        hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6, precision='mxfp8',
+        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', compute_split=split,
+                                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
+    )
+    try:
+        assert layer._resource_group.specification['compute_split'] == expected
+        assert not layer._resource_group.specification['pair_peer_puts']
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('tuning, match', [
+    (MegaMoeTuningOptions(compute_split=256), 'requires MegaMoE policy'),
+    (MegaMoeTuningOptions(dispatch_mode='push', scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
+     'requires MXFP8 Pull'),
+    (MegaMoeTuningOptions(dispatch_mode='pull', compute_split=384,
+                          scheduler=MegaMoeSchedulerOptions(policy='token_wave')), '256 or 512'),
+    (MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+        policy='token_wave', queue_ready_lookahead=0)), 'integer in'),
+])
+def test_token_wave_rejects_incompatible_tuning(tuning, match):
+    with pytest.raises(ValueError, match=match):
+        MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                       precision='mxfp8', tuning_options=tuning)
+
+
+def test_token_wave_accepts_pre_fc2_weighting():
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull',
+                                  scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
+    layer = MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                           precision='mxfp8', tuning_options=tuning,
+                           numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
+    try:
+        assert layer.apply_probs_before_fc2
+    finally:
+        layer.close()
+
+
 def test_only_explicit_options_apply(monkeypatch):
     """Check that scheduler choices are explicit and scoped to the instance."""
     monkeypatch.setenv("HYPER_MULTICORE_MEGAMOE_READY_DEPTH", "1")
-    assert validate_schedule_options(None).queue_ready_lookahead is None
+    assert validate_schedule_options(None).queue_ready_lookahead == 8
     options = MegaMoeSchedulerOptions(queue_ready_lookahead=8)
     layer = MegaMoeExperts(hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
                            tuning_options=MegaMoeTuningOptions(scheduler=options))
@@ -61,11 +234,120 @@ def test_only_explicit_options_apply(monkeypatch):
         layer.close()
 
 
-@pytest.mark.parametrize('value', [True, -1, 2, 64, 256, 1.0, '8'])
+def test_prioritize_shared_snapshots_endpoints_in_direction_order():
+    priority = {'backward': 'da', 'forward': 'up'}
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+        precision='mxfp8', shared_intermediate_size=64,
+        tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(
+            prioritize_shared=priority,
+        )),
+    )
+    try:
+        priority.clear()
+        assert layer._resource_group.specification['shared_stage_endpoints'] == ('up', 'da')
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('priority, expected', [
+    (None, (None, None)),
+    ({}, (None, None)),
+    ({'forward': 'quant_x'}, ('quant_x', None)),
+    ({'backward': 'quant_dy'}, (None, 'quant_dy')),
+])
+def test_prioritize_shared_uses_tail_for_omitted_directions(priority, expected):
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+        precision='mxfp8', shared_intermediate_size=64,
+        tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(prioritize_shared=priority)),
+    )
+    try:
+        assert layer._resource_group.specification['shared_stage_endpoints'] == expected
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('priority, endpoints', [({}, (None, None)), ({'forward': 'up'}, ('up', None)),
+                                                ({'forward': 'down', 'backward': 'dx'}, ('down', 'dx'))])
+def test_token_wave_resolves_shared_priority(priority, endpoints):
+    options = MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+        policy='token_wave', prioritize_shared=priority))
+    kwargs = dict(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
+                  precision='mxfp8', shared_intermediate_size=3072, tuning_options=options)
+    layer = MegaMoeExperts(**kwargs)
+    try:
+        assert layer._resource_group.specification['shared_stage_endpoints'] == endpoints
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('priority, shared, error, match', [
+    ([], 64, TypeError, 'must map'),
+    ({'sideways': 'up'}, 64, ValueError, 'Unknown prioritize_shared direction'),
+    ({'backward': 'up'}, 64, ValueError, r"backward stage 'up'"),
+    ({'forward': 'tail'}, 64, ValueError, r"forward stage 'tail'"),
+    ({'forward': 'up'}, None, ValueError, 'requires an enabled MXFP8 shared expert'),
+])
+def test_invalid_prioritize_shared_fails_on_construction(priority, shared, error, match):
+    with pytest.raises(error, match=match):
+        MegaMoeExperts(
+            hidden_size=64, intermediate_size=64, num_experts=4, top_k=2,
+            precision='mxfp8', shared_intermediate_size=shared,
+            tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(prioritize_shared=priority)),
+        )
+
+
+def test_wave_ignores_public_lookahead_after_validation():
+    """Normalize distinct legal Wave window values before configuring resources."""
+    assert describe_schedule_policy("token_wave")["queue_ready_lookahead"] is None
+    normalized = [
+        validate_schedule_options(MegaMoeSchedulerOptions(policy="token_wave", queue_ready_lookahead=value))
+        for value in (1, 8, 256)
+    ]
+    assert normalized == [MegaMoeSchedulerOptions(policy="token_wave")] * 3
+
+
+@pytest.mark.parametrize('value', [True, None, -1, 0, 257, 1.0, '8'])
 def test_unsupported_lookahead_rejected(value):
     """Reject values outside the allowed lookahead set."""
-    with pytest.raises(ValueError, match='0, 1 or 8'):
+    with pytest.raises(ValueError, match='integer in'):
         validate_schedule_options(MegaMoeSchedulerOptions(queue_ready_lookahead=value))
+
+
+def test_routed_priority_validates_the_switch():
+    with pytest.raises(TypeError, match='prioritize_routed must be a boolean'):
+        validate_schedule_options(MegaMoeSchedulerOptions(prioritize_routed='on'))
+
+
+@pytest.mark.parametrize('precision,dispatch_mode,lookahead,permute,activation,overrides,expected', [
+    pytest.param('mxfp8', 'pull', 8, True, False, {}, True, id='input-replay'),
+    pytest.param('mxfp8', 'pull', 8, True, True, {}, True, id='both-replays'),
+    pytest.param('mxfp8', 'pull', 8, False, True, {}, False, id='activation-only'),
+    pytest.param('mxfp8', 'pull', 8, False, False, {}, False, id='no-replay'),
+    pytest.param('mxfp8', 'pull', 8, True, True, dict(prioritize_routed=False), False, id='explicit-off'),
+    pytest.param('mxfp8', 'pull', 8, True, False, {}, True, id='default-window'),
+    pytest.param('mxfp8', 'pull', 8, True, False, dict(policy='token_wave'), True, id='token-wave-replay'),
+    pytest.param('mxfp8', 'pull', 8, True, False, dict(policy='token_wave', prioritize_routed=False),
+                 False, id='token-wave-explicit-off'),
+    pytest.param('mxfp8', 'pull', 1, True, False, {}, False, id='head-only-window'),
+    pytest.param('mxfp8', 'push', 8, True, False, {}, False, id='push'),
+    pytest.param('bf16', 'pull', 8, False, False, {}, False, id='bf16'),
+])
+def test_routed_priority_is_effective_for_mxfp8_pull_input_replay(
+    precision, dispatch_mode, lookahead, permute, activation, overrides, expected,
+):
+    scheduler = MegaMoeSchedulerOptions(queue_ready_lookahead=lookahead, **overrides)
+    layer = MegaMoeExperts(
+        hidden_size=64, intermediate_size=64, num_experts=4, top_k=2, precision=precision,
+        recompute_options=MegaMoeRecomputeOptions(activation=activation, permute=permute),
+        tuning_options=MegaMoeTuningOptions(dispatch_mode=dispatch_mode, scheduler=scheduler),
+    )
+    try:
+        assert layer._resource_group.specification['prioritize_routed'] is expected
+        assert layer._resource_group.specification['ready_depth'] == lookahead
+    finally:
+        layer.close()
 
 
 @pytest.mark.parametrize('options', [MegaMoeSchedulerOptions(lowering='compact'),
@@ -133,12 +415,16 @@ def test_arch22_compact_batched_plan_preserves_vector_ready_queues(lookahead):
         assert serialize_runtime_config(config)
 
 
-def test_explain_is_read_only_and_profile_uses_same_queues():
+@pytest.mark.parametrize('with_candidates', [False, True])
+def test_explain_is_read_only_and_profile_uses_same_queues(with_candidates):
     """Check queue identity in schedule explanation and profiling."""
     spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 32,
                        architecture=3510, transport_engine='udma', ready_depth=8, precision='mxfp8',
                        dispatch_split=512, combine_split=512)
-    plan = build_mxfp8_runtime(spec, forward=True)
+    if with_candidates:
+        spec = replace(spec, shared_intermediate_size=128, shared_stage_endpoints=('quant_x', None))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=False) if with_candidates else None
+    plan = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
     cfg = plan.config
     ordinary = explain_schedule(cfg)
     cfg.diagnostic_mode = 1
@@ -148,11 +434,30 @@ def test_explain_is_read_only_and_profile_uses_same_queues():
     assert ordinary['plan_sha256'] == profiled['plan_sha256']
     assert ordinary['runtime_sha256'] != profiled['runtime_sha256']
     assert json.loads(json.dumps(profiled))['layout'] == 'explicit'
+    assert any(queue.get('fifo_candidate_tasks') for queue in profiled['queues']) == with_candidates
     # Every odd communication-owner queue remains FIFO, even with math ready selection.
     assert all(queue['queue_ready_lookahead'] == 0 for queue in profiled['queues']
                if queue['kind'] == 'aiv' and queue['worker'] % 2)
-    alternative = build_mxfp8_runtime(replace(spec, ready_depth=1), forward=True)
+    alternative = build_mxfp8_runtime(replace(spec, ready_depth=1), forward=True, shared_tilings=tilings)
     assert ordinary['queues'] != explain_schedule(alternative.config)['queues']
+
+
+def test_explain_exports_both_dependencies_and_hashes_their_values():
+    spec = MegaMoeSpec(512, 512, 128, 8, 2, None, 8192, 2, None, 0, 4,
+                       architecture=3510, ready_depth=8, precision='mxfp8', dispatch_mode='pull',
+                       recompute=MegaMoeRecomputeOptions(activation=True), prioritize_routed=True)
+    cfg = build_mxfp8_runtime(spec, forward=False).config
+    before = explain_schedule(cfg)
+    tid = next(tid for tid, task in before['tasks'].items() if 'dependent_events' in task)
+    pair = cfg.all_events[cfg.all_tasks[tid].dependent_event & ~EVENT_PAIR_FLAG]
+    first, second = pair.first_event, pair.second_event
+    assert first != second
+    assert before['tasks'][tid]['dependent_events'] == [first, second]
+    pair.second_event = first
+    after = explain_schedule(cfg)
+    assert after['tasks'][tid]['dependent_events'] == [first, first]
+    assert after['queues'] == before['queues']
+    assert after['plan_sha256'] != before['plan_sha256']
 
 
 @pytest.mark.parametrize('precision,mode', [('bf16', 'push'), ('bf16', 'pull'),
@@ -184,3 +489,98 @@ def test_builder_order_preserves_task_owners_events_and_transport(precision, mod
             changed |= first['tasks'] != second['tasks']
         assert serialize_runtime_config(right)
     assert changed
+
+
+@pytest.mark.parametrize('policy,local_experts', [
+    ('auto', 1), ('two_expert_pipeline', 3), ('builder_order', 3), ('token_wave', 3),
+])
+def test_mxfp8_backward_policies_prioritize_combine_producers(policy, local_experts):
+    """Release Combine per expert and gate whole-expert dW on rank-local dX completion."""
+    spec = MegaMoeSpec(512, 7168, 3072, 8 * local_experts, 2, None, 2048, 8, None, 1, 32,
+                       precision='mxfp8', dispatch_mode='pull', architecture=3510, transport_engine='udma',
+                       schedule_policy=policy, compute_split=256 if policy == 'token_wave' else None)
+    runtime = build_mxfp8_runtime(spec, forward=False)
+    cfg = runtime.config
+    plan = explain_schedule(cfg)
+    stages = plan['schedule']['template_stages' if runtime.wave_descriptor else 'stages']
+
+    def task_id(stage, expert, lane=0):
+        start, count = stages[stage]
+        return start + expert * (count // local_experts) + lane
+
+    producers = [('quant_input', 'da'), ('activation_grad', 'dx')]
+    if runtime.wave_descriptor:
+        producers.extend((('quant_input', 'dw_down'), ('activation_grad', 'dw_up')))
+    for expert in range(local_experts):
+        for producer, consumer in producers:
+            event = cfg.all_tasks[task_id(producer, expert)].trigger_event
+            assert all(cfg.all_tasks[task_id(consumer, expert, lane)].dependent_event == event
+                       for lane in range(spec.num_cube_cores))
+
+    for tid, task in plan['tasks'].items():
+        if task['type'] == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+            put = cfg.all_tasks[tid]
+            expert = put.inputs[0].base_ptr_offset % local_experts
+            assert put.dependent_event == cfg.all_tasks[task_id('dx', expert)].trigger_event
+
+    if runtime.wave_descriptor:
+        roles = ('quant_input', 'da', 'activation_grad', 'dx', 'dw_down', 'dw_up')
+        assert struct.unpack_from('<12I', runtime.wave_descriptor)[6:] == tuple(stages[role][0] for role in roles)
+        return
+
+    joins = [cfg.all_tasks[tid] for tid, task in plan['tasks'].items()
+             if task['type'] == TaskType.TASK_BEGIN_TASK_GRAPH]
+    assert [task.dependent_event for task in joins] == [cfg.all_tasks[task_id('dx', expert)].trigger_event
+                                                        for expert in range(local_experts)]
+    join_event = joins[0].trigger_event
+    assert all(task.trigger_event == join_event for task in joins)
+    assert cfg.all_event_num_triggers[join_event] == local_experts
+
+    expected = []
+    if policy == 'builder_order':
+        expected.extend((stage, expert) for stage in ('da', 'dx')
+                        for expert in range(local_experts))
+    else:
+        expected.append(('da', 0))
+        for expert in range(local_experts):
+            if expert + 1 < local_experts:
+                expected.append(('da', expert + 1))
+            expected.append(('dx', expert))
+    for stage in ('dw_down', 'dw_up'):
+        for expert in range(local_experts):
+            expected.append((stage, expert))
+            assert all(cfg.all_tasks[task_id(stage, expert, lane)].dependent_event == join_event
+                       for lane in range(spec.num_cube_cores))
+    for lane, queue in enumerate(plan['queues'][:spec.num_cube_cores]):
+        assert queue['tasks'] == [task_id(stage, expert, lane) for stage, expert in expected]
+
+
+@pytest.mark.parametrize('lookahead', [0, 1, 8, 37, 256])
+@pytest.mark.parametrize('mode', ['push', 'pull'])
+def test_selective_pipeline_prepares_next_expert_without_changing_work(lookahead, mode):
+    """Replay must preserve transport/credits and feed the next expert's Cube work."""
+    spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 8, None, 0, 32,
+                       precision='mxfp8', dispatch_mode=mode, architecture=3510,
+                       transport_engine='udma', ready_depth=lookahead,
+                       dispatch_split=512, combine_split=512,
+                       recompute=MegaMoeRecomputeOptions(activation=True))
+    candidate = explain_schedule(build_mxfp8_runtime(spec, forward=False).config)
+    original = explain_schedule(build_mxfp8_runtime(
+        replace(spec, schedule_policy='builder_order'), forward=False).config)
+    assert candidate['tasks'] == original['tasks']
+    assert candidate['event_triggers'] == original['event_triggers']
+    for before, after in zip(original['queues'], candidate['queues']):
+        assert sorted(before['tasks']) == sorted(after['tasks'])
+        if before['kind'] == 'aiv' and before['worker'] % 2:
+            assert before == after
+    stages = candidate['schedule']['stages']
+    queue = next(q['tasks'] for q in candidate['queues'] if q['kind'] == 'aiv' and q['worker'] == 0)
+
+    def _positions(role, expert):
+        start, total = stages[role]
+        width = total // spec.local_experts
+        return [i for i, task in enumerate(queue) if start + expert * width <= task < start + (expert + 1) * width]
+
+    for expert in range(spec.local_experts - 1):
+        prepared = _positions('quant_input', expert + 1) + _positions('restore_activation', expert + 1)
+        assert prepared and max(prepared) < min(_positions('activation_grad', expert))

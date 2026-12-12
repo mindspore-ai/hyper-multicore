@@ -66,9 +66,8 @@ def _forward(
     """Run routed experts and return the output and saved backward state."""
     del experts, intermediate  # The fake implementation uses these shape hints.
     executor = _executors[handle.item()]
-    if (executor.precision != "bf16" or not executor.apply_probs_before_fc2
-            or executor._planner is not None or executor._resource_group.specification["dispatch_mode"] != "push"):
-        raise ValueError("MegaMoE FX requires BF16 push without expert placement and with pre-FC2 router weights")
+    if executor.precision != "bf16" or not executor.apply_probs_before_fc2 or executor._planner is not None:
+        raise ValueError("MegaMoE FX requires BF16 without expert placement and with pre-FC2 router weights")
 
     activations = []
 
@@ -77,9 +76,11 @@ def _forward(
         activations.extend((dispatch, up, activation, mapping))
 
     with executor._prepare_invocation(x, ids, probs, None, (w1, w2)) as (hidden, resources, route):
-        plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device)
+        plan = (route.forward_preparation[0] if route.forward_preparation is not None
+                else resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device))
         output = _execute_mega_moe_without_autograd(
-            probs, w1, w2, route, plan, resources.workspace, save_activation=_save_activations,
+            probs, w1, w2, route, plan, resources.workspace,
+            workspace_claimed=resources.spec.dispatch_mode == "pull", save_activation=_save_activations,
         )
         metadata = route.metadata.for_kernel(plan.spec.hidden_size)
         # Packed route descriptors may share storage. Each custom-op result owns its storage.

@@ -147,6 +147,8 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 | [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
 | [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2 或 4 | A3 BF16 HotReplica Push/Pull、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
+| [test_mega_moe_mxfp8_token_wave](torch/test_mega_moe.py) | 8 张 Ascend 950，32 AIC/卡 | 256/512 行流水、Wave 和 task 采集、变长和零 token 的逐字节对照 |
+| [test_mega_moe_device_route.py](torch/test_mega_moe_device_route.py) | 按用例为 1 或 2 | 默认/摘要/预算描述一致性、合成 EP64、连续下发、非法计数拒绝及 BF16/MXFP8 预算训练；MXFP8 需要 arch35 |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |
 | [test_mega_moe_profiling.py](torch/test_mega_moe_profiling.py)、[test_mega_moe_tensor_dump.py](torch/test_mega_moe_tensor_dump.py) | 2 | kernel trace 和 tensor dump |
 | [shmem/test_binding.py](torch/shmem/test_binding.py) | 按用例为 1 或 2 | 分配、释放、通信、stream 顺序、错误及原生日志 |
@@ -317,3 +319,15 @@ export HP_MEGA_MOE_EVIDENCE_DIR="$PWD/logs/moe-results"
 每组 CPU 从源码根目录运行完整 `tests/ut`；NPU 按上文复制完整 `tests/` 到源码外，使用安装态制品串行运行完整 `tests/torch`。
 测试结果包括实际收集数量、退出码、JUnit 和 worker 日志。
 默认单分支 wheel 另在实际构建环境完整回归，确认默认入口和功能保持可用。
+### MXFP8 概率及选择性重算验收
+
+Ascend 950 上，先运行单卡独立 CANN 组合参考，再运行双卡 Push/Pull 回归：
+
+```bash
+python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective_oracle -v -s
+python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective_recompute -v -s
+```
+
+第一项检查 FC2 前后加权、路由/共享重算的输出与全部梯度；第二项覆盖零概率、冷专家、
+非整块 token 数、多个未完成前向和乱序反向，并在反向前替换物理权重轴。
+CPU 测试仅验证 ABI、任务依赖和参数，不代表上述 NPU 数值验收通过。

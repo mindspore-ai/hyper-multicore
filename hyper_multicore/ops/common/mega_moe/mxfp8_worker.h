@@ -3,6 +3,7 @@
 #pragma once
 // MXFP8 task dispatch shared by forward and backward native entries.
 #include "kernel_operator.h"
+#include "common/mega_moe/contracts/mx_gmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_byte_tensor_list.h"
 #include "runtime/worker_kernel.h"
@@ -10,68 +11,1191 @@
 #include "common/mega_moe/transport_task.h"
 #ifdef __DAV_CUBE__
 #include "common/mega_moe/adapters/arch35/gmm/mxfp8_worker.h"
+#include "common/mega_moe/adapters/arch35/bmm/mxfp8_worker.h"
 #else
 #include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
+#include "common/mega_moe/adapters/arch35/backward_epilogue.h"
+#ifdef HMC_MX_INDEXED_FORWARD
+#include "common/mega_moe/adapters/arch35/token_unpermute.h"
 #endif
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+#include "common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h"
+#include "common/mega_moe/indexed_dispatch.h"
+#endif
+#endif
+
+#include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
+#include "common/mega_moe/mx_token_wave_state.h"
+#include "common/mega_moe/mx_token_wave_trace.h"
 
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
                                            RuntimeStorageBoundsPolicy::NATIVE_TILING,
                                            MulticoreMoE::InvocationProtocol> {
  public:
-  static constexpr uint32_t EVENT_IDX = 65;
-  static constexpr uint32_t DIAGNOSTIC_IDX = 66;
-  static constexpr uint32_t TILING_IDX = 67;
+  static constexpr uint32_t EVENT_IDX = MulticoreMx::MX_BUFFER_LIMIT + 1;
+  static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
+  static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
-  __aicore__ inline void ExecuteComputeKernel(TaskDesc task) {
-    auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(input_list[TILING_IDX]);
-    if (task.num_inputs > 4 || task.num_outputs > 4) AscendC::Trap();
-    for (uint32_t i = 0; i < task.num_inputs; ++i)
-      if (task.inputs[i].input_position >= launch->buffer_count) AscendC::Trap();
-    for (uint32_t i = 0; i < task.num_outputs; ++i)
-      if (task.outputs[i].input_position >= launch->buffer_count) AscendC::Trap();
-    switch (static_cast<uint32_t>(task.task_type)) {
-      case 0:
-      case 10: break;
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DeviceDiagnosticMode mode,
+                                      CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    const bool push = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION ||
+        launch->version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
+    const bool backward = IsQuantizedBackward(launch->version);
+    if (!push && !backward && launch->version != MX_INDEXED_MXFP8_DISPATCH_VERSION) {
+      if (has_ready) WaitForDeviceReady(meta);
+      return;
+    }
+#ifndef __DAV_CUBE__
+    if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
+    const uint32_t local_ready = launch->source_quant_event;
+    if (local_ready == 0 || local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
+    const bool profile = isTaskProfileMode(mode) || mode == DeviceDiagnosticMode::WAVE_PROFILE;
+    const bool leader = worker_id_ == ReadyLeader();
+    const bool overlap_ready = push && has_ready && core_num > 1;
+    if (overlap_ready && leader) {
+      // Receive buffers and counters are ready independently of source quantization.
+      ProfileDeviceReady(meta, true, profile, recorder);
+    } else {
+      const uint32_t lane = worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
+      const uint64_t start = profile ? recorder.Now() : 0;
+      QuantizeSourceRows(input_list, launch, lane, core_num - overlap_ready);
+      if (profile) recorder.Record(backward ? 0x10012 : 0x1000E, PROFILE_TASK_INVALID_ID, 0,
+                                   PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      TriggerEvent(local_ready);
+    }
+    if (push || leader || !has_ready) {
+      const uint64_t start = profile ? recorder.Now() : 0;
+      WaitForDependency(local_ready);
+      if (profile) recorder.Record(backward ? 0x10013 : 0x10011, PROFILE_TASK_INVALID_ID, 0,
+                                   PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    }
+    if (has_ready && !(overlap_ready && leader)) ProfileDeviceReady(meta, leader, profile, recorder);
+#endif
+  }
+#endif
+
+#if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
+  __aicore__ __attribute__((noinline)) void ProcessEpilogue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    if (launch->unpermute_event == 0 || !IsActiveVectorWorker()) return;
+    const uint32_t indexed_operands = ForwardIndexedOperands(launch->version) + PackedPullScaleOperands(launch);
+    const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
+    const uint32_t mapping = operands - indexed_operands - 2;
+    const uint32_t output = mapping + 1;
+    const uint64_t top_k = launch->unpermute_top_k;
+    const uint64_t row_bytes = top_k * sizeof(int32_t);
+    const uint64_t rows = launch->buffer_bytes[mapping] / row_bytes;
+    const uint64_t hidden = launch->hidden;
+    const uint64_t token_bytes = hidden * sizeof(bfloat16_t);
+    if (launch->unpermute_event >= runtime_event_capacity ||
+        launch->buffer_bytes[mapping] % row_bytes != 0 ||
+        rows > static_cast<uint64_t>(launch->local_tokens) ||
+        launch->buffer_bytes[output] != rows * token_bytes ||
+        launch->buffer_bytes[MX_FORWARD_COMBINE_OUTPUT] / token_bytes < rows * top_k) AscendC::Trap();
+    if (rows == 0) return;
+    const auto blocks = TileTokenUnpermute(rows, hidden, top_k, vector_num);
+    if (worker_id_ >= blocks.count) return;
+    WaitForDependency(launch->unpermute_event, 1);
+    const bool profile = isTaskProfileMode(mode);
+    const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
+    const uint64_t start = profile ? recorder.Now() : (sparse ? recorder.Stamp() : 0);
+    UnpermuteTokens(input_list[MX_FORWARD_COMBINE_OUTPUT], input_list[mapping], input_list[output],
+                    rows, hidden, top_k, launch->unpermute_ub_bytes, blocks);
+    if (profile) {
+      recorder.Record(0x1000D, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    } else if (sparse) {
+      recorder.RecordSparse(0x1000D, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Stamp());
+    }
+  }
+#endif
+
+  template <bool Backward>
+  __aicore__ inline void ProcessTokenWave(const MulticoreMx::TokenWavePlan &plan, GM_ADDR scratch,
+                                         const __gm__ uint32_t *dispatch_table) {
+    const auto launch = Launch();
+    wave_buffer_count_ = launch->buffer_count;
+    wave_quantized_dy_ = Backward && MulticoreMx::IsQuantizedBackward(launch->version);
+    if (launch->cube_count != core_num) AscendC::Trap();
+    TaskDesc task;
+    LoadWaveGmmTask(plan.first_gmm_task, task);
+    const auto group_slot = task.inputs[2].input_position;
+    const uint32_t experts = launch->experts / launch->ep;
+    if (launch->buffer_bytes[group_slot] < experts * sizeof(int64_t)) AscendC::Trap();
+    auto group_list = reinterpret_cast<__gm__ int64_t*>(input_list[group_slot]);
+    MulticoreMx::TokenWaveState state(plan, reinterpret_cast<__gm__ uint32_t*>(scratch), group_list,
+                                      experts, core_num, launch->ep);
+    ReadyHandshakeMeta handshake;
+    const bool has_ready = LoadReadyHandshakeMeta(&handshake);
+    pull_protocol_ = handshake.completion_event != 0;
+    CycleTraceRecorder recorder;
+    const auto mode = getDiagnosticMode(runtimeConfigPtr);
+    const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
+    if (isTaskProfileMode(mode) || sparse) {
+      recorder.Init(worker_id_, input_list[DIAGNOSTIC_IDX], getAicProfileRecordCapacity(runtimeConfigPtr),
+                    getAivProfileRecordCapacity(runtimeConfigPtr), getCubeWorkerCapacity(runtimeConfigPtr),
+                    sparse || mode == DeviceDiagnosticMode::PROFILE_LIGHTWEIGHT);
+      wave_trace_.Bind(recorder, runtimeConfigPtr, sparse);
+    }
+    PrepareTasks(handshake, has_ready, mode, recorder);
 #ifdef __DAV_CUBE__
-      case 142: MulticoreMx::ExecuteMxGmmTask(task, input_list, launch); break;
+    state.Init(worker_id_ == 0);
+    auto shared = LoadWaveSharedQueue(worker_id_);
+    RunWaveCube<Backward>(state, launch, group_slot, shared, mode, recorder);
+    FinishWaveSharedQueue(shared, mode, recorder);
+    if (sparse) recorder.Flush();
 #else
-      case 143:
-      case 145:
-      case 146:
-        MulticoreMx::ExecuteMxQuantTask(task, input_list); break;
-      case 105:
-      case 141: MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list,
-                                                        input_list[TILING_IDX], input_list[EVENT_IDX]); break;
+    state.Init(false);
+    RunWaveVector<Backward>(state, dispatch_table, handshake, mode, recorder);
+#if defined(HMC_MX_INDEXED_FORWARD)
+    if (!Backward) ProcessEpilogue(mode, recorder);
+#endif
+    if (wave_trace_.Recorder() != nullptr) recorder.Flush();
+#endif
+  }
+
+  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
+                                          CycleTraceRecorder *recorder) {
+    const auto launch = Launch();
+    CheckTaskOperands(task, launch->buffer_count);
+    switch (task.task_type) {
+      case TaskType::TASK_TERMINATE:
+      case TaskType::TASK_BEGIN_TASK_GRAPH: break;
+#ifdef __DAV_CUBE__
+      case TaskType::TASK_MX_GMM: MulticoreMx::ExecuteMxGmmTask(task, input_list, launch); break;
+      case TaskType::TASK_MX_BMM:
+        MulticoreMx::ExecuteMxBmmTask(task, input_list, launch); break;
+      case TaskType::TASK_MX_BMM_PARTIAL:
+        MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
+#else
+      case TaskType::TASK_MX_RESTORE_DX: RestoreInputGradient(task, launch); break;
+      case TaskType::TASK_MX_WRITE_WEIGHT_GRAD: WriteWeightGradient(task, launch); break;
+      case TaskType::TASK_MX_BMM_REDUCE:
+        MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
+      case TaskType::TASK_MX_QUANT:
+      case TaskType::TASK_MX_SWIGLU_QUANT:
+      case TaskType::TASK_MX_SWIGLU_GRAD_QUANT:
+        MulticoreMx::ExecuteMxQuantTask(task, input_list, launch); break;
+      case TaskType::TASK_SHMEM_PUT_MEM_SIGNAL:
+      case TaskType::TASK_SHMEM_GET_MEM: {
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+        if (task.task_type == TaskType::TASK_SHMEM_GET_MEM && UsesIndexedDispatch(launch)) {
+          const auto route = MulticoreMoE::ResolveTransferRoute(task, input_list[TILING_IDX]);
+          const auto slice = MulticoreMoE::ResolveTransfer(task, input_list, route);
+          const bool replay = task.extra_value_0 == MulticoreMx::MX_INDEXED_INPUT_REPLAY;
+          ExecuteIndexedGet(task, slice, launch, replay, {recorder, task_id, task.task_index, owner_id});
+          break;
+        }
+#endif
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+        const bool push_forward = launch->version == MulticoreMx::MX_INDEXED_MXFP8_PUSH_VERSION;
+        const bool push_backward = launch->version == MulticoreMx::MX_INDEXED_BACKWARD_PUSH_VERSION ||
+            launch->version == MulticoreMx::MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
+        if ((push_forward || push_backward) && task.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL &&
+            task.outputs[0].input_position != (push_forward ? MulticoreMx::MX_FORWARD_COMBINE_OUTPUT :
+                                                                   MulticoreMx::MX_BACKWARD_COMBINE_OUTPUT)) {
+          MulticoreMx::RunIndexedPush(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX],
+                                     launch, worker_id_);
+          break;
+        }
+#endif
+        MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
+        break;
+      }
 #endif
       default: AscendC::Trap();
     }
   }
+
+ private:
+#ifndef __DAV_CUBE__
+  __aicore__ inline bool UsesIndexedDispatch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+#if defined(HMC_MX_INDEXED_FORWARD)
+    return launch->version == MulticoreMx::MX_INDEXED_DISPATCH_VERSION ||
+           launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
+#elif defined(HMC_MX_INDEXED_BACKWARD)
+    return launch->version == MulticoreMx::MX_INDEXED_BACKWARD_VERSION ||
+           launch->version == MulticoreMx::MX_INDEXED_MXFP8_BACKWARD_VERSION;
+#else
+    return false;
+#endif
+  }
+
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  __aicore__ inline void ExecuteIndexedGet(const TaskDesc &task, const MulticoreMoE::TransferSlice &slice,
+                                          const __gm__ MulticoreMx::MxLaunchDescriptor *launch, bool replay,
+                                          const MulticoreMx::DispatchIndexTrace &trace) {
+#if defined(HMC_MX_INDEXED_FORWARD)
+    MulticoreMx::RunIndexedDispatch(task, input_list, slice, launch, worker_id_, indices_prefetched_, trace);
+#else
+    MulticoreMx::RunIndexedBackwardGet(task, input_list, slice, launch, replay);
+#endif
+  }
+#endif
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  __aicore__ inline void ProfileDeviceReady(const ReadyHandshakeMeta &meta, bool leader, bool profile,
+                                           CycleTraceRecorder &recorder) {
+    const uint64_t start = profile ? recorder.Now() : 0;
+    WaitForDeviceReady(meta);
+    if (profile) recorder.Record(leader ? 0x1000F : 0x10010, PROFILE_TASK_INVALID_ID, 0,
+                                 PROFILE_DESC_INVALID_ID, start, recorder.Now());
+  }
+#endif
+  __aicore__ inline void RestoreInputGradient(
+      const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    if (task.extra_value_0 != EVENT_INVALID_ID) WaitForDependency(task.extra_value_0);
+    MulticoreMx::RestoreTokenGradient(task, input_list, launch);
+  }
+
+  __aicore__ inline void WriteWeightGradient(
+      const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    const auto target = task.outputs[0].input_position;
+    if (launch->buffer_bytes[target] == 0) return;
+    for (uint32_t offset = 1; offset < task.extra_value_1; ++offset) {
+      WaitForDependency(task.extra_value_0 + offset);
+    }
+    const auto mask_slot = task.inputs[1].input_position;
+    const uint32_t mask = *reinterpret_cast<__gm__ uint32_t *>(input_list[mask_slot]);
+    auto destination = input_list[target];
+    MulticoreMx::TransformGradient<float>(
+        input_list[task.inputs[0].input_position], destination,
+        (mask & task.task_split_value) ? destination : nullptr,
+        static_cast<uint64_t>(task.task_index) * MulticoreMx::kGradChunk,
+        launch->buffer_bytes[target] / sizeof(float),
+        static_cast<uint64_t>(task.task_split_num) * MulticoreMx::kGradChunk);
+  }
+#endif
+
+  using WaveState = MulticoreMx::TokenWaveState;
+  using WaveStage = MulticoreMx::WaveStage;
+  using TileEvent = MulticoreMx::TileEvent;
+  using QuantInput = MulticoreMx::QuantInput;
+  using FixRing = MulticoreMx::TokenWaveFixRing;
+  using WavePacket = MulticoreMx::WavePacket;
+  using WaveReadyCursor = MulticoreMx::WaveReadyCursor;
+  using RowRange = MulticoreMx::RowRange;
+  using TokenTile = MulticoreMx::TokenTile;
+  static constexpr uint32_t kVectorReadyWindow = 24;
+  static constexpr uint32_t kCubeReadyWindow = 12;
+  static_assert(kVectorReadyWindow <= WaveReadyCursor::width && kCubeReadyWindow <= WaveReadyCursor::width);
+
+  struct WaveSharedQueue {
+    WorkerQueue queue;
+    uint32_t tail_end;
+    uint32_t depth;
+    WaveReadyCursor early;
+
+    __aicore__ inline uint32_t FirstEarly() const { return tail_end + early.head * queue.stride; }
+    __aicore__ inline bool HasEarlyTask() const { return FirstEarly() < queue.end; }
+  };
+
+  __aicore__ inline WaveSharedQueue LoadWaveSharedQueue(uint32_t worker) {
+    const auto queue = getWorkerQueue(runtimeConfigPtr, worker);
+    const auto split = getQueueLayout(runtimeConfigPtr) >= SPLIT_WORKER_QUEUES
+        ? getWorkerQueueField(runtimeConfigPtr, worker, 0) : queue.end;
+    const uint32_t depth = getQueueLayout(runtimeConfigPtr) >= PRIORITY_WORKER_QUEUES
+        ? getWorkerQueueField(runtimeConfigPtr, worker, 1) : 1;
+    return {queue, split, depth, {}};
+  }
+
+  __aicore__ inline uint32_t ReadySharedEntry(const WaveSharedQueue &shared) {
+    auto entry = shared.FirstEarly();
+    for (uint32_t offset = 0; offset < shared.depth && entry < shared.queue.end;
+         ++offset, entry += shared.queue.stride) {
+      if (!shared.early.IsIssued(offset) && IsQueuedTaskReady(GetTaskIndex(entry))) return entry;
+    }
+    return UINT32_MAX;
+  }
+
+  __aicore__ inline void RunEarlySharedTask(WaveSharedQueue &shared, uint32_t entry, DeviceDiagnosticMode mode,
+                                            CycleTraceRecorder &recorder, uint64_t idle_start = 0) {
+    const auto id = GetTaskIndex(entry);
+    if (idle_start != 0) {
+      TaskDesc task;
+      LoadTaskDescriptor(id, task);
+      wave_trace_.Interval(id, task.task_index, idle_start, recorder.Stamp(), CYCLE_TRACE_READY_QUEUE_WAIT);
+    }
+    ExecuteTask<true>(id, mode, recorder);
+    shared.early.Mark((entry - shared.FirstEarly()) / shared.queue.stride);
+    shared.early.Advance();
+  }
+
+  __aicore__ inline void FinishWaveSharedQueue(WaveSharedQueue &shared, DeviceDiagnosticMode mode,
+                                               CycleTraceRecorder &recorder, TaskId completed = UINT32_MAX) {
+    while (shared.HasEarlyTask()) RunEarlySharedTask(shared, shared.FirstEarly(), mode, recorder);
+    for (uint32_t entry = shared.queue.begin; entry < shared.tail_end; entry += shared.queue.stride) {
+      const auto id = GetTaskIndex(entry);
+      if (id != completed) ExecuteTask<true>(id, mode, recorder);
+    }
+  }
+
+  __aicore__ inline const __gm__ MulticoreMx::MxLaunchDescriptor *Launch() const {
+    return reinterpret_cast<const __gm__ MulticoreMx::MxLaunchDescriptor *>(input_list[TILING_IDX]);
+  }
+
+  __aicore__ static inline void CheckTaskOperands(const TaskDesc &task, uint32_t buffer_count) {
+    if (!MulticoreMx::AreMxTaskOperandsValid(task, buffer_count)) AscendC::Trap();
+  }
+
+  template <uint32_t Inputs, uint32_t Outputs>
+  __aicore__ inline void CheckWaveOperands(const TaskDesc &task) {
+    if (task.num_inputs != Inputs || task.num_outputs != Outputs ||
+        !MulticoreMx::AreMxOperandSlotsValid(task, wave_buffer_count_, Inputs, Outputs)) AscendC::Trap();
+  }
+
+  __aicore__ inline void LoadWaveGmmTask(uint32_t id, TaskDesc &task) {
+    LoadTaskDescriptor(id, task);
+    if (task.task_type != TaskType::TASK_MX_GMM) AscendC::Trap();
+    CheckWaveOperands<4, 1>(task);
+  }
+
+  __aicore__ inline uint32_t WaveColumns(uint32_t first_task, uint32_t base_m) {
+    const auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(input_list[TILING_IDX]);
+    TaskDesc task;
+    LoadWaveGmmTask(first_task, task);
+    const auto slot = task.inputs[3].input_position;
+    MulticoreMx::CheckMxRange(static_cast<uint64_t>(task.extra_value_0) * sizeof(MulticoreMx::MxGmmDescriptor),
+                             sizeof(MulticoreMx::MxGmmDescriptor), launch->buffer_bytes[slot]);
+    auto record = reinterpret_cast<__gm__ MulticoreMx::MxGmmDescriptor*>(
+        input_list[slot]) + task.extra_value_0;
+    if (record->base_m != base_m || record->base_n == 0 || record->n == 0) AscendC::Trap();
+    return MulticoreMx::PartitionCount(record->n, record->base_n);
+  }
+
+  __aicore__ inline uint32_t WaveBlocks(WaveState &state, RowRange rows, uint32_t columns) {
+    return MulticoreMx::PartitionCount(rows.end - rows.begin, state.plan.base_m) * columns;
+  }
+
+#ifdef __DAV_CUBE__
+  enum class WaveSelection { Rows, Weights, All };
+
+  __aicore__ inline bool WaveGroupReady(WaveState &state, WaveStage stage, uint32_t group) {
+    if (stage == WaveStage::FIRST_GMM || stage == WaveStage::LAST_GMM) {
+      const auto ready = stage == WaveStage::FIRST_GMM ? TileEvent::QUANT : TileEvent::ACTIVATION;
+      return state.Read(group, ready) == core_num;
+    }
+    // The restore stage allocates one consecutive completion event per expert.
+    const uint32_t restored = stage == WaveStage::DW2 ? wave_activation_event_ : wave_input_event_;
+    if (restored != EVENT_INVALID_ID && !IsEventReady(restored + group)) return false;
+    if (stage == WaveStage::DW2 && wave_dy_column_event_ != EVENT_INVALID_ID)
+      return IsEventReady(wave_dy_column_event_ + group);
+    const auto ready = stage == WaveStage::DW2 ? TileEvent::QUANT : TileEvent::ACTIVATION;
+    const auto tiles = state.ExpertTiles(group);
+    for (uint32_t tile = tiles.begin; tile < tiles.end; ++tile) {
+      if (state.Read(tile, ready) != core_num) return false;
+    }
+    return true;
+  }
+
+  __aicore__ inline WavePacket FindWave(WaveState &state, WaveStage stage, WaveReadyCursor &cursor,
+                                       uint32_t window) {
+    const bool weight = stage == WaveStage::DW2 || stage == WaveStage::DW1;
+    const uint32_t groups = weight ? state.experts : state.tiles;
+    WavePacket packet{static_cast<uint32_t>(stage), {}, 0};
+    const uint32_t maximum = weight ? 1 : MulticoreMx::MX_TOKEN_WAVE_GROUPS;
+    const uint32_t limit = weight ? WaveReadyCursor::width : window;
+    const uint32_t end = groups - cursor.head < limit ? groups - cursor.head : limit;
+    for (uint32_t offset = 0; offset < end && packet.size < maximum; ++offset) {
+      const uint32_t group = cursor.head + offset;
+      if (!cursor.IsIssued(offset) && WaveGroupReady(state, stage, group)) {
+        cursor.Mark(offset);
+        packet.groups[packet.size++] = group;
+      }
+    }
+    cursor.Advance();
+    return packet;
+  }
+
+  __aicore__ inline bool PublishWave(WaveState &state, uint32_t &published, uint32_t &remaining,
+                                    MulticoreMx::TokenWaveRowOrder &order, WaveReadyCursor (&cursors)[4], uint32_t window,
+                                    WaveSelection selection) {
+    WavePacket packet{0, {}, remaining == 0 ? UINT32_MAX : 0};
+    if (remaining != 0) {
+      const uint32_t start = selection == WaveSelection::Weights ? 2 : 0;
+      const uint32_t end = selection != WaveSelection::Rows && state.plan.dw2_task != UINT32_MAX ? 4 : 2;
+      const uint32_t preferred = order.FirstStage(cursors[0].head);
+      for (uint32_t i = start; i < end; ++i) {
+        const uint32_t stage = i < 2 ? (i ^ preferred) : i;
+        packet = FindWave(state, static_cast<WaveStage>(stage), cursors[stage], window);
+        if (packet.size != 0) break;
+      }
+      if (packet.size == 0) return false;
+      remaining -= packet.size;
+      if (packet.stage < 2) order.Submitted(packet.stage);
+    }
+    state.Publish(published++, packet);
+    return true;
+  }
+
+  __aicore__ inline WavePacket ReadyLocalWeight(WaveState &state, const WaveReadyCursor (&done)[2]) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint32_t expert = done[i].head;
+      const uint32_t stage = static_cast<uint32_t>(WaveStage::DW2) + i;
+      if (expert < state.experts && WaveGroupReady(state, static_cast<WaveStage>(stage), expert))
+        return {stage, {expert}, 1};
+    }
+    return {0, {}, 0};
+  }
+
+  __aicore__ inline void WaitForWaveOperands() {
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+  }
+
+  template <class Batch>
+  __aicore__ inline uint32_t RunCubeTile(const MulticoreMx::MxGmmRowBinding &binding, const TokenTile &tile,
+                                        uint32_t logical, Batch *batch) {
+    auto r = binding.geometry;
+    const auto rows = MulticoreMx::RowPartition(tile.rows, r.base_m, logical / binding.columns);
+    r.m = rows.end - rows.begin;
+    const uint32_t row_block = (rows.begin - tile.expert_start) / r.base_m;
+    r.cube_index = MulticoreMx::WaveColumn(logical % binding.columns, row_block, binding.columns, core_num);
+    const auto buffers = binding.Slice(tile.expert, rows.begin);
+    if (batch != nullptr) {
+      batch->Run(r, buffers);
+    } else {
+      // Keep every logical column participating in the general tail scheduler.
+      r.cube_count = binding.columns;
+      MulticoreMx::ExecuteMxGmm(r, buffers.x, buffers.w, buffers.x_scale, buffers.w_scale, buffers.y);
+    }
+    return r.cube_index;
+  }
+
+  template <class Batch>
+  __aicore__ inline bool RunRowWave(WaveState &state, const MulticoreMx::MxGmmRowBinding &binding,
+                                   const WavePacket &wave, const TokenTile *tiles, uint32_t first, FixRing &ring,
+                                   uint32_t &start_lane, Batch *batch, uint64_t &idle_start, uint64_t ready_at) {
+    bool active = false;
+    for (uint32_t i = 0; i < wave.size; ++i) {
+      const uint32_t group = wave.groups[i];
+      const auto &tile = tiles[i];
+      const uint32_t blocks = WaveBlocks(state, tile.rows, binding.columns);
+      const uint32_t lane = (worker_id_ + core_num - start_lane) % core_num;
+      for (uint32_t logical = lane; logical < blocks; logical += core_num) {
+        const uint64_t start = wave_trace_.Sparse() ? 0 : wave_trace_.Start();
+        const uint32_t column = RunCubeTile(binding, tile, logical, batch);
+        if (wave_trace_.RecordsTasks()) {
+          // Keep the graph template ID and record the logical N column separately.
+          const uint32_t block = logical / binding.columns;
+          const uint32_t id = first + tile.expert * core_num + column % core_num;
+          wave_trace_.Recorder()->Record(MulticoreMx::CYCLE_TRACE_TILE_COLUMN_BLOCK, id, (group << 1) | block, column, start, wave_trace_.Recorder()->Now());
+          if (idle_start != 0) {
+            wave_trace_.Interval(id, group, idle_start, ready_at, MulticoreMx::CYCLE_TRACE_TILE_READY_WAIT);
+            idle_start = 0;
+          }
+        }
+        ring.Submit(group);
+        active = true;
+      }
+      start_lane = (start_lane + blocks) % core_num;
+    }
+    return active;
+  }
+
+  __aicore__ inline bool BindWaveTiles(WaveState &state, const WavePacket &wave, TokenTile *tiles) {
+    bool full_blocks = true;
+    for (uint32_t i = 0; i < wave.size; ++i) {
+      tiles[i] = state.Tile(wave.groups[i]);
+      const auto rows = tiles[i].rows;
+      full_blocks = full_blocks && (rows.end - rows.begin) % state.plan.base_m == 0;
+    }
+    return full_blocks;
+  }
+
+  template <bool Backward>
+  __aicore__ inline void RunWaveCube(WaveState &state, const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+                                     uint32_t group_slot, WaveSharedQueue &shared, DeviceDiagnosticMode mode,
+                                     CycleTraceRecorder &recorder) {
+    using LayoutB = AscendC::Std::conditional_t<Backward, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>;
+    using Batch = MulticoreMx::MxGmmWaveBatch<LayoutB>;
+    const uint32_t tasks[] = {state.plan.first_gmm_task, state.plan.last_gmm_task,
+                              state.plan.dw2_task, state.plan.dw1_task};
+    const auto layout = Backward ? MulticoreMx::MxLayout::NT : MulticoreMx::MxLayout::NN;
+    const uint32_t rows = state.ExpertRows(state.experts - 1).end;
+    MulticoreMx::MxGmmRowBinding bindings[2];
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+      TaskDesc task;
+      LoadWaveGmmTask(tasks[stage], task);
+      bindings[stage] = MulticoreMx::BindMxGmmRows(task, input_list, launch, group_slot,
+                                                  state.plan.base_m, rows, state.experts, layout);
+    }
+    FixRing first_ring(state, WaveStage::FIRST_GMM, worker_id_);
+    FixRing last_ring(state, WaveStage::LAST_GMM, worker_id_);
+    MulticoreMx::TokenWaveRowOrder order;
+    if constexpr (Backward) {
+      wave_activation_event_ = WaveTaskEvent(state.plan.restore_activation_task);
+      wave_input_event_ = WaveTaskEvent(state.plan.restore_input_quant);
+      if (wave_quantized_dy_) wave_dy_column_event_ = WaveTaskEvent(state.plan.quant_task);
+    } else if (worker_id_ == 0 && state.experts > 1) {
+      // Build an Up lead when data is available. At the tail, release ready
+      // Down work before taking more Up work from the final nonempty expert.
+      order.warmup = 2;
+      for (uint32_t expert = state.experts; expert != 0; --expert) {
+        const auto tiles = state.ExpertTiles(expert - 1);
+        if (tiles.begin == tiles.end) continue;
+        order.tail_begin = tiles.begin;
+        break;
+      }
+    }
+    uint32_t remaining = 2 * state.tiles + (tasks[2] == UINT32_MAX ? 0 : 2 * state.experts);
+    WaveReadyCursor cursors[4]{};
+    WaveReadyCursor local_weights[2]{};
+    uint32_t published = 0;
+    uint32_t start_lane = 0;
+    uint64_t idle_start = 0;
+    Batch batch;
+    for (uint32_t ordinal = 0;;) {
+      const uint32_t wave_id = ordinal;
+      const bool allow_shared = Backward || ordinal != 0 || shared.depth > 1;
+      WavePacket wave{};
+      if (worker_id_ == 0 && ordinal == published) {
+        for (uint32_t attempt = 0;; ++attempt) {
+          const uint32_t window = attempt % 8 == 7 ? kVectorReadyWindow : kCubeReadyWindow;
+          const bool try_shared = allow_shared && shared.HasEarlyTask();
+          if (try_shared) {
+            if (PublishWave(state, published, remaining, order, cursors, window, WaveSelection::Rows)) break;
+            const auto id = ReadySharedEntry(shared);
+            if (id != UINT32_MAX) {
+              batch.Finish();
+              RunEarlySharedTask(shared, id, mode, recorder, idle_start);
+              idle_start = 0;
+              continue;
+            }
+          }
+          const auto selection = try_shared ? WaveSelection::Weights : WaveSelection::All;
+          if (PublishWave(state, published, remaining, order, cursors, window, selection)) break;
+          if (wave_trace_.RecordsTasks() && idle_start == 0) idle_start = CycleTraceRecorder::Stamp();
+        }
+      } else if (worker_id_ != 0) {
+        bool try_weight = Backward && (local_weights[0].head < state.experts || local_weights[1].head < state.experts);
+        while (try_weight || (allow_shared && shared.HasEarlyTask())) {
+          wave = state.ReadWave(ordinal, false);
+          if (wave.size != 0) {
+            ++ordinal;
+            break;
+          }
+          const auto id = allow_shared ? ReadySharedEntry(shared) : UINT32_MAX;
+          if (id != UINT32_MAX) {
+            batch.Finish();
+            RunEarlySharedTask(shared, id, mode, recorder, idle_start);
+            idle_start = 0;
+            continue;
+          }
+          if constexpr (Backward) {
+            if (try_weight) wave = ReadyLocalWeight(state, local_weights);
+            try_weight = false;
+            if (wave.size != 0) break;
+          }
+          if (wave_trace_.RecordsTasks() && idle_start == 0) idle_start = CycleTraceRecorder::Stamp();
+        }
+      }
+      if (wave.size == 0) {
+        if (wave_trace_.RecordsTasks() && idle_start == 0 && !state.WavePublished(ordinal)) idle_start = CycleTraceRecorder::Stamp();
+        wave = state.ReadWave(ordinal++);
+      }
+      if (wave.size == UINT32_MAX) break;
+      const uint64_t ready_at = idle_start != 0 ? CycleTraceRecorder::Stamp() : 0;
+      // Make the next packet, including termination, visible before AIC0 computes.
+      if (worker_id_ == 0)
+        PublishWave(state, published, remaining, order, cursors, kCubeReadyWindow, WaveSelection::Rows);
+      const uint32_t stage = wave.stage;
+      if constexpr (Backward) {
+        if (stage >= 2) {
+          auto &done = local_weights[stage - static_cast<uint32_t>(WaveStage::DW2)];
+          const uint32_t expert = wave.groups[0];
+          // A locally executed slice is also present in the published stream.
+          // Consume its packet without executing the slice or crediting it twice.
+          if (expert < done.head || done.IsIssued(expert - done.head)) continue;
+          WaitForWaveOperands();
+          batch.Finish();
+          TaskDesc task;
+          const uint32_t id = tasks[stage] + expert * core_num + worker_id_;
+          LoadWaveGmmTask(id, task);
+          const uint64_t start = wave_trace_.Start();
+          MulticoreMx::ExecuteMxGmmTask(task, input_list, launch);
+          if (!wave_trace_.Sparse()) wave_trace_.FinishTask(id, task.task_index, start);
+          AscendC::PipeBarrier<PIPE_ALL>();
+          if (task.trigger_event != EVENT_INVALID_ID) TriggerEvent(task.trigger_event);
+          done.Mark(expert - done.head);
+          done.Advance();
+          if (wave_trace_.Sparse())
+            wave_trace_.Recorder()->RecordSparse(MulticoreMx::CYCLE_TRACE_EXPERT_TASK_COMPLETE, id, task.task_index, task.profile_owner_id, start,
+                                 CycleTraceRecorder::Stamp());
+          if (idle_start != 0) {
+            wave_trace_.Interval(id, task.task_index, idle_start, ready_at, CYCLE_TRACE_READY_QUEUE_WAIT);
+            idle_start = 0;
+          }
+          continue;
+        }
+      }
+      // Order the operand loads after this lane observes the wave's readiness.
+      WaitForWaveOperands();
+      const uint64_t wave_start = wave_trace_.Sparse() ? CycleTraceRecorder::Stamp() : 0;
+      uint64_t wave_end = 0;
+      bool active;
+      auto &ring = stage == 0 ? first_ring : last_ring;
+      TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
+      if (BindWaveTiles(state, wave, tiles)) {
+        batch.BeginWave(stage);
+        active = RunRowWave(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, &batch,
+                            idle_start, ready_at);
+      } else {
+        batch.Finish();
+        active = RunRowWave<Batch>(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, nullptr,
+                                   idle_start, ready_at);
+      }
+      if (wave_trace_.Sparse()) wave_end = CycleTraceRecorder::Stamp();
+      if (active && wave_trace_.Sparse())
+        wave_trace_.Recorder()->RecordSparse(MulticoreMx::CYCLE_TRACE_WAVE_SUBMIT, tasks[stage], wave_id, wave.size, wave_start, wave_end);
+    }
+    batch.Finish();
+    AscendC::PipeBarrier<PIPE_ALL>();
+    first_ring.Finish();
+    last_ring.Finish();
+  }
+#else
+  __aicore__ inline bool TryQuantize(WaveState &state, WaveReadyCursor &cursor, QuantInput input,
+                                    uint64_t &idle_start, uint32_t restored = EVENT_INVALID_ID) {
+    const uint32_t remaining = state.tiles - cursor.head;
+    const uint32_t width = remaining < kVectorReadyWindow ? remaining : kVectorReadyWindow;
+    if (width == 0) return false;
+    const uint32_t ready = state.ReadyQuantInputs(cursor.head, width, input) & ~cursor.issued;
+    if (ready == 0) return false;
+    const uint32_t offset = __builtin_ctz(ready);
+    const uint32_t id = cursor.head + offset;
+    const auto tile = state.Tile(id);
+    // Every math lane restores in expert order, so the completed experts form a prefix.
+    if (restored != EVENT_INVALID_ID && !IsEventReady(restored + tile.expert)) return false;
+    const uint64_t ready_at = idle_start != 0 ? CycleTraceRecorder::Stamp() : 0;
+    const bool activation = input == QuantInput::FIRST_GMM;
+    const uint32_t task = activation ? state.plan.activation_task : state.plan.quant_task;
+    QuantizeWave(state, task, id, tile, activation ? TileEvent::ACTIVATION : TileEvent::QUANT,
+                 idle_start, ready_at);
+    idle_start = 0;
+    cursor.Mark(offset);
+    cursor.Advance();
+    return true;
+  }
+
+  __aicore__ inline void QuantizeWave(WaveState &state, uint32_t first, uint32_t id, TokenTile tile,
+                                     TileEvent done, uint64_t idle_start, uint64_t ready_at) {
+    TaskDesc task;
+    const uint32_t task_id = first + tile.expert * core_num + worker_id_ / 2;
+    LoadTaskDescriptor(task_id, task);
+    const bool grad = done == TileEvent::ACTIVATION && state.plan.dw2_task != UINT32_MAX;
+    const auto type = done == TileEvent::QUANT ? TaskType::TASK_MX_QUANT :
+        (grad ? TaskType::TASK_MX_SWIGLU_GRAD_QUANT : TaskType::TASK_MX_SWIGLU_QUANT);
+    if (task.task_type != type) AscendC::Trap();
+    if (grad) CheckWaveOperands<4, 4>(task);
+    else CheckWaveOperands<3, 4>(task);
+    if (idle_start != 0) wave_trace_.Interval(task_id, id, idle_start, ready_at, MulticoreMx::CYCLE_TRACE_TILE_READY_WAIT);
+    const uint64_t start = wave_trace_.Start();
+    MulticoreMx::ExecuteMxQuantTask(task, input_list, Launch(), tile.rows.begin - tile.expert_start,
+                                   tile.rows.end - tile.rows.begin);
+    wave_trace_.FinishTask(task_id, id, start, MulticoreMx::CYCLE_TRACE_TILE_QUANT);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    const uint64_t trigger_start = wave_trace_.RecordsTasks() ? CycleTraceRecorder::Stamp() : 0;
+    state.Credit(id, done);
+    if (trigger_start != 0) wave_trace_.FinishTask(task_id, id, trigger_start, MulticoreMx::CYCLE_TRACE_TILE_TRIGGER);
+  }
+
+  __aicore__ inline void ReleaseDispatchTile(WaveState &state, uint32_t tile) {
+    if (state.plan.quant_task == UINT32_MAX || wave_quantized_dy_) state.Credit(tile, TileEvent::QUANT, core_num);
+    else state.MarkQuantInputReady(tile, QuantInput::DISPATCH);
+  }
+
+  __aicore__ inline void PollPushRows(WaveState &state, __gm__ int32_t *credits,
+                                      WaveReadyCursor &received) {
+    const uint32_t remaining = state.tiles - received.head;
+    const uint32_t width = remaining < kVectorReadyWindow ? remaining : kVectorReadyWindow;
+    for (uint32_t offset = 0; offset < width; ++offset) {
+      if (received.IsIssued(offset)) continue;
+      const uint32_t id = received.head + offset;
+      const auto rows = state.Tile(id).rows;
+      if (AscendC::ReadGmByPassDCache(credits + id) != rows.end - rows.begin) continue;
+      ReleaseDispatchTile(state, id);
+      received.Mark(offset);
+    }
+    received.Advance();
+  }
+
+  __aicore__ inline void RunWaveMath(WaveState &state, FixRing &ring, WaveSharedQueue &shared,
+                                    __gm__ int32_t *push_credits, DeviceDiagnosticMode mode,
+                                    CycleTraceRecorder &recorder) {
+    WaveReadyCursor quant;
+    if (state.plan.quant_task == UINT32_MAX || wave_quantized_dy_) quant.head = state.tiles;
+    WaveReadyCursor received;
+    uint32_t received_experts = 0;
+    WaveReadyCursor activation;
+    uint64_t idle_start = 0;
+    uint32_t activation_expert = state.plan.restore_activation_task == UINT32_MAX ? state.experts : 0;
+    const bool pair_dy_columns = wave_quantized_dy_ && activation_expert < state.experts;
+    uint32_t input_expert = state.plan.restore_input_quant == UINT32_MAX ? state.experts : 0;
+    uint32_t dy_expert = wave_quantized_dy_ ? 0 : state.experts;
+    const uint32_t activation_input = WaveTaskDependency(state.plan.restore_activation_task);
+    const uint32_t dispatch_event = WaveDispatchEvent(state);
+    const uint32_t restored = activation_input == EVENT_INVALID_ID ? EVENT_INVALID_ID :
+                              WaveTaskEvent(state.plan.restore_activation_task);
+    uint32_t input_ready = EVENT_INVALID_ID;
+    if (input_expert < state.experts) {
+      TaskDesc task;
+      LoadTaskDescriptor(state.plan.restore_input_quant, task);
+      input_ready = task.dependent_event;
+    }
+    while (quant.head < state.tiles || activation.head < state.tiles ||
+           activation_expert < state.experts || input_expert < state.experts || dy_expert < state.experts) {
+      ring.Poll();
+      if (push_credits != nullptr) {
+        if (received.head < state.tiles) PollPushRows(state, push_credits, received);
+        if (dispatch_event != EVENT_INVALID_ID) {
+          while (received_experts < state.experts && state.ExpertTiles(received_experts).end <= received.head)
+            TriggerEvent(dispatch_event + received_experts++);
+        }
+      }
+      uint32_t restore = UINT32_MAX;
+      // Once activation is restored locally, prioritize its ready dY columns
+      // over later gradient Tiles to finish the whole-expert dW2 input.
+      if (pair_dy_columns && dy_expert < activation_expert && IsEventReady(dispatch_event + dy_expert)) {
+        restore = state.plan.quant_task + dy_expert++ * core_num;
+      } else {
+        if (TryQuantize(state, activation, QuantInput::FIRST_GMM, idle_start, restored) ||
+            TryQuantize(state, quant, QuantInput::DISPATCH, idle_start)) continue;
+        if (activation_expert < state.experts &&
+            (activation_input == EVENT_INVALID_ID || IsEventReady(activation_input + activation_expert))) {
+          restore = state.plan.restore_activation_task + activation_expert++ * core_num;
+        } else if (!pair_dy_columns && dy_expert < state.experts && IsEventReady(dispatch_event + dy_expert)) {
+          restore = state.plan.quant_task + dy_expert++ * core_num;
+        } else if (input_expert < state.experts && IsEventReady(input_ready + input_expert)) {
+          restore = state.plan.restore_input_quant + input_expert++ * core_num;
+        }
+      }
+      if (restore != UINT32_MAX) {
+        ExecuteTask<true>(restore + worker_id_ / 2, mode, recorder);
+        idle_start = 0;
+        continue;
+      }
+      const auto shared_task = ReadySharedEntry(shared);
+      if (shared_task != UINT32_MAX) {
+        RunEarlySharedTask(shared, shared_task, mode, recorder, idle_start);
+        idle_start = 0;
+        continue;
+      }
+      if (wave_trace_.RecordsTasks() && idle_start == 0) idle_start = CycleTraceRecorder::Stamp();
+    }
+  }
+
+  __aicore__ inline RowRange LocalTransferRows(const MulticoreMoE::TransferSlice &slice, RowRange expert) {
+    const int64_t offset = slice.pull ? slice.destination : slice.source;
+    const uint64_t start = static_cast<uint64_t>(offset) + slice.first;
+    const uint64_t begin = start / slice.hidden;
+    const uint64_t end = begin + slice.count / slice.hidden;
+    if (offset < 0 || start % slice.hidden != 0 || slice.count % slice.hidden != 0 ||
+        begin < expert.begin || end > expert.end) AscendC::Trap();
+    return {static_cast<uint32_t>(begin), static_cast<uint32_t>(end)};
+  }
+
+  __aicore__ inline void RunWaveTransfer(WaveState &state, FixRing &ring, uint32_t id, const TaskDesc &task,
+                                        const MulticoreMoE::TransferSlice &slice,
+                                        uint32_t columns, bool replay = false) {
+    using MulticoreMx::IntersectingPartitions;
+    using MulticoreMx::RowPartition;
+    RowRange rows{};
+    RowRange payload{};
+    uint32_t first = 0;
+    MulticoreMx::PartitionRange overlap{};
+    if (slice.count > 0 && !replay) {
+      const auto expert = task.inputs[0].base_ptr_offset % state.experts;
+      rows = state.ExpertRows(expert);
+      first = state.ExpertTiles(expert).begin;
+      payload = LocalTransferRows(slice, rows);
+      overlap = IntersectingPartitions(rows, state.plan.compute_rows, payload);
+    }
+    if (!slice.pull && overlap.begin < overlap.end) {
+      const uint64_t wait_start = wave_trace_.RecordsTasks() ? CycleTraceRecorder::Stamp() : 0;
+      for (uint32_t slot = overlap.begin; slot < overlap.end; ++slot) {
+        const auto blocks = WaveBlocks(state, RowPartition(rows, state.plan.compute_rows, slot), columns);
+        while (state.Read(first + slot, TileEvent::LAST_GMM) < blocks) ring.Poll();
+      }
+      if (wait_start != 0) wave_trace_.FinishTask(id, task.task_index, wait_start, PROFILE_DESC_WAIT_DEPENDENCY);
+    }
+    const uint64_t start = wave_trace_.Start();
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+    if (slice.pull && UsesIndexedDispatch(Launch())) {
+      const auto owner = wave_trace_.Recorder() ? getTaskProfileOwnerId(runtimeConfigPtr, id) : 0;
+      ExecuteIndexedGet(task, slice, Launch(), replay, {wave_trace_.Recorder(), id, task.task_index, owner});
+    } else
+#endif
+    {
+      MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, slice, input_list[EVENT_IDX]);
+    }
+    if (!wave_trace_.Sparse() || slice.count > 0) wave_trace_.FinishTask(id, task.task_index, start);
+    if (slice.pull && overlap.begin < overlap.end) {
+      const uint64_t trigger_start = wave_trace_.RecordsTasks() ? CycleTraceRecorder::Stamp() : 0;
+      for (uint32_t slot = overlap.begin; slot < overlap.end; ++slot) {
+        const auto tile = RowPartition(rows, state.plan.compute_rows, slot);
+        const uint32_t tile_id = first + slot;
+        const uint32_t count = MulticoreMx::IntersectingRows(tile, payload);
+        if (state.Credit(tile_id, TileEvent::GET_ROWS, count) + count == tile.end - tile.begin)
+          ReleaseDispatchTile(state, tile_id);
+      }
+      if (trigger_start != 0) wave_trace_.FinishTask(id, task.task_index, trigger_start, PROFILE_DESC_TRIGGER_EVENT);
+    }
+  }
+
+  __aicore__ inline void PollDispatchFix(FixRing &ring) {
+    for (uint32_t i = 0; i < MulticoreMx::MX_TOKEN_WAVE_FIX_SLOTS && ring.Poll(); ++i) {}
+  }
+
+  __aicore__ inline void CheckWaveTransfer(const TaskDesc &task, TaskType type) {
+    const bool scalar = GetMegaMoeTransportPayload(task) != MegaMoeTransportPayload::TOKENS;
+    if (task.task_type != type || task.num_inputs != 4 || task.num_outputs != (scalar ? 2 : 1) ||
+        (scalar && task.outputs[1].input_position >= wave_buffer_count_)) AscendC::Trap();
+  }
+
+  __aicore__ inline void RunDispatchFragment(WaveState &state, FixRing &ring, uint32_t route_index,
+                                             uint32_t fragment, uint32_t elements, bool replay, bool &wait_readers) {
+    const auto launch = Launch();
+    const auto first = replay ? state.plan.restore_input_dispatch : state.plan.dispatch_task;
+    const uint32_t id = first + route_index * state.plan.dispatch_fragments + fragment;
+    TaskDesc task;
+    LoadTaskDescriptor(id, task);
+    CheckWaveTransfer(task, TaskType::TASK_SHMEM_GET_MEM);
+    const MulticoreMoE::TransferRoute route{launch->ep, launch->experts, launch->hidden,
+        state.plan.dispatch_fragments, static_cast<int32_t>(route_index / state.experts)};
+    const auto slice = MulticoreMoE::ResolveTransferSlice<true>(task, input_list, route, elements, wave_buffer_count_);
+    PollDispatchFix(ring);
+    if (wait_readers) {
+      // Retire dY readers only on a lane that writes this expert's receive rows.
+      const auto tiles = state.ExpertTiles(route_index % state.experts);
+      for (uint32_t tile = tiles.begin; tile < tiles.end; ++tile) {
+        while (state.Read(tile, TileEvent::QUANT) != core_num) ring.Poll();
+      }
+      wait_readers = false;
+    }
+    RunWaveTransfer(state, ring, id, task, slice, 0, replay);
+  }
+
+  __aicore__ inline MulticoreMx::WaveDispatchCursor StartDispatchRoute(
+      const WaveState &state, const __gm__ MulticoreMx::WaveDispatchRoute &route,
+      const __gm__ int32_t *sizes, uint32_t route_count, uint64_t extent) {
+    if (route.route >= route_count || route.first_fragment >= state.plan.dispatch_fragments || route.step == 0)
+      AscendC::Trap();
+    const int32_t elements = sizes[route.route];
+    if (elements < 0) AscendC::Trap();
+    const uint32_t limit = elements / extent + (elements % extent != 0);
+    if (limit > state.plan.dispatch_fragments) AscendC::Trap();
+    return {route.first_fragment < limit ? route.first_fragment : UINT32_MAX, limit, static_cast<uint32_t>(elements)};
+  }
+
+  // Keep both GET passes in one compiled path.
+  __aicore__ __attribute__((noinline)) void RunWaveDispatch(
+      WaveState &state, FixRing &ring, const __gm__ uint32_t *worker_plan,
+      const __gm__ MulticoreMx::WaveDispatchRoute *routes, uint32_t completion_event, bool replay) {
+    const auto launch = Launch();
+    const auto sizes = reinterpret_cast<const __gm__ int32_t *>(input_list[state.plan.dispatch_size_slot]);
+    const uint64_t extent = static_cast<uint64_t>(state.plan.dispatch_split) * launch->hidden;
+    const uint32_t route_count = launch->experts;
+    const uint32_t capacity = MulticoreMx::WaveDispatchCursorCount(launch->ep, core_num);
+    auto cursors = state.DispatchCursors(worker_id_ / 2);
+    uint32_t begin = worker_plan[1];
+    for (uint32_t expert = 0; expert < state.experts; ++expert) {
+      const uint32_t end = worker_plan[expert + 2];
+      if (end < begin || end > state.plan.dispatch_routes || end - begin > capacity) AscendC::Trap();
+      if (begin == end) {
+        if (completion_event != EVENT_INVALID_ID) TriggerEvent(completion_event + expert);
+        continue;
+      }
+      bool wait_readers = replay && !wave_quantized_dy_;
+      PollDispatchFix(ring);
+      if (end - begin == 1) {
+        const auto route = routes + begin;
+        const auto cursor = StartDispatchRoute(state, *route, sizes, route_count, extent);
+        const uint32_t route_index = route->route;
+        const uint32_t step = route->step;
+        for (uint32_t fragment = cursor.next_fragment; fragment < cursor.limit;) {
+          RunDispatchFragment(state, ring, route_index, fragment, cursor.elements, replay, wait_readers);
+          if (step >= cursor.limit - fragment) break;
+          fragment += step;
+        }
+      } else {
+        uint32_t next = UINT32_MAX;
+        for (uint32_t i = begin; i < end; ++i) {
+          const auto route = StartDispatchRoute(state, routes[i], sizes, route_count, extent);
+          auto cursor = cursors + (i - begin);
+          cursor->elements = route.elements;
+          cursor->limit = route.limit;
+          cursor->next_fragment = route.next_fragment;
+          if (route.next_fragment < next) next = route.next_fragment;
+        }
+        while (next != UINT32_MAX) {
+          const uint32_t fragment = next;
+          next = UINT32_MAX;
+          // Routes are in rotated peer order within a fragment. Exhausted routes have no next fragment.
+          for (uint32_t i = begin; i < end; ++i) {
+            auto cursor = cursors + (i - begin);
+            uint32_t pending = cursor->next_fragment;
+            if (pending == fragment) {
+              RunDispatchFragment(state, ring, routes[i].route, fragment, cursor->elements, replay, wait_readers);
+              const uint32_t step = routes[i].step;
+              pending = step < cursor->limit - fragment ? fragment + step : UINT32_MAX;
+              cursor->next_fragment = pending;
+            }
+            if (pending < next) next = pending;
+          }
+        }
+      }
+      if (completion_event != EVENT_INVALID_ID) TriggerEvent(completion_event + expert);
+      begin = end;
+    }
+  }
+
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  __aicore__ __attribute__((noinline)) void RunWavePush(const WaveState &state, FixRing &ring,
+                                                       const WorkerQueue &queue, uint32_t end,
+                                                       __gm__ int32_t *credits, bool replay) {
+    const auto launch = Launch();
+    const auto shift = replay ? state.plan.restore_input_dispatch - state.plan.dispatch_task : 0;
+    for (uint32_t entry = queue.begin; entry < end; entry += queue.stride) {
+      const uint32_t id = GetTaskIndex(entry) + shift;
+      TaskDesc task;
+      LoadTaskDescriptor(id, task);
+      CheckWaveTransfer(task, TaskType::TASK_SHMEM_PUT_MEM_SIGNAL);
+      PollDispatchFix(ring);
+      const uint64_t start = wave_trace_.Start();
+      const bool moved = MulticoreMx::RunIndexedPush(
+          task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX], launch, worker_id_,
+          {credits, state.plan.compute_rows});
+      if (moved) wave_trace_.FinishTask(id, task.task_index, start);
+    }
+  }
+#endif
+
+  __aicore__ inline uint32_t RunWaveCommunication(WaveState &state, FixRing &ring, uint32_t columns,
+                                                 const __gm__ uint32_t *dispatch_table,
+                                                 __gm__ int32_t *push_credits) {
+    const auto queue = getWorkerQueue(runtimeConfigPtr, core_num + worker_id_);
+    const auto worker_plan = dispatch_table + (worker_id_ / 2) * (state.experts + 2);
+    const uint32_t dispatch_end = worker_plan[0];
+    if (dispatch_end < queue.begin || dispatch_end > queue.end) AscendC::Trap();
+    const auto routes = reinterpret_cast<const __gm__ MulticoreMx::WaveDispatchRoute *>(
+        dispatch_table + MulticoreMx::WaveDispatchQueueWords(state.experts, core_num));
+    const uint32_t replay_event = WaveTaskEvent(state.plan.restore_input_dispatch);
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+    if (push_credits != nullptr) {
+      RunWavePush(state, ring, queue, dispatch_end, push_credits, false);
+      if (replay_event != EVENT_INVALID_ID) RunWavePush(state, ring, queue, dispatch_end, push_credits, true);
+    } else
+#endif
+    {
+      RunWaveDispatch(state, ring, worker_plan, routes, WaveDispatchEvent(state), false);
+      if (replay_event != EVENT_INVALID_ID) RunWaveDispatch(state, ring, worker_plan, routes, replay_event, true);
+    }
+    PollDispatchFix(ring);
+    uint32_t released_expert = UINT32_MAX;
+    for (uint32_t entry = dispatch_end; entry < queue.end; entry += queue.stride) {
+      ring.Poll();
+      const auto id = GetTaskIndex(entry);
+      TaskDesc task;
+      LoadTaskDescriptor(id, task);
+      if (task.task_type == TaskType::TASK_TERMINATE) {
+        if (!IsQueuedTaskReady(id)) {
+          const uint64_t wait_start = wave_trace_.RecordsTasks() ? CycleTraceRecorder::Stamp() : 0;
+          do {
+            ring.Poll();
+          } while (!IsQueuedTaskReady(id));
+          if (wait_start != 0) wave_trace_.FinishTask(id, task.task_index, wait_start, PROFILE_DESC_WAIT_DEPENDENCY);
+        }
+      } else {
+        if (task.task_type == TaskType::TASK_MX_WRITE_WEIGHT_GRAD) return entry;
+        CheckWaveTransfer(task, TaskType::TASK_SHMEM_PUT_MEM_SIGNAL);
+        const auto route = MulticoreMoE::ResolveTransferRoute(task, input_list[TILING_IDX]);
+        const auto slice = MulticoreMoE::ResolveTransfer<true>(task, input_list, route, wave_buffer_count_);
+        // Only the ordinary replay source aliases the remote Combine destination.
+        if (push_credits == nullptr && replay_event != EVENT_INVALID_ID &&
+            slice.count > 0 && !UsesIndexedDispatch(Launch())) {
+          const auto expert = task.inputs[0].base_ptr_offset % state.experts;
+          if (expert != released_expert) {
+            while (!IsEventReady(replay_event + expert)) ring.Poll();
+            released_expert = expert;
+          }
+        }
+        RunWaveTransfer(state, ring, id, task, slice, columns);
+      }
+    }
+    return queue.end;
+  }
+
+  __aicore__ inline __gm__ int32_t *PushRowCredits(const WaveState &state) {
+    const auto launch = Launch();
+    if (!MulticoreMx::IsIndexedPush(launch->version)) return nullptr;
+    // Invocation generations precede the per-call receive counters in symmetric storage.
+    const uint64_t generations = launch->ep > 1 ? 2 * (launch->ep + 1) * DATA_CACHE_LINE_SIZE : 0;
+    const uint64_t offset = runtime_event_capacity * sizeof(int32_t) + generations;
+    if (offset + state.plan.tile_capacity * sizeof(int32_t) > launch->event_bytes) AscendC::Trap();
+    return reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX] + offset);
+  }
+
+  __aicore__ inline TaskId RestoreDxBeforeWaveDrain(WaveSharedQueue &shared, FixRing &ring,
+                                                       DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    for (uint32_t entry = shared.queue.begin; entry < shared.tail_end; entry += shared.queue.stride) {
+      const auto id = GetTaskIndex(entry);
+      if (getTaskType(runtimeConfigPtr, id) != TaskType::TASK_MX_RESTORE_DX) continue;
+      // Keep polling FIX while the ordinary Combine and SharedDx dependencies become ready.
+      while (!ring.Finished()) {
+        if (IsQueuedTaskReady(id)) {
+          ExecuteTask<true>(id, mode, recorder);
+          return id;
+        }
+        ring.Poll();
+        if (shared.depth > 1) {
+          const auto ready = ReadySharedEntry(shared);
+          if (ready != UINT32_MAX) RunEarlySharedTask(shared, ready, mode, recorder);
+        }
+      }
+      break;
+    }
+    return UINT32_MAX;
+  }
+
+  template <bool Backward>
+  __aicore__ inline void RunWaveVector(WaveState &state, const __gm__ uint32_t *dispatch_table,
+                                     const ReadyHandshakeMeta &handshake, DeviceDiagnosticMode mode,
+                                     CycleTraceRecorder &recorder) {
+    const bool math = (worker_id_ % 2) == 0;
+    const uint32_t columns = WaveColumns(math ? state.plan.first_gmm_task : state.plan.last_gmm_task,
+                                         state.plan.base_m);
+    FixRing ring(state, math ? WaveStage::FIRST_GMM : WaveStage::LAST_GMM, worker_id_ / 2, wave_trace_.Recorder(), columns,
+                 wave_trace_.Sparse());
+    const auto push_credits = PushRowCredits(state);
+    const uint32_t worker = core_num + worker_id_;
+    if (!math) {
+      const auto first = RunWaveCommunication(state, ring, columns, dispatch_table, push_credits);
+      ring.Drain();
+      if (pull_protocol_) CompleteDeviceReads(handshake);
+      const auto queue = getWorkerQueue(runtimeConfigPtr, worker);
+      for (uint32_t entry = first; entry < queue.end; entry += queue.stride)
+        ExecuteTask<true>(GetTaskIndex(entry), mode, recorder);
+      return;
+    }
+    auto shared = LoadWaveSharedQueue(worker);
+    RunWaveMath(state, ring, shared, worker_id_ == 0 ? push_credits : nullptr, mode, recorder);
+    auto &tail = shared.queue;
+    // The first shared quantization uses local data and can run before the ring closes.
+    if (shared.tail_end == tail.end && tail.begin < tail.end) {
+      const auto id = GetTaskIndex(tail.begin);
+      if (!Backward || getTaskType(runtimeConfigPtr, id) != TaskType::TASK_MX_RESTORE_DX) {
+        ExecuteTask<true>(id, mode, recorder);
+        tail.begin += tail.stride;
+      }
+    }
+    TaskId restored = UINT32_MAX;
+    if constexpr (Backward) restored = RestoreDxBeforeWaveDrain(shared, ring, mode, recorder);
+    ring.Drain();
+    if (pull_protocol_) CompleteDeviceReads(handshake);
+    FinishWaveSharedQueue(shared, mode, recorder, restored);
+  }
+
+  __aicore__ inline uint32_t WaveDispatchEvent(const WaveState &state) {
+    return WaveTaskDependency(wave_quantized_dy_ ? state.plan.quant_task : state.plan.restore_activation_task);
+  }
+
+  __aicore__ inline uint32_t WaveTaskDependency(uint32_t task_id) {
+    if (task_id == UINT32_MAX) return EVENT_INVALID_ID;
+    TaskDesc task;
+    LoadTaskDescriptor(task_id, task);
+    return task.dependent_event;
+  }
+#endif
+#if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
+  bool indices_prefetched_ = false;
+#endif
+  __aicore__ inline uint32_t WaveTaskEvent(uint32_t task_id) {
+    if (task_id == UINT32_MAX) return EVENT_INVALID_ID;
+    TaskDesc task;
+    LoadTaskDescriptor(task_id, task);
+    return task.trigger_event;
+  }
+
+  MulticoreMx::TokenWaveTrace wave_trace_;
+#ifdef __DAV_CUBE__
+  uint32_t wave_activation_event_ = EVENT_INVALID_ID;
+  uint32_t wave_input_event_ = EVENT_INVALID_ID;
+  uint32_t wave_dy_column_event_ = EVENT_INVALID_ID;
+#endif
+  uint32_t wave_buffer_count_ = 0;
+  bool wave_quantized_dy_ = false;
 };
 }  // namespace MulticoreRuntime
 
+template <bool Backward = false>
 __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR events,
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
-  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC || launch->version != 1 || launch->reserved != 0 ||
-      launch->buffer_count == 0 || launch->buffer_count > 64 ||
+  const bool wave = launch->wave_buffer != 0;
+  const uint32_t operands = MulticoreMx::MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
+  const uint32_t scale_tail = MulticoreMx::PackedPullScaleOperands(launch);
+  const uint32_t forward_tail = MulticoreMx::ForwardIndexedOperands(launch->version) + scale_tail;
+#ifdef HMC_MX_INDEXED_FORWARD
+  const bool indexed = !Backward && forward_tail != 0 &&
+                       operands >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail;
+#elif defined(HMC_MX_INDEXED_BACKWARD)
+  const uint32_t backward_tail = MulticoreMx::BackwardIndexedOperands(launch->version) + scale_tail;
+  const bool indexed = Backward && backward_tail != 0 &&
+      operands >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + backward_tail;
+#else
+  const bool indexed = false;
+#endif
+  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
+      (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
+      launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
+      (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+  if (launch->unpermute_event != 0 &&
+      (Backward || launch->unpermute_top_k == 0 || launch->unpermute_top_k > 512 ||
+       launch->hidden <= 0 || launch->local_tokens <= 0 || launch->unpermute_ub_bytes == 0 ||
+       operands < MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 2 +
+                                  (indexed ? forward_tail : 0))) AscendC::Trap();
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
   const uint64_t offset = words[0];
   if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();
   auto pointers = words + offset / sizeof(uint64_t);
-  GM_ADDR inputs[68] = {};
+  GM_ADDR inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX + 1] = {};
   for (uint32_t i = 0; i < launch->buffer_count; ++i) {
     if (!MulticoreMx::IsMxByteVectorShapeValid(words[1 + 2 * i], words[2 + 2 * i], launch->buffer_bytes[i]))
       AscendC::Trap();
     inputs[i] = reinterpret_cast<GM_ADDR>(pointers[i]);
   }
-  inputs[64] = runtime;
-  inputs[65] = events;
-  inputs[66] = diagnostic;
-  inputs[67] = launch_metadata;
+  inputs[MulticoreMx::MX_BUFFER_LIMIT] = runtime;
+  inputs[MulticoreRuntime::MxTaskWorker::EVENT_IDX] = events;
+  inputs[MulticoreRuntime::MxTaskWorker::DIAGNOSTIC_IDX] = diagnostic;
+  inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX] = launch_metadata;
   MulticoreRuntime::MxTaskWorker worker;
   worker.Init(AscendC::GetBlockIdx(), runtime, inputs);
-  worker.Process();
+  if (wave) {
+    using namespace MulticoreMx;
+    const uint32_t slot = launch->wave_buffer;
+    if (launch->buffer_bytes[slot] < sizeof(TokenWavePlan)) AscendC::Trap();
+    auto bytes = reinterpret_cast<__gm__ uint32_t *>(inputs[slot]);
+    TokenWavePlan plan{};
+    auto words_out = reinterpret_cast<uint32_t *>(&plan);
+    for (uint32_t i = 0; i < sizeof(TokenWavePlan) / sizeof(uint32_t); ++i) words_out[i] = bytes[i];
+    const uint32_t experts = launch->experts / launch->ep;
+    const uint64_t dispatch_words = WaveDispatchQueueWords(experts, launch->cube_count);
+    if (!IsTokenWavePlanValid(plan) || launch->cube_count <= 0 || launch->cube_count > UINT32_MAX ||
+        launch->hidden <= 0 || plan.dispatch_split == 0 || (plan.dispatch_routes != 0 && plan.dispatch_fragments == 0) ||
+        plan.dispatch_size_slot >= launch->buffer_count ||
+        launch->buffer_bytes[plan.dispatch_size_slot] < static_cast<uint64_t>(launch->experts) * sizeof(int32_t) ||
+        launch->buffer_bytes[slot] != sizeof(TokenWavePlan) + dispatch_words * sizeof(uint32_t) +
+                                      static_cast<uint64_t>(plan.dispatch_routes) * sizeof(WaveDispatchRoute) ||
+        launch->buffer_bytes[slot + 1] != sizeof(uint32_t) *
+            WaveStorage(plan.tile_capacity, experts, launch->cube_count, launch->ep).words) AscendC::Trap();
+    worker.ProcessTokenWave<Backward>(plan, inputs[slot + 1], bytes + sizeof(TokenWavePlan) / sizeof(uint32_t));
+  } else {
+    worker.Process();
+  }
 }

@@ -42,16 +42,27 @@ _OPS_NN_PATHS = (
     "norm/rms_norm_grad/op_kernel",
     "index/linear_index/op_host/op_api",
 )
-_OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel",)
+_PERMUTE_GRAD = "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
+_TOKEN_PERMUTE = "moe/moe_init_routing_v2/op_kernel/arch35"
+_TOKEN_UNPERMUTE = "moe/moe_init_routing_v2_grad/op_kernel/arch35"
+_OPS_TRANSFORMER_PATHS = ("gmm/grouped_matmul/op_kernel", _PERMUTE_GRAD)
 _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
+_MX_QUANT_TAIL_AXIS = "dynamic_mx_quant"
+_MX_ANTI_QUANT = "anti_mx_quant"
 _MX_SWIGLU = "swiglu_group_quant_with_dual_axis"
 _MX_SWIGLU_GRAD = "swiglu_backward_group_quant_with_dual_axis"
+_MX_DENSE_SWIGLU_GRAD = "swiglu_backward_mx_quant_with_dual_axis"
+_MX_BMM = "matmul/quant_batch_matmul_v3/op_kernel/arch35"
 _MX_OPS_NN_PATHS = (
     _KERNEL_INCLUDES,
     f"quant/{_MX_QUANT}/op_kernel/arch35",
+    f"quant/{_MX_QUANT_TAIL_AXIS}/op_kernel/arch35",
+    f"quant/{_MX_ANTI_QUANT}/op_kernel/arch35",
+    f"quant/{_MX_DENSE_SWIGLU_GRAD}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU}/op_kernel/arch35",
     f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35",
+    _MX_BMM,
 )
 _OPS_TRANSFORMER_MHC_PATHS = (
     "common/include",
@@ -75,9 +86,10 @@ _HYPER_OPERATORS = (
 def _parse_args() -> argparse.Namespace:
     """Parse the isolated source assembly contract."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ops-nn-source", required=True)
+    parser.add_argument("--ops-nn-source")
     parser.add_argument("--ops-transformer-source", required=True)
-    parser.add_argument("--architecture", choices=("arch22", "arch35"), required=True)
+    parser.add_argument("--architecture", choices=("arch22", "arch35"))
+    parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
     parser.add_argument("--work-dir", required=True)
     return parser.parse_args()
@@ -86,6 +98,18 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     """Verify, export, adapt, and compose the selected kernel sources."""
     args = _parse_args()
+    if args.route_sort_headers:
+        revisions = dependency_revisions(load_dependency_locks(_LOCK_PATH)["ops_transformer"])
+        source = Path(args.ops_transformer_source).resolve()
+        target = Path(args.work_dir)
+        for name in ("token_permute", "mhc"):
+            verify_git_dependency(revisions[name], source, dependency_name=f"ops_transformer.{name}")
+        _export_git_tree(source, target, revisions["token_permute"]["commit"], (_TOKEN_PERMUTE,))
+        _export_git_tree(source, target / "shared", revisions["mhc"]["commit"], ("common/include",))
+        shutil.move(target / _TOKEN_PERMUTE, target / "moe_init_routing_v2")
+        return 0
+    if not args.architecture or not args.ops_nn_source:
+        raise ValueError("operator assembly requires --architecture and --ops-nn-source")
     if (args.architecture == "arch35") != bool(args.ops_tensor_source):
         raise ValueError("--ops-tensor-source is required for arch35 and only used on that architecture")
     lock = load_dependency_locks(_LOCK_PATH)
@@ -158,6 +182,11 @@ def main() -> int:
             (kernel / name).mkdir()
             shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
     if ops_tensor_source is not None:
+        token_permute = transformer_revisions["token_permute"]
+        verify_git_dependency(token_permute, ops_transformer_source, dependency_name="ops_transformer.token_permute")
+        unpermute_copy = work_dir / "adapter-inputs" / "token-unpermute"
+        _export_git_tree(ops_transformer_source, unpermute_copy, token_permute["commit"], (_TOKEN_UNPERMUTE,))
+        shutil.copytree(unpermute_copy / _TOKEN_UNPERMUTE, source_root / "arch35" / "moe_init_routing_v2_grad")
         tensor_copy = work_dir / "adapter-inputs" / "ops-tensor"
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
@@ -168,6 +197,7 @@ def main() -> int:
         _apply_locked_adapters(mxfp8_copy, nn_mxfp8, architecture="arch35")
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
+            "token_unpermute": token_permute,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
@@ -186,10 +216,16 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
     shutil.copytree(ops_tensor / "include" / "blaze", target / "include" / "blaze")
     shutil.copytree(ops_nn / "activation/swi_glu_grad/op_kernel/arch35", target / "swi_glu_grad/arch35")
     shutil.copytree(ops_nn / _KERNEL_INCLUDES, target / "swi_glu_grad" / "inc")
-    shutil.copytree(mxfp8 / "quant" / _MX_QUANT / "op_kernel/arch35", target / _MX_QUANT / "arch35")
-    shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / _MX_QUANT / "inc")
+    for operator in (_MX_QUANT, _MX_QUANT_TAIL_AXIS, _MX_ANTI_QUANT, _MX_DENSE_SWIGLU_GRAD):
+        shutil.copytree(mxfp8 / "quant" / operator / "op_kernel/arch35", target / operator / "arch35")
+        shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / operator / "inc")
     for operator in (_MX_SWIGLU, _MX_SWIGLU_GRAD):
         shutil.copytree(mxfp8 / "activation" / operator / "op_kernel/arch35", target / operator / "arch35")
+    bmm = target / "quant_batch_matmul_v3"
+    bmm.mkdir()
+    for name in ("qbmm_mx_without_batch_tensor_api_blaze.h", "qbmm_mx_l0c_pingpong.h",
+                 "quant_batch_matmul_v3_tiling_data.h"):
+        shutil.copy2(mxfp8 / _MX_BMM / name, bmm / name)
     # GroupQuant uses ../../inc from its arch35 headers.
     shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / "inc")
     files = {str(path.relative_to(target)): _sha256(path)
@@ -306,14 +342,14 @@ def _compose_hyper_multicore_ops(
     """Compose HP operator code with selected adapted upstream kernel sources."""
     shutil.copytree(_MULTICORE_OPS / "runtime", source_root / "runtime")
     shutil.copytree(_MULTICORE_OPS / "common", source_root / "common")
+    shutil.copy2(transformer_copy / _PERMUTE_GRAD,
+                 source_root / "common" / "mega_moe" / "adapters" / "arch35" / "moe_token_permute_grad.h")
     shmem_root = source_root / "shmem"
     shmem_root.mkdir(parents=True)
     (shmem_root / "cann").mkdir()
     shutil.copy2(_SHMEM_CCSRC / "cann" / "device.h", shmem_root / "cann" / "device.h")
     shutil.copy2(_SHMEM_CCSRC / "cann" / "signal.h", shmem_root / "cann" / "signal.h")
-    (shmem_root / "data_plane").mkdir()
-    shutil.copy2(_SHMEM_CCSRC / "data_plane" / "rma.h", shmem_root / "data_plane" / "rma.h")
-    shutil.copy2(_SHMEM_CCSRC / "data_plane" / "sync.h", shmem_root / "data_plane" / "sync.h")
+    shutil.copytree(_SHMEM_CCSRC / "data_plane", shmem_root / "data_plane")
     shutil.copytree(
         transformer_mhc_copy / "common" / "include",
         source_root / "ops_transformer_common",
@@ -415,6 +451,8 @@ def _require_assembled_files(source_root: Path) -> None:
         source_root / "hyper_mega_moe_mxfp8_grad" / "op_host" / "hyper_mega_moe_mxfp8_grad_def.cpp",
         source_root / "shmem" / "data_plane" / "rma.h",
         source_root / "shmem" / "data_plane" / "sync.h",
+        source_root / "shmem" / "data_plane" / "dual_qp_rma.h",
+        source_root / "shmem" / "data_plane" / "dual_qp_split.h",
         source_root / "hyper_mega_mhc" / "op_host" / "hyper_mega_mhc_def.cpp",
         source_root / "hyper_mega_mhc" / "op_kernel" / "hyper_mega_mhc.cpp",
         source_root / "hyper_mega_mhc" / "op_kernel" / "worker_kernel.cpp",

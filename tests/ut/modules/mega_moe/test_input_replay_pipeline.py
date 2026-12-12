@@ -1,0 +1,530 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Input replay coverage, dW1 join, FIFO liveness, and launch ABI contracts."""
+from collections import Counter
+from dataclasses import replace
+from itertools import product
+
+import pytest
+import torch
+
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay, _ranges
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
+from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
+from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocations
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
+
+
+def _dependencies(cfg, task):
+    event = task.dependent_event
+    if event == EVENT_INVALID_ID:
+        return ()
+    if event & EVENT_PAIR_FLAG:
+        pair = cfg.all_events[event & ~EVENT_PAIR_FLAG]
+        return pair.first_event, pair.second_event
+    return (event,)
+
+
+def _dependencies_ready(cfg, task, counts):
+    events = list(_dependencies(cfg, task))
+    if task.task_type == TaskType.TASK_MX_WRITE_WEIGHT_GRAD:
+        events.extend(range(task.extra_value_0 + 1, task.extra_value_0 + task.extra_value_1))
+    return all(event == EVENT_INVALID_ID or counts[event] >= cfg.all_event_num_triggers[event] for event in events)
+
+
+def _drain(cfg):
+    """Conservative FIFO/ready-window simulation; no device execution implied."""
+    queues = []
+    for worker, queue in enumerate(cfg.worker_queues):
+        ids = cfg.cube_task_indices if worker < cfg.num_workers // 2 else cfg.vector_task_indices
+        split, fifo_begin = worker_queue_bounds(cfg, worker)
+        primary = list(ids[queue.begin:split:queue.stride])
+        candidates = list(ids[split:fifo_begin])
+        fifo = list(ids[fifo_begin:queue.end])
+        candidate_depth = cfg.worker_candidate_depths[worker] if cfg.worker_candidate_depths else 1
+        queues.append(((primary, max(1, queue.ready_depth)), (candidates, candidate_depth), (fifo, 1)))
+    counts = Counter()
+    left = sum(len(pending) for queue in queues for pending, _ in queue)
+    while left:
+        progress = False
+        for queue in queues:
+            for pending, window in queue:
+                while pending and pending[0] is None:
+                    pending.pop(0)
+                selected = None
+                for tid in pending[:window]:
+                    if tid is None:
+                        continue
+                    if _dependencies_ready(cfg, cfg.all_tasks[tid], counts):
+                        selected = tid
+                        break
+                if selected is None:
+                    continue
+                pending[pending.index(selected)] = None
+                event = cfg.all_tasks[selected].trigger_event
+                if event != EVENT_INVALID_ID:
+                    counts[event] += 1
+                left -= 1
+                progress = True
+                break
+        assert progress, f'{left} tasks cannot become ready'
+
+
+@pytest.mark.parametrize('mode,dtype', [('pull', 'bf16'), ('pull', 'mxfp8'), ('push', 'mxfp8')])
+@pytest.mark.parametrize('cores,activation', [(4, False), (4, True), (32, True)])
+def test_ep64_first_expert_replay_preserves_work_and_transport(mode, dtype, cores, activation):
+    """Expose dW1 input earlier without changing math, events or QP ownership."""
+    spec = MegaMoeSpec(128, 512, 128, 256, 8, None, 8192, 64, None, 63, cores,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True,
+        forward_dispatch_dtype=dtype, backward_dispatch_dtype=dtype,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=activation))
+    before = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    selected = replace(spec, input_replay_quant='first_expert')
+    after = fuse_input_replay(build_mxfp8_runtime(selected, forward=False), selected)
+    old, cfg = before.config, after.config
+    assert bytes(cfg.all_tasks) == bytes(old.all_tasks)
+    assert bytes(cfg.all_events) == bytes(old.all_events)
+    assert bytes(cfg.all_event_num_triggers) == bytes(old.all_event_num_triggers)
+    assert after.quant_descriptors == before.quant_descriptors
+    ranges = _ranges(after.graph)
+    transport = set().union(*(ranges[name] for name in ('dispatch', 'restore_input_dispatch', 'combine')))
+    first_quant = {tid for tid in ranges['restore_input_quant'] if cfg.all_tasks[tid].task_index < 2 * cores}
+    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
+        a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
+        b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
+        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
+        assert Counter(left) == Counter(right)
+        assert [tid for tid in left if tid in transport] == [tid for tid in right if tid in transport]
+        if worker < cores or (worker - cores) % 2:
+            assert left == right
+            continue
+        split, fifo = worker_queue_bounds(cfg, worker)
+        primary, candidates = right[:split-b.begin], right[split-b.begin:fifo-b.begin]
+        assert len(first_quant.intersection(primary)) == 2
+        assert first_quant.isdisjoint(candidates)
+        gradients = [i for i, tid in enumerate(primary) if tid in ranges['swiglu_grad_quant']
+                     and cfg.all_tasks[tid].task_index < 2 * cores]
+        quants = [i for i, tid in enumerate(primary) if tid in first_quant]
+        assert min(quants) == max(gradients) + 1
+        assert b.ready_depth == len(primary)
+    if mode == 'pull':
+        # The single-rank simulator does not model remote Push arrival credits.
+        _drain(cfg)
+
+
+@pytest.mark.parametrize('ep,blocked', [(8, False), (32, False), (8, True)])
+def test_bf16_push_replay_preserves_dispatch_priority(ep, blocked):
+    cores = 32
+    spec = MegaMoeSpec(4096, 3584, 1792, ep * 8, 8, None, 32768, ep, None, 0, cores,
+        precision='mxfp8', architecture=3510, dispatch_mode='push', ready_depth=8, prioritize_routed=True,
+        transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True, fuse_token_permute=True,
+        forward_dispatch_dtype='mxfp8', input_replay_quant='first_expert',
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    backward = build_mxfp8_runtime(spec, forward=False)
+    blocked_worker = None
+    if blocked:
+        dispatch = _ranges(backward.graph)['dispatch']
+        for worker, queue in enumerate(backward.config.worker_queues):
+            if worker >= cores and (worker - cores) % 2:
+                ids = backward.config.vector_task_indices[queue.begin:queue.end:queue.stride]
+                first = next((tid for tid in ids if tid in dispatch), None)
+                if first is not None:
+                    backward.config.all_tasks[first].dependent_event = backward.config.ready_event
+                    blocked_worker = worker
+                    break
+        assert blocked_worker is not None
+
+    before = fuse_input_replay(backward, replace(spec, input_replay_quant='deferred')).config
+    merged = fuse_input_replay(backward, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    assert bytes(cfg.all_tasks) == bytes(before.all_tasks)
+    assert bytes(cfg.all_events) == bytes(before.all_events)
+    assert bytes(cfg.all_event_num_triggers) == bytes(before.all_event_num_triggers)
+    replay = ranges['restore_input_quant']
+    for worker in range(cores + 1, cfg.num_workers, 2):
+        queue, old = cfg.worker_queues[worker], before.worker_queues[worker]
+        split, fifo = worker_queue_bounds(cfg, worker)
+        primary = list(cfg.vector_task_indices[queue.begin:split])
+        assert primary == list(before.vector_task_indices[old.begin:old.end:old.stride])
+        assert queue.ready_depth == 0
+        candidates = list(cfg.vector_task_indices[split:fifo])
+        if worker == blocked_worker:
+            assert not candidates
+        else:
+            assert len(candidates) == 2 * (spec.local_experts - 1)
+            assert all(tid in replay and cfg.all_tasks[tid].task_index >= 2 * cores for tid in candidates)
+            for tid in primary:
+                if tid in ranges['dispatch'] or tid in ranges['restore_input_dispatch']:
+                    assert cfg.all_tasks[tid].dependent_event == 0
+            assert cfg.all_event_num_triggers[0] == 0
+
+
+@pytest.mark.parametrize('mode', ['pull', 'push'])
+def test_mxfp8_dy_dispatch_keeps_replay_and_da_independent(mode):
+    spec = MegaMoeSpec(256, 512, 128, 32, 2, None, 1024, 8, None, 7, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, forward_dispatch_dtype='mxfp8',
+        backward_dispatch_dtype='mxfp8', recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    runtime = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg, ranges = runtime.config, _ranges(runtime.graph)
+    stages = {stage: cfg.all_tasks[ranges[stage].start] for stage in (
+        'da', 'quant_dy', 'dw2', 'restore_activation', 'restore_input_dispatch',
+    )}
+    da, quant_dy = stages['da'], stages['quant_dy']
+    assert _dependencies(cfg, da) == _dependencies(cfg, quant_dy)
+    assert (quant_dy.inputs[0].input_position, quant_dy.inputs[1].input_position) == (20, 21)
+    scale, = [effect for effect in runtime.graph.get_op('dispatch').tensor_effects if effect.operand.param_position == 21]
+    assert scale.operand.shape == [spec.receive_capacity, spec.hidden_size // 64, 2]
+    assert (scale.writes if mode == 'pull' else scale.remote_writes) == ('received_scale',)
+    assert set(_dependencies(cfg, stages['dw2'])) == {
+        quant_dy.trigger_event, stages['restore_activation'].trigger_event,
+    }
+    assert quant_dy.trigger_event not in _dependencies(cfg, stages['restore_input_dispatch'])
+    source_ready = runtime.source_quant_event
+    assert cfg.all_event_num_triggers[source_ready] == spec.num_cube_cores - int(mode == 'push')
+    assert all(task.trigger_event != source_ready for task in cfg.all_tasks[:cfg.task_num])
+    if mode == 'pull':
+        _drain(cfg)
+
+
+@pytest.mark.parametrize('depth,prioritize_routed', [(0, False), (8, False), (8, True)])
+@pytest.mark.parametrize('ep,rank,activation,weighted,shared', [
+    (ep, rank, activation, weighted, shared)
+    for ep, rank in ((1, 0), (2, 0), (8, 7), (64, 63))
+    for activation, weighted, shared in product((False, True), repeat=3)
+])
+def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activation, weighted, shared, depth,
+                                                              prioritize_routed):
+    spec = MegaMoeSpec(128, 512, 128, ep * 4, 2, None, ep * 256, ep, None, rank, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=depth,
+        prioritize_routed=prioritize_routed,
+        apply_probs_before_fc2=weighted, shared_intermediate_size=128 if shared else None,
+        shared_stage_endpoints=('down', 'dx') if shared else (None, None),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=activation))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True) if shared else None
+    baseline = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(baseline, spec)
+    cfg = merged.config
+    ranges, old_ranges = _ranges(merged.graph), _ranges(baseline.graph)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
+    assert serialize_runtime_config(cfg)
+    assert merged.buffer_count == baseline.buffer_count <= 64
+    assert cfg.event_capacity == baseline.config.event_capacity
+    _, shared_start = expert_event_layout(spec.num_experts, ep, 'mxfp8', spec.shared_intermediate_size)
+    for stage in ('dw2', 'da', 'swiglu_grad_quant') + (() if prioritize_routed else ('combine',)):
+        for tid, old in zip(ranges[stage], old_ranges[stage]):
+            assert bytes(cfg.all_tasks[tid]) == bytes(baseline.config.all_tasks[old])
+    for expert in range(spec.local_experts):
+        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
+        grad = cfg.all_tasks[ranges['swiglu_grad_quant'].start + expert * 2 * spec.num_cube_cores]
+        if prioritize_routed and activation:
+            da = cfg.all_tasks[ranges['da'].start + expert * spec.num_cube_cores]
+            dw2 = cfg.all_tasks[ranges['dw2'].start + expert * spec.num_cube_cores]
+            quant_dy, restored = (cfg.all_tasks[ranges[stage].start + expert * 2 * spec.num_cube_cores]
+                                  for stage in ('quant_dy', 'restore_activation'))
+            assert _dependencies(cfg, da) == (quant_dy.trigger_event,)
+            assert set(_dependencies(cfg, dw2)) == {quant_dy.trigger_event, restored.trigger_event}
+            assert _dependencies(cfg, grad) == ((da.trigger_event, restored.trigger_event)
+                                                if weighted else (da.trigger_event,))
+        assert dx.dependent_event == grad.trigger_event
+        assert cfg.all_event_num_triggers[dx.trigger_event] == (1 if prioritize_routed else 3) * spec.num_cube_cores
+        assert cfg.all_event_num_triggers[dx.dependent_event] == 2 * spec.num_cube_cores
+        for worker in range(2 * spec.num_cube_cores):
+            task = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + worker]
+            if prioritize_routed:
+                dw1 = cfg.all_tasks[ranges['dw1'].start + expert * spec.num_cube_cores]
+                assert _dependencies(cfg, dw1) == (grad.trigger_event, task.trigger_event)
+            else:
+                assert task.trigger_event == dx.trigger_event
+    # Combine waits only for dX and replay readers, never for the deferred dW1.
+    combine_pieces = len(ranges['combine']) // spec.num_experts
+    for tid in ranges['combine']:
+        task = cfg.all_tasks[tid]
+        expert = (task.task_index // combine_pieces) % spec.local_experts
+        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
+        assert task.outputs[0].input_position == 13
+        if prioritize_routed:
+            restore = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores]
+            assert _dependencies(cfg, task) == (dx.trigger_event, restore.dependent_event)
+        else:
+            assert task.dependent_event == dx.trigger_event
+    join_name = 'routed_cube_done' if prioritize_routed else 'routed_dx_done'
+    join_tasks = [cfg.all_tasks[tid] for tid in ranges[join_name]]
+    assert [task.dependent_event for task in join_tasks] == [
+        cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores].trigger_event
+        for expert in range(spec.local_experts)]
+    weights = set(ranges['dw1']).union(ranges['dw2'])
+    if prioritize_routed:
+        assert all(cfg.all_tasks[tid].trigger_event == join_tasks[0].trigger_event for tid in weights)
+        for lane, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
+            split = cfg.worker_queue_splits[lane]
+            assert weights.isdisjoint(cfg.cube_task_indices[queue.begin:split])
+            assert len(weights.intersection(cfg.cube_task_indices[split:queue.end])) == 2 * spec.local_experts
+        restore_quant = set(ranges['restore_input_quant'])
+        for worker in range(spec.num_cube_cores, len(cfg.worker_queues), 2):
+            queue = cfg.worker_queues[worker]
+            split = cfg.worker_queue_splits[worker]
+            assert restore_quant.isdisjoint(cfg.vector_task_indices[queue.begin:split])
+            assert len(restore_quant.intersection(cfg.vector_task_indices[split:queue.end])) == 2 * spec.local_experts
+    else:
+        assert all(cfg.all_tasks[tid].dependent_event == join_tasks[0].trigger_event for tid in weights)
+    transport_stages = ('dispatch', 'restore_input_dispatch', 'combine')
+    for worker in range(spec.num_cube_cores + 1, len(cfg.worker_queues), 2):
+        queue = cfg.worker_queues[worker]
+        if cfg.queue_layout >= SPLIT_QUEUE_LAYOUT:
+            assert cfg.worker_queue_splits[worker] == queue.end
+        order = [stage for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
+                 for stage, name in enumerate(transport_stages) if tid in ranges[name]]
+        assert order == sorted(order)
+    for tid in ranges['restore_input_dispatch']:
+        task = cfg.all_tasks[tid]
+        assert task.task_type == TaskType.TASK_SHMEM_GET_MEM
+        assert task.inputs[1].input_position == 13
+        assert task.outputs[0].input_position == 0
+        expert = (task.task_index // (len(ranges['restore_input_dispatch']) // spec.num_experts)) % spec.local_experts
+        dy_done = cfg.all_tasks[ranges['quant_dy'].start + expert * 2 * spec.num_cube_cores].trigger_event
+        assert task.dependent_event == dy_done
+        assert task.trigger_event > cfg.completion_event + ATOMIC_ADD_VALUE_LEN - 1
+        assert task.trigger_event + ATOMIC_ADD_VALUE_LEN <= (shared_start if shared else cfg.event_capacity)
+    for queue in cfg.worker_queues[spec.num_cube_cores:]:
+        ids = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
+        for expert in range(spec.local_experts):
+            gradients = [i for i, tid in enumerate(ids) if tid in ranges['swiglu_grad_quant']
+                         and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
+            restore = [i for i, tid in enumerate(ids) if tid in ranges['restore_input_quant']
+                       and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
+            if restore:
+                assert gradients and max(gradients) < min(restore)
+    _drain(cfg)
+
+
+@pytest.mark.parametrize("shared,fp32", product((False, True), repeat=2))
+@pytest.mark.parametrize("prioritize_routed", [False, True])
+def test_input_replay_and_epilogue_follow_shared_buffer_lifetime(shared, fp32, prioritize_routed):
+    """Preserve replay reads, Combine writes, and the local token-gradient read."""
+    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if shared else "none")
+    layer = MegaMoeExperts(
+        hidden_size=512, intermediate_size=128, num_experts=32, top_k=2, precision="mxfp8",
+        shared_intermediate_size=128 if shared else None, recompute_options=recompute,
+        tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"),
+    )
+    layer.close()
+    spec = MegaMoeSpec(128, 512, 128, 32, 2, None, 2048, 8, None, 7, 32,
+                       precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=8 if prioritize_routed else 1,
+                       prioritize_routed=prioritize_routed, apply_probs_before_fc2=True, shared_intermediate_size=128 if shared else None,
+                       shared_stage_endpoints=("down", "dx") if shared else (None, None),
+                       partial_weight_grad_dtype="float32" if fp32 else None,
+                       recompute=recompute, fuse_backward_epilogue=True, fuse_token_permute=True)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True) if shared else None
+    main_graph = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(main_graph, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
+    assert merged.buffer_count == main_graph.buffer_count
+    assert serialize_runtime_config(cfg)
+    combine = cfg.all_tasks[ranges["combine"].start]
+    replay = cfg.all_tasks[ranges["restore_input_dispatch"].start]
+    # The ordinary launch still reads the aliased source on the same graph.
+    assert replay.inputs[1].input_position == combine.outputs[0].input_position
+    assert all(cfg.all_tasks[tid].extra_value_0 == INDEXED_INPUT_REPLAY for tid in ranges["restore_input_dispatch"])
+    assert all(cfg.all_tasks[tid].extra_value_0 == 0 for tid in ranges["dispatch"])
+    for tid in ranges["backward_restore_dx"]:
+        task = cfg.all_tasks[tid]
+        assert task.inputs[0].input_position == combine.outputs[0].input_position
+        assert combine.trigger_event in _dependencies(cfg, task)
+    _drain(cfg)
+
+
+@pytest.mark.parametrize("tokens,top_k,expected_rows", [(4096, 8, 32768), (4096, 1, 8192), (49152, 1, 98304)])
+def test_indexed_source_capacity_is_independent_of_input_recomputation(tokens, top_k, expected_rows):
+    spec = MegaMoeSpec(tokens, 7168, 2560, 64, top_k, None, 262144, 8, None, 0, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull',
+        recompute=MegaMoeRecomputeOptions(permute=True), fuse_token_permute=True)
+    before = dict(_bound_workspace_allocations(
+        replace(spec, recompute=MegaMoeRecomputeOptions()), torch.bfloat16, 32768))
+    after = dict(_bound_workspace_allocations(spec, torch.bfloat16, 32768))
+    assert after == before
+    assert after["source_buffer"].shape == (expected_rows, 7168)
+
+
+@pytest.mark.parametrize('ep,split', [(2, 32), (8, 64), (64, 128)])
+def test_receive_reuse_with_multiple_transport_pieces_does_not_deadlock(ep, split):
+    spec = MegaMoeSpec(256, 512, 128, ep * 4, 2, None, ep * 512, ep, None, ep - 1, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        dispatch_split=split, apply_probs_before_fc2=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    original = build_mxfp8_runtime(spec, forward=False)
+    merged = fuse_input_replay(original, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    for worker, queue in enumerate(cfg.worker_queues[spec.num_cube_cores:]):
+        ids = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
+        main = [i for i, tid in enumerate(ids) if tid in ranges['dispatch']]
+        replay = [i for i, tid in enumerate(ids) if tid in ranges['restore_input_dispatch']]
+        if replay:
+            assert main and max(main) < min(replay)
+    _drain(cfg)
+
+
+@pytest.mark.parametrize('endpoint,vector_stages,cube_fifo_stages,producers', [
+    ('da', ('shared_quant_dy',), ('shared_dw2', 'shared_da'), ()),
+    ('dx', ('shared_quant_dy', 'shared_swiglu_grad_quant'), (),
+     ('shared_dw2', 'shared_da', 'shared_dw1', 'shared_dx')),
+])
+@pytest.mark.parametrize('replay_quant', ['deferred', 'first_expert'])
+def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, vector_stages, cube_fifo_stages,
+                                                                    producers, replay_quant):
+    spec = MegaMoeSpec(128, 512, 128, 2, 2, None, 512, 1, None, 0, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        shared_intermediate_size=128, shared_stage_endpoints=(None, endpoint), fuse_backward_epilogue=True,
+        partial_weight_grad_dtype='float32', fuse_token_permute=True,
+        input_replay_quant=replay_quant,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
+    original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(original, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    assert all(cfg.all_tasks[tid].extra_value_0 == INDEXED_INPUT_REPLAY for tid in ranges['restore_input_dispatch'])
+    worker = spec.num_cube_cores
+    split, fifo_begin = worker_queue_bounds(cfg, worker)
+    replay = cfg.vector_task_indices[split:fifo_begin]
+    shared = cfg.vector_task_indices[fifo_begin:cfg.worker_queues[worker].end]
+    first_expert = replay_quant == 'first_expert'
+    if first_expert and endpoint == 'dx':
+        shared_grad, *replay = replay
+        assert shared_grad in ranges['shared_swiglu_grad_quant']
+        assert cfg.worker_candidate_depths[worker] == 2
+        vector_stages = vector_stages[:-1]
+    else:
+        assert cfg.worker_candidate_depths[worker] == 1
+    assert len(replay) == 2 * (spec.local_experts - first_expert)
+    assert all(tid in ranges['restore_input_quant'] for tid in replay)
+    for tid, stage in zip(shared, vector_stages, strict=True):
+        assert tid in ranges[stage]
+    cube_split, cube_fifo_begin = worker_queue_bounds(cfg, 0)
+    weights = cfg.cube_task_indices[cube_split:cube_fifo_begin]
+    for producer in producers:
+        first, *weights = weights
+        assert first in ranges[producer]
+    assert len(weights) == 2 * spec.local_experts
+    assert all(tid in ranges['dw1'] or tid in ranges['dw2'] for tid in weights)
+    shared_cube = cfg.cube_task_indices[cube_fifo_begin:cfg.worker_queues[0].end]
+    for tid, stage in zip(shared_cube, cube_fifo_stages, strict=True):
+        assert tid in ranges[stage]
+    # Candidate order is the ready-task tie break. In particular shared dW1
+    # must not remain behind routed weights and prevent a ready shared dX.
+    if endpoint == 'dx':
+        candidates = cfg.cube_task_indices[cube_split:cube_fifo_begin]
+        assert all(tid in ranges[stage] for tid, stage in zip(candidates[:4], producers, strict=True))
+        restore = cfg.all_tasks[ranges['backward_restore_dx'].start]
+        assert cfg.all_tasks[candidates[3]].trigger_event in _dependencies(cfg, restore)
+    _drain(cfg)
+
+
+@pytest.mark.parametrize('experts', [129, 130])
+def test_weight_candidates_beyond_window_can_be_scheduled(experts):
+    spec = MegaMoeSpec(128, 512, 128, experts, 2, None, experts * 128, 1, None, 0, 4,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    merged = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg = merged.config
+    for worker, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
+        split = cfg.worker_queue_splits[worker]
+        assert queue.end - split == 2 * experts
+        assert cfg.worker_candidate_depths[worker] == MAX_READY_LOOKAHEAD
+        last = cfg.cube_task_indices[queue.end - 1]
+        assert last in _ranges(merged.graph)['dw1'] or last in _ranges(merged.graph)['dw2']
+    _drain(cfg)
+
+
+@pytest.mark.parametrize('ep,rank', [(8, i) for i in range(8)] + [(64, 0), (64, 63)])
+def test_target_eight_local_expert_queues_complete(ep, rank):
+    spec = MegaMoeSpec(4096, 7168, 2560, ep * 8, 8, None, ep * 32768, ep, None, rank, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        dispatch_split=4096, combine_split=4096, apply_probs_before_fc2=True,
+        transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True,
+        route_mode="bounded_device",
+        shared_intermediate_size=2560, shared_stage_endpoints=('down', 'dx'),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)
+    original = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    merged = fuse_input_replay(original, spec)
+    validate_mega_kernel_diagnostic_contract(merged.graph, merged.config, RUNTIME_INPUT_COUNT)
+    _drain(merged.config)
+
+
+@pytest.mark.parametrize('ep', [2, 8, 64])
+def test_replay_reader_and_combine_writer_own_the_same_disjoint_source_regions(ep):
+    generator = torch.Generator().manual_seed(61203)
+    counts = torch.randint(0, 19, (ep, ep * 8), generator=generator, dtype=torch.int32)
+    counts[:, ::5] = 0
+    intervals = [[] for _ in range(ep)]
+    for owner in range(ep):
+        spec = MegaMoeSpec(4096, 7168, 2560, ep * 8, 8, None, ep * 32768, ep, None, owner, 32,
+                          precision='mxfp8', architecture=3510, dispatch_mode='pull')
+        route = _compute_route_metadata(counts[owner], counts, None, spec, ep * 32768)
+        assert torch.equal(route.dispatch_src_off, route.combine_target_off)
+        assert torch.equal(route.dispatch_size, route.combine_size)
+        assert torch.equal(route.dispatch_target_off, route.combine_src_off)
+        for source in range(ep):
+            for local_expert in range(8):
+                index = source * 8 + local_expert
+                begin, size = int(route.dispatch_src_off[index]), int(route.dispatch_size[index])
+                if size:
+                    intervals[source].append((begin, begin + size, owner, local_expert))
+    for source, spans in enumerate(intervals):
+        cursor = 0
+        for begin, end, _, _ in sorted(spans):
+            assert begin == cursor, 'A source row has multiple readers/writers or a missing owner'
+            cursor = end
+        assert cursor == int(counts[source].sum())
+
+
+@pytest.mark.parametrize("ep", [2, 8, 64])
+def test_push_replay_uses_its_own_receive_storage_and_remote_credits(ep):
+    spec = MegaMoeSpec(384, 512, 128, ep * 4, 2, 1.0, 768, ep, None, ep - 1, 4,
+        precision="mxfp8", architecture=3510, dispatch_mode="push", ready_depth=8,
+        transport_engine="udma", udma_dual_qp=True, pair_peer_puts=True,
+        prioritize_routed=True, apply_probs_before_fc2=True, fuse_token_permute=True,
+        forward_dispatch_dtype="mxfp8", fuse_backward_epilogue=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    main = build_mxfp8_runtime(spec, forward=False)
+    merged = fuse_input_replay(main, spec)
+    cfg, ranges = merged.config, _ranges(merged.graph)
+    validate_mega_kernel_diagnostic_contract(merged.graph, cfg, RUNTIME_INPUT_COUNT)
+    replay = [cfg.all_tasks[tid] for tid in ranges["restore_input_dispatch"]]
+    assert all(task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL for task in replay)
+    assert all(task.outputs[0].input_position == main.buffer_count for task in replay)
+    assert all(task.inputs[1].input_position == main.buffer_count + 1 for task in replay)
+    assert all(task.dependent_event == 0 and task.extra_value_0 == INDEXED_INPUT_REPLAY for task in replay)
+    for event, count in Counter(task.trigger_event for task in replay).items():
+        assert count * ep == cfg.all_event_num_triggers[event]
+    assert all(cfg.all_tasks[tid].inputs[0].input_position == main.buffer_count
+               for tid in ranges["restore_input_quant"])
+    buffers = dict(_bound_workspace_allocations(spec, torch.bfloat16, spec.receive_capacity))
+    assert buffers["input_replay_buffer"].shape == buffers["expert_buffer"].shape
+    for queue in cfg.worker_queues[spec.num_cube_cores:]:
+        order = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
+        stages = [next((index for index, name in enumerate(("dispatch", "restore_input_dispatch", "combine"))
+                        if tid in ranges[name]), 3) for tid in order]
+        assert stages == sorted(stages)

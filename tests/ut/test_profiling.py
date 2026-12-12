@@ -26,7 +26,7 @@ from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, build_graph
 from hyper_multicore.diagnostics.common.runtime import PreparedDiagnosticRuntime
 from hyper_multicore.diagnostics.profiler.cycle_trace import (
     GRAPH_STAGE_DESC_BASE, MAX_PROFILE_BUFFER_BYTES, _PreparedProfileRuntime,
-    _calculate_profile_layout, _configure_trace_metadata, _resolve_cycle_frequency_mhz,
+    _calculate_profile_layout, _configure_trace_metadata, _resolve_cycle_frequency_mhz, _separate_task_spans,
 )
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, SplitSpec
@@ -69,6 +69,30 @@ def _graph():
 
 class TestDiagnosticMetadata(unittest.TestCase):
     """Distinguish Host identity from profiling-specific serialized IDs."""
+
+    def test_separate_spans_account_for_each_cycle_once(self):
+        """Split only the matching task on the same worker and invocation."""
+        def span(desc_id, start, end, *, worker=2001, invocation=0):
+            return {"ph": "X", "pid": 0, "tid": worker, "ts": start / 1000, "dur": (end - start) / 1000,
+                    "args": {"desc_id": desc_id, "task_id": 7, "invocation_id": invocation,
+                             "start_cycle": start, "end_cycle": end}}
+
+        prefetch_desc = 0x1000C
+        dispatch = span(GRAPH_STAGE_DESC_BASE, 10000, 50000)
+        prefetch = span(prefetch_desc, 12000, 23000)
+        wait = span(0x10000, 7000, 10000)
+        other_worker = span(GRAPH_STAGE_DESC_BASE, 10000, 50000, worker=2003)
+        other_call = span(GRAPH_STAGE_DESC_BASE, 10000, 50000, invocation=1)
+        raw_events = [wait, dispatch, other_worker, other_call, prefetch]
+        events = _separate_task_spans(raw_events, frozenset({prefetch_desc}), 1000)
+
+        prefixed = span(prefetch_desc, 10000, 23000)
+        prefixed["args"]["prefix_duration_us"] = 2.0
+        after = span(GRAPH_STAGE_DESC_BASE, 23000, 50000)
+        self.assertEqual(events, [wait, after, other_worker, other_call, prefixed])
+        self.assertEqual(prefixed["dur"] + after["dur"], dispatch["dur"])
+        self.assertEqual(prefetch["args"]["start_cycle"], 12000)
+        self.assertEqual(dispatch["args"]["end_cycle"], 50000)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -126,11 +150,12 @@ class TestDiagnosticMetadata(unittest.TestCase):
         metadata = build_graph_metadata(_graph(), config, DiagnosticSpec("Custom", "Shard", lambda *_: 7))
         original = bytes(config)
         variant = type(config).from_buffer_copy(original)
-        trace = _configure_trace_metadata(variant, metadata)
+        trace = _configure_trace_metadata(variant, metadata, {0x1000A: 'CustomEpilogue'})
         self.assertEqual(variant.all_tasks[0].profile_desc_id, GRAPH_STAGE_DESC_BASE)
         self.assertEqual(variant.all_tasks[2].profile_desc_id, GRAPH_STAGE_DESC_BASE + 1)
         self.assertEqual(variant.all_tasks[2].profile_owner_id, 7)
         self.assertEqual(trace.task_stage_names[2], "Second")
+        self.assertEqual(trace.stage_names[0x1000A], 'CustomEpilogue')
         self.assertEqual(bytes(config), original)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
@@ -324,3 +349,20 @@ class TestMegaKernelProfileLayout(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_task_capture_modes_serialize_without_mutating_the_business_runtime():
+    """Mode and buffer layout must agree while ordinary execution stays untouched."""
+    config = _runtime_config()
+    config.num_workers = 2
+    runtime = PreparedDiagnosticRuntime(ComputeGraph(), config, DiagnosticSpec("Custom"),
+                                        parameter_count=0, tensor_factory=bytes, rank=0, device_id=0)
+    original = bytes(config)
+    profiles = [_PreparedProfileRuntime(runtime, capture_mode=mode) for mode in ("task", "task_unfenced")]
+    modes = [struct.unpack_from("<I", profile.profile_runtime_config_tensor, RuntimeConfigC.diagnostic_mode.offset)[0]
+             for profile in profiles]
+    assert modes == [1, 4]
+    assert profiles[0].buffer_size == profiles[1].buffer_size
+    assert profiles[0].profile_runtime_config_tensor != profiles[1].profile_runtime_config_tensor
+    assert struct.unpack_from("<I", runtime.runtime_config_tensor, RuntimeConfigC.diagnostic_mode.offset)[0] == 0
+    assert bytes(config) == original

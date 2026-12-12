@@ -1,0 +1,54 @@
+--- a/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
++++ b/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
+@@ -392,6 +392,9 @@
+                 const uint32_t padRows = calcPadRowAlign - calcRow;
+                 PadZeroM(gradXAddr + calcRow * rowWidth, padRows * rowWidth);
+             }
++#ifdef HMC_MX_INDEXED_BACKWARD
++            PipeBarrier<PIPE_ALL>();
++#endif
+             LocalTensor<uint8_t> mxScale1 = mxScaleQueue1_.template AllocTensor<uint8_t>();
+             LocalTensor<uint8_t> mxScale2 = mxScaleQueue2_.template AllocTensor<uint8_t>();
+             LocalTensor<uint8_t> y1 = outQueue1_.template AllocTensor<uint8_t>();
+@@ -409,6 +412,9 @@
+             ComputeScaleCuBLAS(static_cast<uint16_t>(rowWidth), static_cast<uint16_t>(calcPadRowAlign), gradXAddr,
+                                scaleA1Addr, scaleB1Addr, scale1RecipAddr, scale2Addr, scale2RecipAddr, calcColAB,
+                                y1Addr);
++#ifdef HMC_MX_INDEXED_BACKWARD
++            PipeBarrier<PIPE_ALL>();
++#endif
+             for (int64_t blk = 0; blk < calcPadRowAlign / BLOCK_SIZE; ++blk) {
+                 const int64_t offset = blk * BLOCK_SIZE * rowWidth;
+                 ComputeY2ToFP8(static_cast<uint16_t>(rowWidth), static_cast<uint16_t>(BLOCK_SIZE), gradXAddr + offset,
+@@ -425,6 +431,9 @@
+             const int64_t scale2OffsetB = scale2OffsetA + dimN_ * DIGIT_TWO;
+             CopyOut(outOffsetA, outOffsetB, scale1Offset, scale2OffsetA, scale2OffsetB, calcRow, calcPadRowAlign,
+                     calcColAB, rowWidth);
++#ifdef HMC_MX_INDEXED_BACKWARD
++            PipeBarrier<PIPE_ALL>();
++#endif
+         }
+     }
+     if constexpr (hasWeight) {
+--- a/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
++++ b/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
+@@ -614,6 +614,9 @@
+                 DataCopyPad(yOriginGm_[absRowStart * dimN_ + colOffset], swigluLocal, originParams);
+                 SetFlag<HardEvent::MTE3_V>(originDone_);
+             }
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
++            PipeBarrier<PIPE_ALL>();
++#endif
+             // ---- ComputeAll (scale + quantize) — same as dynamic_mx_quant_with_dual_axis ----
+             LocalTensor<uint8_t> mxScale1 = mxScaleQueue1_.template AllocTensor<uint8_t>();
+             LocalTensor<uint8_t> y1 = outQueue1_.template AllocTensor<uint8_t>();
+@@ -659,6 +662,9 @@
+                 // Protect activation reuse without waiting for later quantized-output DMA.
+                 WaitFlag<HardEvent::MTE3_V>(originDone_);
+             }
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
++            PipeBarrier<PIPE_ALL>();
++#endif
+         }
+     }
+ }
