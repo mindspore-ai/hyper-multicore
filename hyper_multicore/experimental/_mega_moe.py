@@ -66,6 +66,13 @@ class MegaMoeSchedulerOptions:
             the main windows. With shared priority enabled, an eligible shared
             Cube task that feeds an eligible shared AIV0 task can run before
             routed weight gradients.
+        input_replay_quant: ``"deferred"`` retains restored-input quantization
+            in the candidate queue. ``"first_expert"`` inserts the first expert's
+            column quantization after its SwiGLU gradient tasks in each math
+            worker's primary queue, supplying dW1 while later experts progress.
+            For BF16 backward Push, deferred replay quantization can use idle
+            communication Vector slots after both Dispatch stages on that worker.
+            Requires whole-expert MXFP8 input replay, routed priority, and window 8.
     """
     policy: str | None = None
     queue_ready_lookahead: int | None = None
@@ -74,6 +81,7 @@ class MegaMoeSchedulerOptions:
     lowering: Literal["auto", "dense", "compact"] = "auto"
     prioritize_shared: Mapping[Literal["forward", "backward"], str] | None = None
     prioritize_routed: bool = True
+    input_replay_quant: Literal["deferred", "first_expert"] = "deferred"
 
 
 @dataclass(frozen=True)
@@ -112,7 +120,7 @@ class MegaMoeTuningOptions:
         fuse_token_permute: Opt in to MXFP8 indexed Dispatch for forward X,
             backward dY and backward X when input recomputation is enabled.
             Requires FC2 pre-weighting, Pull or indexed MXFP8 Push, and device routing
-            (``HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1``).
+            (``HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=1`` or ``device_route_token_bound``).
         fuse_token_unpermute: Opt in to MXFP8 forward output restoration inside
             the megakernel. Requires FC2 pre-weighting and Pull or indexed MXFP8 Push.
         forward_dispatch_dtype: Experimental forward X transport format. "mxfp8"
@@ -120,6 +128,9 @@ class MegaMoeTuningOptions:
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
             "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
+        device_route_token_bound: Common maximum input rows per EP rank for variable-length
+            device routing. Requires indexed MXFP8 Push. The bound times Top-K, aligned
+            to 128 rows, must cover the most heavily loaded destination.
         shared_single_axis: Schedule row and column MXFP8 quantization separately when
             their consumers run at different stages. Requires a fused shared expert.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
@@ -146,3 +157,4 @@ class MegaMoeTuningOptions:
     backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
     shared_single_axis: bool = False
     shared_compute_split: int | None = None
+    device_route_token_bound: int | None = None
