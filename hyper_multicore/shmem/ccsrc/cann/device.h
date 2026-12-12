@@ -31,8 +31,10 @@ ACLSHMEM_DEVICE bool uses_roce(int32_t peer) {
 }
 
 /** @brief Complete one transfer on the worker's exclusively owned peer QP0. */
+// Keep the QP post/quiet loop out of each inlined data, credit and handshake path.
 template <bool Get>
-ACLSHMEM_DEVICE void transfer_roce(GM_ADDR destination, GM_ADDR source, uint64_t bytes, int32_t peer) {
+__aicore__ static __attribute__((noinline)) void transfer_roce(GM_ADDR destination, GM_ADDR source, uint64_t bytes,
+                                                               int32_t peer) {
   const auto *state = aclshmemi_get_state();
   const auto base = reinterpret_cast<uint64_t>(state->heap_base);
   const auto dst = reinterpret_cast<uint64_t>(destination);
