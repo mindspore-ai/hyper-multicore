@@ -416,6 +416,10 @@ flowchart TB
 Host 侧同步使用 `host_barrier()`。处于 Ready 状态的 `mte_roce` Root 通过 `debug_state()["mte_peers"]`
 返回当前 rank 能直接访问的远端 Root rank 列表。堆重建后若丢失已有映射，各 rank 在恢复分配前一起报错。
 
+当 SHMEM 复用 HCCL 已初始化的 RDMA 网卡时，重建堆和最后一次 `release()` 只清理 SHMEM 自己的
+队列对、连接、白名单和监听端口。按本地 IP 清理全部连接由网卡的初始化方负责，以便 HCCL 在
+SHMEM 释放后仍能建立新连接。每个进程为每个共享网卡地址保留一个 Host 控制句柄，供后续 Root 复用。
+
 CANN和HP日志共用SHMEM原生sink，由它统一补充时间戳、级别、TID和PID，并负责级别过滤、stdout选择及文件
 轮转。原始CANN正文保持`[SHM_SHMEM file:line]`格式；HP正文使用
 `[HYPER_MULTICORE_SHMEM file:line] [rank N] [Operation|Stage] message`。其中`rank N`是当前CANN Root WORLD内的局部

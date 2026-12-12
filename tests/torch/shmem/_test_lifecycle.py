@@ -130,10 +130,11 @@ def test_binding_inactive_runtime_hint() -> None:
 
 
 def test_binding_reinit_with_different_heap_sizes() -> None:
-    """Start clean lifecycles while changing the CANN Heap request."""
+    """Rebuild the heap without breaking HCCL's first all-to-all on the same NIC."""
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")
+    dist.barrier()
     mebibyte = 1024 * 1024
     heap_sizes = (64 * mebibyte, 128 * mebibyte, 64 * mebibyte)
     allocation_sizes = (16 * mebibyte, 96 * mebibyte, 16 * mebibyte)
@@ -160,6 +161,11 @@ def test_binding_reinit_with_different_heap_sizes() -> None:
             stale_tensor = tensor
         shmem.release()
 
+    # HCCL can open new peer connections lazily after the last SHMEM release.
+    ranks = torch.arange(dist.get_world_size(), dtype=torch.int32, device=f"npu:{local_rank}")
+    received = torch.empty_like(ranks)
+    dist.all_to_all_single(received, ranks + dist.get_rank() * dist.get_world_size())
+    assert torch.equal(received, ranks * dist.get_world_size() + dist.get_rank())
     dist.destroy_process_group()
 
 
@@ -219,7 +225,7 @@ def test_binding_init_timeout_injection(capfd: pytest.CaptureFixture[str]) -> No
     )
     assert all(runtime_prefix.match(line) for line in runtime_failures), runtime_failures
     for line in runtime_failures:
-        assert " op=" not in line and " phase=" not in line and " error=" not in line and " msg=" not in line, line
+        assert not any(field in line for field in (" op=", " phase=", " error=", " msg=")), line
         assert re.search(r"ACLSHMEM_[A-Z_]+\(-?\d+\)", line), line
         assert "CANN_ERROR" not in line, line
         assert "cann_detail=" not in line and "[SHM_SHMEM " not in line, line
