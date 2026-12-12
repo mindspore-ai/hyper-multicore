@@ -20,7 +20,10 @@ from ...hot_replica.checkpoint import ActivationReservation
 
 from ...route import PreparedTopKRoute, restore_topk_output
 
-from .autograd import _CheckpointedMegaMoeFunction, execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
+from .autograd import (
+    _CheckpointedMegaMoeFunction, _execute_mega_moe_without_autograd, execute_mega_moe_with_permutation,
+    integrates_unpermute,
+)
 
 if TYPE_CHECKING:
     from .resources import BF16Resources
@@ -55,7 +58,7 @@ def forward(
             record.activation, topk_weights, binding,
         ).reshape_as(hidden_states)
     else:
-        integrated_unpermute = pull or before_fc2
+        integrated_unpermute = integrates_unpermute(resources.spec)
         output = execute_mega_moe_with_permutation(
             hidden_flat, topk_ids, *weights, route, plan, resources.workspace,
             topk_weights=topk_weights if integrated_unpermute else None,

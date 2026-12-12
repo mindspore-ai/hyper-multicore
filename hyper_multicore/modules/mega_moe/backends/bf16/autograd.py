@@ -105,18 +105,25 @@ def _workspace_tensor(tensor: Any | None, name: str) -> Any:
     return tensor
 
 
+def _uses_symmetric_source(spec: Any) -> bool:
+    """Pull exposes source rows to peers and RoCE requires registered local storage."""
+    return spec.dispatch_mode == "pull" or spec.transport_engine == "roce"
+
+
+def integrates_unpermute(spec: Any) -> bool:
+    """Keep the mapping in autograd when backward can write directly into its communication source."""
+    return spec.apply_probs_before_fc2 or _uses_symmetric_source(spec)
+
+
 def _dispatch_and_source(spec: Any, workspace: Any, rows: Any, capacity: int) -> tuple[Any, Any]:
     """Select transport storage while retaining a source-ready stream dependency."""
-    if spec.transport_engine == "roce":
-        source = _workspace_tensor(workspace.source_buffer, "source_buffer")[:rows.shape[0]]
-        if source.data_ptr() != rows.data_ptr():
-            source.copy_(rows)
-        return _workspace_tensor(workspace.expert_buffer, "expert_buffer"), source
-    if getattr(spec, "dispatch_mode", "push") == "push":
+    if not _uses_symmetric_source(spec):
         return _workspace_tensor(workspace.expert_buffer, "expert_buffer"), rows
     source = _workspace_tensor(workspace.source_buffer, "source_buffer")[:rows.shape[0]]
     if source.data_ptr() != rows.data_ptr():
         source.copy_(rows)
+    if spec.transport_engine == "roce":
+        return _workspace_tensor(workspace.expert_buffer, "expert_buffer"), source
     dispatch = torch.empty((capacity, spec.hidden_size), dtype=rows.dtype, device=rows.device)
     return dispatch, source
 
@@ -146,25 +153,22 @@ def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k:
 
 def _stage_backward_source(ctx: Any, grad_output: Any, permutation_inputs: tuple[Any, ...]) -> tuple[Any, Any]:
     """Stage backward tokens and probabilities before expert scratch allocation."""
-    if ctx.plan.spec.apply_probs_before_fc2:
+    spec = ctx.plan.spec
+    source = None
+    if _uses_symmetric_source(spec):
+        source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
+    if spec.apply_probs_before_fc2:
         mapping, probs = permutation_inputs
-        source = (ctx.workspace.source_buffer[:ctx.source_rows]
-                  if ctx.plan.spec.dispatch_mode == "pull" or ctx.plan.spec.transport_engine == "roce"
-                  else grad_output.new_empty(
-                      (ctx.source_rows, ctx.plan.spec.hidden_size)))
+        if source is None:
+            source = grad_output.new_empty((ctx.source_rows, spec.hidden_size))
         if ctx.source_rows:
             # Consume the saved exact permutation instead of sorting expert IDs again.
             multicore_ops.moe_token_permute_from_mapping_out(
                 grad_output.contiguous(), mapping, probs, source,
-                ctx.workspace.probabilities(ctx.plan.spec).slice(ctx.source_rows))
+                ctx.workspace.probabilities(spec).slice(ctx.source_rows))
         return source, None
-    if getattr(ctx.plan.spec, "dispatch_mode", "push") == "push":
-        if ctx.plan.spec.transport_engine == "roce":
-            source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
-            source.copy_(grad_output)
-            return source, None
+    if source is None:
         return grad_output, None
-    source = _workspace_tensor(ctx.workspace.source_buffer, "source_buffer")[:ctx.source_rows]
     if not ctx.has_unpermute:
         source.copy_(grad_output)
         return source, None
@@ -628,11 +632,9 @@ def _native_source(tensor: torch.Tensor) -> torch.Tensor:
 # Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
 def _validate_forward_probabilities(spec, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
-    if topk_weights is not None and (
-        permutation is None or (spec.dispatch_mode != "pull" and not spec.apply_probs_before_fc2)
-    ):
-        raise ValueError("Integrated output unpermutation requires pull dispatch or pre-FC2 weighting, "
-                         "and an input permutation.")
+    if topk_weights is not None and (permutation is None or not integrates_unpermute(spec)):
+        raise ValueError("Integrated output unpermutation requires a permutation and either a symmetric "
+                         "source or pre-FC2 weighting.")
     if spec.apply_probs_before_fc2 and topk_weights is None:
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 

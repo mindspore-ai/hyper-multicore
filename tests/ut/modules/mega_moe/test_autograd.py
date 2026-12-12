@@ -143,6 +143,43 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(tuple(gradient.shape), (0, 2))
         self.assertEqual(function_module._native_source(empty).data_ptr(), buffer.data_ptr())
 
+    def test_roce_push_unpermutes_backward_into_registered_source(self) -> None:
+        """Use the current lease's source prefix and preserve the probability gradient contract."""
+        buffer = torch.full((10, 4), float("nan"))
+        spec = SimpleNamespace(apply_probs_before_fc2=False, dispatch_mode="push", transport_engine="roce")
+        context = SimpleNamespace(plan=SimpleNamespace(spec=spec), workspace=SimpleNamespace(source_buffer=buffer),
+                                  has_unpermute=True, source_rows=6, needs_input_grad=(False,) * 7 + (True,),
+                                  topk_dtype=torch.bfloat16)
+        mapping = torch.arange(6, dtype=torch.int32)
+        expert = torch.randn(6, 4)
+        probs = torch.rand(3, 2)
+        grad = torch.randn(3, 4)
+
+        def write_gradients(
+            tokens: torch.Tensor, incoming: torch.Tensor, indices: torch.Tensor,
+            weights: torch.Tensor, rows_out: torch.Tensor, probs_out: torch.Tensor,
+        ) -> None:
+            """Check the saved inputs and emulate the native out parameters."""
+            self.assertIs(tokens, expert)
+            self.assertIs(incoming, grad)
+            self.assertIs(indices, mapping)
+            self.assertIs(weights, probs)
+            self.assertEqual(rows_out.data_ptr(), buffer.data_ptr())
+            rows_out.fill_(2)
+            probs_out.fill_(3)
+
+        function_module._validate_forward_probabilities(spec, mapping, probs)
+        with patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out", write_gradients):
+            source, dp = function_module._stage_backward_source(context, grad, (mapping, expert, probs))
+        self.assertEqual(source.data_ptr(), buffer.data_ptr())
+        torch.testing.assert_close(source, torch.full_like(expert, 2))
+        torch.testing.assert_close(dp, torch.full_like(probs, 3, dtype=context.topk_dtype))
+        self.assertTrue(buffer[6:].isnan().all())
+        spec.transport_engine = "mte"
+        with self.assertRaisesRegex(ValueError, "Integrated output"):
+            function_module._validate_forward_probabilities(spec, mapping, probs)
+        self.assertIs(function_module._stage_backward_source(context, expert, ())[0], expert)
+
     def test_empty_native_source_preserves_symmetric_storage(self) -> None:
         """Empty pull ranks must retain the symmetric base used to address remote ranks."""
         storage = torch.arange(32).reshape(8, 4)

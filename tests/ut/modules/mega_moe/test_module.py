@@ -766,7 +766,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         tokens_per_expert = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
-                                                         apply_probs_before_fc2=False),
+                                                         apply_probs_before_fc2=False, transport_engine="mte"),
                                     plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
                                     plan_for_tokens=Mock())
         route = SimpleNamespace(execution_resources=None, weight_binding=None, checkpoint_record=None,

@@ -51,6 +51,10 @@ AIV 执行传输及激活任务，AIC 执行 grouped matmul。不同专家或数
 | w1_grad | dW1 = Xᵀ · dU | 保存或恢复的 X 与 dU |
 | combine | 返回 dX，恢复输入梯度的 token 顺序 | gate_grad 的输出 |
 
+Pull 和混合组的 Push 使用对称源缓冲区。默认的 FC2 后加权路径在反向拿到工作区后，
+使用前向保存的映射、专家输出和概率，将展开的 dY 直接写入当前源缓冲区，同时计算概率梯度。
+混合组的 Push 前向仍可融合输入排列和专家计数。
+
 act_grad 与 w2_grad 有共同的 dY 来源，但不存在彼此的数学依赖。
 gate_grad 与 w1_grad 都消费 dU；w1_grad 并不以 gate_grad 的计算结果作为输入。
 combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件（下文简称依赖事件）和核放置。
