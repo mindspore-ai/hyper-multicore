@@ -206,8 +206,8 @@
           },
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_mte_reachability.patch",
-            "sha256": "b5f504384b49aec9f7f93232893b460bc5cafbd0ec5b232edf268aff107d331e",
-            "purpose": "expose local MTE reachability from the Root peer topology"
+            "sha256": "10731b59a9b77dae22062e898746084d926cc1fa778364c51be3c7b6771ae5f6",
+            "purpose": "skip RoCE setup within one identified 910C SuperPod and expose the imported MTE peer map"
           },
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_log_api.patch",

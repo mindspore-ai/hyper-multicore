@@ -416,6 +416,10 @@ flowchart TB
 Host 侧同步使用 `host_barrier()`。处于 Ready 状态的 `mte_roce` Root 通过 `debug_state()["mte_peers"]`
 返回当前 rank 能直接访问的远端 Root rank 列表。堆重建后若丢失已有映射，各 rank 在恢复分配前一起报错。
 
+在 910C 上，如果 SDK 确认整个 Root 的超节点 ID 相同且有效，初始化和堆重建都会跳过 RoCE 建链。
+混合超节点、ID 缺失或其他芯片保留双引擎初始化。两条路径均在导入内存后检查实际的 MTE 映射。
+此优化不改变 Root 的 `mte_roce` 配置和上述接口限制。
+
 当 SHMEM 复用 HCCL 已初始化的 RDMA 网卡时，重建堆和最后一次 `release()` 只清理 SHMEM 自己的
 队列对、连接、白名单和监听端口。按本地 IP 清理全部连接由网卡的初始化方负责，以便 HCCL 在
 SHMEM 释放后仍能建立新连接。每个进程为每个共享网卡地址保留一个 Host 控制句柄，供后续 Root 复用。

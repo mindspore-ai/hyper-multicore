@@ -25,3 +25,46 @@
  // Set Memcpy Interfaces necessary UB Buffer.
  int32_t aclshmemx_set_mte_config(uint64_t offset, uint32_t ub_size, uint32_t sync_id)
  {
+--- a/src/host/init/backends/shmem_init_backend.cpp
++++ b/src/host/init/backends/shmem_init_backend.cpp
+@@ -26,6 +26,28 @@
+ #include "store_net_common.h"
+ #include "mem_entity_def.h"
++#include "hybm_device_mem_segment.h"
++#include "dl_api.h"
+ 
+ namespace {
++// On 910C, MemSegment::IsSdmaAccessible accepts every peer in the same valid SuperPod.
++// Other chips and unknown topology keep the full transport. The imported mappings are
++// still checked by hybm_entity_reach_types before the device state is published.
++int needs_roce(entity_member* entity, int32_t npes, bool& required)
++{
++    auto handle = entity->entity_boot_handle;
++    std::unique_ptr<uint32_t[]> pods(new (std::nothrow) uint32_t[npes]);
++    ACLSHMEM_CHECK_RET(aclshmemi_collective_status_gate(
++        pods ? ACLSHMEM_SUCCESS : ACLSHMEM_MALLOC_FAILED, npes, handle));
++    uint32_t sdid = 0, server = 0, pod = shm::invalidSuperPodId;
++    if (shm::DlApi::GetAscendSocType() != ASCEND_910C ||
++        shm::MemSegment::GetDeviceInfo(sdid, server, pod) != ACLSHMEM_SUCCESS) {
++        pod = shm::invalidSuperPodId;
++    }
++    ACLSHMEM_CHECK_RET(handle->allgather(&pod, pods.get(), sizeof(pod), handle));
++    required = pod == shm::invalidSuperPodId ||
++               !std::all_of(pods.get(), pods.get() + npes, [pod](uint32_t id) { return id == pod; });
++    return ACLSHMEM_SUCCESS;
++}
++
+ int setup_trusted_pids(entity_member* entity, int32_t npes, aclshmemi_bootstrap_handle_t* handle)
+ {
+@@ -252,5 +274,10 @@
+     options.bmType = hybm_type::HYBM_TYPE_AI_CORE_INITIATE;
+     options.bmDataOpType = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_MTE);
+-    if (attributes->option_attr.data_op_engine_type & ACLSHMEM_DATA_OP_ROCE) {
++    auto engine = attributes->option_attr.data_op_engine_type;
++    bool useRoce = (engine & ACLSHMEM_DATA_OP_ROCE) != 0;
++    if (mem_type == DEVICE_SIDE && engine == (ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE)) {
++        ACLSHMEM_CHECK_RET(needs_roce(elem, attributes->n_pes, useRoce));
++    }
++    if (useRoce) {
+         auto temp = static_cast<uint32_t>(options.bmDataOpType) | HYBM_DOP_TYPE_DEVICE_RDMA;
+         options.bmDataOpType = static_cast<hybm_data_op_type>(temp);
