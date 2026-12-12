@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Two-rank Ascend 910_93 HotReplica placement and checkpoint regression."""
+"""Ascend 910_93 HotReplica placement and checkpoint regression."""
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import timedelta
@@ -30,7 +30,7 @@ from torch.utils.checkpoint import checkpoint
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
+    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
@@ -395,6 +395,47 @@ def test_wide_placement_and_hard_receive_limit():
                 receipts.append({"mode": mode, "protocol": protocol, "actual_slots": geometry.width,
                                  "peak_rows": geometry.peak, "fused_returns": 1})
         _receipt(rank, placements=receipts)
+
+
+def test_compact_replica_backward():
+    """Check that EP8 compact backward completes and matches dense execution without replicas."""
+    tokens, hidden, intermediate, home, top_k = 8192, 2560, 768, 64, 8
+    with _ep() as (rank, device):
+        torch.manual_seed(437 + rank)
+
+        # Start with one expert per rank. Redirect 3/4 of rank 0's routes to four hot
+        # experts on rank 3. The offset keeps the two rank 3 choices distinct.
+        rows = torch.arange(tokens) + rank
+        ids = home * torch.arange(top_k) + rows[:, None] % home
+        hot_rows = 3 * tokens // 4
+        ids[:hot_rows, 0] = 3 * home + (rows[:hot_rows] + 1) % 4
+        ids = ids.to(device, dtype=torch.int32)
+
+        def sample(*shape):
+            return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
+
+        x = sample(tokens, hidden)
+        upstream = torch.randn_like(x) * .02
+        w13 = sample(home, hidden, 2 * intermediate)
+        w2 = sample(home, intermediate, hidden)
+        probs = torch.rand(tokens, top_k, device=device).softmax(-1).requires_grad_()
+        inputs = x, probs, w13, w2
+
+        shape = hidden, intermediate, home, top_k
+        numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")
+        with closing(_expert(*shape, planner=HotReplicaPlanner(), numerics=numerics, dispatch_mode="push")) as op:
+            output = op(x, ids, probs, expert_weights=(w13, w2))
+            torch.npu.synchronize()
+            placement = op._resource_group.resources.placement  # pylint: disable=protected-access
+            assert placement.statistics["fp32_band_bindings"] == 1
+            print(f"Rank {rank} completed HotReplica forward, starting backward", flush=True)
+            gradients = torch.autograd.grad(output, inputs, upstream)
+            torch.npu.synchronize()
+
+            dense = MegaMoeSchedulerOptions(lowering="dense")
+            with closing(_expert(*shape, numerics=numerics, dispatch_mode="push", scheduler=dense)) as reference:
+                expected = _train(reference, ids, inputs, upstream)
+                _compare((output, *gradients), expected, rtol=.02, atol=.002)
 
 
 def test_multirank_weight_publication_and_gradient_return():

@@ -16,14 +16,12 @@
 
 # The assertions verify internal ownership and the native ABI.
 # pylint: disable=protected-access
-from collections import Counter
 from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import torch
 
 from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
@@ -133,46 +131,6 @@ def test_arch22_compact_batched_plan_preserves_vector_ready_queues(lookahead):
         assert all(q.ready_depth == (256 if lookahead is None else lookahead)
                    for q in config.worker_queues[24:])
         assert serialize_runtime_config(config)
-
-
-@pytest.mark.parametrize("experts,merge,depth", [
-    (544, True, None),
-    (544, False, None),
-    (768, False, None),
-    (544, False, 8),
-    (544, True, 0),
-])
-def test_compact_replica_backward_dispatch_progress(experts, merge, depth):
-    """Every local dispatch must be reachable before the first combine can run."""
-    spec = MegaMoeSpec(
-        local_num_tokens=10112, hidden_size=2560, intermediate_size=768, num_experts=experts,
-        top_k=8, initial_capacity_factor=1.25, receive_capacity=228864, ep_size=8,
-        ep_group=None, rank_id=3, num_cube_cores=24, auto_tokens=True, schedule_tokens=8192,
-        apply_probs_before_fc2=True, partial_weight_grad_dtype="float32", ready_depth=depth,
-    )
-    _, _, graph, cfg = _build_runtime_artifacts(
-        spec, torch.float32, replica_pipeline=True, reserve_merge_workers=merge,
-    )
-    # Every Cube FIFO must finish the first projection wave before producing
-    # any gate gradient that would release a combine.
-    cube = [cfg.all_tasks[i] for i in cfg.cube_task_indices[:cfg.task_index_num[0]]]
-    wave = graph.get_op("w2_grad").task_num + graph.get_op("act_grad").task_num
-    local_events = {task.dependent_event for task in cube[:wave]}
-    later_events = {task.trigger_event for task in cube[wave:]}
-    assert len(local_events) == spec.local_experts
-
-    visible = Counter()
-    for queue in cfg.worker_queues[spec.num_cube_cores:]:
-        ids = cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
-        tasks = [cfg.all_tasks[i] for i in ids]
-        # Even if all earlier work completes, the head cannot pass this task.
-        blocked = next((i for i, task in enumerate(tasks) if task.dependent_event in later_events), len(tasks))
-        limit = blocked + max(1, queue.ready_depth)
-        visible.update(task.trigger_event for task in tasks[:limit])
-
-    for event in sorted(local_events):
-        required = cfg.all_event_num_triggers[event] // spec.ep_size
-        assert visible[event] == required, f"dispatch event {event} has unreachable local credits"
 
 
 def test_explain_is_read_only_and_profile_uses_same_queues():
