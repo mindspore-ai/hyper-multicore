@@ -18,7 +18,7 @@ __aicore__ inline void ValidateSituLaunch(const TaskDesc &task, TaskType expecte
   if (!IsSituGluTask(task)) return;
   const auto *header = reinterpret_cast<__gm__ const RuntimeHeader *>(config);
   if (!AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value ||
-      header->protocol_version < SITU_RUNTIME_PROTOCOL_VERSION || task.task_type != expectedType ||
+      (header->protocol_version & SITU_RUNTIME_PROTOCOL_VERSION) == 0 || task.task_type != expectedType ||
       task.tiling_data_position != port || task.tiling_data_offset != 0 ||
       getExtraValueFromTiling(launchTiling, 8) != sizeof(SituParameters)) AscendC::Trap();
 }

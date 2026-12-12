@@ -30,7 +30,18 @@ from .numerics import SiTUGLUParameters, SwiGLUParameters
 
 
 _COMMUNICATION_SPLIT = 128
+_ROCE_COMMUNICATION_SPLIT = 4096
 _DEFAULT_CAPACITY_FACTOR = 1.25
+
+
+def _resolve_communication_splits(
+    specification: Mapping[str, Any], transport_engine: str | None,
+) -> tuple[int, int]:
+    """Resolve omitted splits for the selected transport, preserving explicit values."""
+    default = _ROCE_COMMUNICATION_SPLIT if transport_engine == "roce" else _COMMUNICATION_SPLIT
+    dispatch = specification.get("dispatch_split")
+    combine = specification.get("combine_split")
+    return default if dispatch is None else dispatch, default if combine is None else combine
 
 
 @dataclass(frozen=True)
@@ -69,6 +80,7 @@ class MegaMoeSpec:
     schedule_policy: str = "auto"
     lowering: str = "auto"
     compact_pull: bool = False
+    mte_peers: tuple[int, ...] = ()
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -120,6 +132,17 @@ def _grow_receive_capacity(spec: MegaMoeSpec, current: int, required: int) -> in
     return min(upper, _align_capacity(requested))
 
 
+def _grow_automatic_receive_capacity(spec: MegaMoeSpec, current: int, required: int, tokens: int) -> int:
+    """Absorb small route fluctuations after large source jumps in registered receive buffers."""
+    factor = spec.capacity_growth_factor or _DEFAULT_CAPACITY_FACTOR
+    geometric = math.ceil(min(2**31 - 1, current * factor))
+    if spec.transport_engine == "roce" and tokens > spec.local_num_tokens and required > geometric:
+        # A large first batch can exhaust all geometric slack. Bound the extra space in both buffers.
+        upper = min(tokens * spec.top_k * spec.ep_size, 2**31 - _COMMUNICATION_SPLIT)
+        geometric = math.ceil(min(upper, required * factor, required + 2 * _COMMUNICATION_SPLIT))
+    return _align_capacity(max(required, geometric))
+
+
 def _grow_source_capacity(current: int, required: int, factor: float, hidden_size: int, top_k: int) -> int:
     """Size the source token reservation within the descriptor's INT32 range."""
     limit = ((2**31 - 1) // max(hidden_size, top_k) // _COMMUNICATION_SPLIT) * _COMMUNICATION_SPLIT
@@ -150,6 +173,27 @@ def _resolve_capacity_factors(
         if not valid:
             raise ValueError(f"{name} must be a finite number at least 1.0, got {value!r}")
     return float(factors["initial_capacity_factor"]), float(factors["capacity_growth_factor"])
+
+
+def _validate_device_options(
+    specification: Mapping[str, Any], architecture: int,
+) -> tuple[SwiGLUParameters | SiTUGLUParameters, str | None]:
+    """Bind activation parameters and transport supported on the input device."""
+    activation = specification["activation_parameters"]
+    if isinstance(activation, SiTUGLUParameters):
+        if architecture not in (2201, 3510):
+            raise ValueError("SiTUGLU requires arch22 or arch35")
+        activation.validate_bf16()
+        if specification["intermediate_size"] % 16:
+            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+    transport_engine = specification.get("transport_engine", "mte")
+    if transport_engine == "udma" and architecture != 3510:
+        raise ValueError("UDMA expert transport requires arch35")
+    if transport_engine == "roce" and (
+        architecture != 2201 or specification.get("precision", "bf16") != "bf16" or specification.get("hot_replica")
+    ):
+        raise ValueError("MTE/RoCE expert transport requires arch22 BF16 with expert placement disabled")
+    return activation, transport_engine
 
 
 def bind_mega_moe_spec(
@@ -202,19 +246,11 @@ def bind_mega_moe_spec(
     )
     core_spec = get_device_core_spec(device_index)
     architecture = query_npu_arch(device_index)
-    activation = specification["activation_parameters"]
-    if isinstance(activation, SiTUGLUParameters):
-        if architecture not in (2201, 3510):
-            raise ValueError("SiTUGLU requires arch22 or arch35")
-        activation.validate_bf16()
-        if specification["intermediate_size"] % 16:
-            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
-    transport_engine = specification.get("transport_engine", "mte")
-    if transport_engine == "udma" and architecture != 3510:
-        raise ValueError("UDMA expert transport requires arch35")
+    activation, transport_engine = _validate_device_options(specification, architecture)
 
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
+    dispatch_split, combine_split = _resolve_communication_splits(specification, transport_engine)
     initial_capacity_factor = specification["initial_capacity_factor"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     receive_capacity = _resolve_receive_capacity(
@@ -239,8 +275,8 @@ def bind_mega_moe_spec(
         dispatch_mode=dispatch_mode,
         expert_weight_layout=specification.get("expert_weight_layout", "EIO"),
         capacity_growth_factor=specification.get("capacity_growth_factor", _DEFAULT_CAPACITY_FACTOR),
-        dispatch_split=specification.get("dispatch_split", _COMMUNICATION_SPLIT),
-        combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
+        dispatch_split=dispatch_split,
+        combine_split=combine_split,
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         auto_tokens=specification.get("auto_tokens", False),
         batch_experts=specification.get("batch_experts", False),

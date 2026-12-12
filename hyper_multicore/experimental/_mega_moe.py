@@ -63,8 +63,9 @@ class MegaMoeTuningOptions:
         capacity_growth_factor: Growth multiplier for source tokens and the Push
             receive reservation. ``None`` selects 1.25; 1.0 grows to the aligned demand. Explicit
             factors must be finite numbers at least 1, excluding bool.
-        dispatch_split: Dispatch tile rows in forward and backward; a positive
-            integer multiple of 128, excluding bool.
+        dispatch_split: Dispatch tile rows in forward and backward. None selects
+            4096 for EP groups that require RoCE and 128 otherwise. Explicit values must be positive
+            integer multiples of 128, excluding bool.
         combine_split: Combine tile rows, with the same constraints as dispatch.
         scheduler: Optional per-instance math scheduling and lowering options.
         expert_placement: A3 BF16 HotReplica planner for a multi-rank EP group.
@@ -76,8 +77,8 @@ class MegaMoeTuningOptions:
     dispatch_mode: Literal["push", "pull"] = "push"
     initial_capacity_factor: float | None = None
     capacity_growth_factor: float | None = None
-    dispatch_split: int = 128
-    combine_split: int = 128
+    dispatch_split: int | None = None
+    combine_split: int | None = None
     scheduler: MegaMoeSchedulerOptions | None = None
     expert_placement: BasePlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"

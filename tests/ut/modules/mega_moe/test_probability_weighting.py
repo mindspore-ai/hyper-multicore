@@ -309,7 +309,7 @@ class TestProbabilityWeighting(unittest.TestCase):
             workspace = MegaMoeWorkspace(shared=False)
             workspace.probability_workspace = torch.full((4, 16), -1.)
             workspace.source_buffer = torch.empty(4, 3)
-            spec = SimpleNamespace(apply_probs_before_fc2=True, dispatch_mode=mode,
+            spec = SimpleNamespace(apply_probs_before_fc2=True, dispatch_mode=mode, transport_engine="mte",
                                    ep_size=2, plan_tokens=4, top_k=2, hidden_size=3)
             ctx = SimpleNamespace(plan=SimpleNamespace(spec=spec), workspace=workspace, source_rows=4)
 

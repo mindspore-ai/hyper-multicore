@@ -51,6 +51,10 @@ AIV 执行传输及激活任务，AIC 执行 grouped matmul。不同专家或数
 | w1_grad | dW1 = Xᵀ · dU | 保存或恢复的 X 与 dU |
 | combine | 返回 dX，恢复输入梯度的 token 顺序 | gate_grad 的输出 |
 
+Pull 和混合组的 Push 使用对称源缓冲区。默认的 FC2 后加权路径在反向拿到工作区后，
+使用前向保存的映射、专家输出和概率，将展开的 dY 直接写入当前源缓冲区，同时计算概率梯度。
+混合组的 Push 前向仍可融合输入排列和专家计数。
+
 act_grad 与 w2_grad 有共同的 dY 来源，但不存在彼此的数学依赖。
 gate_grad 与 w1_grad 都消费 dU；w1_grad 并不以 gate_grad 的计算结果作为输入。
 combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件（下文简称依赖事件）和核放置。
@@ -64,7 +68,8 @@ combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件
 公开 `activation` 在构造时确定，内部以不可变 `activation_parameters` 经资源配置传入 spec 和 plan。
 [BF16 激活模块](../../hyper_multicore/modules/mega_moe/backends/bf16/activation.py) 负责前后向节点构建和在线 tiling，现有 DAG 继续连接相同的张量端口。
 BF16 worker 使用对应的上游激活内核。SiTUGLU 前反向任务通过各自的激活 tiling 读取两个 FP32 参数，动态尾块只调整任务内的实际行数。
-任务描述符保持 576 字节；普通计划的 push/pull 协议号为 0/1，包含 SiTUGLU 的计划为 2/3。EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
+任务描述符保持 576 字节。协议位 0 表示 Pull，位 1 表示 SiTUGLU，位 2 表示启用 RoCE 完成计数。
+EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
 
 BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
@@ -173,6 +178,15 @@ BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目�
 MoE 跨 rank 的 source-ready/read-complete 协议由
 [组件调用协议](../../hyper_multicore/ops/common/mega_moe/invocation_protocol.h)持有；
 设备 runtime 通过协议 hook 处理本地 task、依赖事件及队列执行结束后的通信协议。
+
+`mte_roce` 在分配工作区和建计划前交换各 rank 的 MTE 可达性。全组 peer 均可通过 MTE 互访时沿用
+MTE 计划。混合组中，每个 RoCE peer 的 QP 由一个奇数 AIV 按队列顺序操作。通信核数达到 EP 大小时，
+本地和有 MTE 映射的 peer 按专家和分片在剩余通信核上并行拷贝。映射来自当前 rank 的 SHMEM 拓扑，
+堆重建时逐 rank 检查已用的 MTE 映射仍然可用。设备优先用 MTE 直接访问对端，
+对无直接映射的 peer 则通过 RDMA 访问注册缓冲区。每个来源将累计完成数写入接收端的独立槽位，
+接收端将这些计数与 MTE 的原子加结果相加。Push 的 Dispatch 按分片通知，保留每个专家的启动条件。
+两种模式的 Combine 都只触发结束事件，因此同一目标的最后一个分片完成后才发布累计数。空分片也计数，
+有负载的分片仍逐一等待数据及可选概率写入完成。每次调用先清零计数，再交换就绪信号。
 通信方向由 `dispatch_mode` 选择，引擎选择独立于分发方向。
 有效调优入口见[调度选项](../mega_moe.md#调度选项)，
 队列导出和比较见[独立回放与队列诊断](../build.md#独立回放与队列诊断)。

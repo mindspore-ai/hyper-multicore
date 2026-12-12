@@ -43,6 +43,7 @@ from .spec import (
     _COMMUNICATION_SPLIT,
     _grow_source_capacity,
     _resolve_capacity_factors,
+    _resolve_communication_splits,
 )
 from .transport import requested_transport
 from .schedule import validate_schedule_options
@@ -282,6 +283,8 @@ class MegaMoeExperts(MulticoreModule):
     @classmethod
     def _resolve_specification(cls, specification: dict[str, Any]) -> dict[str, Any]:
         """Validate and normalize configuration before registering an execution owner."""
+        transport_engine = specification["transport_engine"]
+        dispatch_split, combine_split = _resolve_communication_splits(specification, transport_engine)
         initial_capacity_factor, capacity_growth_factor = _resolve_capacity_factors(
             specification["dispatch_mode"],
             specification["initial_capacity_factor"],
@@ -294,8 +297,8 @@ class MegaMoeExperts(MulticoreModule):
             num_experts=specification["num_experts"],
             top_k=specification["top_k"],
             ep_size=specification["ep_size"],
-            dispatch_split=specification["dispatch_split"],
-            combine_split=specification["combine_split"],
+            dispatch_split=dispatch_split,
+            combine_split=combine_split,
             auto_tokens=specification.get("auto_tokens", False),
         )
         local_num_tokens = specification["local_num_tokens"]
@@ -307,6 +310,8 @@ class MegaMoeExperts(MulticoreModule):
         return {
             **specification,
             "local_num_tokens": local_num_tokens,
+            "dispatch_split": specification["dispatch_split"] if transport_engine == "roce" else dispatch_split,
+            "combine_split": specification["combine_split"] if transport_engine == "roce" else combine_split,
             "initial_capacity_factor": initial_capacity_factor,
             "capacity_growth_factor": capacity_growth_factor,
         }

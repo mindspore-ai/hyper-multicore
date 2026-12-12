@@ -49,8 +49,12 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
 )
 from hyper_multicore.modules.mega_moe.schedule import configure_expert_queues
 from hyper_multicore.scheduler.config import (
+    EventType,
     FAST_DEPENDENCY_POLL_INTERVAL_US,
+    MOE_ROCE_PROTOCOL,
+    RuntimeConfigC,
     TaskSplitValue,
+    TaskType,
 )
 from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
@@ -153,12 +157,24 @@ def _build_task_values(spec: MegaMoeSpec) -> TaskSplitValue:
 
 def _uses_explicit_queues(spec: MegaMoeSpec) -> bool:
     """Validate the device-specific queue and lowering contract."""
-    explicit_queues = spec.architecture == 3510
+    explicit_queues = spec.architecture == 3510 or spec.transport_engine == "roce"
     if explicit_queues and (spec.batch_experts or spec.nominal_schedule or spec.lowering == "compact"):
-        raise ValueError("arch35 requires dense per-expert lowering")
-    if not explicit_queues and spec.schedule_policy != "auto":
+        raise ValueError("Explicit peer queues require dense per-expert lowering")
+    if spec.architecture != 3510 and spec.schedule_policy != "auto":
         raise ValueError("Named MegaMoE schedule policies require arch35")
     return explicit_queues
+
+
+def _set_roce_credits(config: RuntimeConfigC, topology: TaskSplitValue) -> None:
+    """Mark peer PUT completion events for the RoCE credit protocol."""
+    config.protocol_version |= MOE_ROCE_PROTOCOL
+    for task_id in config.vector_task_indices[:config.task_index_num[1]]:
+        task = config.all_tasks[task_id]
+        if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL:
+            config.all_events[task.trigger_event].event_type = EventType.EVENT_ROCE_CREDIT
+            # All Combine fragments share the terminal event. Dispatch still releases each expert separately.
+            if task.trigger_event == topology.all_event_num:
+                task.extra_value_0 = task.task_split_num // topology.ep
 
 
 def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int, int]:
@@ -176,6 +192,22 @@ def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int
         if combine_split == _COMMUNICATION_SPLIT:
             combine_split = split
     return dispatch_split, combine_split
+
+
+def _lower_forward_graph(
+    graph: Any, task_values: TaskSplitValue, spec: MegaMoeSpec, explicit_queues: bool,
+) -> tuple[bool, bool]:
+    """Select full or activation-only compaction and mirror that choice in backward."""
+    compact_dispatch = spec.dispatch_mode == "push" or spec.compact_pull
+    compact = (not explicit_queues and spec.lowering != "dense" and compact_dispatch
+               and spec.intermediate_size < 2048
+               and compact_graph(graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule))
+    if not compact and (spec.lowering == "compact" or spec.nominal_schedule):
+        raise ValueError("The requested compact lowering is unavailable for this MegaMoE configuration")
+    # Explicit RoCE queues reserve the even AIVs for activation. Keep every peer fragment and credit.
+    compact_activation = (spec.transport_engine == "roce" and spec.lowering == "auto"
+                          and compact_graph(graph, task_values, spec.num_cube_cores, activation_only=True))
+    return compact, compact_activation
 
 
 def _build_runtime_artifacts(
@@ -198,12 +230,7 @@ def _build_runtime_artifacts(
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
     )
-    compact_dispatch = spec.dispatch_mode == "push" or spec.compact_pull
-    compact = (not explicit_queues and spec.lowering != "dense" and compact_dispatch
-               and spec.intermediate_size < 2048
-               and compact_graph(forward_graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule))
-    if not compact and (spec.lowering == "compact" or spec.nominal_schedule):
-        raise ValueError("The requested compact lowering is unavailable for this MegaMoE configuration")
+    compact, compact_activation = _lower_forward_graph(forward_graph, task_values, spec, explicit_queues)
     forward_graph.propagate_splits(task_values)
     attach_view_resolver(forward_graph)
     forward_data = build_forward_config(
@@ -229,6 +256,8 @@ def _build_runtime_artifacts(
             backward_graph.get_op(name).outputs[0].dtype_size = 4
     if compact:
         compact_graph(backward_graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule)
+    elif compact_activation:
+        compact_graph(backward_graph, task_values, spec.num_cube_cores, activation_only=True)
     backward_graph.propagate_splits(task_values)
     attach_view_resolver(backward_graph)
     backward_data = build_backward_config(
@@ -238,10 +267,15 @@ def _build_runtime_artifacts(
         spec.num_cube_cores,
     )
     if explicit_queues:
-        forward_data = configure_expert_queues(
-            forward_data, forward_graph, spec, forward=True)
-        backward_data = configure_expert_queues(
-            backward_data, backward_graph, spec, forward=False)
+        queue_spec = spec
+        if spec.transport_engine == "roce":
+            # Preserve the builder's math dependencies while striping directly mapped copies.
+            queue_spec = replace(spec, schedule_policy="builder_order")
+            if spec.ep_size > 1:
+                _set_roce_credits(forward_data, task_values)
+                _set_roce_credits(backward_data, task_values)
+        forward_data = configure_expert_queues(forward_data, forward_graph, queue_spec, forward=True)
+        backward_data = configure_expert_queues(backward_data, backward_graph, queue_spec, forward=False)
     else:
         _schedule_arch22(
             spec, task_values, forward_graph, forward_data, backward_graph, backward_data,

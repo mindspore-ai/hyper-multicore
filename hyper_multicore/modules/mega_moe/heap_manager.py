@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import threading
 import time
@@ -34,6 +33,7 @@ from .spec import (
     _DEFAULT_CAPACITY_FACTOR,
     MegaMoeSpec,
     _align_capacity,
+    _grow_automatic_receive_capacity,
     _grow_receive_capacity,
     _grow_source_capacity,
     _resolve_receive_capacity,
@@ -143,8 +143,13 @@ def _workspace_layout(
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:
+        pull = specification.get("dispatch_mode") == "pull"
+        factor = None if pull else specification["initial_capacity_factor"]
+        if pull and specification.get("transport_engine") == "roce" and not specification.get("auto_tokens"):
+            # Static Pull publishes its source under a lease before count exchange.
+            factor = specification["ep_size"]
         capacity = _resolve_receive_capacity(
-            specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
+            factor,
             physical["local_num_tokens"] * specification["top_k"],
             specification["ep_size"],
         )
@@ -175,6 +180,8 @@ class _HeapManager:
         self.heap_bytes = 0
         self._configured = False
         self._runtime_attached = False
+        self._roce_fallback: bool | None = None
+        self._pending_roce_growth = False
         self._lock = threading.RLock()
 
     @property
@@ -186,6 +193,13 @@ class _HeapManager:
     def runtime_attached(self) -> bool:
         """Return whether this manager owns the process Runtime reference."""
         return self._runtime_attached
+
+    @property
+    def roce_fallback(self) -> bool:
+        """Return whether some rank in this Root needs RoCE."""
+        if self._roce_fallback is None:
+            raise RuntimeError("MegaMoE Root transport is unresolved")
+        return self._roce_fallback
 
     @contextmanager
     def access(self) -> Iterator[None]:
@@ -201,6 +215,11 @@ class _HeapManager:
         finally:
             self._lock.release()
 
+    @staticmethod
+    def _all_automatic(layouts: list[_WorkspaceLayout]) -> bool:
+        """Only automatic owners reach a shared route preflight before their first allocation."""
+        return all(layout.token_capacity is not None for layout in layouts)
+
     def reserve(
         self,
         reservations: tuple[tuple[Mapping[str, Any], _WorkspaceLayout], ...],
@@ -213,8 +232,8 @@ class _HeapManager:
         with self.access():
             previous_count = len(self.entries)
             previous_configuration = self._configured, self.heap_limit, self.heap_bytes
-            added_specifications = self._reserve(reservations)
             try:
+                added_specifications = self._reserve(reservations)
                 layouts = [entry.layout for entry in self.entries]
                 growth = None
                 if workspace_growth is not None:
@@ -241,7 +260,8 @@ class _HeapManager:
                         value=tuple(layouts),
                     )
                     required = self._required_bytes(layouts)
-                    if required > self.heap_bytes or growth is not None:
+                    defer = self._pending_roce_growth and self._all_automatic(layouts)
+                    if growth is not None or (required > self.heap_bytes and not defer):
                         heap_bytes = self._budget(required)
                         if self.workspaces and not allow_resize:
                             raise RuntimeError("Cannot grow SHMEM while a static Pull workspace is bound")
@@ -315,7 +335,61 @@ class _HeapManager:
                 raise RuntimeError("SHMEM Heap must reserve a valid layout before attaching the Runtime")
             shmem.acquire(self.root_group, heap_size_bytes=self.heap_bytes)
             self._runtime_attached = True
+            try:
+                if any(entry.specification.get("transport_engine") == "roce" for entry in self.entries):
+                    self._resolve_roce_fallback()
+            except Exception:
+                if self.state == "ready":
+                    self.detach_runtime()
+                raise
             return True
+
+    def _roce_root_state(self) -> tuple[bool, int]:
+        """Agree on direct reachability and available heap capacity across the Root."""
+        local_error = None
+        all_mte, active_bytes = None, 0
+        try:
+            state = shmem.debug_state()
+            config = state["config"]
+            if config["data_engine"] != "mte_roce":
+                raise RuntimeError("Set mte_roce before creating MegaMoE and acquiring its SHMEM Root")
+            all_mte = state.get("all_peers_mte_reachable")
+            if not isinstance(all_mte, bool):
+                raise RuntimeError("Rebuild SHMEM to query MTE peer reachability")
+            active_bytes = config["heap_size_bytes"]
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            local_error = error
+        report = None if local_error is None else _collective.failure_report(local_error)
+        peers = _collective.exchange(
+            (all_mte, active_bytes, report), group=self.root_group,
+            failure_prefix="MegaMoE transport discovery failed while converging Root ranks",
+        )
+        failures = [peer[2] for peer in peers]
+        if any(failure is not None for failure in failures):
+            details = _collective.format_collective_failures(failures)
+            raise RuntimeError(f"MegaMoE transport discovery failed on {details}") from local_error
+        return all(peer[0] for peer in peers), min(peer[1] for peer in peers)
+
+    def _resolve_roce_fallback(self) -> None:
+        """Account for RoCE-only allocations once the Root topology is known."""
+        all_mte, active_bytes = self._roce_root_state()
+        if all_mte:
+            self._roce_fallback = False
+            return
+
+        layouts = [_workspace_layout(entry.specification, self.dtype) for entry in self.entries]
+        heap_bytes = self._budget(self._required_bytes(layouts))
+        needs_growth = heap_bytes > active_bytes
+        # Automatic owners agree on their first route before allocating or leasing any storage.
+        self._pending_roce_growth = needs_growth and self._all_automatic(layouts)
+        if needs_growth and not self._pending_roce_growth:
+            self._restart(layouts, heap_bytes)
+        else:
+            for entry, layout in zip(self.entries, layouts):
+                entry.layout = layout
+            if not needs_growth:
+                self.heap_bytes = heap_bytes
+        self._roce_fallback = True
 
     def detach_runtime(self) -> None:
         """Release the sole Runtime reference after all workspaces are gone."""
@@ -326,6 +400,8 @@ class _HeapManager:
                 raise RuntimeError("cannot detach SHMEM Runtime while MegaMoe workspaces remain bound")
             shmem.release()
             self._runtime_attached = False
+            self._roce_fallback = None
+            self._pending_roce_growth = False
 
     def bind(
         self,
@@ -400,9 +476,9 @@ class _HeapManager:
         with self.access():
             entry = self._entry_for_workspace(workspace)
             growth = self._token_growth_layouts(entry, tokens, received)
-            if growth is None:
+            if growth is None and not self._pending_roce_growth:
                 return entry.bound_spec
-            _, layouts = growth
+            layouts = growth[1] if growth is not None else [item.layout for item in self.entries]
             required = self._required_bytes(layouts)
             heap_bytes = self._budget(required)
             self._restart(layouts, heap_bytes)
@@ -417,7 +493,8 @@ class _HeapManager:
             raise RuntimeError("Automatic token growth requires an automatic workspace")
         grow_source = tokens > spec.local_num_tokens
         preferred = max(received, preferred_receive or 0)
-        grow_receive = spec.dispatch_mode == "push" and preferred > entry.layout.receive_capacity
+        symmetric_receive = spec.dispatch_mode == "push" or spec.transport_engine == "roce"
+        grow_receive = symmetric_receive and preferred > entry.layout.receive_capacity
         if not grow_source and not grow_receive:
             return None
         factor = spec.capacity_growth_factor or _DEFAULT_CAPACITY_FACTOR
@@ -426,7 +503,7 @@ class _HeapManager:
             token_capacity = _grow_source_capacity(token_capacity, tokens, factor, spec.hidden_size, spec.top_k)
         receive_capacity = entry.layout.receive_capacity
         if grow_receive:
-            receive_capacity = _align_capacity(max(preferred, math.ceil(min(2**31 - 1, receive_capacity * factor))))
+            receive_capacity = _grow_automatic_receive_capacity(spec, receive_capacity, preferred, token_capacity)
         minimum_tokens = _align_capacity(tokens) if grow_source else spec.local_num_tokens
         minimum_received = (max(entry.layout.receive_capacity, _align_capacity(received))
                             if grow_receive else entry.layout.receive_capacity)
@@ -439,11 +516,12 @@ class _HeapManager:
         self, entry: _HeapEntry, received: int, tokens: int | None, *, minimum: tuple[int, int | None],
     ) -> tuple[_WorkspaceLayout, list[_WorkspaceLayout]]:
         """Try exact route capacity if geometric headroom exceeds the configured heap."""
-        layout = _workspace_layout(entry.specification, self.dtype, received, tokens)
+        specification = self._heap_specification(entry.specification)
+        layout = _workspace_layout(specification, self.dtype, received, tokens)
         layouts = [layout if item is entry else item.layout for item in self.entries]
         if (self.heap_limit is not None and (received, tokens) != minimum
                 and self._required_bytes(layouts) > self.heap_limit):
-            layout = _workspace_layout(entry.specification, self.dtype, *minimum)
+            layout = _workspace_layout(specification, self.dtype, *minimum)
             layouts = [layout if item is entry else item.layout for item in self.entries]
         return layout, layouts
 
@@ -492,9 +570,18 @@ class _HeapManager:
         added = []
         for specification, layout in reservations:
             if not any(entry.specification is specification for entry in self.entries):
+                physical = self._heap_specification(specification)
+                if physical is not specification:
+                    layout = _workspace_layout(physical, self.dtype)
                 self.entries.append(_HeapEntry(specification, layout))
                 added.append(specification)
         return tuple(added)
+
+    def _heap_specification(self, specification: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Size an MTE workspace until the active Root proves it needs RoCE."""
+        if specification.get("transport_engine") == "roce" and self._roce_fallback is not True:
+            return {**specification, "transport_engine": "mte"}
+        return specification
 
     def _entry_for_workspace(self, workspace: RestartableSymmetricOwner) -> _HeapEntry:
         """Find one bound workspace by identity."""
@@ -647,6 +734,7 @@ class _HeapManager:
             if entry.workspace is not None:
                 entry.workspace.capacity_floor = layout.receive_capacity
         self.heap_bytes = heap_bytes
+        self._pending_roce_growth = False
         self._record_growth(started, old_bytes, stages_ms=stages_ms)
 
     def _record_growth(self, started: float, old_bytes: int, **details: Any) -> None:

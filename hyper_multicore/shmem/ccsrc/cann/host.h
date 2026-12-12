@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "cann/signal.h"
 #include "device/device_identity.h"
@@ -47,6 +48,9 @@ runtime::Result<std::string> get_unique_id();
  * root_rank uses CANN Root WORLD coordinates. DataEngine::Mte maps to the public MTE-only data-operation mask.
  */
 runtime::Status initialize(const InitOptions &options);
+
+/** @brief List remote Root ranks with a direct MTE mapping from this PE. */
+std::vector<int32_t> mte_peers(int32_t root_rank, int32_t root_size);
 
 /** @brief Finalize the initialized process-local CANN SHMEM Runtime. */
 runtime::Status finalize();

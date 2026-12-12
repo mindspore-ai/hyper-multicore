@@ -39,12 +39,6 @@ const char *StateName(State state) {
   return "Unknown";
 }
 
-const char *DataEngineName(DataEngine engine) {
-  if (engine == DataEngine::Mte) return "mte";
-  if (engine == DataEngine::MteUdma) return "mte_udma";
-  return "unknown";
-}
-
 DfxPhase PhaseForDeviceStatus(const Status &status) {
   return status.error_code == ErrorCode::CannError || status.error_code == ErrorCode::Timeout ? DfxPhase::CannCall
                                                                                               : DfxPhase::Validation;
@@ -97,6 +91,12 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
     return FailInitialization(DfxPhase::Validation, root.root_rank,
       MakeError(ErrorCode::UnsupportedCapability, "MTE/UDMA requires Ascend950"), __FILE__, __LINE__);
   }
+  if (config.data_engine == DataEngine::MteRoce && device_identity_->npu_arch != kArch22NpuArch) {
+    return FailInitialization(
+      DfxPhase::Validation, root.root_rank,
+      MakeError(ErrorCode::UnsupportedCapability, "MTE/RoCE requires the Ascend 910 SHMEM backend"), __FILE__,
+      __LINE__);
+  }
 
   allocations_.emplace(device_identity_->device_index, next_allocation_id_);
   config_.emplace(config);
@@ -128,7 +128,7 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
   HP_SM_LOG_INFO(root.root_rank, "Initialize", "Complete",
                  "root=%d/%d heap_bytes=%" PRIu64 " timeout_seconds=%u engine=%s bootstrap=%s endpoint=%.*s",
                  root.root_rank, root.root_size, config.heap_size_bytes, config.timeout_seconds,
-                 DataEngineName(config.data_engine), unique_id.empty() ? "endpoint" : "unique_id",
+                 DataEngineName(config.data_engine).data(), unique_id.empty() ? "endpoint" : "unique_id",
                  static_cast<int>(effective_bootstrap_endpoint.size()), effective_bootstrap_endpoint.data());
   return Status{};
 }
@@ -253,6 +253,16 @@ Result<AllocationRecord> Runtime::ResolveAllocation(const AllocationView &buffer
   return allocations_->Resolve(buffer);
 }
 
+Status Runtime::ValidateMappedStreamOperations() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const Status state_status = RequireReady();
+  if (state_status.error_code != ErrorCode::Ok) return state_status;
+  if (config_->data_engine == DataEngine::MteRoce && root_->root_size > 1) {
+    return MakeError(ErrorCode::UnsupportedCapability, "mte_roce device communication requires the MegaMoE executor");
+  }
+  return Status{};
+}
+
 Status Runtime::Barrier(const StreamView &stream) {
   std::lock_guard<std::mutex> lock(mutex_);
   const int32_t root_rank = RootRankForDfx();
@@ -285,6 +295,9 @@ DfxSnapshot Runtime::DebugState() const {
   snapshot.root = root_;
   snapshot.device_identity = device_identity_;
   snapshot.config = config_;
+  if (state_ == State::Ready && config_->data_engine == DataEngine::MteRoce) {
+    snapshot.mte_peers = cann::host::mte_peers(root_->root_rank, root_->root_size);
+  }
   snapshot.latest_failure = latest_failure_;
   if (allocations_.has_value()) {
     snapshot.allocated_count = allocations_->allocated_count();
@@ -355,10 +368,9 @@ Status Runtime::ValidateInitialInput(const RootWorldInfo &root, const Config &co
                        std::to_string(root.root_rank) + ", root_size=" + std::to_string(root.root_size));
   }
   if (config.heap_size_bytes == 0 || config.timeout_seconds == 0 ||
-      (config.data_engine != DataEngine::Mte && config.data_engine != DataEngine::MteUdma)) {
+      DataEngineName(config.data_engine).empty()) {
     return MakeError(ErrorCode::InvalidConfig,
-                     "Runtime Config requires positive heap/timeout values and a supported "
-                     "MTE or MTE/UDMA data engine");
+                     "Runtime Config requires positive heap/timeout values and a supported data engine");
   }
   if (config.bootstrap_endpoint_base.empty() || config.bootstrap_endpoint_base.size() > kMaxBootstrapEndpointBytes) {
     return MakeError(ErrorCode::InvalidConfig, "bootstrap_endpoint_base must contain between 1 and " +
