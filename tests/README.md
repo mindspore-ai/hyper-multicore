@@ -8,7 +8,7 @@
 
 | 类型 | 放置位置 |
 | --- | --- |
-| MegaMoE、MegaGate、MegaMHC 的 native 正反向、梯度、动态输入及多 stream 行为 | [torch/](torch/) 中对应组件的 launcher/worker |
+| MegaMoE、MegaGate、MegaMHC、MegaKDA 的 native 正反向、梯度、动态输入及多 stream 行为 | [torch/](torch/) 中对应组件的 launcher/worker |
 | SHMEM 实际设备上的分配、通信、同步和生命周期 | [torch/shmem/](torch/shmem/) |
 | 需要真实 kernel 执行的 profiling、tensor dump 和计时 smoke | [torch/](torch/) 中对应诊断或性能用例 |
 | 不需要 NPU 的调度、配置、序列化、参数校验和 mock 单测 | [ut/](ut/) |
@@ -145,6 +145,8 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 | --- | --- | --- |
 | [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图、符号解析并发和 Tensor dump |
 | [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
+| [test_mega_kda_bwd.py](torch/test_mega_kda_bwd.py) | 1 | MegaKDA 门控梯度边界正反向一致性回归 |
+| [test_mega_kda_heads.py](torch/test_mega_kda_heads.py) | 1 | MegaKDA 多头数配置（8/16/32/64/96）正反向精度对比 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
 | [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2 或 4 | A3 BF16 HotReplica Push/Pull、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |

@@ -113,6 +113,18 @@ enum class TaskType : uint32_t {
   TASK_MX_SWIGLU_GRAD_QUANT = 146,
   TASK_SITU_GLU = 147,
   TASK_SITU_GLU_GRAD = 148,
+  TASK_KDA_HALO = 149,
+  TASK_KDA_CONV = 150,
+  TASK_KDA_PREPARE = 151,
+  TASK_KDA_STATE = 152,
+  TASK_KDA_FINISH = 153,
+  TASK_KDA_GRAD_BEGIN = 154,
+  TASK_KDA_GRAD_NORM = 155,
+  TASK_KDA_GRAD_STATE = 156,
+  TASK_KDA_GRAD_PREPARE = 157,
+  TASK_KDA_GRAD_CONV = 158,
+  TASK_KDA_GRAD_END = 159,
+  TASK_KDA_DECODE = 160,
 };
 
 enum class EventType : uint32_t {
@@ -492,7 +504,8 @@ __aicore__ inline bool areWorkerQueuesValid(__gm__ uint8_t *tiling, uint64_t cub
 }
 
 // Call after validating the header, before accessing dynamic metadata or scratch.
-__aicore__ inline bool isRuntimeTailValid(__gm__ uint8_t *tiling, uint64_t runtime_bytes, uint64_t local_experts) {
+__aicore__ inline bool isRuntimeTailValid(__gm__ uint8_t *tiling, uint64_t runtime_bytes, uint64_t local_experts,
+                                         bool check_all_queues = true) {
   uint64_t capacity = getRuntimeTaskCapacity(tiling);
   uint64_t events = getRuntimeEventCapacity(tiling);
   uint64_t prefix = sizeof(RuntimeHeader) + events * (INT32_T_SIZE + sizeof(EventDesc)) +
@@ -514,7 +527,7 @@ __aicore__ inline bool isRuntimeTailValid(__gm__ uint8_t *tiling, uint64_t runti
   const uint64_t cubes = header->num_workers / 2;
   const uint64_t workers = cubes + header->num_workers;
   if (workers == 0 || required + workers * sizeof(WorkerQueue) > runtime_bytes) return false;
-  return areWorkerQueuesValid(tiling, cubes, workers);
+  return !check_all_queues || areWorkerQueuesValid(tiling, cubes, workers);
 }
 
 __aicore__ inline bool isRuntimeCapacityValid(__gm__ uint8_t *tiling, uint64_t event_bytes, uint64_t capacity,

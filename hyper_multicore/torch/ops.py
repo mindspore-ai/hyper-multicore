@@ -15,7 +15,7 @@
 """
 hyper_multicore.torch.ops
 =============================================
-Out-of-tree PyTorch bindings for MegaMoE, MegaGate and MegaMHC operators.
+Out-of-tree PyTorch bindings for MegaMoE, MegaGate, MegaMHC and MegaKDA operators.
 
 Registers into the ``hyper_multicore`` PyTorch namespace — does NOT modify
 op-plugin or any PyTorch source. The operators are accessible via:
@@ -38,6 +38,9 @@ __all__ = [
     "cann_mhc_pre_sinkhorn_with_cache",
     "hyper_mega_mhc",
     "hyper_mega_mhc_grad",
+    "mega_kda",
+    "mega_kda_decode",
+    "mega_kda_grad",
     "mega_moe",
     "mega_moe_grad",
     "moe_token_permute_grad",
@@ -1062,3 +1065,262 @@ def route_offsets(counts: torch.Tensor, rank: int, ub_bytes: int,
     """Build row and element descriptors through the normal framework adapter."""
     _load_native()
     return torch.ops.hyper_multicore.route_offsets(counts, rank, ub_bytes, hidden_size)
+
+
+def _kda_config(device: torch.device, direction: str, *, cp_size: int = 1, decode_jobs: int = 0) -> torch.Tensor:
+    """Load the graph lazily because the MegaKDA module imports these operator bindings."""
+    from hyper_multicore.modules.mega_kda.graph import runtime_config  # pylint: disable=import-outside-toplevel
+
+    return runtime_config(device, direction, cp_size=cp_size, decode_jobs=decode_jobs)
+
+
+def mega_kda(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    g_in: torch.Tensor,
+    beta_in: torch.Tensor,
+    g_out: torch.Tensor,
+    w_conv_q: torch.Tensor,
+    w_conv_k: torch.Tensor,
+    w_conv_v: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    comm_send_buf: torch.Tensor,
+    comm_recv_buf: torch.Tensor,
+    runtime_config: torch.Tensor,
+    all_event_counters: torch.Tensor,
+    diagnostic_buffer: torch.Tensor,
+    bwd_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    chunk_size: int,
+    cp_size: int,
+    cp_rank: int,
+    head_groups: int,
+    num_segs: int,
+    has_lower_bound: bool,
+    lower_bound: float,
+    norm_eps: float,
+    scale: float,
+    cp_mode: int = 0,
+    save_for_bwd: bool = False,
+    varlen_meta: torch.Tensor | None = None,
+    has_varlen: bool = False,
+) -> torch.Tensor:
+    """Run fused HyperMegaKda core forward kernel (CP=1 or CP>1).
+
+    Args:
+        q_in, k_in, v_in: Pre-projected Q, K, V activations [S_local, H*d].
+        g_in: Pre-projected decay gate logits [S_local, H*d].
+        beta_in: Pre-projected beta logits [S_local, H].
+        g_out: Pre-projected output gate logits [S_local, H*d].
+        w_conv_q, w_conv_k, w_conv_v: Q, K, V short-convolution weights [H*d, 4].
+        a_log, dt_bias: FP32 decay log-rate and bias parameters.
+        o_norm_weight: Output RMSNorm weight tensor [d].
+        comm_send_buf, comm_recv_buf: Device/SHMEM send and receive buffers.
+        runtime_config: Packed uint8 runtime configuration buffer.
+        all_event_counters, diagnostic_buffer: Synchronization counters and int32 diagnostics.
+        bwd_cache: Backward activation cache buffer (mutated when save_for_bwd=True).
+        out: Output tensor written in place.
+        num_heads, head_dim: Attention head count and per-head dimension (128).
+        chunk_size: Recurrence chunk size (64).
+        cp_size, cp_rank: Context-parallel group size and rank.
+        head_groups, num_segs: Local head groups and sequence segments.
+        has_lower_bound, lower_bound: Whether the decay gate bound is active and its value.
+        norm_eps, scale: Gated RMSNorm epsilon and attention query scale.
+        cp_mode: Encoded CP communication/stateful mode identifier.
+        save_for_bwd: Whether to write activation cache for backward.
+        varlen_meta: Packed int32 varlen metadata tensor (required when has_varlen=True).
+        has_varlen: Whether packed variable-length sequence boundaries are enabled.
+
+    Returns:
+        Output tensor written in place.
+    """
+    _load_native()
+    if has_varlen and varlen_meta is None:
+        raise ValueError("varlen_meta is required when has_varlen=True")
+    if varlen_meta is None:
+        varlen_meta = torch.zeros((16,), dtype=torch.int32, device=q_in.device)
+    if runtime_config.dtype == torch.uint8 and runtime_config.numel() == 16:
+        # Legacy callers supplied a fixed-size placeholder before task graphs were introduced.
+        runtime_config = _kda_config(q_in.device, "forward", cp_size=cp_size)
+    return torch.ops.hyper_multicore.mega_kda(
+        q_in, k_in, v_in, g_in, beta_in, g_out,
+        w_conv_q, w_conv_k, w_conv_v,
+        a_log, dt_bias, o_norm_weight,
+        comm_send_buf, comm_recv_buf,
+        runtime_config, all_event_counters, diagnostic_buffer, bwd_cache,
+        varlen_meta,
+        out,
+        num_heads, head_dim, chunk_size, cp_size, cp_rank,
+        head_groups, num_segs, has_lower_bound,
+        float(lower_bound), float(norm_eps), float(scale), int(cp_mode), bool(save_for_bwd),
+        bool(has_varlen),
+    )
+
+
+def mega_kda_grad(
+    d_o_normed: torch.Tensor,
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    g_in: torch.Tensor,
+    beta_in: torch.Tensor,
+    g_out: torch.Tensor,
+    w_conv_q: torch.Tensor,
+    w_conv_k: torch.Tensor,
+    w_conv_v: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    bwd_cache: torch.Tensor,
+    comm_send_buf: torch.Tensor,
+    comm_recv_buf: torch.Tensor,
+    all_event_counters: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    chunk_size: int,
+    cp_size: int,
+    cp_rank: int,
+    cp_mode: int,
+    has_lower_bound: bool,
+    lower_bound: float,
+    norm_eps: float,
+    scale: float,
+    varlen_meta: torch.Tensor | None = None,
+    has_varlen: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Run whole-layer fused HyperMegaKdaGrad backward kernel (CP=1 or CP>1).
+
+    Args:
+        d_o_normed: Upstream gradient with respect to normalized attention output.
+        q_in: Pre-projected queries tensor.
+        k_in: Pre-projected keys tensor.
+        v_in: Pre-projected values tensor.
+        g_in: Pre-projected decay gate logits tensor.
+        beta_in: Pre-projected beta logits tensor.
+        g_out: Pre-projected output gate logits tensor.
+        w_conv_q: Query short-convolution weight tensor.
+        w_conv_k: Key short-convolution weight tensor.
+        w_conv_v: Value short-convolution weight tensor.
+        a_log: FP32 decay log-rate parameter tensor.
+        dt_bias: FP32 decay bias parameter tensor.
+        o_norm_weight: Output RMSNorm weight tensor.
+        bwd_cache: Saved forward backward-cache buffer.
+        comm_send_buf: Device/SHMEM send communication buffer.
+        comm_recv_buf: Device/SHMEM receive communication buffer.
+        all_event_counters: Device/SHMEM synchronization counter buffer.
+        num_heads: Number of attention heads.
+        head_dim: Per-head dimension (128).
+        chunk_size: Recurrence chunk size (64).
+        cp_size: Context-parallel world size.
+        cp_rank: Current rank within the CP group.
+        cp_mode: Encoded CP communication mode identifier.
+        has_lower_bound: Whether decay gate lower bound is active.
+        lower_bound: Decay gate lower bound value.
+        norm_eps: Epsilon for gated RMSNorm.
+        scale: Attention query scaling factor.
+        varlen_meta: Packed int32 varlen metadata tensor (required when has_varlen=True).
+        has_varlen: Whether packed variable-length sequence boundaries are enabled.
+
+    Returns:
+        Tuple of 10 gradient tensors (d_q, d_k, d_v, d_g, d_beta, d_g_out,
+        d_w_conv, d_a_log, d_dt_bias, d_o_norm_weight).
+    """
+    _load_native()
+    if has_varlen and varlen_meta is None:
+        raise ValueError("varlen_meta is required when has_varlen=True")
+    if varlen_meta is None:
+        varlen_meta = torch.zeros((16,), dtype=torch.int32, device=d_o_normed.device)
+    if chunk_size != 64:
+        raise ValueError(f"mega_kda_grad requires chunk_size=64, got {chunk_size}")
+    config = _kda_config(d_o_normed.device, "backward", cp_size=cp_size)
+    return torch.ops.hyper_multicore.mega_kda_grad(
+        d_o_normed,
+        q_in, k_in, v_in, g_in, beta_in, g_out,
+        w_conv_q, w_conv_k, w_conv_v,
+        a_log, dt_bias, o_norm_weight,
+        bwd_cache, comm_send_buf, comm_recv_buf, all_event_counters,
+        varlen_meta, config,
+        num_heads, head_dim, chunk_size, cp_size, cp_rank, cp_mode,
+        has_lower_bound, float(lower_bound), float(norm_eps), float(scale), bool(has_varlen),
+    )
+
+
+def mega_kda_decode(
+    q_new: torch.Tensor,
+    k_new: torch.Tensor,
+    v_new: torch.Tensor,
+    fb_new: torch.Tensor,
+    beta_new: torch.Tensor,
+    g_new: torch.Tensor,
+    w_conv_q: torch.Tensor,
+    w_conv_k: torch.Tensor,
+    w_conv_v: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    h_pool: torch.Tensor,
+    tail_qkv: torch.Tensor,
+    chunk_cache: torch.Tensor,
+    slot_indices: torch.Tensor,
+    chunk_pos: torch.Tensor,
+    token_offsets: torch.Tensor,
+    *,
+    num_heads: int = 32,
+    head_dim: int = 128,
+    has_lower_bound: bool = True,
+    lower_bound: float = -5.0,
+    norm_eps: float = 1e-6,
+    scale: float = 0.0883883476,
+) -> torch.Tensor:
+    """Run batched stateful Chunk-Replay HyperMegaKdaDecode kernel (0-ULP bit-exact with 64-chunk train).
+
+    Args:
+        q_new: Packed pre-projected queries [T_total, H*d].
+        k_new: Packed pre-projected keys [T_total, H*d].
+        v_new: Packed pre-projected values [T_total, H*d].
+        fb_new: Packed pre-projected decay logits [T_total, H*d].
+        beta_new: Packed pre-projected beta logits [T_total, H].
+        g_new: Packed pre-projected output gate logits [T_total, H*d].
+        w_conv_q: Query short-convolution weight tensor.
+        w_conv_k: Key short-convolution weight tensor.
+        w_conv_v: Value short-convolution weight tensor.
+        a_log: FP32 decay log-rate parameter tensor.
+        dt_bias: FP32 decay bias parameter tensor.
+        o_norm_weight: Output RMSNorm weight tensor.
+        h_pool: Persistent 64-chunk boundary state pool [max_slots, H, d, d].
+        tail_qkv: Persistent conv/post-norm tail pool [max_slots, H, 3, 67, d].
+        chunk_cache: Persistent incremental chunk cache [max_slots, H, 57344].
+        slot_indices: 1D int32 slot indices [B].
+        chunk_pos: 1D int32 intra-chunk positions [B].
+        token_offsets: 1D int32 packed token offsets [B+1].
+        num_heads: Number of attention heads.
+        head_dim: Per-head dimension (128).
+        has_lower_bound: Whether decay gate lower bound is active.
+        lower_bound: Decay gate lower bound value.
+        norm_eps: Epsilon for gated RMSNorm.
+        scale: Attention query scaling factor.
+
+    Returns:
+        Normalized attention output tensor [T_total, H*d].
+    """
+    _load_native()
+    batch = slot_indices.numel()
+    if batch == 0 or slot_indices.ndim != 1 or chunk_pos.shape != (batch,) or token_offsets.shape != (batch + 1,):
+        raise ValueError("mega_kda_decode requires 1D slot_indices [B], chunk_pos [B] and token_offsets [B+1], B > 0")
+    config = _kda_config(q_new.device, "decode", decode_jobs=batch * (num_heads // 2))
+    return torch.ops.hyper_multicore.mega_kda_decode(
+        q_new, k_new, v_new, fb_new, beta_new, g_new,
+        w_conv_q, w_conv_k, w_conv_v,
+        a_log, dt_bias, o_norm_weight,
+        h_pool, tail_qkv, chunk_cache,
+        slot_indices, chunk_pos, token_offsets, config,
+        int(num_heads), int(head_dim), bool(has_lower_bound),
+        float(lower_bound), float(norm_eps), float(scale),
+    )
