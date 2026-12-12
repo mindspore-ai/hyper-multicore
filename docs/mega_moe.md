@@ -214,7 +214,7 @@ A2、A3 默认使用 MTE，显式请求 UDMA 时会在设备绑定时报错。
 在装有 RoCE 设备链路的 `ascend910_93` 或 `ascend910b` 上，可在所有 EP rank 启动前设置
 `HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_roce`，并关闭专家放置。建计划前，各 EP rank 汇报 SHMEM
 探测到的 MTE 可达性。全组 peer 均可通过 MTE 互访时，Push 和 Pull 沿用 MTE 调度、对称缓冲区和
-128 行默认通信分片。组内存在 MTE 不可达的 peer 时，启用稠密逐专家任务和各 peer 独占的 QP，
+128 行默认通信分片。组内存在 MTE 不可达的 peer 时，启用稠密逐专家通信任务和各 peer 独占的 QP，
 只对 MTE 不可达的 peer 使用 RDMA，并预留相应的对称缓冲区。自动堆在首次路由计数交换后、分配对称张量前，
 一并满足 RDMA 缓冲区和实际路由的容量需求。显式指定的通信分片始终生效。
 
@@ -434,6 +434,10 @@ experts = MegaMoeExperts(
 | `batch_experts` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 将每个 GMM 阶段的逐专家描述符合并为批处理，取消逐专家流水重排。dense 与 compact 均可用，compact 保留 Vector 就绪扫描。[融合副本](hot_replica.md#与-megamoe-配置的关系)使用逐专家任务，以便独立预取各投影的权重。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `nominal_schedule` | `None`（默认）、`False`、`True` | `None` 等同 `False`。`True` 按名义均分行数限制 compact 的 lane 数，并跳过描述符压缩倍率门槛。要求 Push、`intermediate_size < 2048` 且 lowering 为 `"auto"` 或 `"compact"`。 | 接受 `None` 或 `False`。`True` 会报错。 |
 | `lowering` | `"auto"`（默认）、`"dense"`、`"compact"` | `"dense"` 保留固定分片。`"auto"` 在 Push、`intermediate_size < 2048` 且预计描述符数至少压缩四倍时选 compact，否则用 dense。显式 `"compact"` 要求满足这些条件，`nominal_schedule=True` 时免于倍率判定。 | `"auto"` 与 `"dense"` 都使用逐专家 dense。`"compact"` 会报错。 |
+
+在需要 RDMA 的 BF16 EP 组中，Push 和 Pull 均保留逐专家通信分片。`"auto"` 在激活描述符可减少到
+原数的四分之一或更少时，按计算 AIV 数分配激活任务，每个任务循环处理所属行块。`"dense"` 保留逐块
+激活任务。该组不支持显式 `"compact"`、`nominal_schedule=True` 或 `batch_experts=True`。
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
 窗口按单个 worker 队列中的任务槽计数，参与执行的 AIV 核数由设备规格和任务放置决定。

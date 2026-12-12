@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import pytest
 
-from hyper_multicore import MegaMoeExperts
+from hyper_multicore import MegaMoeExperts, SiTUGLUParameters, SwiGLUParameters
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import (
@@ -32,8 +32,9 @@ from hyper_multicore.modules.mega_moe.schedule import (
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources as bf16
-from hyper_multicore.scheduler.config import EventType, MOE_ROCE_PROTOCOL, TaskType
+from hyper_multicore.scheduler.config import EventType, MOE_ROCE_PROTOCOL, RuntimeConfigC, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.tasks.activation import ACTIVATION_TASK_TYPES, ActivationTaskIteration
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
 
@@ -113,6 +114,43 @@ def test_arch22_roce_routes_keep_a_single_qp_owner_and_mark_remote_credits(mode)
         assert puts == {event for event, record in enumerate(config.all_events)
                         if record.event_type == EventType.EVENT_ROCE_CREDIT}
         assert serialize_runtime_config(config)
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("activation", [SwiGLUParameters(), SiTUGLUParameters(beta=4)])
+def test_roce_auto_compacts_only_large_activation_queues(mode, activation):
+    """Keep dense transport and math ownership, with one activation producer per even AIV and expert."""
+    spec = MegaMoeSpec(128, 4096, 1408, 48, 8, 1.25, 1280, 8, None, 3, 24, dispatch_mode=mode,
+                       activation_parameters=activation, transport_engine="roce", auto_tokens=True,
+                       dispatch_split=4096, combine_split=4096, schedule_tokens=4096)
+    dense = _build_runtime_artifacts(replace(spec, lowering="dense"))
+    auto = _build_runtime_artifacts(spec)
+
+    def queues(config: RuntimeConfigC, persistent: bool) -> list[list[bytes]]:
+        """Check activation producers and retain every other descriptor in execution order."""
+        remaining, events = [], {}
+        for worker, queue in enumerate(config.worker_queues[:3 * spec.num_cube_cores]):
+            indices = config.cube_task_indices if worker < spec.num_cube_cores else config.vector_task_indices
+            other = []
+            for tid in indices[queue.begin:queue.end:queue.stride]:
+                task = config.all_tasks[tid]
+                if task.task_type in ACTIVATION_TASK_TYPES.values():
+                    assert worker >= spec.num_cube_cores and worker % 2 == 0
+                    assert bool(task.extra_value_1 & ActivationTaskIteration.PERSISTENT_LANES) == persistent
+                    events[task.trigger_event] = events.get(task.trigger_event, 0) + 1
+                else:
+                    other.append(bytes(task))
+            remaining.append(other)
+        assert len(events) == spec.local_experts
+        for event, count in events.items():
+            assert config.all_event_num_triggers[event] == count == (spec.num_cube_cores if persistent else 256)
+        return remaining
+
+    for offset in (0, 2):
+        assert auto[offset].get_op("activation").task_num == 24 * 6
+        assert queues(dense[offset + 1], False) == queues(auto[offset + 1], True)
+    small = _build_runtime_artifacts(replace(spec, schedule_tokens=128))
+    assert all(not hasattr(graph.get_op("activation"), "compact_lanes") for graph in small[::2])
 
 
 @pytest.mark.parametrize("compact_pull", [False, True])

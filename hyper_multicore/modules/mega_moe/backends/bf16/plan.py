@@ -217,6 +217,9 @@ def _build_runtime_artifacts(
                and compact_graph(forward_graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule))
     if not compact and (spec.lowering == "compact" or spec.nominal_schedule):
         raise ValueError("The requested compact lowering is unavailable for this MegaMoE configuration")
+    # Explicit RoCE queues reserve the even AIVs for activation. Keep every peer fragment and credit.
+    compact_activation = (spec.transport_engine == "roce" and spec.lowering == "auto"
+                          and compact_graph(forward_graph, task_values, spec.num_cube_cores, activation_only=True))
     forward_graph.propagate_splits(task_values)
     attach_view_resolver(forward_graph)
     forward_data = build_forward_config(
@@ -242,6 +245,8 @@ def _build_runtime_artifacts(
             backward_graph.get_op(name).outputs[0].dtype_size = 4
     if compact:
         compact_graph(backward_graph, task_values, 2 * spec.num_cube_cores, spec.nominal_schedule)
+    elif compact_activation:
+        compact_graph(backward_graph, task_values, spec.num_cube_cores, activation_only=True)
     backward_graph.propagate_splits(task_values)
     attach_view_resolver(backward_graph)
     backward_data = build_backward_config(
