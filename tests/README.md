@@ -321,7 +321,7 @@ export HP_MEGA_MOE_EVIDENCE_DIR="$PWD/logs/moe-results"
 默认单分支 wheel 另在实际构建环境完整回归，确认默认入口和功能保持可用。
 ### MXFP8 概率及选择性重算验收
 
-Ascend950 上，先运行单卡独立 CANN 组合参考，再运行双卡 Push/Pull 回归：
+Ascend 950 上，先运行单卡独立 CANN 组合参考，再运行双卡 Push/Pull 回归：
 
 ```bash
 python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective_oracle -v -s

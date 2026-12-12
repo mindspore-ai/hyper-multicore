@@ -25,7 +25,7 @@ struct TokenUnpermuteBlocks {
   bool split_hidden;
 };
 
-// Align with the Ascend950 tiler behind aclnnMoeTokenPermuteGrad. Full-load
+// Align with the arch35 tiler behind aclnnMoeTokenPermuteGrad. Full-load
 // and Regbase can group the Top-K sum differently, so keep the selection.
 __aicore__ inline TokenUnpermuteBlocks TileTokenUnpermute(
     int64_t rows, int64_t hidden, int64_t top_k, int64_t workers) {

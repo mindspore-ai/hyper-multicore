@@ -186,8 +186,7 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        shared_key = None if shared_tilings is None else (
-            shared_tilings.rows, self.spec.shared_single_axis and shared_tilings.backward is not None)
+        shared_key = None if shared_tilings is None else shared_tilings.plan_key()
         key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
         spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
@@ -199,7 +198,8 @@ class Resources(_MegaMoeExecutionResources):
             if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
                 matmuls = shared_tilings.forward if forward else shared_tilings.backward
                 topology = tuple(tiling.native_cubes for tiling in matmuls.values())
-                template_key = coverage, capacity, forward, shared_key[1], topology
+                retain_columns = self.spec.shared_single_axis and shared_tilings.backward is not None
+                template_key = coverage, capacity, forward, retain_columns, topology
                 template = self._shared_templates.get(template_key)
                 if template is not None:
                     self._shared_templates.move_to_end(template_key)
@@ -281,6 +281,10 @@ def forward(
                                shared_tilings=shared_tilings)
     args = (hidden_states, *weights, route, topk_weights, shapes, execution)
     extras = {}
+    if (weight_grad_buffers is not None or routed_up_offload is not None) and resources.spec.ep_size > 1:
+        extras["callback_group"] = resources.spec.ep_group
+    if weight_grad_buffers is not None:
+        extras["direct_weight_grad"] = resources.spec.partial_weight_grad_dtype == "float32"
     if shared_weights is not None:
         extras["shared_weights"] = shared_weights
     if weight_grad_buffers is not None:

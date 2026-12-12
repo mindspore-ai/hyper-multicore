@@ -650,11 +650,12 @@ def test_mega_moe_fx_training() -> None:
         hidden = states[rank].to(device).requires_grad_()
         probs = probabilities[rank].to(device).requires_grad_()
         ids, upstream = indices[rank].to(device), upstreams[rank].to(device)
+        mode = os.environ.get("HP_MEGA_MOE_DISPATCH_MODE")
         executor = MegaMoeExperts(
             hidden_size=_HIDDEN, intermediate_size=_INTERMEDIATE,
             num_experts=experts, top_k=top_k, ep_group=dist.group.WORLD,
             numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
-            tuning_options=MegaMoeTuningOptions(dispatch_mode="push"),
+            tuning_options=None if mode is None else MegaMoeTuningOptions(dispatch_mode=mode),
         )
         try:
             trace = make_fx(partial(_joint_expert_gradients, executor.forward_fx), tracing_mode="symbolic")

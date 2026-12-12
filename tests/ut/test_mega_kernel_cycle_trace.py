@@ -22,12 +22,13 @@ from hyper_multicore.diagnostics.profiler.cycle_trace import (
     GRAPH_STAGE_DESC_BASE,
     INVALID_OWNER_ID,
     PROFILE_RECORD,
-    TILE_BLOCK_DESC,
-    TILE_COLUMN_BLOCK_DESC,
     TASK_TYPE_NAMES,
     _CycleTraceConfig,
     _parse_cycle_buffer,
     _profile_buffer_bytes_for_capacities,
+)
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import (
+    TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, _format_wave_profile_record,
 )
 from hyper_multicore.scheduler.config import TaskDescC, TaskType
 
@@ -92,7 +93,7 @@ def _parse(
 ) -> dict:
     return _parse_cycle_buffer(
         buffer,
-        _CycleTraceConfig(
+        _CycleTraceConfig(format_profile_record=_format_wave_profile_record,
             rank=3,
             device_id=7,
             cycle_frequency_mhz=50.0,

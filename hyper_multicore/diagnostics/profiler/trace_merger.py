@@ -316,10 +316,15 @@ def _load_cycle_trace(mega_kernel_trace: Any) -> tuple[dict[str, Any], list[dict
         if event.get("ph") == "X" and event.get("cat") == INTERNAL_EVENT_CATEGORY
     ]
     if not internal_events and not (
-        metadata.get("granularity") == "wave" and (metadata.get("invocations") or metadata.get("skippedInvocations"))
+        _is_wave_trace(metadata) and (metadata.get("invocations") or metadata.get("skippedInvocations"))
     ):
         raise ValueError("mega_kernel_trace contains no complete MegaKernel internal events")
     return metadata, internal_events
+
+
+def _is_wave_trace(metadata: dict[str, Any]) -> bool:
+    """Recognize Wave captures, including traces exported before captureMode."""
+    return metadata.get("captureMode", metadata.get("granularity")) == "wave"
 
 
 def _group_invocation_events(internal_events: list[dict[str, Any]]) -> dict[Any, list[dict[str, Any]]]:
@@ -373,7 +378,7 @@ def _load_invocations(mega_kernel_trace: Any, kernel_pattern: str | None = None)
 
     metadata_by_invocation = _invocation_metadata(metadata)
     legacy_skips_without_order = False
-    if metadata.get("granularity") == "wave":
+    if _is_wave_trace(metadata):
         skipped = _invocation_metadata({"invocations": metadata.get("skippedInvocations", [])})
         legacy_skips = metadata.get("unsupportedWaveCalls")
         if legacy_skips and not skipped:
@@ -617,9 +622,6 @@ def _select_kernel_candidates(
                 f"{kernel_index}..{kernel_index + len(invocations) - 1}, found {len(candidates)}"
             )
         selected = candidates[kernel_index:kernel_index + len(invocations)]
-        if (any(not invocation.events for invocation in invocations) and
-                len({(event.get("pid"), event.get("tid")) for event in selected}) > 1):
-            raise ValueError("Cannot pair unrecorded Wave calls across multiple outer streams by launch order")
         if require_kernel_names:
             for invocation, event in zip(invocations, selected):
                 if not re.search(_ordered_kernel_pattern(invocation.kernel_name),
@@ -723,6 +725,9 @@ def _merge_trace_objects(
         kernel_index=kernel_index,
         require_kernel_names=require_kernel_names,
     )
+    is_wave = _is_wave_trace(mega_kernel_trace["megaKernelCycleTrace"])
+    if is_wave and len({(event.get("pid"), event.get("tid")) for event in selected_candidates}) > 1:
+        raise ValueError("Cannot pair Wave calls across multiple outer streams by launch order")
     warnings.extend(_validate_selected_candidates(selected_candidates, allow_host_wrapper))
     report = {
         "schemaVersion": MERGE_SCHEMA_VERSION,

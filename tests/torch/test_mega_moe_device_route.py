@@ -82,7 +82,7 @@ def test_mxfp8_selective_recompute(monkeypatch, tmp_path):
 
 @arg_mark(plat_marks=['platform_ascend'], level_mark='level1', card_mark='allcards', essential_mark='unessential')
 def test_mxfp8_selective_oracle(monkeypatch, tmp_path):
-    worker = str(Path(__file__).with_name('_test_mega_moe_pangu_mxfp8_bitwise.py'))
+    worker = str(Path(__file__).with_name('_test_mega_moe_mxfp8_bitwise.py'))
     _run_mxfp8(monkeypatch, tmp_path, worker, 'test_mxfp8_selective_oracle', cards=1, timeout=900)
 
 

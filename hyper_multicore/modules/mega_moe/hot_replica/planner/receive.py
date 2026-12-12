@@ -112,7 +112,7 @@ def bf16_cost(
 ) -> ReplicaCost:
     """Translate exposed latency and expert bytes to rows at the given GEMM geometry.
 
-    Effective rates come from the EP16 PanGu BF16 alternating-route calibration.
+    Rates were calibrated on an EP16 BF16 alternating-route workload.
     FP32 return accumulates at the owner; its guest only publishes the partial.
     """
     if hidden_size <= 0 or intermediate_size <= 0 or cube_cores <= 0:

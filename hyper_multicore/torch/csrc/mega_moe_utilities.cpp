@@ -54,7 +54,7 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
       TORCH_CHECK(arch22 != nullptr, "MoE utility provider is missing arch22 (Atlas A2/A3 series)");
       return arch22;
     case 3510:
-      TORCH_CHECK(arch35 != nullptr, "MoE utility provider is missing arch35 (Ascend950)");
+      TORCH_CHECK(arch35 != nullptr, "MoE utility provider is missing arch35");
       return arch35;
     default:
       TORCH_CHECK(false, "unsupported NPU architecture for MoE utility: ", npu_arch);
@@ -238,7 +238,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
   }
   if (ids) {
     TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
-                "indexed route requires Ascend950");
+                "indexed route requires arch35");
     TORCH_CHECK(probabilities && mapping && index_scratch &&
                 workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
     const int64_t routes = tokens * topk;
@@ -268,7 +268,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
           wave_compute_rows, source_token_bound, layout_routes);
       return;
 #else
-      TORCH_CHECK(false, "indexed route requires Ascend950");
+      TORCH_CHECK(false, "indexed route requires arch35");
 #endif
     }
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),

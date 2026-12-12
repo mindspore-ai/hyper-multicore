@@ -162,7 +162,7 @@ def test_bounded_metadata():
                                    num_experts=experts, top_k=topk, initial_capacity_factor=None,
                                    receive_capacity=0, ep_size=ep, ep_group=None, rank_id=rank,
                                    num_cube_cores=24, auto_tokens=True, dispatch_mode='pull',
-                                   device_route_capacity_factor=1.0)
+                                   route_mode="bounded_device")
                 capacity = _device_route_capacity(spec, tokens)
                 scratch_bytes = 16388 if ep == 8 and changed else 0
                 views = ops.bounded_route(payload, rank, device_ub_bytes(device.index), 5120,
@@ -393,6 +393,38 @@ def test_mxfp8_bounded_training():
         pending = [_invoke(modules[1], f) for f in fixtures[:3]]
         for index in (2, 0, 1):
             evidence.append({'pending': index, 'errors': _compare(_gradients(pending[index]), expected[index])})
+
+        def _fail_restore():
+            """Inject a failure on the rank owning this callback."""
+            raise RuntimeError("injected GMM1 restore failure")
+
+        def _offload(tensor):
+            """Have both ranks opt into offload and only rank zero fail on restore."""
+            return _fail_restore if rank == 0 else lambda: tensor
+
+        def _grad_buffers(roots):
+            """Give rank zero fewer destinations than its routed weights."""
+            del roots
+            return ((), 0, lambda: None) if rank == 0 else None
+
+        x, probabilities, ids, dy = fixtures[0]
+        options = (
+            ({"weight_grad_buffers": _grad_buffers}, "corresponding gradient destination"),
+            ({"routed_up_offload": _offload}, "injected GMM1 restore failure"),
+        )
+        for module in modules:
+            for callbacks, local_message in options:
+                _axes()
+                value = x.detach().clone().requires_grad_()
+                probs = probabilities.detach().clone().requires_grad_()
+                result = module(value, ids, probs, expert_weights=tuple(roots), **callbacks)
+                _axes(True)
+                message = local_message if rank == 0 else "backward callback preparation failed on another EP rank"
+                with pytest.raises((ValueError, RuntimeError), match=message):
+                    torch.autograd.grad(result, (value, probs, *roots), grad_outputs=dy)
+                evidence.append({"agreed_failure": list(callbacks)})
+            # A rejected backward releases the graph, and the next ordinary invocation still works.
+            _compare(_gradients(_invoke(module, fixtures[0])), expected[0])
     finally:
         for module in reversed(modules):
             module.close()
@@ -435,7 +467,7 @@ def test_mxfp8_permutation_fusion():
 
 def _check_mxfp8_replay(*, fuse_permutations):
     from hyper_multicore import MegaMoeNumericsOptions, MegaMoeRecomputeOptions
-    from tests.torch._test_mega_moe_pangu_mxfp8_bitwise import _weight_root, _quantize
+    from tests.torch._test_mega_moe_mxfp8_bitwise import _weight_root, _quantize
 
     local_rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(local_rank)

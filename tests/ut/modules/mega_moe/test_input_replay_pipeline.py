@@ -463,7 +463,7 @@ def test_target_eight_local_expert_queues_complete(ep, rank):
         precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
         dispatch_split=4096, combine_split=4096, apply_probs_before_fc2=True,
         transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True,
-        device_route_capacity_factor=1.0,
+        route_mode="bounded_device",
         shared_intermediate_size=2560, shared_stage_endpoints=('down', 'dx'),
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True)

@@ -99,6 +99,16 @@ def mx_profile_capture_enabled() -> bool:
 
 
 _DISPATCH_INDEX_PREFETCH = 0x1000C
+WAVE_SUBMIT_DESC = 0x10020
+WAVE_FIX_DESC = 0x10021
+EXPERT_COMPLETE_DESC = 0x10022
+TILE_BLOCK_DESC = 0x10023
+EXPERT_TASK_COMPLETE_DESC = 0x10024
+TILE_QUANT_DESC = 0x10025
+TILE_READY_WAIT_DESC = 0x10026
+TILE_TRIGGER_DESC = 0x10027
+TILE_FIX_TRIGGER_DESC = 0x10028
+TILE_COLUMN_BLOCK_DESC = 0x10029
 
 
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
@@ -138,7 +148,78 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
                              0x10011: 'WaitForQuantXRow', 0x10012: 'QuantDyRow',
                              0x10013: 'WaitForQuantDyRow'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
+        format_profile_record=_format_wave_profile_record if host.wave_descriptor else None,
     )
+
+
+_WAVE_CONTROL_DESCRIPTORS = (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, EXPERT_COMPLETE_DESC, TILE_FIX_TRIGGER_DESC)
+
+
+def _format_wave_control_record(event, detailed, stage, index):
+    """Decode Wave completion and publication records."""
+    args = event["args"]
+    desc = args["desc_id"]
+    owner = args.pop("owner_id", 0xFFFFFFFF)
+    task_id = args.pop("task_id")
+    args.pop("stage_task_index")
+    args.pop("task_number")
+    if desc == WAVE_SUBMIT_DESC:
+        args.update(wave_id=index, group_count=owner, end_kind="submit")
+        event["name"] = f"{stage}_wave{index}" if detailed else f"{stage} wave"
+    elif desc == WAVE_FIX_DESC:
+        args.update(tile_id=index, end_kind="fix_observed")
+        event["name"] = f"{stage}_FIX_task{index + 1}_tile_{index}" if detailed else f"{stage} FIX"
+    elif desc == TILE_FIX_TRIGGER_DESC:
+        args.update(desc_id=0x10007, tile_id=index, end_kind="publish")
+        event["name"] = f"{stage}_TriggerEvent" + (f"_task{index + 1}" if detailed else "")
+    else:
+        args.update(schedule_index=index, task_template_id=task_id, end_kind="complete")
+        event["name"] = stage
+
+
+def _wave_task_name(stage, index, owner, detailed, owner_label):
+    """Format a stable display name while leaving task identity in its own fields."""
+    if not detailed:
+        return stage
+    prefix = "" if owner is None else f"{owner_label}{owner}_"
+    return f"{prefix}{stage}_task{index + 1}"
+
+
+def _format_wave_profile_record(event, detailed, owner_label, resolve_task):
+    """Interpret only the Wave component's descriptor IDs in a decoded record."""
+    args = event["args"]
+    desc = args["desc_id"]
+    stage = args.get("task_stage", "Compute")
+    index = args["stage_task_index"]
+    if desc in _WAVE_CONTROL_DESCRIPTORS:
+        _format_wave_control_record(event, detailed, stage, index)
+        return
+
+    tile_descriptors = (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, TILE_QUANT_DESC, TILE_READY_WAIT_DESC, TILE_TRIGGER_DESC)
+    if desc not in tile_descriptors and desc != EXPERT_TASK_COMPLETE_DESC:
+        return
+    task = None if resolve_task is None else resolve_task(args["task_id"])
+    if desc == EXPERT_TASK_COMPLETE_DESC:
+        args["end_kind"] = "complete"
+        if task is not None:
+            index = task.task_index
+    else:
+        if desc in (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC):
+            index, args["m_block_in_tile"] = divmod(index, 2)
+        args["tile_id"] = index
+    if task is not None:
+        args.update(stage_task_index=task.task_index, task_number=task.task_index + 1, desc_id=task.profile_desc_id)
+    else:
+        args.update(stage_task_index=index, task_number=index + 1)
+    if desc == TILE_COLUMN_BLOCK_DESC:
+        args["n_block"] = args.pop("owner_id", 0xFFFFFFFF)
+        if task is not None and task.profile_owner_id != 0xFFFFFFFF:
+            args["owner_id"] = task.profile_owner_id
+    if desc == TILE_READY_WAIT_DESC:
+        stage, args["desc_id"] = "ReadyQueueWait", 0x10008
+    elif desc == TILE_TRIGGER_DESC:
+        stage, args["desc_id"] = f"{stage}_TriggerEvent", 0x10007
+    event["name"] = _wave_task_name(stage, index, args.get("owner_id"), detailed, owner_label)
 
 
 def _transfer_profile_tiles(args, transport, spec, expert_starts):

@@ -55,14 +55,37 @@ def _compile_tiler(_opp_path, _custom_opp_path):
     return _CompileTiler(compile_tiling)
 
 
+@lru_cache(maxsize=1)
+def _tbe_build_config():
+    """Locate CANN's default and scoped build config readers."""
+    try:
+        api = import_module("tbe.common.buildcfg")
+        context = import_module("tbe.common.buildcfg.ascend").AscendPassContext
+        return api.get_current_build_config, api.get_default_build_config, context.current
+    except (ImportError, AttributeError):
+        return None
+
+
+def _deterministic_config(tbe):
+    """Reuse the default config reader when the actual pass config is empty."""
+    get_config = tbe.get_current_build_config
+    readers = _tbe_build_config()
+    if readers is not None:
+        current, default, pass_context = readers
+        if get_config is current and not len(pass_context().config):
+            # The CANN current reader copies its default dict and looks up the
+            # value whenever there is no scoped configuration.
+            get_config = default
+    return get_config("enable_deterministic_mode"), get_config("deterministic_level")
+
+
 def _eager_options(tbe):
     try:
         # Graph attributes and the tuning bank are handled by TBE's Python entry.
         if (tbe._RT_BANK_CACHE or tbe.get_op_context() is not None
                 or isinstance(tbe.op_context.get_context(), tbe.OpContext)):
             return None
-        deterministic = tbe.get_current_build_config("enable_deterministic_mode")
-        level = tbe.get_current_build_config("deterministic_level")
+        deterministic, level = _deterministic_config(tbe)
     except AttributeError:
         return None
     try:
@@ -70,6 +93,19 @@ def _eager_options(tbe):
     except ValueError:
         level = 0
     return {"op_name": "", "deterministic": deterministic, "deterministic_level": level}
+
+
+def tiling_cache_context() -> tuple[str | None, str | None, bool | int | str | None, int] | None:
+    """Identify the eager tiler's mutable inputs, or decline to cache a graph/bank result."""
+    try:
+        tbe = import_module("tbe.common.utils.op_tiling")
+    except ImportError:
+        return None
+    options = _eager_options(tbe)
+    if options is None:
+        return None
+    return (os.getenv("ASCEND_OPP_PATH"), os.getenv("ASCEND_CUSTOM_OPP_PATH"),
+            options["deterministic"], options["deterministic_level"])
 
 
 def quant_batch_matmul_tiling(inputs, output, attrs):

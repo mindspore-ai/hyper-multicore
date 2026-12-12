@@ -15,13 +15,12 @@
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
 from dataclasses import replace
-import os
 from pathlib import Path
 import socket
 from typing import Any
 import torch
 import torch.distributed as dist
-from hyper_multicore import _collective, shmem
+from hyper_multicore import _collective
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
@@ -72,14 +71,6 @@ def require_capability(
     return all(capabilities), tuple(labels[node] for node in nodes)
 
 
-def _can_reserve_indexed_dispatch() -> bool:
-    """Check whether the active or requested engine can use indexed Dispatch storage."""
-    config = shmem.debug_state()["config"]
-    if config is not None:
-        return config["data_engine"] == "mte_udma"
-    return os.getenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE") != "mte"
-
-
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
 
@@ -112,7 +103,7 @@ class _MegaMoeExecutionResources:
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
         has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
-        allow_indexed_dispatch = not has_indexed_dispatch or _can_reserve_indexed_dispatch()
+        allow_indexed_dispatch = not has_indexed_dispatch or moe_transport.can_reserve_indexed_dispatch()
         reservations = tuple(
             (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
             for item in active_specifications
@@ -131,32 +122,11 @@ class _MegaMoeExecutionResources:
 
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
-                transport = self.spec.transport_engine
-                if transport in (None, "udma"):
-                    config = shmem.debug_state()["config"]
-                    active_udma = config["data_engine"] == "mte_udma"
-                    if transport == "udma" and not active_udma:
-                        raise ValueError("UDMA tasks require SHMEM initialized with mte_udma")
-                    if transport is None:
-                        transport = "udma" if active_udma else "mte"
-                        self.spec = replace(self.spec, transport_engine=transport)
-                if transport != "udma" and (self.spec.fuse_token_permute or self.spec.fuse_token_unpermute):
-                    if self.spec.forward_dispatch_dtype == "mxfp8":
-                        raise ValueError("MXFP8 forward Dispatch requires the UDMA runtime")
-                    self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
-                # Resolve automatic defaults from the active runtime before compiling plans.
-                if specification.get("udma_dual_qp", False) is None:
-                    enabled = (self.spec.architecture == 3510 and transport == "udma"
-                               and shmem.debug_state()["config"]["udma_qp_count"] >= 2)
-                    self.spec = replace(self.spec, udma_dual_qp=enabled)
-                if specification.get("pair_peer_puts", False) is None:
-                    self.spec = replace(self.spec, pair_peer_puts=self.spec.udma_dual_qp)
-                if self.spec.udma_dual_qp:
-                    config = shmem.debug_state()["config"]
-                    if transport != "udma" or config["udma_qp_count"] < 2:
-                        raise ValueError("Dual-QP transport requires a SHMEM runtime with both UDMA queues")
-                if transport == "udma":
-                    moe_transport.require_queue_backend()
+                self.spec = moe_transport.bind_runtime_transport(
+                    self.spec,
+                    dual_qp=specification.get("udma_dual_qp", False),
+                    paired_put=specification.get("pair_peer_puts", False),
+                )
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -222,7 +192,7 @@ class _MegaMoeExecutionResources:
             self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_quant,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
             self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
-            self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.device_route_capacity_factor,
+            self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.route_mode,
             self.spec.device_route_token_bound, self.spec.fuse_token_permute, self.spec.recompute.permute,
         )
 
@@ -258,7 +228,7 @@ class _MegaMoeExecutionResources:
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
-                  "ep_size", "auto_tokens", "device_route_capacity_factor", "device_route_token_bound",
+                  "ep_size", "auto_tokens", "route_mode", "device_route_token_bound",
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split", "shared_compute_split",

@@ -26,7 +26,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_multicore import _collective, shmem
-from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module, resources
+from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module, transport
 from hyper_multicore.modules.mega_moe.heap_manager import (
     _HeapManager,
     _WorkspaceLayout,
@@ -113,7 +113,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         ordinary = {**specification, "fuse_token_permute": False}
         with patch.object(shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}):
             layout = _workspace_layout(specification, torch.bfloat16,
-                                       allow_indexed_dispatch=resources._can_reserve_indexed_dispatch())
+                                       allow_indexed_dispatch=transport.can_reserve_indexed_dispatch())
         self.assertEqual(layout.required_bytes, _workspace_layout(ordinary, torch.bfloat16).required_bytes)
         self.assertGreater(_workspace_layout(specification, torch.bfloat16).required_bytes, layout.required_bytes)
         manager = self._manager_with_reservation(specification, layout)

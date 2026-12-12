@@ -4,13 +4,11 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
-from importlib import import_module
-import os
 import struct
 from threading import RLock
 
 from hyper_multicore.scheduler.config import TaskType
-from hyper_multicore.tasks._cann_tiling import _eager_options, quant_batch_matmul_tiling
+from hyper_multicore.tasks._cann_tiling import quant_batch_matmul_tiling, tiling_cache_context
 from hyper_multicore.tasks.utils import fill_expert_compute_tasks
 
 _TRANSPOSE = {"NN": 0, "NT": 4, "TN": 1}
@@ -78,7 +76,7 @@ def mx_bmm_tiling_scope(device, cubes):
                 stack.enter_context(_compile_platform(device, cubes))
                 entered = True
 
-        token = _TILING_SCOPE.set((target, enter_platform))
+        token = _TILING_SCOPE.set((target, enter_platform, tiling_cache_context()))
         try:
             yield
         finally:
@@ -98,20 +96,34 @@ def _nd_tensor(shape, dtype):
     return {"shape": shape, "ori_shape": shape, "format": "ND", "ori_format": "ND", "dtype": dtype}
 
 
-# A packed workload needs up to six exact CANN tilings per observed row count.
-@lru_cache(maxsize=1024)
 def make_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, *, device) -> MxBmmTiling:
-    """Resolve the supported unbatched CANN kernel for one matrix product."""
+    """Resolve a shape against the active CANN tiling context."""
+    scope = _TILING_SCOPE.get()
+    context = scope[2] if scope is not None and scope[0] == (device, cubes) else tiling_cache_context()
+    if context is None:
+        return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device)
+    return _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device)
+
+
+# Cache complete shapes, including short and tail shapes revisited by later microbatches.
+@lru_cache(maxsize=1024)
+def _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device):
+    del context
+    return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device)
+
+
+def clear_mx_bmm_tiling_cache() -> None:
+    """Reset the shared Dense tiling results for reproducible measurements."""
+    _cached_mx_bmm_tiling.cache_clear()
+
+
+def _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device):
+    """Build and validate one unbatched CANN matrix descriptor."""
     base_key = _DENSE_BLAZE | _TRANSPOSE[layout]
     if output_bytes != 2 and (layout != "TN" or output_bytes != 4):
         raise ValueError(f"Unsupported MXFP8 BMM output for {layout}: {output_bytes} bytes")
     if not m or not k:
         return MxBmmTiling(base_key, struct.pack("<3I52x", m, n, k))
-
-    if os.environ.get("HYPER_MULTICORE_MXFP8_TYPED_TILING") == "1":
-        tiling = _try_typed_mx_bmm_tiling(device, cubes, layout, m, n, k, output_bytes)
-        if tiling is not None:
-            return tiling
 
     transpose_x, transpose_w = layout[0] == "T", layout[1] == "T"
     scale_k = (k + 63) // 64
@@ -130,26 +142,6 @@ def make_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, *, device) -> MxBmm
     except (AttributeError, KeyError) as error:
         raise ValueError(f"CANN QuantBatchMatmulV3 tiler failed: {error}") from error
     return _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes)
-
-
-def _try_typed_mx_bmm_tiling(device, cubes, layout, m, n, k, output_bytes):
-    try:
-        from hyper_multicore.tasks import _cann_typed_tiling
-    except ImportError:
-        return None
-    options = _eager_options(import_module("tbe.common.utils.op_tiling"))
-    if options is None:
-        return None
-    result = _cann_typed_tiling.tile(device, cubes, layout, m, n, k, output_bytes, options)
-    if result is None:
-        return None
-    try:
-        tiling = _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes)
-    except ValueError:
-        _cann_typed_tiling.announce_result(device, valid=False)
-        return None
-    _cann_typed_tiling.announce_result(device, valid=True)
-    return tiling
 
 
 def _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes):

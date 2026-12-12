@@ -15,6 +15,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Shared error convergence, source leases and dynamic MX plan bounds."""
 from collections import OrderedDict
+from dataclasses import replace
 import struct
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -38,7 +39,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TA
 def test_error_converges_in_existing_route_and_releases_source_lease(mode):
     """Use the existing collective to reject weights and release the Pull lease."""
     resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode=mode, auto_tokens=True,
-                                                   device_route_capacity_factor=None),
+                                                   route_mode="exact"),
                                 workspace=Mock(), prepare_auto_workspace=Mock(), placement=None)
     hidden, ids, probs = torch.ones(1, 64), torch.zeros(1, 1), torch.ones(1, 1)
     def _reject(*args, **options):
@@ -56,12 +57,20 @@ def test_error_converges_in_existing_route_and_releases_source_lease(mode):
     assert resources.workspace.release.call_count == int(mode == 'pull')
 
 
-@pytest.mark.parametrize("capacity_factor", [None, 1.0])
-def test_early_forward_preparation_preserves_the_pull_lease(capacity_factor):
+def test_framework_callbacks_use_existing_route_agreement():
+    """Reject rank-dependent callback participation in the exact route header."""
+    flags = route_module._FRAMEWORK_CALLBACKS_MASK
+    with pytest.raises(RuntimeError, match="framework callbacks differ"):
+        route_module._validate_route_flags([[0, 1, flags], [0, 1, 0]])
+    route_module._validate_route_flags([[0, 1, flags], [0, 1, flags]])
+
+
+@pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])
+def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
     """Pass early preparation only to device routing and keep the lease through execution."""
     prepared = Mock()
     resources = SimpleNamespace(
-        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, device_route_capacity_factor=capacity_factor,
+        spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, route_mode=route_mode,
                              compute_split=None),
         workspace=Mock(), prepare_auto_workspace=Mock(), prepare_forward=Mock(return_value=prepared), placement=None,
     )
@@ -71,7 +80,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(capacity_factor):
 
     def _prepare(*_args, **options):
         options["prepare_workspace"](128, 1)
-        if capacity_factor is not None:
+        if route_mode == "bounded_device":
             route.forward_preparation = options["prepare_execution"](128, 1, hidden)
         else:
             assert "prepare_execution" not in options
@@ -80,7 +89,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(capacity_factor):
     with patch.object(invocation, "prepare_topk_route", side_effect=_prepare):
         with invocation.prepare_expert_invocation(hidden, ids, probs, None, weights, resources) as result:
             assert result is route
-            assert route.forward_preparation is (prepared if capacity_factor is not None else None)
+            assert route.forward_preparation is (prepared if route_mode == "bounded_device" else None)
             resources.workspace.release.assert_not_called()
     resources.prepare_auto_workspace.assert_called_once_with(128, 1, hidden)
     resources.workspace.release.assert_called_once()
@@ -119,13 +128,13 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     monkeypatch.setattr(route_module.dist, 'all_gather_into_tensor', gather)
     monkeypatch.setattr(route_module, '_permute_topk_input', lambda x, indices: (x, indices.flatten()))
     monkeypatch.setattr(bmm_mxfp8, '_native_tiling', Mock(side_effect=AttributeError('missing DoOpTilingForCompile')))
-    bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+    bmm_mxfp8.clear_mx_bmm_tiling_cache()
     try:
         with torch.no_grad(), pytest.raises(ValueError, match=r"tiling failed on EP ranks \[0\]") as caught:
             MegaMoeExperts.forward(layer, hidden, ids, probs, expert_weights=(hidden, hidden),
                                    shared_expert_weights=(hidden, hidden))
     finally:
-        bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+        bmm_mxfp8.clear_mx_bmm_tiling_cache()
     assert (caught.value.__cause__ is not None) == (rank == 0)
     assert ('Shared expert up (NT, (1, 128, 64))' in str(caught.value)) == (rank == 0)
     assert ('missing DoOpTilingForCompile' in str(caught.value)) == (rank == 0)
@@ -217,6 +226,17 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
     first = resources.plan_for_capacity(512, device, shared_tilings=first_tilings)
     with patch.object(backend, "build_mxfp8_runtime", side_effect=AssertionError("rebuilt whole-expert queues")):
         rebound = resources.plan_for_capacity(512, device, shared_tilings=next_tilings)
+        assert resources.plan_for_capacity(512, device, shared_tilings=first_tilings) is first
+        # A changed CANN context may change bytes for an otherwise identical shape.
+        old_forward = dict(first_tilings.forward)
+        up = next(iter(old_forward))
+        old = old_forward[up]
+        changed_data = old.data[:-1] + bytes([old.data[-1] ^ 1])
+        old_forward[up] = replace(old, data=changed_data)
+        changed = resources.plan_for_capacity(512, device, shared_tilings=replace(first_tilings, forward=old_forward))
+        assert changed is not first
+        assert changed.forward.runtime is first.forward.runtime
+        assert changed.forward.host.bmm_descriptors != first.forward.host.bmm_descriptors
         assert resources.plan_for_capacity(512, device, shared_tilings=first_tilings) is first
     fresh = new_resources().plan_for_capacity(512, device, shared_tilings=next_tilings)
     for original, actual, expected in ((first.forward, rebound.forward, fresh.forward),

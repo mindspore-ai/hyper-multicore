@@ -21,7 +21,6 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from itertools import accumulate
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -658,12 +657,12 @@ def prepare_topk_route(
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
-    if spec.device_route_capacity_factor is not None or spec.fuse_token_permute:
+    if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
         if select_placement is not None:
             raise ValueError("MegaMoE device routing does not support expert placement")
-        return _prepare_bounded_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
+        return _prepare_device_metadata_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, prepare_execution,
                                       prepare_local, size_launch_scratch, probabilities=topk_weights)
     if spec.dynamic_tokens:
@@ -730,6 +729,7 @@ _SHARED_TILING_ERROR_MASK = 1 << 16
 _INVALID_ROUTE_INPUT_MASK = (_INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK)
 _INDEXED_SOURCE_MASK = 1 << 14
 _MXFP8_SOURCE_MASK = 1 << 15
+_FRAMEWORK_CALLBACKS_MASK = 3 << 17
 
 
 class _SharedTilingError(ValueError):
@@ -760,6 +760,8 @@ def _validate_route_flags(rows: list[list[int]]) -> None:
             raise RuntimeError("MegaMoe Tensor Dump mode differs across EP ranks")
         if any((row[2] ^ flags) & _CHECKPOINT_MASK for row in rows):
             raise RuntimeError("MegaMoe checkpoint context differs across EP ranks")
+        if any((row[2] ^ flags) & _FRAMEWORK_CALLBACKS_MASK for row in rows):
+            raise RuntimeError("MegaMoE framework callbacks differ across EP ranks")
         raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
 
 
@@ -1230,7 +1232,23 @@ def _bounded_route_side_stream(workspace: MegaMoeWorkspace, caller: Any, device:
         caller.wait_stream(stream)
 
 
-def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
+def _prepare_indexed_route_records(
+    workspace: MegaMoeWorkspace, spec: MegaMoeSpec, *, logical_rows: int,
+    pull: bool, needs_growth: bool, caller_stream: bool, stream: Any, device: Any,
+) -> tuple[torch.Tensor, tuple[int, int] | None]:
+    """Select the destination of packed indices without interpreting route geometry."""
+    if not pull or needs_growth:
+        # Temporary records survive collective heap growth and are published after validation.
+        bounds = indexed_route_words(
+            logical_rows, spec.ep_size, wave_experts=spec.num_experts if not pull and spec.compute_split else 0,
+        )
+        return torch.empty(bounds[1], dtype=torch.int32, device=device), bounds
+    if not caller_stream:
+        workspace.wait_for_reuse(stream=stream)
+    return workspace.dispatch_indices, None
+
+
+def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
                            prepare_workspace: Callable[[int, int], None] | None,
@@ -1247,9 +1265,8 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     pull = spec.dispatch_mode == "pull"
     if prepare_workspace is None:
         raise RuntimeError("MegaMoE device routing requires automatic workspace management")
-    from hyper_multicore._device import device_ub_bytes  # pylint: disable=import-outside-toplevel
     tokens = hidden.shape[0]
-    exact = spec.device_route_capacity_factor is None
+    exact = spec.route_mode == "exact"
     token_bound = spec.device_route_token_bound
     reserved_tokens = tokens if token_bound is None else token_bound
     plan_tokens = max(128, _align_capacity(reserved_tokens))
@@ -1264,7 +1281,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         return (workspace.routed_slots < plan_tokens * spec.top_k
                 or (workspace.source_buffer is None if pull else workspace.expert_capacity < maximum))
 
-    def prepare_source():
+    def _prepare_source():
         prepare_workspace(plan_tokens, maximum)
         if indexed_dispatch:
             if not pull:
@@ -1282,6 +1299,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
     scratch_bytes, local = 0, None
+    index_bounds = index_storage = permuted = None
     with stream_scope as stream:
         with torch.npu.stream(stream):
             if indexed_dispatch and not (exact and pull):
@@ -1298,7 +1316,7 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     scratch_bytes = size_launch_scratch(plan_tokens)
                 if single_stream:
                     # Let the count exchange run while the caller stream permutes into the source buffer.
-                    permuted = prepare_source()
+                    permuted = _prepare_source()
             finally:
                 if work is not None:
                     work.wait()  # Metadata must see the completed count exchange.
@@ -1318,17 +1336,11 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
             args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
                     capacity, tokens, spec.top_k)
             if indexed_dispatch:
-                index_storage = workspace.dispatch_indices
-                if not pull or needs_growth:
-                    # Validate group geometry on Device before entering the collective Heap growth.
-                    # Only the packed records and directory have to survive the rebind.
-                    record_start, index_words = indexed_route_words(
-                        plan_tokens * spec.top_k if exact and pull else flat_ids.numel(), spec.ep_size,
-                        wave_experts=spec.num_experts if push_wave_rows else 0)
-                    index_storage = torch.empty(index_words, dtype=torch.int32, device=hidden.device)
-                elif not single_stream:
-                    # The caller claims the workspace later. Order this side-stream write first.
-                    workspace.wait_for_reuse(stream=stream)
+                index_storage, index_bounds = _prepare_indexed_route_records(
+                    workspace, spec, logical_rows=plan_tokens * spec.top_k if exact and pull else flat_ids.numel(),
+                    pull=pull, needs_growth=needs_growth, caller_stream=single_stream,
+                    stream=stream, device=hidden.device,
+                )
                 views = multicore_ops.bounded_indexed_route(
                     *args, flat_ids.contiguous(), probabilities.float().contiguous(),
                     mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
@@ -1349,19 +1361,21 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
         if prepare_local is not None:
             local = prepare_local()
         if not single_stream:
-            permuted = prepare_source()
+            permuted = _prepare_source()
             if indexed_dispatch:
                 mapping.record_stream(caller)
-        if pull and indexed_dispatch and needs_growth:
-            workspace.dispatch_indices[record_start:index_words].copy_(index_storage[record_start:])
-            index_storage.record_stream(caller)
+        records = None
+        if index_bounds is not None:
+            record_start, index_words = index_bounds
+            if pull:
+                workspace.dispatch_indices[record_start:index_words].copy_(index_storage[record_start:])
+                index_storage.record_stream(caller)
+            else:
+                record_end = index_words if push_wave_rows else record_start + 2 * flat_ids.numel()
+                records = index_storage[record_start:record_end]
+                records.record_stream(caller)
         prepared = (None if prepare_execution is None or not pull else
                     prepare_execution(plan_tokens, capacity, permuted[0]))
-        records = None
-        if indexed_dispatch and not pull:
-            record_end = index_words if push_wave_rows else record_start + 2 * flat_ids.numel()
-            records = index_storage[record_start:record_end]
-            records.record_stream(caller)
     # All metadata views share two allocations. Register each owner once.
     for buffer in (views[0], views[2], counts):
         buffer.record_stream(caller)

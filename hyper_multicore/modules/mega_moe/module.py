@@ -242,10 +242,9 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError('Shared activation recomputation requires a fused shared expert')
         if tuning.route_mode not in ("exact", "bounded_device"):
             raise ValueError("route_mode must be exact or bounded_device")
-        device_route = 1.0 if tuning.route_mode == "bounded_device" else None
         device_route_token_bound = tuning.device_route_token_bound
         if device_route_token_bound is not None:
-            if device_route is None:
+            if tuning.route_mode != "bounded_device":
                 raise ValueError("device_route_token_bound requires bounded_device route_mode")
             if type(device_route_token_bound) is not int or device_route_token_bound <= 0:
                 raise ValueError("device_route_token_bound must be a positive integer")
@@ -271,7 +270,7 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError('MXFP8 backward Dispatch requires indexed MXFP8 forward Dispatch and FC2 preweighting')
         specification = {
             'recompute': recompute,
-            "device_route_capacity_factor": device_route,
+            "route_mode": tuning.route_mode,
             "device_route_token_bound": device_route_token_bound,
             "local_num_tokens": _COMMUNICATION_SPLIT,
             "hidden_size": hidden_size,
@@ -377,7 +376,7 @@ class MegaMoeExperts(MulticoreModule):
             specification["initial_capacity_factor"],
             specification["capacity_growth_factor"],
         )
-        if specification.get("device_route_capacity_factor") is not None:
+        if specification.get("route_mode", "exact") == "bounded_device":
             if specification["hot_replica"]:
                 raise ValueError("MegaMoE device routing does not support HotReplica placement")
             if specification["dispatch_mode"] != "pull" and specification["forward_dispatch_dtype"] != "mxfp8":
@@ -613,8 +612,10 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("Weight gradient destinations require the fused MXFP8 backward epilogue")
         if routed_up_offload is not None and self.precision != "mxfp8":
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
+        callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
-                                      tokens_per_expert, expert_weights, shared_expert_weights) as (
+                                      tokens_per_expert, expert_weights, shared_expert_weights,
+                                      framework_callbacks=callbacks) as (
                                           hidden_flat, resources, route):
             shared = {}
             if shared_expert_weights is not None:
@@ -635,7 +636,7 @@ class MegaMoeExperts(MulticoreModule):
         *,
         expert_weights: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        """Run BF16 push experts through FX-capturable forward and backward operators.
+        """Run BF16 experts through FX-capturable forward and backward operators.
 
         Requires pre-FC2 router weights and no expert placement. Keep this executor
         alive for every replay of the captured graph in the current process.
@@ -644,7 +645,7 @@ class MegaMoeExperts(MulticoreModule):
 
     @contextmanager
     def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, weights,
-                            shared_expert_weights=None):
+                            shared_expert_weights=None, *, framework_callbacks=0):
         """Validate inputs and yield the prepared route with its execution resources."""
         hidden_flat, weight_error, shared_weights = self._prepare_forward_inputs(
             hidden_states, topk_ids, topk_weights, weights, shared_expert_weights,
@@ -670,12 +671,14 @@ class MegaMoeExperts(MulticoreModule):
         prepare_execution = None
         prepare_local = None
         if shared_tilings is not None:
-            bounded = resources.spec.device_route_capacity_factor is not None
+            bounded = resources.spec.route_mode == "bounded_device"
             indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
             if bounded or indexed_pull:
                 prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
             if bounded:
                 prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+        if framework_callbacks:
+            shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
             weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,

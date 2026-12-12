@@ -28,7 +28,8 @@ struct BoundedRouteValidation {
 
     __aicore__ inline void Source(LocalTensor<int32_t> counts, int64_t base) {
         // Bits 0–4 describe routed participation, 12–13 shared weight gradients, 14 indexed source rows, and 15 MXFP8 source data.
-        constexpr int32_t routeMask = 0x1f | (3 << 12) | (3 << 14);
+        // Bits 17–18 carry the optional gradient-buffer and activation-offload contracts.
+        constexpr int32_t routeMask = 0x1f | (3 << 12) | (3 << 14) | (3 << 17);
         const int32_t mask = counts.GetValue(2);
         source_tokens = counts.GetValue(base + 1);
         const bool valid_tokens = source_token_bound == 0 ? source_tokens == tokens :

@@ -24,7 +24,7 @@ import torch
 from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import route
-from hyper_multicore.modules.mega_moe.route import _prepare_bounded_route, _unpack_route_offsets
+from hyper_multicore.modules.mega_moe.route import _prepare_device_metadata_route, _unpack_route_offsets
 from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
 from tests.ut.modules.mega_moe.test_preparation import specification, packed_metadata
 
@@ -36,8 +36,8 @@ def test_device_route_is_opt_in_and_resolved_once():
     exact = MegaMoeExperts(**kwargs)
     bounded = MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(route_mode="bounded_device"))
     try:
-        assert exact._resource_group.specification['device_route_capacity_factor'] is None
-        assert bounded._resource_group.specification['device_route_capacity_factor'] == 1.0
+        assert exact._resource_group.specification['route_mode'] == 'exact'
+        assert bounded._resource_group.specification['route_mode'] == 'bounded_device'
     finally:
         exact.close()
         bounded.close()
@@ -59,28 +59,28 @@ def test_invalid_device_route_setting_is_rejected():
 
 def test_receive_bound_uses_known_input_not_received_counts():
     spec = replace(specification(), num_experts=384, ep_size=64, top_k=8,
-                   hidden_size=5120, device_route_capacity_factor=1.0)
+                   hidden_size=5120, route_mode="bounded_device")
     assert _device_route_capacity(spec, 4096) == 32768
     assert _device_route_capacity(spec, 0) == 128
     with pytest.raises(ValueError, match='int32'):
         _device_route_capacity(spec, 2**30)
 
 
-@pytest.mark.parametrize('factor', [None, 1.0])
-def test_exact_and_bounded_routes_keep_separate_selection(factor):
+@pytest.mark.parametrize('mode', ['exact', 'bounded_device'])
+def test_exact_and_bounded_routes_keep_separate_selection(mode):
     """Only the explicit device routing option selects the bounded route."""
-    spec = replace(specification(), auto_tokens=True, device_route_capacity_factor=factor)
+    spec = replace(specification(), auto_tokens=True, route_mode=mode)
     tensor = SimpleNamespace(device=SimpleNamespace(type='npu'))
     workspace = object()
     expected = object()
     with (patch.object(route, '_validate_topk_inputs', return_value=object()),
           patch.object(route, '_prepare_dynamic_route', return_value=expected) as exact,
-          patch.object(route, '_prepare_bounded_route', return_value=expected) as bounded):
+          patch.object(route, '_prepare_device_metadata_route', return_value=expected) as bounded):
         found = route.prepare_topk_route(tensor, object(), object(), spec, None, workspace,
                                          prepare_workspace=Mock())
     assert found is expected
-    assert exact.called == (factor is None)
-    assert bounded.called == (factor is not None)
+    assert exact.called == (mode == "exact")
+    assert bounded.called == (mode == "bounded_device")
 
 
 @pytest.mark.parametrize(('device', 'auto_tokens', 'workspace', 'placement', 'message'), [
@@ -91,7 +91,7 @@ def test_exact_and_bounded_routes_keep_separate_selection(factor):
 ])
 def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, placement, message):
     """Reject unsupported inputs when device routing is enabled."""
-    spec = replace(specification(), auto_tokens=auto_tokens, device_route_capacity_factor=1.0)
+    spec = replace(specification(), auto_tokens=auto_tokens, route_mode="bounded_device")
     tensor = SimpleNamespace(device=SimpleNamespace(type=device))
     with (patch.object(route, '_validate_topk_inputs', return_value=object()),
           pytest.raises(ValueError, match=message)):
@@ -104,7 +104,7 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
 def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, monkeypatch):
     """Preserve indexed Dispatch when a large route creates or grows the source buffer."""
     tokens, plan_tokens, experts, top_k = 16385, 16512, 16 * ep, 8
-    spec = replace(specification(), device_route_capacity_factor=1.0, ep_size=ep, num_experts=experts,
+    spec = replace(specification(), route_mode="bounded_device", ep_size=ep, num_experts=experts,
                    num_cube_cores=32, top_k=top_k, fuse_token_permute=True)
     hidden = torch.zeros((tokens, spec.hidden_size), dtype=torch.bfloat16)
     flat_ids = torch.arange(tokens * top_k, dtype=torch.int32) % experts
@@ -155,8 +155,8 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', indexed)
     monkeypatch.setattr(route, '_permute_dynamic_pull', Mock(side_effect=AssertionError('external Permute')))
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, _: recorded_tensors.append(tensor))
-    monkeypatch.setattr('hyper_multicore._device.device_ub_bytes', lambda _: 256 * 1024)
-    result = _prepare_bounded_route(hidden, ids, flat_ids, spec, None, workspace, 15, reserve,
+    monkeypatch.setattr(route, 'device_ub_bytes', lambda _: 256 * 1024)
+    result = _prepare_device_metadata_route(hidden, ids, flat_ids, spec, None, workspace, 15, reserve,
                                     size_launch_scratch=(lambda _: 256) if wave else None,
                                     probabilities=probabilities)
     assert result.indexed_dispatch
@@ -171,7 +171,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
 
 def test_exact_indexed_pull_keeps_actual_mapping_and_common_record_stride(monkeypatch):
     """Different source lengths share a record stride while retaining only real token slots."""
-    spec = replace(specification(), fuse_token_permute=True, device_route_capacity_factor=None)
+    spec = replace(specification(), fuse_token_permute=True, route_mode="exact")
     hidden = torch.ones((3, spec.hidden_size), dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
     wire = torch.tensor([[0, 3, 15, 3, 3, 0, 0], [0, 129, 15, 10, 10, 119, 119]], dtype=torch.int32)
@@ -206,8 +206,8 @@ def test_exact_indexed_pull_keeps_actual_mapping_and_common_record_stride(monkey
     monkeypatch.setattr(route, '_start_dynamic_gather', lambda *_: (wire, Mock()))
     monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', _indexed)
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda *_: None)
-    monkeypatch.setattr('hyper_multicore._device.device_ub_bytes', lambda _: 256 * 1024)
-    result = _prepare_bounded_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, _reserve,
+    monkeypatch.setattr(route, 'device_ub_bytes', lambda _: 256 * 1024)
+    result = _prepare_device_metadata_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, _reserve,
                                     probabilities=torch.ones_like(ids, dtype=torch.float32))
     assert result.indexed_dispatch and result.maximum_received_slots == 238
     assert result.metadata.expert_capacity == 26
@@ -222,7 +222,7 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkey
     """Hold the EP workspace constant without padding the mapping or adding a synchronization."""
     bound, topk = 4096, 8
     spec = replace(specification(), dispatch_mode="push", ep_size=32, num_experts=256, top_k=topk,
-                   fuse_token_permute=True, forward_dispatch_dtype="mxfp8", device_route_capacity_factor=1.0,
+                   fuse_token_permute=True, forward_dispatch_dtype="mxfp8", route_mode="bounded_device",
                    device_route_token_bound=bound)
     hidden = torch.empty((tokens, spec.hidden_size), dtype=torch.bfloat16)
     flat_ids = torch.arange(tokens * topk, dtype=torch.int32) % spec.num_experts
@@ -247,8 +247,8 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkey
     monkeypatch.setattr(route, "_start_dynamic_gather", gather)
     monkeypatch.setattr(route.multicore_ops, "bounded_indexed_route", bind)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
-    monkeypatch.setattr("hyper_multicore._device.device_ub_bytes", lambda _: 256 * 1024)
-    meta = _prepare_bounded_route(
+    monkeypatch.setattr(route, "device_ub_bytes", lambda _: 256 * 1024)
+    meta = _prepare_device_metadata_route(
         hidden, ids, flat_ids, spec, None, workspace, 15, prepare_workspace,
         probabilities=torch.ones_like(ids, dtype=torch.float32),
     )
@@ -271,7 +271,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
     wave = feature in ('wave', 'shared_wave')
     invalid_shared = feature == 'invalid_shared'
     shared = feature in ('shared', 'shared_wave', 'invalid_shared')
-    spec = replace(specification(), device_route_capacity_factor=1.0,
+    spec = replace(specification(), route_mode="bounded_device",
                    shared_intermediate_size=64 if shared else None)
     tokens, plan_tokens = 3, 128
     events = []
@@ -322,7 +322,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
           patch.object(route, '_dynamic_route_payload', return_value=(counts, object(), False)),
           patch.object(route, '_start_dynamic_gather', return_value=(counts, work)),
           patch.object(route.multicore_ops, 'bounded_route', side_effect=_bind),
-          patch('hyper_multicore._device.device_ub_bytes', return_value=192*1024),
+          patch.object(route, 'device_ub_bytes', return_value=192*1024),
           patch.object(route, '_permute_dynamic_pull', side_effect=_permute),
           patch.object(torch.Tensor, 'record_stream'),
           patch.object(route, '_read_cached_route', side_effect=AssertionError('D2H')),
@@ -330,18 +330,18 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
           patch.object(torch.Tensor, 'tolist', side_effect=AssertionError('D2H'))):
         if fail:
             with pytest.raises(RuntimeError, match='native launch'):
-                _prepare_bounded_route(
+                _prepare_device_metadata_route(
                     tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
                     prepare_local=prepare_local,
                 )
         elif invalid_shared:
             with pytest.raises(RuntimeError, match='rejected local expert preparation'):
-                _prepare_bounded_route(
+                _prepare_device_metadata_route(
                     tensor, tensor, tensor, spec, None, workspace, route._SHARED_TILING_ERROR_MASK,
                     _prepare_workspace, _prepare,
                 )
         else:
-            result = _prepare_bounded_route(
+            result = _prepare_device_metadata_route(
                 tensor, tensor, tensor, spec, None, workspace, 15, _prepare_workspace, _prepare,
                 prepare_local=prepare_local, size_launch_scratch=size_launch_scratch,
             )

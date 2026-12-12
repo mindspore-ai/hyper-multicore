@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
+from hyper_multicore import shmem
 from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions, set_transfer_engine
@@ -55,6 +57,46 @@ def requested_transport() -> str | None:
     if engine not in ("mte", "mte_udma"):
         raise ValueError("SHMEM data engine must be mte or mte_udma")
     return "udma" if engine == "mte_udma" else "mte"
+
+
+def can_reserve_indexed_dispatch() -> bool:
+    """Size a prospective workspace before acquiring its SHMEM Runtime."""
+    config = shmem.debug_state()["config"]
+    if config is None:
+        return requested_transport() != "mte"
+    return config["data_engine"] == "mte_udma"
+
+
+def _runtime_transport(engine: str | None) -> tuple[str | None, int]:
+    """Return the bound data engine and queue count after acquiring SHMEM."""
+    config = None if engine == "mte" else shmem.debug_state()["config"]
+    if config is not None:
+        active_engine = "udma" if config["data_engine"] == "mte_udma" else "mte"
+        if engine == "udma" and active_engine != "udma":
+            raise ValueError("UDMA tasks require SHMEM initialized with mte_udma")
+        engine = active_engine
+    qps = config["udma_qp_count"] if engine == "udma" and config is not None else 0
+    return engine, qps
+
+
+def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_put: bool | None) -> MegaMoeSpec:
+    """Resolve the transport and its dependent features from the acquired Runtime."""
+    engine, qps = _runtime_transport(spec.transport_engine)
+    use_indices = engine == "udma"
+    if not use_indices and spec.forward_dispatch_dtype == "mxfp8":
+        raise ValueError("MXFP8 forward Dispatch requires the UDMA runtime")
+    dual = (spec.architecture == 3510 and qps >= 2) if dual_qp is None else dual_qp
+    if dual and qps < 2:
+        raise ValueError("Dual-QP transport requires a SHMEM runtime with both UDMA queues")
+    if engine == "udma":
+        require_queue_backend()
+    return replace(spec,
+        transport_engine=engine,
+        fuse_token_permute=use_indices and spec.fuse_token_permute,
+        fuse_token_unpermute=use_indices and spec.fuse_token_unpermute,
+        udma_dual_qp=dual,
+        pair_peer_puts=dual if paired_put is None else paired_put,
+    )
 
 
 def _transport_worker(

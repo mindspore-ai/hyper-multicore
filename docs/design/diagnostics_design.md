@@ -90,12 +90,11 @@ plan：只创建标准 runtime_config_tensor
 首次选中 profiler 时，`_PreparedProfileRuntime` 复制 Host 配置，在副本中编码 trace 描述符、owner，
 计算容量并上传独立的 profile image。普通 Host/Device 配置不受 profiler 私有配置影响。
 session 按公共 runtime 对象缓存 profiler 配置，退出时释放该 session 的缓存。
-`lightweight` 在 session 创建时确定，只有轻量 task 的私有副本使用 `PROFILE_LIGHTWEIGHT=4`；
-普通配置、64-byte header、task/record 布局及调度协议版本不变。
-设备各 worker 用相同的 task-profile 判定覆盖 mode 1 和 4，再将轻量标志传给 recorder。
-常规 task 的 `Now` 与 `Flush` 保留打点 `PIPE_ALL`，轻量 task 和原有 wave 不添加这些 fence。
-业务同步及 Host drain 保持原合同；trace 顶层记录实际 `lightweight` 与 `profilingFences`。
-MXFP8 native 适配 ABI 升为 21，避免 Python 配置与旧原生库混用后错误解释采集模式。
+采集会话通过 `capture_mode` 固定记录方式。`task` 保留打点同步，便于观察任务边界。
+`task_unfenced` 和 `wave` 省去打点专用同步，以尽量保留原有任务重叠。
+三种模式都遵循业务依赖与结果回读的等待约定。Trace 用 `captureMode` 标识记录方式，
+并用 `profilingFences` 说明采集是否使用打点同步。
+公共解析流程保留时间戳和任务身份，Wave 分片与完成事件的解释由 MegaMoE 提供。
 
 配置名称区分表示形式：`runtime_config` 是可按字段访问的 `RuntimeConfigC`，
 `runtime_config_tensor` 是传给 native 执行入口的序列化 Tensor。`diagnostic_runtime_config`
@@ -447,3 +446,35 @@ _MegaMoeFunction.forward / backward
 
 关闭态性能需比较“不含诊断 runtime 的基线”和“包含能力但 action 为 NONE 的产物”，
 固定 workload、数值配置、预热、采样轮数和 rank 聚合方式，并按既定回退门槛评估。
+
+### Wave 事件与字段
+
+启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `capture_mode="wave"`。每个活跃 AIC 对每个
+wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。时间线按 AIC、AIV 的物理核号排列。
+Token Wave 的 AIV0 和 AIV1 分别对应物理偶数核和奇数核。AIV 在观察到 Tile 的最后一个
+FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
+Wave 模式省去打点专用同步。结果中的 `captureMode` 为 `"wave"`，`profilingFences` 为 `false`。
+Wave 记录的 `tile_ids` 是整个 Wave 的成员。同一 AIC 的执行区间可能只覆盖其中一部分。
+行 GMM 的 Wave 提交区间包含该 Wave 的 Cube 资源准备和必要的阶段切换同步。
+逐 task 取时间戳和发布记录会同步本核流水，可能影响任务重叠。比较端到端和设备耗时时应另采关闭内部打点的对照。
+FIX 打点记录 AIV 观测时刻。就绪信用发布在打点前，后继任务可以先于该标记出现。
+稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径可用 `capture_mode="task"`。
+轨道上的第一条事件表示最早录到的业务事件。核进入采集的时刻可在事件详情中查看
+`core_entry_cycle`。外层合并对同一次调用的所有轨道加上同一个时间偏移。
+在 `wave` 窗口中，不支持 Wave 的调用正常计算。摘要 `unsupportedWaveCalls` 统计跳过的 kernel，
+`skippedInvocations` 保留对应的调用位置。零记录调用也保留在摘要中。合并外层 Trace 时，两类调用均
+占据匹配位置。仅保存了跳过次数而无法确定位置的旧采集，或无法按顺序匹配的多流采集，会报告歧义。
+
+Token Wave 的逐 task 采集在实际等待依赖、等待下一项就绪任务和发布本地行信用时，分别记录
+`WaitDependency`、`ReadyQueueWait` 和 `TriggerEvent`。AIV 收到最后一份 FIX 信用时发布 Tile
+就绪，记录包含 `tile_id`。Cube 行计算和量化保留原描述符字段。
+使用 `tile_id` 和 `m_block_in_tile` 区分实际行块，Cube 记录的 `n_block` 是零基逻辑列块。
+对行流水，详细标签的 `taskN` 是一基行任务编号，详情中的 `task_number` 则是描述符的阶段内编号。
+定位字段在详细命名开关两侧一致。
+
+开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
+逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`。超出物理 AIC 数的逻辑列块复用模板，在
+Tile 标签前补充列号，例如 `Expert14_Up_task7_n_32_tile_6`。稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，
+对应的 FIX 完成点显示 `Up_wave4_FIX_task7_tile_6`。实际覆盖多个 Tile 的通信和 Wave 记录逐个追加
+`_tile_N`。权重梯度按专家归约，两种粒度都用整专家 task 标签，例如 `Expert14_Dw1_task4`。
+详细标签使用调用完成后回读的路由元数据和 Wave 成员表生成。

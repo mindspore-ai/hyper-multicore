@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import patch
+import pytest
 
 from hyper_multicore.diagnostics.common.session import _reset_active_session_for_test
 from hyper_multicore.diagnostics import DiagnosticAction, schedule
@@ -265,8 +266,8 @@ def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert",
                               rank=2, device_id=7)
     context = SimpleNamespace(runtime=runtime, direction="forward", ordinary_arguments=lambda: ordinary)
-    with torch_profiler.profile(granularity="wave") as profiler:
-        assert profiler.lightweight is True
+    with torch_profiler.profile(capture_mode="wave") as profiler:
+        assert profiler.capture_mode == "wave"
         with profiler.prepare_call(context) as call:
             assert call.runtime_config_tensor is ordinary.runtime_config_tensor
         profiler.prepare_call(context).cancel()
@@ -708,23 +709,35 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_lightweight_mode_reaches_runtime_and_trace_metadata():
+def test_task_capture_mode_reaches_runtime_and_trace_metadata():
     """Select the device mode independently per session, including cached images."""
     from hyper_multicore.diagnostics.common.call import LaunchContext
-    for lightweight in (False, True):
+    for mode in ("task", "task_unfenced"):
+        lightweight = mode == "task_unfenced"
         runtime = _FakeRuntime()
         context = LaunchContext(object(), (), "forward", _FakeBuffer())
         with (
             patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
             patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
             patch.object(torch_profiler, "_PreparedProfileRuntime", return_value=runtime) as prepare,
-            torch_profiler.profile(lightweight=lightweight) as capture,
+            torch_profiler.profile(capture_mode=mode) as capture,
         ):
             for _ in range(2):
                 capture.prepare_call(context).complete()
-            prepare.assert_called_once_with(context.runtime, granularity="task", lightweight=lightweight)
-        assert capture.lightweight is lightweight
+            prepare.assert_called_once_with(context.runtime, capture_mode=mode)
+        assert capture.capture_mode == mode
+        assert capture._last_trace["megaKernelCycleTrace"]["captureMode"] == mode
         assert capture._last_trace["megaKernelCycleTrace"]["lightweight"] is lightweight
         assert capture._last_trace["megaKernelCycleTrace"]["profilingFences"] is (not lightweight)
-    with unittest.TestCase().assertRaisesRegex(TypeError, "lightweight must be bool"):
-        torch_profiler.profile(lightweight="true")
+
+
+def test_invalid_capture_mode_is_rejected():
+    """Reject invalid modes at the public entry before starting a session."""
+    with pytest.raises(ValueError, match="capture_mode must be"):
+        torch_profiler.profile(capture_mode="invalid")
+
+
+@pytest.mark.parametrize("mode", ["task", "task_unfenced", "wave"])
+def test_capture_mode_is_preserved_by_session(mode):
+    """Keep the selected mode throughout the session."""
+    assert torch_profiler.profile(capture_mode=mode).capture_mode == mode

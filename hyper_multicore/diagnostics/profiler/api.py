@@ -31,7 +31,7 @@ from hyper_multicore.diagnostics.common.session import (
     _activate_session,
     _deactivate_session,
 )
-from hyper_multicore.diagnostics.profiler.cycle_trace import _PreparedProfileRuntime
+from hyper_multicore.diagnostics.profiler.cycle_trace import CaptureMode, _PreparedProfileRuntime
 from hyper_multicore.diagnostics.common.call import (
     DiagnosticCall, LaunchArguments, LaunchContext, TraceAnnotationCapture, TraceAnnotator,
 )
@@ -190,8 +190,7 @@ class ProfilerSession:
         on_trace_ready: Callable[[Any], None] | None,
         detailed_task_names: bool,
         max_pending_calls: int,
-        granularity: Literal["task", "wave"] = "task",
-        lightweight: bool = False,
+        capture_mode: CaptureMode = "task",
     ) -> None:
         # pylint: disable=redefined-outer-name
         """Validate options and initialize the schedule-driven capture state."""
@@ -203,16 +202,13 @@ class ProfilerSession:
             raise TypeError("detailed_task_names must be bool")
         if not isinstance(max_pending_calls, int) or isinstance(max_pending_calls, bool) or max_pending_calls <= 0:
             raise ValueError("max_pending_calls must be a positive integer, " f"got {max_pending_calls!r}")
-        if not isinstance(lightweight, bool):
-            raise TypeError("lightweight must be bool")
-        if granularity not in ("task", "wave"):
-            raise ValueError('granularity must be "task" or "wave"')
+        if capture_mode not in ("task", "task_unfenced", "wave"):
+            raise ValueError('capture_mode must be "task", "task_unfenced", or "wave"')
+        self._capture_mode = capture_mode
         self._schedule = schedule
         self._on_trace_ready = on_trace_ready
         self._detailed_task_names = detailed_task_names
         self._max_pending_calls = max_pending_calls
-        self._granularity = granularity
-        self._lightweight = lightweight or granularity == "wave"
         self._step = 0
         self._action = self._action_for_step(0)
         self._entered = False
@@ -226,14 +222,14 @@ class ProfilerSession:
         self._skipped_invocations: list[dict[str, Any]] = []
 
     @property
-    def granularity(self) -> Literal["task", "wave"]:
-        """Return the capture granularity for this session."""
-        return self._granularity
+    def capture_mode(self) -> CaptureMode:
+        """Return the selected capture mode."""
+        return self._capture_mode
 
     @property
-    def lightweight(self) -> bool:
-        """Return whether profiling avoids additional device pipeline fences."""
-        return self._lightweight
+    def _record_kind(self) -> Literal["task", "wave"]:
+        """Select the record granularity independently of the profiler fences."""
+        return "wave" if self._capture_mode == "wave" else "task"
 
     @property
     def step_num(self) -> int:
@@ -327,7 +323,7 @@ class ProfilerSession:
         """
         if not self.should_prepare_call():
             return DiagnosticCall(context.ordinary_arguments())
-        if self._granularity == "wave" and "wave" not in (context.runtime.spec.profile_record_floors or {}):
+        if self._capture_mode == "wave" and "wave" not in (context.runtime.spec.profile_record_floors or {}):
             arguments = context.ordinary_arguments()
             if self._action is DiagnosticAction.WARMUP:
                 return DiagnosticCall(arguments)
@@ -341,7 +337,7 @@ class ProfilerSession:
         runtime = self._profile_runtimes.get(context.runtime)
         if runtime is None:
             runtime = _PreparedProfileRuntime(
-                context.runtime, granularity=self._granularity, lightweight=self._lightweight,
+                context.runtime, capture_mode=self._capture_mode,
             )
             self._profile_runtimes[context.runtime] = runtime
         call = self.acquire_call(runtime, context.event_counters, context.direction)
@@ -471,7 +467,7 @@ class ProfilerSession:
                 annotation = warning = None
                 if call.capture_trace_annotation is not None:
                     try:
-                        annotation = call.capture_trace_annotation(self._granularity)
+                        annotation = call.capture_trace_annotation(self._record_kind)
                     except Exception as error:  # The underlying trace remains usable.
                         warning = f"Invocation {call.invocation_id} trace annotation unavailable: {error}"
                 self._raw_invocations.append(
@@ -504,9 +500,10 @@ class ProfilerSession:
         try:
             self._last_trace = self._build_trace(self._raw_invocations)
             info = self._last_trace["megaKernelCycleTrace"]
-            info["granularity"] = self._granularity
-            info["lightweight"] = self._lightweight
-            info["profilingFences"] = not self._lightweight
+            info["captureMode"] = self._capture_mode
+            info["granularity"] = self._record_kind
+            info["profilingFences"] = self._capture_mode == "task"
+            info["lightweight"] = not info["profilingFences"]
             if self._skipped_invocations:
                 info["skippedInvocations"] = sorted(self._skipped_invocations, key=lambda item: item["invocationId"])
                 info["unsupportedWaveCalls"] = dict(Counter(item["kernelName"] for item in self._skipped_invocations))
@@ -589,8 +586,7 @@ def profile(
     on_trace_ready: Callable[[Any], None] | None = None,
     detailed_task_names: bool = False,
     max_pending_calls: int = 16,
-    granularity: Literal["task", "wave"] = "task",
-    lightweight: bool = False,
+    capture_mode: CaptureMode = "task",
 ) -> ProfilerSession:
     # pylint: disable=redefined-outer-name
     """Create the standalone MegaKernel profiler.
@@ -605,9 +601,9 @@ def profile(
         detailed_task_names: Include owner and task numbers in event names.
         max_pending_calls: Maximum in-flight invocation buffers before an
             intermediate D2H drain and reuse.
-        granularity: Task events or sparse wave intervals for supported kernels.
-        lightweight: Omit profiling-only PIPE_ALL fences. Wave capture is always
-            lightweight. Business synchronization and final buffer drain remain.
+        capture_mode: "task" (default), "task_unfenced" for task events without
+            profiling fences, or "wave" for sparse Wave intervals. All modes
+            preserve execution dependencies and buffer draining.
 
     Returns:
         Standalone MegaKernel profiler context manager.
@@ -617,6 +613,5 @@ def profile(
         on_trace_ready=on_trace_ready,
         detailed_task_names=detailed_task_names,
         max_pending_calls=max_pending_calls,
-        granularity=granularity,
-        lightweight=lightweight,
+        capture_mode=capture_mode,
     )

@@ -825,7 +825,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         workspace = Mock()
         resources = SimpleNamespace(
-            spec=SimpleNamespace(auto_tokens=True, device_route_capacity_factor=None, apply_probs_before_fc2=False,
+            spec=SimpleNamespace(auto_tokens=True, route_mode="exact", apply_probs_before_fc2=False,
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -999,12 +999,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         Expectation: Reserve and attach through the manager while close only removes the workspace.
         """
         root_group = object()
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
         workspace = Mock()
         manager = Mock(root_group=root_group, heap_bytes=1024, epoch=0, workspaces=[], growth_records=[])
         manager.reserve.return_value = ({},)
@@ -1075,7 +1071,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=bound),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_resources.shmem, "debug_state", return_value=state),
+                    patch.object(common_transport.shmem, "debug_state", return_value=state),
                     patch.object(common_transport, "require_queue_backend") as require_queue,
                     patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
                 ):
@@ -1102,7 +1098,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(spec, **{option: True})),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
+                    patch.object(common_transport.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
                     patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan") as build_plan,
                     self.assertRaisesRegex(RuntimeError, "MXFP8 forward Dispatch requires the UDMA runtime"),
                 ):
@@ -1119,12 +1115,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         Expectation: Remove new reservations and detach a newly acquired unused Runtime.
         """
         root_group = object()
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
 
         manager = Mock(heap_bytes=1024, epoch=0, workspaces=[])
         manager.reserve.return_value = ({},)
@@ -1162,12 +1154,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         """
         root_group = object()
         specification = {"name": "new resource"}
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
         growth_record = {"epoch": 1, "heap_bytes": 4096}
         manager = Mock(heap_bytes=2048, epoch=0, workspaces=[object()], growth_records=[])
         manager.attach_runtime.return_value = False

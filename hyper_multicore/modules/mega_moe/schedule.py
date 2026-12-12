@@ -45,6 +45,9 @@ def validate_schedule_options(options):
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
+    if options.policy == TOKEN_WAVE:
+        # The Wave graph uses device windows. Standalone replay uses the ordinary default.
+        return replace(options, queue_ready_lookahead=MegaMoeSchedulerOptions.queue_ready_lookahead)
     return options
 
 
@@ -216,7 +219,7 @@ def describe_schedule_policy(name):
     """Describe the requested scheduling policy."""
     if name == TOKEN_WAVE:
         return {'name': name, 'precision': ['mxfp8'], 'phases': ['forward', 'backward'],
-                'queue_ready_lookahead': [None], 'transport_fifo': True, 'architecture': 'arch35'}
+                'queue_ready_lookahead': None, 'transport_fifo': True, 'architecture': 'arch35'}
     if name not in _POLICIES:
         raise ValueError(f'Unknown MegaMoE schedule policy {name!r}; available: {list_schedule_policies()}')
     return {'name': name, 'precision': ['bf16', 'mxfp8'], 'phases': ['forward', 'backward'],

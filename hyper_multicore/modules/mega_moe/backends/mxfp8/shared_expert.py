@@ -31,6 +31,18 @@ class SharedMatmulTilings:
     forward_tiles: Mapping[int, Mapping[Forward, MxBmmTiling]] | None = None
     backward_tiles: Mapping[int, Mapping[Backward, MxBmmTiling]] | None = None
 
+    def plan_key(self) -> tuple:
+        """Identify the exact immutable descriptors bound into a shared plan."""
+        def _stages(values):
+            """Freeze the stage names and descriptors in lowering order."""
+            return None if values is None else tuple(values.items())
+
+        def _tiles(values):
+            """Include every resolved tile size and its stage map."""
+            return None if values is None else tuple((rows, _stages(group)) for rows, group in values.items())
+
+        return self.rows, _stages(self.forward), _stages(self.backward), _tiles(self.forward_tiles), _tiles(self.backward_tiles)
+
 
 @dataclass(frozen=True)
 class SharedRows:

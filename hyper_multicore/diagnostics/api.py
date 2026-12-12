@@ -22,7 +22,7 @@ from typing import Any
 import torch
 
 from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchContext, TraceAnnotationCapture
-from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, GraphDiagnosticMetadata
+from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, GraphDiagnosticMetadata, ProfileRecordFormatter
 from hyper_multicore.diagnostics.common.runtime import PreparedDiagnosticRuntime
 from hyper_multicore.diagnostics.common.session import _get_active_session
 from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC
@@ -105,6 +105,7 @@ def prepare_mega_kernel_diagnostics(
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None,
     profile_stage_names: Mapping[int, str] | None = None,
     profile_separate_spans: frozenset[int] = frozenset(),
+    format_profile_record: ProfileRecordFormatter | None = None,
 ) -> MegaKernelDiagnostics:
     """Prepare only normal execution storage and defer all diagnostic graph work.
 
@@ -133,6 +134,7 @@ def prepare_mega_kernel_diagnostics(
             The "wave" entry also declares support for sparse capture.
         profile_stage_names: Optional names for component-owned native trace descriptors.
         profile_separate_spans: Nested record descriptors drawn separately from their enclosing tasks.
+        format_profile_record: Optional interpretation of component-owned duration records.
 
     Returns:
         Adapter used by any MegaKernel; dynamic view resolvers remain dump-owned.
@@ -165,7 +167,7 @@ def prepare_mega_kernel_diagnostics(
             execution_mode, vector_worker_stride, graph_adapter,
             profile_extra_stages, profile_extra_aic_records_per_task, profile_extra_aiv_records_per_worker,
             profile_record_floors,
-            profile_stage_names, profile_separate_spans,
+            profile_stage_names, profile_separate_spans, format_profile_record,
         ),
         parameter_count=parameter_count, tensor_factory=tensor_factory, rank=rank, device_id=device_id,
     )

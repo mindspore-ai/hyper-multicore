@@ -20,7 +20,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -107,7 +107,7 @@ class MegaMoeSpec:
     schedule_tokens: int | None = None
     expert_weight_layout: str = "EIO"
     auto_tokens: bool = False
-    device_route_capacity_factor: float | None = None
+    route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
     batch_experts: bool = False
     nominal_schedule: bool = False
@@ -158,10 +158,9 @@ class MegaMoeSpec:
 
 def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     """Bound receive storage without reading this invocation's counts to Host."""
-    factor = spec.device_route_capacity_factor
-    if factor is None:
-        raise ValueError("Device routing requires a configured receive capacity factor")
-    rows = _align_capacity(math.ceil(min(factor, spec.ep_size) * tokens * spec.top_k))
+    if spec.route_mode != "bounded_device":
+        raise ValueError("Device routing capacity requires bounded_device routing")
+    rows = _align_capacity(tokens * spec.top_k)
     rows = max(128, rows)
     if rows * spec.hidden_size > 2**31 - 1:
         raise ValueError("Device routing receive capacity exceeds int32 element offsets")
@@ -330,7 +329,7 @@ def bind_mega_moe_spec(
         combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         auto_tokens=specification.get("auto_tokens", False),
-        device_route_capacity_factor=specification.get("device_route_capacity_factor"),
+        route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),

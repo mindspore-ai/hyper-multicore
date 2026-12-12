@@ -81,7 +81,7 @@ def test_wave_merge_preserves_empty_and_skipped_calls(tmp_path):
     trace = {
         "traceEvents": [_internal_event("Up_wave0", 12, 5, invocation_id=2)],
         "megaKernelCycleTrace": {
-            "schemaVersion": 1, "granularity": "wave",
+            "schemaVersion": 1, "captureMode": "wave",
             "invocations": [
                 {"invocationId": 0, "kernelName": name, "recordCount": 0},
                 {"invocationId": 2, "kernelName": name, "recordCount": 1},
@@ -119,6 +119,21 @@ def test_wave_merge_preserves_empty_and_skipped_calls(tmp_path):
     del trace["megaKernelCycleTrace"]["skippedInvocations"]
     with unittest.TestCase().assertRaisesRegex(ValueError, "skipped calls without invocation order"):
         merge_chrome_traces(outer, trace, tmp_path / "legacy.json")
+
+
+def test_wave_merge_rejects_ambiguous_nonempty_calls_across_streams(tmp_path):
+    """Report ambiguity for same-name calls from separate streams."""
+    name = "HyperMegaMoeMxfp8"
+    outer = {"traceEvents": [_outer_event(name, 2000, 100, tid=11), _outer_event(name, 1000, 100, tid=12)]}
+    trace = {
+        "traceEvents": [_internal_event(f"Up_wave{i}", 12, 5, invocation_id=i) for i in range(2)],
+        "megaKernelCycleTrace": {
+            "schemaVersion": 1, "captureMode": "wave",
+            "invocations": [{"invocationId": i, "kernelName": name, "recordCount": 1} for i in range(2)],
+        },
+    }
+    with unittest.TestCase().assertRaisesRegex(ValueError, "multiple outer streams"):
+        merge_chrome_traces(outer, trace, tmp_path / "unordered.json")
 
 
 def test_legacy_wave_with_disjoint_skipped_names_requires_named_outer_kernels(tmp_path):

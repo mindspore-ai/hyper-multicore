@@ -130,7 +130,7 @@ SHMEM知道Tensor的shape、dtype、alignment及字节范围，但不知道其�
 架构图展示主要调用关系。MegaMoe部分设备代码还直接访问CANN设备状态，这些调用与私有SDK版本存在耦合。
 CANN Adapter负责上游机制适配，业务worker负责通信任务及协议。
 GET由业务worker发起，Device Data Plane使用双缓冲MTE搬运，并等待最后一次MTE3写回完成。
-A5后端另提供调用方独占QP的同步UDMA GET；CANN Device Adapter管理该GET的UB staging、分块和quiet完成等待。
+Ascend 950 后端另提供调用方独占QP的同步UDMA GET；CANN Device Adapter管理该GET的UB staging、分块和quiet完成等待。
 
 ### 1.6 跨层协作与Root选择
 
@@ -407,7 +407,7 @@ flowchart TB
 | `SHMEM_LOG_PATH` | `${HOME}/shmem/log` | CANN及HP SHMEM日志的统一落盘目录 |
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
-沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 默认分配 2 个 UDMA QP，其他配置为 1 个；可通过上述变量覆盖。
+沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 分配 2 个 UDMA QP，其他配置为 1 个。
 `debug_state()["config"]["udma_qp_count"]` 返回本生命周期配置。分配多个 QP 不会自动改变算子的传输路径，
 具体使用哪些 QP 由设备代码决定。
 
@@ -437,8 +437,8 @@ CANN `aclshmem`具有以下安全属性：
 ## 8. 构建与制品
 
 SDK 锁定 CANN SHMEM `v1.8.0`，保留 runtime 符号加载和私有日志接口补丁。
-`ascend950` 的私有 SDK 启用 multi-link 构建支持并关闭 relay，以支持显式选择多个 UDMA QP；
-该架构的 `mte_udma` 默认运行时 QP 数为 `2`，MTE 为 `1`。修改原生默认值或构建选项后须重建制品。
+`ascend950` 的私有 SDK 启用 multi-link 构建支持并关闭 relay，以支持运行时使用两个 UDMA QP。
+该架构的 `mte_udma` 运行时 QP 数为 `2`，MTE 为 `1`。修改原生默认值或构建选项后须重建制品。
 
 SHMEM没有独立对外构建开关。根 `bash build.sh` 必须构建 Torch Multicore 及其必需的 SHMEM，
 任一组件失败则停止产包。内部 `shmem/build.sh` 准备 SDK/ops；Runtime 和 Torch binding 由统一构建控制器按框架与架构编译、测试和加载校验。

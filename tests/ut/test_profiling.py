@@ -358,7 +358,7 @@ def test_task_capture_modes_serialize_without_mutating_the_business_runtime():
     runtime = PreparedDiagnosticRuntime(ComputeGraph(), config, DiagnosticSpec("Custom"),
                                         parameter_count=0, tensor_factory=bytes, rank=0, device_id=0)
     original = bytes(config)
-    profiles = [_PreparedProfileRuntime(runtime, lightweight=enabled) for enabled in (False, True)]
+    profiles = [_PreparedProfileRuntime(runtime, capture_mode=mode) for mode in ("task", "task_unfenced")]
     modes = [struct.unpack_from("<I", profile.profile_runtime_config_tensor, RuntimeConfigC.diagnostic_mode.offset)[0]
              for profile in profiles]
     assert modes == [1, 4]

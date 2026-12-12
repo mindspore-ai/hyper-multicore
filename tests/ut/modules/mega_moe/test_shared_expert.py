@@ -28,7 +28,7 @@ from hyper_multicore.scheduler.config import (
 )
 from hyper_multicore.scheduler.graph import OpType
 from hyper_multicore.tasks import _cann_tiling, bmm_mxfp8
-from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, make_mx_bmm_tiling
+from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, clear_mx_bmm_tiling_cache, make_mx_bmm_tiling
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
 
 
@@ -52,6 +52,13 @@ def compile_platform(monkeypatch):
         state.update(zip(state, settings))
 
     platform = SimpleNamespace(get_soc_spec=state.__getitem__, set_current_compile_soc_info=switch)
+    opts = {"enable_deterministic_mode": False, "deterministic_level": 0}
+    tbe = SimpleNamespace(
+        _RT_BANK_CACHE="", get_op_context=lambda: None,
+        op_context=SimpleNamespace(get_context=lambda: None), OpContext=type("OpContext", (), {}),
+        get_current_build_config=opts.__getitem__,
+    )
+    monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", tbe)
     monkeypatch.setitem(sys.modules, "tbe.common", SimpleNamespace(platform=platform))
     monkeypatch.setattr(torch.npu, "get_device_name", lambda _: "Ascend950DT_9582")
     return state
@@ -103,7 +110,7 @@ def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platf
 
     monkeypatch.setitem(sys.modules, "tbe.common.utils.op_tiling", SimpleNamespace(do_op_tiling=cann_tiler))
     monkeypatch.setattr(torch.npu, "device", use_device)
-    make_mx_bmm_tiling.cache_clear()
+    clear_mx_bmm_tiling_cache()
     try:
         newer = make_mx_bmm_tiling(layout, *dims, output_bytes, 32, device=target_device)
         assert newer.key == key
@@ -115,7 +122,7 @@ def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platf
         assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
         assert active_device.index == 0
     finally:
-        make_mx_bmm_tiling.cache_clear()
+        clear_mx_bmm_tiling_cache()
 
 
 def test_bmm_tiler_reuses_cann_registration_for_a_new_shape(monkeypatch, compile_platform):
@@ -150,8 +157,52 @@ def test_bmm_tiler_reuses_cann_registration_for_a_new_shape(monkeypatch, compile
         entry.assert_called_once()
         assert tuple(compile_platform.values()) == ("Ascend310B1", "AiCore", 1)
     finally:
-        make_mx_bmm_tiling.cache_clear()
+        clear_mx_bmm_tiling_cache()
         _cann_tiling._compile_tiler.cache_clear()
+
+
+def test_default_build_config_shortcut_respects_live_cann_context(monkeypatch):
+    """Only an empty live config can use the CANN default-value reader."""
+    default = Mock(side_effect={"enable_deterministic_mode": False, "deterministic_level": 0}.__getitem__)
+    scoped = Mock(side_effect={"enable_deterministic_mode": True, "deterministic_level": 2}.__getitem__)
+    context = SimpleNamespace(config={})
+    monkeypatch.setattr(_cann_tiling, "_tbe_build_config", lambda: (scoped, default, lambda: context))
+    tbe = SimpleNamespace(get_current_build_config=scoped)
+    assert _cann_tiling._deterministic_config(tbe) == (False, 0)
+    scoped.assert_not_called()
+    context.config = {"tir.deterministic_level": 2}
+    assert _cann_tiling._deterministic_config(tbe) == (True, 2)
+
+
+def test_bmm_tiler_revisits_dynamic_shapes_and_separates_contexts(monkeypatch, compile_platform):
+    """Reuse recurrent shapes and recompute results from a different CANN context."""
+    tbe = sys.modules["tbe.common.utils.op_tiling"]
+    options = {"enable_deterministic_mode": False, "deterministic_level": 0}
+    monkeypatch.setattr(tbe, "get_current_build_config", options.__getitem__)
+    calls = []
+
+    def provider(_device, _cubes, inputs, output, _attrs):
+        shape = (*output["shape"], inputs[0]["shape"][1])
+        calls.append((shape, options["enable_deterministic_mode"], tbe._RT_BANK_CACHE))
+        return {"tiling_key": 0x20014, "tiling_data": _bmm_data(shape)}
+
+    monkeypatch.setattr(bmm_mxfp8, "_native_tiling", provider)
+    clear_mx_bmm_tiling_cache()
+    try:
+        def tile(rows):
+            return make_mx_bmm_tiling("NT", rows, 2560, 3584, 2, 32, device="npu:0")
+
+        base = tile(4096)
+        tail = tile(4094)
+        assert tile(4096) is base and tile(4094) is tail and len(calls) == 2
+        options["enable_deterministic_mode"] = True
+        assert tile(4096) is not base and len(calls) == 3
+        monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/different-opp")
+        assert tile(4096) is not base and len(calls) == 4
+        monkeypatch.setattr(tbe, "_RT_BANK_CACHE", "tuning-bank")
+        assert tile(4096) is not tile(4096) and len(calls) == 6
+    finally:
+        clear_mx_bmm_tiling_cache()
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -184,7 +235,7 @@ def test_shared_tilings_switch_platform_once_on_cache_miss(monkeypatch, compile_
         return {"tiling_key": key, "tiling_data": _bmm_data(calls[-1])}
 
     monkeypatch.setattr(bmm_mxfp8, "quant_batch_matmul_tiling", cann_tiler)
-    make_mx_bmm_tiling.cache_clear()
+    clear_mx_bmm_tiling_cache()
     try:
         if fail:
             with pytest.raises(ValueError, match=r"Shared expert down.*CANN tiling failed"):
@@ -198,7 +249,7 @@ def test_shared_tilings_switch_platform_once_on_cache_miss(monkeypatch, compile_
         enter_device.assert_called_once_with("npu:0")
         assert tuple(compile_platform.values()) == previous
     finally:
-        make_mx_bmm_tiling.cache_clear()
+        clear_mx_bmm_tiling_cache()
 
 
 @pytest.mark.parametrize("field_format,offset,value,message", [
@@ -211,12 +262,12 @@ def test_bmm_rejects_tiling_the_worker_cannot_execute(monkeypatch, field_format,
     data = bytearray(_bmm_data(dims))
     struct.pack_into(field_format, data, offset, value)
     monkeypatch.setattr(bmm_mxfp8, '_native_tiling', lambda *args: {"tiling_key": 0x20914, "tiling_data": data})
-    make_mx_bmm_tiling.cache_clear()
+    clear_mx_bmm_tiling_cache()
     try:
         with pytest.raises(ValueError, match=message):
             make_mx_bmm_tiling("NT", *dims, 2, 32, device='cpu')
     finally:
-        make_mx_bmm_tiling.cache_clear()
+        clear_mx_bmm_tiling_cache()
 
 
 def test_bmm_tiling_ignores_the_native_block_count(monkeypatch):
@@ -224,11 +275,11 @@ def test_bmm_tiling_ignores_the_native_block_count(monkeypatch):
     payload = _bmm_data(dims)
     provider = Mock(return_value={"tiling_key": 0x20010, "block_dim": 1, "tiling_data": payload})
     monkeypatch.setattr(bmm_mxfp8, '_native_tiling', provider)
-    make_mx_bmm_tiling.cache_clear()
+    clear_mx_bmm_tiling_cache()
     try:
         assert make_mx_bmm_tiling('NN', *dims, 2, 32, device='cpu') == MxBmmTiling(0x20010, payload)
     finally:
-        make_mx_bmm_tiling.cache_clear()
+        clear_mx_bmm_tiling_cache()
 
 
 def test_shared_inference_skips_unsupported_backward(monkeypatch):
@@ -623,7 +674,7 @@ def test_shared_weight_gradients_participate_in_existing_route_agreement():
     """A rank with only a shared gradient must still participate in backward."""
     weights = (torch.ones(1), torch.ones(1))
     shared = (torch.ones(1, requires_grad=True), torch.ones(1))
-    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, device_route_capacity_factor=None)
+    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact")
     resources = SimpleNamespace(spec=spec, workspace=Mock(), placement=None)
     with patch.object(invocation, 'prepare_topk_route', return_value=object()) as route:
         with invocation.prepare_expert_invocation(

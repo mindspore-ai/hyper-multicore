@@ -25,15 +25,6 @@ namespace MulticoreRuntime {
 constexpr uint32_t PROFILE_TASK_INVALID_ID = 0xFFFFFFFF;
 
 constexpr uint32_t CYCLE_TRACE_RESERVED_WORDS = 9;
-constexpr uint32_t CYCLE_TRACE_WAVE_SUBMIT = 0x10020;
-constexpr uint32_t CYCLE_TRACE_TILE_FIX = 0x10021;
-constexpr uint32_t CYCLE_TRACE_EXPERT_TASK_COMPLETE = 0x10024;
-constexpr uint32_t CYCLE_TRACE_TILE_QUANT = 0x10025;
-constexpr uint32_t CYCLE_TRACE_TILE_READY_WAIT = 0x10026;
-constexpr uint32_t CYCLE_TRACE_TILE_TRIGGER = 0x10027;
-constexpr uint32_t CYCLE_TRACE_TILE_FIX_TRIGGER = 0x10028;
-// Column-block records store the logical N block in ownerId. The task supplies the expert.
-constexpr uint32_t CYCLE_TRACE_TILE_COLUMN_BLOCK = 0x10029;
 constexpr uint32_t CYCLE_TRACE_READY_QUEUE_WAIT = 0x10008;
 
 struct CycleTraceCoreHeader {

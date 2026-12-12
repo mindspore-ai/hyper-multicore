@@ -102,7 +102,7 @@ def test_mega_moe_mxfp8_shared_streamk(monkeypatch: pytest.MonkeyPatch, tmp_path
     """Check shared Stream-K scheduling, empty ranks and recovery under both transports."""
     monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", dispatch_mode)
     result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_shared_streamk", 2,
-                                    "_test_mega_moe_pangu_mxfp8_bitwise.py", heap_bytes=256 * 1024 * 1024)
+                                    "_test_mega_moe_mxfp8_bitwise.py", heap_bytes=256 * 1024 * 1024)
     statuses = {rank["status"] for rank in result["ranks"]}
     if statuses == {"unsupported"}:
         pytest.skip("shared MXFP8 Stream-K requires Ascend950")
@@ -116,7 +116,7 @@ def test_mega_moe_mxfp8_token_wave(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "pull")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_token_wave", 8,
-                                    "_test_mega_moe_pangu_mxfp8_bitwise.py")
+                                    "_test_mega_moe_mxfp8_bitwise.py")
     statuses = {rank["status"] for rank in result["ranks"]}
     if statuses == {"unsupported"}:
         pytest.skip("MXFP8 token wave requires Ascend950")
@@ -130,10 +130,22 @@ def test_mega_moe_mxfp8_token_wave_indexed_push(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_token_wave_indexed_push", 8,
-                                    "_test_mega_moe_pangu_mxfp8_bitwise.py", heap_bytes=2 * 1024**3)
+                                    "_test_mega_moe_mxfp8_bitwise.py", heap_bytes=2 * 1024**3)
     statuses = {rank["status"] for rank in result["ranks"]}
     if statuses == {"unsupported"}:
         pytest.skip("MXFP8 Token Wave indexed Push requires Ascend950")
+    assert statuses == {"passed"}
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+def test_mega_moe_mxfp8_framework_callbacks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Check invocation-owned offload and external gradients across streams."""
+    result = _run_acceptance_worker(monkeypatch, tmp_path, "test_mxfp8_framework_callbacks", 2,
+                                    "_test_mega_moe_mxfp8_bitwise.py", heap_bytes=256 * 1024 * 1024)
+    statuses = {rank["status"] for rank in result["ranks"]}
+    if statuses == {"unsupported"}:
+        pytest.skip("MXFP8 framework callbacks require arch35")
     assert statuses == {"passed"}
 
 
@@ -174,6 +186,15 @@ def test_mega_moe_level0_precision(monkeypatch) -> None:
           card_mark="allcards", essential_mark="essential")
 def test_mega_moe_fx_training(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Replay a BF16 joint FX graph and compare forward and gradients with eager."""
+    monkeypatch.delenv("HP_MEGA_MOE_DISPATCH_MODE", raising=False)
+    _run_acceptance_worker(monkeypatch, tmp_path, "test_mega_moe_fx_training", 2,
+                           "_test_mega_moe_dynamic_tokens.py")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+def test_mega_moe_fx_push_training(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Check the explicitly selected BF16 Push graph."""
     monkeypatch.setenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
     _run_acceptance_worker(monkeypatch, tmp_path, "test_mega_moe_fx_training", 2,
                            "_test_mega_moe_dynamic_tokens.py")

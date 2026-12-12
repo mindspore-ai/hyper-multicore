@@ -110,7 +110,7 @@ def test_permutation_fusion_follows_effective_capability(monkeypatch, route_mode
     )) as layer:
         spec = layer._resource_group.specification
         assert (spec["fuse_token_permute"], spec["fuse_token_unpermute"]) == (expected, expected)
-        assert (spec["device_route_capacity_factor"] is not None) == (route_mode == "bounded_device")
+        assert spec["route_mode"] == route_mode
 
 
 @pytest.mark.parametrize("name", ["fuse_token_permute", "fuse_token_unpermute"])
@@ -296,6 +296,16 @@ def test_invalid_prioritize_shared_fails_on_construction(priority, shared, error
             precision='mxfp8', shared_intermediate_size=shared,
             tuning_options=MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(prioritize_shared=priority)),
         )
+
+
+def test_wave_ignores_public_lookahead_after_validation():
+    """Normalize distinct legal Wave window values before configuring resources."""
+    assert describe_schedule_policy("token_wave")["queue_ready_lookahead"] is None
+    normalized = [
+        validate_schedule_options(MegaMoeSchedulerOptions(policy="token_wave", queue_ready_lookahead=value))
+        for value in (1, 8, 256)
+    ]
+    assert normalized == [MegaMoeSchedulerOptions(policy="token_wave")] * 3
 
 
 @pytest.mark.parametrize('value', [True, None, -1, 0, 257, 1.0, '8'])

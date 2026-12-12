@@ -123,3 +123,37 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
     with torch.no_grad():
         execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
     assert len(offloaded) == 1
+
+
+def test_framework_preflight_rejects_a_peer_before_device_backward(monkeypatch):
+    """A local success follows a peer failure before entering device execution."""
+    from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd
+
+    shape = (1, 64, 64)
+    roots = tuple(torch.zeros(shape, dtype=torch.bfloat16) for _ in range(2))
+    for root in roots:
+        physical(root, shape)
+    x = torch.ones((4, 64), dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones((4, 1), requires_grad=True)
+
+    class Execution:
+        def forward(self, hidden, *_):
+            return MXFP8ForwardState(hidden.clone(), (), None)
+
+        def backward(self, *_):
+            pytest.fail("a peer callback failure must stop before native backward")
+
+    calls = []
+    group = object()
+
+    def report_peer_error(status, *, op, group):
+        assert int(status.item()) == 0 and op == autograd.dist.ReduceOp.MAX
+        calls.append(group)
+        status.fill_(1)
+
+    monkeypatch.setattr(autograd.dist, "all_reduce", report_peer_error)
+    result = execute_mxfp8_experts(x, *roots, None, probs, (shape, shape), Execution(),
+                                  weight_grad_buffers=lambda _: None, callback_group=group)
+    with pytest.raises(RuntimeError, match="backward callback preparation failed on another EP rank"):
+        result.sum().backward()
+    assert calls == [group]
