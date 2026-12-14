@@ -21,6 +21,7 @@ __all__ = [
     "release",
 ]
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -201,6 +202,10 @@ def _validate_active_root(selected_group: Any, dist: Any, heap_size_bytes: int |
         config = _load_native()._debug_state()["config"]  # pylint: disable=protected-access
         if config["heap_size_bytes"] < heap_size_bytes:
             raise RuntimeError("active SHMEM heap is smaller than the requested managed layout")
+        active_engine = config.get("data_engine")
+        requested_engine = os.getenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE")
+        if "mte_roce" in (active_engine, requested_engine) and active_engine != requested_engine:
+            raise RuntimeError("Set mte_roce before creating MegaMoE and acquiring its SHMEM Root")
     if dist.is_initialized() != _root_uses_distributed:
         raise RuntimeError("torch.distributed state changed during the active SHMEM Runtime lifecycle")
     if dist.is_initialized() and selected_group is not _root_group:
@@ -471,6 +476,7 @@ def _restart(
         torch, dist = _torch_modules()
         destructive_started = False
         current_stage = "Preflight"
+        required_mte_peers: frozenset[int] | None = None
 
         def run_stage(stage: str, operation: Callable[[], Any]) -> float:
             """Run one converged restart stage under a stable diagnostic label."""
@@ -485,6 +491,7 @@ def _restart(
 
         def preflight() -> tuple[Any, ...]:
             """Capture and validate the complete local pre-destructive state."""
+            nonlocal required_mte_peers
             if _runtime_invalidated:
                 raise _RuntimeUnavailableError(_INVALIDATED_RUNTIME_MESSAGE)
             if _users != 1:
@@ -510,6 +517,11 @@ def _restart(
                 raise RuntimeError("current NPU device differs from the SHMEM Runtime device")
             if torch.npu.is_current_stream_capturing():
                 raise RuntimeError("SHMEM restart is unavailable during graph capture")
+            if native_state["config"].get("data_engine") == "mte_roce":
+                if os.getenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE") != "mte_roce":
+                    raise RuntimeError("SHMEM restart requires keeping mte_roce for the active Root")
+                # Rank-local mappings need not match other ranks, but retained plans may depend on each one.
+                required_mte_peers = frozenset(native_state["mte_peers"])
             business_state = preflight_hook()
             current_manifest, target_manifest = _validate_replacements(
                 replacements,
@@ -577,6 +589,11 @@ def _restart(
                 native_state = native._debug_state()  # pylint: disable=protected-access
                 if int(native_state["device_index"]) != _device_index:
                     raise RuntimeError("SHMEM Runtime restarted on a different NPU device")
+                if required_mte_peers is not None:
+                    if native_state["config"].get("data_engine") != "mte_roce":
+                        raise RuntimeError("SHMEM Runtime changed the active mte_roce data engine")
+                    if not required_mte_peers.issubset(native_state["mte_peers"]):
+                        raise RuntimeError("SHMEM Runtime lost MTE reachability required by retained plans")
 
             stages_ms["initialize_ms"] = run_stage(
                 "Initialize",

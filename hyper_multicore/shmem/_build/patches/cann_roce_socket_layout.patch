@@ -1,0 +1,155 @@
+diff --git a/src/host/utils/under_api/dl_hccp_api.cpp b/src/host/utils/under_api/dl_hccp_api.cpp
+index 8b77cd6..d3b99e8 100644
+--- a/src/host/utils/under_api/dl_hccp_api.cpp
++++ b/src/host/utils/under_api/dl_hccp_api.cpp
+@@ -12,7 +12,6 @@
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
+ #include <algorithm>
+-#include <atomic>
+ #include <cstdio>
+ #include <cstring>
+ #include <sstream>
+@@ -121,15 +120,15 @@ Result DlHccpApi::LoadLibrary()
+ 
+     DL_LOAD_SYM(gTsdOpen, tsdOpenFunc, tsdHandle, "TsdOpen");
+ 
+-    /* 探测 libra.so 的 SocketConnectInfoT 布局(224/232); 探测失败时降级为 V1 直传(等价于兼容层引入前的行为),
+-     * 避免因个别环境(如容器 overlayfs)下镜像定位失败而连带关闭整个 RDMA 能力 */
++    // Use batched V2 calls only when the library exposes the diagnostic marker.
++    // Older libraries and V2 builds without the marker accept single padded records.
+     bool strideDetected = true;
+     gConnectInfoStride = DetectConnectInfoStride(reinterpret_cast<void*>(gRaSocketBatchConnect));
+     if (gConnectInfoStride != sizeof(HccpSocketConnectInfo) && gConnectInfoStride != sizeof(HccpSocketConnectInfoV2)) {
+         SHM_LOG_WARN(
+             "Cannot detect SocketConnectInfoT layout of ["
+             << gRaLibName << "], got stride=" << gConnectInfoStride
+-            << ", fall back to V1 pass-through, stride=" << sizeof(HccpSocketConnectInfo));
++            << ", use single padded socket records, host stride=" << sizeof(HccpSocketConnectInfo));
+         gConnectInfoStride = sizeof(HccpSocketConnectInfo);
+         strideDetected = false;
+     }
+@@ -142,8 +141,8 @@ Result DlHccpApi::LoadLibrary()
+         "LoadLibrary for DlHccpApi success, libra=" << libPath << ", SocketConnectInfoT stride=" << gConnectInfoStride
+                                                     << (gConnectInfoStride == sizeof(HccpSocketConnectInfoV2) ?
+                                                             " (V2, conn array auto-converted)" :
+-                                                        strideDetected ? " (V1, conn array used as-is)" :
+-                                                                         " (V1, degraded, conn array used as-is)"));
++                                                        strideDetected ? " (no V2 marker, single padded socket records)" :
++                                                                         " (single padded socket records)"));
+     gLoaded = true;
+     return ACLSHMEM_SUCCESS;
+ }
+@@ -275,7 +274,7 @@ int DlHccpApi::DetectStrideFromImage(const char* imagePath)
+      * (该串位于 .rodata, V1(224) 版本无此字段), 只读镜像、不解析指令, 与宿主指令集无关:
+      *   优先按 dev/ino 匹配 /proc/self/maps 定位本库可读映射段, 扫描运行时镜像;
+      *   定位失败(如容器 overlayfs 下 stat 与 maps 的 dev/ino 不一致)时回退为直接扫描库文件内容;
+-     *   两者均无法判定 -> 返回 0, 由调用方降级为 V1。
++     *   两者均无法判定 -> 返回 0, 由调用方逐条提交补齐后的记录。
+      */
+     if (imagePath == nullptr) {
+         return 0;
+@@ -308,63 +307,60 @@ int DlHccpApi::DetectConnectInfoStride(void* funcAddr)
+ 
+ int DlHccpApi::RaSocketBatchConnect(HccpSocketConnectInfo conn[], uint32_t num)
+ {
+-    /* 首次调用时记录实际使用的布局, 便于环境排查 */
+-    static std::atomic<bool> layoutLogged(false);
+-    if (!layoutLogged.exchange(true)) {
+-        SHM_LOG_INFO(
+-            "RaSocketBatchConnect layout in use: stride="
+-            << gConnectInfoStride << " (host struct=" << sizeof(HccpSocketConnectInfo) << "), num=" << num
+-            << (gConnectInfoStride == sizeof(HccpSocketConnectInfo) ? ", direct pass-through" :
+-                                                                      ", convert host array to V2 before call"));
++    if (conn == nullptr || num == 0 ||
++        (gConnectInfoStride != sizeof(HccpSocketConnectInfo) && gConnectInfoStride != sizeof(HccpSocketConnectInfoV2))) {
++        return ACLSHMEM_INVALID_VALUE;
+     }
+-
+-    if (gConnectInfoStride == sizeof(HccpSocketConnectInfo)) {
+-        return gRaSocketBatchConnect(conn, num);
++    std::vector<HccpSocketConnectInfoV2> padded(num);
++    for (uint32_t i = 0; i < num; ++i) {
++        padded[i].handle = conn[i].handle;
++        padded[i].remoteIp = conn[i].remoteIp;
++        padded[i].port = conn[i].port;
++        std::memcpy(padded[i].tag, conn[i].tag, sizeof(padded[i].tag));
+     }
+     if (gConnectInfoStride == sizeof(HccpSocketConnectInfoV2)) {
+-        /* V2(232) 布局: 转换后调用, tagChkDis 置 false 保持 tag 校验行为与旧版一致 */
+-        std::vector<HccpSocketConnectInfoV2> connV2(num);
+-        for (uint32_t i = 0; i < num; ++i) {
+-            connV2[i].handle = conn[i].handle;
+-            connV2[i].remoteIp = conn[i].remoteIp;
+-            connV2[i].port = conn[i].port;
+-            std::memcpy(connV2[i].tag, conn[i].tag, sizeof(connV2[i].tag));
+-            connV2[i].tagChkDis = false;
+-            std::memset(connV2[i].resv, 0, sizeof(connV2[i].resv));
+-        }
+-        return gRaSocketBatchConnect(reinterpret_cast<HccpSocketConnectInfo*>(connV2.data()), num);
++        return gRaSocketBatchConnect(reinterpret_cast<HccpSocketConnectInfo*>(padded.data()), num);
+     }
+-    return ACLSHMEM_DL_FUNC_FAILED;
++    // Some RA library builds use the V2 ABI without the diagnostic string
++    // used by the probe. One zero-padded record works with both array strides.
++    for (auto& entry : padded) {
++        const int ret = gRaSocketBatchConnect(reinterpret_cast<HccpSocketConnectInfo*>(&entry), 1);
++        if (ret != 0) return ret;
++    }
++    return ACLSHMEM_SUCCESS;
+ }
+ 
+ namespace {
+ 
+ int RaSocketListenCompat(raSocketListenStartFunc func, int stride, HccpSocketListenInfo conn[], uint32_t num)
+ {
+-    /* stride 为 connect 结构体步长(224/232), 与 listen 布局同代次: V1<->24B, V2<->32B */
+-    if (stride == sizeof(HccpSocketConnectInfo)) {
+-        return func(conn, num);
++    if (conn == nullptr || num == 0 ||
++        (stride != sizeof(HccpSocketConnectInfo) && stride != sizeof(HccpSocketConnectInfoV2))) {
++        return ACLSHMEM_INVALID_VALUE;
+     }
++    std::vector<HccpSocketListenInfoV2> padded(num);
++    for (uint32_t i = 0; i < num; ++i) {
++        padded[i].handle = conn[i].handle;
++        padded[i].port = conn[i].port;
++        padded[i].phase = conn[i].phase;
++        padded[i].err = conn[i].err;
++    }
++    int ret = ACLSHMEM_SUCCESS;
+     if (stride == sizeof(HccpSocketConnectInfoV2)) {
+-        std::vector<HccpSocketListenInfoV2> connV2(num);
+-        for (uint32_t i = 0; i < num; ++i) {
+-            connV2[i].handle = conn[i].handle;
+-            connV2[i].port = conn[i].port;
+-            connV2[i].phase = conn[i].phase;
+-            connV2[i].err = conn[i].err;
+-            connV2[i].tagChkDis = false; /* 保持与旧版一致的 tag 校验行为 */
+-            std::memset(connV2[i].resv, 0, sizeof(connV2[i].resv));
+-        }
+-        const int ret = func(reinterpret_cast<HccpSocketListenInfo*>(connV2.data()), num);
+-        for (uint32_t i = 0; i < num; ++i) {
+-            conn[i].handle = connV2[i].handle;
+-            conn[i].port = connV2[i].port;
+-            conn[i].phase = connV2[i].phase;
+-            conn[i].err = connV2[i].err;
++        ret = func(reinterpret_cast<HccpSocketListenInfo*>(padded.data()), num);
++    } else {
++        for (auto& entry : padded) {
++            ret = func(reinterpret_cast<HccpSocketListenInfo*>(&entry), 1);
++            if (ret != 0) break;
+         }
+-        return ret;
+     }
+-    return ACLSHMEM_DL_FUNC_FAILED;
++    for (uint32_t i = 0; i < num; ++i) {
++        conn[i].handle = padded[i].handle;
++        conn[i].port = padded[i].port;
++        conn[i].phase = padded[i].phase;
++        conn[i].err = padded[i].err;
++    }
++    return ret;
+ }
+ } /* namespace */
+ 

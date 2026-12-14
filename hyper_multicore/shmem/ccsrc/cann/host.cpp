@@ -162,13 +162,18 @@ runtime::Status CannFailureWithoutCode(std::string_view operation, std::string_v
   return runtime::Status{runtime::ErrorCode::CannError, std::nullopt, std::move(message), summary};
 }
 
-runtime::Result<data_op_engine_type_t> DataEngineMask(runtime::DataEngine data_engine) {
-  if (data_engine == runtime::DataEngine::Mte) {
+runtime::Result<data_op_engine_type_t> DataEngineMask(const InitOptions &options) {
+  if (options.data_engine == runtime::DataEngine::Mte ||
+      (options.data_engine == runtime::DataEngine::MteRoce && options.root_size == 1)) {
     return runtime::Result<data_op_engine_type_t>::Success(ACLSHMEM_DATA_OP_MTE);
   }
-  if (data_engine == runtime::DataEngine::MteUdma) {
+  if (options.data_engine == runtime::DataEngine::MteUdma) {
     return runtime::Result<data_op_engine_type_t>::Success(
         static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA));
+  }
+  if (options.data_engine == runtime::DataEngine::MteRoce) {
+    return runtime::Result<data_op_engine_type_t>::Success(
+      static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE));
   }
   return runtime::Result<data_op_engine_type_t>::Failure(
     InvalidArgument("data_engine must be a supported Runtime DataEngine value"));
@@ -228,7 +233,7 @@ runtime::Status initialize(const InitOptions &options) {
                            " bytes, but got size=" + std::to_string(options.effective_bootstrap_endpoint.size()));
   }
 
-  const auto data_engine_mask = DataEngineMask(options.data_engine);
+  const auto data_engine_mask = DataEngineMask(options);
   if (!data_engine_mask.ok()) {
     return data_engine_mask.error();
   }
@@ -298,6 +303,16 @@ runtime::Status initialize(const InitOptions &options) {
   const std::string_view init_detail = init_capture.finish();
   return init_status == ACLSHMEM_SUCCESS ? Success()
                                          : initialization_failure(options, init_status, memory, init_detail);
+}
+
+std::vector<int32_t> mte_peers(int32_t root_rank, int32_t root_size) {
+  std::vector<int32_t> peers;
+  for (int32_t pe = 0; pe < root_size; ++pe) {
+    if (pe != root_rank && hpshmem_peer_mte_reachable(pe) != 0) {
+      peers.push_back(pe);
+    }
+  }
+  return peers;
 }
 
 runtime::Status finalize() {

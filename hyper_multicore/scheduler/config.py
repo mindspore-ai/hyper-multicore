@@ -42,7 +42,8 @@ DEFAULT_DEPENDENCY_POLL_INTERVAL_US = 0
 FAST_DEPENDENCY_POLL_INTERVAL_US = 5
 EVENT_INVALID_ID         = 0xFFFFFFFF
 SITU_RUNTIME_PROTOCOL_VERSION = 2
-RUNTIME_PROTOCOL_VERSION = 3
+MOE_ROCE_PROTOCOL = 4
+RUNTIME_PROTOCOL_VERSION = 7
 
 
 def mega_moe_event_capacity(num_experts: int, ep_size: int, compute_stages: int = 3) -> int:
@@ -140,6 +141,7 @@ class EventType(IntEnum):
     EVENT_LAUNCH_DEPENDENT_TASKS = 903
     EVENT_END_OF_TASK_GRAPH      = 910
     EVENT_TERMINATION            = 911
+    EVENT_ROCE_CREDIT            = 912
     EVENT_INVALID                = 999
 
 
@@ -501,7 +503,7 @@ def validate_runtime_config(
             continue
         _validate_task_bounds(task, descriptor_index)
 
-        if task_type in SITU_TASKS and cfg.protocol_version < SITU_RUNTIME_PROTOCOL_VERSION:
+        if task_type in SITU_TASKS and not cfg.protocol_version & SITU_RUNTIME_PROTOCOL_VERSION:
             raise ValueError("SiTUGLU task requires runtime protocol 2 or 3")
         if task_type in ACTIVATION_TASKS:
             _validate_swiglu_task(task, descriptor_index, group_size)

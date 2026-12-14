@@ -28,7 +28,8 @@ constexpr uint32_t MIN_CUBE_WORKER_CAPACITY = 24;
 constexpr uint32_t MIN_GROUP_LIST_CAPACITY = 512;
 constexpr uint32_t ATOMIC_ADD_VALUE_LEN = 8;
 constexpr uint32_t SITU_RUNTIME_PROTOCOL_VERSION = 2;
-constexpr uint32_t RUNTIME_PROTOCOL_VERSION = 3;
+constexpr uint32_t MOE_ROCE_PROTOCOL = 4;
+constexpr uint32_t RUNTIME_PROTOCOL_VERSION = 7;
 
 constexpr uint32_t GROUP_LIST_CACHE_LINE_BYTES = 128;
 
@@ -122,6 +123,7 @@ enum class EventType : uint32_t {
   EVENT_LAUNCH_DEPENDENT_TASKS = 903,
   EVENT_END_OF_TASK_GRAPH = 910,
   EVENT_TERMINATION = 911,  // TASK_TERMINATE
+  EVENT_ROCE_CREDIT = 912,
   EVENT_INVALID = 999,
 };
 
@@ -203,6 +205,14 @@ struct RuntimeHeader {
   uint32_t padding[2];
 };
 static_assert(sizeof(RuntimeHeader) == 64);
+
+__aicore__ inline bool usesRoceCredits(__gm__ uint8_t *runtime) {
+  return (reinterpret_cast<__gm__ RuntimeHeader *>(runtime)->protocol_version & MOE_ROCE_PROTOCOL) != 0;
+}
+
+__aicore__ inline uint64_t getRoceCreditsOffset(uint64_t events, uint64_t peers) {
+  return events * INT32_T_SIZE + 2 * (peers + 1) * DATA_CACHE_LINE_SIZE;
+}
 
 // One queue contract for contiguous and strided task views.
 struct WorkerQueue {
@@ -560,6 +570,16 @@ __aicore__ inline bool isRuntimeStorageValid(__gm__ uint8_t *tiling, uint64_t ru
   if (!isRuntimeCapacityValid(tiling, event_bytes, capacity, events) ||
       !isReadyHandshakeStorageValid(tiling, event_bytes, events, ep_size)) {
     return false;
+  }
+  if (usesRoceCredits(tiling)) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+    if (ep_size < 2 || header->ready_event == 0 || !usesExplicitWorkerQueues(tiling) ||
+        event_bytes < getRoceCreditsOffset(events, ep_size) + 2ULL * ep_size * events * INT32_T_SIZE) {
+      return false;
+    }
+#else
+    return false;
+#endif
   }
   return isRuntimeTailValid(tiling, runtime_bytes, local_experts) && areTaskIndexCountsValid(tiling, capacity);
 }

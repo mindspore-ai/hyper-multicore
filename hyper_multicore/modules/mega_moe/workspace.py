@@ -29,10 +29,12 @@ import torch
 from hyper_multicore import _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
+    READY_CACHE_LINE_BYTES,
     event_workspace_bytes,
     mega_moe_event_capacity,
 )
 from hyper_multicore.shmem import _lifecycle
+from hyper_multicore.shmem._ordering import roce_submissions
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
 from .spec import MegaMoeSpec, _resolve_receive_capacity
@@ -68,11 +70,15 @@ def _workspace_allocation_specs(
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
     compute_stages: int = 3,
+    roce: bool = False,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
     data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
     event_bytes = event_workspace_bytes(ep_size, num_experts, compute_stages)
+    if roce and ep_size > 1:
+        # Two symmetric matrices hold received credits and each peer owner's sent totals.
+        event_bytes += 2 * ep_size * mega_moe_event_capacity(num_experts, ep_size, compute_stages) * 4
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
@@ -80,6 +86,15 @@ def _workspace_allocation_specs(
         ("forward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
+    if roce:
+        if dispatch_mode == "pull":
+            allocations += (("expert_buffer", allocation_spec(
+                (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
+        else:
+            allocations += (("source_buffer", allocation_spec(
+                (routed_slots, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
+        allocations += (("return_source_buffer", allocation_spec(
+            (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
     if apply_probs_before_fc2:
         # Cover every lossless destination before expert placement changes rows.
         allocations += (("probability_workspace", allocation_spec(
@@ -100,7 +115,7 @@ def _spec_workspace_bytes(
     )
     if receive_capacity is not None:
         capacity = receive_capacity
-    if specification.get("dispatch_mode", "push") == "pull":
+    if specification.get("dispatch_mode", "push") == "pull" and specification.get("transport_engine") != "roce":
         capacity = routed_slots
     allocations = _workspace_allocation_specs(
         dispatch_mode=specification.get("dispatch_mode", "push"),
@@ -110,6 +125,7 @@ def _spec_workspace_bytes(
         ep_size=specification["ep_size"],
         num_experts=_workspace_event_experts(specification),
         compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
+        roce=specification.get("transport_engine") == "roce",
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
     )
@@ -156,6 +172,7 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    return_source_buffer: Any | None = None
     routed_buffer: Any | None = None
     forward_event_counters: Any | None = None
     backward_event_counters: Any | None = None
@@ -171,6 +188,7 @@ class MegaMoeWorkspace:
     used: bool = False
     event_experts: int | None = None
     event_counter_bytes: int = MIN_EVENT_CAPACITY * 4
+    roce_credit_offset: int = 0
     forward_ready_initialized: bool = False
     backward_ready_initialized: bool = False
     capacity_floor: int = 0
@@ -194,8 +212,17 @@ class MegaMoeWorkspace:
             compute_stages=6 if precision == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
+            roce=self.transport_engine == "roce",
         )
         return allocations
+
+    def _set_event_layout(self, spec: MegaMoeSpec) -> None:
+        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
+        self.event_counter_bytes = mega_moe_event_capacity(
+            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        self.roce_credit_offset = 0
+        if self.transport_engine == "roce" and spec.ep_size > 1:
+            self.roce_credit_offset = self.event_counter_bytes + 2 * (spec.ep_size + 1) * READY_CACHE_LINE_BYTES
 
     def probabilities(self, spec: MegaMoeSpec) -> ProbabilityWorkspace:
         """Rebind aliases when heap storage or a retained plan's stride changes."""
@@ -263,6 +290,7 @@ class MegaMoeWorkspace:
         self.probability_views = None
         self.source_buffer = None
         self.expert_buffer = None
+        self.return_source_buffer = None
         for tensor, (field_name, _) in zip(tensors, targets):
             setattr(self, field_name, tensor)
         self.completion_stream = None
@@ -271,9 +299,7 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        self._set_event_layout(spec)
         self.forward_ready_initialized = False
         self.backward_ready_initialized = False
 
@@ -355,9 +381,7 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        self._set_event_layout(spec)
         created = []
         try:
             for field_name, allocation in allocations:
@@ -404,6 +428,8 @@ class MegaMoeWorkspace:
             raise ValueError("MegaMoe event counters are outside the reserved workspace")
         events[offset:self.event_counter_bytes].zero_()
         view = events[offset:] if offset else events
+        if self.roce_credit_offset:
+            events[self.roce_credit_offset:].zero_()
         if events.numel() == self.event_counter_bytes or ready_initialized:
             return view
 
@@ -439,6 +465,8 @@ class MegaMoeWorkspace:
             self.lease_stream = (torch.npu.current_stream(self.device)
                                  if getattr(self.device, "type", None) == "npu" else None)
             self._wait_for_completion(self.lease_stream)
+            if self.transport_engine == "roce":
+                roce_submissions.claim(self.lease_stream)
             self.in_use = True
 
     def release(self, *, stream: Any = None) -> None:
@@ -449,6 +477,8 @@ class MegaMoeWorkspace:
             if stream is None:
                 stream = torch.npu.current_stream(self.device)
             self.completion_event.record(stream)
+            if self.transport_engine == "roce":
+                roce_submissions.release(stream, self.completion_event)
             self.completion_stream = stream
             self.in_use = False
             self.lease_stream = None
@@ -457,7 +487,7 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
-        fields = ("source_buffer", "expert_buffer", "routed_buffer", "forward_event_counters",
+        fields = ("source_buffer", "expert_buffer", "return_source_buffer", "routed_buffer", "forward_event_counters",
                   "backward_event_counters", "probability_workspace")
         if self.closing:
             remaining = tuple(getattr(self, field) is not None for field in fields)
@@ -498,6 +528,7 @@ class MegaMoeWorkspace:
             empty = all(tensor is None for tensor in (
                 self.source_buffer,
                 self.expert_buffer,
+                self.return_source_buffer,
                 self.routed_buffer,
                 self.forward_event_counters,
                 self.backward_event_counters,

@@ -555,8 +555,12 @@ elif "--install" in args:
         (root / name).write_text("fixture")
 ''')
         cmake.chmod(0o755)
-        readelf = write(tools / "readelf",
-                        '#!/bin/bash\necho " (SONAME) [$(basename "${!#}")]"\necho " 1 hpshmem_log"\n')
+        # Keep writing after the matching SONAME so an early reader exit trips pipefail.
+        readelf = write(tools / "readelf", r"""#!/bin/bash
+echo " (SONAME) [$(basename "${!#}")]"
+echo " 1 hpshmem_log"
+printf '%131072s\n' 'trailing entries'
+""")
         readelf.chmod(0o755)
         common = fixture.project / "build/native/common" / os.uname().machine
         component = common / "payload"

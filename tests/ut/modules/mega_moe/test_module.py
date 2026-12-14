@@ -48,7 +48,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _resolve_communication_splits
 from hyper_multicore.scheduler.config import TaskSplitValue
 from tests.common.mark_utils import arg_mark
 
@@ -464,6 +464,32 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_roce_communication_split_defaults_preserve_explicit_overrides(self) -> None:
+        """Resolve omitted dispatch and combine sizes independently."""
+        cases = (
+            (None, MegaMoeTuningOptions(), (128, 128)),
+            ("mte", MegaMoeTuningOptions(), (128, 128)),
+            ("udma", MegaMoeTuningOptions(), (128, 128)),
+            ("roce", MegaMoeTuningOptions(), (4096, 4096)),
+            ("roce", MegaMoeTuningOptions(dispatch_mode="pull", dispatch_split=128), (128, 4096)),
+            ("roce", MegaMoeTuningOptions(combine_split=512), (4096, 512)),
+        )
+        for engine, tuning, expected in cases:
+            with self.subTest(engine=engine, tuning=tuning), patch.object(
+                    mega_moe_module, "requested_transport", return_value=engine):
+                layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                                       tuning_options=tuning)
+                self.addCleanup(layer.close)
+                spec = layer._resource_group.specification
+                self.assertEqual(_resolve_communication_splits(spec, engine), expected)
+                if engine == "roce":
+                    self.assertEqual((spec["dispatch_split"], spec["combine_split"]),
+                                     (tuning.dispatch_split, tuning.combine_split))
+                    self.assertEqual(_resolve_communication_splits(spec, "mte"),
+                                     (tuning.dispatch_split or 128, tuning.combine_split or 128))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_default_options_share_the_same_module_and_resources(self) -> None:
         """Feature: One model-facing executor type.
         Description: Compare implicit, explicit and normalized numerical and tuning defaults.
@@ -740,7 +766,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         tokens_per_expert = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
-                                                         apply_probs_before_fc2=False),
+                                                         apply_probs_before_fc2=False, transport_engine="mte"),
                                     plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
                                     plan_for_tokens=Mock())
         route = SimpleNamespace(execution_resources=None, weight_binding=None, checkpoint_record=None,
@@ -1010,6 +1036,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 return_value=bound_spec,
             ),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(
                 bf16_resources, "build_mega_moe_plan", return_value=object()
             ) as mock_build_plan,
@@ -1067,6 +1094,53 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_lazy_bind_rejects_unrequested_roce_root(self) -> None:
+        """An explicit MTE or default layer cannot inherit a RoCE Root acquired after construction."""
+        tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
+        for requested in ("mte", None):
+            spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, None, 0, 24,
+                               architecture=2201, transport_engine=requested)
+            manager = Mock(root_group=None, workspaces=[])
+            with (
+                self.subTest(requested=requested),
+                patch.object(common_resources, "bind_mega_moe_spec", return_value=spec),
+                patch.object(common_resources, "_get_heap_manager", return_value=manager),
+                patch.object(common_resources.shmem, "debug_state",
+                             return_value={"config": {"data_engine": "mte_roce"}}),
+                patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
+                self.assertRaisesRegex(RuntimeError, "Set mte_roce"),
+            ):
+                bf16_resources.BF16Resources(
+                    {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+                )
+            build_plan.assert_not_called()
+            manager.rollback_reservations.assert_called_once()
+            manager.detach_runtime.assert_called_once_with()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_mixed_root_binds_local_peer_mappings_before_planning(self) -> None:
+        """Freeze directly mapped Root ranks in each plan without inferring from rank order."""
+        tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
+        spec = MegaMoeSpec(128, 16, 8, 8, 2, None, 256, 4, None, 1, 24, transport_engine="roce")
+        manager = Mock(root_group=None, roce_fallback=True)
+        manager.workspace_spec.side_effect = lambda _: manager.bind.call_args.args[1]
+        root = {"config": {"data_engine": "mte_roce"}, "mte_peers": [0, 3]}
+        with (
+            patch.object(common_resources, "bind_mega_moe_spec", return_value=spec),
+            patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value=root),
+            patch.object(common_transport, "require_roce_backend"),
+            patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
+        ):
+            resources = bf16_resources.BF16Resources(
+                {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
+            )
+        build_plan.assert_called_once_with(replace(spec, mte_peers=(0, 3)), tensor.device)
+        self.assertEqual(resources.spec.mte_peers, (0, 3))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_execution_resource_construction_failure_rolls_back_manager_state(self) -> None:
         """Feature: construction failure rolls back manager state.
         Description: Fail plan creation after attaching the sole Runtime reference.
@@ -1087,6 +1161,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 return_value=bound_spec,
             ),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(
                 bf16_resources, "build_mega_moe_plan",
                 side_effect=RuntimeError("plan failed"),
@@ -1134,6 +1209,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             patch.object(common_resources, "bind_mega_moe_spec", return_value=bound_spec),
             patch.object(common_resources, "_workspace_layout", return_value=object()),
             patch.object(common_resources, "_get_heap_manager", return_value=manager),
+            patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
             patch.object(bf16_resources, "build_mega_moe_plan", side_effect=RuntimeError("plan failed")),
             self.assertRaisesRegex(RuntimeError, "plan failed"),
         ):

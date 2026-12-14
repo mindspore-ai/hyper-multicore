@@ -12,25 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Order consumer submissions sharing one process-wide set of UDMA QP0 queues."""
+"""Order consumer submissions sharing one process-wide set of QP0 queues."""
 from threading import Lock
 from typing import Any
 
 
 class SubmissionOrder:
     """Reuse consumer completion events; do not add synchronizations or device records."""
-    def __init__(self) -> None:
+    def __init__(self, transport: str = "UDMA") -> None:
         """Initialize the submission lease and reusable completion event."""
         self._lock = Lock()
         self._active = False
         self._stream_key = None
         self._completion = None
+        self._transport = transport
 
     def claim(self, stream: Any) -> None:
         """Acquire QP0 ownership and wait for a different logical stream."""
         with self._lock:
             if self._active:
-                raise RuntimeError("UDMA QP0 queues already have an active submission")
+                raise RuntimeError(f"{self._transport} QP0 queues already have an active submission")
             if self._completion is not None and self._stream_key != (stream.device, stream.stream_id):
                 stream.wait_event(self._completion)
             self._active = True
@@ -39,10 +40,11 @@ class SubmissionOrder:
         """Release QP0 ownership with the submitted completion event."""
         with self._lock:
             if not self._active:
-                raise RuntimeError("UDMA QP0 submission released without a lease")
+                raise RuntimeError(f"{self._transport} QP0 submission released without a lease")
             self._stream_key = (stream.device, stream.stream_id)
             self._completion = completion
             self._active = False
 
 
 udma_submissions = SubmissionOrder()
+roce_submissions = SubmissionOrder("RoCE")

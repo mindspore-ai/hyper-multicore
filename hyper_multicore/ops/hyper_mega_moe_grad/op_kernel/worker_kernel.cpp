@@ -125,6 +125,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     if (!IsMoeTaskOptionsValid(task_desc, WORKSPACE_IDX)) AscendC::Trap();
     ValidateSituLaunch(task_desc, TaskType::TASK_SITU_GLU_GRAD, 24,
                        this->runtimeConfigPtr, input_list[TILING_IDX]);
+    if (MulticoreMoE::InvocationProtocol::TransferRoce<DTYPE_DISPATCH_TARGET>(*this, task_desc)) return;
     switch (task_desc.task_type) {
       case TaskType::TASK_BEGIN_TASK_GRAPH:
         break;

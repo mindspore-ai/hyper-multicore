@@ -1,0 +1,208 @@
+diff --git a/src/host/transport/device_rdma/device_qp_manager.cpp b/src/host/transport/device_rdma/device_qp_manager.cpp
+--- a/src/host/transport/device_rdma/device_qp_manager.cpp
++++ b/src/host/transport/device_rdma/device_qp_manager.cpp
+@@ -7,6 +7,10 @@
+  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+  * See LICENSE in the root of the software repository for the full text of the License.
+  */
++#include <map>
++#include <mutex>
++#include <string>
++#include <tuple>
+ #include "shmemi_logger.h"
+ #include "dl_hccp_api.h"
+ #include "device_qp_manager.h"
+@@ -36,8 +40,7 @@
+ 
+ void *DeviceQpManager::CreateLocalSocket() noexcept
+ {
+-    void *socketHandle = nullptr;
+-    HccpRdev rdev;
++    HccpRdev rdev{};
+     rdev.phyId = deviceId_;
+     rdev.family = (deviceAddress_.type == IpV4) ? AF_INET : AF_INET6;
+     if (deviceAddress_.type == IpV4) {
+@@ -45,13 +48,33 @@
+     } else if (deviceAddress_.type == IpV6) {
+         rdev.localIp.addr6 = deviceAddress_.ip.ipv6.sin6_addr;
+     }
+-    auto ret = DlHccpApi::RaSocketInit(HccpNetworkMode::NETWORK_OFFLINE, rdev, socketHandle);
+-    if (ret != 0) {
+-        SHM_LOG_ERROR("initialize socket handle failed: " << ret);
+-        return nullptr;
++    auto open = [&rdev]() -> void * {
++        void *handle = nullptr;
++        auto ret = DlHccpApi::RaSocketInit(HccpNetworkMode::NETWORK_OFFLINE, rdev, handle);
++        if (ret != 0) {
++            SHM_LOG_ERROR("initialize socket handle failed: " << ret);
++            return nullptr;
++        }
++        return handle;
++    };
++    if (!externalRa_) {
++        return open();
+     }
+ 
+-    return socketHandle;
++    // RaSocketDeinit clears all connections on this local IP, including HCCL's.
++    // Only the RA owner can do that. Keep one host control handle per borrowed NIC
++    // for the process lifetime. Never re-enter RA from a static destructor.
++    using Nic = std::tuple<uint32_t, int, std::string>;
++    static std::mutex mutex;
++    static std::map<Nic, void *> handles;
++    const auto bytes = rdev.family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr);
++    Nic nic{deviceId_, rdev.family, std::string(reinterpret_cast<const char *>(&rdev.localIp), bytes)};
++    std::lock_guard<std::mutex> lock(mutex);
++    auto &handle = handles[nic];
++    if (handle == nullptr) {
++        handle = open();
++    }
++    return handle;
+ }
+ 
+ int DeviceQpManager::CreateServerSocket() noexcept
+@@ -90,7 +113,9 @@
+     }
+     if (!successListen) {
+         SHM_LOG_ERROR(rankId_ << " start to listen server socket failed.");
+-        DlHccpApi::RaSocketDeinit(socketHandle);
++        if (!externalRa_) {
++            DlHccpApi::RaSocketDeinit(socketHandle);
++        }
+         return ACLSHMEM_DL_FUNC_FAILED;
+     }
+ 
+@@ -113,7 +138,9 @@
+     if (ret != 0) {
+         SHM_LOG_INFO("stop to listen on port: " << listenInfo.port << " return: " << ret);
+     }
+-    (void)DlHccpApi::RaSocketDeinit(serverSocketHandle_);
++    if (!externalRa_) {
++        (void)DlHccpApi::RaSocketDeinit(serverSocketHandle_);
++    }
+     serverSocketHandle_ = nullptr;
+ }
+ }
+diff --git a/src/host/transport/device_rdma/device_qp_manager.h b/src/host/transport/device_rdma/device_qp_manager.h
+--- a/src/host/transport/device_rdma/device_qp_manager.h
++++ b/src/host/transport/device_rdma/device_qp_manager.h
+@@ -48,6 +48,7 @@
+     const hybm_role_type rankRole_;
+     mf_sockaddr deviceAddress_;
+     void *serverSocketHandle_{nullptr};
++    bool externalRa_{false};
+ };
+ }
+ }
+diff --git a/src/host/transport/device_rdma/device_rdma_transport_manager.cpp b/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
+--- a/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
++++ b/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
+@@ -104,7 +104,8 @@
+     mf_sockaddr deviceAddr;
+     InitializeDeviceAddress(deviceAddr);
+     if (role_ == hybm_role_type::HYBM_ROLE_PEER) {
+-        qpManager_ = std::make_shared<FixedRanksQpManager>(userId, phyId_, rankId_, rankCount_, deviceAddr);
++        qpManager_ = std::make_shared<FixedRanksQpManager>(
++            userId, phyId_, rankId_, rankCount_, deviceAddr, !raReferenced_);
+     } else {
+         qpManager_ = std::make_shared<DynamicRanksQpManager>(
+             userId, phyId_, rankId_, rankCount_, deviceAddr, role_ == hybm_role_type::HYBM_ROLE_RECEIVER);
+diff --git a/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp b/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
+--- a/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
++++ b/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
+@@ -26,9 +26,11 @@
+ static constexpr uint32_t QP_MODE = 2;
+ 
+ FixedRanksQpManager::FixedRanksQpManager(
+-    uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet) noexcept
++    uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount,
++    mf_sockaddr devNet, bool externalRa) noexcept
+     : DeviceQpManager(deviceId, rankId, rankCount, devNet, hybm_role_type::HYBM_ROLE_PEER)
+ {
++    externalRa_ = externalRa;
+     userDeviceId_ = userDeviceId;
+     trafficClass_ = GetEnvUint8("HCCL_RDMA_TC", DEFAULT_RDMA_TC, 0, 255, true);
+     serviceLevel_ = GetEnvUint8("HCCL_RDMA_SL", DEFAULT_RDMA_SL, 0, 7);
+@@ -305,7 +307,7 @@
+ 
+ int FixedRanksQpManager::GenerateWhiteList() noexcept
+ {
+-    std::vector<HccpSocketWhiteListInfo> whitelist;
++    auto& whitelist = serverWhitelist_;
+     for (auto it = currentRanksInfo_.begin(); it != currentRanksInfo_.end(); ++it) {
+         if (it->first <= rankId_) {
+             continue; // small id as server, large id as client
+@@ -339,6 +341,7 @@
+         std::vector<HccpSocketWhiteListInfo> currentBatch(batchStart, batchEnd);
+         auto ret = DlHccpApi::RaSocketWhiteListAdd(serverSocketHandle_, currentBatch.data(), currentBatch.size());
+         if (ret != 0) {
++            whitelist.resize(i); // Only remove batches that we actually installed.
+             SHM_LOG_ERROR(rankId_ << " socket handle add white list failed: " << ret);
+             return ACLSHMEM_INNER_ERROR;
+         }
+@@ -730,8 +733,17 @@
+ 
+ void FixedRanksQpManager::CloseServerConnections() noexcept
+ {
++    // BatchClose still uses the server handle. Release our entries before stopping the listener.
++    CloseConnections(serverConnections_);
++    for (size_t i = 0; i < serverWhitelist_.size(); i += RA_MAX_BATCH_NUM) {
++        const auto count = std::min<size_t>(RA_MAX_BATCH_NUM, serverWhitelist_.size() - i);
++        auto ret = DlHccpApi::RaSocketWhiteListDel(serverSocketHandle_, serverWhitelist_.data() + i, count);
++        if (ret != 0) {
++            SHM_LOG_WARN(rankId_ << " remove socket white list failed: " << ret);
++        }
++    }
++    serverWhitelist_.clear();
+     DestroyServerSocket();
+-    CloseConnections(serverConnections_);
+ }
+ 
+ void FixedRanksQpManager::CloseConnections(std::unordered_map<uint32_t, ConnectionChannel>& connections) noexcept
+@@ -763,16 +775,7 @@
+         }
+     }
+ 
+-    if (&connections == &serverConnections_) {
+-        if (serverSocketHandle_ != nullptr) {
+-            auto ret = DlHccpApi::RaSocketDeinit(serverSocketHandle_);
+-            if (ret != 0) {
+-                SHM_LOG_INFO(rankId_ << " server deinit socket return: " << ret);
+-            }
+-            serverSocketHandle_ = nullptr;
+-            SHM_LOG_INFO(rankId_ << " as server close connection done, size is " << 1);
+-        }
+-    } else {
++    if (&connections == &clientConnections_ && !externalRa_) {
+         for (auto it = connections.begin(); it != connections.end(); ++it) {
+             auto ret = DlHccpApi::RaSocketDeinit(it->second.socketHandle);
+             if (ret != 0) {
+diff --git a/src/host/transport/device_rdma/fixed_ranks_qp_manager.h b/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
+--- a/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
++++ b/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
+@@ -13,6 +13,7 @@
+ 
+ #include <atomic>
+ #include <thread>
++#include <vector>
+ #include "device_qp_manager.h"
+ 
+ namespace shm {
+@@ -21,7 +22,8 @@
+ 
+ class FixedRanksQpManager : public DeviceQpManager {
+ public:
+-    FixedRanksQpManager(uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet) noexcept;
++    FixedRanksQpManager(uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount,
++                        mf_sockaddr devNet, bool externalRa) noexcept;
+     ~FixedRanksQpManager() noexcept override;
+ 
+     int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo> &ranks) noexcept override;
+@@ -75,6 +77,7 @@
+     void FillQpPostSettingCopyInfo(AiQpRMAQueueInfo *&copyInfo);
+ 
+ private:
++    std::vector<HccpSocketWhiteListInfo> serverWhitelist_;
+     std::atomic<bool> started_{false};
+     std::atomic<int> serverConnectResult{-1};
+     std::atomic<int> clientConnectResult{-1};

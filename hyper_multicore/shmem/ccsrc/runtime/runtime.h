@@ -53,6 +53,9 @@ class Runtime final {
   /** @brief Locally return the CANN Root WORLD size while Ready, without CANN access or DFX updates. */
   Result<int32_t> RootSize() const;
 
+  /** @brief Guard the generic Torch stream operations which require a directly mapped peer. */
+  Status ValidateMappedStreamOperations() const;
+
   /**
    * @brief Validate local preconditions for closing the active Runtime lifecycle.
    *

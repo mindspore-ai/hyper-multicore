@@ -29,11 +29,14 @@ inline constexpr uint32_t kDefaultTimeoutSeconds = 120U;
 inline constexpr std::string_view kDefaultBootstrapEndpoint = "tcp://127.0.0.1:8662";
 inline constexpr std::size_t kMaxBootstrapEndpointBytes = 63U;
 
-/** @brief Data engines accepted by the first Runtime release. */
+/** @brief Configured transports for a Root. */
 enum class DataEngine : uint8_t {
   Mte,
   MteUdma,
+  MteRoce,
 };
+
+std::string_view DataEngineName(DataEngine engine);
 
 /** @brief Validated, framework-independent Runtime configuration. */
 struct Config {

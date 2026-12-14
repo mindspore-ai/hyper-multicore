@@ -26,9 +26,12 @@ from hyper_multicore.scheduler.graph import ComputeGraph, OpType
 from hyper_multicore.scheduler.worker_queues import install_strided_worker_queues
 
 
-def compact_graph(graph: ComputeGraph, topology: TaskSplitValue, workers: int, nominal: bool = False) -> bool:
+def compact_graph(
+    graph: ComputeGraph, topology: TaskSplitValue, workers: int, nominal: bool = False,
+    *, activation_only: bool = False,
+) -> bool:
     """Partition actual device-side rows across bounded persistent lanes."""
-    operators = graph.topological_sort()
+    operators = [graph.get_op("activation")] if activation_only else graph.topological_sort()
     original = 0
     compact = 0
     for op in operators:
