@@ -70,7 +70,8 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t compute_rows, int32_t source_token_bound) {
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
+    int32_t compute_rows, int32_t source_token_bound) {
   launch_test::selected_arch = 3510;
   launch_test::forwarded_compute_rows = compute_rows;
   launch_test::forwarded_source_token_bound = source_token_bound;

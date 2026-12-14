@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
-"""Ascend950 MXFP8 PanGu MoE bitwise replay using only HyperMulticore and CANN."""
+"""MXFP8 MoE bitwise replay on NPU_ARCH=3510 using HyperMulticore and CANN."""
 
 import argparse
 import json
@@ -13,8 +13,10 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
+from hyper_multicore._loader import query_npu_arch
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
-from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.diagnostics.profiler import profile as mega_kernel_profile
+from hyper_multicore.experimental import MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 
 _ROUTED_NAMES = ("output", "dx", "dprobs", "routed_dw1", "routed_dw2")
@@ -44,6 +46,7 @@ def _poison_routed_weight_gradients(enabled, roots):
 
 
 def compare_bytes(name, actual, expected):
+    """Compare the byte representation of the tensors and record their error."""
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return {"tensor": name, "bitwise": False, "actual": [list(actual.shape), str(actual.dtype)],
                 "expected": [list(expected.shape), str(expected.dtype)]}
@@ -95,6 +98,7 @@ def _compare_outputs(actual, expected):
 
 
 def _matmul(a, b, layout, dtype=torch.bfloat16, group=None):
+    """Use the native matrix operation as the comparison reference."""
     scale_dtype = torch_npu.float8_e8m0fnu
     if layout[0] == "T":
         a_data, a_scale = a[2].transpose(-1, -2), a[3].transpose(-2, -3)
@@ -141,6 +145,7 @@ def _swiglu_row(gate_up):
 
 @torch.no_grad()
 def _native_shared(x, dy, shared, grad_dtype, *, include_no_grad=False):
+    """Compute the shared expert reference using native operators."""
     w1, w2 = map(_weight_data, shared)
     x_mx = _quantize(x)
     gate_up = _matmul(x_mx, w1, "NT")
@@ -159,7 +164,8 @@ def _native_shared(x, dy, shared, grad_dtype, *, include_no_grad=False):
 
 def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
                    include_no_grad=False, apply_probs_before_fc2=False):
-    # EP1 still exercises PanGu's token permutation and probability-weighted combine.
+    # EP1 still exercises token permutation and probability-weighted combine.
+    """Compute the routed expert reference from the explicit route."""
     group = counts.cumsum(0)
     w1, w2 = map(_weight_data, weights)
     dispatched, order = torch_npu.npu_moe_token_permute(x, ids)
@@ -178,6 +184,7 @@ def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
         activation = _swiglu(up, group)
     down = _matmul(activation, w2, "NN", group=group)
     if apply_probs_before_fc2:
+        # pylint: disable-next=import-outside-toplevel
         from hyper_multicore.torch import ops as utilities
         output = utilities.moe_token_permute_grad(down, order, x.shape[0], probs.shape[1])
         dy_tokens = torch.empty_like(dispatched)
@@ -234,6 +241,7 @@ def _run_megamoe(layer, x, ids, probs, dy, counts, routed, shared=(), *, include
 
 
 def _streamk_stages(trace, path):
+    """Read the stage assignments for shared expert Stream-K."""
     data = trace.export_chrome_trace(path)
     dropped = data["megaKernelCycleTrace"]["droppedRecordCount"]
     if dropped:
@@ -250,18 +258,18 @@ def _streamk_stages(trace, path):
 
 
 def _run(args):
+    """Run the selected MegaMoE configuration and collect outputs and gradients."""
     torch.npu.set_device(args.device)
     device_name = torch.npu.get_device_name(args.device)
-    if not device_name.startswith("Ascend950"):
-        raise RuntimeError(f"This replay requires Ascend950, found {device_name}.")
-    import cann_ops_nn  # pylint: disable=unused-import
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
+    if query_npu_arch(args.device) != 3510:
+        raise RuntimeError(f"This replay requires NPU_ARCH=3510, found {device_name}.")
+    import cann_ops_nn  # pylint: disable=import-outside-toplevel,unused-import
 
     device = torch.device("npu", args.device)
     bf16, fp32 = torch.bfloat16, torch.float32
     tokens, experts = args.tokens, 8 + args.cold_experts
     hidden, width, shared_width, top_k = {
-        "pangu": (3584, 1280, 1280, 8),
+        "routed-shared": (3584, 1280, 1280, 8),
         "shared-swiglu": (7168, 2560, 2560, 8),
         "shared-streamk": (11008, 1280, 2048, 2),
     }[args.case]
@@ -301,25 +309,27 @@ def _run(args):
         "prefix": {"forward": "up", "backward": "dw2"},
         "all": {"forward": "down", "backward": "dx"},
     }[args.schedule]
-    options = dict(
-        hidden_size=hidden, intermediate_size=width, num_experts=experts, top_k=top_k,
-        precision="mxfp8",
-        numerics_options=MegaMoeNumericsOptions(
+    options = {
+        "hidden_size": hidden, "intermediate_size": width, "num_experts": experts, "top_k": top_k,
+        "precision": "mxfp8",
+        "numerics_options": MegaMoeNumericsOptions(
             partial_weight_grad_dtype=args.partial_weight_grad_dtype,
             apply_probs_before_fc2=args.apply_probs_before_fc2,
         ),
-        recompute_options=MegaMoeRecomputeOptions(
+        "recompute_options": MegaMoeRecomputeOptions(
             permute=args.recompute_permute, activation=args.recompute_activation,
-            shared_full=args.recompute_shared_full,
+            shared="full" if args.recompute_shared_full else "none",
         ),
-    )
-    transport = dict(dispatch_mode="pull", dispatch_split=4096, combine_split=4096)
-    if args.case != "pangu":
+    }
+    transport = {"dispatch_mode": "pull", "dispatch_split": 4096, "combine_split": 4096}
+    if args.case != "routed-shared":
         with closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**transport))) as routed_layer:
             routed_output = _run_megamoe(routed_layer, x, ids, probs, dy, counts, routed_roots,
                                          include_no_grad=swiglu_case)
             split = _combine_paths(routed_output, native_shared)
-    scheduler = MegaMoeSchedulerOptions(queue_ready_lookahead=args.lookahead, prioritize_shared=priority)
+    scheduler = MegaMoeSchedulerOptions(
+        queue_ready_lookahead=args.lookahead, priority=MegaMoePriorityOptions(shared=priority),
+    )
     fused_layer = MegaMoeExperts(**options, shared_intermediate_size=shared_width,
                                 tuning_options=MegaMoeTuningOptions(**transport, scheduler=scheduler))
     with closing(fused_layer), (mega_kernel_profile() if streamk_case else nullcontext()) as trace:
@@ -330,7 +340,7 @@ def _run(args):
     pairs = {}
     if not streamk_case:
         pairs["megamoe_fused_shared_vs_native"] = (fused, native)
-    if args.case != "pangu":
+    if args.case != "routed-shared":
         pairs["megamoe_fused_shared_vs_split"] = (fused, split)
     if swiglu_case:
         pairs["megamoe_routed_native_shared_vs_native"] = (split, native)
@@ -338,7 +348,7 @@ def _run(args):
         name: [compare_bytes(tensor, actual[tensor], reference) for tensor, reference in expected.items()]
         for name, (actual, expected) in pairs.items()
     }
-    verdict = "megamoe_fused_shared_vs_native" if args.case == "pangu" else "megamoe_fused_shared_vs_split"
+    verdict = "megamoe_fused_shared_vs_native" if args.case == "routed-shared" else "megamoe_fused_shared_vs_split"
     results = comparisons[verdict]
     numerical_passed = all(item["bitwise"] for item in results)
     if args.allow_fp32_reduction_roundoff:
@@ -362,7 +372,7 @@ def _run(args):
         "bitwise": all(item["bitwise"] for item in results),
         "tensors": results,
     }
-    if args.case != "pangu":
+    if args.case != "routed-shared":
         report.update(case=args.case, shared_intermediate=shared_width, verdict=verdict, comparisons=comparisons)
     if trace is not None:
         with TemporaryDirectory() as directory:
@@ -381,12 +391,12 @@ def _streamk_routes(tokens, rank, device):
 
 
 def _streamk_token_case(tail, prioritized, roots, shared, tokens, *, trace_path=None, recover_tiler_failure=False):
+    """Exercise shared expert Stream-K for the selected token count."""
     rank, device = dist.get_rank(), roots[0].device
     x = torch.randn((tokens, 11008), device=device, dtype=torch.bfloat16).mul_(0.1).requires_grad_()
     dy = torch.randn_like(x).mul_(0.1)
     probs = torch.randn((tokens, 2), device=device).softmax(-1).requires_grad_()
     ids, counts = _streamk_routes(tokens, rank, device)
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
 
     expected = _outputs_and_grads(tail, x, ids, probs, dy, counts, roots, shared)
     if recover_tiler_failure:
@@ -402,15 +412,18 @@ def _streamk_token_case(tail, prioritized, roots, shared, tokens, *, trace_path=
 
 
 def _verify_tiler_failure(layer, roots, shared):
+    """Check that a failed tiling bind can be recovered by a subsequent call."""
+    # pylint: disable-next=import-outside-toplevel
     import pytest
 
+    # pylint: disable-next=import-outside-toplevel
     from hyper_multicore.tasks import bmm_mxfp8
 
     rank, device = dist.get_rank(), roots[0].device
     hidden = torch.zeros((255, 11008), device=device, dtype=torch.bfloat16)
     ids, counts = _streamk_routes(255, rank, device)
     probs = torch.ones((255, 2), device=device)
-    bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+    bmm_mxfp8.clear_mx_bmm_tiling_cache()
     failure = patch.object(bmm_mxfp8, "_native_tiling", side_effect=AttributeError("missing DoOpTilingForCompile"))
     with (failure if rank == 0 else nullcontext()):
         with pytest.raises(ValueError, match=r"Shared expert tiling failed on EP ranks \[0\]") as caught:
@@ -419,11 +432,12 @@ def _verify_tiler_failure(layer, roots, shared):
     if rank == 0:
         assert "Shared expert up (NT, (255, 4096, 11008))" in str(caught.value)
     # Peers can finish local tiling before receiving the failure. Retry cold on every rank.
-    bmm_mxfp8.make_mx_bmm_tiling.cache_clear()
+    bmm_mxfp8.clear_mx_bmm_tiling_cache()
 
 
 def test_mxfp8_shared_streamk():
     """Run one dynamic EP2 layer through Stream-K, an empty rank and recovery."""
+    # pylint: disable-next=import-outside-toplevel
     from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -432,7 +446,7 @@ def test_mxfp8_shared_streamk():
     try:
         rank, device = dist.get_rank(), torch.device("npu", local_rank)
         assert dist.get_world_size() == 2
-        if not torch.npu.get_device_name(local_rank).startswith("Ascend950"):
+        if query_npu_arch(local_rank) != 3510:
             write_evidence({"rank": rank, "status": "unsupported"})
             return
         torch.npu.manual_seed(5587 + rank)
@@ -449,14 +463,15 @@ def test_mxfp8_shared_streamk():
             start_shmem_lifetime()
             dtype = torch.float32 if precision == "float32" else torch.bfloat16
             shared = tuple(_weight_root(sample_weight(shape), dtype) for shape in ((4096, 11008), (11008, 2048)))
-            options = dict(hidden_size=11008, intermediate_size=1280, num_experts=8, top_k=2,
-                           precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=2048,
-                           numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype=precision))
+            options = {"hidden_size": 11008, "intermediate_size": 1280, "num_experts": 8, "top_k": 2,
+                           "precision": "mxfp8", "ep_group": dist.group.WORLD, "shared_intermediate_size": 2048,
+                           "numerics_options": MegaMoeNumericsOptions(partial_weight_grad_dtype=precision)}
             tail = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
-                dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=0)))
+                dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=1)))
             prioritized = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
                 dispatch_mode=dispatch, scheduler=MegaMoeSchedulerOptions(
-                    queue_ready_lookahead=0, prioritize_shared={"forward": "up", "backward": "da"})))
+                    queue_ready_lookahead=1,
+                    priority=MegaMoePriorityOptions(shared={"forward": "up", "backward": "da"}))))
             try:
                 cases = []
                 for step, tokens in enumerate((255, 0 if rank == 1 else 255, 255)):
@@ -475,14 +490,21 @@ def test_mxfp8_shared_streamk():
 
 def test_mxfp8_selective_oracle():
     """Compare pre-FC2 and selective replay with independent CANN operation composition."""
+    # pylint: disable-next=import-outside-toplevel
     from types import SimpleNamespace
-    from tests.common.multicore._mega_moe_utils import write_evidence
+    # Keep the distributed test helper out of the standalone replay entry point.
+    # pylint: disable-next=import-outside-toplevel
+    from tests.common.multicore._mega_moe_utils import mxfp8_test_device_supported, write_evidence
+
+    torch.npu.set_device(0)
+    if not mxfp8_test_device_supported():
+        return
     reports = []
     for weighted, permute, activation, shared in (
         (False, False, False, False), (True, False, False, False),
         (False, True, True, True), (True, True, True, True),
     ):
-        args = SimpleNamespace(case="pangu", device=0, tokens=128, partial_weight_grad_dtype='float32',
+        args = SimpleNamespace(case="routed-shared", device=0, tokens=128, partial_weight_grad_dtype='float32',
                                schedule='all', lookahead=8, output=None,
                                apply_probs_before_fc2=weighted, recompute_permute=permute,
                                recompute_activation=activation, recompute_shared_full=shared,
@@ -496,9 +518,47 @@ def test_mxfp8_selective_oracle():
     write_evidence({'mxfp8_selective_oracle': reports})
 
 
+def _check_token_wave_trace(trace, capture_mode, split, rank):
+    """Verify all capture modes against the same bitwise training workload."""
+    directory = Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"]).parent
+    data = trace.export_chrome_trace(directory / f"{capture_mode}{split}-rank{rank}.json")
+    info = data["megaKernelCycleTrace"]
+    assert info["captureMode"] == capture_mode
+    assert info["profilingFences"] == (capture_mode == "task")
+    assert info["droppedRecordCount"] == 0
+    events = [event["args"] for event in data["traceEvents"] if event["ph"] == "X"]
+    for direction in ("forward", "backward"):
+        phase = [args for args in events if args["direction"] == direction]
+        if capture_mode == "wave":
+            kinds = {"submit", "fix_observed"}
+            if direction == "backward":
+                kinds.add("complete")
+            assert kinds <= {args.get("end_kind") for args in phase}
+        else:
+            assert {args["m_block_in_tile"] for args in phase if "m_block_in_tile" in args} == {0, 1}
+
+
+def _run_wave_capture_cases(layer, inputs, roots, split, rank, expected):
+    """Compare the configured Wave schedule with the unprofiled reference."""
+    for step, args in enumerate(inputs):
+        modes = {256: ("wave",), 512: ("task", "task_unfenced")}.get(split, ()) if step == 1 else ()
+        for capture_mode in modes or (None,):
+            capture = mega_kernel_profile(capture_mode=capture_mode) if capture_mode else nullcontext()
+            with capture as trace:
+                result = _outputs_and_grads(layer, *args, roots)
+            if split is None:
+                expected.append(tuple(tensor.detach().cpu() for tensor in result))
+            else:
+                checks = [compare_bytes(name, actual, baseline) for name, actual, baseline in
+                          zip(_ROUTED_NAMES, result, expected[step], strict=True)]
+                assert all(check["bitwise"] for check in checks), (rank, split, step, capture_mode, checks)
+            if trace is not None:
+                _check_token_wave_trace(trace, capture_mode, split, rank)
+
+
 def test_mxfp8_token_wave():
     """Keep exact outputs and gradients across grow, shrink, and empty-source calls."""
-    from hyper_multicore.diagnostics.profiler import mega_kernel_profile
+    # pylint: disable-next=import-outside-toplevel
     from tests.common.multicore._mega_moe_utils import write_evidence
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -508,12 +568,11 @@ def test_mxfp8_token_wave():
     try:
         rank, ep = dist.get_rank(), dist.get_world_size()
         assert ep == 8
-        if not torch.npu.get_device_name(local_rank).startswith("Ascend950"):
+        if query_npu_arch(local_rank) != 3510:
             write_evidence({"rank": rank, "status": "unsupported"})
             return
         torch.npu.manual_seed(5587 + rank)
         h, width = 7168, 3072
-        dual_qp = int(os.environ["HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"]) > 1
         roots = tuple(_weight_root(torch.randn(shape, dtype=torch.bfloat16, device=device).mul_(0.02), torch.float32)
                       for shape in ((2, h, 2 * width), (2, width, h)))
         inputs = []
@@ -534,40 +593,16 @@ def test_mxfp8_token_wave():
             inputs.append((x, ids.to(device=device, dtype=torch.int32), probs, dy, counts.to(device)))
 
         expected = []
-        for split in ((None, 256, 512) if dual_qp else (None, 512)):
+        for split in (None, 256, 512):
             scheduler = MegaMoeSchedulerOptions(policy="token_wave") if split is not None else None
             layer = MegaMoeExperts(
                 hidden_size=h, intermediate_size=width, num_experts=2 * ep, top_k=2, precision="mxfp8",
                 ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(
-                    dispatch_mode="pull", scheduler=scheduler, compute_split=split, udma_dual_qp=dual_qp),
+                    dispatch_mode="pull", dispatch_split=128, combine_split=128,
+                    scheduler=scheduler, compute_split=split),
             )
             try:
-                for step, args in enumerate(inputs):
-                    granularity = "wave" if dual_qp else "task"
-                    capture = mega_kernel_profile(granularity=granularity) if split and step == 1 else nullcontext()
-                    with capture as trace:
-                        result = _outputs_and_grads(layer, *args, roots)
-                    if split is None:
-                        expected.append(tuple(tensor.detach().cpu() for tensor in result))
-                    else:
-                        checks = [compare_bytes(name, actual, baseline) for name, actual, baseline in
-                                  zip(_OUTPUT_NAMES[:5], result, expected[step], strict=True)]
-                        assert all(check["bitwise"] for check in checks), (rank, split, step, checks)
-                    if trace is not None:
-                        trace_path = (Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"]).parent /
-                                      f"{granularity}{split}-rank{rank}.json")
-                        data = trace.export_chrome_trace(trace_path)
-                        assert data["megaKernelCycleTrace"]["droppedRecordCount"] == 0
-                        events = [event["args"] for event in data["traceEvents"] if event["ph"] == "X"]
-                        for direction in ("forward", "backward"):
-                            phase = [args for args in events if args["direction"] == direction]
-                            if dual_qp:
-                                kinds = {"submit", "fix_observed"}
-                                if direction == "backward":
-                                    kinds.add("complete")
-                                assert kinds <= {args.get("end_kind") for args in phase}
-                            else:
-                                assert {args["m_block_in_tile"] for args in phase if "m_block_in_tile" in args} == {0, 1}
+                _run_wave_capture_cases(layer, inputs, roots, split, rank, expected)
             finally:
                 layer.close()
         write_evidence({"rank": rank, "status": "passed"})
@@ -577,6 +612,7 @@ def test_mxfp8_token_wave():
 
 def test_mxfp8_token_wave_indexed_push():
     """Compare the complete indexed Push combination against the expert policy."""
+    # pylint: disable-next=import-outside-toplevel
     from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -586,7 +622,7 @@ def test_mxfp8_token_wave_indexed_push():
     try:
         rank, ep = dist.get_rank(), dist.get_world_size()
         assert ep == 8
-        if not torch.npu.get_device_name(local_rank).startswith("Ascend950"):
+        if query_npu_arch(local_rank) != 3510:
             write_evidence({"rank": rank, "status": "unsupported"})
             return
         start_shmem_lifetime()
@@ -606,33 +642,137 @@ def test_mxfp8_token_wave_indexed_push():
         ids = (torch.arange(tokens * top_k) + rank * local_experts) % num_experts
         counts = torch.bincount(ids, minlength=num_experts).to(device=device, dtype=torch.int32)
         ids = ids.view(tokens, top_k).to(device)
-        results = []
-        for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, None)):
-            scheduler = MegaMoeSchedulerOptions(policy=policy, queue_ready_lookahead=lookahead, prioritize_routed=True,
-                                                prioritize_shared={"forward": "down", "backward": "dx"})
-            with closing(MegaMoeExperts(
-                hidden_size=hidden, intermediate_size=width, num_experts=num_experts, top_k=top_k,
-                precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=shared_width,
-                numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
-                                                      apply_probs_before_fc2=True),
-                recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
-                tuning_options=MegaMoeTuningOptions(
-                    dispatch_mode="push", dispatch_split=128, combine_split=128, compute_split=split,
-                    udma_dual_qp=True, pair_peer_puts=False, forward_dispatch_dtype="mxfp8",
-                    fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
-                    scheduler=scheduler),
-            )) as layer:
-                values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
-                with torch.no_grad():
-                    output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
-                                   shared_expert_weights=weights[2:])
-                results.append(tuple(value.detach().cpu() for value in (*values, output)))
+        cases = []
+        for backward_dtype in ("bf16", "mxfp8"):
+            results = []
+            for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, 8)):
+                scheduler = MegaMoeSchedulerOptions(
+                    policy=policy, queue_ready_lookahead=lookahead,
+                    priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}, routed=True),
+                )
+                with closing(MegaMoeExperts(
+                    hidden_size=hidden, intermediate_size=width, num_experts=num_experts, top_k=top_k,
+                    precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=shared_width,
+                    numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
+                                                          apply_probs_before_fc2=True),
+                    recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
+                    tuning_options=MegaMoeTuningOptions(
+                        dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,
+                        combine_split=128, compute_split=split,
+                        forward_dispatch_dtype="mxfp8", backward_dispatch_dtype=backward_dtype,
+                        scheduler=scheduler),
+                )) as layer:
+                    values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
+                    with torch.no_grad():
+                        output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
+                                       shared_expert_weights=weights[2:])
+                    results.append(tuple(value.detach().cpu() for value in (*values, output)))
+            expected, actual = results
+            checks = _compare_outputs(actual[:-1], expected[:-1])
+            checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
+            assert all(check["bitwise"] for check in checks), (rank, backward_dtype, checks)
+            cases.append({"backward_dispatch_dtype": backward_dtype, "checks": checks})
+        write_evidence({"rank": rank, "status": "passed", "cases": cases})
+    finally:
+        dist.destroy_process_group()
 
-        expected, actual = results
-        checks = _compare_outputs(actual[:-1], expected[:-1])
-        checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
-        assert all(check["bitwise"] for check in checks), (rank, checks)
-        write_evidence({"rank": rank, "status": "passed", "checks": checks})
+
+def _external_gradients_and_offload(device):
+    """Track per-call gradient destinations and asynchronously round-trip the activation."""
+    move_stream = torch.npu.Stream(device=device)
+    publications = []
+    restore_count = []
+
+    def provide(roots):
+        """Return new FP32 destinations and publish their completion event."""
+        destinations = tuple(torch.full_like(root, float("nan"), dtype=torch.float32) for root in roots)
+
+        def commit():
+            completion = torch.npu.Event()
+            completion.record()
+            publications.append((completion, destinations))
+
+        return destinations, 0, commit
+
+    def offload(tensor):
+        """Copy the routed FC1 output to pinned host memory."""
+        host = torch.empty_like(tensor, device="cpu", pin_memory=True)
+        move_stream.wait_stream(torch.npu.current_stream(device))
+        with torch.npu.stream(move_stream):
+            host.copy_(tensor, non_blocking=True)
+            tensor.record_stream(move_stream)
+            copied = torch.npu.Event()
+            copied.record()
+
+        def restore():
+            torch.npu.current_stream(device).wait_event(copied)
+            restore_count.append(True)
+            return host.to(device=device, non_blocking=True)
+
+        return restore
+
+    return provide, offload, publications, restore_count
+
+
+def test_mxfp8_framework_callbacks() -> None:
+    """Check four external dW buffers across microbatches, streams, and repeated backward."""
+    # pylint: disable-next=import-outside-toplevel
+    from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("npu", local_rank)
+    torch.npu.set_device(local_rank)
+    dist.init_process_group("hccl", device_id=device)
+    try:
+        rank, ep = dist.get_rank(), dist.get_world_size()
+        assert ep == 2
+        if query_npu_arch(local_rank) != 3510:
+            write_evidence({"rank": rank, "status": "unsupported"})
+            return
+        start_shmem_lifetime()
+        torch.npu.manual_seed(5587 + rank)
+        hidden, width, local_experts, top_k = 512, 128, 4, 2
+        num_experts = local_experts * ep
+        shapes = ((local_experts, hidden, width * 2), (local_experts, width, hidden),
+                  (width * 2, hidden), (hidden, width))
+        weights = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16).mul_(0.02),
+                                     torch.float32) for shape in shapes)
+        provide, offload, publications, restores = _external_gradients_and_offload(device)
+        caller_stream = torch.npu.current_stream(device)
+        forward_stream = torch.npu.Stream(device=device)
+        backward_stream = torch.npu.Stream(device=device)
+        with closing(MegaMoeExperts(
+            hidden_size=hidden, intermediate_size=width, num_experts=num_experts, top_k=top_k,
+            precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=width,
+            numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"),
+        )) as layer:
+            inputs, references = [], []
+            for tokens in (128, 257):
+                x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device).mul_(0.1).requires_grad_()
+                p = torch.rand((tokens, top_k), device=device).requires_grad_()
+                dy = torch.randn_like(x).mul_(0.05)
+                ids = (torch.arange(tokens * top_k, device=device) % num_experts).reshape(tokens, top_k)
+                references.append(_outputs_and_grads(layer, x, ids, p, dy, None, weights[:2], weights[2:]))
+                inputs.append((x, p, ids, dy))
+            forward_stream.wait_stream(caller_stream)
+            with torch.npu.stream(forward_stream):
+                outputs = [layer(x, ids, p, expert_weights=weights[:2], shared_expert_weights=weights[2:],
+                                 weight_grad_buffers=provide, routed_up_offload=offload) for x, p, ids, _ in inputs]
+            backward_stream.wait_stream(forward_stream)
+            for index, keep in ((1, True), (0, False), (1, False)):
+                x, p, _, dy = inputs[index]
+                with torch.npu.stream(backward_stream):
+                    dx, dp, *dw = torch.autograd.grad(outputs[index], (x, p, *weights), dy,
+                                                      allow_unused=True, retain_graph=keep)
+                assert all(grad is None for grad in dw)
+                event, destinations = publications[-1]
+                caller_stream.wait_event(event)
+                caller_stream.wait_stream(backward_stream)
+                checks = _compare_outputs((outputs[index], dx, dp, *destinations), references[index])
+                assert all(check["bitwise"] for check in checks), (index, keep, checks)
+            assert len(publications) == 3 and len(restores) == 2
+        write_evidence({"rank": rank, "status": "passed", "gradient_publications": len(publications),
+                        "activation_restores": len(restores)})
     finally:
         dist.destroy_process_group()
 
@@ -641,25 +781,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--poison-weight-gradients', action='store_true')
     parser.add_argument('--cold-experts', type=int, choices=(0, 8), default=0)
-    parser.add_argument("--case", choices=("pangu", "shared-swiglu", "shared-streamk"), default="pangu")
+    parser.add_argument("--case", choices=("routed-shared", "shared-swiglu", "shared-streamk"), default="routed-shared")
     parser.add_argument('--allow-fp32-reduction-roundoff', action='store_true')
     parser.add_argument('--apply-probs-before-fc2', action='store_true')
     parser.add_argument('--recompute-permute', action='store_true')
     parser.add_argument('--recompute-activation', action='store_true')
     parser.add_argument('--recompute-shared-full', action='store_true')
-    parser.add_argument("--device", type=int, default=0, help="Visible Ascend950 device index.")
+    parser.add_argument("--device", type=int, default=0, help="Visible device index on NPU_ARCH=3510.")
     parser.add_argument("--tokens", type=int)
     parser.add_argument("--partial-weight-grad-dtype", choices=("native", "float32"), default="float32")
     parser.add_argument("--schedule", choices=("tail", "quant", "prefix", "all"))
     parser.add_argument("--lookahead", type=int)
     parser.add_argument("--output", type=Path, help="Optional path for the JSON result.")
     args = parser.parse_args()
-    if args.case != "pangu" and any((args.cold_experts, args.poison_weight_gradients)):
-        parser.error("cold/poison regression uses --case pangu")
-    if args.case != "pangu" and any((args.apply_probs_before_fc2, args.recompute_permute,
+    if args.case != "routed-shared" and any((args.cold_experts, args.poison_weight_gradients)):
+        parser.error("cold/poison regression uses --case routed-shared")
+    if args.case != "routed-shared" and any((args.apply_probs_before_fc2, args.recompute_permute,
                                      args.recompute_activation, args.recompute_shared_full)):
-        parser.error("probability migration and selective replay use --case pangu")
-    if args.case != "pangu" and (args.tokens is not None or args.partial_weight_grad_dtype != "float32"):
+        parser.error("probability migration and selective replay use --case routed-shared")
+    if args.case != "routed-shared" and (args.tokens is not None or args.partial_weight_grad_dtype != "float32"):
         parser.error("shared regression cases use fixed token counts and FP32 partial weight gradients")
     if args.tokens is None:
         args.tokens = 255 if args.case == "shared-streamk" else 4096

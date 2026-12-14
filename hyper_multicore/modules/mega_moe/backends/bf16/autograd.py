@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from dataclasses import dataclass, replace
 from typing import Any
@@ -29,7 +28,6 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
-from ...diagnostics import _synchronize_backward_ep
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
@@ -394,7 +392,6 @@ def _save_forward_state(
     return output
 
 
-_CAPTURED_WEIGHT_GRADS: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _release_completed_graph(ctx: Any, workspace: MegaMoeWorkspace) -> None:
@@ -560,7 +557,6 @@ def _launch_backward_kernel(
     if skip_dump or not plan.bwd_diagnostics.requires_diagnostic_launch:
         runtime = plan.bwd_runtime_config_tensor if runtime_override is None else runtime_override
         record_plan_stream(plan, runtime, stream=stream)
-        _synchronize_backward_ep(spec, grad_output.device)
         multicore_ops.mega_moe_grad(
             *kernel_parameters,
             plan.act_grad_tiling,
@@ -592,7 +588,6 @@ def _launch_backward_kernel(
             diagnostic_call.runtime_config_tensor, plan.bwd_runtime_config_tensor, runtime_override,
         )
         record_plan_stream(plan, runtime, stream=stream)
-        _synchronize_backward_ep(spec, grad_output.device)
         multicore_ops.mega_moe_grad_with_diagnostic_buffer(
             *kernel_parameters,
             plan.act_grad_tiling,
@@ -803,10 +798,6 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         # SHMEM remains leased until the current-stream work is recorded.
         if binding is not None:
             binding.record_gradient_return()
-        if os.environ.get("HP_MEGA_MOE_CAPTURE_DW") == "1":
-            global _CAPTURED_WEIGHT_GRADS  # pylint: disable=global-statement
-            _CAPTURED_WEIGHT_GRADS = (grad_weight1.detach().clone(),
-                                      grad_weight2.detach().clone())
         grad_x = execution.grad_x
         del execution
         grad_input = _restore_input_gradient(ctx, grad_x, permutation_inputs)

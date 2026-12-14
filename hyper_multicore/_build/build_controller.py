@@ -419,6 +419,11 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                       "--route-sort-headers", "--ops-transformer-source", prepared["ops_transformer_source"],
                       "--work-dir", str(directory / "route-sort-headers")], label="route-sort-headers", env=env)
     run.commands(command + ["--phase", "merge"], label="common-merge", env=env)
+    if "arch35" in sdks:
+        tiler = common / HELPERS.TYPED_MXFP8_TILER_LIBRARY
+        run.commands(["bash", str(ROOT / "scripts/build_qbmm_tiling.sh"), str(tiler)],
+                     label="compile-mxfp8-host-tiler", env=env)
+        validate_elf(tiler, platform.machine(), run.commands, env)
     run.vendor_requests = [json.loads(p.read_text())
                            for p in sorted((directory / "work").glob("vendor-request-*.json"))]
     for request in run.vendor_requests:
@@ -718,6 +723,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     """Expose default local-framework builds and the explicit complete release matrix."""
     args = parse_arguments()
+    try:
+        HELPERS.validate_build_python()
+    except ValueError as error:
+        message(str(error), "ERROR")
+        raise SystemExit(1) from None
     NATIVE.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     acquired = False

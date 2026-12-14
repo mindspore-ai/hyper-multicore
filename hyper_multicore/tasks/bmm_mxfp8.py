@@ -4,13 +4,12 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
-from importlib import import_module
-import os
 import struct
 from threading import RLock
 
 from hyper_multicore.scheduler.config import TaskType
-from hyper_multicore.tasks._cann_tiling import _eager_options, quant_batch_matmul_tiling
+from hyper_multicore.tasks import _cann_typed_tiling
+from hyper_multicore.tasks._cann_tiling import quant_batch_matmul_tiling, tiling_cache_context
 from hyper_multicore.tasks.utils import fill_expert_compute_tasks
 
 _TRANSPOSE = {"NN": 0, "NT": 4, "TN": 1}
@@ -44,8 +43,10 @@ class MxBmmTiling:
 
 @contextmanager
 def _compile_platform(device, cubes):
-    import torch
-    from tbe.common import platform
+    """Read platform attributes lazily from the active NPU."""
+    # Keep CANN and Torch imports lazy for CPU-only planning.
+    import torch  # pylint: disable=import-outside-toplevel
+    from tbe.common import platform  # pylint: disable=import-outside-toplevel
 
     with _PLATFORM_LOCK, torch.npu.device(device):
         # The TBE compile platform is process-wide, separate from the runtime device.
@@ -78,7 +79,7 @@ def mx_bmm_tiling_scope(device, cubes):
                 stack.enter_context(_compile_platform(device, cubes))
                 entered = True
 
-        token = _TILING_SCOPE.set((target, enter_platform))
+        token = _TILING_SCOPE.set((target, enter_platform, tiling_cache_context()))
         try:
             yield
         finally:
@@ -98,20 +99,44 @@ def _nd_tensor(shape, dtype):
     return {"shape": shape, "ori_shape": shape, "format": "ND", "ori_format": "ND", "dtype": dtype}
 
 
-# A packed workload needs up to six exact CANN tilings per observed row count.
-@lru_cache(maxsize=1024)
 def make_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, *, device) -> MxBmmTiling:
-    """Resolve the supported unbatched CANN kernel for one matrix product."""
+    """Resolve a shape against the active CANN tiling context."""
+    scope = _TILING_SCOPE.get()
+    context = scope[2] if scope is not None and scope[0] == (device, cubes) else tiling_cache_context()
+    if context is None:
+        return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, None)
+    return _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device)
+
+
+# Cache complete shapes, including short and tail shapes revisited by later microbatches.
+@lru_cache(maxsize=1024)
+def _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device):
+    return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, context)
+
+
+def clear_mx_bmm_tiling_cache() -> None:
+    """Reset the shared Dense tiling results for reproducible measurements."""
+    _cached_mx_bmm_tiling.cache_clear()
+
+
+def _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, context):
+    """Build and validate one unbatched CANN matrix descriptor."""
     base_key = _DENSE_BLAZE | _TRANSPOSE[layout]
     if output_bytes != 2 and (layout != "TN" or output_bytes != 4):
         raise ValueError(f"Unsupported MXFP8 BMM output for {layout}: {output_bytes} bytes")
     if not m or not k:
         return MxBmmTiling(base_key, struct.pack("<3I52x", m, n, k))
 
-    if os.environ.get("HYPER_MULTICORE_MXFP8_TYPED_TILING") == "1":
-        tiling = _try_typed_mx_bmm_tiling(device, cubes, layout, m, n, k, output_bytes)
-        if tiling is not None:
-            return tiling
+    if context is not None:
+        typed = _cann_typed_tiling.tile(device, cubes, layout, m, n, k, output_bytes, context)
+        if typed is not None:
+            try:
+                tiling = _decode_mx_bmm_tiling(typed, layout, m, n, k, output_bytes)
+            except ValueError:
+                _cann_typed_tiling.announce_result(device, valid=False)
+            else:
+                _cann_typed_tiling.announce_result(device, valid=True)
+                return tiling
 
     transpose_x, transpose_w = layout[0] == "T", layout[1] == "T"
     scale_k = (k + 63) // 64
@@ -132,27 +157,25 @@ def make_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, *, device) -> MxBmm
     return _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes)
 
 
-def _try_typed_mx_bmm_tiling(device, cubes, layout, m, n, k, output_bytes):
-    try:
-        from hyper_multicore.tasks import _cann_typed_tiling
-    except ImportError:
-        return None
-    options = _eager_options(import_module("tbe.common.utils.op_tiling"))
-    if options is None:
-        return None
-    result = _cann_typed_tiling.tile(device, cubes, layout, m, n, k, output_bytes, options)
-    if result is None:
-        return None
-    try:
-        tiling = _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes)
-    except ValueError:
-        _cann_typed_tiling.announce_result(device, valid=False)
-        return None
-    _cann_typed_tiling.announce_result(device, valid=True)
-    return tiling
+def _decode_streamk_bmm_tiling(result, key, data, layout, m, n, k, dtype):
+    """Decode and validate the grouped matmul Stream-K tail record."""
+    native_cubes = result.get("block_dim")
+    if len(data) != _STREAMK_TILING_BYTES or not isinstance(native_cubes, int) or native_cubes <= 0:
+        raise ValueError(f"Invalid MXFP8 Stream-K record for {layout} {(m, n, k)} -> {dtype}")
+    stream_m, stream_n, stream_k, base_m, base_n, base_k = struct.unpack_from("<6I", data, _STREAMK_MATMUL_OFFSET)
+    single_core_k, k_l1 = struct.unpack_from("<2I", data, _STREAMK_SPLIT_OFFSET)
+    if ((stream_m, stream_n, stream_k) != (m, n, k) or not min(base_m, base_n, base_k, single_core_k, k_l1)
+            or max(base_m, base_n) > _STREAMK_TILE_EDGE or single_core_k % 64):
+        raise ValueError(f"Incompatible MXFP8 Stream-K record for {layout} {(m, n, k)} -> {dtype}")
+    tiles = ((m + base_m - 1) // base_m) * ((n + base_n - 1) // base_n)
+    splits = (k + single_core_k - 1) // single_core_k
+    if not 0 < (tiles % native_cubes) * splits <= native_cubes:
+        raise ValueError(f"Invalid MXFP8 Stream-K tail coverage for {layout} {(m, n, k)} -> {dtype}")
+    return MxBmmTiling(key, data, native_cubes)
 
 
 def _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes):
+    """Decode the CANN grouped matmul tiling for a single expert group."""
     base_key = _DENSE_BLAZE | _TRANSPOSE[layout]
     fp32 = output_bytes == 4
     dtype = "float32" if fp32 else "bfloat16"
@@ -163,19 +186,7 @@ def _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes):
         raise ValueError(f"CANN QuantBatchMatmulV3 tiler response is missing {error}") from error
 
     if key == (base_key | _STREAMK_KEY):
-        native_cubes = result.get("block_dim")
-        if len(data) != _STREAMK_TILING_BYTES or not isinstance(native_cubes, int) or native_cubes <= 0:
-            raise ValueError(f"Invalid MXFP8 Stream-K record for {layout} {(m, n, k)} -> {dtype}")
-        stream_m, stream_n, stream_k, base_m, base_n, base_k = struct.unpack_from("<6I", data, _STREAMK_MATMUL_OFFSET)
-        single_core_k, k_l1 = struct.unpack_from("<2I", data, _STREAMK_SPLIT_OFFSET)
-        if ((stream_m, stream_n, stream_k) != (m, n, k) or not min(base_m, base_n, base_k, single_core_k, k_l1)
-                or max(base_m, base_n) > _STREAMK_TILE_EDGE or single_core_k % 64):
-            raise ValueError(f"Incompatible MXFP8 Stream-K record for {layout} {(m, n, k)} -> {dtype}")
-        tiles = ((m + base_m - 1) // base_m) * ((n + base_n - 1) // base_n)
-        splits = (k + single_core_k - 1) // single_core_k
-        if not (0 < (tiles % native_cubes) * splits <= native_cubes):
-            raise ValueError(f"Invalid MXFP8 Stream-K tail coverage for {layout} {(m, n, k)} -> {dtype}")
-        return MxBmmTiling(key, data, native_cubes)
+        return _decode_streamk_bmm_tiling(result, key, data, layout, m, n, k, dtype)
 
     variants = (0, 1) if fp32 else (0, 1, 9, 10)
     if (key not in {base_key | (variant << 8) for variant in variants}
@@ -196,6 +207,7 @@ def _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes):
 
 @dataclass
 class Mxfp8BmmFillConfig:
+    """Fill runtime tasks for a packed MXFP8 matrix operation."""
     tiling: MxBmmTiling
     workers: int
     x_scale: int
@@ -216,6 +228,7 @@ class Mxfp8BmmFillConfig:
         descriptors[start:start + len(record)] = record
 
     def fill(self, cfg, op, values):
+        """Bind packed MXFP8 operands and split work across Cube cores."""
         self.record_slot = len(self.records)
         tiling = self.tiling
         record = self.encode(tiling, op.outputs[0].dtype_size)

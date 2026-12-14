@@ -51,10 +51,10 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
   const auto npu_arch = UtilityDeviceAttribute<kNpuArchAttribute>(device, "architecture");
   switch (npu_arch) {
     case 2201:
-      TORCH_CHECK(arch22 != nullptr, "MoE utility provider is missing arch22 (Atlas A2/A3 series)");
+      TORCH_CHECK(arch22 != nullptr, "MoE utility provider is missing for NPU_ARCH=2201");
       return arch22;
     case 3510:
-      TORCH_CHECK(arch35 != nullptr, "MoE utility provider is missing arch35 (Ascend950)");
+      TORCH_CHECK(arch35 != nullptr, "MoE utility provider is missing for NPU_ARCH=3510");
       return arch35;
     default:
       TORCH_CHECK(false, "unsupported NPU architecture for MoE utility: ", npu_arch);
@@ -138,7 +138,7 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 #if defined(HMC_UTILITY_ARCH3510)
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t);
 #endif
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
@@ -215,43 +215,60 @@ PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, 
   });
   return {std::get<0>(buffers), std::get<1>(buffers), summary};
 }
+void CheckIndexedRouteOperands(const at::Tensor& payload, const RouteLayout& g, int64_t workers,
+    int64_t routes, int64_t layout_routes, int64_t wave_compute_rows, const c10::optional<at::Tensor>& ids,
+    const c10::optional<at::Tensor>& probabilities, const c10::optional<at::Tensor>& mapping,
+    const c10::optional<at::Tensor>& index_scratch) {
+  TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
+              "Indexed route requires NPU_ARCH=3510");
+  TORCH_CHECK(probabilities && mapping && index_scratch &&
+              workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
+  const int64_t index_words = 8 * ((layout_routes + 7) / 8 * 8) +
+      (wave_compute_rows ? 2 * g.experts : 3 * g.peers);
+  TORCH_CHECK(index_words <= INT32_MAX, "indexed route layout exceeds int32 addressable words");
+  TORCH_CHECK((ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
+              probabilities->scalar_type() == at::kFloat && mapping->scalar_type() == at::kInt &&
+              index_scratch->scalar_type() == at::kInt && ids->numel() == routes &&
+              probabilities->numel() == routes && mapping->numel() == routes &&
+              index_scratch->numel() >= index_words,
+              "invalid indexed route operands");
+  for (const auto* tensor : {&*ids, &*probabilities, &*mapping, &*index_scratch}) {
+    TORCH_CHECK(tensor->device() == payload.device() && tensor->is_contiguous(),
+                "indexed route operands must be contiguous on the routing device");
+  }
+}
+
+void CheckBoundedRouteLimits(int64_t capacity, int64_t tokens, int64_t topk, int64_t hidden_size,
+    int64_t experts, int64_t scratch_bytes, bool pull, bool indexed, int64_t wave_compute_rows,
+    int64_t source_token_bound) {
+  TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
+              tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= experts &&
+              tokens <= INT32_MAX / topk, "invalid device route capacity or input bound");
+  TORCH_CHECK(scratch_bytes >= 0 && scratch_bytes <= INT32_MAX && scratch_bytes % 4 == 0,
+              "invalid route scratch size");
+  TORCH_CHECK(wave_compute_rows == 0 || (!pull && indexed && (wave_compute_rows == 256 || wave_compute_rows == 512)),
+              "invalid indexed Push Wave row split");
+  TORCH_CHECK(source_token_bound == 0 || (indexed && source_token_bound > 0 &&
+              source_token_bound <= INT32_MAX / std::max(hidden_size, topk)),
+              "invalid indexed source token bound");
+}
+
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
     const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers,
     bool pull, int64_t wave_compute_rows, int64_t source_token_bound) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3, true);
-  TORCH_CHECK(capacity > 0 && capacity <= INT32_MAX / hidden_size && tokens >= 0 &&
-              tokens <= INT32_MAX / hidden_size && topk > 0 && topk <= g.experts &&
-              tokens <= INT32_MAX / topk, "invalid device route capacity or input bound");
-  TORCH_CHECK(scratch_bytes >= 0 && scratch_bytes <= INT32_MAX && scratch_bytes % 4 == 0,
-              "invalid route scratch size");
-  TORCH_CHECK(wave_compute_rows == 0 || (!pull && ids && (wave_compute_rows == 256 || wave_compute_rows == 512)),
-              "invalid indexed Push Wave row split");
-  TORCH_CHECK(source_token_bound == 0 || (ids && !pull && source_token_bound > 0 &&
-              source_token_bound <= INT32_MAX / std::max(hidden_size, topk)),
-              "invalid indexed Push source token bound");
+  CheckBoundedRouteLimits(capacity, tokens, topk, hidden_size, g.experts, scratch_bytes,
+                          pull, ids.has_value(), wave_compute_rows, source_token_bound);
+  const int64_t layout_routes = pull && source_token_bound ? source_token_bound * topk : tokens * topk;
   at::Tensor scratch;
   if (scratch_bytes) {
     scratch = at::empty({scratch_bytes}, payload.options().dtype(at::kByte));
   }
   if (ids) {
-    TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
-                "indexed route requires Ascend950");
-    TORCH_CHECK(probabilities && mapping && index_scratch &&
-                workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
-    const int64_t routes = tokens * topk;
-    TORCH_CHECK((ids->scalar_type() == at::kInt || ids->scalar_type() == at::kLong) &&
-                probabilities->scalar_type() == at::kFloat && mapping->scalar_type() == at::kInt &&
-                index_scratch->scalar_type() == at::kInt && ids->numel() == routes &&
-                probabilities->numel() == routes && mapping->numel() == routes &&
-                index_scratch->numel() >= 8 * ((routes + 7) / 8 * 8) +
-                    (wave_compute_rows ? 2 * g.experts : 3 * g.peers),
-                "invalid indexed route operands");
-    for (const auto* tensor : {&*ids, &*probabilities, &*mapping, &*index_scratch}) {
-      TORCH_CHECK(tensor->device() == payload.device() && tensor->is_contiguous(),
-                  "indexed route operands must be contiguous on the routing device");
-    }
+    CheckIndexedRouteOperands(payload, g, workers, tokens * topk, layout_routes, wave_compute_rows,
+                              ids, probabilities, mapping, index_scratch);
   }
   auto buffers = BuildRouteMetadata(payload, g, ids ? "HmcBoundedIndexedRoute" : "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
@@ -262,10 +279,10 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
-          wave_compute_rows, source_token_bound);
+          wave_compute_rows, source_token_bound, layout_routes);
       return;
 #else
-      TORCH_CHECK(false, "indexed route requires Ascend950");
+      TORCH_CHECK(false, "Indexed route requires NPU_ARCH=3510");
 #endif
     }
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),
@@ -343,7 +360,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("prepare_route(Tensor payload, int rank, int ub, int hidden_size) -> (Tensor, Tensor, Tensor)");
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
          "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
-        "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
+        "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, "
+    "int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "

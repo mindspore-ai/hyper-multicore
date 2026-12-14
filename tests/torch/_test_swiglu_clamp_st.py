@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Any
 from unittest.mock import patch
 
@@ -28,10 +27,7 @@ import torch_npu
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as mega_function
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import execute_mega_moe
-from hyper_multicore.modules.mega_moe.route import (
-    PreparedTopKRoute,
-    prepare_topk_route,
-)
+from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute
 from tests.common.multicore.moe_reference import grouped_matmul
 from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts
 from tests.torch import _test_mega_moe as baseline
@@ -390,27 +386,16 @@ def test_swiglu_clamp_input_gradient() -> None:
     for swiglu_limit in (None, _CLAMP_LIMIT):
         common, mega = _new_layers(shape, swiglu_limit)
         try:
-            resources = mega._get_execution_resources(hidden)  # pylint: disable=protected-access
-            route = prepare_topk_route(
-                hidden,
-                topk_ids,
-                topk_weights,
-                resources.spec,
-                tokens_per_expert,
-                workspace=resources.workspace,
-                prepare_workspace=partial(resources.prepare_auto_workspace, tensor=hidden),
-            )
-            routed_grad = torch.ones_like(route.routed_tokens)
-            expected = _run_routed_reference(
-                common,
-                route.routed_tokens,
-                route.tokens_per_expert,
-                routed_grad,
-                swiglu_limit,
-            )
+            weights = mega.gate_up_weight, mega.down_weight
+            with mega._prepare_invocation(hidden, topk_ids, topk_weights, tokens_per_expert, weights) as (_, _, route):
+                routed = route.routed_tokens.detach().clone()
+                routed_grad = torch.ones_like(routed)
+                expected = _run_routed_reference(
+                    common, routed, route.tokens_per_expert, routed_grad, swiglu_limit,
+                )
             actual = _run_routed_mega(
                 mega,
-                route.routed_tokens,
+                routed,
                 route,
                 routed_grad,
             )

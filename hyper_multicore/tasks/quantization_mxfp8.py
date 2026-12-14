@@ -75,6 +75,10 @@ class MxQuantDescriptor:
             raise ValueError('SwiGLU backward output columns must be a multiple of 128')
         if self.clamp_limit_bits >= 0x7F800000 or (self.task_type == MX_QUANT_TASK and self.clamp_limit_bits):
             raise ValueError('MX clamp bits require an activation task and a finite nonnegative float32')
+        self._validate_probability_operands()
+
+    def _validate_probability_operands(self) -> None:
+        """Validate optional row weights and activation ports."""
         if (not isinstance(self.probability_stride, int) or isinstance(self.probability_stride, bool)
                 or not 0 <= self.probability_stride < 2**64):
             raise ValueError('MX probability stride must be a uint64 row count')

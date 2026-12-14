@@ -23,7 +23,8 @@ import subprocess
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[3]
+from tests.common.native_sources import native_source
+
 STUB = r'''
 #pragma once
 #include <algorithm>
@@ -205,9 +206,13 @@ def test_actual_dual_qp_request_batching(tmp_path):
     stub = tmp_path / 'data_plane'
     stub.mkdir()
     (stub / 'rma.h').write_text(STUB, encoding='utf-8')
+    headers = Path('hyper_multicore/shmem/ccsrc/data_plane')
+    header = native_source(headers / 'dual_qp_rma.h', stub)
+    for name in ('dual_qp_split.h', 'udma_gather.h'):
+        native_source(headers / name, stub)
     source = tmp_path / 'test.cpp'
     source.write_text(PROGRAM, encoding='utf-8')
     output = tmp_path / 'test'
     subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(tmp_path),
-                    '-I', str(ROOT / 'hyper_multicore/shmem/ccsrc'), str(source), '-o', str(output)], check=True)
+                    '-I', str(header.parent.parent), str(source), '-o', str(output)], check=True)
     subprocess.run([str(output)], check=True, timeout=15)

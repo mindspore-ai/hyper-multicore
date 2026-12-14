@@ -22,12 +22,13 @@ from hyper_multicore.diagnostics.profiler.cycle_trace import (
     GRAPH_STAGE_DESC_BASE,
     INVALID_OWNER_ID,
     PROFILE_RECORD,
-    TILE_BLOCK_DESC,
-    TILE_COLUMN_BLOCK_DESC,
     TASK_TYPE_NAMES,
     _CycleTraceConfig,
     _parse_cycle_buffer,
     _profile_buffer_bytes_for_capacities,
+)
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import (
+    TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, _format_wave_profile_record,
 )
 from hyper_multicore.scheduler.config import TaskDescC, TaskType
 
@@ -92,7 +93,7 @@ def _parse(
 ) -> dict:
     return _parse_cycle_buffer(
         buffer,
-        _CycleTraceConfig(
+        _CycleTraceConfig(format_profile_record=_format_wave_profile_record,
             rank=3,
             device_id=7,
             cycle_frequency_mhz=50.0,
@@ -115,6 +116,7 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
     """Validate schema, timing, naming, fallback, and corruption checks."""
 
     def test_wave_records_expose_submission_and_fix_without_synthetic_task_ids(self):
+        """Check wave records expose submission and fix without synthetic task ids."""
         submit = _profile_buffer(desc_id=0x10020, owner_id=3)
         fix = _profile_buffer(core_type=2, block_id=5, desc_id=0x10021)
         offset = _slot_offset(2, 5)
@@ -163,6 +165,13 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
             self.assertNotIn("wave_id", event["args"])
 
     def test_row_records_keep_graph_task_identity_and_baseline_event_kinds(self):
+        """Check row records keep graph task identity and baseline event kinds."""
+
+        def resolver(task_id):
+            """Resolve the same graph descriptor for the test records."""
+            del task_id
+            return TaskDescC(task_index=18, profile_desc_id=GRAPH_STAGE_DESC_BASE)
+
         for desc, expected_desc, stage, name in (
             (0x10023, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
             (0x10025, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
@@ -171,7 +180,6 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
             (0x10024, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
         ):
             with self.subTest(desc=desc):
-                resolver = lambda task_id: TaskDescC(task_index=18, profile_desc_id=GRAPH_STAGE_DESC_BASE)
                 raw = _profile_buffer(desc_id=desc, owner_id=4)
                 short, detailed = (next(event for event in _parse(
                     raw, detailed_task_names=verbose, resolve_task_descriptor=resolver,

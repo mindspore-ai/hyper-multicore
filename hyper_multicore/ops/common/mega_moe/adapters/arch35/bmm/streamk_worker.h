@@ -44,10 +44,18 @@ void RunMxStreamK(const MxStreamKDescriptor &record, uint32_t lane, uint32_t wor
 #ifdef __DAV_CUBE__
   kernel.RunAicTask(params, lane, workers);
 #else
-  constexpr uint32_t nativeTaskRatio = 2; // The arch35 MX Stream-K key is MIX_AIC_1_2.
+  constexpr uint32_t nativeTaskRatio = 2;  // The arch35 MX Stream-K key is MIX_AIC_1_2.
   kernel.RunAivTask(params, lane, workers, nativeTaskRatio);
 #endif
   PipeBarrier<PIPE_ALL>();
+}
+
+__aicore__ inline void CheckMxStreamKGeometry(const MulticoreRuntime::TaskDesc &task,
+                                             const MxStreamKDescriptor &record, uint32_t cube_count,
+                                             uint32_t transpose) {
+  if (task.task_index >= task.task_split_num || task.task_split_num != cube_count ||
+      record.native_cubes == 0 || (record.key & ~0xfULL) != 0x20b10ULL ||
+      (record.output_bytes != 2 && (record.output_bytes != 4 || transpose != 1))) AscendC::Trap();
 }
 
 __aicore__ inline void ExecuteMxStreamKTask(const MulticoreRuntime::TaskDesc &task, GM_ADDR *buffers,
@@ -70,11 +78,10 @@ __aicore__ inline void ExecuteMxStreamKTask(const MulticoreRuntime::TaskDesc &ta
   for (size_t i = 0; i < sizeof(record); ++i) destination[i] = source[i];
   const auto &tile = record.tiling.matmulTiling;
   const uint32_t transpose = record.key & 0xf;
-  if (task.task_index >= task.task_split_num || task.task_split_num != launch->cube_count ||
-      record.native_cubes == 0 || (record.key & ~0xfULL) != 0x20b10ULL ||
-      (record.output_bytes != 2 && (record.output_bytes != 4 || transpose != 1))) AscendC::Trap();
+  CheckMxStreamKGeometry(task, record, launch->cube_count, transpose);
   CheckMxRange(0, static_cast<uint64_t>(tile.m) * tile.n * record.output_bytes, launch->buffer_bytes[y]);
-  CheckMxRange(0, static_cast<uint64_t>(record.native_cubes) * MX_STREAMK_TILE_EDGE * MX_STREAMK_TILE_EDGE * sizeof(float),
+  CheckMxRange(0, static_cast<uint64_t>(record.native_cubes) * MX_STREAMK_TILE_EDGE *
+                      MX_STREAMK_TILE_EDGE * sizeof(float),
                launch->buffer_bytes[scratch]);
   GM_ADDR x = nullptr;
   GM_ADDR w = nullptr;
@@ -108,4 +115,4 @@ __aicore__ inline void ExecuteMxStreamKTask(const MulticoreRuntime::TaskDesc &ta
     default: AscendC::Trap();
   }
 }
-} // namespace MulticoreMx
+}  // namespace MulticoreMx

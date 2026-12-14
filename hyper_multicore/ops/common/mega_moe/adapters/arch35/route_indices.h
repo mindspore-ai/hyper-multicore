@@ -15,7 +15,8 @@
 namespace MulticoreMx {
 template <class Id>
 __aicore__ inline void SortTokenRoutes(GM_ADDR ids, GM_ADDR scratch, int64_t routes, int64_t workers) {
-  using namespace MoeInitRoutingV2;
+  using MoeInitRoutingV2::Ceil;
+  using MoeInitRoutingV2::MoeV2SortMultiCore;
   if (routes == 0) {
     AscendC::SyncAll();
     return;

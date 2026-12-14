@@ -403,6 +403,20 @@ class KernelWorkerBase {
     }
   }
 
+  __aicore__ inline void RecordTaskCompletion(TaskId task_id, const TaskDesc &task_desc, uint32_t owner_id,
+                                               uint64_t compute_start, bool sparse, CycleTraceRecorder &recorder) {
+    const uint64_t compute_end = sparse ? recorder.Stamp() : recorder.Now();
+    uint32_t desc_id = getTaskProfileDescId(this->runtimeConfigPtr, task_id);
+    if (desc_id == PROFILE_DESC_INVALID_ID) {
+      desc_id = PROFILE_DESC_TASK_TYPE_BASE + static_cast<uint32_t>(task_desc.task_type);
+    }
+    if (sparse) {
+      recorder.RecordSparse(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
+    } else {
+      recorder.Record(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
+    }
+  }
+
   template <bool AllowSparse = false>
   __aicore__ inline void ExecuteTask(TaskId task_id, DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     TaskDesc task_desc;
@@ -423,16 +437,7 @@ class KernelWorkerBase {
     const uint64_t compute_start = sparse ? recorder.Stamp() : (profile ? recorder.Now() : 0);
     static_cast<Derived *>(this)->ExecuteTaskKernel(task_desc, task_id, owner_id, profile ? &recorder : nullptr);
     if (profile || sparse) {
-      const uint64_t compute_end = sparse ? recorder.Stamp() : recorder.Now();
-      uint32_t desc_id = getTaskProfileDescId(this->runtimeConfigPtr, task_id);
-      if (desc_id == PROFILE_DESC_INVALID_ID) {
-        desc_id = PROFILE_DESC_TASK_TYPE_BASE + static_cast<uint32_t>(task_desc.task_type);
-      }
-      if (sparse) {
-        recorder.RecordSparse(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
-      } else {
-        recorder.Record(desc_id, task_id, task_desc.task_index, owner_id, compute_start, compute_end);
-      }
+      RecordTaskCompletion(task_id, task_desc, owner_id, compute_start, sparse, recorder);
     }
     if (dump) {
       PipeBarrier<PIPE_ALL>();

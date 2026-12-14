@@ -30,6 +30,25 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
     ]
 
 
+def _set_dispatch_version(record, *, direction, indexed_dispatch, indexed_push, source_quant_ub_bytes,
+                          source_quant_event, wave_buffer):
+    """Choose the native descriptor layout for the selected transfer."""
+    if source_quant_ub_bytes:
+        if not indexed_dispatch or direction not in ('forward', 'backward'):
+            raise ValueError("MXFP8 Dispatch requires an indexed launch")
+        if direction == 'forward':
+            record.version = INDEXED_MXFP8_PUSH_VERSION if indexed_push else INDEXED_MXFP8_DISPATCH_VERSION
+        else:
+            record.version = INDEXED_MXFP8_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_MXFP8_BACKWARD_VERSION
+        record.source_quant_event = source_quant_event
+    elif indexed_dispatch and direction == 'backward':
+        record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
+    elif indexed_dispatch:
+        record.version = INDEXED_DISPATCH_VERSION
+    else:
+        record.version = 2 if wave_buffer else 1
+
+
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
@@ -59,20 +78,10 @@ def serialize_mx_launch_metadata(
         record.unpermute_event = unpermute_event
         record.unpermute_top_k = unpermute_top_k
         record.unpermute_ub_bytes = unpermute_ub_bytes
-    if source_quant_ub_bytes:
-        if not indexed_dispatch or direction not in ('forward', 'backward'):
-            raise ValueError("MXFP8 Dispatch requires an indexed launch")
-        if direction == 'forward':
-            record.version = INDEXED_MXFP8_PUSH_VERSION if indexed_push else INDEXED_MXFP8_DISPATCH_VERSION
-        else:
-            record.version = INDEXED_MXFP8_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_MXFP8_BACKWARD_VERSION
-        record.source_quant_event = source_quant_event
-    elif indexed_dispatch and direction == 'backward':
-        record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
-    elif indexed_dispatch:
-        record.version = INDEXED_DISPATCH_VERSION
-    else:
-        record.version = 2 if wave_buffer else 1
+    _set_dispatch_version(
+        record, direction=direction, indexed_dispatch=indexed_dispatch, indexed_push=indexed_push,
+        source_quant_ub_bytes=source_quant_ub_bytes, source_quant_event=source_quant_event, wave_buffer=wave_buffer,
+    )
     record.source_quant_ub_bytes = source_quant_ub_bytes or shared_quant_ub_bytes
     record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)

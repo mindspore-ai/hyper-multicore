@@ -30,7 +30,6 @@ struct ConfigInput {
   std::optional<std::string> heap_size;
   std::optional<std::string> timeout;
   std::optional<std::string> data_engine;
-  std::optional<std::string> udma_qp_count;
   std::optional<std::string> bootstrap_endpoint_base;
 };
 
@@ -87,19 +86,6 @@ std::optional<std::string> ReadEnvironment(std::string_view name) {
   return std::string(value);
 }
 
-Result<uint32_t> ParseUdmaQpCount(const std::optional<std::string> &input, DataEngine engine) {
-  if (!input.has_value()) {
-    const bool multi_qp = kBackendNpuArch == kArch35NpuArch && engine == DataEngine::MteUdma;
-    return Result<uint32_t>::Success(multi_qp ? 2U : 1U);
-  }
-  auto count = ParsePositiveUnsigned<uint32_t>(*input, kUdmaQpCountEnv);
-  if (!count.ok()) return count;
-  if (!IsValidUdmaQpCount(count.value())) {
-    return Result<uint32_t>::Failure(InvalidConfig(std::string(kUdmaQpCountEnv) + " accepts 1, 2 or 4"));
-  }
-  return count;
-}
-
 Result<Config> ParseConfig(const ConfigInput &input) {
   Config config{};
 
@@ -133,12 +119,8 @@ Result<Config> ParseConfig(const ConfigInput &input) {
     config.data_engine = engine == "mte_udma" ? DataEngine::MteUdma : DataEngine::Mte;
   }
 
-  auto count = ParseUdmaQpCount(input.udma_qp_count, config.data_engine);
-  if (!count.ok()) return Result<Config>::Failure(count.error());
-  config.udma_qp_count = count.value();
-  if (config.udma_qp_count != 1 && config.data_engine != DataEngine::MteUdma) {
-    return Result<Config>::Failure(InvalidConfig("Multiple UDMA QPs require mte_udma"));
-  }
+  const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
+  config.udma_qp_count = multi_qp ? 2U : 1U;
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
                                       ? std::string_view(*input.bootstrap_endpoint_base)
                                       : kDefaultBootstrapEndpoint;
@@ -158,7 +140,6 @@ Result<Config> LoadConfigFromEnvironment() {
   input.heap_size = ReadEnvironment(kHeapSizeEnv);
   input.timeout = ReadEnvironment(kTimeoutEnv);
   input.data_engine = ReadEnvironment(kDataEngineEnv);
-  input.udma_qp_count = ReadEnvironment(kUdmaQpCountEnv);
   input.bootstrap_endpoint_base = ReadEnvironment(kBootstrapEndpointEnv);
   return ParseConfig(input);
 }

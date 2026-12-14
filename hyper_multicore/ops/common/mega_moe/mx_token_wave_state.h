@@ -4,7 +4,7 @@
 
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_token_wave.h"
-#include "runtime/cycle_trace_recorder.h"
+#include "common/mega_moe/mx_token_wave_trace.h"
 
 namespace MulticoreMx {
 
@@ -12,6 +12,21 @@ struct TokenTile {
   uint32_t expert;
   uint32_t expert_start;
   RowRange rows;
+};
+
+struct TokenWaveRowOrder {
+  uint32_t preferred = 0;
+  uint32_t warmup = 0;
+  uint32_t tail_begin = UINT32_MAX;
+
+  __aicore__ inline uint32_t FirstStage(uint32_t up_head) const {
+    return warmup != 0 ? 0 : up_head >= tail_begin ? 1 : preferred;
+  }
+
+  __aicore__ inline void Submitted(uint32_t stage) {
+    if (stage == 0 && warmup != 0) --warmup;
+    preferred = stage ^ 1U;
+  }
 };
 
 class TokenWaveState {
@@ -227,10 +242,10 @@ class TokenWaveFixRing {
             const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
             const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
             if (sparse_trace_) {
-              trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
+              trace_->RecordSparse(CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
             } else {
               // Leave the slot release independent of the recorder's PIPE_ALL flush.
-              trace_->RecordSparse(MulticoreRuntime::CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
+              trace_->RecordSparse(CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
                                    start, end);
             }
           }

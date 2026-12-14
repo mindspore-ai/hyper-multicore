@@ -24,6 +24,7 @@ class WorkerQueueC(ctypes.Structure):
 
 
 def _attach(cfg, records, splits=(), candidate_depths=(), fifo_begins=()):
+    """Attach the serialized worker-queue section to the runtime image."""
     cfg.worker_queues = (WorkerQueueC * len(records))(*records)
     cfg.worker_queue_splits = tuple(splits)
     cfg.worker_candidate_depths = tuple(candidate_depths)
@@ -125,12 +126,24 @@ def worker_queue_bounds(cfg: RuntimeConfigC, worker: int) -> tuple[int, int]:
     return split, fifo_begin
 
 
-def serialize_worker_queues(cfg: RuntimeConfigC) -> bytes:
-    """Validate complete unique index coverage before serializing the queue table."""
-    records = cfg.worker_queues
-    cubes = cfg.num_workers // 2
-    if cfg.num_workers % 2 or len(records) != cubes + cfg.num_workers:
-        raise ValueError("Worker queue count does not match runtime resources")
+def place_vector_candidates(
+    vectors: list[list[int]], source: int, target: int, tasks: Sequence[int],
+    candidates: set[int], *, first: bool = False,
+) -> None:
+    """Transfer candidate IDs between Vector owners without moving their transport work."""
+    selected = set(tasks)
+    if source == target or len(selected) != len(tasks) or not selected.issubset(vectors[source]):
+        raise ValueError("Vector candidates must move exactly once from their current owner")
+    vectors[source][:] = [task for task in vectors[source] if task not in selected]
+    if first:
+        vectors[target][:0] = tasks
+    else:
+        vectors[target].extend(tasks)
+    candidates.update(selected)
+
+
+def _validate_queue_views(cfg: RuntimeConfigC, records, cubes: int) -> None:
+    """Require disjoint queue views covering all runtime task indices."""
     for kind, group in ((0, records[:cubes]), (1, records[cubes:])):
         count = cfg.task_index_num[kind]
         positions = []
@@ -142,6 +155,15 @@ def serialize_worker_queues(cfg: RuntimeConfigC) -> bytes:
             positions.extend(range(record.begin, record.end, record.stride))
         if len(positions) != count or set(positions) != set(range(count)):
             raise ValueError("Worker queues must cover every original index exactly once")
+
+
+def serialize_worker_queues(cfg: RuntimeConfigC) -> bytes:
+    """Validate complete unique index coverage before serializing the queue table."""
+    records = cfg.worker_queues
+    cubes = cfg.num_workers // 2
+    if cfg.num_workers % 2 or len(records) != cubes + cfg.num_workers:
+        raise ValueError("Worker queue count does not match runtime resources")
+    _validate_queue_views(cfg, records, cubes)
     data = bytes(records)
     if cfg.queue_layout >= SPLIT_QUEUE_LAYOUT:
         splits = cfg.worker_queue_splits

@@ -92,9 +92,10 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 
 采集会增加执行和显存开销；性能对比请关闭诊断，按[测试指南](../tests/README.md)测量。
 
-### A3 BF16 HotReplica 流水线
+### Atlas A3系列产品的 BF16 HotReplica 流水线
 
-当一次调用实际启用融合副本时，前反向 trace 带有 `replica_mode`、`replica_ep_rank`、
+使用 `capture_mode="task"` 且调用实际启用融合副本时，可以查看下列专属设备事件。
+`task_unfenced` 仍记录普通任务。融合副本调用的前反向 trace 带有 `replica_mode`、`replica_ep_rank`、
 `replica_home_slots`、`replica_physical_slots` 和 `replica_guest_experts`。最后一个字段按本 rank
 的 guest 槽顺序记录逗号分隔的逻辑专家 ID，`-1` 表示空槽。用 `owner_id % replica_physical_slots`
 得到 rank 内物理槽，减去 `replica_home_slots` 后可索引 guest 表。跨 rank 的 token Dispatch
@@ -115,25 +116,6 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 可判断分投影权重搬运与 guest GMM 消费的重叠。普通无梯度前向走 staged 路径时，在 CANN
 trace 中查看独立的权重预取 kernel；训练的 dW 归并在融合反向中完成。
 
-开启 `lightweight=True` 后，内部时间戳和记录发布不额外执行 `PIPE_ALL`：采样不会为计时而排空 worker
-流水。默认 `lightweight=False` 保留常规 task 采集的打点同步，适合与轻量模式对照。轻量 task 区间表示设备侧函数进入和返回的观测边界，不能将其覆盖率当作 Cube MAC 忙碌率，
-也不能据此认定异步搬运或矩阵指令已经完成。业务 task、通信完成与事件可见性所需的同步保留。
-记录仍有读计数器、写 GM 和调度开销；读取 buffer 前的 Host 完成等待保留。
-
-MXFP8 MegaMoE 的普通和内部采集路径共用 launch 描述符缓存。缓存只保存静态字节边界，
-不保存本次业务张量地址；尺寸、方向或协议变化时重新生成，并保留跨 stream 的上传就绪依赖。
-采集不会为每次调用重复上传相同描述符。
-
-普通调用预热不会准备 profiler 的私有配置和采样缓冲。分析稳态时，在同一个 profiler context
-中先使用 `schedule(..., warmup=1, ...)` 执行等价调用，再 `capture.step()` 进入正式窗口。
-WARMUP 完成时会同步并丢弃记录，将采样缓冲回收到本 session 的池中；预热应覆盖正式窗口中
-各种 runtime 和各尺寸的同时在途调用数，否则正式窗口仍可能分配新缓冲。与 CANN 联合采集时，
-两种采集器都应完成预热，再同时记录目标调用；最终回读和解析放在目标 Event 计时之外。
-
-与 CANN 联合采集时，应按实际训练 step、layer、microbatch 和调用方向对齐同一次调用，
-并在目标调用结束后再导出内部记录。设备 kernel 完整耗时及 MAC、MTE 等硬件指标以 CANN
-记录为依据；不能用不同采集窗口相减估算核外开销。
-
 ### 采集配置
 
 `profiler.profile()` 接受以下关键字参数：
@@ -143,54 +125,49 @@ WARMUP 完成时会同步并丢弃记录，将采样缓冲回收到本 session �
 | `schedule` | `None` | 采集整个 context；需要控制窗口时传入公共 `schedule()` 的返回值 |
 | `on_trace_ready` | `None` | 每个窗口完成后调用 `callback(capture)` |
 | `detailed_task_names` | `False` | 显示 owner 和 task 编号，例如 `Expert3_GMM1_task72`。Token Wave 同时显示行块和 Wave 编号。 |
-| `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
-| `lightweight` | `False` | 去掉 task 打点自身的流水同步；业务依赖及回读前的完成等待保留，trace 输出实际生效的 `lightweight` / `profilingFences` |
-| `granularity` | `"task"` | `"task"` 为逐 task 采集，`"wave"` 为支持路径的稀疏采集 |
+| `max_pending_calls` | `16` | 正整数，限制同步回读之前保留的调用 buffer 数量 |
+| `capture_mode` | `"task"` | `"task"` 逐任务采集，`"task_unfenced"` 去掉打点专用同步，`"wave"` 在支持的路径上稀疏采集。业务依赖和结果回读保持原有等待。 |
 
-rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。降低
-`max_pending_calls` 可以减少待回读 buffer 的占用，但会更频繁地同步；它不能修复 dropped records。
+rank、device、cycle 频率和 RuntimeConfig 由实际调用自动确定。待回读调用达到 `max_pending_calls` 后，
+profiler 在准备下一次受支持的采集调用时同步回读。使用默认值时，同一窗口的第 17 次采集调用前就可能触发回读。
+降低上限可减少显存占用，但回读会更频繁。该上限与单个 worker 的记录容量独立。
 
-该选项在每个 profiler session 内固定，私有 runtime 缓存不会跨模式共享。
-需使用与源码配套重新编译的原生库；MXFP8 适配 ABI 已升为 21，旧 ABI 20 及更早的库会被拒绝。
-与 CANN 同轮定位时推荐 `mega_kernel_profile(lightweight=True)`；读 cycle、写 GM 仍有开销。
+一个采集会话使用同一种 `capture_mode`。
+请安装并激活与当前版本配套的原生制品。
+当前 Python 接口用 `capture_mode` 选择模式。旧的 `granularity="task"` 搭配 `lightweight=False` 或
+`True` 分别对应 `"task"` 和 `"task_unfenced"`，旧的 `granularity="wave"` 对应 `"wave"`。
+导出的 Trace 仍保留 `granularity` 和 `lightweight` 供已有读取工具使用。
 
-启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `granularity="wave"`。每个活跃 AIC 对每个
-wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。时间线按 AIC、AIV 的物理核号排列。
-Token Wave 的 AIV0 和 AIV1 分别对应物理偶数核和奇数核。AIV 在观察到 Tile 的最后一个
-FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
-wave 模式始终采用无打点同步的轻量行为，即使没有显式设置 `lightweight=True`，结果也标记
-`lightweight=true`、`profilingFences=false`。
-Wave 记录的 `tile_ids` 是整个 Wave 的成员。同一 AIC 的执行区间可能只覆盖其中一部分。
-行 GMM 的 Wave 提交区间包含该 Wave 的 Cube 资源准备和必要的阶段切换同步。
-逐 task 取时间戳和发布记录会同步本核流水，可能影响任务重叠。比较端到端和设备耗时时应另采关闭内部打点的对照。
-FIX 打点记录 AIV 观测时刻。就绪信用发布在打点前，后继任务可以先于该标记出现。
-稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
-轨道上的第一条事件表示最早录到的业务事件。核进入采集的时刻可在事件详情中查看
-`core_entry_cycle`。外层合并对同一次调用的所有轨道加上同一个时间偏移。
-在 `wave` 窗口中，这些调用正常计算。摘要 `unsupportedWaveCalls` 统计跳过的 kernel，
-`skippedInvocations` 保留对应的调用位置。零记录调用也保留在摘要中。合并外层 Trace 时，两类调用均
-占据匹配位置。仅保存了跳过次数而无法确定位置的旧采集，或无法按顺序匹配的多流采集，会报告歧义。
+### Wave 采集
 
-Token Wave 的逐 task 采集在实际等待依赖、等待下一项就绪任务和发布本地行信用时，分别记录
-`WaitDependency`、`ReadyQueueWait` 和 `TriggerEvent`。AIV 收到最后一份 FIX 信用时发布 Tile
-就绪，记录包含 `tile_id`。Cube 行计算和量化保留原描述符字段。
-使用 `tile_id` 和 `m_block_in_tile` 区分实际行块，Cube 记录的 `n_block` 是零基逻辑列块。
-对行流水，详细标签的 `taskN` 是一基行任务编号，详情中的 `task_number` 则是描述符的阶段内编号。
-定位字段在详细命名开关两侧一致。
+启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `capture_mode="wave"`。Wave 记录稀疏任务事件，
+可按 Tile 定位提交、计算及写回的观测位置。比较内部区间时须区分提交和完成，衡量端到端性能时另采关闭内部
+打点的对照。字段和标签的详细解释见[诊断设计](design/diagnostics_design.md#wave-事件与字段)。
 
-开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
-逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`。超出物理 AIC 数的逻辑列块复用模板，在
-Tile 标签前补充列号，例如 `Expert14_Up_task7_n_32_tile_6`。稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，
-对应的 FIX 完成点显示 `Up_wave4_FIX_task7_tile_6`。实际覆盖多个 Tile 的通信和 Wave 记录逐个追加
-`_tile_N`。权重梯度按专家归约，两种粒度都用整专家 task 标签，例如 `Expert14_Dw1_task4`。
-详细标签使用调用完成后回读的路由元数据和 Wave 成员表生成。
+不支持 Wave 的调用照常执行，采集摘要保留其位置。零记录调用也保留匹配位置。
+外层与内部 Trace 应来自同一次运行、同一 rank。Wave 跨流调用无法根据现有信息唯一配对时会报告歧义，
+可用单流采集窗口明确对应关系。融合后用对齐报告核对匹配数和范围。
 
 ```python
-with profiler.mega_kernel_profile(granularity="wave", detailed_task_names=True) as capture:
+with profiler.profile(capture_mode="wave", detailed_task_names=True) as capture:
     train_step()
 
 capture.export_chrome_trace(f"traces/rank{rank}.json")
 ```
+
+### 与 CANN 同轮采集
+
+需要观察任务重叠时，可选 `capture_mode="task_unfenced"`。它省去打点专用同步，并保留业务依赖、
+通信完成和结果回读所需的等待。打点仍有执行开销，区间表示代码进入和返回的观测边界。
+完整 kernel 耗时及 Cube MAC、MTE 等硬件指标以 CANN 记录为准。
+
+在同一个 profiler context 中使用 `schedule(..., warmup=1, ...)` 预热，执行与正式窗口等价的调用并用
+`capture.step()` 推进。普通训练预热只准备训练本身。采集预热应覆盖正式窗口使用的调用类型、尺寸和在途调用数，
+以便正式窗口复用采样缓冲。CANN 也完成预热后，再让两套采集同时覆盖目标调用。
+
+按训练 step、layer、microbatch 和正反向对应同一次调用，再在目标 Event 计时结束后导出与解析。
+如要避免内部采集在目标区间同步回读，可缩小窗口，或在显存允许时把 `max_pending_calls` 调到足以覆盖该区间。
+核外耗时应从同一次调用的时间线计算。
 
 ## 采集张量快照
 
@@ -365,7 +342,7 @@ dump 则自动写文件，可向 `dumper.dump(config, schedule=..., on_dump_read
 普通 MegaMoE（包括 planner 最终选择或回退到原属布局）照常支持采集。
 若最终绑定了活跃副本，整个 EP 组在前向 kernel 启动前报错，该规则不受 `ranks` 或其他过滤条件影响。
 若前向已完成、仅反向开启 Tensor Dump，活跃副本沿用原绑定正常计算，记录跳过该次采集的日志。
-要采集对应场景的普通 MegaMoE 张量，可关闭 `expert_placement`。活跃 HotReplica 仍支持 [Profiler](#a3-bf16-hotreplica-流水线)。
+要采集对应场景的普通 MegaMoE 张量，可关闭 `expert_placement`。活跃 HotReplica 仍支持 [Profiler](#atlas-a3系列产品的-bf16-hotreplica-流水线)。
 每个 rank 使用独立的 trace 文件。稳态分析应先在 context 外用等价 shape 做真实 warmup，
 同步 NPU，并在需要比较 rank 启动时序时让所有参与 rank 完成 barrier。
 
@@ -430,8 +407,8 @@ print(merged["megaKernelTraceMerge"])
 
 | 路径 | Profiler | Kernel / Task |
 | --- | --- | --- |
-| MegaMoE BF16 正反向 | 内部 task 时间线 | Kernel 调用边界；Task 按动态专家/token 视图采集。Pull 不将远端源地址当本地输入；协作 GMM 输出需选已满足依赖的下游输入 |
-| MegaMoE MXFP8 正反向 | 支持，外层为 `HyperMegaMoeMxfp8` / `HyperMegaMoeMxfp8Grad` | 尚不支持张量快照，启用 dump 会报错 |
+| MegaMoE BF16 正反向 | `task`、`task_unfenced` | Kernel 调用边界；Task 按动态专家/token 视图采集。Pull 不将远端源地址当本地输入；协作 GMM 输出需选已满足依赖的下游输入 |
+| MegaMoE MXFP8 正反向 | `task`、`task_unfenced`，Token Wave 调用还支持 `wave` | 尚不支持张量快照，启用 dump 会报错 |
 | MegaMHC 正向 | 内部 task 时间线 | Kernel 调用输入、输出及已接入的工作张量；Task 连续 token 分块。不包含环形 X-cast workspace 和非连续 Sinkhorn cache |
 | MegaMHC 反向 | 内部 task 时间线 | Kernel 包括归约后的参数梯度；Task 仅安全的 token 局部端口，协作累加的参数梯度只允许 Kernel |
 | MegaGate native Route | AIV 流水 task | Kernel logits、bias、mask 和 native 结果；Task 已接入的 task 输入输出，按 worker 的 token 行分片采集，不包含内部 CANN workspace |

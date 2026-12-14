@@ -79,6 +79,7 @@ def _activation_options(task: Any) -> bool:
 
 
 def _transport_options(task: Any) -> bool:
+    """Resolve task transport flags from the bound execution specification."""
     if task.extra_value_1 & ~_TRANSPORT_MASK:
         raise ValueError(f"invalid transport flags {task.extra_value_1:#x}")
     pair_mask = int(ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER)

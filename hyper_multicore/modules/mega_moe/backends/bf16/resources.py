@@ -17,7 +17,6 @@ from dataclasses import replace
 from typing import Any
 import torch
 from ...resources import _MegaMoeExecutionResources
-from ...spec import expert_event_layout
 from .plan import build_mega_moe_plan
 
 class BF16Resources(_MegaMoeExecutionResources):
@@ -46,7 +45,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             device: Execution device used for the parameters and workspace.
             weight_grad_dtype: Optional FP32 native output for partial expert weight
                 gradients. Autograd and the caller control the final gradient dtype.
-            replica_pipeline: Build the split-weight A3 replica GMM plan.
+            replica_pipeline: Build the split-weight replica GMM plan for ascend910_93.
             reserve_merge_workers: Reserve the even AIV workers on this owner rank.
 
         Returns:

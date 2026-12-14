@@ -52,6 +52,7 @@ def test_frontend_never_owns_parameters_and_rejects_legacy_entry_points():
         finally:
             layer.close()
     with pytest.raises(TypeError, match='create_parameters'):
+        # pylint: disable-next=unexpected-keyword-arg
         MegaMoeExperts(hidden_size=64, intermediate_size=64, num_experts=6, top_k=2, create_parameters=True)
     with pytest.raises(ValueError, match='precision'):
         get_backend('unknown')

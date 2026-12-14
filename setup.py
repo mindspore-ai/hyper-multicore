@@ -90,7 +90,7 @@ setup(
     url="https://github.com/mindspore-ai/hyper-multicore",
     license="Apache-2.0",
     license_files=["LICENSE", "Third_Party_Open_Source_Software_Notice"],
-    python_requires=">=3.10",
+    python_requires=BUILD_HELPERS.PYTHON_REQUIRES,
     packages=find_packages(include=["hyper_multicore", "hyper_multicore.*"]),
     install_requires=get_install_requires(),
     scripts=["scripts/hyper_multicore_set_env.bash", "scripts/hyper_multicore_build_info"],

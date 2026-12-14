@@ -18,7 +18,6 @@ from dataclasses import replace
 
 import pytest
 
-from hyper_multicore import MegaMoeExperts
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
@@ -50,6 +49,7 @@ def _vector_queues(cfg):
 
 @pytest.mark.parametrize('forward', [True, False])
 def test_token_wave_dual_qp_preserves_fragment_ownership(forward):
+    """Check token wave dual qp preserves fragment ownership."""
     paired = replace(_specification(ep=64, tokens=384, split=128), intermediate_size=3072,
                      compute_split=256, schedule_policy='token_wave')
     with pytest.raises(ValueError, match='does not support pair_peer_puts'):
@@ -70,6 +70,8 @@ def test_token_wave_dual_qp_preserves_fragment_ownership(forward):
 
 @pytest.mark.parametrize('offset', [-1, 0, 1])
 def test_mxfp8_requires_matching_native_abi(monkeypatch, offset):
+    """Reject an incompatible native MXFP8 descriptor before submission."""
+    # pylint: disable-next=protected-access
     expected = launch._MXFP8_ABI_VERSION
     version = expected + offset
     monkeypatch.setattr(launch, 'mxfp8_backend_version', lambda: version)
@@ -185,12 +187,8 @@ def test_probability_payload_keeps_independent_transfer(forward):
         assert not task.extra_value_1 & PAIR_MASK
 
 
-@pytest.mark.parametrize('options,error', [
-    (MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=True), ValueError),
-    (MegaMoeTuningOptions(udma_dual_qp=1), TypeError),
-    (MegaMoeTuningOptions(pair_peer_puts='yes'), TypeError),
-])
-def test_public_transport_options_are_explicit(options, error):
-    """Invalid settings fail before device discovery or SHMEM acquisition."""
-    with pytest.raises(error):
-        MegaMoeExperts(hidden_size=7168, intermediate_size=2560, num_experts=512, top_k=8, tuning_options=options)
+@pytest.mark.parametrize("name", ["udma_dual_qp", "pair_peer_puts"])
+def test_transport_options_are_selected_by_the_backend(name):
+    """The public tuning surface has no transfer-policy overrides."""
+    with pytest.raises(TypeError, match=name):
+        MegaMoeTuningOptions(**{name: True})

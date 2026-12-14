@@ -50,7 +50,8 @@ assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
 assert not hasattr(hyper_multicore, 'BasePlanner')
 assert not hasattr(hyper_multicore, 'MegaMoePlacementOptions')
-assert MegaMoeTuningOptions().dispatch_mode == 'push'
+assert MegaMoeTuningOptions().dispatch_mode is None
+assert MegaMoeTuningOptions().route_mode == 'exact'
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
 assert 'MegaMoeTuningOptions' not in hyper_multicore.__all__
 assert not hasattr(experimental, 'MegaMoeExecutionOptions')
@@ -76,12 +77,12 @@ assert 'torch_npu' not in sys.modules
         Expectation: The package exports its business modules and diagnostic helpers.
         """
         self.assertCountEqual(multicore.__all__, [
-            "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions",
+            "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
-        for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions",
+        for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
                      "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))
         for name in ("MhcState", "MegaMhcOutput", "GateOutput", "GateBackend"):

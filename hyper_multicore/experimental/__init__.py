@@ -23,9 +23,13 @@ NPU runtime.
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
 
-from ._mega_moe import MegaMoeTuningOptions, MegaMoeSchedulerOptions
+from ._mega_moe import (
+    CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
+    PhaseScheduleOptions, VectorScheduleOptions,
+)
 
 __all__ = [
-    "MegaMoeTuningOptions", "MegaMoeSchedulerOptions",
+    "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
+    "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner",
 ]

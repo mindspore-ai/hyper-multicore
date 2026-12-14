@@ -6,6 +6,7 @@ from functools import lru_cache
 import logging
 import os
 from pathlib import Path
+from platform import machine
 from threading import Lock
 from weakref import finalize
 
@@ -23,13 +24,21 @@ class _Record(c.Structure):
                 ("workspace_count", c.c_uint32), ("workspaces", c.c_uint64 * 8), ("data", c.c_uint8 * 512)]
 
     def descriptor(self):
-        return dict(tiling_key=self.key, tiling_data=bytes(self.data[:self.size]), block_dim=self.block_dim,
-                    workspaces=list(self.workspaces[:self.workspace_count]))
+        return {"tiling_key": self.key, "tiling_data": bytes(self.data[:self.size]), "block_dim": self.block_dim,
+                "workspaces": list(self.workspaces[:self.workspace_count])}
 
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = c.CDLL(str(Path(__file__).with_name("libhyper_multicore_qbmm_tiling.so")))
+    """Load the wheel's Host bridge when the platform supplies its CANN dependencies."""
+    library = Path(__file__).resolve().parents[1] / "lib/libhyper_multicore_qbmm_tiling.so"
+    if not library.is_file():
+        return None
+    try:
+        lib = c.CDLL(str(library))
+    except OSError as error:
+        _LOG.warning("CANN typed MXFP8 tiling library is unavailable. Using compile tiling: %s", error)
+        return None
     lib.hmc_qbmm_tiler_create.argtypes = (c.c_char_p, c.c_int32, c.c_char_p, c.POINTER(c.c_int))
     lib.hmc_qbmm_tiler_create.restype = c.c_void_p
     lib.hmc_qbmm_tiler_run.argtypes = (c.c_void_p, c.POINTER(_Request), c.c_int32, c.c_int32, c.POINTER(_Record))
@@ -40,9 +49,11 @@ def _library():
 
 
 class _Tiler:
-    def __init__(self, soc, cubes, opp_path):
-        self.lib = _library()
-        host = Path(opp_path) / "built-in/op_impl/ai_core/tbe/op_host/lib/linux/aarch64/libophost_nn.so"
+    """Keep the CANN registry and parsed operator state alive for a device."""
+
+    def __init__(self, lib, soc, cubes, opp_path):
+        self.lib = lib
+        host = Path(opp_path) / f"built-in/op_impl/ai_core/tbe/op_host/lib/linux/{machine()}/libophost_nn.so"
         status = c.c_int()
         self.handle = self.lib.hmc_qbmm_tiler_create(soc.encode(), cubes, os.fsencode(host), c.byref(status))
         if not self.handle:
@@ -58,11 +69,16 @@ class _Tiler:
 
 
 @lru_cache(maxsize=32)
-def _tiler(device, cubes, opp_path):
-    import torch
+def _tiler(device, cubes, opp_path, custom_opp_path):
+    """Keep distinct operator search paths from sharing a registry handle."""
+    del custom_opp_path  # The path scopes the cache key.
+    import torch  # pylint: disable=import-outside-toplevel
 
+    lib = _library()
+    if lib is None:
+        return None
     try:
-        return _Tiler(torch.npu.get_device_name(device), cubes, opp_path)
+        return _Tiler(lib, torch.npu.get_device_name(device), cubes, opp_path)
     except (OSError, AttributeError, RuntimeError) as error:
         _LOG.warning("CANN typed MXFP8 tiling unavailable on %s. Using compile tiling: %s", device, error)
         return None
@@ -76,18 +92,21 @@ def _announce(device, fallback):
         _LOG.info("Shared expert MXFP8 tiling uses the CANN typed provider on %s", device)
 
 
-def tile(device, cubes, layout, m, n, k, output_bytes, options):
+def tile(device, cubes, layout, m, n, k, output_bytes, context):
     """Return CANN's descriptor for the live shape or request the compile fallback."""
-    deterministic = str(options["deterministic"]).lower()
+    opp_path, custom_opp_path, deterministic, level = context
+    if not opp_path:
+        return None
+    deterministic = str(deterministic).lower()
     if deterministic not in ("0", "1", "false", "true"):
         return None
     request = _Request(m, n, k, layout[0] == "T", layout[1] == "T", output_bytes)
     with _LOCK:
-        provider = _tiler(device, cubes, os.environ.get("ASCEND_OPP_PATH", ""))
+        provider = _tiler(device, cubes, opp_path, custom_opp_path)
         if provider is None:
             return None
         try:
-            return provider.tile(request, deterministic in ("1", "true"), options["deterministic_level"])
+            return provider.tile(request, deterministic in ("1", "true"), level)
         except RuntimeError:
             _announce(device, fallback=True)
             return None

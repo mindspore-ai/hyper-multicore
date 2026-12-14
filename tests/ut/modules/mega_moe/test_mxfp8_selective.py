@@ -48,6 +48,7 @@ def _spec(**kwargs):
 
 
 def test_selective_options_validate_before_resource_allocation():
+    """Reject invalid or unsupported recompute options before allocating workspace."""
     with pytest.raises(TypeError):
         MegaMoeRecomputeOptions(activation=1)
     with pytest.raises(ValueError, match='requires MXFP8'):
@@ -55,8 +56,9 @@ def test_selective_options_validate_before_resource_allocation():
                        recompute_options=MegaMoeRecomputeOptions(activation=True))
     with pytest.raises(ValueError, match='requires a fused shared'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
-                       recompute_options=MegaMoeRecomputeOptions(shared_full=True))
-    assert MegaMoeRecomputeOptions(shared_full=True).shared_activation
+                       recompute_options=MegaMoeRecomputeOptions(shared="full"))
+    with pytest.raises(ValueError, match="shared recompute"):
+        MegaMoeRecomputeOptions(shared="unsupported")
 
 
 def test_forward_unpermute_is_a_logical_stage_without_queue_tasks():
@@ -72,6 +74,7 @@ def test_forward_unpermute_is_a_logical_stage_without_queue_tasks():
 
 @pytest.mark.parametrize('weighted,recompute,mode', product((False, True), (False, True), ('push', 'pull')))
 def test_backward_restore_precedes_dw2_with_original_probability_completion(weighted, recompute, mode):
+    """Check backward restore precedes dw2 with original probability completion."""
     spec = replace(_spec(apply_probs_before_fc2=weighted), dispatch_mode=mode,
                    recompute=MegaMoeRecomputeOptions(activation=recompute))
     graph = build_mxfp8_runtime(spec, forward=False)
@@ -98,6 +101,7 @@ def test_backward_restore_precedes_dw2_with_original_probability_completion(weig
 
 @pytest.mark.parametrize('weighted,mode', product((False, True), ('push', 'pull')))
 def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode):
+    """Check input recompute has no gmm and no math behind terminate."""
     spec = replace(_spec(apply_probs_before_fc2=weighted), dispatch_mode=mode)
     runtime = build_input_recompute_runtime(spec)
     cfg = runtime.config
@@ -127,6 +131,7 @@ def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode)
 
 
 def test_weighted_quant_descriptor_agrees_with_native_reader(tmp_path):
+    """Check weighted quant descriptor agrees with native reader."""
     header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_quant_descriptor.h'), tmp_path)
     descriptor = MxQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK,
                                    probability_position=27, origin_position=28, probability_stride=1024)
@@ -203,11 +208,14 @@ def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
         recompute_options=MegaMoeRecomputeOptions(permute=True),
     )
     try:
+        # pylint: disable-next=protected-access
         options = layer._resource_group.specification
         resources = backend.Resources.__new__(backend.Resources)
         resources.spec = _spec(schedule_policy=options['schedule_policy'], compute_split=options['compute_split'],
                                recompute=options['recompute'], transport_engine='udma')
+        # pylint: disable-next=protected-access
         resources._token_capacity = 128
+        # pylint: disable-next=protected-access
         resources._plans = OrderedDict()
         resources.launch_cache = OrderedDict()
         plan = resources.plan_for_capacity(512, torch.device('cpu'))
@@ -223,8 +231,8 @@ def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
         for runtime, direction, expected_version in ((replay, 'forward', 1), (plan.backward, 'backward', 2)):
             buffers = [torch.empty(1, dtype=torch.uint8)] * runtime.host.buffer_count
             events = torch.empty(runtime.event_capacity * 4, dtype=torch.uint8)
+            # pylint: disable-next=protected-access
             adapter._launch(buffers, runtime, events, direction)
-            assert launch.call_args.kwargs['spec'] is runtime.spec
             assert launch.call_args.kwargs['direction'] == direction
             metadata = MxLaunchDescriptor.from_buffer_copy(bytes(launch.call_args.args[-1].tolist()))
             assert metadata.version == expected_version
@@ -253,21 +261,24 @@ def test_mismatched_recompute_is_rejected_before_ep_kernel_submission(monkeypatc
     resource = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
     resource.spec = _spec()
 
-    def _gather(outputs, manifest, **_kwargs):
-        outputs[0] = manifest
+    def _gather(outputs, report, **_kwargs):
+        """Keep the peer capability unchanged and vary only the recompute options."""
+        outputs[0] = report
+        manifest, has_ub, failure = report
         local = manifest[-1][0]
         other = (*local[:-1], MegaMoeRecomputeOptions(permute=True))
-        outputs[1] = (*manifest[:-1], (other,))
+        outputs[1] = ((*manifest[:-1], (other,)), has_ub, failure)
 
     monkeypatch.setattr(resources_module.dist, 'all_gather_object', _gather)
     with pytest.raises(ValueError, match='differ across EP ranks'):
+        # pylint: disable-next=protected-access
         resource._validate_distributed_configuration(({'recompute': MegaMoeRecomputeOptions()},))
 
 
 def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
     """Constructor choices must reach the physical plan, not stop at frontend metadata."""
 
-    options = MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=True)
+    options = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
     layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
                            precision='mxfp8', shared_intermediate_size=128, recompute_options=options)
     try:
@@ -275,6 +286,7 @@ def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
         monkeypatch.setattr(spec_module, 'get_device_core_spec', lambda _: SimpleNamespace(num_cube_cores=32))
         monkeypatch.setattr(spec_module, 'query_npu_arch', lambda _: 3510)
         monkeypatch.setattr(spec_module.dist, 'is_initialized', lambda: False)
+        # pylint: disable-next=protected-access
         bound = spec_module.bind_mega_moe_spec(layer._resource_group.specification,
                                               SimpleNamespace(device='npu:0', dtype=torch.bfloat16))
         assert bound.recompute is options
@@ -285,6 +297,7 @@ def test_public_recompute_options_survive_device_spec_binding(monkeypatch):
 @pytest.mark.parametrize('weighted', (False, True))
 def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
 
+    """Check input replay binds only column storage."""
     spec = _spec(apply_probs_before_fc2=weighted)
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     runtime = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=torch.empty(0), quant=torch.empty(0))
@@ -295,8 +308,10 @@ def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
     monkeypatch.setattr(adapter, '_launch', launch)
     monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_from_mapping_out', Mock())
     monkeypatch.setattr(execution, '_row_buffers', Mock(side_effect=AssertionError('unused row allocation')))
+    # pylint: disable-next=protected-access
     columns, scale = execution._column_buffers(4, spec.hidden_size, spec.local_experts, hidden.device)
     route = (torch.empty(1),) * 3
+    # pylint: disable-next=protected-access
     adapter._restore_input(hidden, torch.ones((2, 2)), torch.arange(4), torch.tensor([4]),
                            4, columns, scale, route, SimpleNamespace(spec=spec, input_recompute=runtime))
     buffers = launch.call_args.args[0]
@@ -307,8 +322,10 @@ def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
 @pytest.mark.parametrize('shared', (False, True))
 def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch):
 
+    """Check replay retires before backward gradient allocations."""
     spec = replace(_spec(), dispatch_mode='push', shared_intermediate_size=128 if shared else None,
-                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared_full=shared))
+                   recompute=MegaMoeRecomputeOptions(
+                       permute=True, activation=True, shared="full" if shared else "none"))
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     empty = torch.empty(0)
     saved = (hidden, empty, empty, empty, torch.zeros((4, 2 * spec.intermediate_size)), empty,
@@ -329,7 +346,10 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
         seen.append('_allocate_gradients')
         raise StopAfterReplay
     monkeypatch.setattr(execution, '_quantized_buffers', _allocate_gradients)
-    meta = execution._ExecutionMetadata(SimpleNamespace(spec=spec, input_recompute=object()), tuple(hidden.shape), 4, torch.float32)
+    # pylint: disable-next=protected-access
+    meta = execution._ExecutionMetadata(
+        SimpleNamespace(spec=spec, input_recompute=object()), tuple(hidden.shape), 4, torch.float32,
+    )
     with pytest.raises(StopAfterReplay):
         adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
@@ -339,6 +359,7 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
 
 @pytest.mark.parametrize('recompute', [False, True])
 def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeypatch):
+    """Check indexed backward uses the route saved by its forward."""
     spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True,
                          recompute=MegaMoeRecomputeOptions(permute=recompute)), local_num_tokens=4)
     hidden = torch.ones((2, spec.hidden_size), dtype=torch.bfloat16)
@@ -451,7 +472,8 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
             history.append('convert')
         return original_float(tensor, *args, **kwargs)
 
-    def _scatter(destination, _mapping, values):
+    def _scatter(destination, mapping, values):
+        del mapping
         history.append('scatter')
         assert values.dtype == torch.float32 and values.is_contiguous()
         torch.testing.assert_close(values, expected.reshape(-1))

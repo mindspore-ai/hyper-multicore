@@ -88,7 +88,7 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_column_writeback.patch",
-                "sha256": "32120e8d00542d70f87f223e2305b713c6d054f258e52a5b7994f789ca30e29e",
+                "sha256": "43e7d4c1791e690e02d7fd8dc22d9e1a39cc182f9e6e383e10395f391b861e53",
                 "purpose": "Allow column-only GM writeback for selective replay, retaining standard column arithmetic and queue draining",
                 "architectures": [
                   "arch35"
@@ -96,7 +96,7 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_requantize_column.patch",
-                "sha256": "25b303347118075979fbaa5b2b61a552d3b0d4a3f2cf4e8bfd9061f451cc744e",
+                "sha256": "26186e13ca935052875224c75965581516d7fd8375f8644f838ddfb66de8277e",
                 "purpose": "Reuse AntiMxQuant in UB before column-only quantization",
                 "architectures": [
                   "arch35"

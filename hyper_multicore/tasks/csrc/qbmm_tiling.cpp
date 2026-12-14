@@ -51,6 +51,23 @@ gert::Tensor Tensor(const gert::Shape& shape, ge::DataType dtype) {
     return gert::Tensor(storage, {ge::FORMAT_ND, ge::FORMAT_ND, {}}, dtype);
 }
 
+int ReadRecord(gert::TilingContext* context, Record& result) {
+    auto* data = context->GetRawTilingData();
+    if (data->GetDataSize() > result.data.size() || context->GetWorkspaceNum() > result.workspaces.size()) {
+        return -3;
+    }
+    result.key = context->GetTilingKey();
+    result.block_dim = context->GetBlockDim();
+    result.size = data->GetDataSize();
+    result.workspace_count = context->GetWorkspaceNum();
+    const auto* sizes = context->GetWorkspaceSizes(result.workspace_count);
+    if (result.workspace_count != 0) {
+        std::copy_n(sizes, result.workspace_count, result.workspaces.begin());
+    }
+    std::memcpy(result.data.data(), data->GetData(), result.size);
+    return 0;
+}
+
 int Tile(Context& state, const Request& req, int32_t deterministic, int32_t level, Record& result) {
     const bool ta = req.transpose_a != 0, tb = req.transpose_b != 0;
     const auto m = req.m, n = req.n, k = req.k;
@@ -87,19 +104,24 @@ int Tile(Context& state, const Request& req, int32_t deterministic, int32_t leve
     if (status != ge::GRAPH_SUCCESS) {
         return static_cast<int>(status);
     }
-    auto* data = context->GetRawTilingData();
-    if (data->GetDataSize() > result.data.size() || context->GetWorkspaceNum() > result.workspaces.size()) {
-        return -3;
+    return ReadRecord(context, result);
+}
+
+int ResolveImpl(Context& state, const char* hostLibrary) {
+    state.registry = gert::DefaultOpImplSpaceRegistryV2::GetInstance().GetSpaceRegistry();
+    state.impl = state.registry ? state.registry->GetOpImpl(kOperator) : nullptr;
+    if (state.impl == nullptr) {
+        state.registry = std::make_shared<gert::OpImplSpaceRegistryV2>();
+        const auto status = state.registry->AddSoToRegistry(gert::OppSoDesc({hostLibrary}, "built-in"));
+        if (status != ge::GRAPH_SUCCESS) {
+            return static_cast<int>(status);
+        }
+        state.impl = state.registry->GetOpImpl(kOperator);
     }
-    result.key = context->GetTilingKey();
-    result.block_dim = context->GetBlockDim();
-    result.size = data->GetDataSize();
-    result.workspace_count = context->GetWorkspaceNum();
-    const auto* sizes = context->GetWorkspaceSizes(result.workspace_count);
-    if (result.workspace_count != 0) {
-        std::copy_n(sizes, result.workspace_count, result.workspaces.begin());
+    if (state.impl == nullptr || state.impl->tiling == nullptr || state.impl->tiling_parse == nullptr ||
+        state.impl->compile_info_creator == nullptr || state.impl->compile_info_deleter == nullptr) {
+        return -4;
     }
-    std::memcpy(result.data.data(), data->GetData(), result.size);
     return 0;
 }
 }  // namespace
@@ -107,19 +129,8 @@ int Tile(Context& state, const Request& req, int32_t deterministic, int32_t leve
 extern "C" void* hmc_qbmm_tiler_create(const char* soc, int32_t cubes, const char* host_library, int* status) {
     try {
         auto state = std::make_unique<Context>();
-        state->registry = gert::DefaultOpImplSpaceRegistryV2::GetInstance().GetSpaceRegistry();
-        state->impl = state->registry ? state->registry->GetOpImpl(kOperator) : nullptr;
-        if (state->impl == nullptr) {
-            state->registry = std::make_shared<gert::OpImplSpaceRegistryV2>();
-            *status = static_cast<int>(state->registry->AddSoToRegistry(gert::OppSoDesc({host_library}, "built-in")));
-            if (*status != 0) {
-                return nullptr;
-            }
-            state->impl = state->registry->GetOpImpl(kOperator);
-        }
-        if (state->impl == nullptr || state->impl->tiling == nullptr || state->impl->tiling_parse == nullptr ||
-            state->impl->compile_info_creator == nullptr || state->impl->compile_info_deleter == nullptr) {
-            *status = -4;
+        *status = ResolveImpl(*state, host_library);
+        if (*status != 0) {
             return nullptr;
         }
         fe::OptionalInfos options;
@@ -148,7 +159,11 @@ extern "C" void* hmc_qbmm_tiler_create(const char* soc, int32_t cubes, const cha
             .PlatformInfo(&state->platform)
             .Build();
         auto* ctx = parse.GetContext();
-        *status = ctx == nullptr ? -6 : static_cast<int>(state->impl->tiling_parse(reinterpret_cast<gert::KernelContext*>(ctx)));
+        if (ctx == nullptr) {
+            *status = -6;
+            return nullptr;
+        }
+        *status = static_cast<int>(state->impl->tiling_parse(reinterpret_cast<gert::KernelContext*>(ctx)));
         return *status == 0 ? state.release() : nullptr;
     } catch (const std::exception&) {
         *status = -7;

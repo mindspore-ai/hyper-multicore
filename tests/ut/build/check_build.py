@@ -117,6 +117,7 @@ class BuildChecks(unittest.TestCase):
         write(ops / "runtime/worker.h")
         write(ops / "common/mega_moe/adapters/arch35/backward_epilogue.h")
         write(ops / "common/mega_moe/transport_task.h", '#include "data_plane/dual_qp_rma.h"\n')
+        # pylint: disable-next=protected-access
         for operator in (*ASSEMBLY._HYPER_OPERATORS, "hyper_mega_mhc", "hyper_mega_mhc_grad"):
             write(ops / operator / "op_kernel/task.h")
         for name in ("device.h", "signal.h"):
@@ -127,14 +128,18 @@ class BuildChecks(unittest.TestCase):
         write(shmem / "data_plane/dual_qp_rma.h", dual)
         write(shmem / "data_plane/dual_qp_split.h", "stripe fixture\n")
         nn, transformer, mhc = (self.root / name for name in ("nn", "transformer", "mhc"))
+        # pylint: disable-next=protected-access
         for root, paths in ((nn, ASSEMBLY._OPS_NN_PATHS),
+                            # pylint: disable-next=protected-access
                             (transformer, ASSEMBLY._OPS_TRANSFORMER_PATHS),
+                            # pylint: disable-next=protected-access
                             (mhc, ASSEMBLY._OPS_TRANSFORMER_MHC_PATHS)):
             for relative in paths:
                 path = root / relative
                 write(path if path.suffix == ".h" else path / "fixture.h")
         output = self.root / "assembled"
         with patch.object(ASSEMBLY, "_MULTICORE_OPS", ops), patch.object(ASSEMBLY, "_SHMEM_CCSRC", shmem):
+            # pylint: disable-next=protected-access
             ASSEMBLY._compose_hyper_multicore_ops(output, nn, transformer, mhc)
         self.assertTrue((output / "common/mega_moe/adapters/arch35/moe_token_permute_grad.h").is_file())
         self.assertEqual((output / "shmem/data_plane/dual_qp_rma.h").read_text(), dual)

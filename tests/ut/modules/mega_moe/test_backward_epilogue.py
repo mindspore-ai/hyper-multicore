@@ -50,6 +50,7 @@ def _streamk_shared_tilings(spec):
 
 
 def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
+    """Check the events that protect backward output consumption."""
     tasks = cfg.all_tasks[:cfg.task_num]
     combine = next(task for task in tasks if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL)
     restore = [task for task in tasks if task.task_type == TaskType.TASK_MX_RESTORE_DX]
@@ -73,6 +74,7 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
 @pytest.mark.parametrize("fp32", [False, True])
 @pytest.mark.parametrize("prioritize_routed", [False, True])
 def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, prioritize_routed):
+    """Check backward epilogue uses receive completion."""
     cubes = 32 if ep_size == 8 else 4
     spec = MegaMoeSpec(
         128, 512, 128, ep_size * 4, 2, None, ep_size * 256, ep_size, None, 0, cubes,
@@ -116,6 +118,7 @@ def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, priori
 
 
 def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
+    """Check FP32 outputs use each invocations destinations."""
     spec = MegaMoeSpec(2, 128, 64, 4, 2, None, 8, 1, None, 0, 4,
                        precision="mxfp8", dispatch_mode="pull", shared_intermediate_size=64,
                        partial_weight_grad_dtype="float32", fuse_backward_epilogue=True)
@@ -123,6 +126,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     empty = torch.empty(0)
     plan = SimpleNamespace(spec=spec, backward=SimpleNamespace(host=host, gmm=empty, quant=empty, bmm=empty))
+    # pylint: disable-next=protected-access
     metadata = execution._ExecutionMetadata(plan, (2, 128), 4, torch.float32)
     workspace = SimpleNamespace(claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
                                 routed_buffer=empty, source_buffer=torch.empty((4, 128), dtype=torch.bfloat16))

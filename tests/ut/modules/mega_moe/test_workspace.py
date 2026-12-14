@@ -44,12 +44,14 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
     """Validate SHMEM planning without allocating accelerator memory."""
 
     def test_packed_pull_scales_follow_both_token_major_regions(self):
+        """Check packed pull scales follow both token major regions."""
         for top_k in (1, 2, 6):
             spec = MegaMoeSpec(local_num_tokens=128, hidden_size=64, intermediate_size=128,
                                num_experts=512, top_k=top_k, initial_capacity_factor=1.0,
                                receive_capacity=128 * top_k, ep_size=64, ep_group=None, rank_id=0,
                                num_cube_cores=32, precision='mxfp8', dispatch_mode='pull',
                                fuse_token_permute=True, forward_dispatch_dtype='mxfp8')
+            # pylint: disable-next=protected-access
             allocations = dict(workspace_module._bound_workspace_allocations(spec, torch.bfloat16,
                                                                              spec.receive_capacity))
             source = torch.empty(allocations['source_buffer'].shape, dtype=torch.bfloat16)

@@ -499,6 +499,23 @@ __aicore__ inline int64_t getExtraValueFromTiling(__gm__ uint8_t *tiling, uint32
   return (*(__gm__ int64_t *)(tiling + index * INT64_T_SIZE));
 }
 
+__aicore__ inline bool isWorkerQueuePartitionValid(__gm__ uint8_t *tiling, uint32_t layout,
+                                                   uint32_t worker, const WorkerQueue &r) {
+  if (layout >= SPLIT_WORKER_QUEUES) {
+    const uint32_t split = getWorkerQueueField(tiling, worker, 0);
+    if (split < r.begin || split > r.end || (split < r.end && (r.stride != 1 || r.wait_mode != 1))) return false;
+    if (layout >= PRIORITY_WORKER_QUEUES) {
+      const uint32_t depth = getWorkerQueueField(tiling, worker, 1);
+      if (depth == 0 || depth > 256) return false;
+    }
+    if (layout == FIFO_CANDIDATE_WORKER_QUEUES) {
+      const uint32_t fifo_begin = getWorkerQueueField(tiling, worker, 2);
+      if (fifo_begin < split || fifo_begin > r.end) return false;
+    }
+  }
+  return true;
+}
+
 __aicore__ inline bool areWorkerQueuesValid(__gm__ uint8_t *tiling, uint64_t cubes, uint64_t workers) {
   const auto layout = getQueueLayout(tiling);
   for (uint32_t i = 0; i < workers; ++i) {
@@ -507,18 +524,7 @@ __aicore__ inline bool areWorkerQueuesValid(__gm__ uint8_t *tiling, uint64_t cub
     const uint32_t count = getTaskIndexNumByTaskType(tiling, kind);
     if (r.end > count || r.begin > r.end || r.stride == 0 || r.ready_depth > 256 ||
         r.wait_mode > 1 || (r.wait_mode == 1 && r.poll_interval_us == 0)) return false;
-    if (layout >= SPLIT_WORKER_QUEUES) {
-      const uint32_t split = getWorkerQueueField(tiling, i, 0);
-      if (split < r.begin || split > r.end || (split < r.end && (r.stride != 1 || r.wait_mode != 1))) return false;
-      if (layout >= PRIORITY_WORKER_QUEUES) {
-        const uint32_t depth = getWorkerQueueField(tiling, i, 1);
-        if (depth == 0 || depth > 256) return false;
-      }
-      if (layout == FIFO_CANDIDATE_WORKER_QUEUES) {
-        const uint32_t fifo_begin = getWorkerQueueField(tiling, i, 2);
-        if (fifo_begin < split || fifo_begin > r.end) return false;
-      }
-    }
+    if (!isWorkerQueuePartitionValid(tiling, layout, i, r)) return false;
   }
   return true;
 }

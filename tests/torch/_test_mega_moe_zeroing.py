@@ -22,6 +22,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 
+from hyper_multicore.modules.mega_moe import route as route_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
 from tests.torch import _test_mega_moe as baseline
@@ -38,6 +39,7 @@ def poison_overwritten_buffers(value: float) -> Iterator[None]:
     allocate_forward = function_module._allocate_forward_intermediates  # pylint: disable=protected-access
     allocate_backward = function_module._allocate_backward_intermediates  # pylint: disable=protected-access
     claim = MegaMoeWorkspace.claim
+    permute_pull = route_module._permute_dynamic_pull  # pylint: disable=protected-access
 
     def _forward(*args):
         tensors = allocate_forward(*args)
@@ -53,15 +55,20 @@ def poison_overwritten_buffers(value: float) -> Iterator[None]:
 
     def _poisoned_claim(workspace):
         claim(workspace)
-        # The existing stream lease must finish before overwriting shared storage.
-        for tensor in (workspace.expert_buffer, workspace.source_buffer, workspace.routed_buffer):
+        for tensor in (workspace.expert_buffer, workspace.routed_buffer):
             if tensor is not None:
                 tensor.fill_(value)
+
+    def _permute_pull(hidden, ids, spec, workspace):
+        # Exact Pull may claim the same workspace again after submitting Permute.
+        workspace.source_buffer.fill_(value)
+        return permute_pull(hidden, ids, spec, workspace)
 
     with (
         patch.object(function_module, "_allocate_forward_intermediates", side_effect=_forward),
         patch.object(function_module, "_allocate_backward_intermediates", side_effect=_backward),
         patch.object(MegaMoeWorkspace, "claim", _poisoned_claim),
+        patch.object(route_module, "_permute_dynamic_pull", _permute_pull),
     ):
         yield
 

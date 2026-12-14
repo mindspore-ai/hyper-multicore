@@ -37,7 +37,9 @@ __aicore__ inline void PackScaleRows(GM_ADDR packed, GM_ADDR source, GM_ADDR map
 __aicore__ inline uint64_t QuantizeMxRows(GM_ADDR source, GM_ADDR row, GM_ADDR scale,
                                          uint64_t rows, uint64_t width, uint32_t lane,
                                          uint32_t workers, uint32_t ub_bytes) {
-  using namespace AscendC;
+  using AscendC::GetCtrlSpr;
+  using AscendC::PipeBarrier;
+  using AscendC::SetCtrlSpr;
   const uint64_t rows_per_worker = (rows + workers - 1) / workers;
   const uint64_t row_start = lane * rows_per_worker;
   if (row_start >= rows) return 0;
@@ -74,7 +76,8 @@ __aicore__ inline uint64_t QuantizeMxRows(GM_ADDR source, GM_ADDR row, GM_ADDR s
 
 __aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                          uint32_t lane, uint32_t workers) {
-  using namespace AscendC;
+  using AscendC::PipeBarrier;
+  using AscendC::Trap;
   const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
   const uint32_t hidden_slot = operands - MX_QUANT_X_ROW_OPERANDS;
   const uint32_t scale_slot = hidden_slot + 1;

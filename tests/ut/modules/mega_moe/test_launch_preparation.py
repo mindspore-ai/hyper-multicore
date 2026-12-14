@@ -166,7 +166,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     def diagnostic_call(parameters, **_):
         # Profile metadata has independent storage but identical ABI byte bounds.
         assert parameters[-4] is normal
-        yield SimpleNamespace(runtime_config=profiled, event_counters=events,
+        yield SimpleNamespace(runtime_config_tensor=profiled, event_counters=events,
                               diagnostic_buffer=diagnostic)
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
@@ -186,14 +186,17 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     monkeypatch.setattr(execution, 'launch_mxfp8_experts', submit)
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
     first, fresh, larger = torch.empty(64), torch.ones(64), torch.empty(65)
-    arguments = dict(direction=direction, indexed_dispatch=indexed, unpermute_event=unpermute)
+    arguments = {"direction": direction, "indexed_dispatch": indexed, "unpermute_event": unpermute}
     with patch.object(launch, 'serialize_mx_launch_metadata', wraps=launch.serialize_mx_launch_metadata) as serialize:
+        # pylint: disable-next=protected-access
         runner._launch([first], runtime, events, **arguments)
         enabled = True
+        # pylint: disable-next=protected-access
         runner._launch([fresh], runtime, events, **arguments)
         assert serialize.call_count == 1
         assert calls[0][3] is calls[1][3]
         assert calls[1][:3] == (fresh, profiled, diagnostic)
+        # pylint: disable-next=protected-access
         runner._launch([larger], runtime, events, **arguments)
         assert serialize.call_count == 2
         assert calls[2][3] is not calls[1][3]
@@ -203,6 +206,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
 
 @pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
 def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
+    """Check launch cache distinguishes backward dispatch dtype."""
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
     cache = OrderedDict()
     runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)

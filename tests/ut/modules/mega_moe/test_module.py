@@ -281,12 +281,13 @@ class TestMegaMoeExperts(unittest.TestCase):
             def gather(output: list, value: Any, kind: str = mismatch, **kwargs: Any) -> None:
                 """Change one peer agreement field while preserving all unrelated metadata."""
                 self.assertIs(kwargs["group"], resources.spec.ep_group)
+                manifest, has_ub, failure = value
                 if kind == "layout":
-                    self.assertEqual(value[2], "EOI")
-                    peer = (value[0], value[1], "EIO", value[3])
+                    self.assertEqual(manifest[2], "EOI")
+                    peer = (*manifest[:2], "EIO", *manifest[3:])
                 else:
-                    peer = ("dynamic_tokens_v1", *value[1:]) if kind == "wire" else ("different",)
-                output[:] = [value, peer]
+                    peer = ("dynamic_tokens_v1", *manifest[1:]) if kind == "wire" else ("different",)
+                output[:] = [value, (peer, has_ub, failure)]
 
             with (self.subTest(mismatch=mismatch),
                   patch.object(mega_moe_module.dist, "all_gather_object", side_effect=gather),
@@ -329,19 +330,77 @@ class TestMegaMoeExperts(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "configurations differ")):
                 resources._validate_distributed_configuration((specification,))
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level1",
+              card_mark="allcards", essential_mark="unessential")
+    def test_indexed_route_uses_the_ep_ub_capability_before_reserving(self) -> None:
+        """Use the same ordinary Pull layout on both ranks when either lacks UB information."""
+        tensor = SimpleNamespace(device=torch.device("npu:0"), dtype=torch.bfloat16)
+        bound = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 2, "ep", 0, 32, precision="mxfp8",
+                            architecture=3510, dispatch_mode="pull", transport_engine=None,
+                            fuse_token_permute=True, fuse_token_unpermute=True)
+        specification = {"fuse_token_permute": True, "ep_group": "ep"}
+        cases = (
+            (None, True, {}, False),
+            (256 * 1024, False, {}, False),
+            (256 * 1024, True, {}, True),
+            (256 * 1024, False, {"route_mode": "bounded_device"}, None),
+            (None, True, {"forward_dispatch_dtype": "mxfp8"}, None),
+            (None, True, {"shared_single_axis": True}, None),
+        )
+
+        def peer_agreement(reports, value, *, peer_has_ub, group):
+            """Vote on the capability for the same configuration on each rank."""
+            assert group == "ep"
+            manifest, _, failure = value
+            assert failure is None
+            reports[:] = [value, (manifest, peer_has_ub, None)]
+
+        for size, peer_has_ub, options, indexed in cases:
+            candidate = {**specification, **options}
+            manager = Mock(root_group=None)
+            manager.reserve.return_value = ()
+            manager.workspace_spec.side_effect = lambda workspace, owner=manager: owner.bind.call_args.args[1]
+            with (
+                self.subTest(size=size, peer_has_ub=peer_has_ub, options=options),
+                patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(bound, **options)),
+                patch.object(common_resources, "device_ub_bytes", return_value=size) as ub_size,
+                patch.object(common_resources.dist, "all_gather_object",
+                             side_effect=partial(peer_agreement, peer_has_ub=peer_has_ub)),
+                patch.object(common_resources, "_workspace_layout") as layout,
+                patch.object(common_resources, "_get_heap_manager", return_value=manager) as acquire,
+                patch.object(common_resources._collective, "collective_call", side_effect=lambda call, **_: call()),
+                patch.object(common_transport.shmem, "debug_state",
+                             return_value={"config": {"data_engine": "mte_udma", "udma_qp_count": 2}}),
+                patch.object(common_transport, "require_queue_backend"),
+                patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan", autospec=True) as plan,
+            ):
+                arguments = {"expert_weight_layout": "EIO", "shared": False, "active_specifications": (candidate,)}
+                if indexed is None:
+                    with self.assertRaisesRegex(ValueError, "requires a packaged UB size"):
+                        common_resources._MegaMoeExecutionResources(candidate, tensor, **arguments)
+                    acquire.assert_not_called()
+                    plan.assert_not_called()
+                else:
+                    resources = common_resources._MegaMoeExecutionResources(candidate, tensor, **arguments)
+                    layout.assert_called_once_with(candidate, tensor.dtype, allow_indexed_dispatch=indexed)
+                    plan.assert_called_once_with(resources, tensor)
+                    self.assertIs(resources.spec.fuse_token_permute, indexed)
+                    self.assertIs(resources.spec.fuse_token_unpermute, indexed)
+                ub_size.assert_called_once_with(0)
+
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_constructor_defaults_to_growing_push(self) -> None:
-        """Feature: Push capacity defaults.
+    def test_constructor_defaults_to_growing_pull(self) -> None:
+        """Feature: Pull capacity defaults.
         Description: Construct a layer without explicit capacity factors.
-        Expectation: Resolve both factors to 1.25 without creating expert weights.
+        Expectation: Resolve the source and growth factors without creating expert weights.
         """
         experts = MegaMoeExperts(hidden_size=16, intermediate_size=8,
                                  num_experts=4, top_k=2)
         self.addCleanup(experts.close)
         specification = experts._resource_group.specification
         self.assertEqual((specification["dispatch_mode"], specification["initial_capacity_factor"],
-                          specification["capacity_growth_factor"]), ("push", 1.25, 1.25))
+                          specification["capacity_growth_factor"]), ("pull", 1.0, 1.25))
         self.assertEqual(list(experts.parameters()), [])
         self.assertIsNone(experts.activation.clamp_limit)
         self.assertFalse(experts.activation.clamp_after_silu)
@@ -444,16 +503,18 @@ class TestMegaMoeExperts(unittest.TestCase):
         default = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2)
         self.addCleanup(default.close)
         variants = (
-            ({"dispatch_mode": "pull"}, ("pull", 1.0, 1.25, 128, 128)),
+            ({"dispatch_mode": "push"}, ("push", 1.25, 1.25, 4096, 4096)),
             ({"dispatch_mode": "pull", "initial_capacity_factor": 2.5, "capacity_growth_factor": 1.0},
-             ("pull", 2.5, 1.0, 128, 128)),
-            ({"initial_capacity_factor": 1.5}, ("push", 1.5, 1.25, 128, 128)),
-            ({"capacity_growth_factor": 2.0}, ("push", 1.25, 2.0, 128, 128)),
-            ({"dispatch_split": 256}, ("push", 1.25, 1.25, 256, 128)),
-            ({"combine_split": 384}, ("push", 1.25, 1.25, 128, 384)),
+             ("pull", 2.5, 1.0, 4096, 4096)),
+            ({"dispatch_mode": "push", "initial_capacity_factor": 1.5}, ("push", 1.5, 1.25, 4096, 4096)),
+            ({"capacity_growth_factor": 2.0}, ("pull", 1.0, 2.0, 4096, 4096)),
+            ({"dispatch_split": 256}, ("pull", 1.0, 1.25, 256, 4096)),
+            ({"combine_split": 384}, ("pull", 1.0, 1.25, 4096, 384)),
         )
         names = ("dispatch_mode", "initial_capacity_factor", "capacity_growth_factor",
                  "dispatch_split", "combine_split")
+        self.assertEqual(tuple(default._resource_group.specification[key] for key in names),
+                         ("pull", 1.0, 1.25, 4096, 4096))
         for options, values in variants:
             with self.subTest(options=options):
                 layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
@@ -478,7 +539,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         tuned = MegaMoeExperts(**options, numerics_options=MegaMoeNumericsOptions(),
                                tuning_options=MegaMoeTuningOptions())
         peer = MegaMoeExperts(**options, numerics_options=None, tuning_options=MegaMoeTuningOptions(
-            initial_capacity_factor=1.25, capacity_growth_factor=1.25))
+            dispatch_mode="pull", initial_capacity_factor=1.0, capacity_growth_factor=1.25))
         for layer in (ordinary, tuned, peer):
             self.addCleanup(layer.close)
         self.assertIs(type(tuned), MegaMoeExperts)
@@ -823,7 +884,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         workspace = Mock()
         resources = SimpleNamespace(
-            spec=SimpleNamespace(auto_tokens=True, device_route_capacity_factor=None, apply_probs_before_fc2=False,
+            spec=SimpleNamespace(auto_tokens=True, route_mode="exact", apply_probs_before_fc2=False,
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -953,7 +1014,7 @@ class TestMegaMoeExperts(unittest.TestCase):
 
         other = MegaMoeExperts(
             hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
-            tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))
         self.addCleanup(other.close)
         with self.assertRaisesRegex(ValueError, "identical configuration"):
             MegaMoeExperts.share_execution_resources([layers[0], other])
@@ -997,12 +1058,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         Expectation: Reserve and attach through the manager while close only removes the workspace.
         """
         root_group = object()
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
         workspace = Mock()
         manager = Mock(root_group=root_group, heap_bytes=1024, epoch=0, workspaces=[], growth_records=[])
         manager.reserve.return_value = ({},)
@@ -1054,24 +1111,18 @@ class TestMegaMoeExperts(unittest.TestCase):
         spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, None, 0, 32,
                            architecture=3510, transport_engine=None)
         cases = (
-            (3510, "mte_udma", 4, {}, True, True),
-            (3510, "mte_udma", 2, {}, True, True),
-            (3510, "mte_udma", 1, {}, False, False),
-            (3510, "mte", 1, {}, False, False),
-            (2201, "mte", 1, {}, False, False),
-            (3510, "mte_udma", 4, {"udma_dual_qp": False}, False, False),
-            (3510, "mte_udma", 4, {"pair_peer_puts": False}, True, False),
-            (3510, "mte_udma", 4, {"udma_dual_qp": True, "pair_peer_puts": True}, True, True),
+            (3510, "mte_udma", 4, True, True),
+            (3510, "mte_udma", 2, True, True),
+            (3510, "mte_udma", 1, False, False),
+            (3510, "mte", 1, False, False),
+            (2201, "mte", 1, False, False),
         )
-        for architecture, data_engine, qps, options, dual, pair in cases:
-            with self.subTest(architecture=architecture, engine=data_engine, qps=qps, options=options):
-                layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
-                                       tuning_options=MegaMoeTuningOptions(**options))
+        for architecture, data_engine, qps, dual, pair in cases:
+            with self.subTest(architecture=architecture, engine=data_engine, qps=qps):
+                layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2)
                 self.addCleanup(layer.close)
                 specification = layer._resource_group.specification
-                bound = replace(spec, architecture=architecture,
-                                udma_dual_qp=options.get("udma_dual_qp", False),
-                                pair_peer_puts=options.get("pair_peer_puts", False))
+                bound = replace(spec, architecture=architecture)
                 expected = "udma" if data_engine == "mte_udma" else "mte"
                 manager = Mock(root_group=None)
                 manager.workspace_spec.side_effect = lambda _, current=manager: current.bind.call_args.args[1]
@@ -1079,7 +1130,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=bound),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_resources.shmem, "debug_state", return_value=state),
+                    patch.object(common_transport.shmem, "debug_state", return_value=state),
                     patch.object(common_transport, "require_queue_backend") as require_queue,
                     patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
                 ):
@@ -1094,21 +1145,22 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_explicit_token_fusion_rejects_unsupported_bound_engine(self) -> None:
-        """A resolved MTE runtime must fail before plan creation for either explicit opt-in."""
+    def test_low_precision_dispatch_rejects_mte_backend(self) -> None:
+        """A resolved MTE runtime must fail before planning low-precision communication."""
         tensor = SimpleNamespace(device="npu:0", dtype=torch.bfloat16)
         spec = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 1, None, 0, 32,
                            precision="mxfp8", architecture=3510, dispatch_mode="pull",
-                           apply_probs_before_fc2=True, transport_engine=None)
+                           apply_probs_before_fc2=True, transport_engine=None, forward_dispatch_dtype="mxfp8")
         for option in ("fuse_token_permute", "fuse_token_unpermute"):
             with self.subTest(option=option):
                 manager = Mock(root_group=None)
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(spec, **{option: True})),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_resources.shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}),
+                    patch.object(common_transport.shmem, "debug_state",
+                                 return_value={"config": {"data_engine": "mte"}}),
                     patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan") as build_plan,
-                    self.assertRaisesRegex(RuntimeError, "requires MXFP8 with UDMA, got mxfp8/mte"),
+                    self.assertRaisesRegex(RuntimeError, "MXFP8 forward Dispatch requires the UDMA runtime"),
                 ):
                     common_resources._MegaMoeExecutionResources(
                         {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),
@@ -1123,12 +1175,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         Expectation: Remove new reservations and detach a newly acquired unused Runtime.
         """
         root_group = object()
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
 
         manager = Mock(heap_bytes=1024, epoch=0, workspaces=[])
         manager.reserve.return_value = ({},)
@@ -1166,12 +1214,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         """
         root_group = object()
         specification = {"name": "new resource"}
-        bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
-                                     dispatch_mode="push", max_local_num_tokens=None,
-                                     dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False,
-                                     fuse_token_permute=False, fuse_token_unpermute=False,
-                                     partial_weight_grad_dtype=None)
+        bound_spec = MegaMoeSpec(128, 16, 8, 4, 2, None, 256, 1, root_group, 0, 32,
+                                 dispatch_mode="push", transport_engine="mte", ready_depth=0)
         growth_record = {"epoch": 1, "heap_bytes": 4096}
         manager = Mock(heap_bytes=2048, epoch=0, workspaces=[object()], growth_records=[])
         manager.attach_runtime.return_value = False

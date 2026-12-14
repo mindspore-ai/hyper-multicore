@@ -250,6 +250,15 @@ struct MxGmmRowBinding {
   }
 };
 
+__aicore__ inline void CheckMxGmmRowGeometry(const MxGmmDescriptor& r, uint32_t base_m,
+                                          MxLayout layout, uint32_t cube_count) {
+  if (r.flags != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
+      r.group_list_offset != 0 || r.base_m != base_m || r.k == 0 || r.k % 64 != 0 ||
+      r.cube_count != cube_count ||
+      r.x_offset || r.w_offset || r.y_offset || r.x_scale_offset || r.w_scale_offset ||
+      r.output_dtype != static_cast<uint32_t>(MxOutput::BF16)) AscendC::Trap();
+}
+
 template <class Task>
 __aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* inputs,
                                               const __gm__ MxLaunchDescriptor* launch,
@@ -258,11 +267,7 @@ __aicore__ inline MxGmmRowBinding BindMxGmmRows(const Task& task, GM_ADDR* input
   if (task.inputs[2].input_position != group_slot) AscendC::Trap();
   auto r = LoadMxGmmTask(task, inputs, launch);
   const uint32_t columns = PartitionCount(r.n, r.base_n);
-  if (r.flags != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
-      r.group_list_offset != 0 || r.base_m != base_m || r.k == 0 || r.k % 64 != 0 ||
-      r.cube_count != launch->cube_count ||
-      r.x_offset || r.w_offset || r.y_offset || r.x_scale_offset || r.w_scale_offset ||
-      r.output_dtype != static_cast<uint32_t>(MxOutput::BF16)) AscendC::Trap();
+  CheckMxGmmRowGeometry(r, base_m, layout, launch->cube_count);
   // Expert zero binds packed storage. Validate the full spans before deriving addresses.
   const uint64_t weights = static_cast<uint64_t>(r.n) * r.k;
   const uint64_t output_row = static_cast<uint64_t>(r.n) * sizeof(bfloat16_t);

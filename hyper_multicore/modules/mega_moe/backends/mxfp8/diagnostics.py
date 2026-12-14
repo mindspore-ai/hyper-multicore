@@ -23,7 +23,7 @@ from itertools import accumulate
 from typing import Any, Callable, Sequence
 
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
-from hyper_multicore.diagnostics.common.graph import operator_diagnostic_name
+from hyper_multicore.diagnostics.common.graph import operator_stage_name
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
 from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
@@ -99,6 +99,16 @@ def mx_profile_capture_enabled() -> bool:
 
 
 _DISPATCH_INDEX_PREFETCH = 0x1000C
+WAVE_SUBMIT_DESC = 0x10020
+WAVE_FIX_DESC = 0x10021
+EXPERT_COMPLETE_DESC = 0x10022
+TILE_BLOCK_DESC = 0x10023
+EXPERT_TASK_COMPLETE_DESC = 0x10024
+TILE_QUANT_DESC = 0x10025
+TILE_READY_WAIT_DESC = 0x10026
+TILE_TRIGGER_DESC = 0x10027
+TILE_FIX_TRIGGER_DESC = 0x10028
+TILE_COLUMN_BLOCK_DESC = 0x10029
 
 
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
@@ -138,7 +148,79 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
                              0x10011: 'WaitForQuantXRow', 0x10012: 'QuantDyRow',
                              0x10013: 'WaitForQuantDyRow'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
+        format_profile_record=_format_wave_profile_record if host.wave_descriptor else None,
     )
+
+
+_WAVE_CONTROL_DESCRIPTORS = (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, EXPERT_COMPLETE_DESC, TILE_FIX_TRIGGER_DESC)
+
+
+def _format_wave_control_record(event, detailed, stage, index):
+    """Decode Wave completion and publication records."""
+    args = event["args"]
+    desc = args["desc_id"]
+    owner = args.pop("owner_id", 0xFFFFFFFF)
+    task_id = args.pop("task_id")
+    args.pop("stage_task_index")
+    args.pop("task_number")
+    if desc == WAVE_SUBMIT_DESC:
+        args.update(wave_id=index, group_count=owner, end_kind="submit")
+        event["name"] = f"{stage}_wave{index}" if detailed else f"{stage} wave"
+    elif desc == WAVE_FIX_DESC:
+        args.update(tile_id=index, end_kind="fix_observed")
+        event["name"] = f"{stage}_FIX_task{index + 1}_tile_{index}" if detailed else f"{stage} FIX"
+    elif desc == TILE_FIX_TRIGGER_DESC:
+        args.update(desc_id=0x10007, tile_id=index, end_kind="publish")
+        event["name"] = f"{stage}_TriggerEvent" + (f"_task{index + 1}" if detailed else "")
+    else:
+        args.update(schedule_index=index, task_template_id=task_id, end_kind="complete")
+        event["name"] = stage
+
+
+def _wave_task_name(stage, index, owner, detailed, owner_label):
+    """Format a stable display name while leaving task identity in its own fields."""
+    if not detailed:
+        return stage
+    prefix = "" if owner is None else f"{owner_label}{owner}_"
+    return f"{prefix}{stage}_task{index + 1}"
+
+
+def _format_wave_profile_record(event, detailed, owner_label, resolve_task):
+    """Interpret only the Wave component's descriptor IDs in a decoded record."""
+    args = event["args"]
+    desc = args["desc_id"]
+    stage = args.get("task_stage", "Compute")
+    index = args["stage_task_index"]
+    if desc in _WAVE_CONTROL_DESCRIPTORS:
+        _format_wave_control_record(event, detailed, stage, index)
+        return
+
+    tile_descriptors = (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, TILE_QUANT_DESC,
+                        TILE_READY_WAIT_DESC, TILE_TRIGGER_DESC)
+    if desc not in tile_descriptors and desc != EXPERT_TASK_COMPLETE_DESC:
+        return
+    task = None if resolve_task is None else resolve_task(args["task_id"])
+    if desc == EXPERT_TASK_COMPLETE_DESC:
+        args["end_kind"] = "complete"
+        if task is not None:
+            index = task.task_index
+    else:
+        if desc in (TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC):
+            index, args["m_block_in_tile"] = divmod(index, 2)
+        args["tile_id"] = index
+    if task is not None:
+        args.update(stage_task_index=task.task_index, task_number=task.task_index + 1, desc_id=task.profile_desc_id)
+    else:
+        args.update(stage_task_index=index, task_number=index + 1)
+    if desc == TILE_COLUMN_BLOCK_DESC:
+        args["n_block"] = args.pop("owner_id", 0xFFFFFFFF)
+        if task is not None and task.profile_owner_id != 0xFFFFFFFF:
+            args["owner_id"] = task.profile_owner_id
+    if desc == TILE_READY_WAIT_DESC:
+        stage, args["desc_id"] = "ReadyQueueWait", 0x10008
+    elif desc == TILE_TRIGGER_DESC:
+        stage, args["desc_id"] = f"{stage}_TriggerEvent", 0x10007
+    event["name"] = _wave_task_name(stage, index, args.get("owner_id"), detailed, owner_label)
 
 
 def _transfer_profile_tiles(args, transport, spec, expert_starts):
@@ -158,13 +240,8 @@ def _transfer_profile_tiles(args, transport, spec, expert_starts):
     return tuple(range(first, last + 1))
 
 
-def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport,
-                               resolve_task_index):
-    """Add exact Wave membership and row-tile labels to a completed invocation."""
-    events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
-    if not events:
-        return
-    detailed = trace['megaKernelCycleTrace']['detailedTaskNames']
+def _wave_trace_membership(packets, wave_stages):
+    """Index packet membership for both wave and tile events."""
     names = {}
     tiles_by_wave = {}
     waves_by_tile = {}
@@ -178,6 +255,27 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
                 waves_by_tile[name, tile] = wave_id
         else:
             experts_by_schedule[wave_id] = members[0]
+    return names, tiles_by_wave, waves_by_tile, experts_by_schedule
+
+
+def _append_wave_tile_labels(event, args, tiles, detailed):
+    """Append the observed tile membership to the trace event."""
+    if tiles:
+        args['tile_ids'] = list(tiles)
+        if len(tiles) == 1:
+            args['tile_id'] = tiles[0]
+        if detailed:
+            event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
+
+
+def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport,
+                               resolve_task_index):
+    """Add exact Wave membership and row-tile labels to a completed invocation."""
+    events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
+    if not events:
+        return
+    detailed = trace['megaKernelCycleTrace']['detailedTaskNames']
+    names, tiles_by_wave, waves_by_tile, experts_by_schedule = _wave_trace_membership(packets, wave_stages)
 
     tile_counts = [(end - start + spec.compute_split - 1) // spec.compute_split
                    for start, end in zip(row_ends, row_ends[1:])]
@@ -218,12 +316,7 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
             args.update(stage_task_index=index, task_number=index + 1)
         elif stage in transport:
             tiles = _transfer_profile_tiles(args, transport[stage], spec, expert_starts)
-        if tiles:
-            args['tile_ids'] = list(tiles)
-            if len(tiles) == 1:
-                args['tile_id'] = tiles[0]
-            if detailed:
-                event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
+        _append_wave_tile_labels(event, args, tiles, detailed)
 
 
 def _capture_token_wave_annotation(granularity, *, spec, quant_stages, wave_stages, descriptor, scratch,
@@ -245,20 +338,21 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
     graph = host.graph
     quant, activation, first, last = (('quant_x', 'swiglu_quant', 'up', 'down') if direction == 'forward'
                                       else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
-    quant_ops = (activation,) if direction == 'forward' and spec.forward_dispatch_dtype == 'mxfp8' else (quant, activation)
-    quant_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in quant_ops)
-    wave_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (first, last))
+    quantized_forward = direction == 'forward' and spec.forward_dispatch_dtype == 'mxfp8'
+    quant_ops = (activation,) if quantized_forward else (quant, activation)
+    quant_stages = tuple(operator_stage_name(graph.get_op(op)) for op in quant_ops)
+    wave_stages = tuple(operator_stage_name(graph.get_op(op)) for op in (first, last))
     transport = {}
     # A Pull reads its local destination. A Combine writes from its local source.
     for role, offset_slot in (('dispatch', 0), ('combine', 2)):
         op = graph.get_op(role)
         positions = op.param_positions
         mode = spec.dispatch_mode if role == 'dispatch' else 'combine'
-        transport[operator_diagnostic_name(op)] = (
+        transport[operator_stage_name(op)] = (
             buffers[positions[offset_slot]], buffers[positions[3]], op.split_value, mode)
     replay_dispatch = None
     if direction == 'backward' and uses_wave_input_replay(spec):
-        replay_dispatch = tuple(operator_diagnostic_name(graph.get_op(role))
+        replay_dispatch = tuple(operator_stage_name(graph.get_op(role))
                                 for role in ('restore_input_dispatch', 'dispatch'))
     return partial(_capture_token_wave_annotation, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
                    descriptor=host.wave_descriptor, scratch=buffers[-1],

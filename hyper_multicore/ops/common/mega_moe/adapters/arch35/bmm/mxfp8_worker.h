@@ -86,7 +86,7 @@ __aicore__ inline void ExecuteMxBmmTask(const MulticoreRuntime::TaskDesc& task, 
   const uint64_t m = record.tiling.m, n = record.tiling.n, k = record.tiling.k;
   if (m == 0) return;
   if (k == 0) {
-    AscendC::Trap(); // Empty weight gradients complete through a host-initialized no-op task.
+    AscendC::Trap();  // Empty weight gradients complete through a host-initialized no-op task.
     return;
   }
   const uint64_t x_offset = task.inputs[0].base_ptr_offset;

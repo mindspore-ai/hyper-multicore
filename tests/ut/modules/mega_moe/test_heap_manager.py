@@ -26,7 +26,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_multicore import _collective, shmem
-from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module, resources
+from hyper_multicore.modules.mega_moe import heap_manager as heap_manager_module, transport
 from hyper_multicore.modules.mega_moe.heap_manager import (
     _HeapManager,
     _WorkspaceLayout,
@@ -107,13 +107,14 @@ class TestMegaMoeHeapManager(unittest.TestCase):
     def test_mte_workspace_does_not_budget_for_indexed_dispatch(self) -> None:
         """A fallback workspace keeps its original footprint through automatic growth."""
         recompute = MegaMoeRecomputeOptions(permute=True)
-        specification = dict(local_num_tokens=128, hidden_size=512, intermediate_size=128, num_experts=4,
-                             top_k=2, ep_size=2, dispatch_mode="pull", initial_capacity_factor=None,
-                             auto_tokens=True, precision="mxfp8", recompute=recompute, fuse_token_permute=True)
+        specification = {"local_num_tokens": 128, "hidden_size": 512, "intermediate_size": 128, "num_experts": 4,
+                             "top_k": 2, "ep_size": 2, "dispatch_mode": "pull", "initial_capacity_factor": None,
+                             "auto_tokens": True, "precision": "mxfp8", "recompute": recompute,
+                         "fuse_token_permute": True}
         ordinary = {**specification, "fuse_token_permute": False}
         with patch.object(shmem, "debug_state", return_value={"config": {"data_engine": "mte"}}):
             layout = _workspace_layout(specification, torch.bfloat16,
-                                       allow_indexed_dispatch=resources._can_reserve_indexed_dispatch())
+                                       allow_indexed_dispatch=transport.can_reserve_indexed_dispatch())
         self.assertEqual(layout.required_bytes, _workspace_layout(ordinary, torch.bfloat16).required_bytes)
         self.assertGreater(_workspace_layout(specification, torch.bfloat16).required_bytes, layout.required_bytes)
         manager = self._manager_with_reservation(specification, layout)

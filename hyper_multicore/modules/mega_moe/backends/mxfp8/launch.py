@@ -23,11 +23,10 @@ import torch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
-from ...diagnostics import _synchronize_backward_ep
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 25
+_MXFP8_ABI_VERSION = 26
 
 
 @lru_cache(maxsize=1)
@@ -54,6 +53,18 @@ def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tenso
         runtime_bytes=runtime.numel(), event_bytes=events.numel(),
         wave_buffer=len(buffers) - 2 if spec.compute_split is not None else 0,
     )
+
+
+def _cache_launch_bounds(cache, key, tensor, stream):
+    """Retain the producer event for consumers on other streams."""
+    if cache is not None:
+        ready = None
+        if stream is not None:
+            ready = torch.npu.Event()
+            ready.record(stream)
+        cache[key] = tensor, stream, ready
+        while len(cache) > 8:
+            cache.popitem(last=False)
 
 
 def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
@@ -96,26 +107,17 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         shared_quant_ub_bytes=quant_ub_bytes if quantize_shared else 0,
         source_quant_event=source_quant_event, indexed_push=indexed_push)
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
-    if cache is not None:
-        ready = None
-        if stream is not None:
-            ready = torch.npu.Event()
-            ready.record(stream)
-        cache[key] = tensor, stream, ready
-        while len(cache) > 8:
-            cache.popitem(last=False)
+    _cache_launch_bounds(cache, key, tensor, stream)
     return tensor
 
 
 def launch_mxfp8_experts(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                            events: torch.Tensor, diagnostic: torch.Tensor, launch: torch.Tensor,
-                           *, spec: MegaMoeSpec, direction: str = 'forward') -> None:
+                           *, direction: str = 'forward') -> None:
     """Run the native fused MoE with alias-preserving physical arguments."""
     require_mxfp8_backend()
     if direction not in ('forward', 'backward'):
         raise ValueError('MX native direction must be forward or backward')
     primary = (torch.ops.hyper_multicore.mega_moe_mxfp8_grad if direction == 'backward'
                else torch.ops.hyper_multicore.mega_moe_mxfp8)
-    if direction == 'backward':
-        _synchronize_backward_ep(spec, runtime.device)
     primary(buffers, runtime, events, diagnostic, launch)

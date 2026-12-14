@@ -5,14 +5,16 @@ import subprocess
 
 import pytest
 
+from tests.common.native_sources import native_source
 
 @pytest.mark.parametrize("cube", [False, True])
 @pytest.mark.parametrize("lightweight", [False, True])
 def test_recorder_mode_preserves_complete_bounded_records(tmp_path, cube, lightweight):
+    """Check recorder mode preserves complete bounded records."""
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("A C++ compiler is required for the actual-header recorder test")
-    source_root = Path(__file__).resolve().parents[2] / "hyper_multicore/ops/runtime"
+    header = native_source(Path("hyper_multicore/ops/runtime/cycle_trace_recorder.h"), tmp_path)
     (tmp_path / "runtime_config.hpp").write_text("#pragma once\n")
     (tmp_path / "kernel_operator.h").write_text(r'''
 #pragma once
@@ -32,7 +34,8 @@ inline void Trap() { throw std::runtime_error("trap"); }
 ''')
     # Copy the actual recorder so adjacent includes resolve to the minimal SDK
     # stubs. Record layout, bounds checks, publication and timing code stay real.
-    shutil.copyfile(source_root / "cycle_trace_recorder.h", tmp_path / "cycle_trace_recorder.h")
+    if header.parent != tmp_path:
+        shutil.copyfile(header, tmp_path / header.name)
     (tmp_path / "test.cpp").write_text(r'''
 #include "cycle_trace_recorder.h"
 #include <cassert>

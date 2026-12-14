@@ -39,7 +39,9 @@ from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_byte
 from .input_pipeline import fuse_input_replay
 from .launch import require_mxfp8_backend
 from .shared_expert import SharedMatmulTilings
-from .shared_expert import prepare_shared_tilings as prepare_shared_tilings
+# The backend entry point exposes the shared-expert tiler to the model-facing executor.
+from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
+from .vector_schedule import finalize_backward_vector_schedule
 from .weights import MXFP8ExpertWeightBinding, MXFP8SharedForwardWeights
 
 
@@ -102,7 +104,8 @@ def _bind_shared_tilings(template: _DeviceRuntime, matmuls, rows: int) -> _Devic
     shared_rows = rows if host.shared_rows is not None else None
     device = template.runtime.device
     host = replace(host, bmm_descriptors=bytes(records), shared_rows=shared_rows)
-    return replace(template, host=host, bmm=_device_bytes(records, device), shared_group=_shared_group(shared_rows, device))
+    return replace(template, host=host, bmm=_device_bytes(records, device),
+                   shared_group=_shared_group(shared_rows, device))
 
 
 @dataclass(frozen=True)
@@ -145,7 +148,7 @@ class Resources(_MegaMoeExecutionResources):
     def _initial_plan(self, tensor):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
-            raise ValueError("MXFP8 experts require arch35")
+            raise ValueError("MXFP8 experts require NPU_ARCH=3510")
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
         require_mxfp8_backend()
@@ -172,6 +175,41 @@ class Resources(_MegaMoeExecutionResources):
         return prepare_shared_forward_buffers(
             hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
 
+    def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay):
+        """Create a phase runtime or bind its shared tilings to a cached template."""
+        if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
+            matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
+            topology = tuple(tiling.native_cubes for tiling in matmuls.values())
+            retain_columns = self.spec.shared_single_axis and shared_tilings.backward is not None
+            template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
+            template = self._shared_templates.get(template_key)
+            if template is not None:
+                self._shared_templates.move_to_end(template_key)
+                return _bind_shared_tilings(template, matmuls, shared_tilings.rows)
+        else:
+            template_key = None
+        host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings)
+        if not is_forward:
+            if fuse_expert_replay:
+                host = fuse_input_replay(host, spec)
+            host = finalize_backward_vector_schedule(host, spec)
+        runtime = _device_runtime(host, device, spec)
+        if template_key is not None:
+            self._shared_templates[template_key] = runtime
+            if len(self._shared_templates) > 8:
+                self._shared_templates.popitem(last=False)
+        return runtime
+
+    def _with_standalone_replay(self, plan, spec, device, fuse_expert_replay, fuse_wave_replay):
+        """Build standalone replay only when the phase plans do not include it."""
+        if spec.recompute.permute and not (fuse_expert_replay or fuse_wave_replay) and plan.input_recompute is None:
+            # Standalone replay uses the whole-expert Dispatch and column quantization queues.
+            replay_spec = (replace(spec, schedule_policy=TWO_EXPERT_PIPELINE, compute_split=None)
+                           if spec.compute_split is not None else spec)
+            replay = _device_runtime(build_input_recompute_runtime(replay_spec), device, replay_spec)
+            plan = replace(plan, input_recompute=replay)
+        return plan
+
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
         shared_tilings: SharedMatmulTilings | None = None,
@@ -186,8 +224,7 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        shared_key = None if shared_tilings is None else (
-            shared_tilings.rows, self.spec.shared_single_axis and shared_tilings.backward is not None)
+        shared_key = None if shared_tilings is None else shared_tilings.plan_key()
         key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
         spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
@@ -195,37 +232,13 @@ class Resources(_MegaMoeExecutionResources):
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)
 
-        def build(forward):
-            if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
-                matmuls = shared_tilings.forward if forward else shared_tilings.backward
-                topology = tuple(tiling.native_cubes for tiling in matmuls.values())
-                template_key = coverage, capacity, forward, shared_key[1], topology
-                template = self._shared_templates.get(template_key)
-                if template is not None:
-                    self._shared_templates.move_to_end(template_key)
-                    return _bind_shared_tilings(template, matmuls, shared_tilings.rows)
-            else:
-                template_key = None
-            host = build_mxfp8_runtime(spec, forward=forward, shared_tilings=shared_tilings)
-            if not forward and fuse_expert_replay:
-                host = fuse_input_replay(host, spec)
-            runtime = _device_runtime(host, device, spec)
-            if template_key is not None:
-                self._shared_templates[template_key] = runtime
-                if len(self._shared_templates) > 8:
-                    self._shared_templates.popitem(last=False)
-            return runtime
-
         if plan is None:
-            plan = _MXFP8Plan(spec, build(True))
+            forward_runtime = self._build_phase_runtime(spec, device, shared_tilings, True, fuse_expert_replay)
+            plan = _MXFP8Plan(spec, forward_runtime)
         if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
-            plan = replace(plan, backward=build(False))
-        if spec.recompute.permute and not (fuse_expert_replay or fuse_wave_replay) and plan.input_recompute is None:
-            # Standalone replay uses the whole-expert Dispatch and column quantization queues.
-            replay_spec = (replace(spec, schedule_policy=TWO_EXPERT_PIPELINE, compute_split=None)
-                           if spec.compute_split is not None else spec)
-            replay = _device_runtime(build_input_recompute_runtime(replay_spec), device, replay_spec)
-            plan = replace(plan, input_recompute=replay)
+            backward = self._build_phase_runtime(spec, device, shared_tilings, False, fuse_expert_replay)
+            plan = replace(plan, backward=backward)
+        plan = self._with_standalone_replay(plan, spec, device, fuse_expert_replay, fuse_wave_replay)
         self._plans[key] = plan
         self._plans.move_to_end(key)
         while len(self._plans) > 4:
@@ -253,7 +266,9 @@ def prepare_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, 
 
     def bind(root, shape):
         if not isinstance(root, torch.Tensor) or tuple(root.shape) != shape:
-            raise ValueError(f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}")
+            raise ValueError(
+                f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}"
+            )
         if root.device != hidden.device:
             raise ValueError("MX shared expert weights and hidden states must share a device")
         binding = MXFP8ExpertWeightBinding(root, (1, *shape), forward_axis="row")
@@ -281,6 +296,8 @@ def forward(
                                shared_tilings=shared_tilings)
     args = (hidden_states, *weights, route, topk_weights, shapes, execution)
     extras = {}
+    if weight_grad_buffers is not None:
+        extras["direct_weight_grad"] = resources.spec.partial_weight_grad_dtype == "float32"
     if shared_weights is not None:
         extras["shared_weights"] = shared_weights
     if weight_grad_buffers is not None:

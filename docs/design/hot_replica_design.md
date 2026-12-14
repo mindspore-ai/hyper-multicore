@@ -21,14 +21,15 @@ flowchart TD
     C -->|否| D[物化并验证物理路由]
     D --> E{资源与协议校验通过?}
     E -->|是| F[绑定副本并执行 MegaMoE]
-    E -->|否| G{原属布局满足硬约束?}
+    E -->|否| G{布局可选且原属布局满足硬约束?}
     G -->|是| H
     G -->|否| I[报告错误]
     F --> J[结果还原与梯度归并]
     H --> J
 ```
 
-无效输入、EP 配额不一致或不支持的设备直接报错，不走普通回退路径。
+可选布局在副本缓冲或 workspace 分配超出堆预算，或训练所选 partial dW 缺少融合回传协议时，可以回到原属布局。
+回退后重新验证并准备原属 workspace。强制布局遇到上述失败时直接报错。无效输入、EP 配额不一致或不支持的设备也直接报错。
 
 ## 放置模型与成本决策
 
@@ -67,7 +68,7 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-当前交付 A3 BF16 MTE Push/Pull（不含 A5/MXFP8/UDMA/FX）。bank 以 BF16 专家记录为容量单位：BF16 partial 分配 `2L`、FP32 partial 分配 `3L` 量级（必要时补齐对齐），两种协议 guest 上限均为 `L`。副本 Pull 按实际有效行数切分 GET（空分片亦发完成事件，连续分片达 4 MiB 用 32 KiB 块）；上游版本见 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)。
+当前交付 Atlas A3系列产品的 BF16 MTE Push/Pull。产品范围与功能限制见 [HotReplica 支持范围](../hot_replica.md#支持范围)。bank 以 BF16 专家记录为容量单位：BF16 partial 分配 `2L`、FP32 partial 分配 `3L` 量级（必要时补齐对齐），两种协议 guest 上限均为 `L`。副本 Pull 按实际有效行数切分 GET（空分片亦发完成事件，连续分片达 4 MiB 用 32 KiB 块）；上游版本见 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)。
 
 | 职责 | 当前入口 |
 | --- | --- |

@@ -23,6 +23,7 @@ from tests.common.multicore import _mega_moe_utils as evidence
 
 @pytest.mark.parametrize('explicit_world', (False, True))
 def test_standalone_evidence_needs_no_process_group(tmp_path, monkeypatch, explicit_world):
+    """Check standalone evidence needs no process group."""
     path = tmp_path / 'standalone/report.json'
     monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(path))
     monkeypatch.delenv('WORLD_SIZE', raising=False)
@@ -52,6 +53,7 @@ def test_missing_multi_rank_group_does_not_emit_passing_evidence(tmp_path, monke
 
 @pytest.mark.parametrize('rank', (0, 1))
 def test_distributed_evidence_still_gathers_every_rank(tmp_path, monkeypatch, rank):
+    """Check distributed evidence still gathers every rank."""
     path = tmp_path / 'report.json'
     monkeypatch.setenv('HP_MEGA_MOE_LEVEL1_RESULT', str(path))
     monkeypatch.setattr(evidence.dist, 'is_initialized', lambda: True)

@@ -74,6 +74,7 @@ def test_extended_image_is_accepted_by_production_cpp_reader():
 
 
 def test_queue_split_is_validated_by_host_and_native_reader():
+    """Check queue split is validated by host and native reader."""
     cfg = install_worker_queues(
         configuration(), [[0, 1], []], [[2], [], [3, 4, 5], []], candidate_tasks=range(4, 5),
     )

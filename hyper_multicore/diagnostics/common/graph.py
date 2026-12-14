@@ -26,6 +26,9 @@ from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, TensorSpec
 
 
+ProfileRecordFormatter = Callable[[dict[str, Any], bool, str, Callable[[int], TaskDescC] | None], None]
+
+
 @dataclass(frozen=True)
 class DiagnosticSpec:
     """Stable kernel identity and optional business-owned task-owner resolver."""
@@ -43,6 +46,7 @@ class DiagnosticSpec:
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None
     profile_stage_names: Mapping[int, str] | None = None
     profile_separate_spans: frozenset[int] = frozenset()
+    format_profile_record: ProfileRecordFormatter | None = None
 
 
 @dataclass(frozen=True)

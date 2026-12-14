@@ -46,7 +46,7 @@ bash build.sh --jobs 24
 默认构建不安装或升级框架，也不读取框架矩阵。构建成功后，`dist/` 中生成适用于当前 Torch/TorchNpu 版本组合的 wheel，
 payload 位于 `build/native/payload/hyper_multicore/`。
 生成的 wheel 可安装到运行环境，本地 payload 可直接用于源码验证。
-A3 wheel 按其 Python ABI 打包一份 Host 规划器 `host/_replica_host.so`，供各 Torch/PTA 适配共用。
+包含 `ascend910_93` 目标的 wheel 按其 Python ABI 打包一份 Host 规划器 `host/_replica_host.so`，供各 Torch/PTA 适配共用。
 其源码和副本执行制品的[构建入口](../hyper_multicore/modules/mega_moe/hot_replica/build.py)位于 MegaMoE 的 HotReplica 模块。
 设备 kernel 和执行桥随对应架构和框架适配选择。副本能力由清单中该架构的 `capabilities` 记录。
 
@@ -121,19 +121,20 @@ bash build.sh --all --jobs 24
 全量构建使用当前 Python ABI、CPU 架构和已激活的 CANN，输出位置与默认构建相同。
 成功后，一个 wheel 包含全部矩阵目标；安装时切换到配套的运行环境，再按[安装已有 wheel](#安装已有-wheel)操作。
 
-两种构建模式都使用当前 CANN。仅全量构建在配置 `reference_cann` 时比较参考版本，实际版本不同或未知则告警并继续。
+正式发布使用框架矩阵中 `reference_cann` 指定的单一配套 CANN 版本。每个 wheel 对应构建时的 Python 主次版本。
+开发构建使用当前激活的 CANN。全量构建会在它与参考版本不同时发出告警。
 
 ### SoC 选择
 
 默认包含所有支持的 SoC。使用 `--soc-list` 选择目标。
 
-| 产品系列 | 芯片型号 | SoC 构建目标（`--soc-list`） |
+| SoC 构建目标（`--soc-list`） | NPU 架构（`NPU_ARCH`） | 产品系列 |
 | --- | --- | --- |
-| A2 | 910B | `ascend910b` |
-| A3 | 910C | `ascend910_93` |
-| A5 | 950 | `ascend950` |
+| `ascend910b` | `2201` | Atlas A2系列产品 |
+| `ascend910_93` | `2201` | Atlas A3系列产品 |
+| `ascend950` | `3510` | Ascend 950PR&950DT系列产品 |
 
-其他文档使用产品系列名称，构建时须传入表中的 SoC 构建目标。
+构建时须传入表中的 SoC 构建目标。产品系列术语见[昇腾产品形态](https://www.hiascend.com/document/detail/zh/Glossary/productform/hardwaredesc_0001.html)。
 
 ```bash
 # 构建 ascend910b 和 ascend910_93。
@@ -310,7 +311,7 @@ vendor 位于 `lib/vendors/`，SHMEM 资源位于 `shmem/lib/<arch>/`。
 源码构建将正反向 kernel 放入同一个 `hyper_multicore_nn` vendor，连同匹配构建环境的框架适配库
 进入 wheel 或本地 native payload。Torch adapter 是通过 `torch.ops.load_library()` 加载的普通共享库。
 每个 `adapters/<ID>/` 包含一份 Torch 库和 `shmem/<arch>/` 下的 binding。
-vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。A2、A3 共用一套内核后端，A5 使用独立后端。
+vendor kernel 位于 `op_impl/ai_core/tbe/kernel/<arch>/`。`ascend910b`、`ascend910_93` 共用 `2201` 后端，`ascend950` 使用 `3510` 后端。
 CANN 注册和查找索引按所选 SoC 保存，并指向对应架构的 kernel。
 
 首次使用 SHMEM 时，查询可见逻辑设备 0 的 NPU 架构，按绝对路径加载一套后端，不创建 NPU 上下文。
@@ -468,8 +469,9 @@ python -c 'from hyper_multicore import MegaMoeExperts; print(MegaMoeExperts.__na
 有关 BF16/MXFP8 权重、数值和逐层调优入口，见
 [MegaMoeExperts](mega_moe.md#基本用法)。
 
-`ascend950` 的 SHMEM 默认启用 `mte_udma`。如需让专家通信使用 MTE，在各 rank 启动前设置
-`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte`。SHMEM 堆预算和日志均沿用
+`ascend950` 的 SHMEM 默认启用 `mte_udma`。普通 BF16 载荷路径可在各 rank 启动前设置
+`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte`。MXFP8 载荷的 Dispatch 与 Token Wave 需要 UDMA。
+SHMEM 堆预算和日志均沿用
 [SHMEM 配置](shmem.md#6-配置与日志)，默认设置足以运行常规示例。
 
 ### 独立回放与队列诊断
@@ -483,14 +485,4 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --npr
 仅使用已确认空闲的设备。可选 `--precision bf16`、`--empty` 或 `--profile`。
 `--benchmark` 单独运行，预热 3 次后记录 7 次前反向耗时。
 
-```bash
-python -m hyper_multicore.modules.mega_moe.schedule list
-python -m hyper_multicore.modules.mega_moe.schedule describe two_expert_pipeline
-python -m hyper_multicore.modules.mega_moe.schedule compare plan-left.json plan-right.json
-```
-
-对已有 host runtime config 调用 `explain_schedule(cfg)` 并保存 JSON，可用 `compare`
-检查任务、依赖、每核队列和指纹。`candidate_tasks` 和 `fifo_candidate_tasks` 分别列出窗口候选和
-FIFO 候选。在 MegaMoE 中，这两段对应路由候选和共享候选。
-任务同时等待两个事件时，`dependent_events` 列出实际的两个事件编号，并参与 `plan_sha256` 的计算。
-计划导出不读取设备张量。
+调度计划导出及队列对比见 [MegaMoE 队列诊断](design/mega_moe_design.md#队列诊断)。

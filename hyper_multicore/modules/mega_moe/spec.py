@@ -17,11 +17,10 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -31,6 +30,9 @@ from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
+
+if TYPE_CHECKING:
+    from hyper_multicore.experimental import PhaseScheduleOptions
 
 
 _COMMUNICATION_SPLIT = 128
@@ -77,7 +79,8 @@ def expert_event_layout(
         # Keep this geometry identical in forward, replay and backward launches.
         routed_slots += num_experts + num_experts // ep_size + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
-    shared_slots = max(_SHARED_EXPERT_EVENTS, shared_events) + ATOMIC_ADD_VALUE_LEN - 1 if shared_intermediate_size is not None else 0
+    shared_slots = (max(_SHARED_EXPERT_EVENTS, shared_events) + ATOMIC_ADD_VALUE_LEN - 1
+                    if shared_intermediate_size is not None else 0)
     capacity = align_event_capacity(routed_slots + shared_slots)
     return capacity, capacity - shared_slots if shared_slots else EVENT_INVALID_ID
 
@@ -108,7 +111,7 @@ class MegaMoeSpec:
     schedule_tokens: int | None = None
     expert_weight_layout: str = "EIO"
     auto_tokens: bool = False
-    device_route_capacity_factor: float | None = None
+    route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
     batch_experts: bool = False
     nominal_schedule: bool = False
@@ -123,7 +126,6 @@ class MegaMoeSpec:
     lowering: str = "auto"
     compact_pull: bool = False
     shared_intermediate_size: int | None = None
-    shared_expert_add_order: str = "routed_first"
     shared_stage_endpoints: tuple[str | None, str | None] = (None, None)
     shared_single_axis: bool = False
     recompute: MegaMoeRecomputeOptions = field(default_factory=MegaMoeRecomputeOptions)
@@ -136,7 +138,8 @@ class MegaMoeSpec:
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
     input_replay_quant: str = "deferred"
-    gradient_borrow_experts: int = 0
+    forward_schedule: PhaseScheduleOptions | None = None
+    backward_schedule: PhaseScheduleOptions | None = None
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -159,22 +162,11 @@ class MegaMoeSpec:
         return self.local_num_tokens * self.top_k
 
 
-def _device_route_capacity_factor() -> float | None:
-    """Resolve the device routing capacity factor once per executor."""
-    enabled = os.environ.get("HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE", "0")
-    if enabled not in ("0", "1"):
-        raise ValueError("HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE must be 0 or 1")
-    # The supported device-routing contract uses the average receive load.
-    # Keep the effective bound internal to the execution specification.
-    return 1.0 if enabled == "1" else None
-
-
 def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     """Bound receive storage without reading this invocation's counts to Host."""
-    factor = spec.device_route_capacity_factor
-    if factor is None:
-        raise ValueError("Device routing requires a configured receive capacity factor")
-    rows = _align_capacity(math.ceil(min(factor, spec.ep_size) * tokens * spec.top_k))
+    if spec.route_mode != "bounded_device":
+        raise ValueError("Device routing capacity requires bounded_device routing")
+    rows = _align_capacity(tokens * spec.top_k)
     rows = max(128, rows)
     if rows * spec.hidden_size > 2**31 - 1:
         raise ValueError("Device routing receive capacity exceeds int32 element offsets")
@@ -248,6 +240,51 @@ def _resolve_capacity_factors(
     return float(factors["initial_capacity_factor"]), float(factors["capacity_growth_factor"])
 
 
+def _bind_ep_rank(ep_group, ep_size: int) -> int:
+    """Validate the live EP process group and return the local rank."""
+    if dist.is_initialized():
+        if ep_group is None and dist.get_world_size() > 1:
+            raise ValueError("Pass ep_group explicitly for distributed MegaMoeExperts")
+        group_size = dist.get_world_size(ep_group)
+        rank_id = dist.get_rank(ep_group)
+    else:
+        if ep_group is not None:
+            raise RuntimeError(
+                "ep_group cannot be used before torch.distributed initialization."
+            )
+        group_size = 1
+        rank_id = 0
+    if group_size != ep_size:
+        raise ValueError(
+            f"ep_group world size ({group_size}) does not match ep_size ({ep_size})."
+        )
+    return rank_id
+
+
+def _bind_execution_options(specification: Mapping[str, Any], architecture: int):
+    """Validate architecture-dependent activation, transport and scheduler choices."""
+    forward_schedule = specification.get("forward_schedule")
+    backward_schedule = specification.get("backward_schedule")
+    if architecture != 3510 and (forward_schedule is not None or backward_schedule is not None):
+        raise ValueError("MegaMoE phase schedule overrides require NPU_ARCH=3510")
+    activation = specification["activation_parameters"]
+    if isinstance(activation, SiTUGLUParameters):
+        if architecture not in (2201, 3510):
+            raise ValueError("SiTUGLU requires NPU_ARCH=2201 or NPU_ARCH=3510")
+        activation.validate_bf16()
+        if specification["intermediate_size"] % 16:
+            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+    transport_engine = specification.get("transport_engine", "mte")
+    if transport_engine == "udma" and architecture != 3510:
+        raise ValueError("UDMA expert transport requires NPU_ARCH=3510")
+
+    if specification.get("udma_dual_qp", False) and architecture != 3510:
+        raise ValueError("Dual-QP expert transport requires NPU_ARCH=3510")
+    if specification.get("udma_dual_qp", False) and transport_engine == "mte":
+        raise ValueError("Dual-QP expert transport requires UDMA")
+    return transport_engine, activation
+
+
 def bind_mega_moe_spec(
     specification: Mapping[str, Any],
     tensor: torch.Tensor,
@@ -276,43 +313,16 @@ def bind_mega_moe_spec(
 
     ep_group = specification["ep_group"]
     ep_size = specification["ep_size"]
-    if dist.is_initialized():
-        if ep_group is None and dist.get_world_size() > 1:
-            raise ValueError("Pass ep_group explicitly for distributed MegaMoeExperts")
-        group_size = dist.get_world_size(ep_group)
-        rank_id = dist.get_rank(ep_group)
-    else:
-        if ep_group is not None:
-            raise RuntimeError(
-                "ep_group cannot be used before torch.distributed initialization."
-            )
-        group_size = 1
-        rank_id = 0
-    if group_size != ep_size:
-        raise ValueError(
-            f"ep_group world size ({group_size}) does not match ep_size ({ep_size})."
-        )
+    rank_id = _bind_ep_rank(ep_group, ep_size)
 
     device_index = (
         device.index if device.index is not None else torch.npu.current_device()
     )
     core_spec = get_device_core_spec(device_index)
     architecture = query_npu_arch(device_index)
-    activation = specification["activation_parameters"]
-    if isinstance(activation, SiTUGLUParameters):
-        if architecture not in (2201, 3510):
-            raise ValueError("SiTUGLU requires arch22 or arch35")
-        activation.validate_bf16()
-        if specification["intermediate_size"] % 16:
-            raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
-    transport_engine = specification.get("transport_engine", "mte")
-    if transport_engine == "udma" and architecture != 3510:
-        raise ValueError("UDMA expert transport requires arch35")
-
-    if specification.get("udma_dual_qp", False) and architecture != 3510:
-        raise ValueError("Dual-QP expert transport requires arch35")
-    if specification.get("udma_dual_qp", False) and transport_engine == "mte":
-        raise ValueError("Dual-QP expert transport requires UDMA")
+    transport_engine, activation = _bind_execution_options(specification, architecture)
+    forward_schedule = specification.get("forward_schedule")
+    backward_schedule = specification.get("backward_schedule")
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
     initial_capacity_factor = specification["initial_capacity_factor"]
@@ -343,7 +353,7 @@ def bind_mega_moe_spec(
         combine_split=specification.get("combine_split", _COMMUNICATION_SPLIT),
         max_local_num_tokens=specification.get("max_local_num_tokens"),
         auto_tokens=specification.get("auto_tokens", False),
-        device_route_capacity_factor=specification.get("device_route_capacity_factor"),
+        route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),
@@ -358,7 +368,6 @@ def bind_mega_moe_spec(
         lowering=specification.get("lowering", "auto"),
         compact_pull=specification.get("compact_pull", False),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
-        shared_expert_add_order=specification.get("shared_expert_add_order", "routed_first"),
         shared_stage_endpoints=specification.get("shared_stage_endpoints", (None, None)),
         shared_single_axis=specification.get("shared_single_axis", False),
         recompute=specification.get("recompute", MegaMoeRecomputeOptions()),
@@ -371,5 +380,6 @@ def bind_mega_moe_spec(
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
         input_replay_quant=specification.get("input_replay_quant", "deferred"),
-        gradient_borrow_experts=specification.get("gradient_borrow_experts", 0),
+        forward_schedule=forward_schedule,
+        backward_schedule=backward_schedule,
     )

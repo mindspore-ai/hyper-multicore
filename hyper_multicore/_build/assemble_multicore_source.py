@@ -95,18 +95,23 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _export_route_sort_headers(args: argparse.Namespace) -> None:
+    """Export the common and routing headers used by the lightweight build."""
+    revisions = dependency_revisions(load_dependency_locks(_LOCK_PATH)["ops_transformer"])
+    source = Path(args.ops_transformer_source).resolve()
+    target = Path(args.work_dir)
+    for name in ("token_permute", "mhc"):
+        verify_git_dependency(revisions[name], source, dependency_name=f"ops_transformer.{name}")
+    _export_git_tree(source, target, revisions["token_permute"]["commit"], (_TOKEN_PERMUTE,))
+    _export_git_tree(source, target / "shared", revisions["mhc"]["commit"], ("common/include",))
+    shutil.move(target / _TOKEN_PERMUTE, target / "moe_init_routing_v2")
+
+
 def main() -> int:
     """Verify, export, adapt, and compose the selected kernel sources."""
     args = _parse_args()
     if args.route_sort_headers:
-        revisions = dependency_revisions(load_dependency_locks(_LOCK_PATH)["ops_transformer"])
-        source = Path(args.ops_transformer_source).resolve()
-        target = Path(args.work_dir)
-        for name in ("token_permute", "mhc"):
-            verify_git_dependency(revisions[name], source, dependency_name=f"ops_transformer.{name}")
-        _export_git_tree(source, target, revisions["token_permute"]["commit"], (_TOKEN_PERMUTE,))
-        _export_git_tree(source, target / "shared", revisions["mhc"]["commit"], ("common/include",))
-        shutil.move(target / _TOKEN_PERMUTE, target / "moe_init_routing_v2")
+        _export_route_sort_headers(args)
         return 0
     if not args.architecture or not args.ops_nn_source:
         raise ValueError("operator assembly requires --architecture and --ops-nn-source")

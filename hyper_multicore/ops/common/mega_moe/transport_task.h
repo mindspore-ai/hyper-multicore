@@ -42,12 +42,13 @@ __aicore__ inline void CompleteTokenPayload(const MulticoreRuntime::TaskDesc &ta
     if (engine != plane::TransferEngine::Udma) AscendC::Trap();
     if (pull) plane::transfer_dual_qp_complete<true, T>(dst, src, count, peer);
     else plane::transfer_dual_qp_complete<false, T>(dst, src, count, peer);
-  } else
+  } else {
 #endif
-  {
     if (pull) plane::get_complete<T>(dst, src, count, peer, engine);
     else plane::put_complete<T>(dst, src, count, peer, engine);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
   }
+#endif
 }
 
 struct TransferSlice {

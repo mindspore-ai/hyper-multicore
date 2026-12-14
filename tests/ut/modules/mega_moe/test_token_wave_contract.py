@@ -27,6 +27,7 @@ from tests.common.native_sources import native_source
 
 
 def test_token_wave_descriptor_and_partition(tmp_path):
+    """Check token wave descriptor and partition."""
     header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
     native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
     source = tmp_path / 'contract.cpp'
@@ -178,6 +179,7 @@ int main(int, char **argv) {
 
 @pytest.mark.parametrize(('forward', 'records_per_tile'), [(True, 10), (False, 8)])
 def test_wide_gmm_profile_budget_includes_multiple_n_blocks_per_cube(forward, records_per_tile):
+    """Check wide gmm profile budget includes multiple n blocks per cube."""
     spec = MegaMoeSpec(
         local_num_tokens=1024, hidden_size=8320, intermediate_size=8256, num_experts=14, top_k=6,
         initial_capacity_factor=None, receive_capacity=6144, ep_size=2, ep_group=None, rank_id=0,
@@ -193,6 +195,7 @@ def test_wide_gmm_profile_budget_includes_multiple_n_blocks_per_cube(forward, re
 
 
 def test_activation_replay_credits_only_the_weight_gradient():
+    """Check activation replay credits only the weight gradient."""
     spec = MegaMoeSpec(
         local_num_tokens=4096, hidden_size=7168, intermediate_size=2560, num_experts=56, top_k=6,
         initial_capacity_factor=None, receive_capacity=24576, ep_size=8, ep_group=None, rank_id=0,
@@ -227,6 +230,7 @@ def test_activation_replay_credits_only_the_weight_gradient():
 
 @pytest.mark.parametrize('weighted', [False, True])
 def test_input_replay_shares_dispatch_owners_and_releases_dw1(weighted):
+    """Check input replay shares dispatch owners and releases dw1."""
     spec = MegaMoeSpec(
         local_num_tokens=4096, hidden_size=7168, intermediate_size=2560, num_experts=56, top_k=6,
         initial_capacity_factor=None, receive_capacity=24576, ep_size=8, ep_group=None, rank_id=2,
@@ -292,6 +296,7 @@ def test_input_replay_shares_dispatch_owners_and_releases_dw1(weighted):
 
 @pytest.mark.parametrize('forward', [True, False])
 def test_full_shared_priority_partitions_wave_candidates(forward):
+    """Check full shared priority partitions wave candidates."""
     spec = MegaMoeSpec(
         local_num_tokens=4096, hidden_size=7168, intermediate_size=2560, num_experts=56, top_k=6,
         initial_capacity_factor=None, receive_capacity=24576, ep_size=8, ep_group=None, rank_id=2,
@@ -334,6 +339,7 @@ def test_full_shared_priority_partitions_wave_candidates(forward):
 
 @pytest.mark.parametrize(('partial', 'backward_dtype'), [('bfloat16', 'bf16'), ('float32', 'mxfp8')])
 def test_indexed_push_wave_composes_shared_replay_and_epilogue(partial, backward_dtype):
+    """Check indexed push wave composes shared replay and epilogue."""
     spec = MegaMoeSpec(
         local_num_tokens=4096, hidden_size=2304, intermediate_size=2560, num_experts=64, top_k=6,
         initial_capacity_factor=1.25, receive_capacity=30720, ep_size=8, ep_group=None, rank_id=2,
@@ -391,6 +397,7 @@ def test_indexed_push_wave_composes_shared_replay_and_epilogue(partial, backward
 
 
 def test_push_wave_trace_uses_destination_expert_and_only_labels_local_tiles():
+    """Check push wave trace uses destination expert and only labels local tiles."""
     spec = SimpleNamespace(rank_id=1, local_experts=2, num_experts=4, hidden_size=64,
                            local_num_tokens=256, compute_split=256, dispatch_mode='push')
     context = MxProfileOwnerContext(spec)
@@ -401,13 +408,13 @@ def test_push_wave_trace_uses_destination_expert_and_only_labels_local_tiles():
     assert resolve_mx_profile_owner(replay, local, context) == 2
     routes = ([0] * 4, [8192, 0, 8192, 0], 128, 'push')
     tiles = ((0, 0), (256, 1))
-    assert _transfer_profile_tiles({'stage_task_index': 0}, routes, spec, tiles) == ()
+    assert not _transfer_profile_tiles({'stage_task_index': 0}, routes, spec, tiles)
     assert _transfer_profile_tiles({'stage_task_index': 4}, routes, spec, tiles) == (0,)
 
 
 @pytest.mark.parametrize(('ep', 'cores', 'rank'), [(8, 32, 2), (64, 24, 63)])
-def test_token_wave_dispatch_matches_filtered_worker_queues(monkeypatch, ep, cores, rank):
-    monkeypatch.setenv('HYPER_MULTICORE_MX_GMM_TILE', 'baseline')
+def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
+    """Check token wave dispatch matches filtered worker queues."""
     scheduler = MegaMoeSchedulerOptions(policy='token_wave')
     tuning = MegaMoeTuningOptions(dispatch_mode='pull', dispatch_split=256, scheduler=scheduler)
     spec = MegaMoeSpec(

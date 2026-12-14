@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Lower a local dense expert onto the routed math workers."""
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -25,11 +26,25 @@ from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 
 @dataclass(frozen=True)
 class SharedMatmulTilings:
+    """Record the Dense tilings and rows for the shared expert."""
     rows: int
     forward: Mapping[str, MxBmmTiling]
     backward: Mapping[str, MxBmmTiling] | None
     forward_tiles: Mapping[int, Mapping[Forward, MxBmmTiling]] | None = None
     backward_tiles: Mapping[int, Mapping[Backward, MxBmmTiling]] | None = None
+
+    def plan_key(self) -> tuple:
+        """Identify the exact immutable descriptors bound into a shared plan."""
+        def _stages(values):
+            """Freeze the stage names and descriptors in lowering order."""
+            return None if values is None else tuple(values.items())
+
+        def _tiles(values):
+            """Include every resolved tile size and its stage map."""
+            return None if values is None else tuple((rows, _stages(group)) for rows, group in values.items())
+
+        return (self.rows, _stages(self.forward), _stages(self.backward),
+                _tiles(self.forward_tiles), _tiles(self.backward_tiles))
 
 
 @dataclass(frozen=True)
@@ -46,6 +61,7 @@ def prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmul
 
 
 def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
+    """Obtain the CANN Dense tilings for the live shared-expert rows."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
 
@@ -93,12 +109,12 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
     if forward_priority == Forward.DOWN:
         forward_tiles = dense_tiles(((Forward.UP, 'NT', 2 * width, h), (Forward.DOWN, 'NT', h, width)),
                                     4 * tiles + (spec.shared_single_axis and with_backward
-                                                 and not spec.recompute.shared_full))
+                                                 and spec.recompute.shared != "full"))
     backward_tiles = None
     if (backward is not None and backward_priority == Backward.DX
             and not any(tiling.native_cubes for tiling in backward.values())):
         backward_tiles = dense_tiles(((Backward.DA, 'NN', width, h), (Backward.DX, 'NN', h, 2 * width)),
-                                     3 * tiles + 5 + spec.recompute.shared_activation)
+                                     3 * tiles + 5 + (spec.recompute.shared != "none"))
     return SharedMatmulTilings(rows, forward, backward, forward_tiles, backward_tiles)
 
 
@@ -116,15 +132,16 @@ def shared_forward_quantized_layout(spec, rows, retain_backward):
     x = shared_quantized_layout('x', rows, spec.hidden_size)
     activation = shared_quantized_layout('activation', rows, spec.shared_intermediate_size)
     if spec.shared_single_axis:
-        if not retain_backward or spec.recompute.shared_full:
+        if not retain_backward or spec.recompute.shared == "full":
             x = x[:2]
-        if not retain_backward or spec.recompute.shared_activation:
+        if not retain_backward or spec.recompute.shared != "none":
             activation = activation[:2]
     return x, activation
 
 
 def _quantized(buffer, name, rows, columns):
-    return tuple(buffer(key, shape, dtype.itemsize) for key, shape, dtype in shared_quantized_layout(name, rows, columns))
+    layout = shared_quantized_layout(name, rows, columns)
+    return tuple(buffer(key, shape, dtype.itemsize) for key, shape, dtype in layout)
 
 
 def _column_data(buffer, name, rows, columns):
@@ -140,6 +157,7 @@ def _weight(buffer, name, out_channels, in_channels, *, forward):
 
 
 def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, tiles, *, prioritize_x_col):
+    """Add shared expert forward dependencies to the graph."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     w1 = _weight(buffer, 'w1', 2 * width, h, forward=True)
     w2 = _weight(buffer, 'w2', h, width, forward=True)
@@ -166,6 +184,7 @@ def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, tile
 
 
 def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles):
+    """Add shared expert backward dependencies to the graph."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
     w1 = _weight(buffer, 'w1', 2 * width, h, forward=False)
@@ -181,7 +200,7 @@ def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tile
     dw1 = buffer('dw1', (2 * width, h), grad_bytes)
     dw2 = buffer('dw2', (h, width), grad_bytes)
     quant_dy = quant(Backward.QUANT_DY, MX_QUANT_TASK, h, (source,), dy)
-    if spec.recompute.shared_activation:
+    if spec.recompute.shared != "none":
         axes = MxQuantAxes.COLUMN if spec.shared_single_axis else MxQuantAxes.DUAL
         quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy, axes=axes)
     if not tiles:
@@ -203,6 +222,7 @@ def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tile
 
 @dataclass
 class _SharedRowFill:
+    """Bind one shared-expert row range to a runtime task."""
     provider: Mxfp8QuantFillConfig | Mxfp8BmmFillConfig
     tile: SharedRows
 
@@ -223,9 +243,11 @@ class _SharedRowFill:
 
 @dataclass
 class _SharedTileJoin:
+    """Join shared-expert tile completions into one dependency event."""
     count: int
 
     def fill(self, cfg, op, values, stage_events):
+        """Encode the shared-expert tile join in the runtime configuration."""
         event = values.pre_event_num + 1
         for lane, predecessor in enumerate(op.predecessors):
             task = TaskDescC()
@@ -241,6 +263,57 @@ class _SharedTileJoin:
         values.pre_task_num += self.count
         values.pre_vector_task_num += self.count
         values.pre_event_num += 1
+
+
+def _add_shared_ready_gate(graph, spec, forward, head_only, cubes, ops, cube_ops, candidate_ops):
+    """Gate the shared tail on routed progress for whole-expert schedules."""
+    # Each Wave Cube holds the shared tail until its own routed work has finished.
+    join = None
+    if spec.compute_split is None:
+        join = next((op for op in (cube_ops if head_only else ops) if op.name not in candidate_ops), None)
+    if join is not None:
+        routed_join = not forward and spec.prioritize_routed
+        ready_split = SplitSpec(None, lambda values: cubes if head_only else
+                                1 if routed_join else values.single_rank_expert_num)
+        ready = OperatorNode('shared_ready', OpType.BARRIER, [], [], [], 1, ready_split, -1, None)
+        graph.add_op(ready)
+        routed_stage = 'routed_cube_done' if routed_join else ('down' if forward else 'dx')
+        graph.add_edge(routed_stage, ready)
+        graph.add_edge(ready, join)
+
+
+def _shared_gradient_stages(matmuls, candidates, compute_split, cube_matmul, reduce_matmul, matmul,
+                            weight_grad, input_grad, after):
+    """Order shared input and weight gradients around their matrix reduction."""
+    dw, dw_lhs, dw_rhs, dw_out = weight_grad
+    grad, grad_lhs, grad_rhs, grad_out = input_grad
+    overlap = (matmuls[grad].native_cubes and not matmuls[dw].native_cubes
+               and (dw in candidates) == (grad in candidates))
+    if overlap:
+        # dW and reduction both wait for the partials, then run on separate workers.
+        partial = cube_matmul(grad, grad_lhs, grad_rhs, grad_out, after)
+        cube_matmul(dw, dw_lhs, dw_rhs, dw_out, partial)
+        return reduce_matmul(grad, grad_out, partial)
+    if (compute_split is not None and grad in candidates and dw in candidates
+            and not matmuls[grad].native_cubes and not matmuls[dw].native_cubes):
+        # Dense input gradients can run before their independent weight gradients.
+        grad_done = matmul(grad, grad_lhs, grad_rhs, grad_out, after)
+        matmul(dw, dw_lhs, dw_rhs, dw_out, after)
+        return grad_done
+    dw_done = matmul(dw, dw_lhs, dw_rhs, dw_out, after)
+    return matmul(grad, grad_lhs, grad_rhs, grad_out, dw_done)
+
+
+def _join_shared_tiles(graph, ops, candidate_ops, name, stages):
+    """Publish a ready event only after all tiles complete."""
+    fill = _SharedTileJoin(len(stages))
+    op = OperatorNode(f'shared_{name}', OpType.BARRIER, [], [], [], 1,
+                      SplitSpec(None, lambda _: fill.count), -1, fill)
+    for producer in stages:
+        graph.add_edge(producer, op)
+    ops.append(op)
+    candidate_ops.add(op.name)
+    return op
 
 
 def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, clamp_bits, tilings, *, head_only):
@@ -284,7 +357,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
             diagnostic_name = f'Shared{label}{suffix}'
         op = OperatorNode(f'shared_{name.value}{suffix}', kind, list(inputs), list(outputs),
                           [operand.param_position for operand in (*inputs, *outputs)],
-                          1, SplitSpec(None, lambda _: fill.workers), -1, fill, diagnostic_name=diagnostic_name)
+                          1, SplitSpec(None, lambda _: fill.workers), -1, fill, diagnostic_stage_name=diagnostic_name)
         ops.append(op)
         # Let shared dX unblock the output restore while keeping weight gradients in the tail.
         if name in candidates and not tail and (
@@ -325,35 +398,6 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         partial = cube_matmul(name, lhs, rhs, out, after, tile=tile)
         return partial if tile is not None else reduce_matmul(name, out, partial)
 
-    def gradients(weight_grad, input_grad, after):
-        dw, dw_lhs, dw_rhs, dw_out = weight_grad
-        grad, grad_lhs, grad_rhs, grad_out = input_grad
-        overlap = (matmuls[grad].native_cubes and not matmuls[dw].native_cubes
-                   and (dw in candidates) == (grad in candidates))
-        if overlap:
-            # dW and reduction both wait for the partials, then run on separate workers.
-            partial = cube_matmul(grad, grad_lhs, grad_rhs, grad_out, after)
-            cube_matmul(dw, dw_lhs, dw_rhs, dw_out, partial)
-            return reduce_matmul(grad, grad_out, partial)
-        if (spec.compute_split is not None and grad in candidates and dw in candidates
-                and not matmuls[grad].native_cubes and not matmuls[dw].native_cubes):
-            # Dense input gradients can run before their independent weight gradients.
-            grad_done = matmul(grad, grad_lhs, grad_rhs, grad_out, after)
-            matmul(dw, dw_lhs, dw_rhs, dw_out, after)
-            return grad_done
-        dw_done = matmul(dw, dw_lhs, dw_rhs, dw_out, after)
-        return matmul(grad, grad_lhs, grad_rhs, grad_out, dw_done)
-
-    def join_tiles(name, stages):
-        fill = _SharedTileJoin(len(stages))
-        op = OperatorNode(f'shared_{name}', OpType.BARRIER, [], [], [], 1,
-                          SplitSpec(None, lambda _: fill.count), -1, fill)
-        for producer in stages:
-            graph.add_edge(producer, op)
-        ops.append(op)
-        candidate_ops.add(op.name)
-        return op
-
     # Whole-expert workers read live rows from the group tensor or the BMM tiling.
     # Only tiled tasks encode row geometry in the queues.
     rows = tilings.rows if spec.compute_split is not None else 0
@@ -361,23 +405,37 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         _add_forward_stages(spec, rows, tilings.backward is not None, buffer, quant, matmul, tiles,
                             prioritize_x_col=endpoint == Forward.DOWN)
     else:
+        gradients = functools.partial(_shared_gradient_stages, matmuls, candidates, spec.compute_split,
+                            cube_matmul, reduce_matmul, matmul)
+        join_tiles = functools.partial(_join_shared_tiles, graph, ops, candidate_ops)
         _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles)
-    # Each Wave Cube holds the shared tail until its own routed work has finished.
-    join = None
-    if spec.compute_split is None:
-        join = next((op for op in (cube_ops if head_only else ops) if op.name not in candidate_ops), None)
-    if join is not None:
-        routed_join = not forward and spec.prioritize_routed
-        ready_split = SplitSpec(None, lambda values: cubes if head_only else
-                                1 if routed_join else values.single_rank_expert_num)
-        ready = OperatorNode('shared_ready', OpType.BARRIER, [], [], [], 1, ready_split, -1, None)
-        graph.add_op(ready)
-        routed_stage = 'routed_cube_done' if routed_join else ('down' if forward else 'dx')
-        graph.add_edge(routed_stage, ready)
-        graph.add_edge(ready, join)
+    _add_shared_ready_gate(graph, spec, forward, head_only, cubes, ops, cube_ops, candidate_ops)
     for op in ops:
         graph.add_op(op)
     return tuple(buffers), candidate_ops, scratch_bytes
+
+
+def _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only):
+    """Fill the ready producer tasks and publish their expected credit."""
+    # In a head-only queue, each Cube reaches this task after finishing routed work.
+    if head_only:
+        core = TaskAiCoreType.TASK_AICORE_CUBE
+        indices, offset = cfg.cube_task_indices, values.pre_cube_task_num
+        dependencies = (EVENT_INVALID_ID,) * ready_count
+    else:
+        core = TaskAiCoreType.TASK_AICORE_VECTOR
+        indices, offset = cfg.vector_task_indices, values.pre_vector_task_num
+        dependencies = routed_events
+    for lane, dependency in enumerate(dependencies):
+        task = TaskDescC()
+        task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
+        task.task_aicore_type = core
+        task.task_index, task.task_split_num, task.task_split_value = lane, ready_count, 1
+        task.dependent_event, task.trigger_event = dependency, join_event
+        cfg.all_tasks[start + lane] = task
+        indices[offset + lane] = start + lane
+    cfg.task_index_num[0 if head_only else 1] += ready_count
+    cfg.all_event_num_triggers[join_event] += ready_count
 
 
 def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops):
@@ -419,23 +477,5 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
     if ready is None:
         return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events
 
-    # In a head-only queue, each Cube reaches this task after finishing routed work.
-    if head_only:
-        core = TaskAiCoreType.TASK_AICORE_CUBE
-        indices, offset = cfg.cube_task_indices, values.pre_cube_task_num
-        dependencies = (EVENT_INVALID_ID,) * ready_count
-    else:
-        core = TaskAiCoreType.TASK_AICORE_VECTOR
-        indices, offset = cfg.vector_task_indices, values.pre_vector_task_num
-        dependencies = routed_events
-    for lane, dependency in enumerate(dependencies):
-        task = TaskDescC()
-        task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
-        task.task_aicore_type = core
-        task.task_index, task.task_split_num, task.task_split_value = lane, ready_count, 1
-        task.dependent_event, task.trigger_event = dependency, join_event
-        cfg.all_tasks[start + lane] = task
-        indices[offset + lane] = start + lane
-    cfg.task_index_num[0 if head_only else 1] += ready_count
-    cfg.all_event_num_triggers[join_event] += ready_count
+    _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only)
     return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events

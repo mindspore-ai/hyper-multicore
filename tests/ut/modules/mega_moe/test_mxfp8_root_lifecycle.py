@@ -1,7 +1,11 @@
 """Backward must resolve freshly gathered physical storage on the original root."""
+from types import SimpleNamespace
+from unittest.mock import Mock, PropertyMock
+
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
@@ -25,6 +29,46 @@ def test_missing_backward_storage_reports_required_axis():
     binding.resolve('forward')
     with pytest.raises(ValueError, match='missing required row data/scale'):
         binding.resolve('backward')
+
+
+class _LogicalWeight(torch.Tensor):
+    """Expose parameter metadata while physical MX weights live on separate tensors."""
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        raise NotImplementedError(func)
+
+
+@pytest.mark.parametrize('overlap', [None, 'logical_weight', 'physical_data', 'physical_scale', 'destination'])
+def test_framework_destinations_with_logical_weight_wrappers(overlap):
+    """Accept storage-less roots and reject aliased weight or destination buffers."""
+    shape = (1, 64, 64)
+    destinations = torch.empty((2, *shape), dtype=torch.float32).unbind()
+    # pylint: disable-next=protected-access
+    logical = torch.Tensor._make_wrapper_subclass(_LogicalWeight, shape, dtype=torch.bfloat16, device='cpu')
+    plain = torch.empty(shape, dtype=torch.bfloat16)
+    if overlap == 'logical_weight':
+        plain = destinations[1].view(torch.bfloat16)[..., :64]
+    for root in (logical, plain):
+        physical(root, shape)
+    if overlap == 'physical_data':
+        logical.row_data = destinations[0].view(torch.float8_e4m3fn).flatten()[:logical.numel()].view(shape)
+    if overlap == 'physical_scale':
+        logical.row_scale = destinations[0].view(torch.uint8).flatten()[:128].view(1, 64, 1, 2)
+    if overlap == 'destination':
+        destinations = (destinations[0], destinations[0])
+
+    bindings = tuple(MXFP8ExpertWeightBinding(root, shape) for root in (logical, plain))
+    ctx = SimpleNamespace(weight1=bindings[0], weight2=bindings[1], shared_weights=None,
+                          routed_up_restore=None, saved_tensors=(), direct_weight_grad=True,
+                          weight_grad_buffers=lambda _: (destinations, 0, lambda: None))
+    if overlap:
+        with pytest.raises(ValueError, match='must not overlap'):
+            autograd._prepare_backward(ctx)  # pylint: disable=protected-access
+    else:
+        *_, replay, external, _ = autograd._prepare_backward(ctx)  # pylint: disable=protected-access
+        assert external[0] is destinations
+        assert replay['weight_grad_destinations'] is destinations
 
 
 @pytest.mark.parametrize("row_only", [True, False])
@@ -104,10 +148,12 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
 
         def forward(self, hidden, *args):
             """Save two distinct activations with identical layouts."""
+            del args
             return MXFP8ForwardState(hidden.clone(), (neighbor, up), None, routed_up=up)
 
         def backward(self, grad, saved, *args):
             """Consume only the restored copy of up."""
+            del args
             assert saved[0] is neighbor
             assert saved[1] is restored
             return grad, torch.zeros_like(probs), None, None, None
@@ -123,3 +169,54 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
     with torch.no_grad():
         execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
     assert len(offloaded) == 1
+
+
+@pytest.mark.parametrize("failure", ["weight_axis", "restore"])
+def test_framework_preparation_failure_releases_graph(failure):
+    """Local preparation errors prevent launch and invalidate the failed graph."""
+    shape = (1, 64, 64)
+    roots = tuple(torch.zeros(shape, dtype=torch.bfloat16) for _ in range(2))
+    for root in roots:
+        physical(root, shape)
+    x = torch.ones((4, 64), dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones((4, 1), requires_grad=True)
+    workspace = Mock()
+    up = x.detach().clone()
+    restore = Mock(side_effect=RuntimeError("injected GMM1 restore failure"))
+    execution = SimpleNamespace(
+        forward=Mock(return_value=MXFP8ForwardState(x.detach().clone(), (up,), None, workspace, up)),
+        backward=Mock(side_effect=AssertionError("preparation must stop before native backward")),
+    )
+    result = execute_mxfp8_experts(x, *roots, None, probs, (shape, shape), execution,
+                                  routed_up_offload=lambda _: restore)
+    if failure == "weight_axis":
+        del roots[0].row_data
+        error, message = ValueError, "missing required row data/scale"
+    else:
+        error, message = RuntimeError, "injected GMM1 restore failure"
+    with pytest.raises(error, match=message):
+        result.sum().backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="backward already failed for this output"):
+        result.sum().backward(retain_graph=True)
+    assert restore.call_count == int(failure == "restore")
+    execution.backward.assert_not_called()
+    workspace.release_graph.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["shared_forward", "saved_tensors"])
+def test_framework_preparation_releases_graph_on_shared_replay_or_saved_tensor_errors(failure):
+    """Apply the same pre-submit checks and cleanup to other preparation errors."""
+    context = Mock(routed_up_restore=None, backward_failed=False)
+    context.execution.resources.spec.recompute.shared = "full"
+    context.shared_weights = Mock(), Mock()
+    error = ValueError(f"missing {failure}")
+    if failure == "shared_forward":
+        context.shared_weights[0].resolve.side_effect = [None, error]
+    else:
+        type(context).saved_tensors = PropertyMock(side_effect=error)
+
+    with pytest.raises(ValueError, match=f"missing {failure}"):
+        autograd._MXFP8ExpertsFunction.backward(context, torch.ones(4))  # pylint: disable=protected-access
+    context.weight_grad_buffers.assert_not_called()
+    context.execution.backward.assert_not_called()
+    context.workspace.release_graph.assert_called_once_with(context)

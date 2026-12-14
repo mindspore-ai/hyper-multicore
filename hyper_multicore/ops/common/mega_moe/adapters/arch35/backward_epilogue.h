@@ -22,7 +22,20 @@ template <class Output>
 __aicore__ inline void TransformGradient(GM_ADDR source, GM_ADDR destination,
                                          GM_ADDR other, uint64_t begin, uint64_t end,
                                          uint64_t stride = kGradChunk) {
-  using namespace AscendC;
+  using AscendC::Add;
+  using AscendC::Cast;
+  using AscendC::DataCopyExtParams;
+  using AscendC::DataCopyPad;
+  using AscendC::DataCopyPadExtParams;
+  using AscendC::GlobalTensor;
+  using AscendC::IsSameType;
+  using AscendC::PipeBarrier;
+  using AscendC::QuePosition;
+  using AscendC::RoundMode;
+  using AscendC::TBuf;
+  using AscendC::TPipe;
+  using AscendC::TPosition;
+  using AscendC::TQue;
   if (begin >= end) return;
   TPipe pipe;
   TQue<QuePosition::VECIN, 1> source_queue, other_queue;

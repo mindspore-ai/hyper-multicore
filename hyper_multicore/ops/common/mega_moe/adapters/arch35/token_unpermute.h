@@ -25,7 +25,7 @@ struct TokenUnpermuteBlocks {
   bool split_hidden;
 };
 
-// Align with the Ascend950 tiler behind aclnnMoeTokenPermuteGrad. Full-load
+// Align with the arch35 tiler behind aclnnMoeTokenPermuteGrad. Full-load
 // and Regbase can group the Top-K sum differently, so keep the selection.
 __aicore__ inline TokenUnpermuteBlocks TileTokenUnpermute(
     int64_t rows, int64_t hidden, int64_t top_k, int64_t workers) {
@@ -52,7 +52,12 @@ __aicore__ inline void RunTokenUnpermute(GM_ADDR input, GM_ADDR mapping, GM_ADDR
 __aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR mapping, GM_ADDR output,
                                       int64_t rows, int64_t hidden, int64_t top_k, int64_t ub_bytes,
                                       const TokenUnpermuteBlocks &blocks) {
-  using namespace MoeInitRoutingV2Grad;
+  using MoeInitRoutingV2Grad::ACTIVE_MODE;
+  using MoeInitRoutingV2Grad::BLOCK_SIZE;
+  using MoeInitRoutingV2Grad::DOUBLE_BUFFER;
+  using MoeInitRoutingV2Grad::MoeInitRoutingV2GradCompute;
+  using MoeInitRoutingV2Grad::MoeInitRoutingV2GradFullLoadCompute;
+  using MoeInitRoutingV2Grad::MoeInitRoutingV2GradSplitHCompute;
   using Ops::Base::CeilAlign;
   using Ops::Base::FloorAlign;
   constexpr int64_t kAlign = BLOCK_SIZE / sizeof(bfloat16_t);

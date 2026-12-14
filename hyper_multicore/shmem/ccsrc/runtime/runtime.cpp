@@ -95,7 +95,7 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
 
   if (config.data_engine == DataEngine::MteUdma && device_identity_->npu_arch != kArch35NpuArch) {
     return FailInitialization(DfxPhase::Validation, root.root_rank,
-      MakeError(ErrorCode::UnsupportedCapability, "MTE/UDMA requires Ascend950"), __FILE__, __LINE__);
+      MakeError(ErrorCode::UnsupportedCapability, "MTE/UDMA requires NPU_ARCH=3510"), __FILE__, __LINE__);
   }
 
   allocations_.emplace(device_identity_->device_index, next_allocation_id_);

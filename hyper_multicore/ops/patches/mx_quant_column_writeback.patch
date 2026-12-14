@@ -1,9 +1,6 @@
 --- a/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
 +++ b/quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35/dynamic_mx_quant_with_dual_axis_base.h
-@@ -186,6 +186,7 @@
-     GlobalTensor<uint8_t> mxScaleGm2_;
- 
-     // base varible
+@@ -189,3 +189,4 @@
 +    bool writeRowOutput_ = true;
      int64_t logicalBlockIndex_ = -1;
      int64_t blockIdx_ = 0;

@@ -1,5 +1,6 @@
 // Copyright 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <vector>
@@ -36,9 +37,7 @@ struct CandidateQueue {
     assert(waited.empty());
     waited.push_back(task);
     for (uint32_t i = 0; i < 300 && i < ready.size(); ++i) {
-      bool done = false;
-      for (const auto previous : executed) done |= previous == i;
-      ready[i] = !done;
+      ready[i] = std::find(executed.begin(), executed.end(), i) == executed.end();
     }
   }
 };

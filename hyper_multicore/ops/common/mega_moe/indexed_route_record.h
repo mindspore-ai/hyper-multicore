@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
-// Indexed forward Dispatch storage on Ascend950.
+// Indexed forward Dispatch storage for NPU_ARCH=3510.
 #pragma once
 #include <cstdint>
 

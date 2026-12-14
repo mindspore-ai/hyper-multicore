@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from packaging.utils import canonicalize_name
 from ._bootstrap import load_module
@@ -34,7 +35,9 @@ from .build_utils import version_label
 from .soc_selection import DEFAULT_SOC_LIST, SOC_ARCHITECTURES, SUPPORTED_SOCS
 
 COMPONENT_VERSION = "0.5.0"
+PYTHON_REQUIRES = ">=3.10"
 _MANIFEST = load_module("native_manifest")
+TYPED_MXFP8_TILER_LIBRARY = "lib/libhyper_multicore_qbmm_tiling.so"
 REQUIRED_LIBRARIES = (
     "lib/vendors/hyper_multicore_nn/op_api/lib/libcust_opapi.so",
 )
@@ -136,11 +139,17 @@ def verify_package_versions(expected: dict, timings: dict) -> None:
             raise RuntimeError(f"Framework environment changed: {actual!r} != {expected!r}")
 
 
+def validate_build_python() -> None:
+    """Reject unsupported interpreters before preparing native dependencies."""
+    version = ".".join(map(str, sys.version_info[:2]))
+    if version not in SpecifierSet(PYTHON_REQUIRES):
+        raise ValueError(f"Native builds require Python {PYTHON_REQUIRES}; found {version}")
+
+
 def build_identity(root: Path, soc_list: str, *, source=None, timings=None, expected_versions=None) -> dict:
     """Record the installed framework and actual build inputs without cache certification."""
     timings = {} if timings is None else timings
-    if sys.version_info[:2] < (3, 10):
-        raise RuntimeError("Native builds require Python >=3.10")
+    validate_build_python()
     verify_package_versions(expected_versions or {}, timings)
     pta = _MANIFEST.framework_package("torch_npu")
     with identity_phase(timings, "framework_import"):
@@ -285,6 +294,10 @@ def validate_payload(root: Path, info: dict) -> None:
     if (root / "lib/framework").exists() or (root / "shmem/lib/framework").exists():
         raise RuntimeError("Expected only the shared Torch adapter in each variant; stale framework layout")
     _validate_vendor_resources(root, info.get("soc_list"), info.get("host_arch"))
+    if "ascend950" in info["soc_list"]:
+        tiler = root / TYPED_MXFP8_TILER_LIBRARY
+        if not tiler.is_file() or not tiler.stat().st_size:
+            raise RuntimeError(f"Missing native payload file: {TYPED_MXFP8_TILER_LIBRARY}")
     try:
         manifest = _MANIFEST.read_manifest(root)
         _MANIFEST.check_integrity(root, info, manifest)
