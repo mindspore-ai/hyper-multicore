@@ -1,0 +1,93 @@
+diff --git a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h
+index 6c39563..a46f09a 100644
+--- a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h
++++ b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_kernel.h
+@@ -21,4 +21,2 @@
+ #include "op_kernel/platform_util.h"
+-#include "kernel_tiling/kernel_tiling.h"
+-#include "clipped_swiglu_tiling_key.h"
+ #include "clipped_swiglu_tiling_data.h"
+@@ -134,3 +132,3 @@ __aicore__ inline void ClippedSwigluKernel<T, isInterleaved, isGroup, clampMode>
+ {
+-    blockIdx_ = GetBlockIdx();
++    blockIdx_ = 0;
+     realCoreNum_ = tiling_->realCoreNum;
+diff --git a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
+index 8af8b66..29df69d 100644
+--- a/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
++++ b/activation/clipped_swiglu/op_kernel/arch35/clipped_swiglu_tiling_data.h
+@@ -18,4 +18,2 @@
+ 
+-#include "kernel_tiling/kernel_tiling.h"
+-
+ struct ClippedSwigluArch35TilingData {
+diff --git a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
+index cd68980..f323033 100644
+--- a/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
++++ b/activation/clipped_swiglu/op_kernel/clipped_swiglu.hpp
+@@ -17,3 +17,2 @@
+ #include "kernel_operator.h"
+-#include "kernel_tiling/kernel_tiling.h"
+ 
+@@ -59,3 +58,3 @@ protected:
+ 
+-    uint32_t blockIdx_ = GetBlockIdx();
++    uint32_t blockIdx_ = 0;
+     uint32_t usedCoreNum_ = 0;
+diff --git a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
+index a56854c..7220124 100644
+--- a/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
++++ b/activation/clipped_swiglu_grad/op_kernel/arch35/clipped_swiglu_grad_kernel.h
+@@ -28,3 +28,2 @@
+ #include "op_kernel/platform_util.h"
+-#include "kernel_tiling/kernel_tiling.h"
+ #include "../clipped_swiglu_grad_base.h"
+diff --git a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
+index 418bddf..472c7c8 100644
+--- a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
++++ b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad.h
+@@ -36,3 +36,2 @@
+ #include "kernel_operator.h"
+-#include "kernel_tiling/kernel_tiling.h"
+ #include "clipped_swiglu_grad_base.h"
+diff --git a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
+index 8a0d68d..2885141 100644
+--- a/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
++++ b/activation/clipped_swiglu_grad/op_kernel/clipped_swiglu_grad_base.h
+@@ -21,3 +21,3 @@
+ #include "kernel_operator.h"
+-#include "kernel_tiling/kernel_tiling.h"
++#include <type_traits>
+ 
+@@ -35,3 +35,3 @@ class ClippedSwigluGradSchedBase {
+ public:
+-    __aicore__ inline void Process();
++    __aicore__ inline void ProcessWorker();
+ 
+@@ -70,3 +70,3 @@ protected:
+ 
+-    uint32_t blockIdx_ = GetBlockIdx();
++    uint32_t blockIdx_ = 0;
+     uint32_t usedCoreNum_ = 0;
+@@ -123,3 +123,3 @@ __aicore__ inline int64_t ClippedSwigluGradSchedBase<T, isInterleaved, isGroup,
+ template <typename T, bool isInterleaved, bool isGroup, typename Derived>
+-__aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Derived>::Process()
++__aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Derived>::ProcessWorker()
+ {
+@@ -127,15 +127,3 @@ __aicore__ inline void ClippedSwigluGradSchedBase<T, isInterleaved, isGroup, Der
+     CalTilingParam();
+-
+-    if (blockIdx_ < usedCoreNum_) {
+-        ProcessMainLoop();
+-    }
+-
+-    SyncAll();
+-
+-    if constexpr (isGroup) {
+-        if (realBatchSize_ < tiling_->dimBatchSize) {
+-            InitZeroBuffer();
+-            ZeroInvalidRows();
+-        }
+-    }
++    ProcessMainLoop();
+ }
