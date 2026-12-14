@@ -40,6 +40,83 @@ from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 
 
+@pytest.mark.parametrize('value', [True, False, 4.0, -1, 1, 8, '4', None])
+def test_gradient_borrow_rejects_invalid_count(value):
+    with pytest.raises(ValueError, match='gradient_borrow_experts must be 0 or 4'):
+        validate_schedule_options(MegaMoeSchedulerOptions(gradient_borrow_experts=value))
+
+
+@pytest.mark.parametrize('precision,replay,lookahead,policy', [
+    ('bf16', False, 8, None), ('mxfp8', False, 8, None),
+    ('mxfp8', True, 1, None), ('mxfp8', True, None, 'token_wave'),
+])
+def test_gradient_borrow_requires_whole_expert_replay(precision, replay, lookahead, policy):
+    with pytest.raises(ValueError, match='gradient_borrow_experts=4 requires'):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision=precision,
+                       recompute_options=MegaMoeRecomputeOptions(permute=replay),
+                       tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+                           policy=policy, queue_ready_lookahead=lookahead, gradient_borrow_experts=4)))
+
+
+def test_gradient_borrow_separates_resources_and_lifecycle(monkeypatch):
+    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: 32)
+    layers = [MegaMoeExperts(hidden_size=3584, intermediate_size=1792, num_experts=256, top_k=8,
+                            precision='mxfp8', recompute_options=MegaMoeRecomputeOptions(permute=True),
+                            tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+                                queue_ready_lookahead=8, gradient_borrow_experts=count))) for count in (0, 4)]
+    try:
+        assert layers[0]._resource_group is not layers[1]._resource_group
+        signatures = []
+        for layer in layers:
+            resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+            fields = layer._resource_group.specification
+            resources.placement = None
+            resources.spec = MegaMoeSpec(128, 3584, 1792, 256, 8, None, 8192, 32, None, 0, 32,
+                                        gradient_borrow_experts=fields['gradient_borrow_experts'])
+            signatures.append(resources.lifecycle_signature())
+        assert signatures[0] != signatures[1]
+    finally:
+        for layer in layers:
+            layer.close()
+
+
+def test_gradient_borrow_requires_ep_agreement():
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.spec = SimpleNamespace(ep_size=2, ep_group=None, expert_weight_layout='EIO', architecture=3510)
+
+    def gather(manifests: list, value: tuple, **_kwargs: object) -> None:
+        """Supply a peer with a different borrowing count before allocation."""
+        fields = value[-1][0]
+        # Only this option is present in the supplied manifest.
+        assert fields.count(4) == 1
+        manifests[:] = [value, (*value[:-1], (tuple(0 if item == 4 else item for item in fields),))]
+
+    with patch('hyper_multicore.modules.mega_moe.resources.dist.all_gather_object', side_effect=gather):
+        with pytest.raises(ValueError, match='configurations differ'):
+            resources._validate_distributed_configuration(({'gradient_borrow_experts': 4},))
+
+
+def test_first_expert_replay_still_supports_small_ep_without_borrowing():
+    layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2,
+        precision='mxfp8', recompute_options=MegaMoeRecomputeOptions(permute=True),
+        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+            queue_ready_lookahead=8, input_replay_quant='first_expert')))
+    try:
+        assert layer._resource_group.specification['gradient_borrow_experts'] == 0
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize('ep,experts', [(8, 64), (32, 64)])
+def test_gradient_borrow_rejects_small_ep_or_fewer_than_four_local_experts(monkeypatch, ep, experts):
+    monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: ep)
+    with pytest.raises(ValueError, match='gradient_borrow_experts=4 requires'):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=experts, top_k=2,
+            precision='mxfp8', recompute_options=MegaMoeRecomputeOptions(permute=True),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
+                queue_ready_lookahead=8, gradient_borrow_experts=4)))
+
+
 def test_only_implemented_policies_are_available():
     """Expose only the implemented scheduling policies."""
     assert list_schedule_policies() == ('two_expert_pipeline', 'builder_order', 'token_wave')

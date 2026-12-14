@@ -26,6 +26,7 @@ from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime
 from .launch_contract import INDEXED_INPUT_REPLAY
 from .recompute import build_input_recompute_runtime
+from .gradient_schedule import borrow_gradient_workers
 
 
 def _ranges(graph):
@@ -253,6 +254,7 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
     if interleave_first:
         cfg.schedule_info['input_replay_quant'] = spec.input_replay_quant
-    return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + 2 * int(push),
-                   quant_descriptors=backward.quant_descriptors + replay.quant_descriptors,
-                   source_quant_event=source_quant_event)
+    result = replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + 2 * int(push),
+                     quant_descriptors=backward.quant_descriptors + replay.quant_descriptors,
+                     source_quant_event=source_quant_event)
+    return borrow_gradient_workers(result, spec)

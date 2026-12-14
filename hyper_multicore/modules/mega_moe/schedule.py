@@ -40,6 +40,9 @@ def validate_schedule_options(options):
         raise TypeError('prioritize_routed must be a boolean')
     if options.input_replay_quant not in ('deferred', 'first_expert'):
         raise ValueError('input_replay_quant must be deferred or first_expert')
+    count = options.gradient_borrow_experts
+    if not isinstance(count, int) or isinstance(count, bool) or count not in (0, 4):
+        raise ValueError('gradient_borrow_experts must be 0 or 4')
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):

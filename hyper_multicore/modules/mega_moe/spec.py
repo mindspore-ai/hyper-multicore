@@ -136,6 +136,7 @@ class MegaMoeSpec:
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
     input_replay_quant: str = "deferred"
+    gradient_borrow_experts: int = 0
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -370,4 +371,5 @@ def bind_mega_moe_spec(
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
         input_replay_quant=specification.get("input_replay_quant", "deferred"),
+        gradient_borrow_experts=specification.get("gradient_borrow_experts", 0),
     )

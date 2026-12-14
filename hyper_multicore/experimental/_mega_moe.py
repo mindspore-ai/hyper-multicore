@@ -73,6 +73,13 @@ class MegaMoeSchedulerOptions:
             For BF16 backward Push, deferred replay quantization can use idle
             communication Vector slots after both Dispatch stages on that worker.
             Requires whole-expert MXFP8 input replay, routed priority, and window 8.
+        gradient_borrow_experts: ``0`` retains gradient worker placement. ``4``
+            lends communication Vector workers to half the existing SwiGLU
+            gradient partitions of the last four local experts. Requires
+            whole-expert MXFP8 input replay, routed priority, window 8, at least
+            four local experts, EP32 or EP64, and 32 Cube cores on arch35. Ready borrowed
+            gradients take priority at task boundaries; transport ownership and
+            per-owner FIFO order remain unchanged. Default is disabled.
     """
     policy: str | None = None
     queue_ready_lookahead: int | None = None
@@ -82,6 +89,7 @@ class MegaMoeSchedulerOptions:
     prioritize_shared: Mapping[Literal["forward", "backward"], str] | None = None
     prioritize_routed: bool = True
     input_replay_quant: Literal["deferred", "first_expert"] = "deferred"
+    gradient_borrow_experts: Literal[0, 4] = 0
 
 
 @dataclass(frozen=True)

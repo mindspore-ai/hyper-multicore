@@ -33,6 +33,80 @@ from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocati
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
+from hyper_multicore.modules.mega_moe.backends.mxfp8.gradient_schedule import borrow_gradient_workers
+from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS
+
+
+def _transport_order(cfg, tasks):
+    """Select the transfer subsequence whose owner and FIFO order must survive."""
+    return [tid for tid in tasks if cfg.all_tasks[tid].task_type in TRANSPORT_TASKS]
+
+
+@pytest.mark.parametrize('ep,local_experts', [(32, 8), (64, 4), (64, 6)])
+@pytest.mark.parametrize('mode', ['pull', 'push'])
+@pytest.mark.parametrize('replay_quant,shared', [('deferred', False), ('first_expert', True)])
+def test_gradient_borrow_preserves_work_events_transport_and_liveness(ep, local_experts, mode, replay_quant, shared):
+    spec = MegaMoeSpec(128, 512, 128, ep * local_experts, 2, None, ep * 256, ep, None, 0, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8',
+        partial_weight_grad_dtype='float32', fuse_backward_epilogue=True,
+        shared_intermediate_size=128 if shared else None,
+        shared_stage_endpoints=('down', 'dx') if shared else (None, None),
+        input_replay_quant=replay_quant, recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True) if shared else None
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    before = fuse_input_replay(host, spec)
+    serialized = serialize_runtime_config(before.config)
+    assert borrow_gradient_workers(before, spec) is before
+    selected = replace(spec, gradient_borrow_experts=4)
+    after = fuse_input_replay(host, selected)
+    cfg, old = after.config, before.config
+    assert serialize_runtime_config(old) == serialized
+    assert bytes(cfg.all_tasks) == bytes(old.all_tasks)
+    assert bytes(cfg.all_events) == bytes(old.all_events)
+    assert bytes(cfg.all_event_num_triggers) == bytes(old.all_event_num_triggers)
+    assert after.quant_descriptors == before.quant_descriptors
+    assert after.gmm_descriptors == before.gmm_descriptors
+    assert after.buffer_count == before.buffer_count
+    assert after.source_quant_event == before.source_quant_event
+    gradients = _ranges(after.graph)['swiglu_grad_quant']
+    owners, coverage = {}, Counter()
+    moved = set()
+    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
+        a_ids = old.cube_task_indices if worker < 32 else old.vector_task_indices
+        b_ids = cfg.cube_task_indices if worker < 32 else cfg.vector_task_indices
+        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
+        coverage.update(right)
+        assert _transport_order(old, left) == _transport_order(cfg, right)
+        if worker < 32:
+            assert left == right
+        else:
+            changed = set(left).symmetric_difference(right)
+            assert changed.issubset(gradients)
+            moved.update(changed)
+        for tid in right:
+            if tid in gradients:
+                owners.setdefault(cfg.all_tasks[tid].task_index // 64, Counter())[worker] += 1
+    assert coverage == Counter(range(cfg.task_num + 1))
+    assert len(moved) == 4 * 32
+    for expert in range(local_experts):
+        assert sorted(owners[expert].values()) == ([2] * 32 if expert < local_experts - 4 else [1] * 64)
+    assert cfg.schedule_info['gradient_borrow_experts'] == 4
+    validate_mega_kernel_diagnostic_contract(after.graph, cfg, RUNTIME_INPUT_COUNT)
+    assert serialize_runtime_config(cfg)
+    if mode == 'pull':
+        # The single-rank simulator does not model remote Push arrival credits.
+        _drain(cfg)
+
+
+@pytest.mark.parametrize('cores', [4, 16])
+def test_gradient_borrow_rejects_unvalidated_core_layout(cores):
+    spec = MegaMoeSpec(128, 512, 128, 256, 8, None, 8192, 32, None, 0, cores,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', ready_depth=8, prioritize_routed=True,
+        recompute=MegaMoeRecomputeOptions(permute=True), gradient_borrow_experts=4)
+    with pytest.raises(ValueError, match='32 Cube cores'):
+        fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
 
 
 def _dependencies(cfg, task):

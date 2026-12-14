@@ -669,6 +669,7 @@ tuning = MegaMoeTuningOptions(udma_dual_qp=False, pair_peer_puts=False)
 | `prioritize_shared` | `None`（默认），或从 `"forward"` / `"backward"` 到阶段名的映射 | 使用默认值或空映射。 | 启用 MXFP8 共享专家时，可按[共享专家阶段](#共享专家调度)配置各方向的优先调度终点。 |
 | `prioritize_routed` | `True`（默认）、`False` | 使用 `True`。 | [反向路由优化](#反向路由调度)用于 MXFP8 Pull 或低精索引 Push 的输入重算。整专家使用窗口 `8`，Token Wave 使用设备就绪窗口。配置 `False` 可关闭。 |
 | `input_replay_quant` | `"deferred"`（默认）、`"first_expert"` | 使用默认值。 | `"first_expert"` 将首个本地专家的输入列量化插入其 SwiGLU 梯度量化之后，为 dW1 提前供数。要求整专家 MXFP8 输入重算、`prioritize_routed=True` 和窗口 `8`；Token Wave 不支持。 |
+| `gradient_borrow_experts` | `0`（默认）、`4` | 先使用默认值，再按实际负载对照。 | `4` 将最后四个本地专家的一半既有 SwiGLU 梯度分区移到通信 Vector 组。要求 ascend950、32 Cube 核、EP32/EP64、至少四个本地专家、整专家 MXFP8 输入重算、路由优先和窗口 `8`。任务边界优先执行已就绪梯度；传输 owner、FIFO 顺序、数值及事件信用不变。 |
 
 `0` 按队首顺序执行，`1` 通过就绪检查只看队首，`8` 在当前 worker 的前 8 个槽中取最靠前的就绪任务。
 `input_replay_quant="first_expert"` 在数学 Vector 的主队列插入两个首专家列量化任务，并将该主队列的扫描范围扩大到完整队列，
