@@ -17,8 +17,44 @@ class RoutingProbabilityTile {
   __aicore__ inline RoutingProbabilityTile() {}
 
   __aicore__ inline void Forward(GM_ADDR output, GM_ADDR probs, uint32_t rows, uint32_t width) {
+    if (rows == 0 || width == 0) {
+      return;
+    }
     InitBuffers(false);
-    BeginChunk();
+    const int64_t row_bytes = static_cast<int64_t>(width) * sizeof(T);
+    for (uint32_t row_offset = 0; row_offset < rows; row_offset += MAX_ROWS) {
+      const uint32_t batch_rows = rows - row_offset < MAX_ROWS ? rows - row_offset : MAX_ROWS;
+      ForwardBatch(output + static_cast<int64_t>(row_offset) * row_bytes,
+                   probs + static_cast<int64_t>(row_offset) * sizeof(float), batch_rows, width);
+    }
+    Finish();
+  }
+
+  __aicore__ inline void Backward(GM_ADDR grad, GM_ADDR activation, GM_ADDR probs,
+                                  GM_ADDR grad_probs, uint32_t rows, uint32_t width) {
+    if (rows == 0 || width == 0) {
+      return;
+    }
+    InitBuffers(true);
+    const int64_t row_bytes = static_cast<int64_t>(width) * sizeof(T);
+    for (uint32_t row_offset = 0; row_offset < rows; row_offset += MAX_ROWS) {
+      const uint32_t batch_rows = rows - row_offset < MAX_ROWS ? rows - row_offset : MAX_ROWS;
+      const int64_t data_offset = static_cast<int64_t>(row_offset) * row_bytes;
+      const int64_t prob_offset = static_cast<int64_t>(row_offset) * sizeof(float);
+      BackwardBatch(grad + data_offset, activation + data_offset,
+                    probs + prob_offset, grad_probs + prob_offset, batch_rows, width);
+    }
+  }
+
+ private:
+  static constexpr uint32_t COLS = 4096;
+  static constexpr uint32_t MAX_ROWS = 128;
+  AscendC::TPipe pipe;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> first, second, values, other, products, reduction;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> sums, probabilities, gradients;
+
+  __aicore__ inline void ForwardBatch(GM_ADDR output, GM_ADDR probs, uint32_t rows, uint32_t width) {
+    BeginBatch();
     Load(probabilities.Get<float>(), probs, rows, true);
     const uint32_t elements = rows * width;
     const uint32_t chunk = width <= COLS && width % 8 == 0 ? COLS / width * width : COLS;
@@ -49,13 +85,11 @@ class RoutingProbabilityTile {
       Store(address, data, count);
       start += count;
     }
-    Finish();
   }
 
-  __aicore__ inline void Backward(GM_ADDR grad, GM_ADDR activation, GM_ADDR probs,
-                                  GM_ADDR grad_probs, uint32_t rows, uint32_t width) {
-    InitBuffers(true);
-    BeginChunk();
+  __aicore__ inline void BackwardBatch(GM_ADDR grad, GM_ADDR activation, GM_ADDR probs,
+                                       GM_ADDR grad_probs, uint32_t rows, uint32_t width) {
+    BeginBatch();
     Load(probabilities.Get<float>(), probs, rows, true);
     for (uint32_t row = 0; row < rows; ++row) {
       gradients.Get<float>().SetValue(row, 0.0f);
@@ -107,13 +141,6 @@ class RoutingProbabilityTile {
     Finish();
   }
 
- private:
-  static constexpr uint32_t COLS = 4096;
-  static constexpr uint32_t MAX_ROWS = 128;
-  AscendC::TPipe pipe;
-  AscendC::TBuf<AscendC::TPosition::VECCALC> first, second, values, other, products, reduction;
-  AscendC::TBuf<AscendC::TPosition::VECCALC> sums, probabilities, gradients;
-
   __aicore__ inline void InitBuffers(bool backward) {
     pipe.InitBuffer(first, COLS * sizeof(T));
     pipe.InitBuffer(values, COLS * sizeof(float));
@@ -132,6 +159,13 @@ class RoutingProbabilityTile {
     // Drain GM stores before the caller reuses the tile's UB.
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
+  }
+
+  __aicore__ inline void BeginBatch() {
+    // Wait for prior scalar probability reads and MTE3 stores before reloading probabilities.
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID3);
+    BeginChunk();
   }
 
   __aicore__ inline void BeginChunk() {

@@ -71,3 +71,10 @@ def test_reentrant_no_grad_then_grad(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 def test_fp32_native_dw_matches_cpu_fp32_reference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Run the native FP32 weight-gradient reference regression."""
     _run_review_worker(monkeypatch, tmp_path, "test_fp32_native_dw_matches_cpu_fp32_reference")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
+          card_mark="onecard", essential_mark="essential")
+def test_probability_tile_handles_large_activation_split(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Run the >128-row pre-FC2 probability-weighting regression."""
+    _run_review_worker(monkeypatch, tmp_path, "test_probability_tile_handles_large_activation_split")
