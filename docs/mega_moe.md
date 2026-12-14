@@ -151,6 +151,14 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 UDMA Pull 采用 FC2 前加权时可以自动使用索引 Dispatch，BF16 载荷也适用。前向 MXFP8 载荷要求
 UDMA、FC2 前加权和输入重放。设备路由的等长和容量约束见[设备路由](#设备路由)。
 
+启用 MXFP8 前向 Dispatch 并融合共享专家时，BMM1 直接复用源端 X 的行量化数据和 scale。
+AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，前向终点至少指定到 `up`。
+
+`input_replay_dtype` 控制反向为计算路由 dW1 重传的 X，与 dY 的 `backward_dispatch_dtype` 独立。
+启用 MXFP8 重传后，接收端在 UB 内解码行表示，再按专家顺序做列量化。每 32 个元素的载荷从 64 字节降到
+33 字节，额外舍入可能改变路由 dW1。共享全量重算时可复用本次重算的 X 行表示。调度选项
+`input_replay_quant` 只控制列量化顺序。
+
 ### 精度支持
 
 MXFP8 计算仅支持 Ascend 950PR&950DT系列产品，H 与 I 均须为 64 的正整数倍。
@@ -378,6 +386,7 @@ EP 成员须使用同一上界。超出上界或接收容量会报错。
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
 | `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、FC2 前加权和 `permute=True` |
 | `backward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 MXFP8 前向 Dispatch，启用后会改变 dW2 的量化数值 |
+| `input_replay_dtype` | `"bf16"` | 可选 `"mxfp8"`，要求 MXFP8 前向 Dispatch，可能改变路由 dW1 |
 | `scheduler` | `None` | 可传入 `MegaMoeSchedulerOptions` |
 | `compute_split` | `None` | Token Wave 计算分片，支持 256 或 512 行，启用 Wave 后默认 256 |
 | `shared_compute_split` | `None` | 共享专家计算分片。须为 64 的正整数倍，要求同时启用 Token Wave 和共享专家 |

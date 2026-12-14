@@ -31,7 +31,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDE
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
-from hyper_multicore.modules.mega_moe.workspace import _bound_workspace_allocations
+from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
@@ -343,6 +343,59 @@ def test_mxfp8_dy_dispatch_keeps_replay_and_da_independent(mode):
     assert all(task.trigger_event != source_ready for task in cfg.all_tasks[:cfg.task_num])
     if mode == 'pull':
         _drain(cfg)
+
+
+@pytest.mark.parametrize('mode,wave,dy,full', [
+    ('push', False, 'mxfp8', True), ('pull', False, 'bf16', False),
+    ('pull', True, 'mxfp8', True), ('push', True, 'bf16', False),
+    ('push', False, 'mxfp8', False), ('pull', False, 'mxfp8', True),
+])
+def test_mx_replay_restores_columns_only_and_keeps_dy_independent(mode, wave, dy, full):
+    spec = MegaMoeSpec(256, 512, 128, 256, 8, None, 2048, 64, None, 63, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
+        transport_engine='udma', apply_probs_before_fc2=True, fuse_token_permute=True,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype=dy, input_replay_dtype='mxfp8',
+        shared_intermediate_size=128 if full else None, fuse_backward_epilogue=True,
+        schedule_policy='token_wave' if wave else 'two_expert_pipeline', compute_split=256 if wave else None,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if full else "none"))
+    tilings = prepare_shared_tilings(spec, 0, 'cpu', with_backward=True) if full else None
+    runtime = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    if not wave:
+        runtime = fuse_input_replay(runtime, spec)
+    cfg, plan = runtime.config, runtime.row_plan
+    ranges = task_ranges(runtime.graph)
+    transfer = cfg.all_tasks[ranges['restore_input_dispatch'].start]
+    quant = cfg.all_tasks[ranges['restore_input_quant'].start]
+    assert transfer.extra_value_0 == INDEXED_INPUT_REPLAY
+    assert transfer.outputs[0].input_position == plan.replay_slot
+    assert [t.input_position for t in quant.inputs[:quant.num_inputs]] == [
+        plan.replay_slot, plan.replay_slot + 2, 19, 32]
+    assert [t.input_position for t in quant.outputs[:quant.num_outputs]] == [17, 30]
+    assert bool(plan.replay_ready) == (mode == 'pull' or not full)
+    if plan.replay_ready:
+        assert cfg.all_event_num_triggers[plan.replay_ready] == spec.num_cube_cores
+        assert plan.replay_ready not in _dependencies(cfg, cfg.all_tasks[ranges['dispatch'].start])
+        if mode == 'push' and not wave:
+            assert transfer.dependent_event == plan.replay_ready
+    validate_mega_kernel_diagnostic_contract(runtime.graph, cfg, RUNTIME_INPUT_COUNT)
+    assert serialize_runtime_config(cfg)
+
+
+@pytest.mark.parametrize('top_k', [1, 2, 8, 64])
+def test_pull_keeps_both_packed_scales_live_inside_existing_source(top_k):
+    spec = MegaMoeSpec(128, 512, 128, 64, top_k, None, 8192, 8, None, 0, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode='pull', fuse_token_permute=True,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8', input_replay_dtype='mxfp8',
+        recompute=MegaMoeRecomputeOptions(permute=True))
+    allocation = dict(_bound_workspace_allocations(spec, torch.bfloat16, 8192))['source_buffer']
+    source = torch.zeros(allocation.shape, dtype=torch.bfloat16)
+    workspace = MegaMoeWorkspace(shared=False, source_buffer=source)
+    x, dy = workspace.replay_scales(spec)
+    assert x.numel() == dy.numel() == spec.routed_slots * spec.hidden_size // 32
+    x.fill_(1)
+    dy.fill_(2)
+    assert x.eq(1).all()
+    assert not source.view(torch.uint8).flatten()[:128 * 512 * 97 // 32].any()
 
 
 @pytest.mark.parametrize('depth,prioritize_routed', [(0, False), (8, False), (8, True)])

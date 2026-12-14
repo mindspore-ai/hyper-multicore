@@ -13,15 +13,50 @@
 # limitations under the License.
 # ============================================================================
 """Replay only token Dispatch and input quantization on the original route."""
-from dataclasses import replace
 from copy import copy
+from dataclasses import replace
 
-from hyper_multicore.scheduler.graph import ComputeGraph
+from hyper_multicore.scheduler.graph import ComputeGraph, TensorSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
+from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK
+from hyper_multicore.tasks.utils import make_tensor_desc
 from ...transport import transport_queues
 from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime, build_mxfp8_runtime
+
+
+def _restore_columns(task, completion, scale):
+    """Keep the two column outputs and consume the transported row scale when present."""
+    task.outputs[0], task.outputs[1] = task.outputs[2], task.outputs[3]
+    task.num_outputs = 2
+    task.trigger_event = completion
+    if scale is not None:
+        task.inputs[3] = task.inputs[2]
+        task.inputs[2] = task.inputs[1]
+        task.inputs[1] = make_tensor_desc(input_position=scale.param_position, data_type=1, shape=scale.shape)
+        task.inputs[0].data_type = 1
+        task.num_inputs = 4
+
+
+def _replay_graph(forward, scale):
+    """Expose the same column-only contract to diagnostics and queue composition."""
+    dispatch = copy(forward.get_op('dispatch'))
+    quant = copy(forward.get_op('quant_x'))
+    dispatch.predecessors, dispatch.successors = [], []
+    quant.predecessors, quant.successors = [], []
+    if scale is not None:
+        source, received = copy(dispatch.inputs[1]), copy(dispatch.outputs[0])
+        source.dtype_size = received.dtype_size = 1
+        dispatch.inputs = [dispatch.inputs[0], source, *dispatch.inputs[2:]]
+        dispatch.outputs = [received]
+        quant.inputs = [received, scale, *quant.inputs[1:]]
+        quant.diagnostic_name = 'RequantizeXCol'
+    quant.outputs = quant.outputs[2:]
+    quant.param_positions = [x.param_position for x in (*quant.inputs, *quant.outputs)]
+    graph = ComputeGraph()
+    graph.add_op(dispatch).add_op(quant).add_edge('dispatch', 'quant_x')
+    return graph
 
 
 def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
@@ -38,6 +73,11 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
     full = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False, forward_dispatch_dtype="bf16"),
                               forward=True, include_shared=False)
     cfg = copy_runtime_config(full.config)
+    scale = None
+    if spec.input_replay_dtype == 'mxfp8':
+        # Reuse the unused row-scale output slot for the incoming Dispatch scale.
+        slot = full.graph.get_op('quant_x').outputs[1].param_position
+        scale = TensorSpec('received_scale', [spec.receive_capacity, spec.hidden_size // 64, 2], slot, dtype_size=1)
     selected = []
     offset = 0
     for op in full.graph.topological_sort():
@@ -48,14 +88,12 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
     communication, quantization = [], []
     for index, task in enumerate(selected):
         cfg.all_tasks[index] = task
-        if task.task_type == 143:
-            # Restoration has no row-axis consumer. Two outputs mean column data + scale.
-            cfg.all_tasks[index].outputs[0] = task.outputs[2]
-            cfg.all_tasks[index].outputs[1] = task.outputs[3]
-            cfg.all_tasks[index].num_outputs = 2
-            cfg.all_tasks[index].trigger_event = completion
+        if task.task_type == MX_QUANT_TASK:
+            _restore_columns(cfg.all_tasks[index], completion, scale)
             quantization.append(index)
         else:
+            if scale is not None:
+                cfg.all_tasks[index].inputs[1].data_type = cfg.all_tasks[index].outputs[0].data_type = 1
             communication.append(index)
     cfg.all_event_num_triggers[completion] = len(quantization)
     end = len(selected)
@@ -78,13 +116,5 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
         vectors[lane].append(index)
     cfg = install_worker_queues(cfg, [[] for _ in range(spec.num_cube_cores)], vectors,
                                 vector_ready_depths=[spec.ready_depth or 0] * (2 * spec.num_cube_cores))
-    graph = ComputeGraph()
-    for name in ('dispatch', 'quant_x'):
-        op = copy(full.graph.get_op(name))
-        op.predecessors, op.successors = [], []
-        if name == 'quant_x':
-            op.outputs = op.outputs[2:]
-            op.param_positions = [x.param_position for x in (*op.inputs, *op.outputs)]
-        graph.add_op(op)
-    graph.add_edge('dispatch', 'quant_x')
+    graph = _replay_graph(full.graph, scale)
     return replace(full, graph=graph, config=cfg)

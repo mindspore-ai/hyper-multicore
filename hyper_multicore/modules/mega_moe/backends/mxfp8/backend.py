@@ -187,7 +187,8 @@ class Resources(_MegaMoeExecutionResources):
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
             matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
             topology = tuple(tiling.native_cubes for tiling in matmuls.values())
-            retain_columns = self.spec.shared_single_axis and shared_tilings.backward is not None
+            retain_columns = ((spec.shared_single_axis or spec.forward_dispatch_dtype == "mxfp8")
+                              and shared_tilings.backward is not None)
             template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
             template = self._shared_templates.get(template_key)
             if template is not None:

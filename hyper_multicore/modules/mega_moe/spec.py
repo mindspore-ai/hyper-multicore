@@ -77,7 +77,7 @@ def expert_event_layout(
     if precision == 'mxfp8':
         # A fused input replay has an independent Dispatch counter per expert.
         # Keep this geometry identical in forward, replay and backward launches.
-        routed_slots += num_experts + num_experts // ep_size + ATOMIC_ADD_VALUE_LEN
+        routed_slots += num_experts + num_experts // ep_size + 1 + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
     shared_slots = (max(_SHARED_EXPERT_EVENTS, shared_events) + ATOMIC_ADD_VALUE_LEN - 1
                     if shared_intermediate_size is not None else 0)
@@ -135,6 +135,7 @@ class MegaMoeSpec:
     fuse_token_permute: bool = False
     forward_dispatch_dtype: str = "bf16"
     backward_dispatch_dtype: str = "bf16"
+    input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
     input_replay_quant: str = "deferred"
@@ -377,6 +378,7 @@ def bind_mega_moe_spec(
         fuse_token_permute=specification.get("fuse_token_permute", False),
         forward_dispatch_dtype=specification.get("forward_dispatch_dtype", "bf16"),
         backward_dispatch_dtype=specification.get("backward_dispatch_dtype", "bf16"),
+        input_replay_dtype=specification.get("input_replay_dtype", "bf16"),
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
         input_replay_quant=specification.get("input_replay_quant", "deferred"),

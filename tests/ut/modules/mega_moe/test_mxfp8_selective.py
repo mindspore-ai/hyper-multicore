@@ -338,7 +338,7 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
     monkeypatch.setattr(adapter, '_restore_input', lambda *args: seen.append('input_replay'))
     def _shared_replay(*_args):
         seen.append('shared_fc1_replay')
-        return empty, empty, empty
+        return empty, empty, empty, None
     monkeypatch.setattr(execution, '_replay_shared_up', _shared_replay)
     class StopAfterReplay(Exception):
         pass

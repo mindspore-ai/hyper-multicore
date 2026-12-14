@@ -282,6 +282,16 @@ class MegaMoeWorkspace:
         )
         return allocations
 
+    def replay_scales(self, spec: MegaMoeSpec) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack both scales behind token-major dY and MX X within the same symmetric allocation."""
+        # One BF16 plane for dY, then X rows and natural scales. The second BF16
+        # plane leaves 31 scales per token free, and larger Top-K has routed_slots rows.
+        elements = spec.local_num_tokens * spec.hidden_size
+        offset = 3 * elements + elements // 32
+        size = spec.routed_slots * (spec.hidden_size // 32) if spec.ep_size > 1 else 0
+        packed = self.source_buffer.view(torch.uint8).view(-1)
+        return packed.narrow(0, offset, size), packed.narrow(0, offset + size, size)
+
     def probabilities(self, spec: MegaMoeSpec) -> ProbabilityWorkspace:
         """Rebind aliases when heap storage or a retained plan's stride changes."""
         buffer = self.probability_workspace

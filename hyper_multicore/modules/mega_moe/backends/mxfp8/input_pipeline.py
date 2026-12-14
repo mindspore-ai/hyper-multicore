@@ -23,8 +23,8 @@ from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, place_vector_candidates, worker_queue_bounds
 from ...transport import validate_transport_owners
 from ...spec import MegaMoeSpec
-from .graph import MXFP8Runtime
-from .launch_contract import INDEXED_INPUT_REPLAY
+from .graph import MXFP8Runtime, bind_source_rows, declare_received_scale, replay_row_plan
+from .launch_contract import INDEXED_INPUT_REPLAY, MxRowPlan, replay_operands
 from .recompute import build_input_recompute_runtime
 from .vector_schedule import task_ranges, transport_prefix_ready
 
@@ -45,52 +45,56 @@ def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths):
             candidate_depths[cfg.num_workers // 2 + worker] = min(4, len(deferred))
 
 
-def _make_replay_graph(backward, replay, names, ports, aliases_receive, push, overlap):
-    """Append input replay to the backward DAG and preserve original tensor positions."""
+def _join_replay_graph(backward, replay, spec, ports, names, aliases_receive):
+    """Rebind the replay stages to the backward operands and expose the dW1 dependency."""
+    def _remap(operand):
+        mapped = copy(operand)
+        mapped.param_position = ports[operand.param_position]
+        mapped.name = 'input_replay_' + operand.name
+        return mapped
+
     graph = ComputeGraph(prefer_insertion_order=True)
-    for op in backward.graph.topological_sort():
+    for op in backward.topological_sort():
         node = copy(op)
         node.predecessors, node.successors = [], []
         graph.add_op(node)
-    for op in backward.graph.topological_sort():
+    for op in backward.topological_sort():
         for successor in op.successors:
             graph.add_edge(op.name, successor.name)
-    for op in replay.graph.topological_sort():
+    for op in replay.topological_sort():
         node = copy(op)
         node.name = names[op.name]
         node.predecessors, node.successors = [], []
-        def _remap(operand):
-            mapped = copy(operand)
-            mapped.param_position = ports[operand.param_position]
-            mapped.name = 'input_replay_' + operand.name
-            return mapped
         node.inputs, node.outputs = list(map(_remap, op.inputs)), list(map(_remap, op.outputs))
         node.param_positions = [operand.param_position for operand in (*node.inputs, *node.outputs)]
         graph.add_op(node)
+    if spec.input_replay_dtype == 'mxfp8':
+        scale = graph.get_op('restore_input_quant').inputs[1]
+        declare_received_scale(graph.get_op('restore_input_dispatch'), scale, spec.dispatch_mode)
     if aliases_receive:
         graph.add_edge('quant_dy', 'restore_input_dispatch')
     graph.add_edge('restore_input_dispatch', 'restore_input_quant')
     graph.add_edge('restore_input_quant', 'dw1')
-    if not push:
-        graph.add_edge('restore_input_dispatch' if overlap else 'restore_input_quant', 'combine')
-    if not overlap:
+    if spec.dispatch_mode == 'pull':
+        graph.add_edge('restore_input_dispatch' if spec.prioritize_routed else 'restore_input_quant', 'combine')
+    if not spec.prioritize_routed:
         graph.add_edge('restore_input_quant', 'routed_dx_done')
     return graph
 
 
-def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, overlap, push):
+def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, overlap, push, replay_slot):
     """Reserve replay credits and connect dW1 and Combine dependencies."""
     # Counters after the main launch's ready/completion records were reserved by
     # expert_event_layout; their physical offsets are shared by all invocations.
     dispatch_base = (1 + spec.num_experts +
                      (7 if spec.recompute.activation else 6) * spec.local_experts + 3 +
                      2 * ATOMIC_ADD_VALUE_LEN)
+    source_event = dispatch_base + spec.num_experts + spec.local_experts
+    row_plan = replay_row_plan(spec, cfg, replay_slot, source_event + 1) if replay_slot else MxRowPlan()
     source_quant_event = 0
     if spec.backward_dispatch_dtype == 'mxfp8':
-        # The source join follows the replay Dispatch and per-expert column credits.
-        source_quant_event = dispatch_base + spec.num_experts + spec.local_experts
-        ready_leader = push and spec.ep_size > 1 and spec.num_cube_cores > 1
-        cfg.all_event_num_triggers[source_quant_event] = spec.num_cube_cores - int(ready_leader)
+        source_quant_event = source_event
+        bind_source_rows(spec, cfg, source_quant_event, row_plan)
     for expert in range(spec.num_experts):
         cfg.all_event_num_triggers[dispatch_base + expert] = restore.all_event_num_triggers[expert + 1]
     dx = back_ranges['dx']
@@ -117,11 +121,11 @@ def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, over
     else:
         for event in dx_events:
             cfg.all_event_num_triggers[event] += 2 * spec.num_cube_cores
-    return dispatch_base, quant_events, source_quant_event
+    return dispatch_base, quant_events, source_quant_event, row_plan
 
 
 def _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_ranges, input_ids, ports,
-                          dispatch_base, quant_events, aliases_receive):
+                          dispatch_base, quant_events, aliases_receive, replay_ready):
     """Remap replay operands, task IDs and completion credits."""
     quant_offset = len(backward.quant_descriptors) // 64
     dy_ready = [old.all_tasks[back_ranges['quant_dy'].start + expert * 2 * spec.num_cube_cores].trigger_event
@@ -136,7 +140,9 @@ def _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_
             task.trigger_event = quant_events[task.task_index // (2 * spec.num_cube_cores)]
             task.extra_value_0 += quant_offset
         else:
-            if aliases_receive:
+            if replay_ready and spec.dispatch_mode == "push":
+                task.dependent_event = replay_ready
+            elif aliases_receive:
                 # All BF16 dY readers of this local expert must finish before reuse.
                 task.dependent_event = dy_ready[(task.task_index // pieces) % spec.local_experts]
             task.trigger_event = dispatch_base + task.trigger_event - 1
@@ -249,13 +255,16 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     overlap = spec.prioritize_routed
     interleave_first = spec.input_replay_quant == 'first_expert'
     push = spec.dispatch_mode == "push"
-    aliases_receive = not push and spec.backward_dispatch_dtype == "bf16"
-    dispatch_port = backward.buffer_count if push else 0
-    source_port = backward.buffer_count + 1 if push else 13
+    quantized = spec.input_replay_dtype == 'mxfp8'
+    aliases_receive = not push and not quantized and spec.backward_dispatch_dtype == "bf16"
+    dispatch_port = backward.buffer_count if push or quantized else 0
+    source_port = backward.buffer_count + 1 if push or quantized else 13
     ports = {0: dispatch_port, 1: 1, 2: source_port, 3: 3, 4: 4,
              6: 19, 18: 17, 19: 30, 26: 32}
+    if quantized:
+        ports[17] = dispatch_port + 2
     names = {'dispatch': 'restore_input_dispatch', 'quant_x': 'restore_input_quant'}
-    graph = _make_replay_graph(backward, replay, names, ports, aliases_receive, push, overlap)
+    graph = _join_replay_graph(backward.graph, replay.graph, spec, ports, names, aliases_receive)
     ranges = task_ranges(graph)
     back_ranges, input_ranges = task_ranges(backward.graph), task_ranges(replay.graph)
     main_ids = {before: after for name, ids in back_ranges.items() for before, after in zip(ids, ranges[name])}
@@ -273,15 +282,16 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     for before, after in main_ids.items():
         cfg.all_tasks[after] = old.all_tasks[before]
 
-    dispatch_base, quant_events, source_quant_event = _bind_replay_dependencies(
-        cfg, old, restore, spec, back_ranges, ranges, overlap, push,
+    dispatch_base, quant_events, source_quant_event, row_plan = _bind_replay_dependencies(
+        cfg, old, restore, spec, back_ranges, ranges, overlap, push, dispatch_port if quantized else 0,
     )
     _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_ranges, input_ids, ports,
-                          dispatch_base, quant_events, aliases_receive)
+                          dispatch_base, quant_events, aliases_receive, row_plan.replay_ready)
     cfg = _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, overlap, interleave_first, push)
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
     if interleave_first:
         cfg.schedule_info['input_replay_quant'] = spec.input_replay_quant
-    return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + 2 * int(push),
+    extra = replay_operands(spec) if quantized else 2 * int(push)
+    return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + extra, row_plan=row_plan,
                    quant_descriptors=backward.quant_descriptors + replay.quant_descriptors,
                    source_quant_event=source_quant_event)

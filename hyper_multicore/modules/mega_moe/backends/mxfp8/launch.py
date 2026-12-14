@@ -24,9 +24,9 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
 from ...spec import MegaMoeSpec
-from .launch_contract import serialize_mx_launch_metadata
+from .launch_contract import MxRowPlan, serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 27
+_MXFP8_ABI_VERSION = 28
 
 
 @lru_cache(maxsize=1)
@@ -71,7 +71,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          events: torch.Tensor, spec: MegaMoeSpec, *,
                          cache: OrderedDict | None = None, direction: str = 'forward',
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
-                         source_quant_event: int = 0, stream=None) -> torch.Tensor:
+                         source_quant_event: int = 0, row_plan: MxRowPlan = MxRowPlan(), stream=None) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
@@ -85,7 +85,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     indexed_push = (indexed_dispatch and spec.dispatch_mode == 'push'
                     and spec.forward_dispatch_dtype == "mxfp8")
     key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event,
-           unpermute_top_k, quantize_source, quantize_shared, source_quant_event, indexed_push)
+           unpermute_top_k, quantize_source, quantize_shared, source_quant_event, indexed_push, row_plan)
     cached = None if cache is None else cache.get(key)
     if stream is None and runtime.device.type == 'npu':
         stream = torch.npu.current_stream(runtime.device)
@@ -97,7 +97,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
             tensor.record_stream(stream)
         cache.move_to_end(key)
         return tensor
-    quant_ub_bytes = device_ub_bytes(runtime.device.index) if quantize_source or quantize_shared else 0
+    need_quant_ub = quantize_source or quantize_shared or row_plan.replay_slot
+    quant_ub_bytes = device_ub_bytes(runtime.device.index) if need_quant_ub else 0
     metadata = serialize_mx_launch_metadata(
         sizes, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
@@ -105,7 +106,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,
         unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0,
         source_quant_ub_bytes=quant_ub_bytes if quantize_source else 0,
-        shared_quant_ub_bytes=quant_ub_bytes if quantize_shared else 0,
+        shared_quant_ub_bytes=quant_ub_bytes, row_plan=row_plan,
         source_quant_event=source_quant_event, indexed_push=indexed_push)
     tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
     _cache_launch_bounds(cache, key, tensor, stream)

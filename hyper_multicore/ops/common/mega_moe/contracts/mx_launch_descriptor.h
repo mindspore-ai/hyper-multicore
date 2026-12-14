@@ -28,7 +28,12 @@ constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
 constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;
 constexpr uint32_t MX_FORWARD_COMBINE_OUTPUT = 12;
 constexpr uint32_t MX_BACKWARD_COMBINE_OUTPUT = 13;
-constexpr uint32_t MX_BUFFER_LIMIT = 72;
+constexpr uint32_t MX_BUFFER_LIMIT = 84;
+// Replay operands are contiguous in both whole-expert and Wave plans.
+enum ReplayOperand : uint32_t {
+  REPLAY_RECEIVE, REPLAY_SOURCE, REPLAY_RECEIVED_SCALE, REPLAY_SOURCE_SCALE, REPLAY_HIDDEN,
+  REPLAY_MAPPING, REPLAY_PACKED_SCALE
+};
 struct MxLaunchDescriptor {
   int64_t rank, ep, experts, hidden, local_tokens, cube_count;
   uint64_t runtime_bytes, event_bytes;
@@ -36,8 +41,9 @@ struct MxLaunchDescriptor {
   uint64_t buffer_bytes[MX_BUFFER_LIMIT];
   uint32_t unpermute_event, unpermute_top_k, unpermute_ub_bytes, source_quant_ub_bytes;
   uint32_t source_quant_event;
+  uint32_t shared_x_event, shared_tile_rows, replay_slot, replay_ready;
 };
-static_assert(sizeof(MxLaunchDescriptor) == 680, "MX launch descriptor size mismatch");
+static_assert(sizeof(MxLaunchDescriptor) == 792, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 
 // The Wave plan and scratch are appended after the operator operands.

@@ -307,12 +307,13 @@ def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2, *, desti
     }
 
 
-def _replay_shared_up(hidden, weight, width):
+def _replay_shared_up(hidden, weight, width, keep_rows):
     """Recreate Dense FC1 inputs with the current FSDP forward axis."""
     source = hidden.reshape(-1, hidden.shape[-1]).contiguous()
     if not source.shape[0]:
         column, scale = _column_buffers(0, source.shape[1], 1, source.device)
-        return column, scale, source.new_empty((0, 2 * width))
+        return column, scale, source.new_empty((0, 2 * width)), (
+            _row_buffers(0, source.shape[1], source.device) if keep_rows else None)
     row, row_scale, column, column_scale = torch_npu.npu_dynamic_mx_quant_with_dual_axis(
         source, dst_type=torch.float8_e4m3fn, scale_alg=1)
     gate_up = torch_npu.npu_quant_matmul(
@@ -322,7 +323,40 @@ def _replay_shared_up(hidden, weight, width):
         scale_dtype=torch_npu.float8_e8m0fnu, pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
         group_sizes=[1, 1, 32],
     )
-    return column, column_scale.view(torch.uint8), gate_up
+    rows = (row, row_scale.view(torch.uint8)) if keep_rows else None
+    return column, column_scale.view(torch.uint8), gate_up, rows
+
+
+def _mx_replay_buffers(workspace, spec, hidden, shared_rows, mapping, dispatch, capacity):
+    """Bind ReplayOperand slots. Push sends from local storage. Pull exposes symmetric sources."""
+    h = spec.hidden_size
+    raw = hidden.reshape(-1, h).contiguous() if shared_rows is None else hidden.new_empty(0)
+    if spec.dispatch_mode == 'push':
+        source, scale = shared_rows or _row_buffers(raw.shape[0], h, hidden.device)
+        receive = workspace.input_replay_buffer.view(torch.uint8).view(-1)
+        elements = workspace.expert_capacity * h
+        return (receive[:elements], source, receive[elements:elements + elements // 32], scale, raw), None
+
+    tokens = spec.local_num_tokens
+    plane = workspace.source_buffer[tokens:2 * tokens].view(torch.uint8).view(-1)
+    # The view describes live rows. The symmetric addresses use the aligned plan stride.
+    live = hidden.numel()
+    source = plane[:live].view(torch.float8_e4m3fn).view(-1, h)
+    if shared_rows is None:
+        scale = plane[tokens * h:tokens * h + live // 32]
+    else:
+        rows, scale = shared_rows
+        source.copy_(rows)
+        # Only local indexing and packing read the natural scale. Peers GET packed scales.
+    # dY row data is separate for MX transport. BF16 dY readers still own slot 0.
+    if spec.backward_dispatch_dtype == 'mxfp8':
+        receive = dispatch.view(torch.uint8).view(-1)
+        elements = capacity * h
+        row, row_scale = receive[:elements], receive[elements:elements + elements // 32]
+    else:
+        row, row_scale = _row_buffers(capacity, h, hidden.device)
+    packed_x, packed_dy = workspace.replay_scales(spec)
+    return (row, source, row_scale, scale, raw, mapping, packed_x), packed_dy
 
 
 class MXFP8Execution:
@@ -344,7 +378,7 @@ class MXFP8Execution:
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
-                                     unpermute_event=unpermute_event)
+                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan)
             if runtime.host.source_quant_event:
                 prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
         profile = mx_profile_capture_enabled()
@@ -552,6 +586,8 @@ class MXFP8Execution:
             shared = None
             if shared_weights is not None:
                 shared = self._bind_shared_forward(hidden, route, plan, shared_weights, retain_backward)
+                if plan.forward.host.row_plan.shared_x_event:
+                    shared.update(x_row=source_buffer, x_row_scale=source_scale)
                 buffers.extend(shared[name] for name in plan.forward.host.shared_buffer_names)
             if events is None:
                 events = workspace.prepare_event_counters(forward=True)
@@ -632,7 +668,8 @@ class MXFP8Execution:
         pull = spec.dispatch_mode == 'pull'
         indexed_push = indexed_dispatch and not pull
         quantize_dy = spec.backward_dispatch_dtype == "mxfp8"
-        pack_scales = quantize_dy and spec.ep_size > 1
+        quantize_x = spec.input_replay_dtype == "mxfp8"
+        pack_scales = (quantize_dy or quantize_x) and spec.ep_size > 1
         if indexed_push:
             dispatch_records = shared_saved.pop()
         elif indexed_dispatch:
@@ -648,7 +685,7 @@ class MXFP8Execution:
             # Fused input replay feeds dW1 inside the main graph. Ordinary Push
             # releases the temporary receive storage in a separate launch.
             x_columns = None if original_hidden is not None else (x_col, x_col_scale)
-            if original_hidden is not None:
+            if original_hidden is not None and not quantize_x:
                 if indexed_push:
                     input_replay_source = original_hidden.reshape(-1, spec.hidden_size).contiguous()
                 elif indexed_dispatch:
@@ -666,9 +703,10 @@ class MXFP8Execution:
                     multicore_ops.moe_token_permute_from_mapping_out(
                         original_hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs,
                         workspace.routed_buffer[:probs.numel()], probs.new_empty(probs.numel()))
+            shared_rows = None
             if shared_weights is not None and spec.recompute.shared == "full":
-                sx, scale, gate_up = _replay_shared_up(shared_saved[1], shared_forward_weight1,
-                                                      spec.shared_intermediate_size)
+                sx, scale, gate_up, shared_rows = _replay_shared_up(
+                    shared_saved[1], shared_forward_weight1, spec.shared_intermediate_size, quantize_x)
                 shared_saved[1], shared_saved[2], shared_saved[5] = sx, scale, gate_up
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
             prepared = _prepare_backward_buffers(
@@ -703,8 +741,15 @@ class MXFP8Execution:
             ]
             if spec.apply_probs_before_fc2:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
-            if indexed_push and plan.backward.wave is not None:
-                buffers.extend((workspace.input_replay_buffer, input_replay_source))
+            replay_buffers = ()
+            if quantize_x:
+                replay_buffers, packed_dy = _mx_replay_buffers(
+                    workspace, spec, original_hidden, shared_rows, mapping, dispatch, capacity)
+                input_replay_source = replay_buffers[1]
+            elif indexed_push:
+                replay_buffers = (workspace.input_replay_buffer, input_replay_source)
+            if replay_buffers and plan.backward.wave is not None:
+                buffers.extend(replay_buffers)
             shared = None
             if shared_weights is not None:
                 shared = _shared_backward_buffers(
@@ -727,9 +772,9 @@ class MXFP8Execution:
                             if weight_grad_destinations else absent)
                     buffers.extend((mask, *targets))
             events = workspace.prepare_event_counters(forward=False)
+            if replay_buffers and plan.backward.wave is None:
+                buffers.extend(replay_buffers)
             if indexed_push:
-                if plan.backward.wave is None:
-                    buffers.extend((workspace.input_replay_buffer, input_replay_source))
                 push_scratch = prepared.scratch
                 if push_scratch is None:
                     shape = _indexed_push_scratch_shape(spec, pack_scales)
@@ -740,7 +785,7 @@ class MXFP8Execution:
                                 token_ids, received_probs))
             if quantize_dy:
                 if pull and pack_scales:
-                    buffers.extend((mapping, workspace.packed_dispatch_scales(spec)))
+                    buffers.extend((mapping, packed_dy if quantize_x else workspace.packed_dispatch_scales(spec)))
                 buffers.extend((dy, source_scale))
             self._launch(buffers, plan.backward, events, direction="backward",
                          indexed_dispatch=indexed_dispatch)

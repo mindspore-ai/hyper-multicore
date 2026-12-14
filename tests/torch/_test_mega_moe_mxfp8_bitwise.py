@@ -610,6 +610,14 @@ def test_mxfp8_token_wave():
         dist.destroy_process_group()
 
 
+def _roundtrip_input_rows(x):
+    """Decode the CANN row representation independently of the replay kernel."""
+    row, scale, _, _ = _quantize(x.detach())
+    blocks = row.cpu().float().reshape(*x.shape[:-1], -1, 32)
+    exponents = scale.cpu().float().reshape(*blocks.shape[:-1], 1) - 127
+    return (blocks * torch.exp2(exponents)).reshape_as(x).to(x).requires_grad_()
+
+
 def test_mxfp8_token_wave_indexed_push():
     """Compare the complete indexed Push combination against the expert policy."""
     # pylint: disable-next=import-outside-toplevel
@@ -645,9 +653,10 @@ def test_mxfp8_token_wave_indexed_push():
         cases = []
         for backward_dtype in ("bf16", "mxfp8"):
             results = []
-            for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, 8)):
+            for policy, split, replay in (("two_expert_pipeline", None, "bf16"), ("token_wave", 256, "bf16"),
+                                          ("token_wave", 256, "mxfp8")):
                 scheduler = MegaMoeSchedulerOptions(
-                    policy=policy, queue_ready_lookahead=lookahead,
+                    policy=policy, queue_ready_lookahead=8,
                     priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}, routed=True),
                 )
                 with closing(MegaMoeExperts(
@@ -660,16 +669,23 @@ def test_mxfp8_token_wave_indexed_push():
                         dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,
                         combine_split=128, compute_split=split,
                         forward_dispatch_dtype="mxfp8", backward_dispatch_dtype=backward_dtype,
-                        scheduler=scheduler),
+                        input_replay_dtype=replay, scheduler=scheduler),
                 )) as layer:
                     values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
+                    if policy == "two_expert_pipeline":
+                        rounded = _roundtrip_input_rows(x)
+                        reference_dw1 = _outputs_and_grads(
+                            layer, rounded, ids, probs, dy, counts, weights[:2], weights[2:])[3].cpu()
                     with torch.no_grad():
                         output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
                                        shared_expert_weights=weights[2:])
                     results.append(tuple(value.detach().cpu() for value in (*values, output)))
-            expected, actual = results
+            expected, actual, low = results
             checks = _compare_outputs(actual[:-1], expected[:-1])
             checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
+            reference = (*expected[:3], reference_dw1, *expected[4:])
+            checks.extend(compare_bytes("replay_" + name, value, ref)
+                          for name, value, ref in zip((*_OUTPUT_NAMES, "no_grad"), low, reference, strict=True))
             assert all(check["bitwise"] for check in checks), (rank, backward_dtype, checks)
             cases.append({"backward_dispatch_dtype": backward_dtype, "checks": checks})
         write_evidence({"rank": rank, "status": "passed", "cases": cases})

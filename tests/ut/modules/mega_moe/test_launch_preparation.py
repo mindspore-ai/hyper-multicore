@@ -26,7 +26,7 @@ import torch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor, MxRowPlan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
 
@@ -191,7 +191,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
-                              host=SimpleNamespace(source_quant_event=expected_ready),
+                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan()),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)

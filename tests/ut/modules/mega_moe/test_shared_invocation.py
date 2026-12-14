@@ -214,12 +214,14 @@ def test_mx_plan_cache_promotes_forward_only_shared_plan():
     resources._shared_templates = OrderedDict()
     inference = backend.SharedMatmulTilings(128, {}, None)
     training = backend.SharedMatmulTilings(128, {}, {})
-    with patch.object(backend, 'build_mxfp8_runtime'), patch.object(backend, '_device_runtime') as upload:
+    with (patch.object(backend, 'build_mxfp8_runtime'), patch.object(backend, '_device_runtime') as upload,
+          patch.object(backend, '_bind_shared_tilings', side_effect=lambda template, *_: template) as rebind):
         first = resources.plan_for_capacity(512, 'cpu', shared_tilings=inference)
         assert first.backward is None
         assert resources.plan_for_capacity(512, 'cpu', shared_tilings=inference) is first
         promoted = resources.plan_for_capacity(512, 'cpu', shared_tilings=training)
         assert promoted.forward is first.forward and promoted.backward is not None
+        rebind.assert_called_once_with(first.forward, training.forward, training.rows)
         assert resources.plan_for_capacity(512, 'cpu', shared_tilings=training) is promoted
         assert upload.call_count == 2
 

@@ -371,6 +371,34 @@ def _tasks_by_stage(program):
     return stages
 
 
+@pytest.mark.parametrize('single_axis,full,training', [
+    (True, False, True), (False, True, True), (False, False, False), (False, False, True),
+])
+def test_shared_input_reuse_preserves_fifo_join_and_saved_columns(dense_tiler, single_axis, full, training):
+    spec = MegaMoeSpec(
+        512, 512, 256, 8, 2, None, 2048, 2, None, 0, 32,
+        precision='mxfp8', architecture=3510, transport_engine='udma', dispatch_mode='pull',
+        shared_single_axis=single_axis, shared_intermediate_size=256, ready_depth=8,
+        apply_probs_before_fc2=True, fuse_token_permute=True, forward_dispatch_dtype='mxfp8',
+        recompute=MegaMoeRecomputeOptions(permute=True, shared="full" if full else "none"),
+    )
+    tilings = shared_expert.prepare_shared_tilings(spec, 512, 'cpu', with_backward=training)
+    runtime = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    stages = _tasks_by_stage(runtime)
+    buffers = execution.prepare_shared_forward_buffers(
+        torch.empty((512, 512), dtype=torch.bfloat16), spec, 0, retain_backward=training)
+    assert ('x_col' in buffers) == (training and not full)
+    if training and not single_axis and not full:
+        assert 'x_row' in buffers and 'shared_quant_x' in stages
+        assert not runtime.row_plan.shared_x_event
+        return
+    assert 'x_row' not in buffers and 'shared_quant_x' not in stages
+    dependency = stages['shared_up'][0].dependent_event
+    assert dependency & EVENT_PAIR_FLAG
+    pair = runtime.config.all_events[dependency & ~EVENT_PAIR_FLAG]
+    assert {pair.first_event, pair.second_event} == {
+        runtime.row_plan.shared_x_event, stages['shared_ready'][0].trigger_event}
+
 
 def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tiler):
     """Check shared single axis wave preserves quant axes and complete dx."""
@@ -394,13 +422,12 @@ def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tile
     assert len(stages['shared_quant_x_col']) == spec.num_cube_cores
     assert all(t.extra_value_1 == MxQuantAxes.COLUMN and t.task_split_value == 1
                for t in stages['shared_quant_x_col'])
-    for index, count in enumerate((512, 512, 1)):
-        quant = stages[f'shared_quant_x_tile_{index}'][0]
+    assert forward.row_plan.shared_tile_rows == split
+    assert not any(name.startswith('shared_quant_x_tile_') for name in stages)
+    for index in range(3):
         up = stages[f'shared_up_tile_{index}'][0]
-        assert quant.extra_value_1 == MxQuantAxes.ROW
-        assert quant.inputs[0].base_ptr_offset == index * split * hidden
-        assert quant.task_split_value == count + 1
-        assert up.dependent_event == quant.trigger_event
+        assert up.dependent_event == forward.row_plan.shared_x_event + index
+        assert forward.config.all_event_num_triggers[up.dependent_event] == 2 * spec.num_cube_cores - 1
         assert up.inputs[0].base_ptr_offset == index * split * hidden
     backward = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     stages = _tasks_by_stage(backward)

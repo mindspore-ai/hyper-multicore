@@ -226,6 +226,10 @@ def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_pu
         dispatch_dtype != "mxfp8" or not numerics.apply_probs_before_fc2
     ):
         raise ValueError('MXFP8 backward Dispatch requires indexed MXFP8 forward Dispatch and FC2 preweighting')
+    if tuning.input_replay_dtype not in ("bf16", "mxfp8"):
+        raise ValueError('input_replay_dtype must be "bf16" or "mxfp8"')
+    if tuning.input_replay_dtype == "mxfp8" and dispatch_dtype != "mxfp8":
+        raise ValueError('MXFP8 input replay requires MXFP8 forward Dispatch')
     return transport, indexed, dispatch_dtype, backward_dtype
 
 
@@ -265,6 +269,7 @@ def _expert_specification(
         "fuse_token_unpermute": indexed,
         "forward_dispatch_dtype": dispatch_dtype,
         "backward_dispatch_dtype": backward_dtype,
+        "input_replay_dtype": tuning.input_replay_dtype,
         "precision": precision,
         **placement_options,
         "transport_engine": transport,

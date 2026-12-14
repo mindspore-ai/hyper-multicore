@@ -305,6 +305,29 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
         layer.close()
 
 
+@pytest.mark.parametrize('forward,replay,error', [
+    ('bf16', 'mxfp8', 'requires MXFP8 forward Dispatch'), ('mxfp8', 'fp16', 'input_replay_dtype'),
+    ('mxfp8', 'mxfp8', None),
+])
+def test_input_replay_dtype_is_independent_of_dy(monkeypatch, forward, replay, error):
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull',
+                                  forward_dispatch_dtype=forward, input_replay_dtype=replay)
+    options = dict(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                   recompute_options=MegaMoeRecomputeOptions(permute=True),
+                   numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            MegaMoeExperts(**options)
+        return
+    layer = MegaMoeExperts(**options)
+    try:
+        spec = layer._resource_group.specification
+        assert (spec['backward_dispatch_dtype'], spec['input_replay_dtype']) == ('bf16', 'mxfp8')
+    finally:
+        layer.close()
+
+
 @pytest.mark.parametrize('split, expected', [(None, 256), (256, 256), (512, 512)])
 def test_token_wave_normalizes_compute_split(split, expected):
     """Check token wave normalizes compute split."""
