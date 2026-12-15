@@ -39,6 +39,7 @@ template <class Tensor>
 struct ReplicaCapacityPlan {
     Tensor ids, begin, end;
     int32_t peers = 0, home = 0, slots = 0;
+    int32_t fixed_tail = 0;
 
     HMC_MOE_INLINE void Clear() {
         for (int32_t i = 0; i < peers * slots; ++i) {
@@ -62,7 +63,7 @@ struct ReplicaCapacityPlan {
             // below in expert order so repeated cuts to one peer coalesce.
             while (rows > cap) {
                 int32_t largest = rank * home;
-                for (int32_t i = largest + 1; i < (rank + 1) * home; ++i) {
+                for (int32_t i = largest + 1; i < (rank + 1) * home - fixed_tail; ++i) {
                     if (retained.GetValue(i) > retained.GetValue(largest)) largest = i;
                 }
                 const int32_t n = retained.GetValue(largest);

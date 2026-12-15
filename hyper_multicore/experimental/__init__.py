@@ -21,6 +21,8 @@ NPU runtime. The built-in planners now live at the package root. Explicit
 legacy imports resolve to the same classes for compatibility.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from hyper_multicore.modules.mega_moe import routing as _routing
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 
@@ -32,8 +34,23 @@ from ._mega_moe import (
 HotReplicaPlanner = _routing.HotReplicaPlanner
 MoonEPPlanner = _routing.MoonEPPlanner
 
+
+if TYPE_CHECKING:
+    from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
+
 __all__ = [
+    "JointMegaMoeExperts",
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "MoonEPPlanner",
 ]
+
+
+def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
+    """Import tensor APIs only when explicitly requested."""
+    # pylint: disable=import-outside-toplevel
+    if name == "JointMegaMoeExperts":
+        from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
+        globals()[name] = JointMegaMoeExperts
+        return JointMegaMoeExperts
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

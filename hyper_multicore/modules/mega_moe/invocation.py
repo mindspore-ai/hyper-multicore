@@ -80,6 +80,7 @@ def prepare_expert_invocation(
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
     tiling_error: ValueError | None = None, planner: "HotReplicaPlanner | MoonEPPlanner | None" = None,
+    joint_owner: Any = None,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
@@ -115,7 +116,10 @@ def prepare_expert_invocation(
 
     try:
         if placement is not None:
-            yield _prepare_device_placement(placement, hidden, ids, probs, counts, mask,
+            prepare = placement.prepare_route
+            if joint_owner is not None:
+                prepare = partial(prepare, joint_owner=joint_owner)
+            yield _prepare_device_placement(prepare, hidden, ids, probs, counts, mask,
                                             prepare_workspace, planner, tensor_dump)
             return
 
@@ -140,10 +144,10 @@ def prepare_expert_invocation(
             leased_workspace.release()
 
 
-def _prepare_device_placement(placement, hidden, ids, probs, counts, mask, prepare_workspace, planner, tensor_dump):
+def _prepare_device_placement(prepare, hidden, ids, probs, counts, mask, prepare_workspace, planner, tensor_dump):
     """Prepare a standalone device route under the same lease as its execution."""
     with torch.inference_mode(False), torch.no_grad():
-        route = placement.prepare_route(hidden, ids, probs, counts, mask, prepare_workspace, planner)
+        route = prepare(hidden, ids, probs, counts, mask, prepare_workspace, planner)
     if tensor_dump and route.weight_binding is not None:
         raise RuntimeError("Active HotReplica does not support Tensor Dump; disable expert placement "
                            "to capture ordinary MegaMoE")

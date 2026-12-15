@@ -145,8 +145,27 @@ static void CheckBandBalance() {
     for (int id : ids) assert(id == -1);
 }
 
+static void CheckFrozenBank() {
+    // Both banks count toward capacity, but only the smaller trainable expert may move.
+    std::vector<int> totals{192, 0, 448, 0, 0, 0, 0, 0}, access(4, 1), loads(2), retained(8);
+    std::vector<int> ids(4), begin(4), end(4);
+    hyper_multicore::moe_route::ReplicaCapacityPlan<Array> plan{
+        {ids.data()}, {begin.data()}, {end.data()}, 2, 4, 2, 2};
+    assert(plan.Fit({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, 512, 512, 160));
+    assert(retained[2] == totals[2] && ids[2] == 0 && end[2] - begin[2] >= 128);
+    int used[2]{};
+    hyper_multicore::moe_route::ReplicaBalance<Array> balance{
+        {retained.data()}, {loads.data()}, {used}, plan};
+    assert(balance.Build({totals.data()}, {access.data()}, 512));
+    assert(retained[2] == totals[2] && ids[2] == 0 && end[2] - begin[2] == 128);
+    totals[2] = 513;
+    assert(!balance.Build({totals.data()}, {access.data()}, 512));
+    assert(!plan.Fit({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, 512, 512, 160));
+}
+
 int main() {
     CheckBandBalance();
+    CheckFrozenBank();
     CheckVariableTokens();
     CheckFullReceiver();
     CheckExcessOnly();

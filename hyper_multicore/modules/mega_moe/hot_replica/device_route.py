@@ -27,7 +27,7 @@ from ..route import (
     PreparedTopKRoute, _RouteSummary, _INVALID_ROUTE_INPUT_MASK, _can_fuse_count, _upload_route_tensor,
     _dynamic_route_payload, _dynamic_summary, _indexed_records, _permute_and_count, _permute_dynamic_pull,
     _permute_topk_input, _permute_topk_input_out, _reject_route_input, _route_counts_mask,
-    _start_dynamic_gather, _unpack_route_offsets,
+    _start_dynamic_gather, _unpack_route_offsets, _FROZEN_BANK_MASK,
 )
 from ..spec import MegaMoeSpec, _route_plan_tokens
 from .pool import release_bank
@@ -259,6 +259,7 @@ class DevicePlacement(ABC):
         supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
         policy: HotReplicaPlanner | MoonEPPlanner | None = None, *,
         overlap: Callable[[], None] | None = None, push_out: bool = False,
+        joint_owner: "DevicePlacement | None" = None,
     ) -> PreparedTopKRoute:
         """Gather logical counts once and materialize only the route selected for this invocation."""
         spec, workspace = self.route_spec, self.parent.workspace
@@ -273,6 +274,9 @@ class DevicePlacement(ABC):
         mask = (mask & ~_SHARED_GRAD_MASK) | ((mask & _SHARED_GRAD_MASK) << 7)
         if not indexed:
             mask = self._packet_mask(spec, mask) | (HOME_PREFIX if bands else 0)
+        if joint_owner is not None:
+            # ReplicaRouteValidation::frozen_bank keeps the second half at home.
+            mask |= _FROZEN_BANK_MASK
         planner = self._planner(policy, hidden.device)
         tokens = hidden.shape[0]
         counts, gathered, invalid, permuted = self._gather_route(
@@ -280,7 +284,8 @@ class DevicePlacement(ABC):
         active_spec, outputs, bands, summary = self._plan_geometry(planner, gathered, bands, invalid, stream)
         plan_tokens, cap, capacity = summary.plan_tokens, summary.maximum, summary.capacity
         virtual_wire, copies, offsets, sizes = outputs
-        self._ensure_pool(hidden, plan_tokens, cap)
+        owner = self if joint_owner is None else joint_owner
+        owner._ensure_pool(hidden, plan_tokens, cap)  # pylint: disable=protected-access
         prepare_workspace(plan_tokens, cap)
         pull = spec.dispatch_mode == "pull"
         if not indexed:
@@ -307,5 +312,5 @@ class DevicePlacement(ABC):
             _band_counts=virtual_wire[:, start:start + planner.width] if bands else None,
             maximum_received_slots=cap, indexed_dispatch=indexed, dispatch_records=records,
             caller_stream=stream if indexed else None, reduction_mapping=order, indexed_layout_mapping=layout,
-            weight_binding=self.bind_device(placement, bands, moon),
+            weight_binding=owner.bind_device(placement, bands, moon),
         )

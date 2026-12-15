@@ -769,7 +769,9 @@ _INVALID_TOPK_MASK = 1 << 11
 
 _SHARED_TILING_ERROR_MASK = 1 << 16
 # Bits 19 and 20 carry shared gradient participation in the replica planner.
-_INVALID_CALLBACK_MASK = 1 << 21
+# The valid frozen-bank vote has a fixed meaning in ReplicaRouteValidation.
+_FROZEN_BANK_MASK = 1 << 21
+_INVALID_CALLBACK_MASK = 1 << 22
 _INVALID_ROUTE_INPUT_MASK = (
     _INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK
     | _INVALID_CALLBACK_MASK

@@ -254,6 +254,32 @@ def _build_runtime_artifacts(
     return forward_graph, forward_data, backward_graph, backward_data
 
 
+def _schedule_frozen_bank(forward, backward, spec, home):
+    """Keep per-expert GMMs and remove the frozen bank's dW producers."""
+    if (spec.architecture != 2201 or spec.batch_experts or spec.dispatch_mode != "push"
+            or not 0 < 2 * home <= spec.local_experts):
+        raise ValueError("Frozen expert banks require A3 Push and per-expert GMMs")
+    cubes = spec.num_cube_cores
+    for task_id in forward.cube_task_indices[:forward.task_index_num[0]]:
+        forward.all_tasks[task_id].extra_value_1 = GroupedMatmulTaskMode.SINGLE_GROUP
+    active = []
+    for task_id in backward.cube_task_indices[:backward.task_index_num[0]]:
+        task = backward.all_tasks[task_id]
+        expert = task.task_index // cubes
+        if home <= expert < 2 * home and task.outputs[0].input_position in (6, 18):
+            event = task.trigger_event
+            if event:
+                backward.all_event_num_triggers[event] -= 1
+            continue
+        task.extra_value_1 = GroupedMatmulTaskMode.SINGLE_GROUP
+        active.append(task_id)
+    backward.cube_task_indices[:len(active)] = active
+    backward.task_index_num[0] = len(active)
+    if backward.queue_layout:
+        for lane in range(cubes):
+            backward.worker_queues[lane].end = len(active)
+
+
 def _schedule_arch22(
     spec, task_values, forward_graph, forward_data, backward_graph, backward_data, *,
     compact, replica_pipeline, reserve_merge_workers,
@@ -359,6 +385,7 @@ def _validate_gradient_plan(spec, weight_grad_dtype, replica_pipeline, reserve_m
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
     replica_pipeline: bool = False, reserve_merge_workers: bool = False, weight_gradients: bool = True,
+    frozen_home_experts: int = 0,
 ) -> MegaMoePlan:
     """Build trimmed dense forward/backward runtime images without fusion slots.
 
@@ -376,13 +403,15 @@ def build_mega_moe_plan(
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
         spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers,
         weight_gradients=weight_gradients)
+    if frozen_home_experts:
+        _schedule_frozen_bank(forward_config, backward_config, spec, frozen_home_experts)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(
         spec, forward_graph, forward_config, backward_graph, backward_config, device, replica_pipeline=replica_pipeline,
     )
     gmm_options = {
         "hidden_size": spec.hidden_size,
         "intermediate_size": spec.intermediate_size,
-        "num_groups": (1 if replica_pipeline or (
+        "num_groups": (1 if replica_pipeline or frozen_home_experts or (
                        not spec.batch_experts and hasattr(forward_graph.get_op("dispatch"), "compact_lanes"))
                        else spec.local_experts),
         "num_cube_cores": spec.num_cube_cores,
