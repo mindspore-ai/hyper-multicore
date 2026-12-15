@@ -35,8 +35,8 @@ def forward(
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
-    plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
-    if route.forward_preparation is None:
+    plan_options = _plan_options(resources.spec, weights, binding)
+    if route.forward_preparation is None or not plan_options.get("weight_gradients", True):
         plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     else:
         plan = route.forward_preparation[0]
@@ -58,9 +58,20 @@ def forward(
     return output.reshape_as(hidden_states)
 
 
-def _replica_plan_options(binding, num_experts):
+def _plan_options(spec, weights, binding):
+    """Build a full or input-only plan from the EP-agreed weight flags."""
+    # Dynamic routing already checks both requires_grad bits across the EP group.
+    frozen = spec.architecture == 2201 and spec.dynamic_tokens and not any(w.requires_grad for w in weights)
+    plan_options = {} if binding is None else _replica_plan_options(
+        binding, spec.num_experts, weight_gradients=not frozen)
+    if frozen:
+        plan_options["weight_gradients"] = False
+    return plan_options
+
+
+def _replica_plan_options(binding, num_experts, *, weight_gradients=True):
     """Match the plan to the execution slots and gradient return workers."""
-    options = {"replica_pipeline": True, "reserve_merge_workers": True}
+    options = {"replica_pipeline": True, "reserve_merge_workers": weight_gradients}
     route_experts = binding.placement.counts_by_source.shape[1]
     if route_experts != num_experts:
         options["route_experts"] = route_experts

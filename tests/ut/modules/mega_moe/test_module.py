@@ -99,6 +99,23 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_frozen_expert_plan_keeps_its_own_cache_entry(self) -> None:
+        """Freeze and unfreeze the same invocation geometry without changing a retained plan."""
+        resources = self._cache_resources(256, automatic=True)
+
+        def _build(spec, device, **options):
+            return SimpleNamespace(spec=spec, device=device, options=options)
+
+        with patch.object(bf16_resources, "build_mega_moe_plan", side_effect=_build):
+            full = resources.plan_for_tokens(128, "cpu")
+            frozen = resources.plan_for_tokens(128, "cpu", weight_gradients=False)
+            self.assertIs(resources.plan_for_tokens(128, "cpu"), full)
+            self.assertIs(resources.plan_for_tokens(128, "cpu", weight_gradients=False), frozen)
+        self.assertEqual(full.options, {})
+        self.assertEqual(frozen.options, {"weight_gradients": False})
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_automatic_constructor_accepts_shapes_without_token_arguments(self) -> None:
         """Feature: Automatic token API.
         Description: Construct both transports without predicting token counts and reject removed keywords.
@@ -418,7 +435,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             (None, True, {"shared_single_axis": True}, None),
         )
 
-        def peer_agreement(reports, value, *, peer_has_ub, group):
+        def _peer_agreement(reports, value, *, peer_has_ub, group):
             """Vote on the capability for the same configuration on each rank."""
             assert group == "ep"
             manifest, _, failure = value
@@ -435,7 +452,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(bound, **options)),
                 patch.object(common_resources, "device_ub_bytes", return_value=size) as ub_size,
                 patch.object(common_resources.dist, "all_gather_object",
-                             side_effect=partial(peer_agreement, peer_has_ub=peer_has_ub)),
+                             side_effect=partial(_peer_agreement, peer_has_ub=peer_has_ub)),
                 patch.object(common_resources, "_workspace_layout") as layout,
                 patch.object(common_resources, "_get_heap_manager", return_value=manager) as acquire,
                 patch.object(common_resources._collective, "collective_call", side_effect=lambda call, **_: call()),
@@ -875,7 +892,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         tokens_per_expert = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
-                                                         apply_probs_before_fc2=False, fuse_route_metadata=False),
+                                                         architecture=2201, apply_probs_before_fc2=False,
+                                                         fuse_route_metadata=False),
                                     plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
                                     plan_for_tokens=Mock())
         route = SimpleNamespace(forward_preparation=None, execution_resources=None,
@@ -955,7 +973,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         workspace = Mock()
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=True, fuse_route_metadata=False, route_mode="exact",
-                                 apply_probs_before_fc2=False, forward_dispatch_dtype="bf16",
+                                 dynamic_tokens=True, architecture=2201, apply_probs_before_fc2=False,
+                                 forward_dispatch_dtype="bf16",
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -979,6 +998,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             actual = experts(hidden, ids, weights, expert_weights=expert_weights)
         torch.testing.assert_close(actual, hidden)
         resources.prepare_auto_workspace.assert_called_once_with(128, 4)
+        self.assertFalse(resources.plan_for_tokens.call_args.kwargs["weight_gradients"])
         self.assertIs(mock_execute.call_args.kwargs["topk_weights"], weights)
         self.assertTrue(mock_execute.call_args.kwargs["workspace_claimed"])
         workspace.release.assert_called_once_with()
@@ -1002,7 +1022,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=False, dispatch_mode="push", fuse_route_metadata=False,
-                                 apply_probs_before_fc2=True),
+                                 dynamic_tokens=False, architecture=2201, apply_probs_before_fc2=True),
             workspace=object(), ensure_capacity=Mock(), placement=None, plan_for_tokens=Mock(return_value=object()),
         )
         with (

@@ -37,6 +37,7 @@ class BF16Resources(_MegaMoeExecutionResources):
         self, tokens: int, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
         route_experts: int | None = None,
         replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+        weight_gradients: bool = True,
     ) -> Any:
         """Reuse one covering plan per geometric bucket within committed capacity.
 
@@ -47,6 +48,7 @@ class BF16Resources(_MegaMoeExecutionResources):
                 gradients. Autograd and the caller control the final gradient dtype.
             replica_pipeline: Build the split-weight replica GMM plan for ascend910_93.
             reserve_merge_workers: Reserve the even AIV workers on this owner rank.
+            weight_gradients: Include both expert weight-gradient projections.
 
         Returns:
             Immutable plan covering the requested rows without enlarging storage.
@@ -62,11 +64,15 @@ class BF16Resources(_MegaMoeExecutionResources):
             key = (key, route_experts)
         if replica_pipeline:
             key = (key, replica_pipeline, reserve_merge_workers)
+        if not weight_gradients:
+            key = (key, weight_gradients)
         plan = self._plans.get(key)
         if plan is None or plan.spec.plan_tokens < tokens:
             spec = self.route_spec(route_experts)
             schedule_tokens = min(bucket, self._token_capacity)
             options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
+            if not weight_gradients:
+                options["weight_gradients"] = False
             if replica_pipeline:
                 if spec.batch_experts:
                     spec = replace(spec, batch_experts=False)

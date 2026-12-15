@@ -119,7 +119,7 @@ def _build_bwd_tensor_specs(
 
 
 def _build_bwd_ops_first(tsv, specs, *, dispatch_sv, act_grad_sv, w2_grad_sv,
-                         swiglu_sv, num_cube_cores, activation_parameters, expert_weight_layout="EIO"):
+                         swiglu_sv, num_cube_cores, activation_parameters, expert_weight_layout, weight_gradients):
     """Create dispatch, act_grad, w2_grad and activation gradient nodes."""
     (target, target_offset, src, src_offset, size_d,
      w2_grad_x1, w2_grad_y, act_grad_weight, act_grad_y,
@@ -139,6 +139,8 @@ def _build_bwd_ops_first(tsv, specs, *, dispatch_sv, act_grad_sv, w2_grad_sv,
         fill_config=AllToAllFillConfig(moe_type=AllToAllType.DISPATCH, advance="vector",
                                        event_group=tsv.all_expert_num),
     )
+    # W2Grad advances this event group when it shares the dispatch dependency.
+    # With frozen weights, ActGrad advances it before SwiGLU is serialized.
     act_grad = OperatorNode(
         name="act_grad", op_type=OpType.GMM,
         diagnostic_stage_name="ActGrad",
@@ -150,7 +152,8 @@ def _build_bwd_ops_first(tsv, specs, *, dispatch_sv, act_grad_sv, w2_grad_sv,
         ),
         tiling_position=_TILING_POS_ACT_GRAD,
         fill_config=GmmFillConfig(offset_inputs={0}, rank_in_event=True, global_trigger=False,
-                                  out_offset=True, advance="cube_only", num_cube_cores=num_cube_cores),
+                                  out_offset=True, advance="cube_only" if weight_gradients else "cube",
+                                  num_cube_cores=num_cube_cores),
     )
     weight_is_eoi = expert_weight_layout == "EOI"
     w2_inputs = [target, w2_grad_x1, glist] if weight_is_eoi else [w2_grad_x1, target, glist]
@@ -243,7 +246,8 @@ def build_backward_graph(tsv: TaskSplitValue, *,
                          num_cube_cores:    int = DEFAULT_CORE_SPEC.num_cube_cores,
                          activation_parameters: SwiGLUParameters | SiTUGLUParameters | None = None,
                          expert_weight_layout: str = "EIO",
-                        apply_probs_before_fc2: bool = False) -> ComputeGraph:
+                         apply_probs_before_fc2: bool = False,
+                         weight_gradients: bool = True) -> ComputeGraph:
     """Build the MoE-FFN backward DAG.
 
     Execution order:
@@ -290,7 +294,7 @@ def build_backward_graph(tsv: TaskSplitValue, *,
         dispatch_sv=dispatch_sv, act_grad_sv=act_grad_sv,
         w2_grad_sv=w2_grad_sv, swiglu_sv=swiglu_sv, num_cube_cores=num_cube_cores,
         activation_parameters=SwiGLUParameters() if activation_parameters is None else activation_parameters,
-        expert_weight_layout=expert_weight_layout,
+        expert_weight_layout=expert_weight_layout, weight_gradients=weight_gradients,
     )
     gate_grad, combine, w1_grad = _build_bwd_ops_second(
         specs,
@@ -300,14 +304,16 @@ def build_backward_graph(tsv: TaskSplitValue, *,
     )
     graph = ComputeGraph()
     graph.task_validator = validate_task_options
-    (graph.add_op(dispatch).add_op(act_grad).add_op(w2_grad)
-          .add_op(activation, alias="activation").add_op(gate_grad).add_op(combine).add_op(w1_grad)
+    graph.add_op(dispatch).add_op(act_grad)
+    if weight_gradients:
+        graph.add_op(w2_grad)
+    (graph.add_op(activation, alias="activation").add_op(gate_grad).add_op(combine)
           .add_edge(dispatch,   act_grad)
-          .add_edge(dispatch,   w2_grad)
           .add_edge(act_grad,   activation)
           .add_edge(activation, gate_grad)
-          .add_edge(gate_grad,  combine)
-          .add_edge(gate_grad,  w1_grad))
+          .add_edge(gate_grad,  combine))
+    if weight_gradients:
+        graph.add_op(w1_grad).add_edge(dispatch, w2_grad).add_edge(gate_grad, w1_grad)
     if apply_probs_before_fc2:
         declare_probability_dataflow(graph, tsv.ep * tsv.per_rank_seq,
                                      activation_op=activation,
