@@ -193,7 +193,7 @@ def test_active_replica_dump_is_rejected_before_forward(mode, replay):
     snapshot = object()
     binding = ExpertWeightBinding(pool, Mock(), "EOI", snapshot=snapshot, execution_mode=mode)
     hidden, ids = torch.empty(2, 8), torch.zeros(2, 1, dtype=torch.int32)
-    prepared = route.PreparedTopKRoute(hidden, ids, ids, ids, Mock(), weight_binding=binding, tensor_dump=True)
+    prepared = route.PreparedTopKRoute(hidden, ids, ids, Mock(), weight_binding=binding, tensor_dump=True)
     record = SimpleNamespace(route=replace(prepared, tensor_dump=False), allow_activation=True) if replay else None
     workspace = Mock()
     placement = SimpleNamespace(statistics={"placements": 0, "route_replays": 0})

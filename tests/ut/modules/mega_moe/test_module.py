@@ -118,9 +118,10 @@ class TestMegaMoeExperts(unittest.TestCase):
                               torch.empty(4, 8, 16, dtype=torch.bfloat16))
                 with patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True):
                     for rows in (0, 1, 127, 128, 129, 257, 4097):
-                        result = layer._validate_forward_inputs(
+                        result, checked = layer._validate_forward_inputs(
                             torch.empty(1, rows, 16, dtype=torch.bfloat16),
                             torch.zeros(rows, 2, dtype=torch.int32), torch.ones(rows, 2), parameters)
+                        self.assertIs(checked, parameters)
                         self.assertEqual(tuple(result.shape), (rows, 16))
         for keyword in ("local_num_tokens", "max_local_num_tokens"):
             with self.subTest(keyword=keyword), self.assertRaisesRegex(TypeError, keyword):

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "ATen/ATen.h"
@@ -323,6 +324,84 @@ std::vector<at::Tensor> MxSharedForwardBuffers(const at::Tensor& like,
   }
   return buffers;
 }
+std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t rows, int64_t width,
+                                            int64_t experts, int64_t source_bytes, int64_t workers,
+                                            int64_t scratch_bytes, bool unpermute) {
+  TORCH_CHECK(hidden.dim() >= 2 && hidden.scalar_type() == at::kBFloat16 && hidden.size(-1) > 0,
+              "MXFP8 Push requires BF16 hidden states");
+  TORCH_CHECK(rows > 0 && rows <= INT32_MAX && width > 0 && width % 64 == 0 && width <= INT32_MAX &&
+              experts > 0 && experts <= INT32_MAX && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
+              "invalid MXFP8 Push forward buffer dimensions");
+  const auto h = hidden.size(-1);
+  const auto bf16 = hidden.options();
+  const auto fp8 = bf16.dtype(at::kFloat8_e4m3fn);
+  const auto bytes = bf16.dtype(at::kByte);
+  // Keep each allocation independent: only selected operands survive until backward.
+  return {
+      at::empty({0}, bf16),
+      at::empty({rows, width}, fp8),
+      at::empty({rows, width / 64, 2}, bytes),
+      at::empty({rows, width}, fp8),
+      at::empty({(rows + 63) / 64 + experts, width, 2}, bytes),
+      at::empty({rows, 2 * width}, bf16),
+      at::empty({rows, h}, bf16),
+      at::empty({source_bytes}, bytes),
+      at::empty({rows, width}, bf16),
+      at::empty({workers, scratch_bytes}, bytes),
+      at::empty({unpermute ? hidden.numel() / h : 0, h}, bf16)};
+}
+
+std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxPushBackwardBuffers(
+    const at::Tensor& dy, int64_t rows, int64_t width, int64_t experts, int64_t shared_width,
+    int64_t source_bytes, int64_t workers, int64_t scratch_bytes, bool activation, bool shared_activation) {
+  TORCH_CHECK(dy.dim() == 2 && dy.scalar_type() == at::kBFloat16 && dy.size(1) > 0 && dy.size(1) % 64 == 0,
+              "MXFP8 Push requires BF16 gradients with a packed hidden dimension");
+  TORCH_CHECK(rows > 0 && rows <= INT32_MAX && width > 0 && width <= INT32_MAX && width % 64 == 0 &&
+              shared_width >= 0 && shared_width <= INT32_MAX && shared_width % 64 == 0 &&
+              experts > 0 && experts <= INT32_MAX && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
+              "invalid MXFP8 Push backward buffer dimensions");
+  const auto h = dy.size(1);
+  const auto bf16 = dy.options();
+  const auto fp8 = bf16.dtype(at::kFloat8_e4m3fn);
+  const auto bytes = bf16.dtype(at::kByte);
+  using Buffers = std::vector<at::Tensor>;
+  auto row = [&](Buffers& out, int64_t m, int64_t n) {
+    out.push_back(at::empty({m, n}, fp8));
+    out.push_back(at::empty({m, n / 64, 2}, bytes));
+  };
+  auto column = [&](Buffers& out, int64_t m, int64_t n, int64_t groups) {
+    out.push_back(at::empty({m, n}, fp8));
+    out.push_back(at::empty({(m + 63) / 64 + groups, n, 2}, bytes));
+  };
+  // Routed dY rows live in the symmetric receive area. Dense dY needs both axes locally.
+  Buffers routed, shared;
+  routed.reserve(15);
+  column(routed, rows, h, experts);  // Replayed X
+  column(routed, rows, h, experts);  // dY
+  row(routed, rows, 2 * width);
+  column(routed, rows, 2 * width, experts);
+  routed.push_back(at::empty({rows, width}, bf16));
+  routed.push_back(at::empty({rows, h}, bf16));
+  routed.push_back(at::empty({source_bytes}, bytes));
+  routed.push_back(at::empty({workers, scratch_bytes}, bytes));
+  if (activation) {
+    column(routed, rows, width, experts);
+    routed.push_back(at::empty({rows, width}, bf16));
+  }
+  if (shared_width) {
+    const auto tokens = dy.size(0);
+    shared.reserve(12);
+    shared.push_back(at::empty({tokens, shared_width}, bf16));
+    shared.push_back(at::empty_like(dy));
+    row(shared, tokens, h);
+    column(shared, tokens, h, 1);
+    row(shared, tokens, 2 * shared_width);
+    column(shared, tokens, 2 * shared_width, 1);
+    if (shared_activation) column(shared, tokens, shared_width, 1);
+  }
+  return {std::move(routed), std::move(shared)};
+}
+
 std::vector<at::Tensor> Bf16ForwardBuffers(const at::Tensor& like, int64_t rows,
                                          int64_t intermediate, bool include_dispatch) {
   TORCH_CHECK(like.dim() == 2 && rows >= 0 && intermediate > 0 && intermediate <= INT64_MAX / 2,
@@ -363,6 +442,11 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, "
     "int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
+  m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "
+        "int workers, int scratch_bytes, bool unpermute) -> Tensor[]");
+  m.def("mx_push_backward_buffers(Tensor dy, int rows, int width, int experts, int shared_width, "
+        "int source_bytes, int workers, int scratch_bytes, bool activation, bool shared_activation) "
+        "-> (Tensor[], Tensor[])");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
         "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None) -> Tensor[]");
@@ -372,14 +456,20 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("prepare_route", PrepareRoute);
   m.impl("bounded_route", BoundedRoute);
   m.impl("mx_shared_forward_buffers", MxSharedForwardBuffers);
+  m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
+  m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, CPU, m) {
+  m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
+  m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
+  m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
+  m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }

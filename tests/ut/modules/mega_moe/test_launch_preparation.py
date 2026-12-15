@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -54,6 +54,26 @@ def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
     changed=prepare_mxfp8_launch([torch.empty(65)],runtime,events,replace(spec,rank_id=49),cache=cache)
     assert changed is not larger
     assert len(cache)==3
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction):
+    """A new consumer waits for the upload and keeps the descriptor alive on its stream."""
+    cache = OrderedDict()
+    spec = replace(specification(), dispatch_mode="push")
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)]
+    prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, direction=direction)
+    descriptor, producer, ready, consumer = Mock(), Mock(), Mock(), Mock()
+    cache[next(iter(cache))] = descriptor, producer, ready
+    resources = SimpleNamespace(launch_cache=cache, workspace=SimpleNamespace(lease_stream=consumer))
+    plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
+    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: False)
+    monkeypatch.setattr(execution, 'launch_mxfp8_experts', Mock())
+    execution.MXFP8Execution(resources)._launch(buffers, plan, events, direction=direction)
+    consumer.wait_event.assert_called_once_with(ready)
+    descriptor.record_stream.assert_called_once_with(consumer)
 
 
 def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
@@ -173,7 +193,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
                               host=SimpleNamespace(source_quant_event=expected_ready),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
-    resources = SimpleNamespace(launch_cache=OrderedDict())
+    resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)
     enabled = False
     calls = []

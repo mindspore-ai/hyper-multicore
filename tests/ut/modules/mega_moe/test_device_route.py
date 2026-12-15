@@ -227,8 +227,8 @@ def test_exact_indexed_route_uses_group_bound_and_local_execution_capacity(monke
         assert result.dispatch_records.numel() == 2 * ids.numel()
 
 
-@pytest.mark.parametrize("tokens", [4045, 4096])
-def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkeypatch):
+@pytest.mark.parametrize("tokens, same_device", [(4045, True), (4096, False)])
+def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_device, monkeypatch):
     """Hold the EP workspace constant without padding the mapping or adding a synchronization."""
     bound, topk = 4096, 8
     spec = replace(specification(), dispatch_mode="push", ep_size=32, num_experts=256, top_k=topk,
@@ -249,10 +249,12 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkey
         assert operands[4:7] == (bound * topk, tokens, topk)
         assert operands[7].numel() == operands[9].numel() == tokens * topk
         assert not pull and not scratch_bytes and not wave_compute_rows and source_token_bound == bound
-        return [counts] * 14
+        return ([counts] * 6 + [counts[:spec.local_experts]]) * 2
 
     monkeypatch.setattr(route.torch.npu, "current_stream", lambda _: caller)
-    monkeypatch.setattr(route.torch.npu, "stream", lambda _: nullcontext())
+    scope = Mock(return_value=nullcontext())
+    monkeypatch.setattr(route.torch.npu, "current_device", lambda: hidden.device.index if same_device else 1)
+    monkeypatch.setattr(route.torch.npu, "stream", scope)
     monkeypatch.setattr(route, "_dynamic_route_payload", lambda *_, **__: (counts, payload, False))
     monkeypatch.setattr(route, "_start_dynamic_gather", gather)
     monkeypatch.setattr(route.multicore_ops, "bounded_indexed_route", bind)
@@ -262,6 +264,10 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, monkey
         hidden, ids, flat_ids, spec, None, workspace, 15, prepare_workspace,
         probabilities=torch.ones_like(ids, dtype=torch.float32),
     )
+    assert meta.caller_stream is (caller if same_device else None)
+    assert scope.call_count == int(not same_device)
+    assert meta.received_counts.shape == (spec.ep_size, spec.local_experts)
+    assert meta.received_counts.data_ptr() == meta.metadata.combine_size.data_ptr()
     assert meta.metadata.local_num_tokens == tokens
     assert meta.metadata.plan_tokens == bound and meta.metadata.expert_capacity == bound * topk
     assert meta.dispatch_records.numel() == 2 * tokens * topk

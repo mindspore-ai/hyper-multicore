@@ -21,7 +21,7 @@ from typing import Any
 import torch
 
 from ...route import PreparedTopKRoute
-from .weights import MXFP8ExpertWeightBinding, MXFP8SharedForwardWeights
+from .weights import MXFP8ForwardWeights
 
 
 @dataclass(frozen=True)
@@ -152,24 +152,23 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         root2: torch.Tensor,
         route: PreparedTopKRoute,
         probs: torch.Tensor,
-        shapes: tuple[tuple[int, int, int], tuple[int, int, int]],
+        weights: MXFP8ForwardWeights,
         execution: Any,
         grad_enabled: bool,
         shared_root1: torch.Tensor | None,
         shared_root2: torch.Tensor | None,
-        shared_weights: MXFP8SharedForwardWeights | None,
+        shared_weights: MXFP8ForwardWeights | None,
         weight_grad_buffers: Callable | None,
         routed_up_offload: Callable[[torch.Tensor], Callable[[], torch.Tensor] | None] | None,
         direct_weight_grad: bool,
     ) -> torch.Tensor:
         """Run the MX graph and retain this invocation when gradients are required."""
-        ctx.weight1 = MXFP8ExpertWeightBinding(root1, shapes[0])
-        ctx.weight2 = MXFP8ExpertWeightBinding(root2, shapes[1])
-        del shared_root1, shared_root2  # Explicit tensor inputs carry the shared weight gradients.
+        del root1, root2, shared_root1, shared_root2  # Explicit tensor inputs carry the weight gradients.
+        ctx.weight1, ctx.weight2 = weights.bindings
         ctx.shared_weights = shared_weights.bindings if shared_weights is not None else None
         retain_backward = grad_enabled and any(ctx.needs_input_grad)
         state = execution.forward(
-            hidden, route, probs, ctx.weight1.resolve('forward'), ctx.weight2.resolve('forward'),
+            hidden, route, probs, *weights.physical,
             retain_backward, shared_weights.physical if shared_weights is not None else None,
         )
         ctx.execution = execution
@@ -224,25 +223,24 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
 
 def execute_mxfp8_experts(
     hidden: torch.Tensor,
-    root1: torch.Tensor,
-    root2: torch.Tensor,
     route: PreparedTopKRoute,
     probs: torch.Tensor,
-    shapes: tuple[tuple[int, int, int], tuple[int, int, int]],
+    weights: MXFP8ForwardWeights,
     execution: Any,
     *,
-    shared_weights: MXFP8SharedForwardWeights | None = None,
+    shared_weights: MXFP8ForwardWeights | None = None,
     weight_grad_buffers: Callable | None = None,
     routed_up_offload: Callable[[torch.Tensor], Callable[[], torch.Tensor] | None] | None = None,
     direct_weight_grad: bool = False,
 ) -> torch.Tensor:
     """Keep root identity across phases and expose physical execution to autograd.
 
-    Pass checked shared forward views without retaining them for backward.
+    Pass checked forward views without retaining them for backward.
     Keep the trainable roots as explicit autograd inputs.
     """
+    first, second = weights.bindings
     shared_roots = tuple(binding.root for binding in shared_weights.bindings) if shared_weights else (None, None)
     return _MXFP8ExpertsFunction.apply(
-        hidden, root1, root2, route, probs, shapes, execution, torch.is_grad_enabled(),
+        hidden, first.root, second.root, route, probs, weights, execution, torch.is_grad_enabled(),
         *shared_roots, shared_weights, weight_grad_buffers, routed_up_offload, direct_weight_grad,
     )

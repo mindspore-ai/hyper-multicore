@@ -26,7 +26,7 @@ from hyper_multicore.torch.ops import _load_native
 from ...spec import MegaMoeSpec
 from .launch_contract import serialize_mx_launch_metadata
 
-_MXFP8_ABI_VERSION = 26
+_MXFP8_ABI_VERSION = 27
 
 
 @lru_cache(maxsize=1)
@@ -71,7 +71,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          events: torch.Tensor, spec: MegaMoeSpec, *,
                          cache: OrderedDict | None = None, direction: str = 'forward',
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
-                         source_quant_event: int = 0) -> torch.Tensor:
+                         source_quant_event: int = 0, stream=None) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
@@ -87,7 +87,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     key = (runtime.device, sizes, geometry, direction, indexed_dispatch, unpermute_event,
            unpermute_top_k, quantize_source, quantize_shared, source_quant_event, indexed_push)
     cached = None if cache is None else cache.get(key)
-    stream = torch.npu.current_stream(runtime.device) if runtime.device.type == 'npu' else None
+    if stream is None and runtime.device.type == 'npu':
+        stream = torch.npu.current_stream(runtime.device)
     if cached is not None:
         tensor, producer, ready = cached
         if stream is not None:

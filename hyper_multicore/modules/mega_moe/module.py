@@ -540,7 +540,7 @@ class MegaMoeExperts(MulticoreModule):
         ):
             raise _InvalidExpertWeights("EOI expert weights must be contiguous for zero-copy execution.")
 
-    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple) -> None:
+    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple) -> Any:
         """Validate activation and parameter metadata before acquiring resources."""
         if hidden_states.dtype != torch.bfloat16 or not getattr(hidden_states, "is_npu", False):
             raise TypeError("MegaMoeExperts requires BF16 NPU hidden states.")
@@ -551,13 +551,13 @@ class MegaMoeExperts(MulticoreModule):
             raise _InvalidExpertWeights("expert_weights must contain two tensors") from error
         if self.precision == "mxfp8":
             try:
-                self._backend.validate_weights(self, expert_weights, hidden_states)
+                prepared = self._backend.prepare_weights(self, expert_weights, hidden_states)
             except (AttributeError, TypeError, ValueError, RuntimeError) as error:
                 raise _InvalidExpertWeights(str(error)) from error
             if self._resource_group.resources is None:
                 self._pending_layout = "EIO"
                 self._resource_group.compatibility_key = (self._base_compatibility_key, "EIO")
-            return
+            return prepared
         resources = self._resource_group.resources
         if resources is None:
             layout = self._infer_weight_layout(shape1, shape2)
@@ -574,6 +574,7 @@ class MegaMoeExperts(MulticoreModule):
         if resources is None:
             self._pending_layout = layout
             self._resource_group.compatibility_key = (self._base_compatibility_key, layout)
+        return expert_weights
 
     def _validate_forward_inputs(
         self,
@@ -581,8 +582,8 @@ class MegaMoeExperts(MulticoreModule):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_weights: tuple,
-    ) -> torch.Tensor:
-        """Validate input shapes and return flattened local token states."""
+    ) -> tuple[torch.Tensor, Any]:
+        """Return flattened token states and the checked backend weights for this call."""
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(
                 "hidden_states must have at least two dimensions and configured "
@@ -599,8 +600,7 @@ class MegaMoeExperts(MulticoreModule):
                 f"topk_weights must have shape {route_shape}, "
                 f"got {tuple(topk_weights.shape)}."
             )
-        self._validate_tensors(hidden_flat, expert_weights)
-        return hidden_flat
+        return hidden_flat, self._validate_tensors(hidden_flat, expert_weights)
 
     def _prepare_forward_inputs(
         self,
@@ -609,10 +609,10 @@ class MegaMoeExperts(MulticoreModule):
         topk_weights: torch.Tensor,
         expert_weights: tuple,
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, bool, Any]:
+    ) -> tuple[torch.Tensor, Any, Any]:
         """Defer rank-local weight errors until the binding or route collective."""
         try:
-            hidden_flat = self._validate_forward_inputs(
+            hidden_flat, weights = self._validate_forward_inputs(
                 hidden_states, topk_ids, topk_weights, expert_weights,
             )
             if (self.shared_intermediate_size is None) != (shared_expert_weights is None):
@@ -625,7 +625,7 @@ class MegaMoeExperts(MulticoreModule):
                     shared_weights = self._backend.prepare_shared_weights(self, shared_expert_weights, hidden_flat)
                 except (AttributeError, TypeError, ValueError, RuntimeError) as error:
                     raise _InvalidExpertWeights(str(error)) from error
-            return hidden_flat, False, shared_weights
+            return hidden_flat, weights, shared_weights
         except (_InvalidExpertWeights, _InvalidExpertWeightType):
             if self.ep_size == 1:
                 raise
@@ -634,7 +634,7 @@ class MegaMoeExperts(MulticoreModule):
             if self._resource_group.resources is None:
                 self._pending_layout = None
                 self._resource_group.compatibility_key = (self._base_compatibility_key, None)
-            return hidden_states.reshape(-1, self.hidden_size), True, None
+            return hidden_states.reshape(-1, self.hidden_size), None, None
 
     def forward(
         self,
@@ -680,7 +680,7 @@ class MegaMoeExperts(MulticoreModule):
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights,
                                       framework_callbacks=callbacks) as (
-                                          hidden_flat, resources, route):
+                                          hidden_flat, weights, resources, route):
             shared = {}
             if shared_expert_weights is not None:
                 shared.update(shared_weights=route.shared_weights, shared_tilings=route.shared_tilings)
@@ -689,7 +689,7 @@ class MegaMoeExperts(MulticoreModule):
             if routed_up_offload is not None:
                 shared["routed_up_offload"] = routed_up_offload
             return self._backend.forward(
-                self, hidden_states, hidden_flat, topk_ids, topk_weights, expert_weights, resources, route, **shared,
+                self, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route, **shared,
             )
 
     def forward_fx(
@@ -708,12 +708,13 @@ class MegaMoeExperts(MulticoreModule):
         return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
 
     @contextmanager
-    def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, weights,
+    def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, expert_weights,
                             shared_expert_weights=None, *, framework_callbacks=0):
         """Validate inputs and yield the prepared route with its execution resources."""
-        hidden_flat, weight_error, shared_weights = self._prepare_forward_inputs(
-            hidden_states, topk_ids, topk_weights, weights, shared_expert_weights,
+        hidden_flat, weights, shared_weights = self._prepare_forward_inputs(
+            hidden_states, topk_ids, topk_weights, expert_weights, shared_expert_weights,
         )
+        weight_error = weights is None
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("MegaMoe push heap growth and dynamic tokens do not support graph capture")
         resources = self._get_execution_resources(hidden_flat)
@@ -722,7 +723,7 @@ class MegaMoeExperts(MulticoreModule):
         tiling_error = None
         if shared and not weight_error:
             with_backward = torch.is_grad_enabled() and any(
-                tensor.requires_grad for tensor in (hidden_states, topk_weights, *weights, *shared_expert_weights)
+                tensor.requires_grad for tensor in (hidden_states, topk_weights, *expert_weights, *shared_expert_weights)
             )
             try:
                 shared_tilings = self._backend.prepare_shared_tilings(
@@ -744,13 +745,13 @@ class MegaMoeExperts(MulticoreModule):
         if framework_callbacks:
             shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(
-            hidden_flat, topk_ids, topk_weights, tokens_per_expert, weights, resources,
+            hidden_flat, topk_ids, topk_weights, tokens_per_expert, expert_weights, resources,
             weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,
             prepare_execution=prepare_execution, prepare_local=prepare_local, **shared,
         ) as route:
             if shared_weights is not None:
                 route = replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)
-            yield hidden_flat, resources, route
+            yield hidden_flat, weights, resources, route
 
     def _create_execution_resources(
         self,

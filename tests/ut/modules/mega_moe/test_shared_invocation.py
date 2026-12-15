@@ -30,6 +30,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _prepare_forward_buffers
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks import bmm_mxfp8
 from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK
@@ -110,7 +111,7 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     workspace = Mock(route_cache=OrderedDict(), route_header_cache=OrderedDict())
     resources = SimpleNamespace(spec=spec, workspace=workspace, prepare_auto_workspace=Mock(), placement=None)
     layer = SimpleNamespace(
-        ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, False, None)),
+        ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, (hidden, hidden), None)),
         _get_execution_resources=Mock(return_value=resources),
         _backend=SimpleNamespace(prepare_shared_tilings=backend.prepare_shared_tilings, forward=Mock()),
     )
@@ -203,6 +204,26 @@ def test_mx_plan_cache_distinguishes_committed_token_coverage():
             resources.plan_for_capacity(8192, 'cpu', tokens=2048)
 
 
+def test_mx_plan_cache_promotes_forward_only_shared_plan():
+    """Dual-axis inference and training share the forward plan for equal row counts."""
+    resources = backend.Resources.__new__(backend.Resources)
+    resources.spec = MegaMoeSpec(128, 512, 128, 8, 2, 1.25, 512, 2, None, 0, 32,
+                                 precision="mxfp8", shared_intermediate_size=128, shared_single_axis=False)
+    resources._token_capacity = 128
+    resources._plans = OrderedDict()
+    resources._shared_templates = OrderedDict()
+    inference = backend.SharedMatmulTilings(128, {}, None)
+    training = backend.SharedMatmulTilings(128, {}, {})
+    with patch.object(backend, 'build_mxfp8_runtime'), patch.object(backend, '_device_runtime') as upload:
+        first = resources.plan_for_capacity(512, 'cpu', shared_tilings=inference)
+        assert first.backward is None
+        assert resources.plan_for_capacity(512, 'cpu', shared_tilings=inference) is first
+        promoted = resources.plan_for_capacity(512, 'cpu', shared_tilings=training)
+        assert promoted.forward is first.forward and promoted.backward is not None
+        assert resources.plan_for_capacity(512, 'cpu', shared_tilings=training) is promoted
+        assert upload.call_count == 2
+
+
 @pytest.mark.parametrize("streamk", [False, True])
 def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, streamk):
     """Fresh Dense and Stream-K plans agree byte for byte with template reuse."""
@@ -265,6 +286,64 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
     assert rebound.forward.shared_group.item() == 250
 
 
+def test_push_mx_receive_views_follow_restarted_storage():
+    """Rebuild aliases even when a heap restart preserves the receive capacity."""
+    spec = MegaMoeSpec(128, 64, 128, 2, 1, None, 128, 1, None, 0, 32,
+                       precision="mxfp8", dispatch_mode="push", forward_dispatch_dtype="mxfp8")
+    workspace = MegaMoeWorkspace(shared=True)
+    hidden = torch.empty(128, 64, dtype=torch.bfloat16)
+    previous = None
+    for capacity in (128, 128, 256):
+        allocations = _bound_workspace_allocations(spec, hidden.dtype, capacity)
+        tensors = tuple(torch.empty(target.shape, dtype=target.dtype) for _, target in allocations)
+        workspace.bind_restarted_allocations(spec, hidden.dtype, hidden.device, capacity, tensors)
+        assert workspace.mx_receive_views is None and workspace.shared_forward_scratch is None
+        with torch.inference_mode():
+            q, scale = execution._mx_receive_views(workspace, spec.hidden_size)
+        assert not q.is_inference() and not scale.is_inference()
+        assert q.data_ptr() == workspace.expert_buffer.data_ptr()
+        assert scale.data_ptr() == q.data_ptr() + capacity * spec.hidden_size
+        assert previous is None or previous.data_ptr() != q.data_ptr()
+        repeated = execution._mx_receive_views(workspace, spec.hidden_size)
+        assert repeated[0] is q and repeated[1] is scale
+        previous = q
+        workspace.shared_forward_scratch = ((), {})
+
+
+def test_full_replay_scratch_uses_current_input_and_separates_streams():
+    """Keep only destinations, and drop them when shape, scratch size or stream changes."""
+    spec = MegaMoeSpec(128, 64, 128, 2, 1, None, 128, 1, None, 0, 32,
+                       precision="mxfp8", shared_intermediate_size=128, shared_single_axis=True,
+                       recompute=MegaMoeRecomputeOptions(shared="full"))
+    workspace = MegaMoeWorkspace(shared=True, lease_stream=object())
+    hidden = torch.empty(128, 64, dtype=torch.bfloat16)
+
+    def prepare(tensor, scratch=256):
+        return execution.prepare_shared_forward_buffers(tensor, spec, scratch, retain_backward=True,
+                                                        workspace=workspace)
+
+    first = prepare(hidden)
+    first.update(w1=hidden, group=torch.tensor([128]))
+    saved = execution._shared_forward_state(hidden, first, spec.recompute)
+    assert saved[0] is first['group'] and saved[1] is hidden
+    assert all(tensor.numel() == 0 for tensor in saved[2:])
+    other = torch.ones_like(hidden)
+    second = prepare(other)
+    assert second['output'] is first['output'] and second['gate_up'] is first['gate_up']
+    assert second['x'].data_ptr() == other.data_ptr()
+    assert not {'w1', 'group', 'x'}.intersection(workspace.shared_forward_scratch[1])
+    workspace.lease_stream = object()
+    switched = prepare(hidden)
+    assert switched['output'] is not first['output']
+    resized = prepare(hidden, 512)
+    assert resized['bmm_scratch'].numel() == 512
+    assert resized['gate_up'] is not switched['gate_up']
+    shorter = prepare(hidden[:63], 512)
+    assert shorter['gate_up'].shape == (63, 256)
+    workspace._free_local_tensors()
+    assert workspace.shared_forward_scratch is None
+
+
 def test_mx_early_preparation_preserves_pending_invocation_buffers():
     """A shared plan must never reuse activations or event views of an older call."""
     resources = backend.Resources.__new__(backend.Resources)
@@ -272,7 +351,7 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
                                      intermediate_size=128, local_experts=6, forward_dispatch_dtype='bf16')
     first_event, second_event = torch.zeros(16), torch.ones(16)
     resources.workspace = SimpleNamespace(prepare_event_counters=Mock(side_effect=[first_event, second_event]))
-    plan = object()
+    plan = SimpleNamespace(spec=resources.spec)
     resources.plan_for_capacity = Mock(return_value=plan)
     rows = torch.empty((128, 64), dtype=torch.bfloat16)
     first = resources.prepare_forward(128, 128, rows)
@@ -308,7 +387,7 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
     plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1),
                                                             host=SimpleNamespace(combine_event=0)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
-    prepared = _prepare_forward_buffers(resources, 128, hidden)
+    prepared = _prepare_forward_buffers(workspace, spec, 128, hidden)
     events = torch.zeros(32)
     metadata = Mock(expert_capacity=128, plan_tokens=2)
     metadata.for_kernel.return_value = metadata

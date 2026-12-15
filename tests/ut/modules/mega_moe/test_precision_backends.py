@@ -27,7 +27,7 @@ def test_one_frontend_dispatches_without_owning_external_weights(precision):
         roots = (object(), object())
         route = object()
         with (patch.object(experts_module, 'prepare_expert_invocation', return_value=nullcontext(route)) as prepare,
-              patch.object(layer, '_validate_forward_inputs', return_value=flat),
+              patch.object(layer, '_validate_forward_inputs', return_value=(flat, roots)),
               patch.object(layer, '_get_execution_resources', return_value=resources),
               patch.object(torch.npu, 'is_current_stream_capturing', return_value=False),
               patch.object(backend, 'forward', return_value=object()) as forward):
@@ -68,6 +68,5 @@ def test_mx_passes_current_roots_and_prepared_route_to_autograd():
           patch.object(mx_backend, 'execute_mxfp8_experts') as run):
         result = mx_backend.forward(layer, hidden, flat, ids, probs, roots, resources, route)
         execution.assert_called_once_with(resources, nograd_no_clone=True, shared_tilings=None)
-        run.assert_called_once_with(hidden, *roots, route, probs, ((6, 64, 128), (6, 64, 64)),
-                                    execution.return_value)
+        run.assert_called_once_with(hidden, route, probs, roots, execution.return_value)
         assert result is run.return_value

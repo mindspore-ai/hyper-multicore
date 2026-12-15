@@ -91,7 +91,7 @@ class MXFP8ExpertWeightBinding:
 
 
 @dataclass(frozen=True)
-class MXFP8SharedForwardWeights:
+class MXFP8ForwardWeights:
     """Borrow the checked forward views and keep their root bindings for backward."""
 
     bindings: tuple[MXFP8ExpertWeightBinding, MXFP8ExpertWeightBinding]
