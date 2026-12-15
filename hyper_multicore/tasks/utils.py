@@ -59,7 +59,7 @@ def make_tensor_desc(
 
 # ── tsv counter helpers ───────────────────────────────────────────────────────
 
-def advance_tsv_vector(tsv, task_num: int, event_group_size: int) -> None:
+def advance_tsv_vector(tsv: TaskSplitValue, task_num: int, event_group_size: int) -> None:
     """Advance counters after a vector op with event grouping."""
     tsv.pre_task_num        += task_num
     tsv.pre_vector_task_num += task_num
@@ -67,7 +67,7 @@ def advance_tsv_vector(tsv, task_num: int, event_group_size: int) -> None:
     tsv.pre_event_num       += event_group_size
 
 
-def advance_tsv_cube(tsv, task_num: int, event_group_size: int) -> None:
+def advance_tsv_cube(tsv: TaskSplitValue, task_num: int, event_group_size: int) -> None:
     """Advance counters after a cube op with event grouping."""
     tsv.pre_task_num      += task_num
     tsv.pre_cube_task_num += task_num
@@ -75,13 +75,13 @@ def advance_tsv_cube(tsv, task_num: int, event_group_size: int) -> None:
     tsv.pre_event_num     += event_group_size
 
 
-def advance_tsv_cube_only(tsv, task_num: int) -> None:
+def advance_tsv_cube_only(tsv: TaskSplitValue, task_num: int) -> None:
     """Advance only task/cube counters (no event update). Used by bwd GMM1."""
     tsv.pre_task_num      += task_num
     tsv.pre_cube_task_num += task_num
 
 
-def advance_tsv_vector_only(tsv, task_num: int) -> None:
+def advance_tsv_vector_only(tsv: TaskSplitValue, task_num: int) -> None:
     """Advance only task/vector counters (no event update). Used by bwd combine."""
     tsv.pre_task_num        += task_num
     tsv.pre_vector_task_num += task_num
@@ -89,19 +89,26 @@ def advance_tsv_vector_only(tsv, task_num: int) -> None:
 
 # ── Post-fill utilities ───────────────────────────────────────────────────────
 
-def add_terminate(cfg: RuntimeConfigC, tsv, trigger_count: int) -> None:
+def add_terminate(
+    cfg: RuntimeConfigC, tsv: TaskSplitValue, trigger_count: int, *, join_all_producers: bool = False,
+) -> None:
     """
     Append a terminate task to cfg.
 
     trigger_count:
       forward:  combine_op.task_num // tsv.ep * tsv.ep
       backward: w2_grad_op.task_num + w1_grad_op.task_num + combine_op.task_num // tsv.ep * tsv.ep
+
+    join_all_producers selects the graph-wide counter when the last local
+    event belongs to a single expert.
     """
     cfg.all_event_num_triggers[tsv.all_event_num] = trigger_count
     task = TaskDescC()
     task.task_type       = TaskType.TASK_TERMINATE
-    task.dependent_event = tsv.pre_pre_event_num + 1
-    task.trigger_event   = tsv.pre_event_num + 1
+    # Some graphs end in Combine. Their last local producer events belong to
+    # an expert, whereas the graph-level counter joins every returned tile.
+    task.dependent_event = tsv.all_event_num if join_all_producers else tsv.pre_pre_event_num + 1
+    task.trigger_event = tsv.all_event_num + 1 if join_all_producers else tsv.pre_event_num + 1
     cfg.all_event_num_triggers[task.trigger_event] = 1
 
     cfg.all_tasks[tsv.pre_task_num]                 = task
@@ -109,7 +116,7 @@ def add_terminate(cfg: RuntimeConfigC, tsv, trigger_count: int) -> None:
     cfg.task_index_num[1] += 1
 
 
-def add_dynamic_data(cfg: RuntimeConfigC, tsv, dynamic_input_position: int) -> None:
+def add_dynamic_data(cfg: RuntimeConfigC, tsv: TaskSplitValue, dynamic_input_position: int) -> None:
     """
     Write the dynamic data record into cfg.
 
