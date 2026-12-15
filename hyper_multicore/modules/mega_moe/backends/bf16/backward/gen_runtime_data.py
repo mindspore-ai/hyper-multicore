@@ -122,24 +122,26 @@ def build_config_for_rank(graph: ComputeGraph, tsv: TaskSplitValue, rank_id: int
     tsv.rank_id = rank_id
 
     # Fill tasks in topological order (dispatch, act_grad, w2_grad, swiglu_grad, gate_grad, combine, w1_grad)
-    for op in graph.topological_sort():
+    operations = graph.topological_sort()
+    for op in operations:
         op.fill_config.fill(cfg, op, tsv)
 
     # task_num_all = sum of all op tasks + 1 (terminate)
-    task_num_all = sum(op.task_num for op in graph.topological_sort()) + 1
+    task_num_all = sum(op.task_num for op in operations) + 1
 
     dispatch_op    = graph.get_op("dispatch")
     activation_op = graph.get_op("activation")
     act_grad_op    = graph.get_op("act_grad")
-    w1_grad_op     = graph.get_op("w1_grad")
-    w2_grad_op     = graph.get_op("w2_grad")
     combine_op     = graph.get_op("combine")
-
-    add_terminate(cfg, tsv,
-                  w2_grad_op.task_num + w1_grad_op.task_num
-                  + combine_op.task_num // tsv.ep * tsv.ep)
+    weight_ops = [op for op in operations if op.name in ("w1_grad", "w2_grad")]
+    combine_tasks = combine_op.task_num // tsv.ep * tsv.ep
+    add_terminate(
+        cfg, tsv, sum(op.task_num for op in weight_ops) + combine_tasks,
+        join_all_producers=not weight_ops,
+    )
     revise_task_queue(cfg, tsv, dispatch_op.task_num, activation_op.task_num, combine_op.task_num)
-    revise_gmm_task_queue_bwd(cfg, tsv, act_grad_op.task_num, num_cube_cores=num_cube_cores)
+    if weight_ops:
+        revise_gmm_task_queue_bwd(cfg, tsv, act_grad_op.task_num, num_cube_cores=num_cube_cores)
     add_dynamic_data(cfg, tsv, dynamic_input_position=19)
 
     cfg.task_num = task_num_all

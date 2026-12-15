@@ -58,6 +58,12 @@ def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_frozen_expert_input_gradients(monkeypatch, tmp_path):
+    """Compare full and input-only BF16 backward on two A3 devices."""
+    _run(monkeypatch, tmp_path, "test_frozen_expert_input_gradients", timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_wide_placement_and_hard_receive_limit(monkeypatch, tmp_path):
     """Exercise both transports with the same explicit limits and a wide fused placement."""
     _run(monkeypatch, tmp_path, "test_wide_placement_and_hard_receive_limit", timeout=360)
