@@ -31,18 +31,21 @@ def forward(
     topk_ids: torch.Tensor, topk_weights: torch.Tensor,
     weights: tuple[torch.Tensor, torch.Tensor], resources: "BF16Resources",
     route: PreparedTopKRoute,
+    *, managed: bool = False,
 ) -> torch.Tensor:
     """Launch BF16 experts over the route prepared by the frontend."""
     del module
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
-    plan_options = {} if binding is None else _replica_plan_options(binding, resources.spec.num_experts)
+    plan_options = {} if managed or binding is None else _replica_plan_options(binding, resources.spec.num_experts)
     if route.forward_preparation is None:
         plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     else:
         plan = route.forward_preparation[0]
     options = {} if binding is None else {"weight_binding": binding}
+    if managed:
+        options["managed"] = True
     record = route.checkpoint_record
     if not torch.is_grad_enabled():
         save = None
@@ -51,6 +54,8 @@ def forward(
         output = _execute_mega_moe_without_autograd(
             topk_weights, *weights, route, plan, resources.workspace,
             workspace_claimed=pull, save_activation=save, **options)
+        if managed:
+            binding.finish_forward(False)
     elif record is not None and record.allow_activation:
         resources.placement.statistics["skipped_recomputes"] += 1
         return _CheckpointedMegaMoeFunction.apply(
@@ -63,9 +68,11 @@ def forward(
             hidden_flat, topk_ids, *weights, route, plan, resources.workspace,
             topk_weights=topk_weights if integrated_unpermute else None,
             workspace_claimed=pull, **options)
+        if managed:
+            binding.finish_forward(output.requires_grad)
         if not integrated_unpermute:
             output = restore_topk_output(output, route.unpermute_mapping, topk_weights)
-    if binding is not None:
+    if binding is not None and not managed:
         resources.placement.record_submission(binding.mode)
     return output.reshape_as(hidden_states)
 
