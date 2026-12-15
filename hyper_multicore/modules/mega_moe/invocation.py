@@ -72,6 +72,7 @@ def prepare_expert_invocation(
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
     tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
+    select_placement: Callable | None = None,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
@@ -121,7 +122,9 @@ def prepare_expert_invocation(
 
         options = {"autograd_mask": mask}
         if planner is not None:
-            options["select_placement"] = partial(placement.select, planner=planner)
+            select_placement = partial(placement.select, planner=planner)
+        if select_placement is not None:
+            options["select_placement"] = select_placement
             options["placement_wire_cache"] = placement.wire_cache
         if resources.spec.auto_tokens:
             _add_auto_workspace_options(options, resources, prepare_workspace, prepare_execution, prepare_local)
@@ -177,7 +180,7 @@ def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace,
             if resources.spec.dispatch_mode == "pull":
                 prepare_workspace(route.metadata.plan_tokens, route.maximum_received_slots)
             binding = route.weight_binding
-            virtual_ids = binding.placement.virtual_ids if binding is not None else ids
+            virtual_ids = binding.route.virtual_ids if binding is not None else ids
             rows, mapping = _materialize_route_permutation(hidden, virtual_ids, resources.spec, resources.workspace)
         route = replace(route, routed_tokens=rows, unpermute_mapping=mapping)
     return route

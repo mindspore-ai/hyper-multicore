@@ -1610,7 +1610,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
         )
     if selected is not None:
         try:
-            prepare_workspace(summary.plan_tokens, selected.placement.receive_capacity, placed=True)
+            prepare_workspace(summary.plan_tokens, selected.route.receive_capacity, placed=True)
         except _HeapCapacityError:
             if selected.mandatory:
                 raise
@@ -1624,7 +1624,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
             permuted, counts, summary, host_rows, metadata, None, gathered, spec,
             workspace, hidden.device, hidden.shape[0])
     binding = selected
-    placement = binding.placement
+    placement = binding.route
     table = placement.counts_by_source
     virtual_spec = replace(spec, num_experts=table.shape[1])
     virtual_counts = table[virtual_spec.rank_id].contiguous()

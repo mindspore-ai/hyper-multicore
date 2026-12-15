@@ -74,31 +74,64 @@ constexpr uint64_t kReplicaLaunch = 0x4d4f4f4e45505752ULL;
 constexpr uint32_t kReplicaLaunchVersion = 1;
 static_assert(sizeof(ReplicaLaunch) == 80);
 
-__aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+struct FrozenExpertBank {
+  uint64_t magic, home, weight[2];
+};
+constexpr uint64_t kFrozenExpertBank = 0x48594d4f4542414eULL;
+static_assert(sizeof(FrozenExpertBank) == 32);
+
+__aicore__ inline uint64_t GetWeightExtensionOffset(GM_ADDR runtime) {
   using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
   using MulticoreRuntime::RuntimeHeader;
   using MulticoreRuntime::WorkerQueue;
   using MulticoreRuntime::getAtomicAddValuesOffset;
-  using MulticoreRuntime::getExtraValueFromTiling;
   using MulticoreRuntime::usesExplicitWorkerQueues;
   const auto header = reinterpret_cast<const __gm__ RuntimeHeader *>(runtime);
   uint64_t offset = getAtomicAddValuesOffset(runtime) + ATOMIC_ADD_VALUE_LEN * sizeof(int32_t);
   if (usesExplicitWorkerQueues(runtime)) {
     offset += (header->num_workers / 2 + header->num_workers) * sizeof(WorkerQueue);
   }
-  offset = (offset + 7) & ~7ULL;
+  return (offset + 7) & ~7ULL;
+}
+
+__aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  const auto header = reinterpret_cast<const __gm__ MulticoreRuntime::RuntimeHeader *>(runtime);
+  const uint64_t offset = GetWeightExtensionOffset(runtime);
   constexpr uint32_t kRuntimeBytesTilingIndex = 6;
-  const uint64_t bytes = getExtraValueFromTiling(tiling, kRuntimeBytesTilingIndex);
+  const uint64_t bytes = MulticoreRuntime::getExtraValueFromTiling(tiling, kRuntimeBytesTilingIndex);
   if (header->extension_offset == 0 && header->extension_version == 0 && bytes <= offset) return nullptr;
-  if (header->extension_version != kReplicaLaunchVersion || header->extension_offset != offset ||
-      bytes < offset + sizeof(ReplicaLaunch)) AscendC::Trap();
+  if (header->extension_version != kReplicaLaunchVersion || header->extension_offset != offset) AscendC::Trap();
+  if (bytes == offset + sizeof(FrozenExpertBank)) {
+    const auto bank = reinterpret_cast<const __gm__ FrozenExpertBank *>(runtime + offset);
+    if (bank->magic != kFrozenExpertBank || bank->home == 0) AscendC::Trap();
+    return nullptr;
+  }
+  if (bytes != offset + sizeof(ReplicaLaunch) &&
+      bytes != offset + sizeof(ReplicaLaunch) + sizeof(FrozenExpertBank)) AscendC::Trap();
   const auto record = reinterpret_cast<const __gm__ ReplicaLaunch *>(runtime + offset);
   if (record->magic != kReplicaLaunch) AscendC::Trap();
   return record;
 #else
   return nullptr;
 #endif
+}
+
+__aicore__ inline const __gm__ FrozenExpertBank *GetFrozenExpertBank(
+    GM_ADDR runtime, GM_ADDR tiling, const __gm__ ReplicaLaunch *replica) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  const auto offset = GetWeightExtensionOffset(runtime) + (replica == nullptr ? 0 : sizeof(ReplicaLaunch));
+  if (MulticoreRuntime::getExtraValueFromTiling(tiling, 6) == offset + sizeof(FrozenExpertBank)) {
+    const auto bank = reinterpret_cast<const __gm__ FrozenExpertBank *>(runtime + offset);
+    if (bank->magic != kFrozenExpertBank || bank->home == 0) AscendC::Trap();
+    return bank;
+  }
+#endif
+  return nullptr;
+}
+
+__aicore__ inline uint32_t TrainableBankExpert(uint32_t expert, const __gm__ FrozenExpertBank *bank) {
+  return bank != nullptr && expert >= 2 * bank->home ? expert - bank->home : expert;
 }
 
 __aicore__ inline GM_ADDR ReplicaWeight(GM_ADDR ordinary, uint64_t matrix_bytes, uint32_t expert,
@@ -118,6 +151,18 @@ __aicore__ inline GM_ADDR ReplicaWeight(GM_ADDR ordinary, uint64_t matrix_bytes,
   RecordReplicaStage(trace, ReplicaTraceStage::WEIGHT_WAIT, projection, start, ReplicaTraceCycle(trace),
                      slot, profile_owner);
   return reinterpret_cast<GM_ADDR>(launch->guest[projection] + slot * matrix_bytes);
+}
+
+__aicore__ inline GM_ADDR BankWeight(GM_ADDR ordinary, uint64_t matrix_bytes, uint32_t expert,
+                                    uint32_t projection, const __gm__ ReplicaLaunch *replica,
+                                    const __gm__ FrozenExpertBank *bank, bool single_group,
+                                    MulticoreRuntime::CycleTraceRecorder *trace, uint32_t profile_owner) {
+  if (bank != nullptr && expert >= bank->home && expert < 2 * bank->home) {
+    if (!single_group) AscendC::Trap();
+    return reinterpret_cast<GM_ADDR>(bank->weight[projection] + (expert - bank->home) * matrix_bytes);
+  }
+  return ReplicaWeight(ordinary, matrix_bytes, TrainableBankExpert(expert, bank), projection,
+                       replica, single_group, trace, profile_owner);
 }
 
 }  // namespace MulticoreMoE

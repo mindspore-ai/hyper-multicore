@@ -187,6 +187,29 @@ scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元
 将当前物理字段更新到同一个原始 root 上；执行器保留 root，并在反向重新读取字段，
 以使用当前权重。
 
+### 双组专家联合执行
+
+A3 BF16 训练中，两组同形状专家可共用一次 EP 路由和一个执行计划。两组都有各自的有序 Top-K、
+可微概率和 EOI 权重。第一组可以求权重梯度，第二组权重须冻结，仍可计算输入和概率梯度。
+下面的实验接口使用已创建的普通 BF16 执行器 `executor`。每层创建一次联合执行器，每次调用传入当前权重。
+
+```python
+from hyper_multicore.experimental import JointMegaMoeExperts
+
+joint = JointMegaMoeExperts(executor)
+left, right = joint(
+    trainable=(x1, ids1, probs1, (gate_up1, down1)),
+    frozen=(x2, ids2, probs2, (gate_up2, down2)),
+)
+```
+
+两组可有不同的 token 数。各自的 ID 从零开始，范围与原执行器一致，返回值保持各自输入形状。
+联合执行使用 MTE Push，继承原执行器的 EP 组、激活、概率位置与部分梯度精度。
+原执行器可以不配置放置策略，或使用内置 `HotReplicaPlanner`，后者仅作用于第一组。两组权重保持独立存储。
+调用方保持原执行器和权重有效，训练结束先关闭 `joint`，再关闭原执行器。需要同版本的 A3 native 制品。
+该入口面向 eager，暂不支持 Tensor Dump、FX 和融合共享专家。
+非重入重算可使用 [ReplayCheckpoint](hot_replica.md)，参数逻辑版本需覆盖两组权重。
+
 ### MXFP8 共享专家
 
 设定 `shared_intermediate_size` 后，每次调用传入 `shared_expert_weights`。

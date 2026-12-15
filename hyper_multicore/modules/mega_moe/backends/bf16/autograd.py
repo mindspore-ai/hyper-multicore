@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import struct
 
 from dataclasses import dataclass, replace
 from typing import Any
@@ -30,7 +31,7 @@ from hyper_multicore.torch import ops as multicore_ops
 
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .plan import MegaMoePlan, record_plan_stream
-from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
+from ...route import PreparedTopKRoute, RouteMetadata, _upload_route_tensor, restore_topk_output
 from ...workspace import MegaMoeWorkspace
 
 
@@ -304,7 +305,9 @@ def _prepare_backward_execution(
                 else _workspace_tensor(workspace.expert_buffer, "expert_buffer"))
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
-    groups = saved.group_list if owner_weights is None else saved.group_list[:weights[0].shape[0]]
+    groups = saved.group_list
+    if groups.numel() > weights[0].shape[0]:
+        groups = groups[:weights[0].shape[0]]
     weight_gradients = getattr(plan, "weight_gradients", True)
     return _BackwardExecution(
         dispatch=dispatch,
@@ -357,6 +360,7 @@ def _save_forward_state(
     metadata: RouteMetadata,
     permutation_inputs: tuple[Any, ...],
     topk_weights: torch.Tensor | None,
+    *, frozen_weights: tuple[torch.Tensor, ...] = (),
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
     spec = plan.spec
@@ -390,6 +394,7 @@ def _save_forward_state(
         *owner_weights,
         *_backward_route_tensors(metadata),
         *permutation_inputs,
+        *frozen_weights,
     )
     workspace.track_graph(ctx)
     if ctx.weight_binding is not None:
@@ -446,6 +451,28 @@ def _replica_trace_tags(plan, binding):
     }
 
 
+def _with_frozen_bank(ordinary, override, weights, stream):
+    """Append the frozen projection addresses after the optional replica record."""
+    runtime = ordinary if override is None else override
+    if not weights:
+        return override
+    w13, w2 = weights
+    for weight in weights:
+        weight.record_stream(stream)
+    padding = -runtime.numel() % 8
+    host = bytearray(b"\0" * padding + struct.pack(
+        "<4Q", 0x48594D4F4542414E, w13.shape[0], w13.data_ptr(), w2.data_ptr()))
+    tail = _upload_route_tensor(torch.frombuffer(host, dtype=torch.uint8), w13.device)
+    runtime = runtime.view(torch.uint8)
+    if override is not None:
+        return torch.cat((runtime, tail))
+    offset = runtime.numel() + padding
+    marker = bytearray(struct.pack("<II", offset, 1))
+    encoded = _upload_route_tensor(torch.frombuffer(marker, dtype=torch.uint8), w13.device)
+    header = RuntimeConfigC.extension_offset.offset
+    return torch.cat((runtime[:header], encoded, runtime[header + 8:], tail))
+
+
 def _launch_forward_kernel(
     plan: MegaMoePlan,
     metadata: RouteMetadata,
@@ -453,7 +480,7 @@ def _launch_forward_kernel(
     weight1: Any,
     weight2: Any,
     execution: _ForwardExecution,
-    *, stream: Any = None, weight_binding: Any = None,
+    *, stream: Any = None, weight_binding: Any = None, frozen_weights: tuple[torch.Tensor, ...] = (),
 ) -> None:
     """Launch the internal forward ABI with prepared buffers and metadata."""
     spec = plan.spec
@@ -476,6 +503,8 @@ def _launch_forward_kernel(
         metadata.combine_size,
     )
     runtime_override = weight_binding.runtime(plan.fwd_runtime_config_tensor) if weight_binding is not None else None
+    if frozen_weights:
+        runtime_override = _with_frozen_bank(plan.fwd_runtime_config_tensor, runtime_override, frozen_weights, stream)
     if not plan.fwd_diagnostics.requires_diagnostic_launch:
         runtime = plan.fwd_runtime_config_tensor if runtime_override is None else runtime_override
         record_plan_stream(plan, runtime, stream=stream)
@@ -661,6 +690,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         workspace_claimed: bool,
         weight_binding: Any = None,
         prepared_execution: _ForwardExecution | None = None,
+        frozen_weights: tuple[torch.Tensor, ...] = (),
     ) -> Any:
         """Launch the BF16 forward op and save owned backward inputs.
 
@@ -701,6 +731,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
+        ctx.has_frozen_bank = bool(frozen_weights)
         owner_weights = weight1, weight2
         acquired = False
         launched = False
@@ -723,10 +754,11 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 weight1,
                 weight2,
                 execution, stream=workspace.lease_stream,
-                weight_binding=weight_binding)
+                weight_binding=weight_binding, frozen_weights=frozen_weights)
             launched = True
             return _save_forward_state(
                 ctx, plan, workspace, execution, owner_weights, metadata, permutation_inputs, topk_weights,
+                frozen_weights=frozen_weights,
             )
         finally:
             if acquired:
@@ -762,10 +794,24 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         return gradients + (None,) * (len(ctx.needs_input_grad) - len(gradients))
 
 
+def _backward_runtime(plan, binding, frozen_weights, execution, stream):
+    """Bind only the active weight banks to this backward invocation."""
+    runtime = plan.bwd_runtime_config_tensor
+    override = None
+    if binding is not None and binding.fused:
+        grads = execution.intermediates
+        gradients = (grads.grad_weight1, grads.grad_weight2) if grads.grad_weight1 is not None else None
+        override = binding.runtime(runtime, gradients)
+    return _with_frozen_bank(runtime, override, frozen_weights, stream)
+
+
 def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
     """Run the native gradient launch for eager and explicit graph state."""
     plan = ctx.plan
     workspace = ctx.workspace
+    frozen_weights = ()
+    if getattr(ctx, "has_frozen_bank", False) is True:
+        frozen_weights, permutation_inputs = permutation_inputs[-2:], permutation_inputs[:-2]
     workspace.claim()
     binding = ctx.weight_binding
     owner_weights = saved.weight1, saved.weight2
@@ -788,17 +834,14 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         )
         grad_weight1 = execution.intermediates.grad_weight1
         grad_weight2 = execution.intermediates.grad_weight2
+        override = _backward_runtime(plan, binding, frozen_weights, execution, workspace.lease_stream)
         _launch_backward_kernel(
             plan,
             saved,
             source,
             execution, stream=workspace.lease_stream,
             weight_binding=binding,
-            runtime_override=(
-                binding.runtime(plan.bwd_runtime_config_tensor,
-                                (grad_weight1, grad_weight2) if plan.weight_gradients else None)
-                if acquired and binding.fused else None
-            ),
+            runtime_override=override,
         )
         if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
             grad_topk_weights = (
@@ -808,7 +851,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
                     saved_probabilities.shape, dtype=ctx.topk_dtype))
         # Release ordinary scratch before allocating the owned token gradient;
         # SHMEM remains leased until the current-stream work is recorded.
-        if binding is not None and plan.weight_gradients:
+        if binding is not None and grad_weight1 is not None:
             binding.record_gradient_return()
         grad_x = execution.grad_x
         del execution
@@ -902,6 +945,7 @@ def execute_mega_moe_with_permutation(
     topk_weights: torch.Tensor | None = None,
     workspace_claimed: bool = False,
     weight_binding: Any = None,
+    frozen_weights: tuple[torch.Tensor, ...] = (),
 ) -> torch.Tensor:
     """Include input permutation backward within the workspace lease.
 
@@ -933,6 +977,7 @@ def execute_mega_moe_with_permutation(
         workspace_claimed,
         weight_binding,
         None if route.forward_preparation is None else route.forward_preparation[1],
+        frozen_weights,
     )
 
 

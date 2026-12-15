@@ -20,6 +20,8 @@ Importing tuning options does not load the MegaMoe executor or initialize an
 NPU runtime.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
 
@@ -28,8 +30,22 @@ from ._mega_moe import (
     PhaseScheduleOptions, VectorScheduleOptions,
 )
 
+if TYPE_CHECKING:
+    from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
+
 __all__ = [
+    "JointMegaMoeExperts",
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner",
 ]
+
+
+def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
+    """Import tensor APIs only when explicitly requested."""
+    # pylint: disable=import-outside-toplevel
+    if name == "JointMegaMoeExperts":
+        from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
+        globals()[name] = JointMegaMoeExperts
+        return JointMegaMoeExperts
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
