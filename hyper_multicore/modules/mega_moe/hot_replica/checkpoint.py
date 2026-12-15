@@ -31,7 +31,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore.modules.mega_moe.route import (
-    _INVALID_COUNTS_MASK, _INVALID_ROUTE_INPUT_MASK, _INVALID_TOPK_MASK,
+    _EXPERT_WEIGHT_GRAD_MASK, _INVALID_COUNTS_MASK, _INVALID_ROUTE_INPUT_MASK, _INVALID_TOPK_MASK,
     _reject_invalid_route_inputs, _validate_supplied_counts, _validate_topk_inputs,
 )
 
@@ -218,6 +218,7 @@ def _can_replay(
         and record.ids.shape == ids.shape and record.ids.dtype == ids.dtype and record.ids.device == ids.device
         and (counts is None) == (record.supplied_counts is None)
         and record.stream == torch.npu.current_stream(ids.device)
+        and not ((record.autograd_mask ^ mask) & _EXPERT_WEIGHT_GRAD_MASK)
         and (not scope.non_reentrant or record.autograd_mask == mask)
     )
 

@@ -88,6 +88,7 @@ class MegaMoePlan:
     swiglu_grad_tiling: Any
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
+    weight_gradients: bool = True
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
 
     @property
@@ -180,7 +181,7 @@ def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int
 
 def _build_runtime_artifacts(
     spec: MegaMoeSpec, weight_grad_dtype: torch.dtype | None = None, *,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, weight_gradients: bool = True,
 ) -> tuple[Any, Any, Any, Any]:
     """Build forward/backward graphs and their serialized RuntimeConfig objects."""
     explicit_queues = _uses_explicit_queues(spec)
@@ -223,8 +224,9 @@ def _build_runtime_artifacts(
         activation_parameters=spec.activation_parameters,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
+        weight_gradients=weight_gradients,
     )
-    if weight_grad_dtype == torch.float32:
+    if weight_gradients and weight_grad_dtype == torch.float32:
         for name in ("w1_grad", "w2_grad"):
             backward_graph.get_op(name).outputs[0].dtype_size = 4
     if compact:
@@ -321,9 +323,26 @@ def _prepare_diagnostics(
     )
 
 
+def _gradient_tilings(spec, backward_graph, device, gmm_options, weight_gradients):
+    """Bind all three ABI slots even when the plan omits weight-gradient tasks."""
+    act_grad_tiling = _tensor_from_bytes(
+        get_act_grad_tiling_bytes(backward_graph.get_op("act_grad").split_value, **gmm_options), device)
+    # The existing native ABI requires tiling tensors for both dW slots.
+    # The input-gradient graph has no task that dereferences those slots.
+    w1_grad_tiling = w2_grad_tiling = act_grad_tiling
+    if weight_gradients:
+        w1_grad_tiling = _tensor_from_bytes(
+            get_w1_grad_tiling_bytes(backward_graph.get_op("w1_grad").split_value,
+                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options), device)
+        w2_grad_tiling = _tensor_from_bytes(
+            get_w2_grad_tiling_bytes(backward_graph.get_op("w2_grad").split_value,
+                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options), device)
+    return act_grad_tiling, w1_grad_tiling, w2_grad_tiling
+
+
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, weight_gradients: bool = True,
 ) -> MegaMoePlan:
     """Build trimmed dense forward/backward runtime images without fusion slots.
 
@@ -341,10 +360,11 @@ def build_mega_moe_plan(
         raise ValueError("Partial expert gradients support only the native dtype or FP32")
     if replica_pipeline and (spec.architecture != 2201 or spec.batch_experts):
         raise ValueError("BF16 replica pipeline requires per-expert GMMs")
-    if reserve_merge_workers and not replica_pipeline:
-        raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
+    if reserve_merge_workers and not (replica_pipeline and weight_gradients):
+        raise ValueError("ascend910_93 replica merge workers require a split-weight plan with weight gradients")
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
-        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
+        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers,
+        weight_gradients=weight_gradients)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(
         spec, forward_graph, forward_config, backward_graph, backward_config, device, replica_pipeline=replica_pipeline,
     )
@@ -356,11 +376,14 @@ def build_mega_moe_plan(
                        else spec.local_experts),
         "num_cube_cores": spec.num_cube_cores,
     }
+    act_grad_tiling, w1_grad_tiling, w2_grad_tiling = _gradient_tilings(
+        spec, backward_graph, device, gmm_options, weight_gradients)
     return MegaMoePlan(
         spec=spec,
         event_counter_bytes=forward_config.event_capacity * 4,
         weight_grad_dtype=weight_grad_dtype,
-        reuse_backward_dispatch=can_reuse_backward_dispatch(
+        weight_gradients=weight_gradients,
+        reuse_backward_dispatch=weight_gradients and can_reuse_backward_dispatch(
             backward_config, spec.local_experts, spec.num_cube_cores,
         ),
         forward_graph=forward_graph,
@@ -383,24 +406,13 @@ def build_mega_moe_plan(
         ),
         backward_graph=backward_graph,
         bwd_diagnostics=bwd_diagnostics,
-        act_grad_tiling=_tensor_from_bytes(
-            get_act_grad_tiling_bytes(backward_graph.get_op("act_grad").split_value, **gmm_options),
-            device,
-        ),
+        act_grad_tiling=act_grad_tiling,
         gate_grad_tiling=_tensor_from_bytes(
             get_gate_grad_tiling_bytes(backward_graph.get_op("gate_grad").split_value, **gmm_options),
             device,
         ),
-        w1_grad_tiling=_tensor_from_bytes(
-            get_w1_grad_tiling_bytes(backward_graph.get_op("w1_grad").split_value,
-                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options),
-            device,
-        ),
-        w2_grad_tiling=_tensor_from_bytes(
-            get_w2_grad_tiling_bytes(backward_graph.get_op("w2_grad").split_value,
-                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options),
-            device,
-        ),
+        w1_grad_tiling=w1_grad_tiling,
+        w2_grad_tiling=w2_grad_tiling,
         swiglu_grad_tiling=_tensor_from_bytes(
             prepare_activation_tiling(
                 spec.activation_parameters, intermediate_size=spec.intermediate_size,

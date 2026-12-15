@@ -197,9 +197,10 @@ def _allocate_backward_intermediates(
     *, weight_grad_dtype: torch.dtype | None = None,
     group_list: torch.Tensor | None = None,
     all_experts_active: bool = False,
+    weight_gradients: bool = True,
 ) -> _BackwardIntermediates:
     """Allocate overwritten activations and zero-safe expert gradients."""
-    if grad_output.device.type == "npu":
+    if weight_gradients and grad_output.device.type == "npu":
         buffers = multicore_ops.bf16_backward_buffers(
             grad_output, weight1, weight2, capacity, spec.intermediate_size,
             reusable_dispatch is None, group_list is None, weight_grad_dtype)
@@ -208,7 +209,9 @@ def _allocate_backward_intermediates(
             multicore_ops.zero_empty_expert_gradients(grad_weight1, grad_weight2, group_list)
         gate_dx = buffers[4] if reusable_dispatch is None else reusable_dispatch
         return _BackwardIntermediates(grad_weight1, grad_weight2, act_grad, swiglu_grad, gate_dx)
-    if group_list is None:
+    if not weight_gradients:
+        grad_weight1 = grad_weight2 = None
+    elif group_list is None:
         # Without count metadata, cold rows cannot be identified; initialize every expert.
         grad_weight1 = torch.zeros_like(weight1, dtype=weight_grad_dtype)
         grad_weight2 = torch.zeros_like(weight2, dtype=weight_grad_dtype)
@@ -302,6 +305,7 @@ def _prepare_backward_execution(
     grad_x = _workspace_tensor(workspace.routed_buffer, "routed_buffer")
     weights = (saved.weight1, saved.weight2) if owner_weights is None else owner_weights
     groups = saved.group_list if owner_weights is None else saved.group_list[:weights[0].shape[0]]
+    weight_gradients = getattr(plan, "weight_gradients", True)
     return _BackwardExecution(
         dispatch=dispatch,
         grad_x=grad_x,
@@ -320,7 +324,8 @@ def _prepare_backward_execution(
             weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
                                else weights[0].dtype),
             group_list=groups,
-            all_experts_active=bool(saved.all_experts_active.item()),
+            all_experts_active=weight_gradients and bool(saved.all_experts_active.item()),
+            weight_gradients=weight_gradients,
         ),
     )
 
@@ -527,6 +532,12 @@ def _launch_backward_kernel(
     """Launch the internal backward ABI with prepared buffers and metadata."""
     spec = plan.spec
     gradients = execution.intermediates
+    grad_weight2, grad_weight1 = gradients.grad_weight2, gradients.grad_weight1
+    if not getattr(plan, "weight_gradients", True):
+        # Required ports of the existing operator stay bound. No task in the
+        # frozen-weight graph reads or writes either of these tensors.
+        grad_weight2 = grad_output.new_empty((1, 1, 1))
+        grad_weight1 = grad_output.new_empty((1, 1, 1))
     kernel_parameters = (
         execution.dispatch,
         saved.dispatch_target_off,
@@ -534,7 +545,7 @@ def _launch_backward_kernel(
         saved.dispatch_src_off,
         saved.dispatch_size,
         saved.activation,
-        gradients.grad_weight2,
+        grad_weight2,
         saved.weight2,
         gradients.act_grad,
         saved.up_proj,
@@ -546,7 +557,7 @@ def _launch_backward_kernel(
         saved.combine_src_off,
         saved.combine_size,
         saved.dispatch,
-        gradients.grad_weight1,
+        grad_weight1,
         saved.group_list,
     )
     skip_dump = weight_binding is not None and is_tensor_dump_active()
@@ -784,7 +795,8 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             execution, stream=workspace.lease_stream,
             weight_binding=binding,
             runtime_override=(
-                binding.runtime(plan.bwd_runtime_config_tensor, (grad_weight1, grad_weight2))
+                binding.runtime(plan.bwd_runtime_config_tensor,
+                                (grad_weight1, grad_weight2) if plan.weight_gradients else None)
                 if acquired and binding.fused else None
             ),
         )
@@ -796,7 +808,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
                     saved_probabilities.shape, dtype=ctx.topk_dtype))
         # Release ordinary scratch before allocating the owned token gradient;
         # SHMEM remains leased until the current-stream work is recorded.
-        if binding is not None:
+        if binding is not None and plan.weight_gradients:
             binding.record_gradient_return()
         grad_x = execution.grad_x
         del execution
