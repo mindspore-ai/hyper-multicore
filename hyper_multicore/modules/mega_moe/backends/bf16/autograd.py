@@ -387,7 +387,7 @@ def _save_forward_state(
         *permutation_inputs,
     )
     workspace.track_graph(ctx)
-    if ctx.weight_binding is not None:
+    if ctx.weight_binding is not None and not ctx.managed:
         ctx.weight_binding.track_graph(ctx)
     return output
 
@@ -650,6 +650,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         workspace_claimed: bool,
         weight_binding: Any = None,
         prepared_execution: _ForwardExecution | None = None,
+        managed: bool = False,
     ) -> Any:
         """Launch the BF16 forward op and save owned backward inputs.
 
@@ -690,6 +691,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
+        ctx.managed = managed
         owner_weights = weight1, weight2
         acquired = False
         launched = False
@@ -712,14 +714,15 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 weight1,
                 weight2,
                 execution, stream=workspace.lease_stream,
-                weight_binding=weight_binding)
+                weight_binding=None if managed else weight_binding)
             launched = True
             return _save_forward_state(
-                ctx, plan, workspace, execution, owner_weights, metadata, permutation_inputs, topk_weights,
+                ctx, plan, workspace, execution, (None, None) if managed else owner_weights,
+                metadata, permutation_inputs, topk_weights,
             )
         finally:
             if acquired:
-                if not launched and weight_binding.fused:
+                if not launched and not managed and weight_binding.fused:
                     weight_binding.pool.pipeline.invalidate()
                 weight_binding.release()
             if not workspace_claimed:
@@ -738,36 +741,48 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             Gradients aligned with the differentiable forward inputs.
         """
         workspace = ctx.workspace
-        # Non-reentrant checkpoint hooks allow each saved tensor to be unpacked only once.
-        saved_tensors = ctx.saved_tensors
-        ctx.maybe_clear_saved_tensors()
-        saved, permutation_inputs = _saved_backward_state(saved_tensors)
-        del saved_tensors
-        dx, dw1, dw2, dp = _backward_with_state(ctx, grad_output, saved, permutation_inputs)
-        _release_completed_graph(ctx, workspace)
-        if ctx.weight_binding is not None:
-            ctx.weight_binding.release_graph(ctx)
-        gradients = (dx, dw1, dw2, None, None, None, None, dp, None)
-        return gradients + (None,) * (len(ctx.needs_input_grad) - len(gradients))
+        managed = getattr(ctx, "managed", False) is True
+        binding = ctx.weight_binding
+        try:
+            if managed:
+                binding.begin_backward()
+            # Non-reentrant checkpoint hooks allow each saved tensor to be unpacked only once.
+            saved_tensors = ctx.saved_tensors
+            ctx.maybe_clear_saved_tensors()
+            saved, permutation_inputs = _saved_backward_state(saved_tensors)
+            del saved_tensors
+            dx, dw1, dw2, dp = _backward_with_state(ctx, grad_output, saved, permutation_inputs, managed=managed)
+            _release_completed_graph(ctx, workspace)
+            if managed:
+                binding.finish_backward()
+            elif binding is not None:
+                binding.release_graph(ctx)
+            gradients = (dx, dw1, dw2, None, None, None, None, dp, None)
+            return gradients + (None,) * (len(ctx.needs_input_grad) - len(gradients))
+        except BaseException:
+            if managed:
+                binding.fail()
+            raise
 
 
-def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
+def _backward_with_state(ctx, grad_output, saved, permutation_inputs, *, managed=False):
     """Run the native gradient launch for eager and explicit graph state."""
     plan = ctx.plan
     workspace = ctx.workspace
     workspace.claim()
     binding = ctx.weight_binding
+    replica = None if managed else binding
     owner_weights = saved.weight1, saved.weight2
     acquired = False
     try:
         if binding is not None:
-            operands = binding.acquire(owner_weights, backward=True)
+            operands = binding.acquire(owner_weights) if managed else binding.acquire(owner_weights, backward=True)
             acquired = True
             saved = replace(saved, weight1=operands[0], weight2=operands[1])
         source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
         saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
         permutation_inputs = permutation_inputs[:1]
-        fused_owner_weights = owner_weights if acquired and binding.fused else None
+        fused_owner_weights = owner_weights if replica is not None and replica.fused else None
         execution = _prepare_backward_execution(
             workspace,
             plan,
@@ -782,10 +797,10 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             saved,
             source,
             execution, stream=workspace.lease_stream,
-            weight_binding=binding,
+            weight_binding=replica,
             runtime_override=(
-                binding.runtime(plan.bwd_runtime_config_tensor, (grad_weight1, grad_weight2))
-                if acquired and binding.fused else None
+                replica.runtime(plan.bwd_runtime_config_tensor, (grad_weight1, grad_weight2))
+                if fused_owner_weights is not None else None
             ),
         )
         if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
@@ -796,8 +811,10 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
                     saved_probabilities.shape, dtype=ctx.topk_dtype))
         # Release ordinary scratch before allocating the owned token gradient;
         # SHMEM remains leased until the current-stream work is recorded.
-        if binding is not None:
-            binding.record_gradient_return()
+        if managed:
+            grad_weight1, grad_weight2 = binding.gradients((grad_weight1, grad_weight2), owner_weights)
+        elif replica is not None:
+            replica.record_gradient_return()
         grad_x = execution.grad_x
         del execution
         grad_input = _restore_input_gradient(ctx, grad_x, permutation_inputs)
@@ -890,6 +907,7 @@ def execute_mega_moe_with_permutation(
     topk_weights: torch.Tensor | None = None,
     workspace_claimed: bool = False,
     weight_binding: Any = None,
+    managed: bool = False,
 ) -> torch.Tensor:
     """Include input permutation backward within the workspace lease.
 
@@ -911,8 +929,8 @@ def execute_mega_moe_with_permutation(
     """
     return _MegaMoeFunction.apply(
         hidden_states,
-        _native_weight_operand(weight1, plan),
-        _native_weight_operand(weight2, plan),
+        weight1 if managed else _native_weight_operand(weight1, plan),
+        weight2 if managed else _native_weight_operand(weight2, plan),
         route.metadata,
         plan,
         workspace,
@@ -921,6 +939,7 @@ def execute_mega_moe_with_permutation(
         workspace_claimed,
         weight_binding,
         None if route.forward_preparation is None else route.forward_preparation[1],
+        managed,
     )
 
 
@@ -966,7 +985,7 @@ def _execute_mega_moe_without_autograd(
     route: PreparedTopKRoute,
     plan: MegaMoePlan,
     workspace: MegaMoeWorkspace,
-    *, workspace_claimed: bool = False, weight_binding: Any = None, save_activation=None,
+    *, workspace_claimed: bool = False, weight_binding: Any = None, save_activation=None, managed: bool = False,
 ) -> torch.Tensor:
     """Restore owned token outputs before releasing inference-only scratch.
 
@@ -994,16 +1013,16 @@ def _execute_mega_moe_without_autograd(
         _launch_forward_kernel(
             plan, route.metadata.for_kernel(plan.spec.hidden_size), execution.source, weight1,
             weight2, execution, stream=workspace.lease_stream,
-            weight_binding=weight_binding)
+            weight_binding=None if managed else weight_binding)
         launched = True
-        if acquired and route.checkpoint_record is not None and weight_binding.fused:
+        if acquired and not managed and route.checkpoint_record is not None and weight_binding.fused:
             # This stream has consumed the guest operands, including both
             # projection-ready events, so their prefix can now be captured.
             weight_binding.save_snapshot((weight1, weight2))
         return _finish_no_grad_output(execution, route, plan, topk_weights, save_activation)
     finally:
         if acquired:
-            if not launched and weight_binding.fused:
+            if not launched and not managed and weight_binding.fused:
                 weight_binding.pool.pipeline.invalidate()
             weight_binding.release()
         if not workspace_claimed:

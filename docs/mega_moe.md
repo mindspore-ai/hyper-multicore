@@ -208,6 +208,24 @@ AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，�
 33 字节，额外舍入可能改变路由 dW1。共享全量重算时可复用本次重算的 X 行表示。调度选项
 `early_replay_quant_experts` 只控制列量化顺序。
 
+### 外部框架管理副本权重
+
+BF16 push 支持通过 `prepared=PreparedExpertInvocation(virtual_ids, counts_by_source, weight_binding)`
+向 `MegaMoeExperts.forward` 提交一次已经在 EP 组内校验的物理路由。模块用包含所有 home 和 guest
+槽的全组专家数初始化。调用仍传递本 rank 真实的 home 参数和可微 scores。INT32 counts 的行对应 EP 源 rank，列对应物理专家 ID。设备计数表须同时提供每个源 rank 的
+七字段 Host 摘要。设备上的 virtual_ids 保留原 source token 和 Top-K 次序。
+调用方负责在提交前对齐输入、错误状态和梯度参与。每个原始调用持有独立的 prepared 对象，重算可复用其
+离散路由，并使用本次输入重新做 token permutation。
+
+`weight_binding.home_experts` 声明本 rank 的真实参数行数。`acquire(owner_weights)` 在当前执行流等待调用方
+已提交的权重，并返回完整、连续的物理权重表。`release()` 在最后一次读取提交后调用，调用方可以延续重算期间
+的租约。真实反向先调用 `begin_backward()`，融合 kernel 提交后调用
+`gradients((dW1, dW2), owner_weights)`，回调在当前流取得物理槽梯度。此模式反向重新借用物理权重，
+梯度回调的 owner_weights 为两个空值。调用方在转移 dW 到其他流前须建立设备依赖，并将 home 梯度返回
+给 autograd，或由外部所有者消费并返回 `(None, None)`。`finish_backward()` 在释放权重后调用。
+`finish_forward(requires_backward)` 按原生输出的梯度需求完成无梯度调用。反向失败时调用 `fail()`；
+前向失败由创建 binding 的调用方处理。内部 adaptive placement 与该入口互斥。
+
 ### 精度支持
 
 MXFP8 计算仅支持 Ascend 950PR&950DT系列产品，H 与 I 均须为 64 的正整数倍。

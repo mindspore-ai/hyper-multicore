@@ -37,7 +37,7 @@ from ..module import MulticoreModule
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
-from .invocation import prepare_expert_invocation
+from .invocation import PreparedExpertInvocation, prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .hot_replica.planner.api import BasePlanner
@@ -684,16 +684,16 @@ class MegaMoeExperts(MulticoreModule):
         """Keep lifecycle coordination within this module's EP group."""
         return self._ep_group
 
-    def _infer_weight_layout(self, shape1: tuple[int, ...], shape2: tuple[int, ...]) -> str:
+    def _infer_weight_layout(self, shape1: tuple[int, ...], shape2: tuple[int, ...], shapes) -> str:
         """Classify the first pair using both logical shapes, including square matrices."""
         actual = (shape1, shape2)
-        if actual == self._weight_shapes["EIO"]:
+        if actual == shapes["EIO"]:
             return "EIO"
-        if actual == self._weight_shapes["EOI"]:
+        if actual == shapes["EOI"]:
             return "EOI"
         raise _InvalidExpertWeights(
-            f"expert_weights must have EIO shapes {self._weight_shapes['EIO']} or "
-            f"EOI shapes {self._weight_shapes['EOI']}, got {actual}.")
+            f"expert_weights must have EIO shapes {shapes['EIO']} or "
+            f"EOI shapes {shapes['EOI']}, got {actual}.")
 
     @staticmethod
     def _validate_weight_storage(hidden_states, weight1, weight2, layout):
@@ -712,7 +712,7 @@ class MegaMoeExperts(MulticoreModule):
         ):
             raise _InvalidExpertWeights("EOI expert weights must be contiguous for zero-copy execution.")
 
-    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple) -> Any:
+    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple, *, home_experts=None) -> Any:
         """Validate activation and parameter metadata before acquiring resources."""
         if hidden_states.dtype != torch.bfloat16 or not getattr(hidden_states, "is_npu", False):
             raise TypeError("MegaMoeExperts requires BF16 NPU hidden states.")
@@ -732,12 +732,18 @@ class MegaMoeExperts(MulticoreModule):
                 self._pending_layout = "EIO"
                 self._resource_group.compatibility_key = (self._base_compatibility_key, "EIO")
             return prepared
+        shapes = self._weight_shapes
+        if home_experts is not None:
+            if not 0 < home_experts <= self.local_experts:
+                raise ValueError("Prepared MegaMoE home experts exceed the physical slot table")
+            shapes = {name: tuple((home_experts, *shape[1:]) for shape in pair)
+                      for name, pair in shapes.items()}
         resources = self._resource_group.resources
         if resources is None:
-            layout = self._infer_weight_layout(shape1, shape2)
+            layout = self._infer_weight_layout(shape1, shape2, shapes)
         else:
             layout = resources.spec.expert_weight_layout
-            expected_weight1, expected_weight2 = self._weight_shapes[layout]
+            expected_weight1, expected_weight2 = shapes[layout]
             if shape1 != expected_weight1:
                 raise _InvalidExpertWeights(
                     f"gate_up_weight must have shape {expected_weight1}, got {shape1}.")
@@ -832,6 +838,7 @@ class MegaMoeExperts(MulticoreModule):
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_grad_buffers: Callable | None = None,
         routed_up_offload: Callable | None = None,
+        prepared: PreparedExpertInvocation | None = None,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -852,6 +859,9 @@ class MegaMoeExperts(MulticoreModule):
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.
             routed_up_offload: Optional MXFP8 callback for the saved routed GMM1 output. It
                 returns a zero-argument restore callback or None to keep the tensor resident.
+            prepared: Externally admitted physical route and weight binding for BF16 push.
+                The module is sized by physical slot count. The caller supplies the original
+                home weights to retain their autograd edges.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
@@ -863,6 +873,25 @@ class MegaMoeExperts(MulticoreModule):
         if routed_up_offload is not None and self.precision != "mxfp8":
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
+        if prepared is not None:
+            if shared_expert_weights is not None or callbacks:
+                raise ValueError("Prepared MegaMoE does not support shared experts or MXFP8 callbacks")
+            spec = self._resource_group.specification
+            if (self.precision != "bf16" or spec["dispatch_mode"] != "push"
+                    or self._planner is not None or tokens_per_expert is not None):
+                raise ValueError("Prepared MegaMoE requires BF16 push without an internal planner or counts")
+            hidden_flat = hidden_states.reshape(-1, self.hidden_size)
+            if topk_weights.shape != prepared.virtual_ids.shape:
+                raise ValueError("Prepared MegaMoE scores must preserve source token/choice shape")
+            self._validate_tensors(hidden_flat, expert_weights, home_experts=prepared.weight_binding.home_experts)
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Prepared MegaMoE requires eager execution")
+            resources = self._get_execution_resources(hidden_flat)
+            route = prepared.prepare(hidden_flat, resources)
+            return self._backend.forward(
+                self, hidden_states, hidden_flat, prepared.virtual_ids, topk_weights, expert_weights, resources, route,
+                managed=True,
+            )
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights,
                                       framework_callbacks=callbacks) as (

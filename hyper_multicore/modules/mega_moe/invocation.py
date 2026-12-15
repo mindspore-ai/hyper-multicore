@@ -14,7 +14,7 @@
 # ============================================================================
 """Per-invocation routing and leases shared by all expert precision backends."""
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
@@ -25,6 +25,8 @@ from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
     _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
     _SHARED_TILING_ERROR_MASK, _SharedTilingError, _materialize_route_permutation, prepare_topk_route,
+    RouteMetadata, _RouteSummary, _dynamic_route_metadata, _permute_topk_input,
+    _summarize_dynamic_rows, _summarize_host_route,
 )
 
 if TYPE_CHECKING:
@@ -51,6 +53,66 @@ def _route_participation_mask(
             w1, w2 = shared_expert_weights
             mask |= int(w1.requires_grad) << 12 | int(w2.requires_grad) << 13
     return mask | _TENSOR_DUMP_MASK if tensor_dump else mask
+
+@dataclass
+class PreparedExpertInvocation:
+    """A group-admitted BF16 push route and its externally managed weights.
+
+    Counts are source-by-physical-expert INT32. Device counts come with
+    one host summary per source. IDs are in the original token/choice order.
+    The caller must agree on the route, input validity and autograd
+    participation across the entire EP group.
+    """
+
+    virtual_ids: torch.Tensor
+    counts_by_source: torch.Tensor
+    weight_binding: Any
+    # Accelerator-resident counts come with the already transferred validation rows.
+    host_summary_rows: list[list[int]] | None = None
+    _metadata: RouteMetadata | None = field(init=False, default=None)
+    _summary: _RouteSummary | None = field(init=False, default=None)
+
+    @torch.no_grad()
+    def prepare(self, hidden: torch.Tensor, resources: "_MegaMoeExecutionResources") -> PreparedTopKRoute:
+        """Compile the admitted discrete route once and permute the current activations."""
+        spec = resources.spec
+        counts, ids = self.counts_by_source, self.virtual_ids
+        expected_device = torch.device("cpu") if self.host_summary_rows is None else hidden.device
+        if (counts.device != expected_device or counts.dtype != torch.int32
+                or counts.shape != (spec.ep_size, spec.num_experts)
+                or ids.device != hidden.device or ids.shape != (hidden.shape[0], spec.top_k)
+                or ids.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Prepared MegaMoE route does not match the execution topology")
+        if self._summary is None:
+            if self.host_summary_rows is None:
+                rows = [[0, sum(row) // spec.top_k, 0, *row] for row in counts.tolist()]
+                summary = _summarize_host_route(rows, spec)
+            else:
+                rows = self.host_summary_rows
+                if len(rows) != spec.ep_size or any(len(row) != 7 for row in rows):
+                    raise ValueError("Prepared MegaMoE requires one seven-field summary per source")
+                summary = _summarize_dynamic_rows(rows, spec)
+            if rows[spec.rank_id][1] != hidden.shape[0]:
+                raise ValueError("Prepared MegaMoE counts disagree with the local token extent")
+            self._summary = summary
+        summary = self._summary
+        resources.prepare_auto_workspace(summary.plan_tokens, summary.maximum, hidden)
+        if self._metadata is None:
+            # The descriptor compiler consumes an INT32 count table with the
+            # standard three-column header. No device-to-host read is needed.
+            table = torch.nn.functional.pad(counts, (3, 0))
+            if table.device != hidden.device:
+                table = table.pin_memory().to(hidden.device, non_blocking=True)
+            metadata = _dynamic_route_metadata(table[spec.rank_id, 3:], table, None, spec, summary.capacity)
+            self._metadata = metadata.with_active_experts(
+                summary.all_experts_active, hidden.shape[0], summary.plan_tokens,
+            )
+        routed, inverse = _permute_topk_input(hidden, ids)
+        return PreparedTopKRoute(
+            routed_tokens=routed, unpermute_mapping=inverse, tokens_per_expert=counts[spec.rank_id],
+            received_counts=self._metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
+            metadata=self._metadata, maximum_received_slots=summary.maximum, weight_binding=self.weight_binding,
+        )
 
 
 def _pull_plan_callback(resources, prepare_execution, hidden, probs, weights, weight_error):
