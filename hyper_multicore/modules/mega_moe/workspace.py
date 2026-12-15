@@ -30,12 +30,11 @@ from hyper_multicore import _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
     event_workspace_bytes,
-    mega_moe_event_capacity,
 )
 from hyper_multicore.shmem import _lifecycle
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _resolve_receive_capacity
+from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout, token_wave_tile_capacity
 
 
 def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
@@ -57,6 +56,13 @@ def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     return specification["num_experts"] * (2 if specification.get("hot_replica") else 1)
 
 
+def indexed_route_words(routes: int, ep_size: int, *, wave_experts: int = 0) -> tuple[int, int]:
+    """Return the start of the published records and the full scratch size in int32 words."""
+    aligned = (routes + 7) // 8 * 8
+    metadata_words = 2 * wave_experts if wave_experts else 3 * ep_size
+    return 6 * aligned, 8 * aligned + metadata_words
+
+
 def _workspace_allocation_specs(
     *,
     dispatch_mode: str,
@@ -67,12 +73,28 @@ def _workspace_allocation_specs(
     num_experts: int,
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
-    compute_stages: int = 3,
+    precision: str = 'bf16',
+    shared_intermediate_size: int | None = None,
+    fuse_token_permute: bool = False,
+    top_k: int = 1,
+    packed_pull_scales: bool = False,
+    compute_split: int | None = None,
 ) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
     """Return the single ordered physical Allocation description for a workspace."""
     data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
     data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
-    event_bytes = event_workspace_bytes(ep_size, num_experts, compute_stages)
+    if fuse_token_permute and dispatch_mode == "pull" and top_k == 1:
+        # Indexed backward can keep dY and X live together. Top-K >= 2 already has room for both.
+        data_rows = 2 * routed_slots
+    if packed_pull_scales and ep_size > 1:
+        # Keep the token-major dY/Q and X replay regions before the packed scale plane.
+        scale_rows_per_input_row = 32 * dtype.itemsize
+        packed_rows = (routed_slots + scale_rows_per_input_row - 1) // scale_rows_per_input_row
+        data_rows = max(data_rows, 2 * (routed_slots // top_k) + packed_rows)
+    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_bytes = event_workspace_bytes(ep_size, event_capacity)
+    if dispatch_mode == "push" and compute_split is not None:
+        event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
@@ -80,6 +102,13 @@ def _workspace_allocation_specs(
         ("forward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
+    if fuse_token_permute:
+        if dispatch_mode == "pull":
+            _, index_words = indexed_route_words(routed_slots, ep_size)
+            allocations += (("dispatch_indices", allocation_spec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
+        else:
+            allocations += (("input_replay_buffer", allocation_spec(
+                (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
     if apply_probs_before_fc2:
         # Cover every lossless destination before expert placement changes rows.
         allocations += (("probability_workspace", allocation_spec(
@@ -109,11 +138,47 @@ def _spec_workspace_bytes(
         hidden_size=specification["hidden_size"],
         ep_size=specification["ep_size"],
         num_experts=_workspace_event_experts(specification),
-        compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        precision=specification.get("precision", "bf16"),
+        shared_intermediate_size=specification.get("shared_intermediate_size"),
+        fuse_token_permute=specification.get("fuse_token_permute", False),
+        top_k=specification["top_k"],
+        packed_pull_scales=(specification.get("dispatch_mode") == "pull"
+                            and specification.get("forward_dispatch_dtype") == "mxfp8"),
+        compute_split=specification.get("compute_split"),
     )
-    return sum(spec.dtype.itemsize * math.prod(spec.shape) + spec.alignment_bytes - 1 for _, spec in allocations)
+    return sum(
+        spec.dtype.itemsize * math.prod(spec.shape)
+        + spec.alignment_bytes - 1
+        for _, spec in allocations
+    )
+
+
+def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int):
+    return _workspace_allocation_specs(
+        dispatch_mode=spec.dispatch_mode,
+        routed_slots=spec.routed_slots,
+        receive_capacity=receive_capacity,
+        hidden_size=spec.hidden_size,
+        ep_size=spec.ep_size,
+        num_experts=spec.num_experts,
+        dtype=dtype,
+        apply_probs_before_fc2=spec.apply_probs_before_fc2,
+        precision=spec.precision,
+        shared_intermediate_size=spec.shared_intermediate_size,
+        fuse_token_permute=spec.fuse_token_permute,
+        top_k=spec.top_k,
+        packed_pull_scales=spec.dispatch_mode == "pull" and spec.forward_dispatch_dtype == "mxfp8",
+        compute_split=spec.compute_split,
+    )
+
+
+def _event_counter_bytes(spec: MegaMoeSpec) -> int:
+    event_capacity, _ = expert_event_layout(
+        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size,
+    )
+    return 4 * event_capacity
 
 
 class ProbabilityWorkspace:
@@ -156,7 +221,9 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    input_replay_buffer: Any | None = None
     routed_buffer: Any | None = None
+    dispatch_indices: Any | None = None
     forward_event_counters: Any | None = None
     backward_event_counters: Any | None = None
     gmm_workspace: Any | None = None
@@ -171,15 +238,24 @@ class MegaMoeWorkspace:
     used: bool = False
     event_experts: int | None = None
     event_counter_bytes: int = MIN_EVENT_CAPACITY * 4
+    push_credit_offset: int = 0
     forward_ready_initialized: bool = False
     backward_ready_initialized: bool = False
     capacity_floor: int = 0
     heap_manager: Any | None = field(default=None, repr=False)
     route_cache: Any | None = field(default=None, repr=False)
     route_header_cache: Any | None = field(default=None, repr=False)
+    route_preparation_stream: Any | None = field(default=None, repr=False)
     route_cache_probe_after: int = field(default=0, repr=False)
     lock: Any = field(default_factory=threading.Lock, repr=False)
     graphs: Any = field(default_factory=weakref.WeakSet, repr=False)
+
+    def packed_dispatch_scales(self, spec: MegaMoeSpec) -> torch.Tensor:
+        """Return the symmetric packed scale plane after the token-major source regions."""
+        base = self.source_buffer
+        byte_offset = 2 * spec.local_num_tokens * spec.hidden_size * base.element_size()
+        scale_bytes = spec.routed_slots * (spec.hidden_size // 32)
+        return base.view(torch.uint8).view(-1).narrow(0, byte_offset, scale_bytes)
 
     def _allocation_specs(self, spec, dtype, capacity):
         """Derive the symmetric allocations for this workspace layout."""
@@ -191,8 +267,14 @@ class MegaMoeWorkspace:
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
             num_experts=self.event_experts or spec.num_experts,
-            compute_stages=6 if precision == "mxfp8" else 3,
+            precision=precision,
+            shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
             dtype=dtype,
+            fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            top_k=getattr(spec, "top_k", 1),
+            compute_split=getattr(spec, "compute_split", None),
+            packed_pull_scales=(spec.dispatch_mode == "pull"
+                                and getattr(spec, "forward_dispatch_dtype", "bf16") == "mxfp8"),
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
         )
         return allocations
@@ -271,9 +353,15 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        event_capacity, _ = expert_event_layout(
+            self.event_experts or spec.num_experts, spec.ep_size,
+            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+        )
+        self.event_counter_bytes = event_capacity * 4
+        self.push_credit_offset = (
+            event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
+            if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
+        )
         self.forward_ready_initialized = False
         self.backward_ready_initialized = False
 
@@ -355,9 +443,15 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(
-            self.event_experts or spec.num_experts, spec.ep_size, stages) * 4
+        event_capacity, _ = expert_event_layout(
+            self.event_experts or spec.num_experts, spec.ep_size,
+            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+        )
+        self.event_counter_bytes = event_capacity * 4
+        self.push_credit_offset = (
+            event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
+            if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
+        )
         created = []
         try:
             for field_name, allocation in allocations:
@@ -404,11 +498,14 @@ class MegaMoeWorkspace:
             raise ValueError("MegaMoe event counters are outside the reserved workspace")
         events[offset:self.event_counter_bytes].zero_()
         view = events[offset:] if offset else events
-        if events.numel() == self.event_counter_bytes or ready_initialized:
+        protocol_end = self.push_credit_offset or events.numel()
+        if self.push_credit_offset:
+            events[protocol_end:].zero_()
+        if protocol_end == self.event_counter_bytes or ready_initialized:
             return view
 
         # Initialize the persistent generation before any peer can signal it.
-        events[self.event_counter_bytes:].zero_()
+        events[self.event_counter_bytes:protocol_end].zero_()
         shmem.host_barrier()
         if forward:
             self.forward_ready_initialized = True
@@ -457,8 +554,8 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
-        fields = ("source_buffer", "expert_buffer", "routed_buffer", "forward_event_counters",
-                  "backward_event_counters", "probability_workspace")
+        fields = ("source_buffer", "expert_buffer", "input_replay_buffer", "routed_buffer", "forward_event_counters",
+                  "backward_event_counters", "probability_workspace", "dispatch_indices")
         if self.closing:
             remaining = tuple(getattr(self, field) is not None for field in fields)
             agree_symmetric_teardown(self._root_group(), remaining, owner="MegaMoe workspace")
@@ -498,7 +595,9 @@ class MegaMoeWorkspace:
             empty = all(tensor is None for tensor in (
                 self.source_buffer,
                 self.expert_buffer,
+                self.input_replay_buffer,
                 self.routed_buffer,
+                self.dispatch_indices,
                 self.forward_event_counters,
                 self.backward_event_counters,
                 self.gmm_workspace,
@@ -510,6 +609,7 @@ class MegaMoeWorkspace:
             self.closing = True
             self.route_cache = None
             self.route_header_cache = None
+            self.route_preparation_stream = None
             self.planned_route_cache = None
             self.route_cache_probe_after = 0
         # An empty rank must still participate when peers retain buffers after a failure.

@@ -10,7 +10,7 @@
 
 昇腾 AI Core 提供了分工明确的 Cube 与 Vector 资源。Cube 擅长矩阵乘加，Vector 承担向量计算，并配合数据搬运完成设备侧通信。这为通信、矩阵计算和向量计算的并行执行提供了硬件基础。我们设计了 **HyperMulticore 多核并行编程框架**，通过 MegaMoE 实现专家训练前后向的细粒度流水。项目还提供 MegaGate 与 MegaMHC，分别用于专家路由和多流残差连接。HyperMulticore 已独立开源，提供 Ascend 多核算子与 PyTorch 运行时，供上层训练框架通过公共接口接入。
 
-MegaMoE 支持在昇腾 **A2、A3 和 A5** 上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。A2、A3 支持 BF16；A5 支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>MegaMoE 能与原生 MoE 实现达到 **bitwise 对齐**。<sup>[\[11\]](#ref11)</sup>
+MegaMoE 支持在 **Atlas A2/A3系列产品**和 **Ascend 950PR&950DT系列产品**上接入 PyTorch MoE 专家并行训练，覆盖专家前向及输入、专家权重和路由概率的反向梯度。Atlas A2/A3系列产品支持 BF16，Ascend 950PR&950DT系列产品支持 BF16 和 MXFP8。<sup>[\[7\]](#ref7)</sup>在所引用的 BF16 路由专家训练用例中，MegaMoE 与 PyTorch 参考实现逐位一致。<sup>[\[11\]](#ref11)</sup>
 
 ![HyperMulticore 多核并行框架与 MegaMoE 总览](assets/hyper_multicore/multicore_overview.png)
 
@@ -46,13 +46,13 @@ MoE将Transformer中的前馈网络扩展为多个专家，由Router为每个tok
 
 ### 3.2 单边通信与Rank感知调度
 
-为了让跨卡数据传输参与核内流水，MegaMoE 通过 SHMEM 对称内存发起单边读写。路由元数据给出位置和长度，完成协议保证数据可见并允许后续任务消费或复用对应存储。Dispatch 默认用 Push，由来源 rank 发起 PUT。切换到 Pull 后，由专家所在 rank 发起 GET。两种模式下 Combine 均通过 PUT 返回结果。分发方向决定来源区和接收区的使用方式，可按负载和显存需求选择。<sup>[\[3\]](#ref3)</sup>
+为了让跨卡数据传输参与核内流水，MegaMoE 通过 SHMEM 对称内存发起单边读写。路由元数据给出位置和长度，完成协议保证数据可见并允许后续任务消费或复用对应存储。Push 由来源 rank 发起 PUT，Pull 由专家所在 rank 发起 GET。两种模式下 Combine 均通过 PUT 返回结果。本文参考的 `d1149472` 版本默认使用 Push。当前接口的普通路由默认 Pull，配置 HotReplica 时默认 Push。适用条件见[调优配置](../mega_moe.md#公开实验性调优配置)。<sup>[\[3\]](#ref3)</sup>
 
 ![RATR通信顺序与热点接收示意](assets/hyper_multicore/rank_aware_reordering.png)
 
 图4　以 EP4 Push 为例，示意 RATR 按来源 rank 循环错开目标 peer 的排队方式。
 
-多个来源在同一时段访问同一个目标 rank 时，流量集中可能使接收和后续计算形成长尾。生成基础通信队列时，Rank 感知任务重排（Rank-Aware Tile Reordering，RATR）按本地 rank 对目标 peer 顺序作循环偏移，按专家和通信分片交错排列 Dispatch 和 Combine 各自的传输任务。A5 的 BF16 与 MXFP8 路径还会给每个远端 peer 分配固定的通信 Worker，并按 FIFO 执行其队列。任务重排只调整传输顺序。热点专家接收的 token 数由路由决定，仍可通过专家放置优化计算负载。<sup>[\[3\]](#ref3)</sup>
+多个来源在同一时段访问同一个目标 rank 时，流量集中可能使接收和后续计算形成长尾。生成基础通信队列时，Rank 感知任务重排（Rank-Aware Tile Reordering，RATR）按本地 rank 对目标 peer 顺序作循环偏移，按专家和通信分片交错排列 Dispatch 和 Combine 各自的传输任务。Ascend 950PR&950DT系列产品的 UDMA 路径为每个远端 peer 分配固定的通信 worker，并按 FIFO 提交。MTE Pull 可由多个 worker 并行读取同一远端的不同分片。任务重排只调整传输顺序。热点专家接收的 token 数由路由决定，可在支持的场景用专家放置优化计算负载。<sup>[\[3\]](#ref3)</sup>
 
 ### 3.3 反向：将通算融合扩展到完整训练流程
 
@@ -68,13 +68,13 @@ MoE 训练的反向要计算输入梯度、gate/up 与 down 权重梯度，以�
 
 ### 3.4 动态负载下的任务调度优化
 
-MoE 的专家负载随路由变化。若始终按容量上界为每个通信和激活分片建立任务描述符，实际 token 较少时仍要承担任务遍历和依赖管理的开销。面向 A2、A3 的 BF16 路径，MegaMoE 提供三种针对任务粒度的优化：
+MoE 的专家负载随路由变化。若始终按容量上界为每个通信和激活分片建立任务描述符，实际 token 较少时仍要承担任务遍历和依赖管理的开销。面向 Atlas A2/A3系列产品的 BF16 路径，MegaMoE 提供三种针对任务粒度的优化：
 
 - **Compact（紧凑调度）**：将 Dispatch、Combine 和激活及其反向的固定分片任务压缩为有限数量的持久 lane，由设备根据实际有效行循环处理分片，减少静态任务描述符及调度开销。默认自动选择时要求 Push 分发、专家中间维度小于 2048，且相关描述符预计至少压缩四倍。
 - **Nominal（标称负载调度）**：在 Compact 基础上，根据均分负载估计进一步限制 lane 数，并跳过四倍压缩倍率门槛。实际处理范围仍由运行时路由决定，不截断或丢弃 token；热点专家较多时，较少的 lane 可能限制并行度。
 - **专家批处理（Expert Batching）**：把同一 GMM 阶段的逐专家 Cube 任务合并成批处理，每个专家仍使用自己的权重。该方式减少调度和依赖事件开销，但取消逐专家流水重排，可能减少通信、Cube 与 Vector 的重叠机会；可与 Compact、Nominal 组合使用。
 
-三种方式分别优化任务数量、持久 lane 数量与 GMM 调度粒度，可结合实际负载和模型尺寸选择。A5 的 BF16 与 MXFP8 路径采用逐专家 dense，默认使用相邻专家交错调度，不支持上述三项配置，具体条件见[调度选项](../mega_moe.md#调度选项)。<sup>[\[3\]](#ref3)</sup>
+三种方式分别优化任务数量、持久 lane 数量与 GMM 调度粒度，可结合实际负载和模型尺寸选择。Ascend 950PR&950DT系列产品的 BF16 与 MXFP8 路径采用逐专家 dense，默认使用相邻专家交错调度，不支持上述三项配置，具体条件见[调度选项](../mega_moe.md#调度选项)。<sup>[\[3\]](#ref3)</sup>
 
 ### 3.5 模型接入
 
@@ -102,7 +102,7 @@ routed_output = experts(
 output = routed_output + shared_expert(hidden_states)
 ```
 
-原模型权重满足布局约定时，可以保留原参数和 checkpoint 键。BF16 的 gate/up 与 down 权重由模型组织为 EIO 或 EOI 布局。FSDP 场景下，在参数 unshard 后传入本 rank 的有效权重。需要对齐模型的 SwiGLU 裁剪和概率位置时，可在构造执行器时配置 `activation` 与 `numerics_options`。A5 上的 MXFP8 路径使用同一接口，模型传入 EIO 布局的原始权重张量，并提供前向使用的列向量化数据与 scale、反向使用的行向量化数据与 scale。<sup>[\[5\]](#ref5)</sup>
+原模型权重满足布局约定时，可以保留原参数和 checkpoint 键。BF16 的 gate/up 与 down 权重由模型组织为 EIO 或 EOI 布局。FSDP 场景下，在参数 unshard 后传入本 rank 的有效权重。需要对齐模型的 SwiGLU 裁剪和概率位置时，可在构造执行器时配置 `activation` 与 `numerics_options`。Ascend 950PR&950DT系列产品上的 MXFP8 路径使用同一接口，模型传入 EIO 布局的原始权重张量，并提供前向使用的列向量化数据与 scale、反向使用的行向量化数据与 scale。<sup>[\[5\]](#ref5)</sup>
 
 实际训练中的输入长度与专家负载会变化。执行器按实际输入维护 token 容量并复用缓存计划，计算中间数据按本 rank 接收量分配。Push 接收区容量不足时，运行时按约定协调扩容。
 
@@ -172,7 +172,7 @@ HyperMulticore 的内部 Profiler 可采集 BF16 和 MXFP8 前反向的 Worker �
 
 HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行时和诊断能力。MegaMoE 将专家前反向的通信、矩阵计算和向量计算组织成按依赖推进的任务，利用专家组间流水重叠分发、回传和专家计算。模型可通过同一执行接口接入 BF16 与 MXFP8 后端，并复用已有的 Router 和参数管理。MegaGate 与 MegaMHC 分别将同一执行框架用于路由处理与多流残差连接。框架、三类组件及诊断工具都在 HyperMulticore 独立仓库中维护。
 
-针对热点专家造成的负载长尾，A3 上的多 rank EP 可以在 BF16 Push 路径显式启用 HotReplica，并使用匹配的 native 制品。规划器根据各 rank 的接收负载、搬运权重与回传梯度的成本选择专家放置，预留容量模式也会考虑热点导致的扩容。副本承接部分 token 后，梯度回传给参数所属的原 rank。默认按原专家归属执行。<sup>[\[10\]](#ref10)</sup>
+针对热点专家造成的负载长尾，Atlas A3系列产品上的多 rank EP 可以在 BF16 Push 路径显式启用 HotReplica，并使用匹配的 native 制品。规划器根据各 rank 的接收负载、搬运权重与回传梯度的成本选择专家放置，预留容量模式也会考虑热点导致的扩容。副本承接部分 token 后，梯度回传给参数所属的原 rank。默认按原专家归属执行。<sup>[\[10\]](#ref10)</sup>
 
 ## 参考资料
 
@@ -184,10 +184,10 @@ HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行�
 4. <a name="ref4"></a>[BF16 反向设计](../design/mega_moe_design.md#bf16-反向)、[FC2 前加权的反向计算](../mega_moe.md#fc2-前加权的反向计算)。
 5. <a name="ref5"></a>[训练接入与权重迁移](../../examples/README.md#moe只替换路由专家执行)、[双卡前反向示例](../../examples/mega_moe_minimal.py)、[MXFP8 权重约定](../mega_moe.md#mxfp8-权重约定)、[资源共享与关闭](../mega_moe.md#资源共享与关闭)。
 6. <a name="ref6"></a>[内部 Profiler 与外层 Trace 融合](../diagnostics.md#与外层-trace-融合)。
-7. <a name="ref7"></a>[MegaMoE 精度支持](../mega_moe.md#精度支持)、[SoC 构建目标](../build.md#soc-选择)、[CANN 芯片标识示例](https://gitcode.com/cann/cann-learning-hub/blob/master/tutorials/ascendc_operator_development/04_matmul_basic/04.04_chapter_test.ipynb)。
+7. <a name="ref7"></a>[MegaMoE 平台与功能支持](../mega_moe.md#平台与功能支持)、[SoC 构建目标](../build.md#soc-选择)、[CANN 芯片标识示例](https://gitcode.com/cann/cann-learning-hub/blob/master/tutorials/ascendc_operator_development/04_matmul_basic/04.04_chapter_test.ipynb)。
 8. <a name="ref8"></a>[MegaGate 路由语义与训练路径](../mega_gate.md)。
 9. <a name="ref9"></a>[MegaMHC 四流状态与训练接口](../mega_mhc.md)、[前向任务图](../../hyper_multicore/modules/mega_mhc/graph.py)。
-10. <a name="ref10"></a>[HotReplica 设备与制品要求](../../hyper_multicore/modules/hot_replica/capability.py)、[专家放置规划器](../../hyper_multicore/modules/hot_replica/planner.py)。
+10. <a name="ref10"></a>[HotReplica 设备与制品要求](../design/hot_replica_design.md#后端实现说明与源码索引)、[专家放置规划器](../../hyper_multicore/modules/mega_moe/hot_replica/planner/hot_replica.py)。
 11. <a name="ref11"></a>[BF16 专家训练 bitwise 对照用例](../../tests/README.md#npu-入口与设备数)。
 
 相关技术阅读见[架构设计](../architecture.md)、[构建与交付](../build.md)和[SHMEM 通信与生命周期](../shmem.md)。

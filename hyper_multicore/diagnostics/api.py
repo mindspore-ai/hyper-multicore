@@ -21,8 +21,8 @@ from typing import Any
 
 import torch
 
-from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchContext
-from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, GraphDiagnosticMetadata
+from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchContext, TraceAnnotationCapture
+from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, GraphDiagnosticMetadata, ProfileRecordFormatter
 from hyper_multicore.diagnostics.common.runtime import PreparedDiagnosticRuntime
 from hyper_multicore.diagnostics.common.session import _get_active_session
 from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC
@@ -66,6 +66,7 @@ class MegaKernelDiagnostics:
         self, parameters: Sequence[torch.Tensor | None], *, direction: str,
         event_counters: torch.Tensor | None = None,
         tags: dict[str, str] | None = None,
+        capture_trace_annotation: TraceAnnotationCapture | None = None,
     ) -> DiagnosticCall:
         """Select exactly one tool, or return an ordinary no-op context.
 
@@ -76,8 +77,11 @@ class MegaKernelDiagnostics:
             parameters: Complete native ABI bindings for this invocation.
             direction: Forward or backward invocation direction.
             event_counters: Existing execution-owned event counters, if any.
+            capture_trace_annotation: Optional snapshot of detailed trace metadata after device synchronization.
         """
-        context = LaunchContext(self._runtime, parameters, direction, event_counters, tags)
+        context = LaunchContext(
+            self._runtime, parameters, direction, event_counters, tags, capture_trace_annotation,
+        )
         session = _get_active_session()
         if session is None or not session.should_prepare_call():
             return DiagnosticCall(context.ordinary_arguments())
@@ -98,6 +102,10 @@ def prepare_mega_kernel_diagnostics(
     profile_extra_stages: Mapping[int, str] | None = None,
     profile_extra_aic_records_per_task: int = 0,
     profile_extra_aiv_records_per_worker: int = 0,
+    profile_record_floors: Mapping[str, tuple[int, int]] | None = None,
+    profile_stage_names: Mapping[int, str] | None = None,
+    profile_separate_spans: frozenset[int] = frozenset(),
+    format_profile_record: ProfileRecordFormatter | None = None,
 ) -> MegaKernelDiagnostics:
     """Prepare only normal execution storage and defer all diagnostic graph work.
 
@@ -122,6 +130,11 @@ def prepare_mega_kernel_diagnostics(
         profile_extra_stages: Names for native intervals outside the graph stage IDs.
         profile_extra_aic_records_per_task: Upper bound on additional records per AIC task.
         profile_extra_aiv_records_per_worker: Upper bound on additional records per AIV worker.
+        profile_record_floors: Minimum AIC and AIV counts by capture granularity.
+            The "wave" entry also declares support for sparse capture.
+        profile_stage_names: Optional names for component-owned native trace descriptors.
+        profile_separate_spans: Nested record descriptors drawn separately from their enclosing tasks.
+        format_profile_record: Optional interpretation of component-owned duration records.
 
     Returns:
         Adapter used by any MegaKernel; dynamic view resolvers remain dump-owned.
@@ -153,6 +166,8 @@ def prepare_mega_kernel_diagnostics(
             kernel_name, owner_label, owner_resolver, owner_context,
             execution_mode, vector_worker_stride, graph_adapter,
             profile_extra_stages, profile_extra_aic_records_per_task, profile_extra_aiv_records_per_worker,
+            profile_record_floors,
+            profile_stage_names, profile_separate_spans, format_profile_record,
         ),
         parameter_count=parameter_count, tensor_factory=tensor_factory, rank=rank, device_id=device_id,
     )

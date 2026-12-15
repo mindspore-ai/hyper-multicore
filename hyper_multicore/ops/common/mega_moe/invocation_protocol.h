@@ -7,6 +7,9 @@ namespace MulticoreMoE {
 // Generation-separated source readiness and read completion are an MoE
 // distributed-buffer protocol, independent of task queue selection.
 struct InvocationProtocol {
+  static constexpr uint32_t CUBE_DEPENDENCY_POLL_INTERVAL_US = 10;
+  static constexpr uint32_t VECTOR_DEPENDENCY_POLL_INTERVAL_US = 30;
+
   template <class Worker>
   __aicore__ static inline void Publish(Worker &worker, const MulticoreRuntime::ReadyHandshakeMeta &meta,
                                         bool completion) {

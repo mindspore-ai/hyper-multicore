@@ -16,11 +16,12 @@ experts = MegaMoeExperts(
 )
 ```
 
-`forward` 仍传入原属权重；`dispatch_mode="pull"` 含义相同；省略 `expert_placement` 则始终走原属路由。默认自动模式按成本模型决策，并非每次调用都启用副本。
+`forward` 仍传入原属权重。配置 `expert_placement` 后，省略 `dispatch_mode` 时默认使用 Push，
+也可显式选择 `"pull"`。省略 `expert_placement` 时使用原属路由。自动模式根据成本模型决定每次调用是否启用副本。
 
 ## 支持范围
 
-| 特性 | A2 | A3 | A5 |
+| 特性 | Atlas A2系列产品 | Atlas A3系列产品 | Ascend 950PR&950DT系列产品 |
 | --- | --- | --- | --- |
 | BF16 HotReplica · Push / MTE | 不支持 | 支持 | 不支持 |
 | BF16 HotReplica · Pull / MTE | 不支持 | 支持（需支持实际行数 GET 制品） | 不支持 |
@@ -29,6 +30,7 @@ experts = MegaMoeExperts(
 | MXFP8 / UDMA / `forward_fx` | 不支持 | 不支持 | 不支持 |
 
 要求显式 EP 组（至少 2 rank）、各 rank 有效配置一致、芯片标识 `ascend910_93`，且活跃训练副本必须具备所选精度的融合梯度回传协议（不允许仅 staged 权重预取）。
+HotReplica 使用精确路由，与 `route_mode="bounded_device"` 互斥。
 
 ## 接口说明
 
@@ -73,7 +75,9 @@ ExpertPlacement(copies_by_rank=((-1,), (0,)), dispatch_counts=((3, 0, 0, 1, 0, 3
 ## 训练与资源管理
 
 - **梯度精度与参数归属**：各物理槽完成本地 token 归约后写出 BF16 或 FP32 partial，由原属 rank 以 FP32 固定顺序归并并转回参数梯度 dtype；两种配置物理 guest 上限均为 L。FP32 partial 避免归并前 BF16 舍入但增加缓冲区开销；不同分片/精度不承诺与普通路径逐位一致。
-- **内存与回退**：普通与副本路径共用物理 workspace，兼容串行层按 [MegaMoE 资源共享与关闭](mega_moe.md#资源共享与关闭) 共享资源，`replica_bank` 控制副本缓冲区策略。`HYPER_MULTICORE_SHMEM_HEAP_SIZE` 为物理 SHMEM 堆字节预算；若候选布局超预算且原属布局满足硬上限及约束则回退原属路径，否则报错（设备/输入校验失败不属回退）。
+- **内存与回退**：普通与副本路径共用物理 workspace，兼容串行层可[共享执行资源](mega_moe.md#资源共享与关闭)。
+  `replica_bank` 控制副本缓冲区策略。可选副本布局超出 `HYPER_MULTICORE_SHMEM_HEAP_SIZE`，或缺少本次训练所需的融合梯度回传协议时，
+  可回退到原属布局。原属布局仍须满足堆预算和接收硬约束。强制布局失败、设备或输入校验失败会报错。
 - **激活重算**：重算需与原前向协调布局（当前内部适配，尚未在 `experimental` 导出）：
 
 ```python
@@ -89,6 +93,6 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 ## 诊断、验证与旧接口迁移
 
-- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#诊断与验证)。
+- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#资源重算与诊断)。
 - 性能验证应在代表性负载预热后对比无 planner、planner 选原属、活跃副本三路径的完整前反向与 Host 规划开销。
 - 旧独立 Native EP `HotReplica`、`plan_native()`、`source_token_bound`、顶层 `MegaMoePlacementOptions` 及 `MegaMoeExperts(expert_placement=...)` 已退役，统一改用 `MegaMoeTuningOptions(expert_placement=...)`。

@@ -23,7 +23,7 @@ import torch.distributed as dist
 import torch_npu
 
 from hyper_multicore import MegaMoeExperts
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, TASK_DESC_SIZE
 from tests.common.multicore._mega_moe_utils import (
     memory_sample,
@@ -58,11 +58,13 @@ def _runtime_metadata(tensor: torch.Tensor) -> dict:
 
 def test_mega_moe_large_runtime() -> None:
     """Compare complete F+B and SGD with common MoE for an unfused large graph."""
-    shape = baseline.MoeShape(local_num_tokens=327680, hidden_size=128, intermediate_size=128)
+    shape = baseline.MoeShape(local_num_tokens=327680, hidden_size=128, intermediate_size=128, num_experts=8)
     start_shmem_lifetime()
     hidden, upstream = baseline.make_data(shape)
     ids, weights, counts = baseline.make_balanced_route(shape)
-    mega, common = baseline.new_layers(shape)
+    tuning = MegaMoeTuningOptions(dispatch_mode="push", dispatch_split=128, combine_split=128,
+                                 scheduler=MegaMoeSchedulerOptions(lowering="dense"))
+    mega, common = baseline.new_layers(shape, tuning_options=tuning)
     try:
         expected = baseline.run_layer(common, hidden, ids, weights, counts, upstream)
         actual = baseline.run_layer(mega, hidden, ids, weights, counts, upstream)

@@ -1,0 +1,42 @@
+--- a/quant/swiglu_backward_mx_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_mx_quant_with_dual_axis_regbase.h
++++ b/quant/swiglu_backward_mx_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_mx_quant_with_dual_axis_regbase.h
+@@ -22,7 +22,9 @@
+ #include "kernel_tiling/kernel_tiling.h"
+ #include "../inc/platform.h"
+ #include "../inc/kernel_utils.h"
++#ifndef HYPER_MULTICORE_MX_LOGICAL_VECTOR
+ #include "swiglu_backward_mx_quant_with_dual_axis_tiling_key.h"
++#endif
+ #include "swiglu_backward_mx_quant_with_dual_axis_tilingdata.h"
+ 
+ namespace SwigluBackwardMxQuantWithDualAxis {
+@@ -96,8 +98,10 @@
+ class SwigluBackwardMxQuantWithDualAxisBase {
+ public:
+     __aicore__ inline SwigluBackwardMxQuantWithDualAxisBase(
+-        const SwigluBackwardMxQuantWithDualAxisTilingData* tilingData, TPipe* pipe)
+-        : tilingData_(tilingData), pipe_(pipe){};
++        const SwigluBackwardMxQuantWithDualAxisTilingData* tilingData, TPipe* pipe,
++        int64_t logicalIndex = -1)
++        : tilingData_(tilingData), pipe_(pipe),
++          logicalIndex_(logicalIndex){};
+     __aicore__ inline void Init(GM_ADDR x, GM_ADDR yGrad, GM_ADDR groupIndex, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2,
+                                 GM_ADDR mxScale2);
+     __aicore__ inline void Process();
+@@ -176,6 +180,7 @@
+     GlobalTensor<uint8_t> yGm2_;
+     GlobalTensor<uint8_t> mxScaleGm2_;
+ 
++    int64_t logicalIndex_;
+     int64_t blockIdx_ = 0;
+     int64_t ubRowLen_ = 0;
+     int64_t ubRowLenTail_ = 0;
+@@ -197,7 +202,7 @@
+ __aicore__ inline void
+ SwigluBackwardMxQuantWithDualAxisBase<xDtype, y1Dtype, mode, roundMode, scaleAlg, isGroupIdx>::InitParams()
+ {
+-    blockIdx_ = GetBlockIdx();
++    blockIdx_ = logicalIndex_ < 0 ? GetBlockIdx() : logicalIndex_;
+     ubRowLen_ = tilingData_->blockW;
+     ubRowLenTail_ = tilingData_->dimNTail;
+     ubRowCount_ = tilingData_->splitBlockH;

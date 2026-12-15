@@ -49,7 +49,7 @@ def test_unsupported_configuration_fails_before_binding(precision, mode, planner
         )
 
 
-@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("mode", [None, "push", "pull"])
 def test_bf16_transports_accept_the_same_placement_limits(mode):
     """Both transports bind explicit topology, receive and guest-slot settings."""
     with patch.object(module, "_resolve_ep_size", return_value=2):
@@ -60,7 +60,7 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
         )
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access
-        assert spec["dispatch_mode"] == mode and spec["hot_replica"]
+        assert spec["dispatch_mode"] == (mode or "push") and spec["hot_replica"]
         limits = spec["replica_slots_per_rank"], spec["receive_capacity_percent"], spec["cross_node_cost"]
         owner = SimpleNamespace(spec=MegaMoeSpec(128, 128, 128, 16, 2, None, 256, 2, None, 0, 24))
         owner.placement = PlacementResources(owner, spec, False)
@@ -73,7 +73,7 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
 @pytest.mark.parametrize("runtime_rows", [False, True])
 @pytest.mark.parametrize("manifest_capabilities", [False, True])
 def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_capabilities):
-    """Check capability agreement against both legacy and current A3 wheels."""
+    """Check capability agreement against both legacy and current ascend910_93 wheels."""
     tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.bfloat16)
     artifacts = {"soc": "ascend910_93", "bridge": "bridge.so", "kernels": "kernels.so"}
     (tmp_path / artifacts["bridge"]).touch()
@@ -103,12 +103,12 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
 
 
 @pytest.mark.parametrize(("name", "arch", "message"), [
-    ("Ascend910B2", 2201, "Atlas A3"),
-    ("Ascend950", 3510, "Atlas A3"),
+    ("Ascend910B2", 2201, "ascend910_93"),
+    ("Ascend950", 3510, "ascend910_93"),
     ("Ascend910_9391", 2201, "no arch22 BF16 HotReplica"),
 ])
 def test_placement_requires_a3_and_the_optional_native_artifacts(name, arch, message):
-    """Require both A3 hardware and a framework adapter that carries HotReplica."""
+    """Require both ascend910_93 hardware and a framework adapter that carries HotReplica."""
     tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), dtype=torch.bfloat16)
     native._selection.cache_clear()
     with (
@@ -161,9 +161,15 @@ def test_configuration_mismatch_fails_before_optional_capability_collective():
     spec = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, expert_weight_layout="EIO",
                            architecture=2201)
     specification = {"hot_replica": True, "ep_group": group, "planner_key": ("example", "Skew", 1.5)}
-    owner = SimpleNamespace(spec=spec)
-    with patch.object(resource_module.dist, "all_gather_object") as gather:
-        cls._validate_distributed_configuration(owner, (specification,))
+    owner = cls.__new__(cls)
+    owner.spec = spec
+
+    def _agree(results, local, **_kwargs):
+        """Capture one valid resource report to replay as the other EP rank."""
+        results[:] = [local, local]
+
+    with patch.object(resource_module.dist, "all_gather_object", side_effect=_agree) as gather:
+        owner._validate_distributed_configuration((specification,))
     remote = gather.call_args.args[1]
 
     def _disagree(results, local, **_kwargs):

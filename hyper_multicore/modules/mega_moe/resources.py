@@ -20,7 +20,8 @@ import socket
 from typing import Any
 import torch
 import torch.distributed as dist
-from hyper_multicore import _collective, shmem
+from hyper_multicore import _collective
+from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
@@ -31,17 +32,20 @@ from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
 def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
-    """Reject devices sharing arch22 unless their actual SOC is Atlas A3."""
+    """Require ascend910_93 within NPU_ARCH=2201 for HotReplica."""
     if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
-        raise ValueError("HotReplica requires BF16 input on an Atlas A3 NPU")
+        raise ValueError("HotReplica requires BF16 input on ascend910_93 (NPU_ARCH=2201)")
     load_torch_npu()
     index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
     name, arch = torch.npu.get_device_name(index).lower(), query_npu_arch(index)
     if arch != 2201 or not any(part in name for part in ("910_93", "910c")):
-        raise ValueError(f"HotReplica supports Atlas A3 only, input device {index} is {name}")
+        raise ValueError(
+            f"HotReplica requires ascend910_93 (NPU_ARCH=2201); "
+            f"device {index} reports {name} and NPU_ARCH={arch}"
+        )
     capabilities = load_replica_capabilities(arch)
     if dispatch_mode == "pull" and not capabilities.get("bf16_pull_runtime_rows", False):
-        raise RuntimeError("BF16 HotReplica Pull on Ascend910_93 requires an A3 wheel with runtime-row GET support")
+        raise RuntimeError("BF16 HotReplica Pull on ascend910_93 requires a wheel with runtime-row GET support")
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
@@ -70,6 +74,7 @@ def require_capability(
     labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
     return all(capabilities), tuple(labels[node] for node in nodes)
 
+
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
 
@@ -88,8 +93,15 @@ class _MegaMoeExecutionResources:
         self.spec = bind_mega_moe_spec(bound_specification, tensor)
         self._token_capacity = self.spec.local_num_tokens
         self._plans = {}
-        if dist.is_initialized():
-            self._validate_distributed_configuration(active_specifications)
+        has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
+        if not has_route_ub:
+            if (self.spec.route_mode == "bounded_device" or self.spec.forward_dispatch_dtype == "mxfp8"
+                    or self.spec.shared_single_axis):
+                raise ValueError(
+                    "The selected MegaMoE configuration requires a packaged UB size for every EP device "
+                    "(bounded device routing, low-precision Dispatch or fused shared-expert quantization)."
+                )
+            self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
         replica_bf16_partials = False
@@ -101,7 +113,14 @@ class _MegaMoeExecutionResources:
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
-        reservations = tuple((item, _workspace_layout(item, tensor.dtype)) for item in active_specifications)
+        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
+        allow_indexed_dispatch = not has_indexed_dispatch or (
+            has_route_ub and moe_transport.can_reserve_indexed_dispatch()
+        )
+        reservations = tuple(
+            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
+            for item in active_specifications
+        )
         self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
         added_specifications = self.heap_manager.reserve(
             reservations,
@@ -116,17 +135,11 @@ class _MegaMoeExecutionResources:
 
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
-                transport = self.spec.transport_engine
-                if transport in (None, "udma"):
-                    config = shmem.debug_state()["config"]
-                    active_udma = config["data_engine"] == "mte_udma"
-                    if transport == "udma" and not active_udma:
-                        raise ValueError("UDMA tasks require SHMEM initialized with mte_udma")
-                    if transport is None:
-                        transport = "udma" if active_udma else "mte"
-                        self.spec = replace(self.spec, transport_engine=transport)
-                if transport == "udma":
-                    moe_transport.require_queue_backend()
+                self.spec = moe_transport.bind_runtime_transport(
+                    self.spec,
+                    dual_qp=specification.get("udma_dual_qp", False),
+                    paired_put=specification.get("pair_peer_puts", False),
+                )
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -187,10 +200,14 @@ class _MegaMoeExecutionResources:
             self.spec.receive_capacity, self.spec.ep_size, self.spec.dispatch_mode,
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
-            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth,
-            self.spec.schedule_policy, self.spec.lowering,
+            self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
+            self.spec.udma_dual_qp, self.spec.pair_peer_puts,
+            self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_quant,
+            self.spec.forward_schedule, self.spec.backward_schedule,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
-            self.spec.dispatch_split, self.spec.combine_split, self.spec.max_local_num_tokens, self.spec.auto_tokens,
+            self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
+            self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.route_mode,
+            self.spec.device_route_token_bound, self.spec.fuse_token_permute, self.spec.recompute.permute,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int, tensor: torch.Tensor) -> None:
@@ -207,31 +224,70 @@ class _MegaMoeExecutionResources:
         if self.spec.dispatch_mode == "pull":
             self.workspace.claim()
 
+    def prepare_forward(self, tokens: int, capacity: int, rows: torch.Tensor) -> Any:
+        """Optionally prepare backend-owned, count-independent per-call storage."""
+        del tokens, capacity, rows
+
     def can_close(self) -> bool:
         """Report whether neither an active call nor a backward graph needs buffers."""
         return ((self._workspace_closed or self.workspace.can_close())
                 and (self.placement is None or self.placement.can_close()))
 
-    def _validate_distributed_configuration(self, specifications: tuple[Mapping[str, Any], ...]) -> None:
-        """Reject different allocation manifests before acquiring symmetric memory."""
+    def _validate_distributed_configuration(
+        self, specifications: tuple[Mapping[str, Any], ...], *, device: torch.device | None = None,
+    ) -> bool:
+        """Agree on allocation manifests and UB-dependent routing before reserving memory."""
+        needs_ub = any(
+            spec.get("route_mode") == "bounded_device" or spec.get("forward_dispatch_dtype") == "mxfp8"
+            or spec.get("shared_single_axis") or spec.get("fuse_token_permute")
+            for spec in specifications
+        )
+        has_ub, local_error = True, None
+        if needs_ub:
+            try:
+                index = torch.device(device).index if device is not None else None
+                index = torch.npu.current_device() if index is None else index
+                size = device_ub_bytes(index)
+                has_ub = size is not None and size > 0
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                # Converge lookup errors before any rank enters symmetric allocation.
+                local_error = error
         if self.spec.ep_size == 1:
-            return
+            if local_error is not None:
+                raise local_error
+        else:
+            has_ub = self._agree_distributed_configuration(specifications, has_ub, local_error)
+        return has_ub
+
+    def _agree_distributed_configuration(
+        self, specifications: tuple[Mapping[str, Any], ...], has_ub: bool, local_error: Exception | None,
+    ) -> bool:
+        """Keep capability votes separate from the equal configuration fields."""
         fields = ("local_num_tokens", "max_local_num_tokens", "hidden_size", "intermediate_size",
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
-                  "ep_size", "auto_tokens",
-                  "precision", "transport_engine", "ready_depth", "schedule_policy", "lowering",
-                  "batch_experts", "nominal_schedule", "hot_replica", "planner_key", "replica_bank")
+                  "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
+                  "ep_size", "auto_tokens", "route_mode", "device_route_token_bound",
+                  "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
+                  "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
+                  "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
+                  "shared_compute_split", "input_replay_quant", "forward_schedule", "backward_schedule",
+                  "batch_experts", "nominal_schedule",
+                  "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
-        manifest = ("dynamic_tokens_v3", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
+        manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
-        # Resource groups must have the same order as their symmetric allocations.
-        manifests = [None] * self.spec.ep_size
-        dist.all_gather_object(manifests, manifest, group=self.spec.ep_group)
-        if any(value != manifests[0] for value in manifests):
+        failure = None if local_error is None else _collective.failure_report(local_error)
+        reports = [None] * self.spec.ep_size
+        dist.all_gather_object(reports, (manifest, has_ub, failure), group=self.spec.ep_group)
+        if any(report[0] != manifest for report in reports):
             raise ValueError("MegaMoe resource configurations differ across EP ranks")
-
+        _, capabilities, failures = zip(*reports)
+        if any(failures):
+            details = _collective.format_collective_failures(failures)
+            raise RuntimeError(f"MegaMoE UB capacity lookup failed on {details}") from local_error
+        return all(capabilities)
 
     def close(self) -> None:
         """Release the workspace and leave the shared SHMEM lifecycle."""

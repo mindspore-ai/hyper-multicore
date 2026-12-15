@@ -2,7 +2,6 @@
 """Versioned MX GMM side records; the existing runtime task ABI stays unchanged."""
 
 import ctypes
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -43,6 +42,14 @@ class MxGmmDescriptor(ctypes.LittleEndianStructure):
     )]
 
 
+def resolve_mx_gmm_tile(tile: str | None = None) -> str:
+    """Resolve the configured GMM tile before encoding a descriptor."""
+    tile = 't6' if tile is None else tile
+    if tile not in MX_GMM_TILES:
+        raise ValueError(f'Unsupported MX GMM tile: {tile}; expected one of {tuple(MX_GMM_TILES)}')
+    return tile
+
+
 def make_mx_gmm_descriptor(
     *, layout: str, m: int, n: int, k: int,
     x_scale_position: int, w_scale_position: int,
@@ -55,13 +62,11 @@ def make_mx_gmm_descriptor(
 
     Group-list offset selects an expert endpoint in the original cumulative list.
     The worker replaces M (NN/NT) or K (TN) with that expert's actual received rows.
-    Set HYPER_MULTICORE_MX_GMM_TILE before plan construction, or pass an explicit tile choice.
+    The task builder may supply an explicit tile; the standard path uses t6.
     """
     if layout not in MX_GMM_LAYOUTS:
         raise ValueError(f'Unsupported MX GMM layout: {layout}')
-    tile = os.environ.get('HYPER_MULTICORE_MX_GMM_TILE', 't6') if tile is None else tile
-    if tile not in MX_GMM_TILES:
-        raise ValueError(f'Unsupported MX GMM tile: {tile}; expected one of {tuple(MX_GMM_TILES)}')
+    tile = resolve_mx_gmm_tile(tile)
     if cube_count <= 0 or not 0 <= cube_index < cube_count:
         raise ValueError(f'Invalid MX cube worker {cube_index}/{cube_count}')
     values = {"m": m, "n": n, "k": k, "x_scale_position": x_scale_position, "w_scale_position": w_scale_position,
@@ -120,6 +125,8 @@ class Mxfp8GmmFillConfig:
     w_scale: int
     workers: int
     records: list
+    tile: str | None = None
+    first: bool = False
 
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime tasks and keep their descriptor indices in sync."""
@@ -135,5 +142,6 @@ class Mxfp8GmmFillConfig:
                     w_scale_offset=0 if self.layout == 'TN' else expert * self.n * self.k // 32,
                     y_offset=expert * self.m * self.n * op.outputs[0].dtype_size if self.layout == 'TN' else 0,
                     output_dtype=MX_GMM_OUTPUT_FP32 if op.outputs[0].dtype_size == 4 else MX_GMM_OUTPUT_BF16,
+                    tile=self.tile,
                 ))
-        fill_expert_compute_tasks(cfg, op, tsv, MX_GMM_TASK_TYPE, self.workers, False, indices, cube=True)
+        fill_expert_compute_tasks(cfg, op, tsv, MX_GMM_TASK_TYPE, self.workers, self.first, indices, cube=True)

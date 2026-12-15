@@ -32,6 +32,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts
+from hyper_multicore.experimental import MegaMoeTuningOptions
 from tests.common.multicore.moe_reference import TorchExperts
 from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts as _MegaMoeExperts
 
@@ -223,6 +224,7 @@ def new_layers(
     capacity_growth_factor: float | None = None,
     dispatch_mode: str | None = None,
     expert_weight_layout: str = "EIO",
+    tuning_options: MegaMoeTuningOptions | None = None,
 ) -> tuple[MegaMoeExperts, torch.nn.Module]:
     """Construct parameter-aligned MegaMoe and common expert layers.
 
@@ -232,20 +234,25 @@ def new_layers(
         dispatch_mode: MegaMoe dispatch transport.
         capacity_growth_factor: Optional push growth multiplier.
         expert_weight_layout: Public expert parameter layout.
+        tuning_options: Explicit executor tuning.
 
     Returns:
         MegaMoe and common expert modules with identical local parameters.
     """
     common_moe = new_common_moe(shape)
     mode = dispatch_mode or os.getenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
+    if tuning_options is None:
+        tuning_options = MegaMoeTuningOptions(
+            dispatch_mode=mode,
+            initial_capacity_factor=initial_capacity_factor if mode == "push" else None,
+            capacity_growth_factor=capacity_growth_factor if mode == "push" else None,
+        )
     mega = _MegaMoeExperts(
         hidden_size=shape.hidden_size,
         intermediate_size=shape.intermediate_size,
         num_experts=shape.num_experts,
         top_k=shape.top_k,
-        dispatch_mode=mode,
-        initial_capacity_factor=initial_capacity_factor if mode == "push" else None,
-        capacity_growth_factor=capacity_growth_factor if mode == "push" else None,
+        tuning_options=tuning_options,
         expert_weight_layout=expert_weight_layout,
         ep_group=dist.group.WORLD,
     ).to(device=DEVICE, dtype=torch.bfloat16)

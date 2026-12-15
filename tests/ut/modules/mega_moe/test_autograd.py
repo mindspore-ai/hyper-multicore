@@ -295,7 +295,7 @@ class TestMegaMoeFunction(unittest.TestCase):
                 """Bind the test inputs to the current prepared route."""
                 prepared = SimpleNamespace(
                     routed_tokens=values.detach().repeat_interleave(2, dim=0),
-                    metadata=route, unpermute_mapping=mapping,
+                    metadata=route, unpermute_mapping=mapping, forward_preparation=None,
                 )
                 return function_module.execute_mega_moe_with_permutation(
                     values, ids, first, second, prepared, plan, workspace,

@@ -1,15 +1,22 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 #include <ATen/ATen.h>
 #include <torch/library.h>
-#include "csrc/cached_op_api.h"
+#include "csrc/mxfp8_byte_tensor_list.h"
+#include "common/mega_moe/contracts/mx_launch_descriptor.h"
 
 namespace {
+using ByteBuffers = hyper_multicore::mxfp8_binding::ByteTensorList;
+static_assert(std::is_same_v<std::tuple_element_t<0, decltype(CopyTypesV2(std::declval<ByteBuffers&>()))>,
+                             std::vector<TensorStructPtr>>);
+static_assert(std::is_same_v<std::tuple_element_t<0, decltype(ConvertTypes(std::declval<ByteBuffers&>()))>,
+                             aclTensorList*>);
 void ValidateMoeBuffers(at::TensorList buffers, const at::Tensor& runtime, const at::Tensor& events,
                        const at::Tensor& diagnostic, const at::Tensor& launch) {
-  TORCH_CHECK(!buffers.empty() && buffers.size() <= 64, "MXFP8 MegaMoE requires 1..64 buffers");
+  TORCH_CHECK(!buffers.empty() && buffers.size() <= MulticoreMx::MX_BUFFER_LIMIT,
+              "MXFP8 MegaMoE requires 1..", MulticoreMx::MX_BUFFER_LIMIT, " buffers");
   for (const auto& buffer : buffers) {
-    TORCH_CHECK(buffer.scalar_type() == at::kByte && buffer.is_contiguous() && buffer.dim() == 1,
-                "MXFP8 MoE buffers must be contiguous UINT8 vectors");
+    TORCH_CHECK(buffer.is_contiguous(),
+                "MXFP8 task buffers must be contiguous; implicit copies are forbidden");
     TORCH_CHECK(buffer.device() == runtime.device(), "MXFP8 MoE buffers must use the runtime NPU device");
   }
   for (const auto& resource : {runtime, events, diagnostic, launch}) {
@@ -17,19 +24,26 @@ void ValidateMoeBuffers(at::TensorList buffers, const at::Tensor& runtime, const
                 "MXFP8 MoE runtime resources must be contiguous UINT8 vectors");
     TORCH_CHECK(resource.device() == runtime.device(), "MXFP8 MoE resources must use one NPU device");
   }
-  TORCH_CHECK(launch.numel() == 592, "MXFP8 MoE launch descriptor must contain 592 bytes");
+  TORCH_CHECK(launch.numel() == sizeof(MulticoreMx::MxLaunchDescriptor),
+              "MXFP8 MoE launch descriptor has the wrong byte length");
 }
 void MegaMoeMxfp8(at::TensorList buffers, const at::Tensor& runtime, const at::Tensor& events,
                    const at::Tensor& diagnostic, const at::Tensor& launch) {
   ValidateMoeBuffers(buffers, runtime, events, diagnostic, launch);
+  const hyper_multicore::mxfp8_binding::ByteTensorList byte_buffers{buffers, {}};
+  RECORD_FUNCTION("hmc_prepare/mxfp8/native_submit", c10::ArrayRef<c10::IValue>{});
   int64_t count = buffers.size();
-  HYPER_EXEC_NPU_CMD_EXT(aclnnHyperMegaMoeMxfp8, buffers, runtime, events, diagnostic, launch, buffers, count);
+  HYPER_EXEC_NPU_CMD_EXT(aclnnHyperMegaMoeMxfp8, byte_buffers, runtime, events, diagnostic,
+                         launch, byte_buffers, count);
 }
 void MegaMoeMxfp8Grad(at::TensorList buffers, const at::Tensor& runtime, const at::Tensor& events,
                        const at::Tensor& diagnostic, const at::Tensor& launch) {
   ValidateMoeBuffers(buffers, runtime, events, diagnostic, launch);
+  const hyper_multicore::mxfp8_binding::ByteTensorList byte_buffers{buffers, {}};
+  RECORD_FUNCTION("hmc_prepare/mxfp8/native_submit", c10::ArrayRef<c10::IValue>{});
   int64_t count = buffers.size();
-  HYPER_EXEC_NPU_CMD_EXT(aclnnHyperMegaMoeMxfp8Grad, buffers, runtime, events, diagnostic, launch, buffers, count);
+  HYPER_EXEC_NPU_CMD_EXT(aclnnHyperMegaMoeMxfp8Grad, byte_buffers, runtime, events, diagnostic,
+                         launch, byte_buffers, count);
 }
 }  // namespace
 
@@ -38,7 +52,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "Tensor(d!) diagnostic, Tensor launch_metadata) -> ()");
   m.def("mega_moe_mxfp8_grad(Tensor(a!)[] buffers, Tensor(b!) runtime_config, Tensor(c!) events, "
         "Tensor(d!) diagnostic, Tensor launch_metadata) -> ()");
-  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 3; });
+  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 26; });
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("mega_moe_mxfp8", &MegaMoeMxfp8);

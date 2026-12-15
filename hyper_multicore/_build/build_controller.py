@@ -116,6 +116,7 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
     env = adapter_environment(python, isolated=run.isolated)
     architectures = sorted({str(sdk["npu_arch"]) for sdk in sdks.values()})
     definitions = [
+        f"-DHP_ROUTE_SORT_HEADERS={common.parent / 'route-sort-headers'}",
         f"-DHP_MULTICORE_VENDOR_ROOT={common / 'lib/vendors/hyper_multicore_nn'}",
         f"-DHP_MULTICORE_NPU_ARCHS={';'.join(architectures)}",
     ]
@@ -413,7 +414,16 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                HP_OPS_TENSOR_SOURCE=prepared.get("ops_tensor_source", ""),
                HP_VENDOR_HOST_IDENTITY=prepared["host_input_identity"])
     build_vendors(command, prepared["pending"], args.jobs, run, env)
+    if "arch35" in sdks:
+        run.commands([str(python), str(ROOT / "hyper_multicore/_build/assemble_multicore_source.py"),
+                      "--route-sort-headers", "--ops-transformer-source", prepared["ops_transformer_source"],
+                      "--work-dir", str(directory / "route-sort-headers")], label="route-sort-headers", env=env)
     run.commands(command + ["--phase", "merge"], label="common-merge", env=env)
+    if "arch35" in sdks:
+        tiler = common / HELPERS.TYPED_MXFP8_TILER_LIBRARY
+        run.commands(["bash", str(ROOT / "scripts/build_qbmm_tiling.sh"), str(tiler)],
+                     label="compile-mxfp8-host-tiler", env=env)
+        validate_elf(tiler, platform.machine(), run.commands, env)
     run.vendor_requests = [json.loads(p.read_text())
                            for p in sorted((directory / "work").glob("vendor-request-*.json"))]
     for request in run.vendor_requests:
@@ -713,6 +723,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     """Expose default local-framework builds and the explicit complete release matrix."""
     args = parse_arguments()
+    try:
+        HELPERS.validate_build_python()
+    except ValueError as error:
+        message(str(error), "ERROR")
+        raise SystemExit(1) from None
     NATIVE.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     acquired = False

@@ -137,7 +137,7 @@ ctest --test-dir /path/to/shmem-build -R '^shmem_(config|device_identity)$' --ou
 
 ### NPU 用例执行
 
-launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套一层 torchrun，也不要直接运行 `_test_*.py`。
+launcher 已经负责启动分布式 worker，以下 pytest 命令直接运行即可。手工单卡回放见对应小节。
 
 ### NPU 入口与设备数
 
@@ -146,7 +146,10 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令不要再套�
 | [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图、符号解析并发和 Tensor dump |
 | [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
-| [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2、4 或 8 | A3 BF16 HotReplica Push/Pull、EP8 compact 反向与精度、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
+| [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2、4 或 8 | Atlas A3系列产品的 BF16 HotReplica Push/Pull、EP8 compact 反向与精度、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
+| [MXFP8 Token Wave](torch/test_mega_moe.py) | 8 张卡，Ascend 950PR&950DT系列产品 | UDMA Pull 和 MXFP8 索引 Push。覆盖 256/512 行、Wave 和 task 采集、变长和零 token。已验证规格包括 32 AIC/卡。 |
+| [MXFP8 框架回调](torch/test_mega_moe.py) | 2 张卡，Ascend 950PR&950DT系列产品 | FC1 激活换出、外部梯度缓冲、交错调用、跨流与 EP 失败传播 |
+| [test_mega_moe_device_route.py](torch/test_mega_moe_device_route.py) | 按用例为 1 或 2 | 精确与有界路由、合成 EP64、连续下发、非法计数拒绝及 BF16/MXFP8 有界路由训练。MXFP8 需要 Ascend 950PR&950DT系列产品。 |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |
 | [test_mega_moe_profiling.py](torch/test_mega_moe_profiling.py)、[test_mega_moe_tensor_dump.py](torch/test_mega_moe_tensor_dump.py) | 2 | kernel trace 和 tensor dump |
 | [shmem/test_binding.py](torch/shmem/test_binding.py) | 按用例为 1 或 2 | 分配、释放、通信、stream 顺序、错误及原生日志 |
@@ -199,6 +202,35 @@ python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_numerical_modes -v 
 每种配置分别执行普通 forward/backward 和 non-reentrant checkpoint，检查输出、输入梯度、
 路由概率梯度及两组专家权重梯度，并确认 checkpoint 实际触发重算。
 六种配置中穿插覆盖 push/pull 和 EIO/EOI；输入包含 `gate=0.625, limit=0.5` 的位置判别值、up clamp 边界、选中概率为零及冷专家。
+
+### MXFP8 概率及选择性重算验收
+
+在 Ascend 950PR&950DT系列产品上，使用与当前环境配套的 native 制品。第一项是单卡独立 CANN 参考，需安装与 CANN
+版本匹配的 `cann_ops_nn` Torch 扩展。它检查 FC2 前后加权、路由及共享重算的输出和全部梯度。
+第二项是双卡 Push/Pull 回归，覆盖零概率、冷专家、尾块、多个待反向前向和乱序反向，并在反向前替换物理权重轴。
+
+```bash
+python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective_oracle -v -s
+python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective_recompute -v -s
+```
+
+需要从源码根目录手工回放单卡结果时，可直接运行以下入口。它们使用同一个 `cann_ops_nn` 参考。
+
+```bash
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --output /tmp/mxfp8-routed-shared.json
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --case shared-swiglu --output /tmp/mxfp8-swiglu.json
+python -m tests.torch._test_mega_moe_mxfp8_bitwise --case shared-streamk --output /tmp/mxfp8-streamk.json
+```
+
+### MXFP8 Token Wave 与框架回调验收
+
+前两项使用 8 卡验证 Pull 和索引 Push 的 Wave 执行，第三项使用 2 卡验证框架回调。各入口独立执行。
+
+```bash
+python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_mxfp8_token_wave -v -s
+python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_mxfp8_token_wave_indexed_push -v -s
+python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_mxfp8_framework_callbacks -v -s
+```
 
 ### 组件或完整套件
 

@@ -155,9 +155,9 @@ def _uses_explicit_queues(spec: MegaMoeSpec) -> bool:
     """Validate the device-specific queue and lowering contract."""
     explicit_queues = spec.architecture == 3510
     if explicit_queues and (spec.batch_experts or spec.nominal_schedule or spec.lowering == "compact"):
-        raise ValueError("arch35 requires dense per-expert lowering")
+        raise ValueError("NPU_ARCH=3510 requires dense per-expert lowering")
     if not explicit_queues and spec.schedule_policy != "auto":
-        raise ValueError("Named MegaMoE schedule policies require arch35")
+        raise ValueError("Named MegaMoE schedule policies require NPU_ARCH=3510")
     return explicit_queues
 
 
@@ -255,8 +255,6 @@ def _schedule_arch22(
     compact, replica_pipeline, reserve_merge_workers,
 ) -> None:
     """Configure dependency lookahead, projection waves and replica consumers."""
-    if not compact and spec.ready_depth not in (None, 0):
-        raise ValueError("Ready lookahead on arch22 requires compact lowering")
     policy = MegaMoeSchedulePolicy(
         vector_ready_queue=bool(compact),
         vector_ready_depth=256 if spec.ready_depth is None else spec.ready_depth,
@@ -344,7 +342,7 @@ def build_mega_moe_plan(
     if replica_pipeline and (spec.architecture != 2201 or spec.batch_experts):
         raise ValueError("BF16 replica pipeline requires per-expert GMMs")
     if reserve_merge_workers and not replica_pipeline:
-        raise ValueError("A3 replica merge workers require a split-weight replica plan")
+        raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
         spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(

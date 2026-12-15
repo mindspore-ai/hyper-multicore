@@ -1,0 +1,389 @@
+--- a/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
++++ b/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
+@@ -62,10 +62,17 @@
+ constexpr uint32_t FP8_E4M3_MAX = 0x3b124925;
+ 
+ struct SingleAxisPolicy {
++    static constexpr bool ENABLE_FIRST_AXIS = true;
+     static constexpr bool ENABLE_SECOND_AXIS = false;
+ };
+ 
+ struct DualAxisPolicy {
++    static constexpr bool ENABLE_FIRST_AXIS = true;
++    static constexpr bool ENABLE_SECOND_AXIS = true;
++};
++
++struct ColumnAxisPolicy {
++    static constexpr bool ENABLE_FIRST_AXIS = false;
+     static constexpr bool ENABLE_SECOND_AXIS = true;
+ };
+ 
+@@ -415,13 +422,15 @@
+     pipe_->InitBuffer(inQueue_, DB_BUFFER, packed384_ ? inBufferSize : inBufferSize * DIGIT_TWO);
+     pipe_->InitBuffer(swigluBuf_, inBufferSize + (packed384_ ? platform::GetVRegSize() : 0));
+     const uint32_t outputQueueDepth = packed384_ || ((hasWeight_ || outputOrigin_) && !shareOrigin_) ? 1U : DB_BUFFER;
+-    pipe_->InitBuffer(outQueue1_, outputQueueDepth, inHalfSize_);
+-    pipe_->InitBuffer(mxScaleQueue1_, outputQueueDepth, mxScale1BufferSize);
++    if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++        pipe_->InitBuffer(outQueue1_, outputQueueDepth, inHalfSize_);
++        pipe_->InitBuffer(mxScaleQueue1_, outputQueueDepth, mxScale1BufferSize);
++        pipe_->InitBuffer(mxScale1ReciprocalBuf_, mxScale1BufferSize);
++    }
+     if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {
+         pipe_->InitBuffer(outQueue2_, outputQueueDepth, inHalfSize_);
+         pipe_->InitBuffer(mxScaleQueue2_, outputQueueDepth, mxScale2BufferSize);
+     }
+-    pipe_->InitBuffer(mxScale1ReciprocalBuf_, mxScale1BufferSize);
+     pipe_->InitBuffer(mxScale2ReciprocalBuf_, tmpScale2BufferSize);
+     if (hasWeight_) {
+         pipe_->InitBuffer(weightQueue_, 1, ubRowCount_ * sizeof(float));
+@@ -618,14 +627,19 @@
+             PipeBarrier<PIPE_ALL>();
+ #endif
+             // ---- ComputeAll (scale + quantize) — same as dynamic_mx_quant_with_dual_axis ----
+-            LocalTensor<uint8_t> mxScale1 = mxScaleQueue1_.template AllocTensor<uint8_t>();
+-            LocalTensor<uint8_t> y1 = outQueue1_.template AllocTensor<uint8_t>();
+-            LocalTensor<uint16_t> mxScale1Reciprocal = mxScale1ReciprocalBuf_.template Get<uint16_t>();
++            LocalTensor<uint8_t> mxScale1;
++            LocalTensor<uint8_t> y1;
++            __ubuf__ uint8_t* y1Addr = nullptr;
++            __ubuf__ uint8_t* ms1Addr = nullptr;
++            __ubuf__ uint16_t* ms1RecipAddr = nullptr;
++            if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++                mxScale1 = mxScaleQueue1_.template AllocTensor<uint8_t>();
++                y1 = outQueue1_.template AllocTensor<uint8_t>();
++                y1Addr = (__ubuf__ uint8_t*)y1.GetPhyAddr();
++                ms1Addr = (__ubuf__ uint8_t*)mxScale1.GetPhyAddr();
++                ms1RecipAddr = (__ubuf__ uint16_t*)mxScale1ReciprocalBuf_.template Get<uint16_t>().GetPhyAddr();
++            }
+             LocalTensor<uint16_t> mxScale2Reciprocal = mxScale2ReciprocalBuf_.template Get<uint16_t>();
+-
+-            auto y1Addr = (__ubuf__ uint8_t*)y1.GetPhyAddr();
+-            auto ms1Addr = (__ubuf__ uint8_t*)mxScale1.GetPhyAddr();
+-            auto ms1RecipAddr = (__ubuf__ uint16_t*)mxScale1Reciprocal.GetPhyAddr();
+             auto ms2RecipAddr = (__ubuf__ uint16_t*)mxScale2Reciprocal.GetPhyAddr();
+             __ubuf__ uint8_t* y2Addr = nullptr;
+             __ubuf__ uint8_t* ms2Addr = nullptr;
+@@ -645,8 +659,10 @@
+             } else {
+                 QuantizeRegularTile(static_cast<uint16_t>(calcPadRowAlgin), quantBuffers);
+             }
+-            mxScaleQueue1_.template EnQue(mxScale1);
+-            outQueue1_.template EnQue(y1);
++            if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++                mxScaleQueue1_.template EnQue(mxScale1);
++                outQueue1_.template EnQue(y1);
++            }
+             if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {
+                 mxScaleQueue2_.template EnQue(mxScale2);
+                 outQueue2_.template EnQue(y2);
+@@ -757,9 +773,11 @@
+ {
+     // No reshape or extra allocation: 64 real rows of 384 elements are scanned
+     // as 96 contiguous 256-element segments. Every 32-element MX group is intact.
+-    const uint16_t axis1SegmentCount = paddedRows * PACKED_COLS / ONCE_ROW_LEN;
+-    ComputeScaleCuBLAS<true>(ONCE_ROW_LEN, axis1SegmentCount, buffers.activation, buffers.y1, buffers.scale1,
+-                             buffers.reciprocal1, buffers.scale2, buffers.reciprocal2);
++    if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++        const uint16_t axis1SegmentCount = paddedRows * PACKED_COLS / ONCE_ROW_LEN;
++        ComputeScaleCuBLAS<true>(ONCE_ROW_LEN, axis1SegmentCount, buffers.activation, buffers.y1, buffers.scale1,
++                                 buffers.reciprocal1, buffers.scale2, buffers.reciprocal2);
++    }
+     if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {
+         // Axis 2 must use real rows, not the contiguous axis-1 segment view.
+         ComputePackedSecondAxis(buffers.activation, buffers.reciprocal2, buffers.scale2, buffers.y2);
+@@ -1234,10 +1252,12 @@
+                                                                                                        dataLen);
+             Reg::And(x0Abs, (Reg::RegTensor<uint16_t>&)x0, absMask, maskAll);
+             Reg::And(x1Abs, (Reg::RegTensor<uint16_t>&)x1, absMask, maskAll);
+-            Reg::Max(absMaxDim1, x0Abs, x1Abs, maskAll);
+-            Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
+-            Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(tempMaxAddr, absMaxDim1, ureg,
+-                                                                            dataLen / BLOCK_SIZE);
++            if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++                Reg::Max(absMaxDim1, x0Abs, x1Abs, maskAll);
++                Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
++                Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(tempMaxAddr, absMaxDim1, ureg,
++                                                                                dataLen / BLOCK_SIZE);
++            }
+             if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS && !packedAxis1) {
+                 Reg::Max(scale2Slot0Part0, scale2Slot0Part0, x0Abs, maskAll);
+                 Reg::Max(scale2Slot0Part1, scale2Slot0Part1, x1Abs, maskAll);
+@@ -1248,117 +1268,121 @@
+                                                                                                        dataLen);
+             Reg::And(x0Abs, (Reg::RegTensor<uint16_t>&)x0, absMask, maskAll);
+             Reg::And(x1Abs, (Reg::RegTensor<uint16_t>&)x1, absMask, maskAll);
+-            Reg::Max(absMaxDim1, x0Abs, x1Abs, maskAll);
+-            Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
+-            Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(tempMaxAddr, absMaxDim1, ureg,
+-                                                                            dataLen / BLOCK_SIZE);
++            if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++                Reg::Max(absMaxDim1, x0Abs, x1Abs, maskAll);
++                Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX>(absMaxDim1, absMaxDim1, maskAll);
++                Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(tempMaxAddr, absMaxDim1, ureg,
++                                                                                dataLen / BLOCK_SIZE);
++            }
+             if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS && !packedAxis1) {
+                 Reg::Max(scale2Slot1Part0, scale2Slot1Part0, x0Abs, maskAll);
+                 Reg::Max(scale2Slot1Part1, scale2Slot1Part1, x1Abs, maskAll);
+             }
+         }
+-        Reg::StoreUnAlignPost(tempMaxAddr, ureg, 0);
+-        if constexpr (packedAxis1) {
+-            // Packed tails can contain only three virtual rows: maxima stores
+-            // must finish before phase 2 reads the same UB, regardless of latency.
+-            Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+-        }
+-
+-        Reg::Duplicate(invMax, localInvDtypeMax);
+-
+-        // Phase 2: convert 64 cached maxima per VF, then scatter eight rows
+-        // back to the original 32-byte-aligned scale/reciprocal layout.
+-        __ubuf__ uint16_t* readMaxAddr = mxScale2ReciprocalAddr;
+-        uint16_t scaleCount = dataLen / BLOCK_SIZE;
+-        uint16_t batchCount = ops::CeilDiv(static_cast<uint16_t>(blockCount * scaleCount),
+-                                           static_cast<uint16_t>(VF_LEN_FP32));
+-        for (uint16_t j = 0; j < batchCount; j++) {
+-            Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_UNPACK_B16>(
+-                absMaxDim1, readMaxAddr, VF_LEN_FP32);
+-            Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>((Reg::RegTensor<float>&)max32,
+-                                                          (Reg::RegTensor<xDtype>&)absMaxDim1, maskAll);
+-            SwigluGroupQuantAxis1::EncodeMxScale<true>(extractExp, halfScale, (Reg::RegTensor<float>&)max32, invMax,
+-                                                       maskAll32);
+-            Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(scale16, extractExp);
+-            Reg::Pack<uint8_t, uint16_t, Reg::HighLowPart::LOWEST>(scale8Reg, scale16);
+-            Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(recip16Reg, halfScale);
+-
++        if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++            Reg::StoreUnAlignPost(tempMaxAddr, ureg, 0);
+             if constexpr (packedAxis1) {
+-                Reg::MaskReg compactMask = Reg::CreateMask<uint8_t, Reg::MaskPattern::VL64>();
+-                Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE>(mxScale1Addr, scale8Reg, VF_LEN_FP32,
+-                                                                             compactMask);
+-            }
+-            for (uint16_t k = 0; k < 8; k++) {
+-                if constexpr (!packedAxis1) {
+-                    Reg::Arange(extractIdx, static_cast<int8_t>(k * 8));
+-                    Reg::Gather(scale8Row, scale8Reg, (Reg::RegTensor<uint8_t>&)extractIdx);
+-                    Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE>(mxScale1Addr, scale8Row, UB_BLOCK_SIZE,
+-                                                                                 maskReduceB8);
++                // Packed tails can contain only three virtual rows: maxima stores
++                // must finish before phase 2 reads the same UB, regardless of latency.
++                Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
++            }
++
++            Reg::Duplicate(invMax, localInvDtypeMax);
++
++            // Phase 2: convert 64 cached maxima per VF, then scatter eight rows
++            // back to the original 32-byte-aligned scale/reciprocal layout.
++            __ubuf__ uint16_t* readMaxAddr = mxScale2ReciprocalAddr;
++            uint16_t scaleCount = dataLen / BLOCK_SIZE;
++            uint16_t batchCount = ops::CeilDiv(static_cast<uint16_t>(blockCount * scaleCount),
++                                               static_cast<uint16_t>(VF_LEN_FP32));
++            for (uint16_t j = 0; j < batchCount; j++) {
++                Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_UNPACK_B16>(
++                    absMaxDim1, readMaxAddr, VF_LEN_FP32);
++                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>((Reg::RegTensor<float>&)max32,
++                                                              (Reg::RegTensor<xDtype>&)absMaxDim1, maskAll);
++                SwigluGroupQuantAxis1::EncodeMxScale<true>(extractExp, halfScale, (Reg::RegTensor<float>&)max32, invMax,
++                                                           maskAll32);
++                Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(scale16, extractExp);
++                Reg::Pack<uint8_t, uint16_t, Reg::HighLowPart::LOWEST>(scale8Reg, scale16);
++                Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(recip16Reg, halfScale);
++
++                if constexpr (packedAxis1) {
++                    Reg::MaskReg compactMask = Reg::CreateMask<uint8_t, Reg::MaskPattern::VL64>();
++                    Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE>(mxScale1Addr, scale8Reg, VF_LEN_FP32,
++                                                                                 compactMask);
++                }
++                for (uint16_t k = 0; k < 8; k++) {
++                    if constexpr (!packedAxis1) {
++                        Reg::Arange(extractIdx, static_cast<int8_t>(k * 8));
++                        Reg::Gather(scale8Row, scale8Reg, (Reg::RegTensor<uint8_t>&)extractIdx);
++                        Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE>(mxScale1Addr, scale8Row, UB_BLOCK_SIZE,
++                                                                                     maskReduceB8);
++                    }
++                    Reg::Arange(extractIdx, static_cast<int8_t>(k * 16));
++                    Reg::Gather((Reg::RegTensor<uint8_t>&)recip16Row, (Reg::RegTensor<uint8_t>&)recip16Reg,
++                                (Reg::RegTensor<uint8_t>&)extractIdx);
++                    Reg::StoreAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(
++                        mxScale1ReciprocalAddr, recip16Row, SCALE1_RECIPROCAL_ROW_ELEMS, maskReduceB16);
+                 }
+-                Reg::Arange(extractIdx, static_cast<int8_t>(k * 16));
+-                Reg::Gather((Reg::RegTensor<uint8_t>&)recip16Row, (Reg::RegTensor<uint8_t>&)recip16Reg,
+-                            (Reg::RegTensor<uint8_t>&)extractIdx);
+-                Reg::StoreAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(
+-                    mxScale1ReciprocalAddr, recip16Row, SCALE1_RECIPROCAL_ROW_ELEMS, maskReduceB16);
+             }
+-        }
+-
+-        if constexpr (packedAxis1) {
+-            // The quantizer consumes reciprocals written by phase 2.
+-            Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+-        }
+-        // Generate y1 immediately after scale1 while staying in the same vector scope.
+-        Reg::MaskReg maskAllB8 = Reg::CreateMask<uint8_t, Reg::MaskPattern::ALL>();
+-        Reg::RegTensor<uint16_t> scaleForMulFP16;
+-        Reg::RegTensor<float> scaleForMulFP32;
+-        Reg::RegTensor<float> x0ZeroFP32;
+-        Reg::RegTensor<float> x0OneFP32;
+-        Reg::RegTensor<float> x1ZeroFP32;
+-        Reg::RegTensor<float> x1OneFP32;
+-        Reg::RegTensor<y1Dtype> x0ZeroFP8;
+-        Reg::RegTensor<y1Dtype> x0OneFP8;
+-        Reg::RegTensor<y1Dtype> x1ZeroFP8;
+-        Reg::RegTensor<y1Dtype> x1OneFP8;
+-        __ubuf__ xDtype* xReadAddr = xAddrBase;
+-        __ubuf__ uint16_t* recipReadAddr = reciprocalBase;
+ 
+-        for (uint16_t i = 0; i < blockCount; i++) {
+-            Reg::LoadAlign<xDtype, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_DINTLV_B16>(
+-                x0, x1, xReadAddr, dataLen);
+-            Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_E2B_B16>(
+-                scaleForMulFP16, recipReadAddr, SCALE1_RECIPROCAL_ROW_ELEMS);
+-
+-            if constexpr (IsSameType<xDtype, half>::value) {
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x0ZeroFP32, x0, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x0OneFP32, x0, maskAll);
+-                Reg::Cast<float, bfloat16_t, CAST_X_TO_FP32_ZERO>(
+-                    scaleForMulFP32, (Reg::RegTensor<bfloat16_t>&)scaleForMulFP16, maskAll);
+-                Reg::Mul(x0ZeroFP32, x0ZeroFP32, scaleForMulFP32, maskAll);
+-                Reg::Mul(x0OneFP32, x0OneFP32, scaleForMulFP32, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x1ZeroFP32, x1, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x1OneFP32, x1, maskAll);
+-                Reg::Mul(x1ZeroFP32, x1ZeroFP32, scaleForMulFP32, maskAll);
+-                Reg::Mul(x1OneFP32, x1OneFP32, scaleForMulFP32, maskAll);
+-            } else {
+-                Reg::Mul(x0, x0, (Reg::RegTensor<xDtype>&)scaleForMulFP16, maskAll);
+-                Reg::Mul(x1, x1, (Reg::RegTensor<xDtype>&)scaleForMulFP16, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x0ZeroFP32, x0, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x0OneFP32, x0, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x1ZeroFP32, x1, maskAll);
+-                Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x1OneFP32, x1, maskAll);
+-            }
+-            SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 0>(x0ZeroFP8, x0ZeroFP32, maskAll);
+-            SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 2>(x0OneFP8, x0OneFP32, maskAll);
+-            SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 1>(x1ZeroFP8, x1ZeroFP32, maskAll);
+-            SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 3>(x1OneFP8, x1OneFP32, maskAll);
+-            Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
+-                     (Reg::RegTensor<uint8_t>&)x0OneFP8, maskAllB8);
+-            Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
+-                     (Reg::RegTensor<uint8_t>&)x1ZeroFP8, maskAllB8);
+-            Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
+-                     (Reg::RegTensor<uint8_t>&)x1OneFP8, maskAllB8);
+-            Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::StoreDist::DIST_NORM_B8>(
+-                y1Addr, (Reg::RegTensor<uint8_t>&)x0ZeroFP8, dataLen, maskAllB8);
++            if constexpr (packedAxis1) {
++                // The quantizer consumes reciprocals written by phase 2.
++                Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
++            }
++            // Generate y1 immediately after scale1 while staying in the same vector scope.
++            Reg::MaskReg maskAllB8 = Reg::CreateMask<uint8_t, Reg::MaskPattern::ALL>();
++            Reg::RegTensor<uint16_t> scaleForMulFP16;
++            Reg::RegTensor<float> scaleForMulFP32;
++            Reg::RegTensor<float> x0ZeroFP32;
++            Reg::RegTensor<float> x0OneFP32;
++            Reg::RegTensor<float> x1ZeroFP32;
++            Reg::RegTensor<float> x1OneFP32;
++            Reg::RegTensor<y1Dtype> x0ZeroFP8;
++            Reg::RegTensor<y1Dtype> x0OneFP8;
++            Reg::RegTensor<y1Dtype> x1ZeroFP8;
++            Reg::RegTensor<y1Dtype> x1OneFP8;
++            __ubuf__ xDtype* xReadAddr = xAddrBase;
++            __ubuf__ uint16_t* recipReadAddr = reciprocalBase;
++
++            for (uint16_t i = 0; i < blockCount; i++) {
++                Reg::LoadAlign<xDtype, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_DINTLV_B16>(
++                    x0, x1, xReadAddr, dataLen);
++                Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::LoadDist::DIST_E2B_B16>(
++                    scaleForMulFP16, recipReadAddr, SCALE1_RECIPROCAL_ROW_ELEMS);
++
++                if constexpr (IsSameType<xDtype, half>::value) {
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x0ZeroFP32, x0, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x0OneFP32, x0, maskAll);
++                    Reg::Cast<float, bfloat16_t, CAST_X_TO_FP32_ZERO>(
++                        scaleForMulFP32, (Reg::RegTensor<bfloat16_t>&)scaleForMulFP16, maskAll);
++                    Reg::Mul(x0ZeroFP32, x0ZeroFP32, scaleForMulFP32, maskAll);
++                    Reg::Mul(x0OneFP32, x0OneFP32, scaleForMulFP32, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x1ZeroFP32, x1, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x1OneFP32, x1, maskAll);
++                    Reg::Mul(x1ZeroFP32, x1ZeroFP32, scaleForMulFP32, maskAll);
++                    Reg::Mul(x1OneFP32, x1OneFP32, scaleForMulFP32, maskAll);
++                } else {
++                    Reg::Mul(x0, x0, (Reg::RegTensor<xDtype>&)scaleForMulFP16, maskAll);
++                    Reg::Mul(x1, x1, (Reg::RegTensor<xDtype>&)scaleForMulFP16, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x0ZeroFP32, x0, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x0OneFP32, x0, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(x1ZeroFP32, x1, maskAll);
++                    Reg::Cast<float, xDtype, CAST_X_TO_FP32_ONE>(x1OneFP32, x1, maskAll);
++                }
++                SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 0>(x0ZeroFP8, x0ZeroFP32, maskAll);
++                SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 2>(x0OneFP8, x0OneFP32, maskAll);
++                SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 1>(x1ZeroFP8, x1ZeroFP32, maskAll);
++                SwigluGroupQuantAxis1::CastQuantized<y1Dtype, 3>(x1OneFP8, x1OneFP32, maskAll);
++                Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
++                         (Reg::RegTensor<uint8_t>&)x0OneFP8, maskAllB8);
++                Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
++                         (Reg::RegTensor<uint8_t>&)x1ZeroFP8, maskAllB8);
++                Reg::Add((Reg::RegTensor<uint8_t>&)x0ZeroFP8, (Reg::RegTensor<uint8_t>&)x0ZeroFP8,
++                         (Reg::RegTensor<uint8_t>&)x1OneFP8, maskAllB8);
++                Reg::StoreAlign<uint8_t, Reg::PostLiteral::POST_MODE_UPDATE, Reg::StoreDist::DIST_NORM_B8>(
++                    y1Addr, (Reg::RegTensor<uint8_t>&)x0ZeroFP8, dataLen, maskAllB8);
++            }
+         }
+ 
+         if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS && !packedAxis1) {
+@@ -1550,31 +1574,33 @@
+         yCopyOutParams.dstStride = 0;
+     }
+ 
+-    // axis=-1 scale output: shape [M, ceil(N/blockSize)]
+-    uint32_t scale1OutLen = dataLenAlign / BLOCK_SIZE;
++    if constexpr (SecondAxisPolicy::ENABLE_FIRST_AXIS) {
++        // axis=-1 scale output: shape [M, ceil(N/blockSize)]
++        uint32_t scale1OutLen = dataLenAlign / BLOCK_SIZE;
+ 
+-    DataCopyExtParams scale1CopyOutParams = {
+-        outBurst, static_cast<uint32_t>(scale1OutLen * sizeof(uint8_t)), static_cast<uint32_t>(0),
+-        ops::CeilAlign(dimN_, DOUBLE_BLOCK_SIZE) / BLOCK_SIZE - scale1OutLen, static_cast<uint32_t>(0)};
++        DataCopyExtParams scale1CopyOutParams = {
++            outBurst, static_cast<uint32_t>(scale1OutLen * sizeof(uint8_t)), static_cast<uint32_t>(0),
++            ops::CeilAlign(dimN_, DOUBLE_BLOCK_SIZE) / BLOCK_SIZE - scale1OutLen, static_cast<uint32_t>(0)};
+ 
+-    if (packed384_) {
+-        // Packed scale batches are contiguous, matching the original [M, 12] tensor.
+-        scale1CopyOutParams.blockCount = 1;
+-        scale1CopyOutParams.blockLen = blockCount * PACKED_COLS / BLOCK_SIZE;
+-        scale1CopyOutParams.dstStride = 0;
+-    }
++        if (packed384_) {
++            // Packed scale batches are contiguous, matching the original [M, 12] tensor.
++            scale1CopyOutParams.blockCount = 1;
++            scale1CopyOutParams.blockLen = blockCount * PACKED_COLS / BLOCK_SIZE;
++            scale1CopyOutParams.dstStride = 0;
++        }
+ 
+-    LocalTensor<uint8_t> y1Local = outQueue1_.template DeQue<uint8_t>();
+-    if (writeRowOutput_) {
+-        DataCopyPad(yGm1_[yOffset], y1Local, yCopyOutParams);
+-    }
+-    outQueue1_.FreeTensor(y1Local);
++        LocalTensor<uint8_t> y1Local = outQueue1_.template DeQue<uint8_t>();
++        if (writeRowOutput_) {
++            DataCopyPad(yGm1_[yOffset], y1Local, yCopyOutParams);
++        }
++        outQueue1_.FreeTensor(y1Local);
+ 
+-    LocalTensor<uint8_t> mxScale1Local = mxScaleQueue1_.template DeQue<uint8_t>();
+-    if (writeRowOutput_) {
+-        DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++        LocalTensor<uint8_t> mxScale1Local = mxScaleQueue1_.template DeQue<uint8_t>();
++        if (writeRowOutput_) {
++            DataCopyPad(mxScaleGm1_[scale1OutOffset], mxScale1Local, scale1CopyOutParams);
++        }
++        mxScaleQueue1_.FreeTensor(mxScale1Local);
+     }
+-    mxScaleQueue1_.FreeTensor(mxScale1Local);
+ 
+     if constexpr (SecondAxisPolicy::ENABLE_SECOND_AXIS) {
+         LocalTensor<uint8_t> y2Local = outQueue2_.template DeQue<uint8_t>();

@@ -119,6 +119,8 @@ Result<Config> ParseConfig(const ConfigInput &input) {
     config.data_engine = engine == "mte_udma" ? DataEngine::MteUdma : DataEngine::Mte;
   }
 
+  const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
+  config.udma_qp_count = multi_qp ? 2U : 1U;
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
                                       ? std::string_view(*input.bootstrap_endpoint_base)
                                       : kDefaultBootstrapEndpoint;
