@@ -69,9 +69,14 @@ class DeviceBF16Placement(DevicePlacement):
             raise ValueError("BF16 device placement requires contiguous physical expert rows")
         spec = self.parent.spec
         bf16 = spec.partial_weight_grad_dtype != "float32"
-        role = load_bridge().replica_role(
-            placement.copies, placement.route_metadata.group_list, spec.rank_id, bf16,
-        )
+        copies, groups = placement.copies, placement.route_metadata.group_list
+        home, slots = spec.local_experts, placement.borrowed_capacity
+        if groups.numel() == 2 * home + slots:
+            # A joint route interleaves trainable and frozen homes. The role kernel
+            # consumes only trainable home offsets and infers home from the length.
+            copies = copies - (copies.clamp_min(0) // (2 * home)) * home
+            groups = groups[:home + slots]
+        role = load_bridge().replica_role(copies, groups, spec.rank_id, bf16)
         mode = ReplicaExecutionMode.BF16_BAND if bf16 else ReplicaExecutionMode.FP32_BAND
         return ExpertWeightBinding(
             self.pool, placement, spec.expert_weight_layout, device_role=role, ordered_reduction=moon,

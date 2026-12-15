@@ -22,6 +22,15 @@ struct ClassicTasks {
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       worker.replica_launch_ = MulticoreMoE::GetReplicaLaunch(
           worker.runtimeConfigPtr, worker.input_list[Worker::TILING_IDX]);
+#if __NPU_ARCH__ == 2201
+      worker.frozen_bank_ = MulticoreMoE::GetFrozenExpertBank(
+          worker.runtimeConfigPtr, worker.input_list[Worker::TILING_IDX], worker.replica_launch_);
+#else
+      if constexpr (!Backward) {
+        worker.frozen_bank_ = MulticoreMoE::GetFrozenExpertBank(
+            worker.runtimeConfigPtr, worker.input_list[Worker::TILING_IDX], worker.replica_launch_);
+      }
+#endif
       if constexpr (Backward) worker.BindGradientBands();
       if (worker.replica_launch_ && getDiagnosticMode(worker.runtimeConfigPtr) == DeviceDiagnosticMode::CYCLE_PROFILE) {
         worker.replica_trace_ = &recorder;

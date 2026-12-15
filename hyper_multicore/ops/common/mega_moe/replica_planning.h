@@ -103,9 +103,9 @@ __aicore__ inline void FindReplicaGuest(LocalTensor<int32_t> loads, LocalTensor<
     }
 }
 
-__aicore__ inline void FindReplicaExpert(LocalTensor<int32_t> totals, int32_t owner, int32_t home,
+__aicore__ inline void FindReplicaExpert(LocalTensor<int32_t> totals, int32_t start, int32_t end,
                                         int32_t spare, int32_t &expert, int32_t &rows) {
-    for (int32_t e = owner * home; e < (owner + 1) * home; ++e) {
+    for (int32_t e = start; e < end; ++e) {
         const auto available = totals.GetValue(e);
         const auto n = available < 0 ? -available : available;
         if (n > rows && (n - 1) % 64 + 1 <= spare) {
@@ -154,7 +154,8 @@ __aicore__ inline int32_t ChooseReplicaKeep(int32_t rows, int32_t spare, int32_t
 __aicore__ inline bool MultiOwnerPlan(LocalTensor<int32_t> totals, LocalTensor<int32_t> nodes,
                                       LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
                                       LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
-                                      int32_t peers, int32_t home, int32_t cap, bool prefer_whole, bool mapped,
+                                      int32_t peers, int32_t home, int32_t eligible, int32_t cap,
+                                      bool prefer_whole, bool mapped,
                                       bool split = false) {
     const auto degree = loads[Aligned(peers)];
     const auto order = scratch[peers];
@@ -178,7 +179,7 @@ __aicore__ inline bool MultiOwnerPlan(LocalTensor<int32_t> totals, LocalTensor<i
         const int32_t limit = peak > cap ? cap : peak - 1;
         int32_t spare = limit - cold;
         int32_t expert = -1, rows = 0;
-        FindReplicaExpert(totals, owner, home, spare, expert, rows);
+        FindReplicaExpert(totals, owner * home, owner * home + eligible, spare, expert, rows);
         if (expert < 0) break;
         const int32_t keep = ChooseReplicaKeep(rows, spare, peak, limit, cold);
         copies.SetValue(guest, expert);
@@ -202,7 +203,7 @@ __aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor
                                         LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
                                         LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
                                         int32_t peers, int32_t home, int32_t cap, int32_t receive_percent,
-                                        bool &matched) {
+                                        bool &matched, int32_t eligible) {
     int32_t largest_expert = 0;
     int64_t total_rows = 0;
     for (int32_t peer = 0; peer < peers; ++peer) {
@@ -221,13 +222,13 @@ __aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor
     const int32_t goal = target < cap ? static_cast<int32_t>(target) : cap;
     const int64_t fill = ((home + 1LL) * total_rows + scale - 1) / scale * 64;
     matched = (fill < goal && largest_expert <= 3 * fill &&
-               MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home,
+               MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible,
                               static_cast<int32_t>(fill), false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, goal, false, true, true) ||
-        (goal < cap && MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap,
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, goal, false, true, true) ||
+        (goal < cap && MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap,
                                       false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, true) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, false);
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap, true, true) ||
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap, true, false);
     return cap;
 }
 
@@ -255,11 +256,32 @@ __aicore__ inline bool TryBalance(ReplicaCapacityPlan<LocalTensor<int32_t>> plan
     return balance.Build(totals, access, target < limit ? static_cast<int32_t>(target) : limit);
 }
 
+template <class Tensor>
+__aicore__ inline void FinishReplicaMatches(ReplicaCapacityPlan<Tensor> plan, Tensor totals, Tensor remap,
+                                           Tensor logical, Tensor loads, Tensor copies, Tensor nodes,
+                                           Tensor access, int32_t policy) {
+    const int32_t peers = plan.peers, home = plan.home, slots = plan.slots;
+    const int32_t peer_stride = Aligned(peers);
+    // Reuse the input row, transfer order and load scratch. All three
+    // are dead after matching. No additional GM, UB or host decision.
+    hyper_multicore::moe_route::ReplicaCuts<Tensor> cuts{
+        totals, remap, logical, remap[peers], loads, loads[peer_stride], home};
+    cuts.Adjust(copies, peers);
+    if (policy == kSpreadBands || policy == kOrderedBands) {
+        cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
+    }
+    // Keep the single-slot route in the final, banded position.
+    plan.Clear();
+    if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
+    for (int32_t g = 0; g < peers; ++g) plan.ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
+}
+
 template <bool Indexed = false>
 __aicore__ inline void DecideReplicaPlan(
     GM_ADDR node_ids, GM_ADDR mte_edges, GM_ADDR copy_table, GM_ADDR local_map,
     GM_ADDR reduced, int32_t peers, int32_t home, int32_t cap, int32_t source_cap, int32_t top_k,
-    int32_t receive_percent, int32_t bytes, int32_t policy, int32_t slots, GM_ADDR expanded) {
+    int32_t receive_percent, int32_t bytes, int32_t policy, int32_t slots, GM_ADDR expanded,
+    int32_t fixed_tail = 0) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> scratch;
     pipe.InitBuffer(scratch, bytes);
@@ -285,7 +307,8 @@ __aicore__ inline void DecideReplicaPlan(
     const int32_t count = peers * slots, pitch = Aligned(count);
     const auto ids = copies[peer_stride];
     hyper_multicore::moe_route::ReplicaCapacityPlan<LocalTensor<int32_t>> plan{
-        ids, ids[pitch], ids[2 * pitch], peers, home, slots};
+        ids, ids[pitch], ids[2 * pitch], peers, home, slots, fixed_tail};
+    // Both banks contribute to the load. Only the first bank can lend a weight.
     if (policy == kMoonEP) {
         hyper_multicore::moe_route::MoonEPPlan<LocalTensor<int32_t>> moon{
             totals, logical, ids[3 * pitch], loads, loads[peer_stride], loads[2 * peer_stride], plan};
@@ -304,21 +327,11 @@ __aicore__ inline void DecideReplicaPlan(
     const int32_t limit = ReplicaReceiveLimit(sum, peers, receive_percent, cap);
     const bool balanced = TryBalance(plan, totals, access, logical, loads, sum, limit);
     if (!balanced) {
-        MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap, receive_percent, multi);
+        MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap,
+                      receive_percent, multi, home - plan.fixed_tail);
     }
     if (multi) {
-        // Reuse the input row, transfer order and load scratch. All three
-        // are dead after matching. No additional GM, UB or host decision.
-        hyper_multicore::moe_route::ReplicaCuts<LocalTensor<int32_t>> cuts{
-            totals, remap, logical, remap[peers], loads, loads[peer_stride], home};
-        cuts.Adjust(copies, peers);
-        if (policy == kSpreadBands || policy == kOrderedBands) {
-            cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
-        }
-        // Keep the single-slot route in the final, banded position.
-        plan.Clear();
-        if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
-        for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
+        FinishReplicaMatches(plan, totals, remap, logical, loads, copies, nodes, access, policy);
     } else {
         if (!balanced && !plan.Fit(totals, access, loads, logical, limit, cap, receive_percent)) AscendC::Trap();
         // Suppress the narrow source-spreading pass. A negative keep

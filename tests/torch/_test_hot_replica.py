@@ -34,7 +34,7 @@ from hyper_multicore import (
 from hyper_multicore.torch import ops as multicore_ops
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
-from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.experimental import JointMegaMoeExperts, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement
@@ -991,6 +991,70 @@ def test_multirank_weight_publication_and_gradient_return():
         dist.destroy_process_group(ep_group)
     finally:
         dist.destroy_process_group()
+
+
+def test_joint_expert_banks():
+    """Exercise both projection address sets, gradients, replica returns and recompute."""
+
+    with _ep() as (rank, device):
+        torch.manual_seed(753 + rank)
+        hidden, intermediate, home, k = 512, 256, 2, 2
+
+        def _make_bank(rows, train):
+            def _sample(*shape, grad=True):
+                return (torch.randn(*shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_(grad)
+
+            weights = (_sample(home, 2 * intermediate, hidden, grad=train),
+                       _sample(home, hidden, intermediate, grad=train))
+            ids = torch.arange(k, device=device, dtype=torch.int32).expand(rows, k).contiguous()
+            if not train:
+                ids = ids + home
+            probs = torch.rand(rows, k, device=device).softmax(-1).requires_grad_()
+            return _sample(rows, hidden), ids, probs, weights
+
+        cases = tuple(product(("home", "exact", "device"), (False, True)))
+        for mode, before_fc2 in cases:
+            replicated = mode != "home"
+            bounded = mode == "device"
+            numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2)
+            x1, ids1, probs1, weights = _make_bank(512, True)
+            x2, ids2, probs2, frozen = _make_bank(0 if before_fc2 and rank == 0 else 127 + rank, False)
+            planner = HotReplicaPlanner() if replicated else None
+            options = {"device_route_receive_factor": 1.10} if replicated else {}
+            if bounded:
+                options.update(route_mode="bounded_device", device_route_token_bound=640,
+                               device_route_receive_factor=1.60)
+            leaves = (x1, probs1, *weights, x2, probs2)
+            grad = (torch.randn_like(x1), torch.randn_like(x2))
+            with closing(_expert(hidden, intermediate, home, k, dispatch_mode="push", numerics=numerics)) as plain:
+                expected = (plain(x1, ids1, probs1, expert_weights=weights),
+                            plain(x2, ids2, probs2, expert_weights=frozen))
+                gradients = torch.autograd.grad(expected, leaves, grad)
+            primary = _expert(hidden, intermediate, home, k, planner, dispatch_mode="push",
+                              numerics=numerics, **options)
+            with closing(primary) as op, closing(JointMegaMoeExperts(op)) as combined:
+                banks = {"trainable": (x1, ids1, probs1, weights), "frozen": (x2, ids2, probs2, frozen)}
+                if bounded:
+                    with torch.no_grad():
+                        combined(**banks)
+                with _reject_route_readback() if bounded else nullcontext():
+                    with torch.utils.checkpoint.set_checkpoint_early_stop(False):
+                        actual = checkpoint(combined, **banks, use_reentrant=False)
+                    observed = torch.autograd.grad(actual, leaves, grad)
+                assert all(w.grad is None for w in frozen)
+                owner = combined._resource_group.resources.placement  # pylint: disable=protected-access
+                if replicated:
+                    assert owner.statistics["invocations"] == (3 if bounded else 2)
+                _compare(actual, expected)
+                _compare(observed[:2] + observed[4:], gradients[:2] + gradients[4:])
+                if replicated:
+                    pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
+                    assert pool.statistics["device_publications"] >= 2
+                    assert pool.statistics["fused_gradient_returns"] == 1
+                    _compare(observed[2:4], gradients[2:4], atol=2e-4, rtol=2e-2)
+                else:
+                    _compare(observed[2:4], gradients[2:4])
+        _receipt(rank, replica_preweight=cases, recompute=True)
 
 
 if __name__ == "__main__":

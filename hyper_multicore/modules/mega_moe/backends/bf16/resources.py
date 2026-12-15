@@ -19,6 +19,11 @@ import torch
 from ...resources import _MegaMoeExecutionResources
 from .plan import build_mega_moe_plan
 
+def _bank_plan_key(key, frozen_home_experts):
+    """Do not share physical addressing plans with ordinary single-bank calls."""
+    return (key, "frozen_bank", frozen_home_experts) if frozen_home_experts else key
+
+
 class BF16Resources(_MegaMoeExecutionResources):
     """Own and reuse the BF16 execution plans for one workspace."""
     def _initial_plan(self, tensor: torch.Tensor) -> Any:
@@ -38,6 +43,7 @@ class BF16Resources(_MegaMoeExecutionResources):
         route_experts: int | None = None,
         replica_pipeline: bool = False, reserve_merge_workers: bool = False,
         weight_gradients: bool = True,
+        frozen_home_experts: int = 0,
     ) -> Any:
         """Reuse one covering plan per geometric bucket within committed capacity.
 
@@ -49,6 +55,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             replica_pipeline: Build the split-weight replica GMM plan for ascend910_93.
             reserve_merge_workers: Reserve the even AIV workers on this owner rank.
             weight_gradients: Include both expert weight-gradient projections.
+            frozen_home_experts: Number of read-only home slots following the trainable slots.
 
         Returns:
             Immutable plan covering the requested rows without enlarging storage.
@@ -66,6 +73,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             key = (key, replica_pipeline, reserve_merge_workers)
         if not weight_gradients:
             key = (key, weight_gradients)
+        key = _bank_plan_key(key, frozen_home_experts)
         plan = self._plans.get(key)
         if plan is None or plan.spec.plan_tokens < tokens:
             spec = self.route_spec(route_experts)
@@ -73,6 +81,8 @@ class BF16Resources(_MegaMoeExecutionResources):
             options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
             if not weight_gradients:
                 options["weight_gradients"] = False
+            if frozen_home_experts:
+                options["frozen_home_experts"] = frozen_home_experts
             if replica_pipeline:
                 if spec.batch_experts:
                     spec = replace(spec, batch_experts=False)

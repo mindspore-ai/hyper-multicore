@@ -27,7 +27,7 @@ struct ReplicaBalance {
 
     HMC_MOE_INLINE bool Move(int32_t owner, int32_t guest, int32_t target) {
         int32_t expert = owner * plan.home;
-        for (int32_t e = expert + 1; e < (owner + 1) * plan.home; ++e) {
+        for (int32_t e = expert + 1; e < (owner + 1) * plan.home - plan.fixed_tail; ++e) {
             if (retained.GetValue(e) > retained.GetValue(expert)) expert = e;
         }
         const int32_t rows = retained.GetValue(expert);

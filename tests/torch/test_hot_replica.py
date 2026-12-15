@@ -98,3 +98,9 @@ def test_bf16_device_placement(monkeypatch, tmp_path, dispatch, case, ranks):
     assert [row["rank"] for row in receipts] == list(range(ranks))
     assert all(row["dispatch"] == dispatch for row in receipts)
     assert len({row["arch"] for row in receipts}) == 1
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_joint_expert_banks(monkeypatch, tmp_path):
+    """Compare two ordinary calls with one routed joint call on two A3 devices."""
+    _run(monkeypatch, tmp_path, "test_joint_expert_banks")
