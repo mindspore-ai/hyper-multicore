@@ -58,6 +58,12 @@ def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_frozen_expert_input_gradients(monkeypatch, tmp_path):
+    """Compare full and input-only BF16 backward on two A3 devices."""
+    _run(monkeypatch, tmp_path, "test_frozen_expert_input_gradients", timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_wide_placement_and_hard_receive_limit(monkeypatch, tmp_path):
     """Exercise both transports with the same explicit limits and a wide fused placement."""
     _run(monkeypatch, tmp_path, "test_wide_placement_and_hard_receive_limit", timeout=360)
@@ -74,3 +80,9 @@ def test_placement_diagnostics(monkeypatch, tmp_path):
 def test_placement_edge_cases(monkeypatch, tmp_path, ranks):
     """Exercise both layouts, probability positions, splits and graph lifetimes."""
     _run(monkeypatch, tmp_path / "edge-results", "test_placement_edge_cases", ranks=ranks, timeout=600, edge=True)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_joint_expert_banks(monkeypatch, tmp_path):
+    """Compare two ordinary calls with one routed joint call on two A3 devices."""
+    _run(monkeypatch, tmp_path, "test_joint_expert_banks")

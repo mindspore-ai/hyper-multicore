@@ -20,6 +20,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,8 +30,10 @@ from torch.utils.checkpoint import checkpoint
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
+    JointMegaMoeExperts,
     BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
 )
+from hyper_multicore.modules.mega_moe.backends.bf16 import autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
@@ -271,6 +274,111 @@ def test_nonreentrant_checkpoint_replay():
         _receipt(rank, route_replays=2)
 
 
+def test_frozen_expert_input_gradients():
+    """Compare the live BF16 graph, including router and upstream attention gradients."""
+    with _ep() as (rank, device):
+        _compare_frozen_gradients(rank, device)
+
+
+def _check_frozen_graph(observed, reference, full, frozen, candidate_trace):
+    """Prove the zero-dW path and compare its gradients with the full graph."""
+    _compare(observed, reference)
+    assert full["weight_gradients"] and full["allocated_dw_bytes"] > 0
+    assert full["tasks"]["w1_grad"] and full["tasks"]["w2_grad"]
+    assert not frozen["weight_gradients"] and frozen["allocated_dw_bytes"] == 0
+    assert "w1_grad" not in frozen["tasks"] and "w2_grad" not in frozen["tasks"]
+    assert not any(name in ("W1Grad", "W2Grad") or name.startswith("ReplicaDW")
+                   for name in candidate_trace)
+
+
+def _compare_frozen_gradients(rank, device):
+    """Use identical attention inputs for the full and input-only graphs."""
+    output_dir = Path(os.environ["HOT_REPLICA_TEST_RESULTS"])
+    torch.manual_seed(831 + rank)
+    length, heads, width, intermediate, home = 256, 8, 64, 256, 2
+    hidden = heads * width
+    attention = tuple(
+        torch.randn(1, heads, length, width, dtype=torch.bfloat16, device=device) * .2
+        for _ in range(3)
+    )
+    weights = tuple(torch.randn(shape, dtype=torch.bfloat16, device=device) * .02
+                    for shape in ((home, hidden, 2 * intermediate), (home, intermediate, hidden)))
+    probability = torch.rand(length, 2, device=device).softmax(-1)
+    upstream = torch.randn(length, hidden, dtype=torch.bfloat16, device=device)
+    real_launch = autograd._launch_backward_kernel  # pylint: disable=protected-access
+
+    def _case(replica, empty, before_fc2):
+        tokens = 0 if empty and rank == 0 else length
+        ids = torch.arange(2, dtype=torch.int32, device=device).expand(tokens, 2).contiguous()
+        planner = SkewPlanner() if replica else None
+        op = MegaMoeExperts(
+            hidden_size=hidden, intermediate_size=intermediate, num_experts=2 * home, top_k=2,
+            ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(expert_placement=planner),
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
+        )
+
+        def _run(enabled, mixed=False):
+            q, k, v = (value.detach().requires_grad_() for value in attention)
+            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)  # pylint: disable=not-callable
+            x = x.transpose(1, 2).reshape(length, hidden)[:tokens]
+            prob = probability[:tokens].detach().requires_grad_()
+            w1 = weights[0].detach().requires_grad_(mixed or not enabled)
+            w2 = weights[1].detach().requires_grad_(not enabled)
+            launches = []
+
+            def _recorded(plan, saved, source, execution, **options):
+                stages = {node.name: node.task_num for node in plan.backward_graph.topological_sort()}
+                partials = execution.intermediates
+                launches.append({"weight_gradients": plan.weight_gradients, "tasks": stages,
+                                     "allocated_dw_bytes": sum(
+                                         t.nbytes for t in (partials.grad_weight1, partials.grad_weight2)
+                                         if t is not None)})
+                return real_launch(plan, saved, source, execution, **options)
+
+            def _experts(rows, scores, gate, down):
+                return op(rows, ids, scores, expert_weights=(gate, down))
+
+            tape = ReplayCheckpoint(lambda: 1)
+            leaves = (x, prob, q, k, v)
+            label = f"rank{rank}-{replica}-{empty}-{before_fc2}-{enabled}-{mixed}"
+            dist.barrier()
+            print(f"Start {label}", flush=True)
+            with (patch.object(autograd, "_launch_backward_kernel", side_effect=_recorded),
+                  profiler.profile() as capture):
+                out = checkpoint(_experts, x, prob, w1, w2, use_reentrant=False, context_fn=tape.contexts)
+                grads = torch.autograd.grad(out, (*leaves, w1) if mixed else leaves, upstream[:tokens])
+            print(f"Complete {label}", flush=True)
+            dist.barrier()
+            trace = capture.export_chrome_trace(output_dir / f"{label}.json")
+            events = trace["traceEvents"]
+            backward = [event["name"] for event in events
+                        if event.get("args", {}).get("direction") == "backward"]
+            assert len(launches) == 1
+            return tuple(t.detach() for t in (out, *grads)), launches[0], backward
+
+        try:
+            reference, full, baseline_trace = _run(False)
+            observed, frozen, candidate_trace = _run(True)
+            _check_frozen_graph(observed, reference, full, frozen, candidate_trace)
+            if replica:
+                owner = op._resource_group.resources.placement  # pylint: disable=protected-access
+                assert owner.statistics["route_replays"] == 2
+                assert owner.pool is not None and planner.last_placement is not None
+                assert any(expert >= 0 for row in planner.last_placement.copies_by_rank for expert in row)
+            if not replica and not empty:
+                _, mixed_plan, _ = _run(True, mixed=True)
+                assert mixed_plan["weight_gradients"] and mixed_plan["allocated_dw_bytes"] > 0
+            return {"replica": replica, "source_rows": tokens, "probabilities_before_fc2": before_fc2,
+                    "full": full, "frozen": frozen, "baseline_trace": sorted(set(baseline_trace)),
+                    "frozen_trace": sorted(set(candidate_trace)), "bitwise": True}
+        finally:
+            op.close()
+
+    cases = ((False, False, False), (True, False, True), (True, True, False))
+    reports = [_case(*case) for case in cases]
+    (output_dir / f"rank{rank}-frozen-experts.json").write_text(json.dumps(reports, indent=2))
+
+
 def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
     """Reject rank-local counts errors before planning a replacement route."""
     placement = op._resource_group.resources.placement  # pylint: disable=protected-access
@@ -408,13 +516,13 @@ def test_compact_replica_backward():
         ids[:hot_rows, 0] = 3 * home + (rows[:hot_rows] + 1) % 4
         ids = ids.to(device, dtype=torch.int32)
 
-        def sample(*shape):
+        def _sample(*shape):
             return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
 
-        x = sample(tokens, hidden)
+        x = _sample(tokens, hidden)
         upstream = torch.randn_like(x) * .02
-        w13 = sample(home, hidden, 2 * intermediate)
-        w2 = sample(home, intermediate, hidden)
+        w13 = _sample(home, hidden, 2 * intermediate)
+        w2 = _sample(home, intermediate, hidden)
         probs = torch.rand(tokens, top_k, device=device).softmax(-1).requires_grad_()
         inputs = x, probs, w13, w2
 
@@ -491,6 +599,60 @@ def test_multirank_weight_publication_and_gradient_return():
         dist.destroy_process_group(ep_group)
     finally:
         dist.destroy_process_group()
+
+
+def test_joint_expert_banks():
+    """Exercise both projection address sets, gradients, replica returns and replay."""
+
+    with _ep() as (rank, device):
+        torch.manual_seed(753 + rank)
+        hidden, intermediate, home, k = 512, 256, 2, 2
+
+        def _make_bank(rows, train):
+            def _sample(*shape, grad=True):
+                return (torch.randn(*shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_(grad)
+
+            weights = (_sample(home, 2 * intermediate, hidden, grad=train),
+                       _sample(home, hidden, intermediate, grad=train))
+            ids = torch.arange(k, device=device, dtype=torch.int32).expand(rows, k).contiguous()
+            if not train:
+                ids = ids + home
+            probs = torch.rand(rows, k, device=device).softmax(-1).requires_grad_()
+            return _sample(rows, hidden), ids, probs, weights
+
+        cases = tuple(product((False, True), repeat=2))
+        for replicated, before_fc2 in cases:
+            numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2)
+            x1, ids1, probs1, weights = _make_bank(512, True)
+            x2, ids2, probs2, frozen = _make_bank(0 if before_fc2 and rank == 0 else 127 + rank, False)
+            planner = HotReplicaPlanner(receive_capacity_percent=110) if replicated else None
+            leaves = (x1, probs1, *weights, x2, probs2)
+            grad = (torch.randn_like(x1), torch.randn_like(x2))
+            with closing(_expert(hidden, intermediate, home, k, dispatch_mode="push", numerics=numerics)) as plain:
+                expected = (plain(x1, ids1, probs1, expert_weights=weights),
+                            plain(x2, ids2, probs2, expert_weights=frozen))
+                gradients = torch.autograd.grad(expected, leaves, grad)
+            primary = _expert(hidden, intermediate, home, k, planner, dispatch_mode="push", numerics=numerics)
+            with closing(primary) as op, closing(JointMegaMoeExperts(op)) as combined:
+                tape = ReplayCheckpoint(lambda: 1)
+                with torch.utils.checkpoint.set_checkpoint_early_stop(False):
+                    actual = checkpoint(
+                        combined, trainable=(x1, ids1, probs1, weights), frozen=(x2, ids2, probs2, frozen),
+                        use_reentrant=False, context_fn=tape.contexts,
+                    )
+                observed = torch.autograd.grad(actual, leaves, grad)
+                assert all(w.grad is None for w in frozen)
+                owner = combined._resource_group.resources.placement  # pylint: disable=protected-access
+                assert owner.statistics["route_replays"] == 1
+                _compare(actual, expected)
+                _compare(observed[:2] + observed[4:], gradients[:2] + gradients[4:])
+                if replicated:
+                    pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
+                    assert pool.statistics["fused_gradient_returns"] == 1
+                    _compare(observed[2:4], gradients[2:4], atol=2e-4, rtol=2e-2)
+                else:
+                    _compare(observed[2:4], gradients[2:4])
+        _receipt(rank, replica_preweight=cases, replay=True)
 
 
 if __name__ == "__main__":

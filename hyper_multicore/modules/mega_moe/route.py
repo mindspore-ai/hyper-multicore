@@ -50,6 +50,7 @@ _HOST_ROUTE_CACHE_ENTRIES = 8
 _METADATA_ALIGNMENT = 512
 _PULL_STAGING_MAX_BYTES = 64 * 1024 * 1024
 _HISTC_FP32_LIMIT = 2**24
+_EXPERT_WEIGHT_GRAD_MASK = (1 << 2) | (1 << 3)
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ class PreparedTopKRoute:
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    weight_gradients_required: bool = True
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -615,6 +617,18 @@ class PlacementWireCache:
             self.readback = None
 
 
+def _counts_mask(tokens_per_expert, spec, flat_ids, autograd_mask):
+    """Propagate invalid rank-local histograms through the existing dynamic exchange."""
+    if tokens_per_expert is not None:
+        try:
+            _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
+        except (TypeError, ValueError):
+            if not spec.dynamic_tokens or spec.ep_size == 1:
+                raise
+            autograd_mask |= _INVALID_COUNTS_MASK
+    return autograd_mask
+
+
 def prepare_topk_route(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -650,13 +664,7 @@ def prepare_topk_route(
         Permuted tokens and exact native route metadata.
     """
     flat_ids = _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
-    if tokens_per_expert is not None:
-        try:
-            _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
-        except (TypeError, ValueError):
-            if not spec.dynamic_tokens or spec.ep_size == 1:
-                raise
-            autograd_mask |= _INVALID_COUNTS_MASK
+    autograd_mask = _counts_mask(tokens_per_expert, spec, flat_ids, autograd_mask)
     if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
@@ -1091,6 +1099,13 @@ def _dynamic_header(
     return tensor
 
 
+def _within_token_limit(tokens, spec):
+    """Use the same overflow bound for the fused count and the EP header."""
+    if spec.auto_tokens:
+        return tokens * max(spec.hidden_size, spec.top_k) <= 2**31 - 1
+    return tokens <= spec.max_local_num_tokens
+
+
 def _dynamic_route_payload(
     hidden_states: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
     supplied_counts: torch.Tensor | None, autograd_mask: int, workspace: MegaMoeWorkspace | None = None,
@@ -1099,8 +1114,7 @@ def _dynamic_route_payload(
     """Pack one group-consistent wire format, including coordinated overflow flags."""
     tokens = hidden_states.shape[0]
     flexible = spec.auto_tokens
-    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible
-                else tokens > spec.max_local_num_tokens)
+    overflow = not _within_token_limit(tokens, spec)
     invalid = overflow or bool(autograd_mask & _INVALID_COUNTS_MASK)
     counts = (torch.zeros(spec.num_experts, dtype=torch.int32, device=hidden_states.device) if invalid
               else _resolve_counts(flat_ids, supplied_counts, spec))
@@ -1187,8 +1201,7 @@ def _prepare_dynamic_route(
                                        workspace, autograd_mask, prepare_workspace)
     # Invalid dynamic ranks must still enter the original collective before failing.
     tokens = hidden_states.shape[0]
-    within_limit = (tokens * max(spec.hidden_size, spec.top_k) <= 2**31 - 1 if spec.auto_tokens
-                    else tokens <= spec.max_local_num_tokens)
+    within_limit = _within_token_limit(tokens, spec)
     route_stream = (torch.npu.current_stream(hidden_states.device)
                     if workspace is not None and hidden_states.device.type == "npu" else None)
     permuted, inverse = None, None
@@ -1370,6 +1383,17 @@ def _select_metadata_stream(hidden, ids, flat_ids, supplied_counts, probabilitie
     return caller, single_stream, stream_scope
 
 
+def _initial_device_capacity(spec, tokens, pull):
+    """Size the bounded buffers before exact routes publish their actual capacity."""
+    exact = spec.route_mode == "exact"
+    token_bound = spec.device_route_token_bound
+    reserved_tokens = tokens if token_bound is None else token_bound
+    plan_tokens = max(128, _align_capacity(reserved_tokens))
+    capacity = 0 if exact else _device_route_capacity(spec, reserved_tokens)
+    push_wave_rows = 0 if pull else spec.compute_split or 0
+    return exact, token_bound, plan_tokens, capacity, push_wave_rows
+
+
 def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
@@ -1388,15 +1412,10 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
     if prepare_workspace is None:
         raise RuntimeError("MegaMoE device routing requires automatic workspace management")
     tokens = hidden.shape[0]
-    exact = spec.route_mode == "exact"
-    token_bound = spec.device_route_token_bound
-    reserved_tokens = tokens if token_bound is None else token_bound
-    plan_tokens = max(128, _align_capacity(reserved_tokens))
-    capacity = 0 if exact else _device_route_capacity(spec, reserved_tokens)
+    exact, token_bound, plan_tokens, capacity, push_wave_rows = _initial_device_capacity(spec, tokens, pull)
     maximum = capacity
     indexed_dispatch = spec.fuse_token_permute
     quantize_source = spec.forward_dispatch_dtype == "mxfp8"
-    push_wave_rows = 0 if pull else spec.compute_split or 0
     index_layout_mapping = mapping = None
 
     def _workspace_needs_growth() -> bool:
@@ -1591,7 +1610,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
         )
     if selected is not None:
         try:
-            prepare_workspace(summary.plan_tokens, selected.placement.receive_capacity, placed=True)
+            prepare_workspace(summary.plan_tokens, selected.route.receive_capacity, placed=True)
         except _HeapCapacityError:
             if selected.mandatory:
                 raise
@@ -1605,7 +1624,7 @@ def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gather
             permuted, counts, summary, host_rows, metadata, None, gathered, spec,
             workspace, hidden.device, hidden.shape[0])
     binding = selected
-    placement = binding.placement
+    placement = binding.route
     table = placement.counts_by_source
     virtual_spec = replace(spec, num_experts=table.shape[1])
     virtual_counts = table[virtual_spec.rank_id].contiguous()

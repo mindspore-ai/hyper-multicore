@@ -73,6 +73,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     CycleTraceRecorder recorder;
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       replica_launch_ = MulticoreMoE::GetReplicaLaunch(this->runtimeConfigPtr, input_list[TILING_IDX]);
+      frozen_bank_ = MulticoreMoE::GetFrozenExpertBank(this->runtimeConfigPtr, input_list[TILING_IDX], replica_launch_);
       replica_bf16_partials_ = MulticoreMoE::UsesBf16ReplicaPartials(replica_launch_);
       gradient_bands_[0] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 0);
       gradient_bands_[1] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 1);
@@ -161,6 +162,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 
  private:
   const __gm__ MulticoreMoE::ReplicaLaunch *replica_launch_ = nullptr;
+  const __gm__ MulticoreMoE::FrozenExpertBank *frozen_bank_ = nullptr;
   CycleTraceRecorder *replica_trace_ = nullptr;
   const __gm__ MulticoreMoE::ReplicaGradientBandRecord *gradient_bands_[2] = {nullptr, nullptr};
   bool replica_bf16_partials_ = false;
@@ -346,8 +348,8 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
                                                                     : GmmRowOffset(tensor, start);
     GM_ADDR base = input_list[weight] + offset;
     if (weight == 7 || weight == 11) {
-      base = MulticoreMoE::ReplicaWeight(base, matrix_bytes, index, weight == 11 ? 0 : 1,
-                                        replica_launch_, single_group, replica_trace_, task.profile_owner_id);
+      base = MulticoreMoE::BankWeight(base, matrix_bytes, index, weight == 11 ? 0 : 1,
+                                    replica_launch_, frozen_bank_, single_group, replica_trace_, task.profile_owner_id);
     }
     return base;
   }
@@ -389,7 +391,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
     auto band = PrepareGradientBand(task_desc.outputs[0], single_group);
     if (value == 0) {
-      AssertActiveGuestHasRows(band, data_index);
+      AssertActiveGuestHasRows(band, MulticoreMoE::TrainableBankExpert(data_index, frozen_bank_));
       return;
     }
 #else
@@ -397,6 +399,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       return;
     }
 #endif
+    const uint32_t grad_index = MulticoreMoE::TrainableBankExpert(data_index, frozen_bank_);
     GM_ADDR tiling_data_addr = input_list[task_desc.tiling_data_position] + 2016 * AscendC::GetBlockIdx();
     const bool transpose_input = getTransposeData(task_desc.inputs[0].transpose_flag);
     GM_ADDR grouped_list_real = PrepareGroupedMatmulInputs(
@@ -407,13 +410,13 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     int64_t output_0_offset = GmmRowOffset(task_desc.outputs[0], start);
 
     if (single_group && task_desc.outputs[0].dynamic_shape != 1) {
-      output_0_offset = static_cast<int64_t>(data_index) * task_desc.inputs[0].dim[1] *
+      output_0_offset = static_cast<int64_t>(grad_index) * task_desc.inputs[0].dim[1] *
                         task_desc.inputs[1].dim[1] * task_desc.outputs[0].data_type;
     }
     GM_ADDR output_base = input_list[output];
     bool fp32_output = task_desc.outputs[0].data_type == sizeof(float);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
-    BindGradientBandOutput(band, data_index, output_base, output_0_offset, fp32_output);
+    BindGradientBandOutput(band, grad_index, output_base, output_0_offset, fp32_output);
 #endif
     const auto input_1 = GroupedMatmulWeight(task_desc, data_index, start, single_group);
     grouped_matmul(input_list[task_desc.inputs[0].input_position] + input_0_offset,

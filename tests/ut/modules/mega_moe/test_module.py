@@ -98,6 +98,23 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_frozen_expert_plan_keeps_its_own_cache_entry(self) -> None:
+        """Freeze and unfreeze the same invocation geometry without changing a retained plan."""
+        resources = self._cache_resources(256, automatic=True)
+
+        def _build(spec, device, **options):
+            return SimpleNamespace(spec=spec, device=device, options=options)
+
+        with patch.object(bf16_resources, "build_mega_moe_plan", side_effect=_build):
+            full = resources.plan_for_tokens(128, "cpu")
+            frozen = resources.plan_for_tokens(128, "cpu", weight_gradients=False)
+            self.assertIs(resources.plan_for_tokens(128, "cpu"), full)
+            self.assertIs(resources.plan_for_tokens(128, "cpu", weight_gradients=False), frozen)
+        self.assertEqual(full.options, {})
+        self.assertEqual(frozen.options, {"weight_gradients": False})
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_automatic_constructor_accepts_shapes_without_token_arguments(self) -> None:
         """Feature: Automatic token API.
         Description: Construct both transports without predicting token counts and reject removed keywords.
@@ -348,7 +365,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             (None, True, {"shared_single_axis": True}, None),
         )
 
-        def peer_agreement(reports, value, *, peer_has_ub, group):
+        def _peer_agreement(reports, value, *, peer_has_ub, group):
             """Vote on the capability for the same configuration on each rank."""
             assert group == "ep"
             manifest, _, failure = value
@@ -365,7 +382,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(bound, **options)),
                 patch.object(common_resources, "device_ub_bytes", return_value=size) as ub_size,
                 patch.object(common_resources.dist, "all_gather_object",
-                             side_effect=partial(peer_agreement, peer_has_ub=peer_has_ub)),
+                             side_effect=partial(_peer_agreement, peer_has_ub=peer_has_ub)),
                 patch.object(common_resources, "_workspace_layout") as layout,
                 patch.object(common_resources, "_get_heap_manager", return_value=manager) as acquire,
                 patch.object(common_resources._collective, "collective_call", side_effect=lambda call, **_: call()),
@@ -811,7 +828,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         route = SimpleNamespace(forward_preparation=None, execution_resources=None,
                                 weight_binding=None, checkpoint_record=None,
             routed_tokens=object(), metadata=SimpleNamespace(plan_tokens=128),
-            unpermute_mapping=object(), maximum_received_slots=512
+            unpermute_mapping=object(), maximum_received_slots=512, weight_gradients_required=True,
         )
         resources.plan_for_tokens.return_value = resources.plan
         expert_output = object()
@@ -880,7 +897,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         weights = torch.ones(2, 2)
         route = SimpleNamespace(
             forward_preparation=None, execution_resources=None, weight_binding=None, checkpoint_record=None,
-            metadata=SimpleNamespace(plan_tokens=128),
+            metadata=SimpleNamespace(plan_tokens=128), weight_gradients_required=True,
         )
         workspace = Mock()
         resources = SimpleNamespace(
@@ -927,7 +944,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                           torch.empty(4, 8, 16, dtype=torch.bfloat16))
         route = SimpleNamespace(
             forward_preparation=None, execution_resources=None, weight_binding=None, checkpoint_record=None,
-            metadata=SimpleNamespace(plan_tokens=128), maximum_received_slots=4,
+            metadata=SimpleNamespace(plan_tokens=128), maximum_received_slots=4, weight_gradients_required=True,
         )
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=False, dispatch_mode="push", apply_probs_before_fc2=True),

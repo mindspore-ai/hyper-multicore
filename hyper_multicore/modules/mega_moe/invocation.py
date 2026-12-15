@@ -23,7 +23,9 @@ from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
-    _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
+    _CHECKPOINT_MASK, _EXPERT_WEIGHT_GRAD_MASK, _FRAMEWORK_CALLBACKS_MASK,
+    _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK,
+    PreparedTopKRoute,
     _SHARED_TILING_ERROR_MASK, _SharedTilingError, _materialize_route_permutation, prepare_topk_route,
 )
 
@@ -70,6 +72,7 @@ def prepare_expert_invocation(
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
     tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
+    select_placement: Callable | None = None,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
@@ -119,7 +122,9 @@ def prepare_expert_invocation(
 
         options = {"autograd_mask": mask}
         if planner is not None:
-            options["select_placement"] = partial(placement.select, planner=planner)
+            select_placement = partial(placement.select, planner=planner)
+        if select_placement is not None:
+            options["select_placement"] = select_placement
             options["placement_wire_cache"] = placement.wire_cache
         if resources.spec.auto_tokens:
             _add_auto_workspace_options(options, resources, prepare_workspace, prepare_execution, prepare_local)
@@ -137,15 +142,23 @@ def prepare_expert_invocation(
             if tiling_error is not None:
                 raise _SharedTilingError(f"{error}: {tiling_error}") from tiling_error
             raise
-        if tensor_dump:
-            _reject_active_replica_dump(route)
-        if not pull and not resources.spec.auto_tokens:
-            with torch.inference_mode(False):
-                resources.ensure_capacity(route.maximum_received_slots)
+        route = _finalize_route(route, resources, tensor_dump, pull, mask)
         yield _record_checkpoint_route(route, record, counts, ids, mask)
     finally:
         if leased_workspace is not None:
             leased_workspace.release()
+
+
+def _finalize_route(route, resources, tensor_dump, pull, mask):
+    """Complete capacity checks and apply the agreed gradient policy before recording."""
+    if tensor_dump:
+        _reject_active_replica_dump(route)
+    if not pull and not resources.spec.auto_tokens:
+        with torch.inference_mode(False):
+            resources.ensure_capacity(route.maximum_received_slots)
+    if getattr(resources.spec, 'dynamic_tokens', False) and not mask & _EXPERT_WEIGHT_GRAD_MASK:
+        route = replace(route, weight_gradients_required=False)
+    return route
 
 
 def _reject_active_replica_dump(route: PreparedTopKRoute) -> None:
@@ -167,7 +180,7 @@ def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace,
             if resources.spec.dispatch_mode == "pull":
                 prepare_workspace(route.metadata.plan_tokens, route.maximum_received_slots)
             binding = route.weight_binding
-            virtual_ids = binding.placement.virtual_ids if binding is not None else ids
+            virtual_ids = binding.route.virtual_ids if binding is not None else ids
             rows, mapping = _materialize_route_permutation(hidden, virtual_ids, resources.spec, resources.workspace)
         route = replace(route, routed_tokens=rows, unpermute_mapping=mapping)
     return route

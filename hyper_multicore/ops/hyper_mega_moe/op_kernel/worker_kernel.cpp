@@ -61,6 +61,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     CycleTraceRecorder recorder;
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       replica_launch_ = MulticoreMoE::GetReplicaLaunch(this->runtimeConfigPtr, input_list[TILING_IDX]);
+      frozen_bank_ = MulticoreMoE::GetFrozenExpertBank(this->runtimeConfigPtr, input_list[TILING_IDX], replica_launch_);
       if (replica_launch_ != nullptr &&
           getDiagnosticMode(this->runtimeConfigPtr) == DeviceDiagnosticMode::CYCLE_PROFILE) {
         replica_trace_ = &recorder;
@@ -112,6 +113,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 
  private:
   const __gm__ MulticoreMoE::ReplicaLaunch *replica_launch_ = nullptr;
+  const __gm__ MulticoreMoE::FrozenExpertBank *frozen_bank_ = nullptr;
   CycleTraceRecorder *replica_trace_ = nullptr;
 
   __aicore__ inline void ExecuteMatmul(const TaskDesc &task_desc) {}
@@ -237,8 +239,8 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     const int64_t weight_offset = single_group ? data_index * matrix_bytes : 0;
     GM_ADDR weight_base = input_list[weight] + weight_offset;
     if (weight == 5 || weight == 9) {
-      weight_base = MulticoreMoE::ReplicaWeight(weight_base, matrix_bytes, data_index, weight == 5 ? 0 : 1,
-          replica_launch_, single_group, replica_trace_, task_desc.profile_owner_id);
+      weight_base = MulticoreMoE::BankWeight(weight_base, matrix_bytes, data_index, weight == 5 ? 0 : 1,
+          replica_launch_, frozen_bank_, single_group, replica_trace_, task_desc.profile_owner_id);
     }
     grouped_matmul(input_list[task_desc.inputs[0].input_position] + input_0_offset,
                    weight_base, nullptr, nullptr, nullptr,
