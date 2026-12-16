@@ -47,7 +47,6 @@ __global__ __aicore__ void hyper_mega_moe(
                               all_event_counters,
                               diagnostic_buffer};
       uint32_t idx = GetBlockIdx();
-      uint32_t test = GetBlockIdx();
       worker_kernel(idx, runtime_config, input_list);
     } else if constexpr (TRANS_A == 0 && TRANS_B == 1 && AIV_AIC_RATIO == GROUPED_MATMUL_CUBE_ONLY) {
     } else if constexpr (TRANS_A == 1 && AIV_AIC_RATIO == GROUPED_MATMUL_AIV_AIC_RATIO_1) {
