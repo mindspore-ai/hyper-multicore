@@ -577,6 +577,18 @@ def _configure_routed_execution(spec, forward, wave_rows):
     return clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values
 
 
+def _shared_row_layout(spec, has_shared_expert, shared_tilings, forward):
+    """Reserve one source-row event per shared tile, or one for the whole input."""
+    if not has_shared_expert:
+        return False, 0, 0
+    shared_tiles = bool(shared_tilings.forward_tiles if forward else shared_tilings.backward_tiles)
+    if not forward or not reuse_source_rows(spec, shared_tilings.backward is not None):
+        return shared_tiles, 0, 0
+    tile_rows = spec.shared_compute_split if shared_tiles else 0
+    row_events = (shared_tilings.rows + tile_rows - 1) // tile_rows if tile_rows else 1
+    return shared_tiles, tile_rows, row_events
+
+
 def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, restore_workers,
                        has_shared_expert, shared_tilings, forward):
     """Allocate the task graph and the event ranges required by both routed and shared math."""
@@ -592,12 +604,7 @@ def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, restore_
         task_count += restore_workers
         if spec.partial_weight_grad_dtype != "float32":
             task_count += 2 * cubes * (4 if has_shared_expert else 2)
-    shared_tiles = has_shared_expert and bool(
-        shared_tilings.forward_tiles if forward else shared_tilings.backward_tiles,
-    )
-    shared_rows = forward and has_shared_expert and reuse_source_rows(spec, shared_tilings.backward is not None)
-    tile_rows = spec.shared_compute_split if shared_rows and shared_tiles else 0
-    row_events = ((shared_tilings.rows + tile_rows - 1) // tile_rows if tile_rows else int(shared_rows))
+    shared_tiles, tile_rows, row_events = _shared_row_layout(spec, has_shared_expert, shared_tilings, forward)
     event_capacity, shared_event_start = expert_event_layout(
         spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size,
         shared_events=len(shared_ops) + 1 + row_events if shared_tiles else 0,
@@ -670,6 +677,14 @@ def _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_
     return plan
 
 
+def _restore_worker_count(spec, epilogue, overlap_weights):
+    """Direct FP32 dW frees both Vector lanes for independent rows of dX."""
+    if not epilogue:
+        return 0
+    parallel = overlap_weights and spec.partial_weight_grad_dtype == "float32"
+    return spec.num_cube_cores * (2 if parallel else 1)
+
+
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
     include_shared: bool = True,
@@ -703,11 +718,7 @@ def build_mxfp8_runtime(
             graph, spec, forward, specs, specs[qtable], bmms, quants, clamp_bits, shared_tilings,
             head_only=head_only,
         )
-    # Direct FP32 dW leaves both Vector lanes free to restore independent token rows.
-    parallel_restore = epilogue and overlap_weights and spec.partial_weight_grad_dtype == "float32"
-    restore_workers = 0
-    if epilogue:
-        restore_workers = spec.num_cube_cores * (2 if parallel_restore else 1)
+    restore_workers = _restore_worker_count(spec, epilogue, overlap_weights)
     graph.propagate_splits(values)
     (cfg, routed_ops, shared_ops, combine_path, weight_stages, cube_path, shared_tiles,
      shared_event_start, task_count, tile_rows, row_events) = _allocate_mx_graph(
@@ -736,7 +747,8 @@ def build_mxfp8_runtime(
     )
     cfg = _lower_mx_graph_queues(
         cfg, graph, spec, forward, cube_path, weight_stages, dx_join_tasks, shared_tasks, shared_candidates,
-        weight_candidates, shared_events, parallel_restore, vector_epilogue, replay_gets, shared_tiles,
+        weight_candidates, shared_events, restore_workers > spec.num_cube_cores,
+        vector_epilogue, replay_gets, shared_tiles,
     )
     wave_descriptor = b""
     if wave_rows is not None:

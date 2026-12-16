@@ -50,6 +50,17 @@ def _validate_phase_options(options, direction):
     return None if options == PhaseScheduleOptions() else options
 
 
+def _validate_priority(options):
+    """Check routed priority and the number of experts scheduled for early replay."""
+    if not isinstance(options.priority, MegaMoePriorityOptions):
+        raise TypeError('scheduler.priority must be MegaMoePriorityOptions')
+    if not isinstance(options.priority.routed, bool):
+        raise TypeError('scheduler.priority.routed must be a boolean')
+    count = options.early_replay_quant_experts
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise ValueError('early_replay_quant_experts must be a non-negative integer')
+
+
 def validate_schedule_options(options: MegaMoeSchedulerOptions | None) -> MegaMoeSchedulerOptions:
     """Validate explicit options before binding a device-specific profile."""
     if options is not None and not isinstance(options, MegaMoeSchedulerOptions):
@@ -60,18 +71,12 @@ def validate_schedule_options(options: MegaMoeSchedulerOptions | None) -> MegaMo
     value = options.queue_ready_lookahead
     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_READY_LOOKAHEAD:
         raise ValueError(f"MegaMoE queue ready lookahead must be an integer in [1, {MAX_READY_LOOKAHEAD}]")
-    if not isinstance(options.priority, MegaMoePriorityOptions):
-        raise TypeError('scheduler.priority must be MegaMoePriorityOptions')
-    if not isinstance(options.priority.routed, bool):
-        raise TypeError('scheduler.priority.routed must be a boolean')
+    _validate_priority(options)
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
-    count = options.early_replay_quant_experts
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise ValueError('early_replay_quant_experts must be a non-negative integer')
     options = replace(options, forward=_validate_phase_options(options.forward, "forward"),
                       backward=_validate_phase_options(options.backward, "backward"))
     if options.policy == TOKEN_WAVE:

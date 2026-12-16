@@ -387,7 +387,9 @@ def test_swiglu_clamp_input_gradient() -> None:
         common, mega = _new_layers(shape, swiglu_limit)
         try:
             weights = mega.gate_up_weight, mega.down_weight
-            with mega._prepare_invocation(hidden, topk_ids, topk_weights, tokens_per_expert, weights) as (_, _, _, route):
+            with mega._prepare_invocation(
+                hidden, topk_ids, topk_weights, tokens_per_expert, weights,
+            ) as (_, _, _, route):
                 routed = route.routed_tokens.detach().clone()
                 routed_grad = torch.ones_like(routed)
                 expected = _run_routed_reference(

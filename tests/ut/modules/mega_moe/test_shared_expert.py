@@ -374,7 +374,9 @@ def _tasks_by_stage(program):
 @pytest.mark.parametrize('single_axis,full,training', [
     (True, False, True), (False, True, True), (False, False, False), (False, False, True),
 ])
-def test_shared_input_reuse_preserves_fifo_join_and_saved_columns(dense_tiler, single_axis, full, training):
+@pytest.mark.usefixtures("dense_tiler")
+def test_shared_input_reuse_preserves_fifo_join_and_saved_columns(single_axis, full, training):
+    """Check the shared FC1 readiness join and columns retained for backward."""
     spec = MegaMoeSpec(
         512, 512, 256, 8, 2, None, 2048, 2, None, 0, 32,
         precision='mxfp8', architecture=3510, transport_engine='udma', dispatch_mode='pull',

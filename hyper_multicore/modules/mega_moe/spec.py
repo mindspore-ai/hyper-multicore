@@ -320,24 +320,18 @@ def bind_mega_moe_spec(
     if device.type != "npu":
         raise ValueError(f"MegaMoeExperts requires an NPU input, got {device}.")
     if tensor.dtype != torch.bfloat16:
-        raise TypeError(
-            f"MegaMoeExperts supports BF16 activations, got {tensor.dtype}."
-        )
+        raise TypeError(f"MegaMoeExperts supports BF16 activations, got {tensor.dtype}.")
 
     ep_group = specification["ep_group"]
     ep_size = specification["ep_size"]
     rank_id = _bind_ep_rank(ep_group, ep_size)
 
-    device_index = (
-        device.index if device.index is not None else torch.npu.current_device()
-    )
+    device_index = device.index if device.index is not None else torch.npu.current_device()
     core_spec = get_device_core_spec(device_index)
     if specification.get("fuse_route_metadata") and core_spec.num_cube_cores < 2:
         raise ValueError("fuse_route_metadata requires separate Ready and counting workers")
     architecture = query_npu_arch(device_index)
     transport_engine, activation = _bind_execution_options(specification, architecture)
-    forward_schedule = specification.get("forward_schedule")
-    backward_schedule = specification.get("backward_schedule")
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
     initial_capacity_factor = specification["initial_capacity_factor"]
@@ -398,6 +392,6 @@ def bind_mega_moe_spec(
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
         early_replay_quant_experts=specification.get("early_replay_quant_experts", 0),
-        forward_schedule=forward_schedule,
-        backward_schedule=backward_schedule,
+        forward_schedule=specification.get("forward_schedule"),
+        backward_schedule=specification.get("backward_schedule"),
     )

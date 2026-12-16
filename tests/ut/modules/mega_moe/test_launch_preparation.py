@@ -71,6 +71,8 @@ def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, d
     plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
     monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: False)
     monkeypatch.setattr(execution, 'launch_mxfp8_experts', Mock())
+    # Test the descriptor hand-off directly, without launching an NPU kernel.
+    # pylint: disable-next=protected-access
     execution.MXFP8Execution(resources)._launch(buffers, plan, events, direction=direction)
     consumer.wait_event.assert_called_once_with(ready)
     descriptor.record_stream.assert_called_once_with(consumer)

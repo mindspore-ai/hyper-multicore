@@ -1386,7 +1386,9 @@ def _select_metadata_stream(hidden, ids, flat_ids, supplied_counts, probabilitie
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
-    return caller, single_stream, stream_scope
+    reuse_caller = (single_stream and spec.fuse_token_permute and spec.dispatch_mode != "pull"
+                    and hidden.device.index == torch.npu.current_device())
+    return caller, single_stream, caller if reuse_caller else None, stream_scope
 
 
 def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
@@ -1434,15 +1436,14 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     needs_growth = not exact and _workspace_needs_growth()
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
-    caller, single_stream, stream_scope = _select_metadata_stream(
+    caller, single_stream, lease_stream, stream_scope = _select_metadata_stream(
         hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
         exact, needs_growth, invalid_preparation,
     )
-    reuse_caller = single_stream and indexed_dispatch and not pull and hidden.device.index == torch.npu.current_device()
     scratch_sizer = _bounded_scratch_sizer(size_launch_scratch, plan_tokens, pull=pull, exact=exact)
     summary = None
     with stream_scope as stream:
-        with (nullcontext() if reuse_caller else torch.npu.stream(stream)):
+        with (nullcontext() if lease_stream is not None else torch.npu.stream(stream)):
             if indexed_dispatch and not (exact and pull):
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
             counts, gathered, scratch_bytes, permuted = _gather_device_route(
@@ -1482,7 +1483,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         maximum_received_slots=maximum, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
         indexed_dispatch=indexed_dispatch, dispatch_records=records,
-        indexed_layout_mapping=index_layout_mapping, caller_stream=caller if reuse_caller else None)
+        indexed_layout_mapping=index_layout_mapping, caller_stream=lease_stream)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

@@ -354,6 +354,7 @@ def test_mxfp8_dy_dispatch_keeps_replay_and_da_independent(mode):
     ('push', False, 'mxfp8', False), ('pull', False, 'mxfp8', True),
 ])
 def test_mx_replay_restores_columns_only_and_keeps_dy_independent(mode, wave, dy, full):
+    """Check that replay supplies X columns without serializing dY Dispatch."""
     spec = MegaMoeSpec(256, 512, 128, 256, 8, None, 2048, 64, None, 63, 32,
         precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=8, prioritize_routed=True,
         transport_engine='udma', apply_probs_before_fc2=True, fuse_token_permute=True,
@@ -386,6 +387,7 @@ def test_mx_replay_restores_columns_only_and_keeps_dy_independent(mode, wave, dy
 
 @pytest.mark.parametrize('top_k', [1, 2, 8, 64])
 def test_pull_keeps_both_packed_scales_live_inside_existing_source(top_k):
+    """Check that packed X and dY scales occupy disjoint ranges of the Pull source."""
     spec = MegaMoeSpec(128, 512, 128, 64, top_k, None, 8192, 8, None, 0, 32,
         precision='mxfp8', architecture=3510, dispatch_mode='pull', fuse_token_permute=True,
         forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8', input_replay_dtype='mxfp8',

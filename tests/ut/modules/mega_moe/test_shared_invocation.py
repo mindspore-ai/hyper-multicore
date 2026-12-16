@@ -27,7 +27,9 @@ from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParam
 from hyper_multicore.modules.mega_moe import invocation, route as route_module
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _prepare_forward_buffers
+from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import (
+    _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
+)
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
@@ -186,6 +188,16 @@ def test_mx_clamp_descriptor(forward, activation_task, clamp_limit):
         assert record[11] == expected
 
 
+def _plan_resources(spec):
+    """Use the production plan caches without allocating an NPU workspace."""
+    resources = backend.Resources.__new__(backend.Resources)
+    resources.spec = spec
+    resources._token_capacity = spec.local_num_tokens  # pylint: disable=protected-access
+    resources._plans = OrderedDict()  # pylint: disable=protected-access
+    resources._shared_templates = OrderedDict()  # pylint: disable=protected-access
+    return resources
+
+
 def test_mx_plan_cache_distinguishes_committed_token_coverage():
     """Check plan coverage and reuse within the committed source capacity."""
     resources = backend.Resources.__new__(backend.Resources)
@@ -206,12 +218,9 @@ def test_mx_plan_cache_distinguishes_committed_token_coverage():
 
 def test_mx_plan_cache_promotes_forward_only_shared_plan():
     """Dual-axis inference and training share the forward plan for equal row counts."""
-    resources = backend.Resources.__new__(backend.Resources)
-    resources.spec = MegaMoeSpec(128, 512, 128, 8, 2, 1.25, 512, 2, None, 0, 32,
-                                 precision="mxfp8", shared_intermediate_size=128, shared_single_axis=False)
-    resources._token_capacity = 128
-    resources._plans = OrderedDict()
-    resources._shared_templates = OrderedDict()
+    spec = MegaMoeSpec(128, 512, 128, 8, 2, 1.25, 512, 2, None, 0, 32,
+                       precision="mxfp8", shared_intermediate_size=128, shared_single_axis=False)
+    resources = _plan_resources(spec)
     inference = backend.SharedMatmulTilings(128, {}, None)
     training = backend.SharedMatmulTilings(128, {}, {})
     with (patch.object(backend, 'build_mxfp8_runtime'), patch.object(backend, '_device_runtime') as upload,
@@ -245,18 +254,7 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
     monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling", make_tiling)
     device = torch.device("cpu")
 
-    def new_resources():
-        resources = backend.Resources.__new__(backend.Resources)
-        resources.spec = spec
-        # pylint: disable-next=protected-access
-        resources._token_capacity = 256
-        # pylint: disable-next=protected-access
-        resources._plans = OrderedDict()
-        # pylint: disable-next=protected-access
-        resources._shared_templates = OrderedDict()
-        return resources
-
-    resources = new_resources()
+    resources = _plan_resources(spec)
     first_tilings = backend.prepare_shared_tilings(spec, 255, device, with_backward=True)
     next_tilings = backend.prepare_shared_tilings(spec, 250, device, with_backward=True)
     first = resources.plan_for_capacity(512, device, shared_tilings=first_tilings)
@@ -274,7 +272,7 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
         assert changed.forward.runtime is first.forward.runtime
         assert changed.forward.host.bmm_descriptors != first.forward.host.bmm_descriptors
         assert resources.plan_for_capacity(512, device, shared_tilings=first_tilings) is first
-    fresh = new_resources().plan_for_capacity(512, device, shared_tilings=next_tilings)
+    fresh = _plan_resources(spec).plan_for_capacity(512, device, shared_tilings=next_tilings)
     for original, actual, expected in ((first.forward, rebound.forward, fresh.forward),
                                        (first.backward, rebound.backward, fresh.backward)):
         assert actual.runtime is original.runtime
@@ -301,12 +299,12 @@ def test_push_mx_receive_views_follow_restarted_storage():
         workspace.bind_restarted_allocations(spec, hidden.dtype, hidden.device, capacity, tensors)
         assert workspace.mx_receive_views is None and workspace.shared_forward_scratch is None
         with torch.inference_mode():
-            q, scale = execution._mx_receive_views(workspace, spec.hidden_size)
+            q, scale = _mx_receive_views(workspace, spec.hidden_size)
         assert not q.is_inference() and not scale.is_inference()
         assert q.data_ptr() == workspace.expert_buffer.data_ptr()
         assert scale.data_ptr() == q.data_ptr() + capacity * spec.hidden_size
         assert previous is None or previous.data_ptr() != q.data_ptr()
-        repeated = execution._mx_receive_views(workspace, spec.hidden_size)
+        repeated = _mx_receive_views(workspace, spec.hidden_size)
         assert repeated[0] is q and repeated[1] is scale
         previous = q
         workspace.shared_forward_scratch = ((), {})
@@ -326,7 +324,7 @@ def test_full_replay_scratch_uses_current_input_and_separates_streams():
 
     first = prepare(hidden)
     first.update(w1=hidden, group=torch.tensor([128]))
-    saved = execution._shared_forward_state(hidden, first, spec.recompute)
+    saved = _shared_forward_state(hidden, first, spec.recompute)
     assert saved[0] is first['group'] and saved[1] is hidden
     assert all(tensor.numel() == 0 for tensor in saved[2:])
     other = torch.ones_like(hidden)
@@ -342,7 +340,7 @@ def test_full_replay_scratch_uses_current_input_and_separates_streams():
     assert resized['gate_up'] is not switched['gate_up']
     shorter = prepare(hidden[:63], 512)
     assert shorter['gate_up'].shape == (63, 256)
-    workspace._free_local_tensors()
+    workspace._free_local_tensors()  # pylint: disable=protected-access
     assert workspace.shared_forward_scratch is None
 
 

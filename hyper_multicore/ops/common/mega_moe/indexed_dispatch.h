@@ -266,6 +266,12 @@ __aicore__ inline void ValidateIndexedPushBounds(const __gm__ MxLaunchDescriptor
     uint32_t record_bytes, uint32_t row_bytes, uint32_t scale_bytes, uint32_t output_slot,
     uint32_t source_slot, IndexedScales slots, uint32_t worker,
     uint32_t probability_bytes, bool local, bool replay, bool quantized) {
+  if (quantized && !local) {
+    const uint32_t probability_scratch = launch->cube_count * probability_bytes;
+    const uint32_t scale_tile = kDispatchTileRows * scale_bytes;
+    if (scale_bytes % sizeof(uint16_t) ||
+        launch->buffer_bytes[base + 1] < probability_scratch + launch->cube_count * scale_tile) AscendC::Trap();
+  }
   if (layout_bytes > launch->buffer_bytes[base] || source_end * record_bytes > record_limit ||
       target_end * row_bytes > launch->buffer_bytes[output_slot] ||
       (!local && !replay && (worker / 2 + 1) * probability_bytes > launch->buffer_bytes[base + 1]) ||
@@ -411,8 +417,6 @@ __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime:
     const auto input_scale = quantized ? inputs[slots.source] : nullptr;
     const uint32_t scale_tile_bytes = kDispatchTileRows * scale_bytes;
     const uint32_t probability_scratch_bytes = launch->cube_count * probability_bytes;
-    if (quantized && !local && (scale_bytes % sizeof(uint16_t) ||
-        launch->buffer_bytes[base + 1] < probability_scratch_bytes + launch->cube_count * scale_tile_bytes)) Trap();
     for (uint32_t offset = 0; offset < count; offset += kDispatchTileRows) {
       const uint32_t rows = count - offset < kDispatchTileRows ? count - offset : kDispatchTileRows;
       const uint64_t destination_row = target_row + offset;
@@ -599,9 +603,10 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
 __aicore__ inline bool ValidateIndexedBackwardBounds(const __gm__ MxLaunchDescriptor *launch, uint64_t source_end,
     uint64_t target_end, uint32_t output_slot, uint32_t index_slot, uint32_t source_slot,
     uint32_t row_bytes, uint32_t scale_bytes, IndexedScales slots, bool quantized, bool replay) {
+  const uint64_t source_bytes = static_cast<uint64_t>(launch->local_tokens) * row_bytes;
   if (target_end * sizeof(uint32_t) > launch->buffer_bytes[index_slot] ||
       target_end * row_bytes > launch->buffer_bytes[output_slot] ||
-      (!(replay && quantized) && static_cast<uint64_t>(launch->local_tokens) * row_bytes > launch->buffer_bytes[source_slot]) ||
+      (!(replay && quantized) && source_bytes > launch->buffer_bytes[source_slot]) ||
       (quantized && !slots.Valid(launch, source_slot, target_end))) {
     AscendC::Trap();
     return false;
@@ -639,7 +644,10 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedBackwardGet(
   const uint32_t source_slot = input_replay && !quantized ? base : task.inputs[1].input_position;
   const uint32_t index_slot = base + 1;
   if (!ValidateIndexedBackwardBounds(launch, source_row + total_rows, target_row + total_rows,
-      task.outputs[0].input_position, index_slot, source_slot, row_bytes, scale_bytes, slots, quantized, input_replay)) return;
+      task.outputs[0].input_position, index_slot, source_slot, row_bytes, scale_bytes, slots,
+      quantized, input_replay)) {
+    return;
+  }
   const uint32_t probability_slot = base + 2;
   GM_ADDR received_base = nullptr;
   if (!input_replay) {

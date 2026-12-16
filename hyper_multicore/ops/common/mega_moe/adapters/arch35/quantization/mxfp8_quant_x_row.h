@@ -78,7 +78,7 @@ __aicore__ inline uint64_t QuantizeMxRows(GM_ADDR source, GM_ADDR row, GM_ADDR s
 __aicore__ inline void PackSourceScales(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                         uint32_t packed_slot, GM_ADDR scale, uint64_t rows,
                                         uint64_t start, uint64_t count) {
-  using namespace AscendC;
+  using AscendC::Trap;
   if (start >= rows) return;
   const uint32_t mapping_slot = packed_slot - 1;
   const uint64_t routes = launch->buffer_bytes[mapping_slot] / sizeof(int32_t);
@@ -92,7 +92,7 @@ __aicore__ inline void PackSourceScales(GM_ADDR *inputs, const __gm__ MxLaunchDe
   } else {
     PackScaleRows<uint16_t, 32>(packed, scale, mapping, start, live, top_k, scale_bytes);
   }
-  PipeBarrier<PIPE_ALL>();
+  AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 #ifdef HMC_MX_INDEXED_BACKWARD
@@ -116,7 +116,7 @@ __aicore__ __attribute__((noinline)) void PrepareReplayRows(
 template <class Worker>
 __aicore__ __attribute__((noinline)) void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                          uint32_t lane, uint32_t workers, Worker &worker) {
-  using namespace AscendC;
+  using AscendC::Trap;
   const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
   const uint32_t hidden_slot = operands - MX_QUANT_X_ROW_OPERANDS;
   const uint32_t scale_slot = hidden_slot + 1;

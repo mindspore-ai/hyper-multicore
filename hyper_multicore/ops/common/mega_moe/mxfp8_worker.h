@@ -41,13 +41,12 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   // Keep this mixed entry inline. Only the vector implementation prepares source rows.
   __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DeviceDiagnosticMode mode,
                                       CycleTraceRecorder &recorder) {
-    using namespace MulticoreMx;
     const auto launch = Launch();
 #ifdef HMC_MX_INDEXED_BACKWARD
-    const bool quantize = IsQuantizedBackward(launch->version);
+    const bool quantize = MulticoreMx::IsQuantizedBackward(launch->version);
 #else
-    const bool quantize = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION ||
-                          launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION;
+    const bool quantize = launch->version == MulticoreMx::MX_INDEXED_MXFP8_PUSH_VERSION ||
+                          launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
 #endif
     if (!quantize && !launch->replay_ready) {
       if (has_ready) WaitForDeviceReady(meta);
@@ -59,7 +58,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #ifdef HMC_MX_INDEXED_BACKWARD
     if (math && launch->replay_ready) {
       const uint64_t start = profile ? recorder.Now() : 0;
-      PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
+      MulticoreMx::PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
       if (profile) recorder.Record(0x10014, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
       TriggerEvent(launch->replay_ready);
     }
@@ -88,16 +87,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 
   __aicore__ inline void WaitForSourceRows(bool profile, CycleTraceRecorder &recorder) {
-    using namespace MulticoreMx;
     const auto launch = Launch();
     if (launch->source_quant_event) {
       const uint64_t start = profile ? recorder.Now() : 0;
       WaitForDependency(launch->source_quant_event);
-      if (profile) recorder.Record(IsQuantizedBackward(launch->version) ? 0x10013 : 0x10011,
-                                   PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      if (profile) {
+        const auto stage = MulticoreMx::IsQuantizedBackward(launch->version) ? 0x10013 : 0x10011;
+        recorder.Record(stage, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      }
     }
     // Pull publishes both sources together. Push waits for X only on replay tasks.
-    if (launch->replay_ready && !IsIndexedPush(launch->version)) WaitForDependency(launch->replay_ready);
+    if (launch->replay_ready && !MulticoreMx::IsIndexedPush(launch->version)) WaitForDependency(launch->replay_ready);
   }
 
   __aicore__ inline void PrepareDispatch(const ReadyHandshakeMeta &meta, bool has_ready, bool profile,
@@ -138,18 +138,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ __attribute__((noinline)) void PrepareRoute(bool overlap_ready, bool profile,
                                                         CycleTraceRecorder &recorder) {
-    using namespace MulticoreMx;
     const auto launch = Launch();
     if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
     const auto event = launch->route_event;
     const int lanes = core_num;
     // Reserve the last logical lane for the physical Ready leader (AIV 1).
     const int lane = (worker_id_ / VECTOR_WORKER_STRIDE + lanes - 1) % lanes;
-    route::CountExchange exchange(launch, input_list[EVENT_IDX]);
+    MulticoreMx::route::CountExchange exchange(launch, input_list[EVENT_IDX]);
     exchange.CheckStorage(launch->event_bytes, runtime_event_capacity);
     if (event + 3 + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
-    route::LocalRoute local(input_list, launch, lane, lanes);
-    auto ready = reinterpret_cast<route::Global>(input_list[EVENT_IDX]) + runtime_event_capacity;
+    MulticoreMx::route::LocalRoute local(input_list, launch, lane, lanes);
+    auto ready = reinterpret_cast<MulticoreMx::route::Global>(input_list[EVENT_IDX]) + runtime_event_capacity;
     uint64_t start = profile ? recorder.Now() : 0;
     local.Count();
     JoinRoute(event);
@@ -161,7 +160,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     // Use the same rank-relative QP owner as transport_queues, even though
     // the histogram's logical lanes exclude the Ready leader.
     const int owner = worker_id_ / VECTOR_WORKER_STRIDE;
-    exchange.Publish(local.args[ROUTE_HEADER], owner, lanes, generation);
+    exchange.Publish(local.args[MulticoreMx::ROUTE_HEADER], owner, lanes, generation);
     local.Pack();
     if (profile) recorder.Record(0x10016, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     start = profile ? recorder.Now() : 0;
@@ -171,7 +170,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     JoinRoute(event + 2);
     if (profile) recorder.Record(0x10019, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     start = profile ? recorder.Now() : 0;
-    exchange.Build(local.args[ROUTE_OFFSETS], local.args[ROUTE_SIZES], launch, local.slots / local.topk, lane, lanes);
+    exchange.Build(local.args[MulticoreMx::ROUTE_OFFSETS], local.args[MulticoreMx::ROUTE_SIZES], launch,
+                   local.slots / local.topk, lane, lanes);
     JoinRoute(event + 3);
     if (profile) recorder.Record(0x10018, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
   }
@@ -1073,6 +1073,18 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     return {route.first_fragment < limit ? route.first_fragment : UINT32_MAX, limit, static_cast<uint32_t>(elements)};
   }
 
+  __aicore__ inline void RunSingleDispatchRoute(WaveState &state, FixRing &ring,
+      const __gm__ MulticoreMx::WaveDispatchRoute &route, const MulticoreMx::WaveDispatchCursor &cursor,
+      bool replay, bool wait_readers) {
+    const uint32_t route_index = route.route;
+    const uint32_t step = route.step;
+    for (uint32_t fragment = cursor.next_fragment; fragment < cursor.limit;) {
+      RunDispatchFragment(state, ring, route_index, fragment, cursor.elements, replay, wait_readers);
+      if (step >= cursor.limit - fragment) break;
+      fragment += step;
+    }
+  }
+
   // Keep both GET passes in one compiled path.
   __aicore__ __attribute__((noinline)) void RunWaveDispatch(
       WaveState &state, FixRing &ring, const __gm__ uint32_t *worker_plan,
@@ -1094,15 +1106,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       bool wait_readers = replay && !wave_quantized_dy_ && !Launch()->replay_slot;
       PollDispatchFix(ring);
       if (end - begin == 1) {
-        const auto route = routes + begin;
-        const auto cursor = StartDispatchRoute(state, *route, sizes, route_count, extent);
-        const uint32_t route_index = route->route;
-        const uint32_t step = route->step;
-        for (uint32_t fragment = cursor.next_fragment; fragment < cursor.limit;) {
-          RunDispatchFragment(state, ring, route_index, fragment, cursor.elements, replay, wait_readers);
-          if (step >= cursor.limit - fragment) break;
-          fragment += step;
-        }
+        const auto cursor = StartDispatchRoute(state, routes[begin], sizes, route_count, extent);
+        RunSingleDispatchRoute(state, ring, routes[begin], cursor, replay, wait_readers);
       } else {
         uint32_t next = UINT32_MAX;
         for (uint32_t i = begin; i < end; ++i) {

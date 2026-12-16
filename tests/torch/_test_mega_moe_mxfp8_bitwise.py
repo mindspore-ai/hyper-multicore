@@ -652,6 +652,7 @@ def test_mxfp8_token_wave_indexed_push():
         ids = ids.view(tokens, top_k).to(device)
         cases = []
         for backward_dtype in ("bf16", "mxfp8"):
+            reference_dw1 = None
             results = []
             for policy, split, replay in (("two_expert_pipeline", None, "bf16"), ("token_wave", 256, "bf16"),
                                           ("token_wave", 256, "mxfp8")):
@@ -683,6 +684,7 @@ def test_mxfp8_token_wave_indexed_push():
             expected, actual, low = results
             checks = _compare_outputs(actual[:-1], expected[:-1])
             checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
+            assert reference_dw1 is not None
             reference = (*expected[:3], reference_dw1, *expected[4:])
             checks.extend(compare_bytes("replay_" + name, value, ref)
                           for name, value, ref in zip((*_OUTPUT_NAMES, "no_grad"), low, reference, strict=True))

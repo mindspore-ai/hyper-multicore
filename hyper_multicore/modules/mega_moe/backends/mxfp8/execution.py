@@ -95,6 +95,14 @@ def _mx_source_views(workspace, spec, source_bytes):
     return source_bytes[:elements], source_bytes[elements:elements + elements // 32]
 
 
+def _forward_source(workspace, spec, prepared, route):
+    """Select the source plane and optional row scales using the invocation's plan stride."""
+    if spec.forward_dispatch_dtype == "mxfp8":
+        return _mx_source_views(workspace, spec, prepared.source_bytes)
+    source = workspace.source_buffer if spec.dispatch_mode == "pull" else route.routed_tokens
+    return source, None
+
+
 def _mx_push_buffer_sizes(spec):
     elements = spec.local_num_tokens * spec.hidden_size
     return elements + elements // 32, *_indexed_push_scratch_shape(spec, spec.ep_size > 1)
@@ -479,13 +487,13 @@ class MXFP8Execution:
                       w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
         return shared
 
-    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, indexed_dispatch, origin):
+    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, origin):
         """Bind preweighted forward operands when selected."""
         probabilities = probs
         if spec.apply_probs_before_fc2:
             if origin is None:
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-            if probs.numel() and not indexed_dispatch:
+            if probs.numel() and not route.indexed_dispatch:
                 probabilities = probs.float().contiguous()
                 torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),
                                                 route.unpermute_mapping.view(-1, 1), probabilities.reshape(-1))
@@ -573,13 +581,7 @@ class MXFP8Execution:
         # Scalar planes must use this invocation's plan stride, including older/dynamic plans.
         spec = plan.spec
         dispatch_buffer = prepared.dispatch
-        quantize_source = spec.forward_dispatch_dtype == "mxfp8"
-        pack_scales = quantize_source and spec.ep_size > 1
-        source_scale = None
-        if quantize_source:
-            source_buffer, source_scale = _mx_source_views(workspace, spec, prepared.source_bytes)
-        else:
-            source_buffer = workspace.source_buffer if pull else route.routed_tokens
+        source_buffer, source_scale = _forward_source(workspace, spec, prepared, route)
         x_row, x_scale, x_col, x_col_scale = prepared.x
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
@@ -596,7 +598,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, indexed_dispatch, prepared.origin,
+                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
             )
             shared = None
             if shared_weights is not None:
@@ -613,8 +615,8 @@ class MXFP8Execution:
                 buffers, workspace, spec, route, capacity, device, indexed_push, indexed_dispatch,
                 prepared.scratch, retain_backward,
             )
-            if quantize_source:
-                if pull and pack_scales:
+            if source_scale is not None:
+                if pull and spec.ep_size > 1:
                     buffers.extend((route.unpermute_mapping, workspace.packed_dispatch_scales(spec)))
                 buffers.extend((hidden.reshape(-1, spec.hidden_size).contiguous(), source_scale))
             self._launch_forward(buffers, plan, events, route, indexed_dispatch, unpermute_event)
@@ -755,6 +757,7 @@ class MXFP8Execution:
             if spec.apply_probs_before_fc2:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
             replay_buffers = ()
+            packed_dy = None
             if quantize_x:
                 replay_buffers, packed_dy = _mx_replay_buffers(
                     workspace, spec, original_hidden, shared_rows, mapping, dispatch, capacity)
@@ -798,7 +801,9 @@ class MXFP8Execution:
                                 token_ids, received_probs))
             if quantize_dy:
                 if pull and pack_scales:
-                    buffers.extend((mapping, packed_dy if quantize_x else workspace.packed_dispatch_scales(spec)))
+                    if packed_dy is None:
+                        packed_dy = workspace.packed_dispatch_scales(spec)
+                    buffers.extend((mapping, packed_dy))
                 buffers.extend((dy, source_scale))
             self._launch(buffers, plan.backward, events, direction="backward",
                          indexed_dispatch=indexed_dispatch)

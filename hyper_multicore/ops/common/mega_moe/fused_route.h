@@ -399,7 +399,8 @@ struct LocalRoute {
     const bool tiled = experts > kMaxBuckets;
     for (int tile = 0; tile < experts; tile += kThreads) {
       asc_vf_call<Prefix>(dim3(kThreads), Data(ROUTE_PARTIALS), Data(ROUTE_HEADER), Data(ROUTE_COUNTS), count_bytes,
-                          base + (tiled ? 0 : tile), base + pitch - 1, lane, workers, experts, slots / topk, mask, tile);
+                          base + (tiled ? 0 : tile), base + pitch - 1, lane, workers, experts,
+                          slots / topk, mask, tile);
       if (tiled) {
         asc_vf_call<ApplyTilePrefix>(dim3(kThreads), Data(ROUTE_IDS), wide, mapping, base, lane, slots, span,
                                      tile, experts);

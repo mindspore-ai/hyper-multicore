@@ -135,6 +135,7 @@ def reuse_source_rows(spec, retain_backward):
 
 
 def shared_forward_quantized_layout(spec, rows, retain_backward):
+    """Select the shared X and activation axes not provided by Dispatch or recomputation."""
     x = shared_quantized_layout('x', rows, spec.hidden_size)
     activation = shared_quantized_layout('activation', rows, spec.shared_intermediate_size)
     if spec.shared_single_axis:
@@ -451,21 +452,27 @@ def _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join
     cfg.all_event_num_triggers[join_event] += ready_count
 
 
-def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops, shared_x_event=0):
-    """Lower shared compute dependencies and the routed completion join."""
-    start = values.pre_task_num
-    ready = next((op for op in ops if op.name == 'shared_ready'), None)
-    ready_count = ready.task_num if ready is not None else 0
-    stages = (op for op in ops if op is not ready)
-    first_quant = start + ready_count
-    local = replace(
+def _shared_task_cursor(values, ready_count, head_only, event_start):
+    """Start the local expert after the ready gate on its Cube or Vector queue."""
+    return replace(
         values, ep=1, all_expert_num=1, top_k=1, rank_id=0,
-        pre_task_num=first_quant,
+        pre_task_num=values.pre_task_num + ready_count,
         pre_cube_task_num=values.pre_cube_task_num + (ready_count if head_only else 0),
         pre_vector_task_num=values.pre_vector_task_num + (0 if head_only else ready_count),
         pre_event_num=event_start,
     )
-    join = next(iter(ready.successors), None) if ready is not None else None
+
+
+def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops, shared_x_event=0):
+    """Lower shared compute dependencies and the routed completion join."""
+    start = values.pre_task_num
+    ready = next((op for op in ops if op.name == 'shared_ready'), None)
+    ready_count, join = 0, None
+    if ready is not None:
+        ready_count = ready.task_num
+        join = next(iter(ready.successors), None)
+    stages = (op for op in ops if op is not ready)
+    local = _shared_task_cursor(values, ready_count, head_only, event_start)
     join_event = event_start
     stage_events = {}
     candidates: set[int] = set()
@@ -492,8 +499,6 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
         if op.name in candidate_ops:
             candidates.update(range(task_start, local.pre_task_num))
 
-    if ready is None:
-        return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events
-
-    _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only)
+    if ready is not None:
+        _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only)
     return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events
