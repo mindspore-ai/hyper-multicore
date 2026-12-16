@@ -52,6 +52,18 @@ npu_op_kernel_sources(ascendc_kernels
     SOC_SERIES ${ASCEND_COMPUTE_UNIT}
 )
 npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HyperMegaEngram
+    KERNEL_DIR ./hyper_mega_engram/op_kernel
+    KERNEL_FILE hyper_mega_engram.cpp
+    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+)
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HyperMegaEngramGrad
+    KERNEL_DIR ./hyper_mega_engram_grad/op_kernel
+    KERNEL_FILE hyper_mega_engram_grad.cpp
+    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+)
+npu_op_kernel_sources(ascendc_kernels
     OP_TYPE HyperMegaMoeGrad
     KERNEL_DIR ./hyper_mega_moe_grad/op_kernel
     KERNEL_FILE hyper_mega_moe_grad.cpp

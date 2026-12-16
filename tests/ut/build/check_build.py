@@ -118,7 +118,8 @@ class BuildChecks(unittest.TestCase):
         write(ops / "common/mega_moe/adapters/arch35/backward_epilogue.h")
         write(ops / "common/mega_moe/transport_task.h", '#include "data_plane/dual_qp_rma.h"\n')
         # pylint: disable-next=protected-access
-        for operator in (*ASSEMBLY._HYPER_OPERATORS, "hyper_mega_mhc", "hyper_mega_mhc_grad"):
+        for operator in (*ASSEMBLY._HYPER_OPERATORS, "hyper_mega_mhc", "hyper_mega_mhc_grad",
+                         "hyper_mega_engram", "hyper_mega_engram_grad"):
             write(ops / operator / "op_kernel/task.h")
         for name in ("device.h", "signal.h"):
             write(shmem / "cann" / name)

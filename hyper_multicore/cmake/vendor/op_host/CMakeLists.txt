@@ -16,6 +16,8 @@
 set(FWD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe/op_host)
 set(BWD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe_grad/op_host)
 set(MHC_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_mhc/op_host)
+set(ENGRAM_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_engram/op_host)
+set(ENGRAM_GRAD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_engram_grad/op_host)
 set(MHC_GRAD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_mhc_grad/op_host)
 set(GATE_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate/op_host)
 set(GATE_GRAD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate_grad/op_host)
@@ -47,6 +49,10 @@ set(OP_SCHEMA_SOURCES
     ${BWD_HOST}/hyper_mega_moe_grad_infershape.cpp
     ${MHC_HOST}/hyper_mega_mhc_def.cpp
     ${MHC_HOST}/hyper_mega_mhc_infershape.cpp
+    ${ENGRAM_HOST}/hyper_mega_engram_def.cpp
+    ${ENGRAM_HOST}/hyper_mega_engram_infershape.cpp
+    ${ENGRAM_GRAD_HOST}/hyper_mega_engram_grad_def.cpp
+    ${ENGRAM_GRAD_HOST}/hyper_mega_engram_grad_infershape.cpp
     ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_def.cpp
     ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_infershape.cpp
     ${GATE_HOST}/hyper_mega_gate_route_def.cpp
@@ -60,6 +66,8 @@ set(OP_TILING_SOURCES
     ${FWD_HOST}/hyper_mega_moe_tiling.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_tiling.cpp
     ${MHC_HOST}/hyper_mega_mhc_tiling.cpp
+    ${ENGRAM_HOST}/hyper_mega_engram_tiling.cpp
+    ${ENGRAM_GRAD_HOST}/hyper_mega_engram_grad_tiling.cpp
     ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling.cpp
     ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling_arch35.cpp
     ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_tiling.cpp
@@ -117,6 +125,10 @@ set(ACLNN_SOURCES
     ${BWD_HOST}/op_api/hyper_mega_moe_grad.cpp
     ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.cpp
     ${MHC_HOST}/op_api/hyper_mega_mhc.cpp
+    ${ENGRAM_HOST}/op_api/aclnn_hyper_mega_engram.cpp
+    ${ENGRAM_HOST}/op_api/hyper_mega_engram.cpp
+    ${ENGRAM_GRAD_HOST}/op_api/aclnn_hyper_mega_engram_grad.cpp
+    ${ENGRAM_GRAD_HOST}/op_api/hyper_mega_engram_grad.cpp
     ${MHC_GRAD_HOST}/op_api/aclnn_hyper_mega_mhc_grad.cpp
     ${MHC_GRAD_HOST}/op_api/hyper_mega_mhc_grad.cpp
     ${GATE_HOST}/op_api/hyper_mega_gate_route.cpp
@@ -136,6 +148,8 @@ target_include_directories(cust_opapi PRIVATE
     ${FWD_HOST}/op_api
     ${BWD_HOST}/op_api
     ${MHC_HOST}/op_api
+    ${ENGRAM_HOST}/op_api
+    ${ENGRAM_GRAD_HOST}/op_api
     ${MHC_GRAD_HOST}/op_api
     ${GATE_HOST}/op_api
     ${GATE_GRAD_HOST}/op_api
@@ -164,6 +178,8 @@ target_include_directories(cust_op_proto PRIVATE
     ${FWD_HOST}
     ${BWD_HOST}
     ${MHC_HOST}
+    ${ENGRAM_HOST}
+    ${ENGRAM_GRAD_HOST}
     ${MHC_GRAD_HOST}
     ${HP_MULTICORE_SOURCE_ROOT}/ops_transformer_common
     ${GATE_HOST}
@@ -212,6 +228,8 @@ npu_op_package_add(${package_name}
         ${FWD_HOST}/op_api/aclnn_hyper_mega_moe.h
         ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.h
         ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.h
+        ${ENGRAM_HOST}/op_api/aclnn_hyper_mega_engram.h
+        ${ENGRAM_GRAD_HOST}/op_api/aclnn_hyper_mega_engram_grad.h
         ${MHC_GRAD_HOST}/op_api/aclnn_hyper_mega_mhc_grad.h
         ${GATE_HOST}/op_api/aclnn_hyper_mega_gate_route.h
         ${GATE_GRAD_HOST}/op_api/aclnn_hyper_mega_gate_route_grad.h

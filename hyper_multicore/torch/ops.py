@@ -36,6 +36,11 @@ from __future__ import annotations
 __all__ = [
     "cann_mhc_pre_sinkhorn",
     "cann_mhc_pre_sinkhorn_with_cache",
+    "engram_owner_plan",
+    "engram_unique_rows",
+    "hyper_mega_engram",
+    "hyper_mega_engram_fused",
+    "hyper_mega_engram_grad",
     "hyper_mega_mhc",
     "hyper_mega_mhc_grad",
     "mega_moe",
@@ -1114,3 +1119,49 @@ def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: to
     _load_native()
     return torch.ops.hyper_multicore.bf16_backward_buffers(
         like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype)
+
+
+def hyper_mega_engram(hidden: torch.Tensor, key_value: torch.Tensor, weight: torch.Tensor,
+                      eps: float = 1.0e-6, clamp_value: float = 1.0e-6) -> tuple[torch.Tensor, ...]:
+    """Run the native Engram gate and return output with backward statistics."""
+    _load_native()
+    output = torch.empty_like(hidden)
+    stats = [torch.zeros(hidden.shape[:-1], device=hidden.device, dtype=torch.float32) for _ in range(5)]
+    return torch.ops.hyper_multicore.mega_engram(
+        hidden, key_value, weight, output, *stats, eps, clamp_value,
+    )
+
+
+def hyper_mega_engram_fused(hidden: torch.Tensor, key_value: torch.Tensor, weight: torch.Tensor,
+                            eps: float = 1.0e-6, clamp_value: float = 1.0e-6) -> torch.Tensor:
+    """Apply native HyperMegaEngram through its autograd binding."""
+    # Defer the autograd binding import so the native adapter remains lazy.
+    from hyper_multicore.ops.engram.op_api.engram import hyper_mega_engram_fused as fused  # pylint: disable=C0415
+    return fused(hidden, key_value, weight, eps, clamp_value)
+
+
+def hyper_mega_engram_grad(hidden: torch.Tensor, key_value: torch.Tensor, weight: torch.Tensor,
+                           upstream: torch.Tensor, stats: tuple[torch.Tensor, ...],
+                           eps: float = 1.0e-6, clamp_value: float = 1.0e-6) -> tuple[torch.Tensor, ...]:
+    """Run the native Engram backward with the statistics produced by forward."""
+    _load_native()
+    grad_hidden = torch.empty_like(hidden)
+    grad_key_value = torch.zeros_like(key_value, dtype=torch.float32)
+    grad_weight = torch.zeros_like(weight, dtype=torch.float32)
+    grad_hidden, grad_key_value, grad_weight = torch.ops.hyper_multicore.mega_engram_grad(
+        hidden, key_value, weight, upstream, *stats, grad_hidden, grad_key_value, grad_weight, eps, clamp_value,
+    )
+    return grad_hidden, grad_key_value.to(key_value.dtype), grad_weight
+
+
+def engram_unique_rows(global_ids: torch.Tensor, logical_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build sorted unique row IDs and inverse indices with bounded-table counting."""
+    from hyper_multicore.ops.engram.op_api.engram import engram_unique_rows as unique_rows  # pylint: disable=C0415
+    return unique_rows(global_ids, logical_rows)
+
+
+def engram_owner_plan(global_ids: torch.Tensor, logical_rows: int, rows_per_owner: int,
+                      ep_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build unique IDs, inverse indices, EP owners and send counts for one fetch."""
+    from hyper_multicore.ops.engram.op_api.engram import engram_owner_plan as owner_plan  # pylint: disable=C0415
+    return owner_plan(global_ids, logical_rows, rows_per_owner, ep_size)
