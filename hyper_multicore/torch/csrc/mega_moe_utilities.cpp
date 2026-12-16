@@ -254,6 +254,46 @@ void CheckBoundedRouteLimits(int64_t capacity, int64_t tokens, int64_t topk, int
               "invalid indexed source token bound");
 }
 
+std::vector<at::Tensor> RouteViews(const RouteBuffers& buffers, const RouteLayout& g, bool pull) {
+  const auto& offsets = std::get<0>(buffers);
+  const auto& sizes = std::get<1>(buffers);
+  std::vector<at::Tensor> views;
+  views.reserve(g.copies * 7 + 1);
+  for (int64_t unit = 0; unit < g.copies; ++unit) {
+    const auto off = unit * (4 * g.stride + g.local), len = unit * 2 * g.stride;
+    auto combine_source = offsets.narrow(0, off + 2 * g.stride, g.experts);
+    auto combine_target = offsets.narrow(0, off + 3 * g.stride, g.experts);
+    auto combine_size = sizes.narrow(0, len + g.stride, g.experts);
+    views.push_back(pull ? combine_target : offsets.narrow(0, off, g.experts));
+    views.push_back(pull ? combine_source : offsets.narrow(0, off + g.stride, g.experts));
+    views.push_back(pull ? combine_size : sizes.narrow(0, len, g.experts));
+    views.push_back(combine_source);
+    views.push_back(combine_target);
+    views.push_back(combine_size);
+    views.push_back(offsets.narrow(0, off + 4 * g.stride, g.local));
+  }
+  return views;
+}
+
+// Allocate the same metadata planes as BoundedRoute without submitting a kernel.
+// Keep temporary histograms separate from the records retained for backward.
+std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxRouteBuffers(
+    const at::Tensor& ids, int64_t experts, int64_t peers, int64_t workers) {
+  TORCH_CHECK(experts > 0 && experts <= INT32_MAX / 16 && peers > 0 && experts % peers == 0 &&
+              workers > 0 && workers <= INT32_MAX && ids.numel() <= INT32_MAX, "invalid fused route layout");
+  const auto options = ids.options().dtype(at::kInt);
+  const auto stride = (experts + 31) / 32 * 32;
+  const auto local = experts / peers;
+  const auto offsets = at::empty({2 * (4 * stride + local)}, options.dtype(at::kLong));
+  const auto sizes = at::empty({4 * stride}, options);
+  const auto header = at::empty({experts + 3}, options);
+  const RouteLayout layout{peers, experts, local, stride, 0, 0, 0, 0, 2};
+  std::vector<at::Tensor> stores{
+      at::empty({ids.numel()}, options), at::empty({2 * ids.numel()}, options),
+      at::empty({workers, experts}, options), header, offsets, sizes};
+  return {RouteViews({offsets, sizes}, layout, false), std::move(stores)};
+}
+
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
@@ -293,23 +333,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
            g.programs, g.bytes, g.row_stride, hidden_size, capacity, tokens, topk,
            scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
   });
-  const auto& offsets = std::get<0>(buffers);
-  const auto& sizes = std::get<1>(buffers);
-  std::vector<at::Tensor> views;
-  views.reserve(g.copies * 7 + (scratch_bytes != 0));
-  for (int64_t unit = 0; unit < g.copies; ++unit) {
-    const auto off = unit * (4 * g.stride + g.local), len = unit * 2 * g.stride;
-    auto combine_source = offsets.narrow(0, off + 2 * g.stride, g.experts);
-    auto combine_target = offsets.narrow(0, off + 3 * g.stride, g.experts);
-    auto combine_size = sizes.narrow(0, len + g.stride, g.experts);
-    views.push_back(pull ? combine_target : offsets.narrow(0, off, g.experts));
-    views.push_back(pull ? combine_source : offsets.narrow(0, off + g.stride, g.experts));
-    views.push_back(pull ? combine_size : sizes.narrow(0, len, g.experts));
-    views.push_back(combine_source);
-    views.push_back(combine_target);
-    views.push_back(combine_size);
-    views.push_back(offsets.narrow(0, off + 4 * g.stride, g.local));
-  }
+  auto views = RouteViews(buffers, g, pull);
   if (scratch_bytes) views.push_back(scratch);
   return views;
 }
@@ -441,6 +465,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
          "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
         "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, "
     "int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
+  m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers) -> (Tensor[], Tensor[])");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "
         "int workers, int scratch_bytes, bool unpermute) -> Tensor[]");
@@ -456,18 +481,21 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("prepare_route", PrepareRoute);
   m.impl("bounded_route", BoundedRoute);
   m.impl("mx_shared_forward_buffers", MxSharedForwardBuffers);
+  m.impl("mx_route_buffers", MxRouteBuffers);
   m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
   m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, CPU, m) {
+  m.impl("mx_route_buffers", MxRouteBuffers);
   m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
   m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
+  m.impl("mx_route_buffers", MxRouteBuffers);
   m.impl("mx_push_forward_buffers", MxPushForwardBuffers);
   m.impl("mx_push_backward_buffers", MxPushBackwardBuffers);
   m.impl("bf16_forward_buffers", Bf16ForwardBuffers);

@@ -76,6 +76,7 @@ def _workspace_allocation_specs(
     precision: str = 'bf16',
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
+    fuse_route_metadata: bool = False,
     top_k: int = 1,
     packed_pull_scales: bool = False,
     compute_split: int | None = None,
@@ -95,11 +96,17 @@ def _workspace_allocation_specs(
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
+    # Persistent generation lines and padded [status, tokens, mask, counts...] rows.
+    # Only the graph counter prefix is reset between invocations.
+    route_bytes = 0
+    if fuse_route_metadata:
+        lines_per_peer = (num_experts + 3 + 15) // 16 + int(ep_size > 1)
+        route_bytes = ep_size * lines_per_peer * 64
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
         ("routed_buffer", allocation_spec((routed_slots, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
-        ("forward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
+        ("forward_event_counters", allocation_spec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
     if fuse_token_permute:
@@ -143,6 +150,7 @@ def _spec_workspace_bytes(
         precision=specification.get("precision", "bf16"),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
+        fuse_route_metadata=specification.get("fuse_route_metadata", False),
         top_k=specification["top_k"],
         packed_pull_scales=(specification.get("dispatch_mode") == "pull"
                             and specification.get("forward_dispatch_dtype") == "mxfp8"),
@@ -168,6 +176,7 @@ def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_
         precision=spec.precision,
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
+        fuse_route_metadata=spec.fuse_route_metadata,
         top_k=spec.top_k,
         packed_pull_scales=spec.dispatch_mode == "pull" and spec.forward_dispatch_dtype == "mxfp8",
         compute_split=spec.compute_split,
@@ -274,6 +283,7 @@ class MegaMoeWorkspace:
             shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
             dtype=dtype,
             fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            fuse_route_metadata=spec.fuse_route_metadata,
             top_k=getattr(spec, "top_k", 1),
             compute_split=getattr(spec, "compute_split", None),
             packed_pull_scales=(spec.dispatch_mode == "pull"
@@ -377,8 +387,8 @@ class MegaMoeWorkspace:
             event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
             if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
         )
-        self.forward_ready_initialized = False
-        self.backward_ready_initialized = False
+        self.forward_ready_initialized = spec.ep_size == 1
+        self.backward_ready_initialized = spec.ep_size == 1
 
     def validate_restarted_allocations(
         self,
@@ -448,6 +458,9 @@ class MegaMoeWorkspace:
             return
 
         self._allocate_buffers(spec, dtype, device, requested_capacity)
+        # A local count row is overwritten each call. EP1 has no signal lines to initialize.
+        self.forward_ready_initialized = spec.ep_size == 1
+        self.backward_ready_initialized = spec.ep_size == 1
 
     @torch.inference_mode(False)
     def _allocate_buffers(self, spec, dtype, device, requested_capacity):

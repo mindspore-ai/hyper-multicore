@@ -171,12 +171,20 @@ class MegaMoeTuningOptions:
             "mxfp8" requires MXFP8 forward Dispatch. Requantizing received rows for dW1
             changes routed dW1 numerics. Defaults to "bf16".
         device_route_token_bound: Common maximum input rows per EP rank for variable-length
-            routing. Requires bounded_device routing and indexed MXFP8 Push. The bound times Top-K, aligned
-            to 128 rows, must cover the most heavily loaded destination.
+            routing. Requires bounded_device routing and indexed MXFP8 Push. If omitted,
+            all EP ranks must have equal input lengths on each call.
+        device_route_receive_factor: Receive capacity multiplier for bounded indexed MXFP8
+            Push. Defaults to 1.25. Must be finite and at least 1.0. Capacity is capped
+            by distinct Top-K placement and rounded up to 128 rows. Overflow fails the call.
         expert_placement: BF16 HotReplica planner for a multi-rank EP group on ``ascend910_93``.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
+        fuse_route_metadata: Build indexed Push records and exchange counts over UDMA
+            inside the forward kernel. Requires bounded_device and whole-expert indexed
+            MXFP8 Push. EP1 uses local counts. Defaults to False.
+            Optional tokens_per_expert must match the final Top-K IDs on each rank.
+            A device-side rejection is terminal and requires a process restart.
     """
 
     dispatch_mode: Literal["push", "pull"] | None = None
@@ -194,3 +202,5 @@ class MegaMoeTuningOptions:
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
     input_replay_dtype: Literal["bf16", "mxfp8"] = "bf16"
+    fuse_route_metadata: bool = False
+    device_route_receive_factor: float | None = None

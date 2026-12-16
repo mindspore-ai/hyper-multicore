@@ -38,6 +38,7 @@ from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_byte
                          validate_token_wave_device)
 from .input_pipeline import fuse_input_replay
 from .launch import require_mxfp8_backend
+from .fused_route import allocate_route, reject_input
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
@@ -118,6 +119,7 @@ class _MXFP8Plan:
 
 class Resources(_MegaMoeExecutionResources):
     """Own MX execution plans for the bound workspace."""
+
     def __init__(
         self,
         specification: dict[str, Any],
@@ -167,6 +169,17 @@ class Resources(_MegaMoeExecutionResources):
         buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows)
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
+
+    def reject_fused_route(self, hidden: torch.Tensor, error: Exception) -> None:
+        """Notify peers of an input error before route allocation."""
+        reject_input(self, hidden, error)
+
+    def prepare_fused_route(
+        self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, counts: torch.Tensor | None,
+        mask: int, prepare_local: Callable[[], Any] | None,
+    ) -> PreparedTopKRoute:
+        """Bind this invocation's input and output planes without a separate metadata kernel."""
+        return allocate_route(self, hidden, ids, probs, counts, mask, prepare_local)
 
     def bounded_wave_scratch_bytes(self, tokens: int) -> int:
         """Size Wave scratch for initialization by the device metadata kernel."""

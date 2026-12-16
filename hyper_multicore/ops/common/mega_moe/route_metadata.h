@@ -291,7 +291,7 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     int32_t programs, int32_t bytes, int32_t row_stride, int32_t header,
     Validation validation, GM_ADDR summary = nullptr, GM_ADDR zero_storage = nullptr, int32_t zero_bytes = 0,
     GM_ADDR index_ranges = nullptr, __gm__ MulticoreMx::WaveDestination *wave_destinations = nullptr,
-    int32_t compute_rows = 0) {
+    int32_t compute_rows = 0, int32_t block = GetBlockIdx(), int32_t blocks = GetBlockNum()) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
     pipe.InitBuffer(buffer, bytes);
@@ -304,8 +304,6 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     const int64_t counts_words = bytes / sizeof(int32_t) - 3 * stride - 2 * Aligned(local);
     MetadataScratch scratch{memory, memory[counts_words].ReinterpretCast<int64_t>(), memory[counts_words + 2 * stride],
                             memory[counts_words + 3 * stride].ReinterpretCast<int64_t>()};
-    const int32_t block = GetBlockIdx();
-    const int32_t blocks = GetBlockNum();
     for (int32_t program = block; program < 2 * programs; program += blocks) {
         const bool source = program < programs;
         const int32_t begin = (source ? program : program - programs) * group;

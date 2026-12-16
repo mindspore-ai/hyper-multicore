@@ -24,7 +24,7 @@ from typing import Any, Optional
 import torch
 import torch.distributed as dist
 
-from .. import _automatic
+from .. import _automatic, _collective
 
 
 class _ExecutionResourceGroup:
@@ -64,14 +64,17 @@ class _MulticoreResourceManager:
         self._groups: dict[int, _ExecutionResourceGroup] = {}
         self.runtime_release: Optional[Callable[[], None]] = None
         self._runtime_released = False
+        self.device_failed = False
 
-    def recycle(self, target: _ExecutionResourceGroup, binding: Any, signature: Any) -> None:
+    def recycle(self, target: _ExecutionResourceGroup, binding: Any, signature: Any,
+                *, error: Exception | None = None) -> None:
         """Reconcile orphan slots on first binding, never on a local GC decision.
 
         Args:
             target: New owner requesting resources.
             binding: Local device and dtype binding.
             signature: Rank-independent configuration to compare across peers.
+            error: Local validation failure to include in the first binding vote.
         """
         bound = self._bound_groups(self._groups.values())
         manifest = tuple((group.binding_id, group.resources.lifecycle_signature()) for group in bound)
@@ -83,7 +86,14 @@ class _MulticoreResourceManager:
                 == (target.compatibility_key, binding, target.scope_key, target.shared, target.module_type)
             )
             states.append((idle, compatible))
-        peers = self._exchange((manifest, signature, states))
+        failure = _collective.failure_report(error) if error is not None else None
+        peers = self._exchange((manifest, signature, states, failure))
+        if error is not None:
+            raise error
+        failures = [peer[3] for peer in peers]
+        if any(failures):
+            details = _collective.format_collective_failures(failures)
+            raise ValueError(f"Multicore resource binding rejected by {details}")
         if any(peer[:2] != (manifest, signature) for peer in peers):
             raise RuntimeError("multicore resource binding order or specifications differ across ranks")
         reusable = None
@@ -162,6 +172,11 @@ class _MulticoreResourceManager:
         Args:
             groups: Selected groups, or all registered groups for automatic cleanup.
         """
+        # A device trap also invalidates the communicator used by release. Keep
+        # ownership until process exit and never retry that collective at atexit.
+        if self.device_failed or _automatic.unwinding_device_trap():
+            self.device_failed = True
+            return
         groups = list(self._groups.values() if groups is None else groups)
         bound = self._bound_groups(groups)
         self._validate_collective_close(bound)
@@ -342,8 +357,15 @@ class MulticoreModule(torch.nn.Module):
             member_token,
         )
 
+    def _reject_execution_binding(self, error: Exception) -> None:
+        """Join the existing first-use exchange even without a valid input tensor."""
+        _automatic.register(_RESOURCE_MANAGER.close_groups, self._root_group())
+        _RESOURCE_MANAGER.recycle(self._resource_group, None, None, error=error)
+
     def _get_execution_resources(self, tensor: Any) -> Any:
         """Create or return resources bound to ``tensor`` device and dtype."""
+        if _RESOURCE_MANAGER.device_failed:
+            raise RuntimeError("NPU device trap requires a process restart")
         if self._resource_closed or self._resource_group.closed:
             raise RuntimeError("cannot execute a closed multicore module.")
         if self._resource_group.closing:

@@ -370,7 +370,8 @@ class MXFP8Execution:
         self._profile_scope = None
 
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
-                wave_scratch=None, indexed_dispatch=False, unpermute_event=0):
+                wave_scratch=None, indexed_dispatch=False, unpermute_event=0, route_mask=0,
+                route_receive_bound=0):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
@@ -378,7 +379,8 @@ class MXFP8Execution:
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
-                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan)
+                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan,
+                                     route_mask=route_mask, route_receive_bound=route_receive_bound)
             if runtime.host.source_quant_event:
                 prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
         profile = mx_profile_capture_enabled()
@@ -401,6 +403,16 @@ class MXFP8Execution:
         launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec, stream=stream)
         # Disabled diagnostics never read this binding, matching the BF16 adapter.
         launch_graph(buffers, runtime.runtime, events, events, launch)
+
+    @staticmethod
+    def _bind_forward_output(buffers, spec, route, hidden, output):
+        """Keep the unpermute pair immediately before the indexed Dispatch tail."""
+        if spec.fuse_route_metadata:
+            buffers.extend(route.route_operands)
+        if output is None:
+            output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
+        buffers.extend((route.unpermute_mapping, output))
+        return output
 
     def _bind_indexed_dispatch(self, buffers, workspace, spec, route, capacity, device, indexed_push,
                                indexed_dispatch, scratch, retain_backward):
@@ -483,8 +495,11 @@ class MXFP8Execution:
     def _launch_forward(self, buffers, plan, events, route, indexed_dispatch, unpermute_event):
         """Submit forward with the same indexed epilogue and Wave scratch options."""
         if indexed_dispatch or unpermute_event:
+            # The physical workspace can be larger after growth or a previous invocation.
+            bound = route.maximum_received_slots if route.route_operands else 0
             self._launch(buffers, plan.forward, events, wave_scratch=route.launch_scratch,
-                         indexed_dispatch=indexed_dispatch, unpermute_event=unpermute_event)
+                         indexed_dispatch=indexed_dispatch, unpermute_event=unpermute_event,
+                         route_mask=route.route_mask, route_receive_bound=bound)
         elif route.launch_scratch is None:
             self._launch(buffers, plan.forward, events)
         else:
@@ -593,9 +608,7 @@ class MXFP8Execution:
                 events = workspace.prepare_event_counters(forward=True)
             output = prepared.output
             if unpermute_event:
-                if output is None:
-                    output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
-                buffers.extend((route.unpermute_mapping, output))
+                output = self._bind_forward_output(buffers, spec, route, hidden, output)
             token_ids, received_probs = self._bind_indexed_dispatch(
                 buffers, workspace, spec, route, capacity, device, indexed_push, indexed_dispatch,
                 prepared.scratch, retain_backward,

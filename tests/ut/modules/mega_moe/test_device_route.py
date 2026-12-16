@@ -21,11 +21,15 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import route
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
+from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.route import _prepare_device_metadata_route, _unpack_route_offsets
 from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
+from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN
 from tests.ut.modules.mega_moe.test_preparation import specification, packed_metadata
 
 
@@ -53,13 +57,13 @@ def test_invalid_device_route_setting_is_rejected():
     kwargs = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 2}
     with pytest.raises(ValueError, match='route_mode must be exact or bounded_device'):
         MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(route_mode='invalid'))
-    with pytest.raises(ValueError, match='token_bound requires bounded_device'):
+    with pytest.raises(ValueError, match='bounded_device route_mode'):
         MegaMoeExperts(**kwargs, tuning_options=MegaMoeTuningOptions(device_route_token_bound=4096))
 
 
-def test_receive_bound_uses_known_input_not_received_counts():
+def test_pull_keeps_balanced_receive_capacity():
     spec = replace(specification(), num_experts=384, ep_size=64, top_k=8,
-                   hidden_size=5120, route_mode="bounded_device")
+                   hidden_size=5120, dispatch_mode="pull", route_mode="bounded_device")
     assert _device_route_capacity(spec, 4096) == 32768
     assert _device_route_capacity(spec, 0) == 128
     with pytest.raises(ValueError, match='int32'):
@@ -73,10 +77,10 @@ def test_exact_and_bounded_routes_keep_separate_selection(mode):
     tensor = SimpleNamespace(device=SimpleNamespace(type='npu'))
     workspace = object()
     expected = object()
-    with (patch.object(route, '_validate_topk_inputs', return_value=object()),
+    with (patch.object(route, '_validate_topk_inputs'),
           patch.object(route, '_prepare_dynamic_route', return_value=expected) as exact,
           patch.object(route, '_prepare_device_metadata_route', return_value=expected) as bounded):
-        found = route.prepare_topk_route(tensor, object(), object(), spec, None, workspace,
+        found = route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace,
                                          prepare_workspace=Mock())
     assert found is expected
     assert exact.called == (mode == "exact")
@@ -93,9 +97,10 @@ def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, 
     """Reject unsupported inputs when device routing is enabled."""
     spec = replace(specification(), auto_tokens=auto_tokens, route_mode="bounded_device")
     tensor = SimpleNamespace(device=SimpleNamespace(type=device))
-    with (patch.object(route, '_validate_topk_inputs', return_value=object()),
+    with (patch.object(route, '_validate_topk_inputs'),
           pytest.raises(ValueError, match=message)):
-        route.prepare_topk_route(tensor, object(), object(), spec, None, workspace, select_placement=placement)
+        route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace,
+                                 select_placement=placement)
 
 
 @pytest.mark.parametrize('initial_tokens,ep,wave', [(0, 64, False), (4096, 64, True), (16512, 64, True),
@@ -227,26 +232,26 @@ def test_exact_indexed_route_uses_group_bound_and_local_execution_capacity(monke
         assert result.dispatch_records.numel() == 2 * ids.numel()
 
 
-@pytest.mark.parametrize("tokens, same_device", [(4045, True), (4096, False)])
-def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_device, monkeypatch):
+@pytest.mark.parametrize("tokens,same_device,factor,capacity", [(4045, True, 1.25, 40960), (4096, False, 1.0, 32768)])
+def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_device, factor, capacity, monkeypatch):
     """Hold the EP workspace constant without padding the mapping or adding a synchronization."""
     bound, topk = 4096, 8
     spec = replace(specification(), dispatch_mode="push", ep_size=32, num_experts=256, top_k=topk,
                    fuse_token_permute=True, forward_dispatch_dtype="mxfp8", route_mode="bounded_device",
-                   device_route_token_bound=bound)
+                   device_route_token_bound=bound, device_route_receive_factor=factor)
     hidden = torch.empty((tokens, spec.hidden_size), dtype=torch.bfloat16)
     flat_ids = torch.arange(tokens * topk, dtype=torch.int32) % spec.num_experts
     ids = flat_ids.view(tokens, topk)
     counts = torch.zeros(spec.num_experts, dtype=torch.int32)
     payload = object()
-    workspace = SimpleNamespace(routed_slots=bound * topk, expert_capacity=bound * topk, dispatch_indices=None)
+    workspace = SimpleNamespace(routed_slots=bound * topk, expert_capacity=capacity, dispatch_indices=None)
     caller = Mock()
     gather = Mock(return_value=(payload, Mock()))
     prepare_workspace = Mock()
 
     def bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
         assert operands[0] is payload
-        assert operands[4:7] == (bound * topk, tokens, topk)
+        assert operands[4:7] == (capacity, tokens, topk)
         assert operands[7].numel() == operands[9].numel() == tokens * topk
         assert not pull and not scratch_bytes and not wave_compute_rows and source_token_bound == bound
         return ([counts] * 6 + [counts[:spec.local_experts]]) * 2
@@ -269,9 +274,9 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_d
     assert meta.received_counts.shape == (spec.ep_size, spec.local_experts)
     assert meta.received_counts.data_ptr() == meta.metadata.combine_size.data_ptr()
     assert meta.metadata.local_num_tokens == tokens
-    assert meta.metadata.plan_tokens == bound and meta.metadata.expert_capacity == bound * topk
+    assert meta.metadata.plan_tokens == bound and meta.metadata.expert_capacity == capacity
     assert meta.dispatch_records.numel() == 2 * tokens * topk
-    prepare_workspace.assert_called_once_with(bound, bound * topk)
+    prepare_workspace.assert_called_once_with(bound, capacity)
     gather.assert_called_once_with(payload, spec)
     caller.synchronize.assert_not_called()
 
@@ -390,3 +395,155 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
                 expected.append('shared')
             expected.append('prepare')
     assert events == expected
+
+
+def _route_module(monkeypatch, ep, experts, **kwargs):
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    options = {"dispatch_mode": "push", "forward_dispatch_dtype": "mxfp8",
+               "route_mode": "bounded_device", "fuse_route_metadata": True}
+    with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=ep):
+        return MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=experts, top_k=2,
+                              precision="mxfp8", tuning_options=MegaMoeTuningOptions(**(options | kwargs)),
+                              numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+                              recompute_options=MegaMoeRecomputeOptions(permute=True))
+
+
+@pytest.mark.parametrize("fault,reason", [("shape", "topk_ids must have shape"),
+                                          ("counts", "tokens_per_expert must have shape")])
+def test_fused_route_rejected_binding_reports_local_error(monkeypatch, fault, reason):
+    """Publish the original error in the first resource exchange before any kernel launch."""
+    model = _route_module(monkeypatch, 2, 8)
+    try:
+        with (patch("hyper_multicore._automatic.register"),
+              patch("hyper_multicore._automatic.exchange", side_effect=lambda value: [value]) as exchange,
+              pytest.raises(ValueError, match=reason) as error):
+            ids = torch.zeros(3, 1 if fault == "shape" else 2, dtype=torch.int32)
+            model(torch.empty(3, 512), ids, torch.ones(3, 2), expert_weights=(),
+                  tokens_per_expert=torch.zeros(7, dtype=torch.int32))
+        exchange.assert_called_once()
+        assert exchange.call_args.args[0][-1] == ("ValueError", str(error.value))
+    finally:
+        model.close()
+
+
+def test_fused_route_rejects_hidden_shape_only_with_known_envelope():
+    """A bound is needed to publish an abort when the source geometry is invalid."""
+    spec = replace(specification(), route_mode="bounded_device", device_route_token_bound=256, top_k=2, ep_size=2)
+    device = torch.device("cpu")
+    resources = SimpleNamespace(workspace=object(), prepare_auto_workspace=Mock(), heap_manager=Mock(device=device))
+    with patch.object(fused_route, "abort_fused_route") as reject:
+        for bound in (None, 256):
+            resources.spec = replace(spec, device_route_token_bound=bound)
+            fused_route.reject_input(resources, torch.empty(4), ValueError("shape"))
+    reject.assert_called_once_with(spec, resources.workspace, device)
+    resources.prepare_auto_workspace.assert_called_once()
+
+
+@pytest.mark.parametrize("ep,experts", [(1, 257), (3, 261), (64, 256), (65, 1105), (257, 2313)])
+def test_fused_route_accepts_divisible_topologies(monkeypatch, ep, experts):
+    model = _route_module(monkeypatch, ep, experts)
+    try:
+        assert model.local_experts == experts // ep
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"fuse_route_metadata": 1}, "fuse_route_metadata"),
+    ({"scheduler": MegaMoeSchedulerOptions(policy="token_wave")}, "whole-expert"),
+    ({"dispatch_mode": "pull"}, "indexed MXFP8 Push"),
+    ({"route_mode": "exact"}, "bounded_device"),
+    ({"fuse_route_metadata": False, "route_mode": "exact", "device_route_receive_factor": 1.0}, "bounded_device"),
+    ({"fuse_route_metadata": False, "dispatch_mode": "pull", "device_route_receive_factor": 1.0}, "indexed MXFP8 Push"),
+    ({"device_route_token_bound": -1}, "positive integer"),
+])
+def test_fused_route_rejects_unsupported_config(monkeypatch, options, reason):
+    """Reject incompatible protocols and invalid limits before allocating SHMEM."""
+    with pytest.raises((TypeError, ValueError), match=reason):
+        _route_module(monkeypatch, 8, 64, **options)
+
+
+@pytest.mark.parametrize("factor", [True, 0, 0.99, float("nan"), float("inf"), "1.25", 10**400])
+def test_invalid_receive_factor(monkeypatch, factor):
+    with pytest.raises(ValueError, match="device_route_receive_factor must be a finite number"):
+        _route_module(monkeypatch, 8, 64, device_route_receive_factor=factor)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_receive_factor_default(monkeypatch, fused):
+    model = _route_module(monkeypatch, 8, 64, fuse_route_metadata=fused)
+    try:
+        # pylint: disable=protected-access
+        assert model._resource_group.specification["device_route_receive_factor"] == 1.25
+    finally:
+        model.close()
+
+
+def test_receive_factor_bounds_skew_without_changing_source_capacity():
+    """Bound receive rows by both the requested headroom and distinct expert placement."""
+    spec = replace(specification(), route_mode="bounded_device", dispatch_mode="push", top_k=8,
+                   hidden_size=3584, num_experts=256, ep_size=32)
+    assert _device_route_capacity(spec, 4096) == 40960
+    assert _device_route_capacity(replace(spec, device_route_receive_factor=1.0), 4096) == 32768
+    assert _device_route_capacity(spec, 0) == 128
+    assert _device_route_capacity(spec, 129) == 1408
+    assert _device_route_capacity(replace(spec, device_route_receive_factor=1.00001), 128) == 1152
+    # A token selects distinct experts. At most min(Top-K, local experts) can be on one rank.
+    assert _device_route_capacity(replace(spec, ep_size=1), 4096) == 32768
+    assert _device_route_capacity(replace(spec, ep_size=8, num_experts=8), 4096) == 32768
+    assert _device_route_capacity(replace(spec, num_experts=64, device_route_receive_factor=1e308), 4096) == 262144
+    with pytest.raises(ValueError, match="receive capacity"):
+        _device_route_capacity(replace(spec, device_route_receive_factor=32), 4096)
+
+
+@pytest.mark.parametrize("ep,tokens,ids,probs,reason", [
+    (1, 257, 257, 257, "device_route_token_bound"),
+    (2, 257, 257, 257, "device_route_token_bound"),
+    (2, 128, 127, 128, "topk_ids"),
+    (2, 128, 128, 129, "topk_weights"),
+])
+def test_fused_route_rejects_local_error_without_stranding_peers(monkeypatch, ep, tokens, ids, probs, reason):
+    """Reject once using the bound workspace and preserve the input error."""
+    model = _route_module(monkeypatch, ep, 8, device_route_token_bound=256)
+    resources = Resources.__new__(Resources)
+    resources.spec = replace(specification(), route_mode="bounded_device", device_route_token_bound=256,
+                             top_k=2, ep_size=ep, num_experts=8, dispatch_mode="push", fuse_route_metadata=True)
+    resources.workspace = object()
+    resources.heap_manager = Mock(device=torch.device("cpu"))
+    fault = RuntimeError("device rejected this invocation")
+    try:
+        with (patch.object(model._resource_group, "resources", resources),  # pylint: disable=protected-access
+              patch.object(resources, "prepare_auto_workspace") as reserve,
+              patch.object(fused_route, "abort_fused_route", side_effect=fault) as reject,
+              pytest.raises(ValueError, match=reason) as error):
+            model(torch.empty(tokens, 512), torch.zeros(ids, 2, dtype=torch.int32), torch.ones(probs, 2),
+                  expert_weights=())
+        if ep == 1:
+            reserve.assert_not_called()
+            reject.assert_not_called()
+        else:
+            reserve.assert_called_once_with(256, 640)
+            reject.assert_called_once_with(resources.spec, resources.workspace, resources.heap_manager.device)
+            assert error.value.__cause__ is fault
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("ep,experts", [(1, 8), (32, 256), (64, 512)])
+def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts):
+    """Every AIV1 joins four short phases. The backward graph keeps its replay range."""
+    spec = replace(specification(), architecture=3510, precision="mxfp8", num_experts=experts,
+                   ep_size=ep, rank_id=0, num_cube_cores=32, top_k=8, hidden_size=3584,
+                   intermediate_size=1792, local_num_tokens=4096, receive_capacity=32768,
+                   dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=4096,
+                   transport_engine="udma", forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                   fuse_token_permute=True, fuse_token_unpermute=True, apply_probs_before_fc2=True,
+                   fuse_route_metadata=True, recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    forward = build_mxfp8_runtime(spec, forward=True)
+    assert forward.row_plan.route_bound == spec.device_route_token_bound
+    event = forward.row_plan.route_event
+    if ep > 1:
+        assert event >= forward.config.ready_event + 2 * ATOMIC_ADD_VALUE_LEN
+    assert forward.config.all_event_num_triggers[event:event + 4] == [spec.num_cube_cores] * 4
+    assert forward.config.all_event_num_triggers[forward.source_quant_event] == spec.num_cube_cores - int(ep > 1)
+    assert build_mxfp8_runtime(spec, forward=False).row_plan.route_event == 0

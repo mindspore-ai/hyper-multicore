@@ -75,7 +75,7 @@ def prepare_expert_invocation(
     prepare_local: Callable[[], Any] | None = None,
     framework_callbacks: int = 0,
 ) -> Iterator[PreparedTopKRoute]:
-    """Converge preflight errors on the existing route collective before physical binding.
+    """Converge preflight errors on the selected route protocol before expert execution.
 
     Pull source publication and consumption share one lease. Automatic capacity
     changes happen before claiming that lease. No precision implementation may
@@ -88,6 +88,11 @@ def prepare_expert_invocation(
         tiling_error=tiling_error is not None, shared_expert_weights=shared_expert_weights,
     )
     mask |= (framework_callbacks << 17) & _FRAMEWORK_CALLBACKS_MASK
+    if resources.spec.fuse_route_metadata:
+        with torch.inference_mode(False), torch.no_grad():
+            route = resources.prepare_fused_route(hidden, ids, probs, counts, mask, prepare_local)
+        yield route
+        return
     pull = resources.spec.dispatch_mode == "pull"
     leased_workspace = None
 
@@ -95,7 +100,7 @@ def prepare_expert_invocation(
         """Prepare the capacity before claiming a source publication lease."""
         nonlocal leased_workspace
         try:
-            resources.prepare_auto_workspace(tokens, received, hidden)
+            resources.prepare_auto_workspace(tokens, received)
         except _HeapCapacityError:
             if placed:
                 placement.statistics["heap_rejections"] += 1

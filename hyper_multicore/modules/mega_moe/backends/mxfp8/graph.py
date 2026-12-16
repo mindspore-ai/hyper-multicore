@@ -34,7 +34,7 @@ from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
-from .launch_contract import INDEXED_INPUT_REPLAY, MxRowPlan, replay_operands
+from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
 from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert, reuse_source_rows
@@ -612,6 +612,8 @@ def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, epilogue
 def _describe_forward_unpermute(graph, spec, specs, forward, buffer_count):
     """Describe the kernel epilogue that restores output token order."""
     if forward and spec.fuse_token_unpermute:
+        if spec.fuse_route_metadata:
+            buffer_count += ROUTE_OPERANDS
         # Native Unpermute reads the completed Combine output after the worker queues drain.
         mapping = TensorSpec('token_restore_indices', [spec.routed_slots], buffer_count, dtype_size=4)
         output = TensorSpec('token_output', [spec.local_num_tokens, spec.hidden_size], buffer_count + 1, dtype_size=2)
@@ -654,6 +656,18 @@ def _lower_mx_graph_queues(cfg, graph, spec, forward, cube_path, weight_stages, 
                                   vector_epilogue=vector_epilogue, wave_transfers=replay_gets,
                                   shared_ready_depth=8 if shared_tiles else 1)
     return cfg
+
+
+def _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_rows, row_events):
+    """The events after Ready and completion serve forward routing or backward replay."""
+    first = values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN
+    if replay_slot:
+        return replay_row_plan(spec, cfg, replay_slot, first)
+    plan = MxRowPlan(shared_event_start, tile_rows) if row_events else MxRowPlan()
+    if forward and spec.fuse_route_metadata:
+        cfg.all_event_num_triggers[first:first + 4] = [spec.num_cube_cores] * 4
+        return replace(plan, route_event=first, route_bound=spec.device_route_token_bound or 0)
+    return plan
 
 
 def build_mxfp8_runtime(
@@ -701,12 +715,8 @@ def build_mxfp8_runtime(
     weight_candidates = _bind_routed_weight_credits(
         graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights,
     )
-    row_plan = MxRowPlan()
-    if replay_slot:
-        row_plan = replay_row_plan(spec, cfg, replay_slot, values.all_event_num + 3 + 2 * ATOMIC_ADD_VALUE_LEN)
-    if row_events:
-        row_plan = MxRowPlan(shared_event_start, tile_rows)
-        shared_event_start += row_events
+    row_plan = _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_rows, row_events)
+    shared_event_start += row_events
     shared_tasks, shared_candidates, shared_events, terminate_values = _fill_shared_graph(
         cfg, values, spec, shared_ops, predecessors, event_bases, head_only, shared_candidate_ops,
         shared_event_start, forward, overlap_weights, dx_join, row_plan.shared_x_event,

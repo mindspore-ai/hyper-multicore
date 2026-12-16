@@ -40,7 +40,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TA
 def test_error_converges_in_existing_route_and_releases_source_lease(mode):
     """Use the existing collective to reject weights and release the Pull lease."""
     resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode=mode, auto_tokens=True,
-                                                   route_mode="exact"),
+                                                   route_mode="exact", fuse_route_metadata=False),
                                 workspace=Mock(), prepare_auto_workspace=Mock(), placement=None)
     hidden, ids, probs = torch.ones(1, 64), torch.zeros(1, 1), torch.ones(1, 1)
     def _reject(*args, **options):
@@ -75,7 +75,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
     prepared = Mock()
     resources = SimpleNamespace(
         spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, route_mode=route_mode,
-                             compute_split=None),
+                             compute_split=None, fuse_route_metadata=False),
         workspace=Mock(), prepare_auto_workspace=Mock(), prepare_forward=Mock(return_value=prepared), placement=None,
     )
     hidden, weights = torch.ones(1, 64), (torch.ones(1), torch.ones(1))
@@ -95,7 +95,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
             assert result is route
             assert route.forward_preparation is (prepared if route_mode == "bounded_device" else None)
             resources.workspace.release.assert_not_called()
-    resources.prepare_auto_workspace.assert_called_once_with(128, 1, hidden)
+    resources.prepare_auto_workspace.assert_called_once_with(128, 1)
     resources.workspace.release.assert_called_once()
 
 

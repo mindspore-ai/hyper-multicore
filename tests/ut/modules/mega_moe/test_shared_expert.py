@@ -762,7 +762,7 @@ def test_shared_weight_gradients_participate_in_existing_route_agreement():
     """A rank with only a shared gradient must still participate in backward."""
     weights = (torch.ones(1), torch.ones(1))
     shared = (torch.ones(1, requires_grad=True), torch.ones(1))
-    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact")
+    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact", fuse_route_metadata=False)
     resources = SimpleNamespace(spec=spec, workspace=Mock(), placement=None)
     with patch.object(invocation, 'prepare_topk_route', return_value=object()) as route:
         with invocation.prepare_expert_invocation(

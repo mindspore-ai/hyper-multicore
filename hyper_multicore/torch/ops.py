@@ -1093,6 +1093,14 @@ def bounded_indexed_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidde
         ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows, source_token_bound)
 
 
+def mx_route_buffers(
+    ids: torch.Tensor, experts: int, peers: int, workers: int,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Allocate indexed Push stores and row/element views without launching route kernels."""
+    _load_native()
+    return torch.ops.hyper_multicore.mx_route_buffers(ids, experts, peers, workers)
+
+
 def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...], ...],
                               dtypes: tuple[torch.dtype, ...]) -> list[torch.Tensor]:
     """Allocate shared activations from one invocation's graph layout."""

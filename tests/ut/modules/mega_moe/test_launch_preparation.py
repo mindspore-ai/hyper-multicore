@@ -252,3 +252,27 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
     assert record.version == 1
     assert record.source_quant_event == 0
     assert record.source_quant_ub_bytes == 253952
+
+
+def test_fused_route_launch_cache_tracks_participation_and_token_bound(monkeypatch):
+    """Equal buffer sizes can share a launch only within the same count protocol."""
+    monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 192 * 1024)
+    cache = OrderedDict()
+    spec = replace(specification(), rank_id=0, ep_size=32, num_experts=256, dispatch_mode="push",
+                   forward_dispatch_dtype="mxfp8", device_route_token_bound=4096, fuse_route_metadata=True)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(65536, dtype=torch.uint8)
+
+    def _descriptor(config, mask, received=32768):
+        """Deserialize exactly what the driver will consume."""
+        plan = MxRowPlan(route_event=32, route_bound=config.device_route_token_bound)
+        tensor = prepare_mxfp8_launch([runtime], runtime, events, config, cache=cache, indexed_dispatch=True,
+                                      unpermute_event=8, source_quant_event=16, row_plan=plan, route_mask=mask,
+                                      route_receive_bound=received)
+        return MxLaunchDescriptor.from_buffer_copy(tensor.numpy().tobytes())
+
+    assert _descriptor(spec, 0).route_event == 32
+    assert _descriptor(spec, 3).route_mask == 3
+    assert _descriptor(replace(spec, device_route_token_bound=4095), 3).route_bound == 4095
+    assert _descriptor(spec, 3, 32767).route_receive_bound == 32767
+    assert len(cache) == 4

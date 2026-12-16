@@ -17,6 +17,7 @@
 #include "common/mega_moe/adapters/arch35/backward_epilogue.h"
 #ifdef HMC_MX_INDEXED_FORWARD
 #include "common/mega_moe/adapters/arch35/token_unpermute.h"
+#include "common/mega_moe/fused_route.h"
 #endif
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 #include "common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h"
@@ -74,6 +75,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline void QuantizeDispatch(bool overlap_ready, bool profile, CycleTraceRecorder &recorder) {
     const auto launch = Launch();
+    if (launch->source_quant_event + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
     const bool shared = launch->shared_x_event != 0;
     const uint32_t lane = shared ? worker_id_ - (overlap_ready && worker_id_ > ReadyLeader())
                                  : worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
@@ -100,9 +102,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline void PrepareDispatch(const ReadyHandshakeMeta &meta, bool has_ready, bool profile,
                                          CycleTraceRecorder &recorder) {
-    using namespace MulticoreMx;
     const auto launch = Launch();
-    const bool push = IsIndexedPush(launch->version);
+    const bool push = MulticoreMx::IsIndexedPush(launch->version);
     const bool leader = worker_id_ == ReadyLeader();
     const uint32_t local_ready = launch->source_quant_event;
     const bool overlap_ready = local_ready && push && has_ready && core_num > 1;
@@ -111,10 +112,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (early_leader) {
       ProfileDeviceReady(meta, true, profile, recorder);
     } else if (local_ready) {
-      if (local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
       QuantizeDispatch(overlap_ready, profile, recorder);
       if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
     }
+#ifdef HMC_MX_INDEXED_FORWARD
+    if (launch->route_event) {
+      PrepareRoute(overlap_ready, profile, recorder);
+      // The first route rendezvous already included the Ready leader.
+      WaitForSourceRows(profile, recorder);
+      return;
+    }
+#endif
     if (push || leader || !has_ready) WaitForSourceRows(profile, recorder);
     if (has_ready && !early_leader) ProfileDeviceReady(meta, leader, profile, recorder);
   }
@@ -122,6 +130,52 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
+  __aicore__ inline void JoinRoute(uint32_t event) {
+    PipeBarrier<PIPE_ALL>();
+    TriggerEvent(event);
+    WaitForDependency(event, 1);
+  }
+
+  __aicore__ __attribute__((noinline)) void PrepareRoute(bool overlap_ready, bool profile,
+                                                        CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
+    const auto event = launch->route_event;
+    const int lanes = core_num;
+    // Reserve the last logical lane for the physical Ready leader (AIV 1).
+    const int lane = (worker_id_ / VECTOR_WORKER_STRIDE + lanes - 1) % lanes;
+    route::CountExchange exchange(launch, input_list[EVENT_IDX]);
+    exchange.CheckStorage(launch->event_bytes, runtime_event_capacity);
+    if (event + 3 + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
+    route::LocalRoute local(input_list, launch, lane, lanes);
+    auto ready = reinterpret_cast<route::Global>(input_list[EVENT_IDX]) + runtime_event_capacity;
+    uint64_t start = profile ? recorder.Now() : 0;
+    local.Count();
+    JoinRoute(event);
+    local.Scan(launch->route_mask);
+    JoinRoute(event + 1);
+    if (profile) recorder.Record(0x10015, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    start = profile ? recorder.Now() : 0;
+    const int generation = exchange.ep == 1 ? 0 : exchange.Generation(ready);
+    // Use the same rank-relative QP owner as transport_queues, even though
+    // the histogram's logical lanes exclude the Ready leader.
+    const int owner = worker_id_ / VECTOR_WORKER_STRIDE;
+    exchange.Publish(local.args[ROUTE_HEADER], owner, lanes, generation);
+    local.Pack();
+    if (profile) recorder.Record(0x10016, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    start = profile ? recorder.Now() : 0;
+    exchange.Wait(owner, lanes, generation);
+    if (profile) recorder.Record(0x10017, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    start = profile ? recorder.Now() : 0;
+    JoinRoute(event + 2);
+    if (profile) recorder.Record(0x10019, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    start = profile ? recorder.Now() : 0;
+    exchange.Build(local.args[ROUTE_OFFSETS], local.args[ROUTE_SIZES], launch, local.slots / local.topk, lane, lanes);
+    JoinRoute(event + 3);
+    if (profile) recorder.Record(0x10018, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+  }
+
   __aicore__ __attribute__((noinline)) void ProcessEpilogue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     using MulticoreMx::ForwardIndexedOperands;
     using MulticoreMx::MX_FORWARD_COMBINE_OUTPUT;
@@ -1277,9 +1331,30 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
                                   (indexed ? forward_tail : 0))) AscendC::Trap();
 }
 
+__aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+    GM_ADDR runtime, uint32_t operands, bool indexed) {
+  const bool wave = launch->wave_buffer != 0;
+  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
+      (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
+      launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
+      (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
+      !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
+      !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+}
+
+template <bool Backward>
+__aicore__ inline void ValidateMxMoeRoute(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+    uint32_t operands, uint32_t forward_tail) {
+  if (launch->route_event && (Backward || launch->wave_buffer ||
+      launch->version != MulticoreMx::MX_INDEXED_MXFP8_PUSH_VERSION ||
+      !launch->unpermute_event || !launch->route_receive_bound || launch->experts > INT32_MAX / 16 ||
+      launch->cube_count < 2 ||
+      operands < MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail + 2 + MulticoreMx::ROUTE_OPERANDS))
+    AscendC::Trap();
+}
+
 template <bool Backward>
 __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR runtime) {
-  const bool wave = launch->wave_buffer != 0;
   const uint32_t operands = MulticoreMx::MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
   const uint32_t scale_tail = MulticoreMx::PackedPullScaleOperands(launch);
   const uint32_t forward_tail = MulticoreMx::ForwardIndexedOperands(launch->version) + scale_tail;
@@ -1293,14 +1368,10 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
 #else
   const bool indexed = false;
 #endif
-  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
-      (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
-      launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
-      (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
-      !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
-      !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+  ValidateMxMoeLayout(launch, runtime, operands, indexed);
   if (launch->replay_slot && (!Backward || !indexed || launch->replay_slot +
       (MulticoreMx::IsIndexedPush(launch->version) ? 5 : 7) > operands)) AscendC::Trap();
+  ValidateMxMoeRoute<Backward>(launch, operands, forward_tail);
   ValidateMxMoeUnpermute<Backward>(launch, operands, indexed, forward_tail);
 }
 
@@ -1337,6 +1408,14 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
   const bool wave = launch->wave_buffer != 0;
+#ifdef HMC_MX_INDEXED_FORWARD
+  if (launch->version == MulticoreMx::MX_ROUTE_ABORT_VERSION) {
+#ifndef __DAV_CUBE__
+    if (AscendC::GetBlockIdx() == 1) MulticoreMx::route::Reject(launch, events, runtime);
+#endif
+    return;
+  }
+#endif
   ValidateMxMoeLaunch<Backward>(launch, runtime);
   auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
   const uint64_t offset = words[0];
