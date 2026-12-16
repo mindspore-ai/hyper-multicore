@@ -684,7 +684,11 @@ def _compare_fused_routes(options, tuning, batches, routed, shared):
         x, _, probs, dy, _ = batch
         return (y.detach(), *torch.autograd.grad(y, (x, probs, *routed, *(shared or ())), dy))
 
-    with closing(MegaMoeExperts(**options, tuning_options=tuning)) as original:
+    # Keep the reference on deferred replay to cover column scheduling as well as route fusion.
+    reference = tuning
+    if tuning.scheduler is not None:
+        reference = replace(tuning, scheduler=replace(tuning.scheduler, early_replay_quant_experts=0))
+    with closing(MegaMoeExperts(**options, tuning_options=reference)) as original:
         expected = [_gradients(_apply_batch(original, batch), batch) for batch in batches]
     with closing(MegaMoeExperts(**options, tuning_options=replace(tuning, fuse_route_metadata=True))) as fused:
         with (patch("hyper_multicore.modules.mega_moe.route._start_dynamic_gather",
@@ -749,7 +753,7 @@ def test_mxfp8_fused_route_metadata():
             dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=4096,
             forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
             scheduler=MegaMoeSchedulerOptions(
-                queue_ready_lookahead=8, input_replay_quant="first_expert",
+                queue_ready_lookahead=8, early_replay_quant_experts=2,
                 priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}, routed=True),
             ),
         )

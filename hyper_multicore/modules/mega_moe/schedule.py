@@ -64,13 +64,14 @@ def validate_schedule_options(options: MegaMoeSchedulerOptions | None) -> MegaMo
         raise TypeError('scheduler.priority must be MegaMoePriorityOptions')
     if not isinstance(options.priority.routed, bool):
         raise TypeError('scheduler.priority.routed must be a boolean')
-    if options.input_replay_quant not in ('deferred', 'first_expert'):
-        raise ValueError('input_replay_quant must be deferred or first_expert')
     if options.lowering not in ('auto', 'dense', 'compact'):
         raise ValueError('MegaMoE lowering must be auto, dense or compact')
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
+    count = options.early_replay_quant_experts
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise ValueError('early_replay_quant_experts must be a non-negative integer')
     options = replace(options, forward=_validate_phase_options(options.forward, "forward"),
                       backward=_validate_phase_options(options.backward, "backward"))
     if options.policy == TOKEN_WAVE:
@@ -357,8 +358,9 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
             queue.sort(key=lambda tid: tid not in producers)
     for task_id in vector_epilogue:
         task = cfg.all_tasks[task_id]
-        lane = 2 * task.task_index if task.task_type == TaskType.TASK_MX_RESTORE_DX else task.task_index
-        vectors[lane].append(task_id)
+        # Half-width restores use only AIV0. Full-width epilogues use both AIVs.
+        stride = len(vectors) // task.task_split_num
+        vectors[stride * task.task_index].append(task_id)
     depth = spec.ready_depth or 0
     candidate_depth = min(MAX_READY_LOOKAHEAD, max(
         sum(tid in window_candidates for tid in queue) for queue in cubes)) if window_candidates else 1

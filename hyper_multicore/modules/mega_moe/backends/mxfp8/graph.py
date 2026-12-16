@@ -577,7 +577,7 @@ def _configure_routed_execution(spec, forward, wave_rows):
     return clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values
 
 
-def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, epilogue,
+def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, restore_workers,
                        has_shared_expert, shared_tilings, forward):
     """Allocate the task graph and the event ranges required by both routed and shared math."""
     cubes = spec.num_cube_cores
@@ -588,8 +588,8 @@ def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, epilogue
     weight_stages = tuple(op.name for op in routed_ops if op.op_type == OpType.GMM and op.name not in combine_path)
     cube_path = tuple(stage for stage in combine_path if graph.get_op(stage).op_type == OpType.GMM)
     task_count = sum(op.task_num for op in ops)
-    if epilogue:
-        task_count += cubes
+    if restore_workers:
+        task_count += restore_workers
         if spec.partial_weight_grad_dtype != "float32":
             task_count += 2 * cubes * (4 if has_shared_expert else 2)
     shared_tiles = has_shared_expert and bool(
@@ -627,27 +627,27 @@ def _describe_forward_unpermute(graph, spec, specs, forward, buffer_count):
 
 
 def _fill_mx_graph_epilogue(cfg, terminate_values, specs, shared_buffers, event_bases, shared_events,
-                            spec, epilogue, dx_join, overlap_weights):
+                            spec, restore_workers, dx_join, overlap_weights):
     """Bind gradient-output stages before finalizing the task queues."""
     vector_epilogue, epilogue_ops = (), ()
     buffer_count = len(specs) + len(shared_buffers)
-    if epilogue:
+    if restore_workers:
         shared_slots = {name: len(specs) + i for i, name in enumerate(shared_buffers)}
         vector_epilogue, buffer_count, epilogue_ops = append_epilogue_tasks(
             cfg, terminate_values, buffer_count, event_bases, shared_events, shared_slots, spec,
-            routed_weight_event=dx_join if overlap_weights else None,
+            restore_workers=restore_workers, routed_weight_event=dx_join if overlap_weights else None,
         )
         terminate_values = replace(terminate_values, pre_task_num=vector_epilogue.stop)
     return vector_epilogue, buffer_count, epilogue_ops, terminate_values
 
 
 def _lower_mx_graph_queues(cfg, graph, spec, forward, cube_path, weight_stages, dx_join_tasks, shared_tasks,
-                          shared_candidates, weight_candidates, shared_events, epilogue, overlap_weights,
+                          shared_candidates, weight_candidates, shared_events, parallel_restore,
                           vector_epilogue, replay_gets, shared_tiles):
     """Place routed and shared tasks on physical workers after binding output dependencies."""
     # Give the fused token restore a chance to overlap direct FP32 weight gradients.
     shared_restore_event = EVENT_INVALID_ID
-    if epilogue and overlap_weights and spec.partial_weight_grad_dtype == "float32":
+    if parallel_restore:
         shared_restore_event = shared_events.get('shared_dx', EVENT_INVALID_ID)
     cfg = configure_expert_queues(cfg, graph, spec, forward=forward, cube_path=cube_path,
                                   deferred_cubes=weight_stages, tail_tasks=chain(dx_join_tasks, shared_tasks),
@@ -703,10 +703,15 @@ def build_mxfp8_runtime(
             graph, spec, forward, specs, specs[qtable], bmms, quants, clamp_bits, shared_tilings,
             head_only=head_only,
         )
+    # Direct FP32 dW leaves both Vector lanes free to restore independent token rows.
+    parallel_restore = epilogue and overlap_weights and spec.partial_weight_grad_dtype == "float32"
+    restore_workers = 0
+    if epilogue:
+        restore_workers = spec.num_cube_cores * (2 if parallel_restore else 1)
     graph.propagate_splits(values)
     (cfg, routed_ops, shared_ops, combine_path, weight_stages, cube_path, shared_tiles,
      shared_event_start, task_count, tile_rows, row_events) = _allocate_mx_graph(
-        graph, spec, values, routed_names, predecessors, epilogue, has_shared_expert, shared_tilings, forward,
+        graph, spec, values, routed_names, predecessors, restore_workers, has_shared_expert, shared_tilings, forward,
     )
     task_starts, event_bases, dx_join, dx_join_tasks, combine_vector_begin = _fill_routed_graph(
         cfg, values, spec, routed_ops, independent_activation,
@@ -723,7 +728,7 @@ def build_mxfp8_runtime(
     )
     vector_epilogue, buffer_count, epilogue_ops, terminate_values = _fill_mx_graph_epilogue(
         cfg, terminate_values, specs, shared_buffers, event_bases, shared_events,
-        spec, epilogue, dx_join, overlap_weights,
+        spec, restore_workers, dx_join, overlap_weights,
     )
     replay_gets, source_quant_event = _finalize_mx_tasks(
         cfg, values, terminate_values, combine, graph, spec, task_starts, glist, combine_vector_begin,
@@ -731,7 +736,7 @@ def build_mxfp8_runtime(
     )
     cfg = _lower_mx_graph_queues(
         cfg, graph, spec, forward, cube_path, weight_stages, dx_join_tasks, shared_tasks, shared_candidates,
-        weight_candidates, shared_events, epilogue, overlap_weights, vector_epilogue, replay_gets, shared_tiles,
+        weight_candidates, shared_events, parallel_restore, vector_epilogue, replay_gets, shared_tiles,
     )
     wave_descriptor = b""
     if wave_rows is not None:

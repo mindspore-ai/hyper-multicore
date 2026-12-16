@@ -32,11 +32,11 @@ from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
 
 
-def _assert_worker_placement_and_bindings(cfg, buffer_count, output_tasks):
+def _assert_worker_placement_and_bindings(cfg, buffer_count, output_tasks, parallel_restore):
     schedule = explain_schedule(cfg)
     restore_workers = [queue["worker"] for queue in schedule["queues"] if queue["kind"] == "aiv"
                        and any(cfg.all_tasks[tid].task_type == TaskType.TASK_MX_RESTORE_DX for tid in queue["tasks"])]
-    assert restore_workers == list(range(0, cfg.num_workers, 2))
+    assert restore_workers == list(range(0, cfg.num_workers, 1 if parallel_restore else 2))
     for task in output_tasks:
         assert task.outputs[0].input_position < buffer_count
 
@@ -55,7 +55,9 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
     combine = next(task for task in tasks if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL)
     restore = [task for task in tasks if task.task_type == TaskType.TASK_MX_RESTORE_DX]
     writes = [task for task in tasks if task.task_type == TaskType.TASK_MX_WRITE_WEIGHT_GRAD]
-    assert len(restore) == spec.num_cube_cores
+    expected = spec.num_cube_cores * (2 if fp32 and spec.prioritize_routed else 1)
+    assert [task.task_index for task in restore] == list(range(expected))
+    assert all(task.task_split_num == expected for task in restore)
     assert len(writes) == (0 if fp32 else cfg.num_workers * (4 if shared else 2))
     for task in restore:
         assert task.extra_value_0 == EVENT_INVALID_ID
@@ -91,7 +93,7 @@ def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, priori
     plan = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     cfg = plan.config
     restore, writes = _assert_output_dependencies(cfg, spec, plan.buffer_count, shared, fp32)
-    _assert_worker_placement_and_bindings(cfg, plan.buffer_count, restore + writes)
+    _assert_worker_placement_and_bindings(cfg, plan.buffer_count, restore + writes, fp32 and prioritize_routed)
     if shared == "streamk" and not fp32:
         assert plan.buffer_count > 64
     if shared and prioritize_routed:

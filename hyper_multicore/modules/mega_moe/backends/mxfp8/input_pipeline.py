@@ -20,7 +20,9 @@ from dataclasses import replace
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
-from hyper_multicore.scheduler.worker_queues import install_worker_queues, place_vector_candidates, worker_queue_bounds
+from hyper_multicore.scheduler.worker_queues import (
+    MAX_READY_LOOKAHEAD, install_worker_queues, place_vector_candidates, worker_queue_bounds,
+)
 from ...transport import validate_transport_owners
 from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime, bind_source_rows, declare_received_scale, replay_row_plan
@@ -151,8 +153,7 @@ def _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_
         cfg.all_tasks[after] = task
 
 
-def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, ranges, input_by_index,
-                              overlap, interleave_first):
+def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, ranges, input_by_index):
     """Insert replay transfers and column quantization at their first eligible queue positions."""
     tasks = []
     replay_quant = []
@@ -178,7 +179,7 @@ def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, 
                 lane = (worker - spec.num_cube_cores) // 2
                 start = ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + lane
                 quant_tasks = (start, start + spec.num_cube_cores)
-                if overlap and not (interleave_first and expert == 0):
+                if spec.prioritize_routed and expert >= spec.early_replay_quant_experts:
                     # Input columns feed dW1. Keep the AIV0 main window
                     # available for dY and SwiGLU gradient quantization.
                     replay_quant.extend(quant_tasks)
@@ -189,30 +190,29 @@ def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, 
     return tasks, replay_quant
 
 
-def _replay_vector_depths(old, spec, vectors, candidates, shared_candidates, interleave_first):
+def _replay_vector_depths(old, spec, vectors, candidates, shared_candidates):
     """Size the main window so deferred replay cannot hide dY and dU producers."""
     vector_depths = [queue.ready_depth for queue in old.worker_queues[spec.num_cube_cores:]]
-    if interleave_first:
-        # The inserted X column tasks are not dY/dU producers. An unready
-        # replay must not hide those producers outside the bounded main window.
+    if spec.early_replay_quant_experts:
+        # Scan past pending X columns to reach dY and dU producers, up to the runtime limit.
         for worker in range(0, len(vectors), 2):
-            vector_depths[worker] = sum(tid not in candidates and tid not in shared_candidates
-                                        for tid in vectors[worker])
+            primary = sum(tid not in candidates and tid not in shared_candidates for tid in vectors[worker])
+            vector_depths[worker] = min(primary, MAX_READY_LOOKAHEAD)
     return vector_depths
 
 
-def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, overlap, interleave_first, push):
+def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges):
     """Rebuild the worker queues with replay tasks and their original priorities."""
     cubes, vectors = [], []
     candidates, shared_candidates = set(), set()
-    shared_grad = back_ranges.get('shared_swiglu_grad_quant', range(0)) if interleave_first else range(0)
+    shared_grad = back_ranges.get('shared_swiglu_grad_quant', range(0)) if spec.early_replay_quant_experts else range(0)
     candidate_depths = list(old.worker_candidate_depths)
     input_by_index = {cfg.all_tasks[tid].task_index: tid for tid in ranges['restore_input_dispatch']}
     for worker, queue in enumerate(old.worker_queues):
         indices = old.cube_task_indices if worker < spec.num_cube_cores else old.vector_task_indices
         before = list(indices[queue.begin:queue.end:queue.stride])
         tasks, replay_quant = _interleave_worker_replay(
-            spec, worker, before, old, back_ranges, main_ids, ranges, input_by_index, overlap, interleave_first,
+            spec, worker, before, old, back_ranges, main_ids, ranges, input_by_index,
         )
         split, fifo_begin = worker_queue_bounds(old, worker)
         candidates.update(main_ids[tid] for tid in indices[split:fifo_begin])
@@ -226,7 +226,7 @@ def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, over
         tasks.extend(replay_quant)
         candidates.update(replay_quant)
         (cubes if worker < spec.num_cube_cores else vectors).append(tasks)
-    if interleave_first and push and spec.backward_dispatch_dtype == 'bf16':
+    if spec.early_replay_quant_experts and spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'bf16':
         _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths)
     for kind, queues in enumerate((cubes, vectors)):
         flat = [tid for queue in queues for tid in queue]
@@ -234,7 +234,7 @@ def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, over
         target[:len(flat)] = flat
         cfg.task_index_num[kind] = len(flat)
     validate_transport_owners(cfg, spec, vectors)
-    vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates, interleave_first)
+    vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates)
     cfg = install_worker_queues(cfg, cubes, vectors,
         cube_ready_depth=old.worker_queues[0].ready_depth,
         vector_ready_depths=vector_depths,
@@ -253,7 +253,6 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     replay = build_input_recompute_runtime(spec)
     old, restore = backward.config, replay.config
     overlap = spec.prioritize_routed
-    interleave_first = spec.input_replay_quant == 'first_expert'
     push = spec.dispatch_mode == "push"
     quantized = spec.input_replay_dtype == 'mxfp8'
     aliases_receive = not push and not quantized and spec.backward_dispatch_dtype == "bf16"
@@ -287,10 +286,10 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     )
     _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_ranges, input_ids, ports,
                           dispatch_base, quant_events, aliases_receive, row_plan.replay_ready)
-    cfg = _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, overlap, interleave_first, push)
+    cfg = _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges)
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
-    if interleave_first:
-        cfg.schedule_info['input_replay_quant'] = spec.input_replay_quant
+    if spec.early_replay_quant_experts:
+        cfg.schedule_info['early_replay_quant_experts'] = spec.early_replay_quant_experts
     extra = replay_operands(spec) if quantized else 2 * int(push)
     return replace(backward, graph=graph, config=cfg, buffer_count=backward.buffer_count + extra, row_plan=row_plan,
                    quant_descriptors=backward.quant_descriptors + replay.quant_descriptors,

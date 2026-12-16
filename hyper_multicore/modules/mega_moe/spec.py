@@ -140,7 +140,7 @@ class MegaMoeSpec:
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
-    input_replay_quant: str = "deferred"
+    early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
 
@@ -397,7 +397,7 @@ def bind_mega_moe_spec(
         input_replay_dtype=specification.get("input_replay_dtype", "bf16"),
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
-        input_replay_quant=specification.get("input_replay_quant", "deferred"),
+        early_replay_quant_experts=specification.get("early_replay_quant_experts", 0),
         forward_schedule=forward_schedule,
         backward_schedule=backward_schedule,
     )

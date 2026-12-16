@@ -20,10 +20,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from hyper_multicore.scheduler.worker_queues import (
-    MAX_READY_LOOKAHEAD, install_worker_queues, place_vector_candidates, worker_queue_bounds,
+    MAX_READY_LOOKAHEAD, install_worker_queues, worker_queue_bounds,
 )
 from ...spec import MegaMoeSpec
-from ...transport import TRANSPORT_TASKS, validate_transport_owners
+from ...transport import TRANSPORT_TASKS, validate_peer_pairs, validate_transport_owners
 
 if TYPE_CHECKING:
     from hyper_multicore.scheduler.config import RuntimeConfigC
@@ -61,93 +61,37 @@ def _worker_layout(cfg, cores):
     return cubes, vectors, candidates, fifo
 
 
-def _gradient_partition_groups(cfg, vectors, late_gradients, excluded, partitions):
-    """Select at most half of each late expert's logical partitions from each source."""
-    for source, queue in enumerate(vectors):
-        by_expert = {}
-        for task in queue:
-            if task in late_gradients and task not in excluded:
-                expert = cfg.all_tasks[task].task_index // partitions
-                by_expert.setdefault(expert, []).append(task)
-        for group in by_expert.values():
-            # Leave at least half on this worker, including odd and single-partition groups.
-            moved = len(group) // 2
-            if moved:
-                yield source, group[-moved:]
+def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed):
+    """Keep entry-ready Dispatch in front of gradients and deferred X columns."""
+    dispatch = ranges['dispatch']
+    replay = ranges.get('restore_input_dispatch', ())
+    prefix = [t for t in queue if t in dispatch or t in replay]
+    if queue[:len(prefix)] != prefix or not fifo.isdisjoint(prefix):
+        return None
+    if not transport_prefix_ready(cfg, prefix, dispatch, replay):
+        return None
+    replay_quant = ranges.get('restore_input_quant', ())
+    deferred = [t for t in queue if t in candidates]
+    depth = borrowed + len(deferred)
+    if depth > MAX_READY_LOOKAHEAD or any(t not in replay_quant for t in deferred):
+        return None
+    return len(prefix), depth
 
 
-def _place_gradient_partitions(cfg, vectors, ranges, excluded, late_gradients, partitions):
-    """Balance eligible partitions across transport queues with safe Dispatch prefixes."""
-    transport = {
-        worker: len(queue) for worker, queue in enumerate(vectors)
-        if any(cfg.all_tasks[tid].task_type in TRANSPORT_TASKS for tid in queue)
-    }
-    eligible = {
-        worker: load for worker, load in transport.items()
-        if transport_prefix_ready(cfg, vectors[worker], ranges['dispatch'],
-                                  ranges.get('restore_input_dispatch', ()))
-    }
-    placed = {}
-    if eligible:
-        groups = _gradient_partition_groups(cfg, vectors, late_gradients, excluded, partitions)
-        # Snapshot source order before relocating anything into a different queue.
-        for source, tasks in list(groups):
-            if source in transport:
-                continue
-            for task in tasks:
-                target = min(eligible, key=lambda worker: (eligible[worker], worker))
-                placed.setdefault(target, []).append((source, task))
-                eligible[target] += 1
-    return placed
-
-
-def _supports_paired_replay(spec, ranges, partitions):
-    """Identify the whole-expert replay layouts with established paired scheduling."""
-    cores = spec.num_cube_cores
-    return (spec.architecture == 3510 and cores == 32 and spec.ep_size in (32, 64)
-            and spec.ready_depth == 8 and spec.prioritize_routed and spec.recompute.permute
-            and spec.compute_split is None
-            and partitions == 2 * cores and 'restore_input_dispatch' in ranges)
-
-
-def _paired_gradient_placements(cfg, vectors, gradients, late_gradients, excluded, cores):
-    """Match each compute worker to a communication worker and move its upper partitions."""
-    if not excluded.isdisjoint(gradients):
-        return {}
-    math = [worker for worker, queue in enumerate(vectors) if any(task in gradients for task in queue)]
-    comm = [worker for worker, queue in enumerate(vectors)
-            if any(cfg.all_tasks[task].task_type in TRANSPORT_TASKS for task in queue)]
-    if not len(math) == len(comm) == cores or not set(math).isdisjoint(comm):
-        return {}
-    experts_to_share = len(late_gradients) // (2 * cores)
-    placements = {}
-    for source, target in zip(math, comm):
-        chosen = [(source, task) for task in vectors[source] if task in late_gradients
-                  and cfg.all_tasks[task].task_index % (2 * cores) >= cores]
-        if len(chosen) != experts_to_share:
-            return {}
-        placements[target] = chosen
-    return placements
-
-
-def _install_paired_gradients(vectors, placements, candidates, fifo, depths, candidate_depths, cores):
-    """Try ready borrowed gradients first and retain the original communication FIFO."""
-    for target, moves in placements.items():
-        original = set(vectors[target])
-        candidates.difference_update(original)
-        fifo.update(original)
-        vectors[target].extend(task for _, task in moves)
-        source = moves[0][0]
-        selected = {task for _, task in moves}
-        vectors[source][:] = [task for task in vectors[source] if task not in selected]
-        primary_count = sum(task not in candidates and task not in fifo for task in vectors[source])
-        depths[source] = max(1, min(depths[source], primary_count))
-        depths[target] = min(len(moves), MAX_READY_LOOKAHEAD)
-        candidate_depths[cores + target] = 1
+def _late_gradients(cfg, math, comm, gradients, cores, count):
+    """Select one upper partition per late expert from this core's math AIV."""
+    if any(cfg.all_tasks[t].task_type in TRANSPORT_TASKS for t in math) or any(t in gradients for t in comm):
+        return []
+    partitions = 2 * cores
+    late = gradients[-count * partitions:]
+    borrowed = [t for t in math if t in late and cfg.all_tasks[t].task_index % partitions >= cores]
+    if len({cfg.all_tasks[t].task_index // partitions for t in borrowed}) != count:
+        return []
+    return sorted(borrowed, key=lambda t: cfg.all_tasks[t].task_index)
 
 
 def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Apply the selected Vector placement to the fully lowered backward plan."""
+    """Share gradients within a core only when all pairs preserve Dispatch progress."""
     phase = spec.backward_schedule
     if phase is None or phase.vector.comm_aiv_work_sharing == 'default':
         return host
@@ -155,31 +99,43 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
     cores = spec.num_cube_cores
     ranges = task_ranges(host.graph)
     gradients = ranges['swiglu_grad_quant']
-    partitions, remainder = divmod(len(gradients), spec.local_experts)
-    experts_to_share = spec.local_experts // 2
-    if not experts_to_share or not partitions or remainder:
+    count = spec.local_experts // 2
+    if not count or len(gradients) != 2 * cores * spec.local_experts:
         return host
-    late_gradients = gradients[-experts_to_share * partitions:]
     cubes, vectors, candidates, fifo = _worker_layout(cfg, cores)
+    if len(vectors) != 2 * cores or not (candidates | fifo).isdisjoint(gradients):
+        return host
+
     depths = [queue.ready_depth for queue in cfg.worker_queues[cores:]]
-    candidate_depths = list(cfg.worker_candidate_depths) or [1] * (len(cubes) + len(vectors))
-    placements = (_paired_gradient_placements(cfg, vectors, gradients, late_gradients, candidates | fifo, cores)
-                  if _supports_paired_replay(spec, ranges, partitions) else {})
-    if placements:
-        _install_paired_gradients(vectors, placements, candidates, fifo, depths, candidate_depths, cores)
-    else:
-        placements = _place_gradient_partitions(cfg, vectors, ranges, candidates | fifo, late_gradients, partitions)
-        if not placements:
+    candidate_depths = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
+    for source in range(0, len(vectors), 2):
+        target = source + 1
+        math, comm = vectors[source], vectors[target]
+        borrowed = _late_gradients(cfg, math, comm, gradients, cores, count)
+        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count)
+        if len(borrowed) != count or windows is None:
             return host
-        for target, moves in placements.items():
-            for source, task in reversed(moves):
-                place_vector_candidates(vectors, source, target, (task,), candidates, first=True)
-            candidate_depths[cores + target] = max(candidate_depths[cores + target], min(4, len(moves)))
+        prefix, depth = windows
+
+        # Drain both Dispatch stages first. Ready gradients precede deferred X
+        # quantization, while Combine and RestoreDx retain their original FIFO.
+        selected = set(borrowed)
+        vectors[source] = [t for t in math if t not in selected]
+        primary = sum(t not in candidates and t not in fifo for t in vectors[source])
+        depths[source] = max(1, min(depths[source], primary))
+        vectors[target] = comm[:prefix] + borrowed + comm[prefix:]
+        depths[target] = 1
+        candidates.update(selected)
+        fifo.update(t for t in comm[prefix:] if t not in candidates)
+        candidate_depths[cores + target] = depth
+
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=cfg.worker_queues[0].ready_depth,
         vector_ready_depths=depths,
         candidate_tasks=candidates, candidate_depths=candidate_depths, fifo_candidates=fifo,
     )
     validate_transport_owners(result, spec, vectors)
-    result.schedule_info = {**cfg.schedule_info, 'vector_tasks_moved': sum(map(len, placements.values()))}
+    if spec.pair_peer_puts:
+        validate_peer_pairs(result, spec, vectors)
+    result.schedule_info = {**cfg.schedule_info, 'vector_tasks_moved': count * cores}
     return replace(host, config=result)

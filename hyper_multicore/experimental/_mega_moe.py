@@ -43,7 +43,8 @@ class MegaMoePriorityOptions:
         routed: Allow the MXFP8 backward routing optimization.
             Defaults to ``True`` and takes effect with Pull or indexed MXFP8 Push and
             ``permute=True`` input replay. Token Wave uses its device ready
-            windows. Other policies require ``queue_ready_lookahead=8``.
+            windows. Whole-expert replay uses the default window of eight
+            unless early column quantization is enabled.
             This covers input replay alone or combined with activation replay.
             Set ``False`` to disable it on eligible workloads. Activation replay
             alone can be slower and uses the ordinary schedule. Ready routed
@@ -73,9 +74,9 @@ class VectorScheduleOptions:
 
     The default uses the preset's placement. The swiglu_grad_quant option shares
     up to half the partitions of the last half of the local experts, rounded
-    down, with communication AIVs during whole-expert MXFP8 backward. The paired
-    input replay layout prioritizes ready borrowed gradients. Other layouts
-    prioritize communication.
+    down, with the same core's communication AIV during whole-expert MXFP8
+    backward. Both Dispatch stages run first. Ready gradients precede deferred X
+    quantization. Ineligible queue layouts retain their original placement.
     """
 
     order: _ExpertOrder | None = None
@@ -110,13 +111,12 @@ class MegaMoeSchedulerOptions:
             ``"dense"`` uses fixed partitions and ``"compact"`` requires eligibility.
             On NPU_ARCH=3510, both precisions use dense lowering.
         priority: Shared and routed expert scheduling options.
-        input_replay_quant: ``"deferred"`` retains restored-input quantization
-            in the candidate queue. ``"first_expert"`` inserts the first expert's
-            column quantization after its SwiGLU gradient tasks in each math
-            worker's primary queue, supplying dW1 while later experts progress.
-            For BF16 backward Push, deferred replay quantization can use idle
-            communication Vector slots after both Dispatch stages on that worker.
-            Requires whole-expert MXFP8 input replay, routed priority, and window 8.
+        early_replay_quant_experts: Number of local routed experts whose restored X columns
+            are quantized immediately after their SwiGLU gradient tasks in each
+            math worker's primary queue. Zero keeps the default replay order. Counts above the
+            local expert count select all of them. Positive counts require whole-expert
+            MXFP8 input replay and routed priority. Base windows from 1 to 256
+            are supported. Math workers may look ahead up to 256 primary tasks.
         forward: Optional forward overrides for whole-expert NPU_ARCH=3510.
         backward: Optional backward overrides for whole-expert NPU_ARCH=3510.
             Vector ``swiglu_grad_quant`` currently supports MXFP8 backward.
@@ -127,7 +127,7 @@ class MegaMoeSchedulerOptions:
     nominal_schedule: bool | None = None
     lowering: Literal["auto", "dense", "compact"] = "auto"
     priority: MegaMoePriorityOptions = field(default_factory=MegaMoePriorityOptions)
-    input_replay_quant: Literal["deferred", "first_expert"] = "deferred"
+    early_replay_quant_experts: int = 0
     forward: PhaseScheduleOptions | None = None
     backward: PhaseScheduleOptions | None = None
 

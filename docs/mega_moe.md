@@ -157,7 +157,7 @@ AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，�
 `input_replay_dtype` 控制反向为计算路由 dW1 重传的 X，与 dY 的 `backward_dispatch_dtype` 独立。
 启用 MXFP8 重传后，接收端在 UB 内解码行表示，再按专家顺序做列量化。每 32 个元素的载荷从 64 字节降到
 33 字节，额外舍入可能改变路由 dW1。共享全量重算时可复用本次重算的 X 行表示。调度选项
-`input_replay_quant` 只控制列量化顺序。
+`early_replay_quant_experts` 只控制列量化顺序。
 
 ### 精度支持
 
@@ -447,18 +447,36 @@ Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expe
 | `MegaMoeSchedulerOptions` 字段 | 默认值 | 用途和限制 |
 | --- | --- | --- |
 | `policy` | `None` | 自动选择。Ascend 950PR&950DT系列产品可指定 `"builder_order"`、`"two_expert_pipeline"`，MXFP8 UDMA Pull 或 MXFP8 索引 Push 可选择 `"token_wave"` |
-| `queue_ready_lookahead` | `8` | 就绪查看范围，支持 1 至 256。Token Wave 使用自身的设备窗口，独立输入重放使用默认窗口 8 |
+| `queue_ready_lookahead` | `8` | 就绪查看范围，支持 1 至 256。Token Wave 使用自身的设备窗口，未提前列量化的整专家路由优先使用窗口 8 |
 | `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
-| `input_replay_quant` | `"deferred"` | 可选 `"first_expert"`，要求整专家 MXFP8 输入重算、路由任务优先和就绪窗口为 8 |
+| `early_replay_quant_experts` | `0` | 提前调度反向重算输入 X 列量化的本地路由专家数，取非负整数 |
 | `forward`、`backward` | `None` | 在 Ascend 950PR&950DT系列产品的整专家路径中，用 `PhaseScheduleOptions` 覆盖指定方向的 Cube 或 Vector 顺序。未指定的项继承 `policy` |
+
+`early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
+`0` 保留原有顺序，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
+`recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。
+计算 AIV 按主队列长度调整有效窗口，上限为 256，以便越过等待 X 的列量化，推进其他就绪任务。
+例如，以下配置提前调度前两个本地专家，保持 X 的通信精度不变。
+
+```python
+scheduler = MegaMoeSchedulerOptions(
+    priority=MegaMoePriorityOptions(routed=True),
+    early_replay_quant_experts=2,
+)
+```
+
+增大 `N` 会占用更多主队列时隙，可能推迟后续专家的梯度量化。建议按实际负载比较反向耗时。
+旧实验字段 `input_replay_quant` 已移除。迁移时，整数值不变，`"deferred"`、`"first_expert"`、`"first_two_experts"` 分别改为 `0`、`1`、`2`。
 
 `CubeScheduleOptions.order` 和 `VectorScheduleOptions.order` 可选 `"two_expert_pipeline"` 或 `"builder_order"`。
 `VectorScheduleOptions.comm_aiv_work_sharing` 默认为 `"default"`，沿用现有放置策略。Ascend 950PR&950DT系列产品
 的整专家 MXFP8 反向可选 `"swiglu_grad_quant"`，最多将后半组本地专家各一半的 SwiGLU 梯度量化分片分配给通信 AIV。
 后半组的专家数量按本地专家总数除以二向下取整。
-EP32 或 EP64、32 个 Cube 核的配对输入重放配置会在任务边界先执行就绪的借用梯度。其他布局优先处理就绪通信。
+每个 AIV0 仅将分片交给同核 AIV1，空闲的 AIV1 也可参与。AIV1 先完成 dY 和重放 X 的 Dispatch，
+再依次检查借入的梯度、已有的 X 列量化候选，最后按原顺序推进 Combine 等任务。
+若 Dispatch 依赖其他任务、队列不满足配对条件或候选总数超过 256，整层保留原调度。
 以下配置只开启反向借核，两个方向的计算顺序继续继承预设。Token Wave 使用联合调度。
 
 ```python
@@ -522,7 +540,7 @@ tuning = MegaMoeTuningOptions(
 | 字段 | 默认值 | 用途和限制 |
 | --- | --- | --- |
 | `shared` | `None` | 指定[共享专家](#共享专家调度)前向或反向可提前执行的阶段。默认后置 |
-| `routed` | `True` | 允许在 MXFP8 输入重算时优先推进路由任务。适用于 Pull 或 MXFP8 索引 Push。整专家策略要求就绪窗口为 8 |
+| `routed` | `True` | 允许在 MXFP8 输入重算时优先推进路由任务。适用于 Pull 或 MXFP8 索引 Push。整专家未开启提前列量化时要求就绪窗口为 8 |
 
 两个字段可以同时设置，任务依赖仍决定何时可执行。以下示例允许融合共享专家的前向计算提前执行到 FC1，
 并允许在满足条件时优先推进路由任务。

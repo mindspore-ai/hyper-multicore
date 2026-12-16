@@ -171,54 +171,76 @@ def test_only_implemented_policies_are_available():
         validate_schedule_options(MegaMoeSchedulerOptions(policy='half16'))
 
 
-def test_input_replay_quant_rejects_unknown_policies():
-    with pytest.raises(ValueError, match='input_replay_quant'):
-        validate_schedule_options(MegaMoeSchedulerOptions(input_replay_quant='communication'))
+@pytest.mark.parametrize('value', [-1, True, 1.5, '3', 'first_expert'])
+def test_early_replay_quant_experts_rejects_invalid_counts(value):
+    with pytest.raises(ValueError, match='early_replay_quant_experts'):
+        validate_schedule_options(MegaMoeSchedulerOptions(early_replay_quant_experts=value))
+
+
+def test_early_replay_quant_experts_default():
+    """Leave all replay columns deferred unless an expert count is requested."""
+    assert validate_schedule_options(None).early_replay_quant_experts == 0
 
 
 @pytest.mark.parametrize('precision,replay,lookahead,policy', [
     ('bf16', False, 8, None), ('mxfp8', False, 8, None),
-    ('mxfp8', True, 1, None), ('mxfp8', True, 8, 'token_wave'),
+    ('mxfp8', True, 8, 'token_wave'),
 ])
-def test_input_replay_quant_requires_whole_expert_routed_replay(precision, replay, lookahead, policy):
-    with pytest.raises(ValueError, match='input_replay_quant=first_expert requires'):
+def test_early_replay_quant_experts_requires_whole_expert_routed_replay(precision, replay, lookahead, policy):
+    with pytest.raises(ValueError, match='early_replay_quant_experts requires'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision=precision,
                        recompute_options=MegaMoeRecomputeOptions(permute=replay),
                        tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
-                           policy=policy, queue_ready_lookahead=lookahead, input_replay_quant='first_expert')))
+                           policy=policy, queue_ready_lookahead=lookahead, early_replay_quant_experts=3)))
 
 
-def test_input_replay_quant_separates_resource_groups(monkeypatch):
-    """Check input replay quant separates resource groups."""
+@pytest.mark.parametrize("depth", [1, 2, 4, 16, 256])
+def test_early_replay_quant_experts_preserves_base_window(depth):
+    """Early X columns only resize the local replay queue, not the public window."""
+    scheduler = MegaMoeSchedulerOptions(queue_ready_lookahead=depth, early_replay_quant_experts=2)
+    options = {
+        "hidden_size": 512, "intermediate_size": 128, "num_experts": 4, "top_k": 2, "precision": "mxfp8",
+        "recompute_options": MegaMoeRecomputeOptions(permute=True),
+    }
+    with closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(scheduler=scheduler))) as model:
+        spec = model._resource_group.specification
+        assert spec["prioritize_routed"] and spec["ready_depth"] == depth
+    disabled = replace(scheduler, priority=MegaMoePriorityOptions(routed=False))
+    with pytest.raises(ValueError, match="early_replay_quant_experts requires"):
+        MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(scheduler=disabled))
+
+
+def test_early_replay_quant_experts_separates_resource_groups(monkeypatch):
+    """Check the early replay expert count separates resource groups."""
     monkeypatch.setattr('hyper_multicore.modules.mega_moe.module._resolve_ep_size', lambda _: 64)
     layers = [MegaMoeExperts(hidden_size=3584, intermediate_size=1792, num_experts=256, top_k=8,
                             precision='mxfp8', recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
                             tuning_options=MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(
-                                queue_ready_lookahead=8, input_replay_quant=mode)))
-              for mode in ('deferred', 'first_expert')]
+                                queue_ready_lookahead=8, early_replay_quant_experts=count)))
+              for count in (0, 2, 3)]
     try:
-        assert layers[0]._resource_group is not layers[1]._resource_group
-        assert layers[1]._resource_group.specification['input_replay_quant'] == 'first_expert'
+        assert len({id(layer._resource_group) for layer in layers}) == 3
+        assert [layer._resource_group.specification['early_replay_quant_experts'] for layer in layers] == [0, 2, 3]
     finally:
         for layer in layers:
             layer.close()
 
 
-def test_input_replay_quant_must_agree_across_ep_ranks():
-    """Check input replay quant must agree across ep ranks."""
+def test_early_replay_quant_experts_must_agree_across_ep_ranks():
+    """Check the early replay expert count must agree across ep ranks."""
     resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
     resources.spec = SimpleNamespace(ep_size=2, ep_group=None, expert_weight_layout='EIO', architecture=3510)
     def gather(manifests: list, value: tuple, **_kwargs: object) -> None:
         """Supply a peer with a different replay policy before allocation."""
         manifest, has_ub, failure = value
         fields = manifest[-1][0]
-        assert 'deferred' in fields
-        peer_fields = tuple('first_expert' if item == 'deferred' else item for item in fields)
+        assert 2 in fields
+        peer_fields = tuple(3 if item == 2 else item for item in fields)
         peer = (*manifest[:-1], (peer_fields,))
         manifests[:] = [value, (peer, has_ub, failure)]
     with patch('hyper_multicore.modules.mega_moe.resources.dist.all_gather_object', side_effect=gather):
         with pytest.raises(ValueError, match='configurations differ'):
-            resources._validate_distributed_configuration(({'input_replay_quant': 'deferred'},))
+            resources._validate_distributed_configuration(({'early_replay_quant_experts': 2},))
 
 
 @pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])

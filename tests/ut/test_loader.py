@@ -27,6 +27,7 @@ from unittest.mock import patch
 
 from hyper_multicore import _loader
 from hyper_multicore._loader import NativeComponentUnavailableError
+from hyper_multicore.tasks._cann_typed_tiling import _library as _tiling_library
 from tests.common.mark_utils import arg_mark
 
 class TestMulticoreNative(unittest.TestCase):
@@ -55,6 +56,22 @@ class TestMulticoreNative(unittest.TestCase):
             "root": self.native_root.parent, "variant": {"torch_so": "adapters/test/libhyper_multicore_torch.so"}})
         identity.start()
         self.addCleanup(identity.stop)
+
+    def test_typed_tiling_uses_active_payload(self) -> None:
+        """Source builds and wheels must find the bridge beside the selected native components."""
+        repo = self.root / "checkout"
+        package = repo / "hyper_multicore"
+        package.mkdir(parents=True)
+        (repo / "setup.py").touch()
+        self.addCleanup(_tiling_library.cache_clear)
+        with patch.object(_loader, "__file__", str(package / "_loader.py")), patch.object(ctypes, "CDLL") as load:
+            for root in (repo / "build/native/payload/hyper_multicore/lib", package / "lib"):
+                root.mkdir(parents=True)
+                library = root / "libhyper_multicore_qbmm_tiling.so"
+                library.touch()
+                _tiling_library.cache_clear()
+                self.assertIs(_tiling_library(), load.return_value)
+                load.assert_called_with(str(library))
 
     def test_vendor_preload_keeps_dependency_symbols_local(self) -> None:
         """Load the exact vendor locally and preserve the cause of any load failure."""

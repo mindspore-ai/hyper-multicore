@@ -202,7 +202,8 @@ class _MegaMoeExecutionResources:
             self.spec.activation_parameters,
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
-            self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_dtype, self.spec.input_replay_quant,
+            self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_dtype,
+            self.spec.early_replay_quant_experts,
             self.spec.forward_schedule, self.spec.backward_schedule,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
             self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
@@ -273,7 +274,7 @@ class _MegaMoeExecutionResources:
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
-                  "shared_compute_split", "input_replay_dtype", "input_replay_quant",
+                  "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.

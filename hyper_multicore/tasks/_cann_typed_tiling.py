@@ -10,6 +10,8 @@ from platform import machine
 from threading import Lock
 from weakref import finalize
 
+from hyper_multicore._loader import _component_root
+
 _LOG = logging.getLogger(__name__)
 _LOCK = Lock()
 
@@ -30,8 +32,8 @@ class _Record(c.Structure):
 
 @lru_cache(maxsize=1)
 def _library():
-    """Load the wheel's Host bridge when the platform supplies its CANN dependencies."""
-    library = Path(__file__).resolve().parents[1] / "lib/libhyper_multicore_qbmm_tiling.so"
+    """Load the installed or source-built Host bridge when the platform supplies its CANN dependencies."""
+    library = _component_root() / "libhyper_multicore_qbmm_tiling.so"
     if not library.is_file():
         return None
     try:

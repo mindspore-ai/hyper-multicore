@@ -23,7 +23,7 @@ from ...spec import MegaMoeSpec
 def append_epilogue_tasks(
     cfg: RuntimeConfigC, values: TaskSplitValue, buffer_count: int, events: dict[str, int],
     shared_events: dict[str, int], shared_slots: dict[str, int], spec: MegaMoeSpec, *,
-    routed_weight_event: int | None = None,
+    restore_workers: int, routed_weight_event: int | None = None,
 ) -> tuple[range, int, list[OperatorNode]]:
     """Queue output tasks behind the exact producers of their inputs."""
     start = index = values.pre_task_num
@@ -73,7 +73,7 @@ def append_epilogue_tasks(
         dependency = event_pair(cfg, combine_done, _shared_event("shared_dx"), combine_done)
     output = TensorSpec("token_dx", [spec.local_num_tokens, hidden], dx, dtype_size=2)
     _append("backward_restore_dx", TaskType.TASK_MX_RESTORE_DX, inputs, output,
-           dependency, EVENT_INVALID_ID, 1, spec.top_k, spec.num_cube_cores)
+           dependency, EVENT_INVALID_ID, 1, spec.top_k, restore_workers)
 
     if spec.partial_weight_grad_dtype == "float32":
         return range(start, index), dx + 1, operators
