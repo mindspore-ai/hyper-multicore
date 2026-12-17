@@ -1194,6 +1194,10 @@ def mega_kda(
         varlen_meta = torch.zeros((16,), dtype=torch.int32, device=q_in.device)
     from hyper_multicore.tasks.mega_kda_plan import replay_enabled, reserved_buffers
     local_events, _ = reserved_buffers(q_in.device)
+    if has_varlen and cp_size == 16 and cp_mode == 2 and num_heads == 32:
+        # Local HP counters belong to this launch, including on concurrent streams.
+        # The SHMEM generation and remote completion buffers remain separate.
+        local_events = torch.zeros_like(local_events)
     return torch.ops.hyper_multicore.mega_kda(
         q_in, k_in, v_in, g_in, beta_in, g_out,
         w_conv_q, w_conv_k, w_conv_v,

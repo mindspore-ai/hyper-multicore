@@ -24,9 +24,13 @@ def check_prefix_group(group, device):
         raise ValueError("All PrefixSum ranks must agree on HYPER_MEGA_KDA_PREFIX_REPLAY (0 or 1)")
 
 
-def forward_schedule(device, spec, *, gates=False):
+def forward_schedule(device, spec, *, gates=False, packed=False):
     """Bind the forward graph before entering the autograd function."""
     from .graph import CP_MODE_PREFIX_SUM
     replay = spec.cp_size > 2 and spec.cp_mode == CP_MODE_PREFIX_SUM and replay_enabled()
+    # Only the uneven 32-to-24 layout has a second-head tail to advance.
+    # With four heads per worker, keep the original single Prepare pass.
+    heads = 32 if (packed and spec.num_heads == 32 and spec.cp_mode == CP_MODE_PREFIX_SUM
+                   and spec.cp_size == 16 and spec.num_cube_cores == 24) else 0
     return schedule_for_layout(device, "gates" if gates else "forward", spec.num_cube_cores,
-                               spec.cp_size, spec.cp_rank, replay)
+                               spec.cp_size, spec.cp_rank, replay, heads=heads)

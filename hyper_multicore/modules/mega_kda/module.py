@@ -850,6 +850,7 @@ class MegaKda(nn.Module):
         num_heads_override: int | None = None,
         *,
         gates: bool = False,
+        packed: bool = False,
     ) -> tuple[MegaKdaScheduleSpec, torch.Tensor, int]:
         """Resolve and cache schedule parameters keyed by shape, CP settings, and device."""
         mode_str = cp_mode_override if cp_mode_override is not None else self.cp_mode
@@ -879,7 +880,7 @@ class MegaKda(nn.Module):
         if spec.cp_size > 2 and spec.cp_mode == CP_MODE_PREFIX_SUM and not self._prefix_checked:
             check_prefix_group(self.cp_group, device)
             self._prefix_checked = True
-        return spec, forward_schedule(device, spec, gates=gates), 256
+        return spec, forward_schedule(device, spec, gates=gates, packed=packed), 256
 
     def _resolve_effective_cp_mode(self, cp_mode: str | None, seq_local: int) -> tuple[int, str]:
         """Resolve CP mode ID statically and identically across all ranks in cp_group."""
@@ -1574,19 +1575,19 @@ class MegaKda(nn.Module):
             align_varlen=align_varlen,
         )
         seq_kernel = plan.local_pad_len if plan is not None else seq_local
+        if plan is not None:
+            varlen_meta, has_varlen = build_local_varlen_meta(plan, self.chunk_size, q2d.device)
+        else:
+            varlen_meta, has_varlen = self._resolve_varlen(
+                cu_seqlens, cu_seqlens_cpu, seq_local, self.cp_rank, self.cp_size, q2d.device,
+            )
         spec, cfg_tensor, ev_cap = self._get_schedule(
-            seq_kernel, q2d.device, cp_mode_override=eff_mode, gates=bool(projection),
+            seq_kernel, q2d.device, cp_mode_override=eff_mode, gates=bool(projection), packed=has_varlen,
         )
         if projection:
             g2d = q2d.new_empty((seq_kernel, self.proj_dim))
             beta2d = q2d.new_empty((seq_kernel, self.num_heads))
             g_out2d = q2d.new_empty((seq_kernel, self.proj_dim))
-        if plan is not None:
-            varlen_meta, has_varlen = build_local_varlen_meta(plan, self.chunk_size, q2d.device)
-        else:
-            varlen_meta, has_varlen = self._resolve_varlen(
-                cu_seqlens, cu_seqlens_cpu, seq_local, spec.cp_rank, spec.cp_size, q2d.device,
-            )
         o_normed = self._run_core_single(
             q2d, k2d, v2d, g2d, beta2d, g_out2d,
             spec, cfg_tensor, ev_cap, varlen_meta, has_varlen,

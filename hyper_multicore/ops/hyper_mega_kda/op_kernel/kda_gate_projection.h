@@ -122,7 +122,6 @@ __aicore__ inline void RunGateProjection(uint32_t id, GM_ADDR *io, const HyperMe
   if ASCEND_IS_AIV {
     CrossCoreWaitFlag<0x2, PIPE_MTE2>(ready);
     PipeBarrier<PIPE_ALL>();
-    SyncAll();
   }
 }
 }  // namespace MulticoreKda

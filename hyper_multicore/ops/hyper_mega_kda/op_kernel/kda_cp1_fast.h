@@ -499,7 +499,6 @@ __aicore__ inline void RunCp1ShortConv(uint32_t wid, GM_ADDR *inputList,
     }
     pipe.Destroy();
     PipeBarrier<PIPE_ALL>();
-    SyncAll();
   }
 }
 
@@ -1182,9 +1181,29 @@ __aicore__ inline bool InitPrepareHeadCache(uint32_t core, uint32_t lane, uint32
   return useHeadCache;
 }
 
+// Stage zero keeps the original all-head round robin. In grouped plans
+// a worker processes a single adjacent pair, striding across its chunks.
+// Use the same linear index for the Cube, both vector lanes and bias cache.
+struct PrepareJobs {
+  uint32_t first;
+  uint32_t stride;
+};
+
+__aicore__ inline PrepareJobs PrepareRange(uint32_t core, uint32_t pairs, uint32_t cubes,
+                                          uint32_t stage, uint32_t pair) {
+  if (stage == 0U) return {core, cubes};
+  if (pairs == 48U) return {pair, pairs};
+  if (stage == 1U) return {pair + (core / 8U) * pairs, 3U * pairs};
+  return {pair + (core & 1U) * pairs, 2U * pairs};
+}
+
 __aicore__ inline void RunCp1FusedPrepareAiv(uint32_t wid, GM_ADDR *inputList,
-                                             const HyperMegaKdaLaunchTilingData *t) {
+                                             const HyperMegaKdaLaunchTilingData *t, uint32_t stage, uint32_t pairId) {
   if ASCEND_IS_AIV {
+    // Both vector paths have drained Conv (including eye16). With gates,
+    // every lane has also waited for its paired Cube's projection writes.
+    // Join once before Prepare publishes its first tile to the Cube.
+    if (stage != 2U) SyncAll();
     const uint32_t core = wid >> 1;
     const uint32_t lane = wid & 1U;
     const uint32_t numCube = t->numCubeCores;
@@ -1194,6 +1213,7 @@ __aicore__ inline void RunCp1FusedPrepareAiv(uint32_t wid, GM_ADDR *inputList,
     const uint32_t numChunks = t->numChunks;
     const uint32_t numPairs = H >> 1;
     const uint32_t totalJobs = numChunks * numPairs;
+    const auto jobs = PrepareRange(core, numPairs, numCube, stage, pairId);
     const uint32_t gRowDim = H * d;
     const uint32_t betaStride = H;
     const float scale = BitsToFloat(t->scaleBits);
@@ -1213,10 +1233,10 @@ __aicore__ inline void RunCp1FusedPrepareAiv(uint32_t wid, GM_ADDR *inputList,
     const uint16_t gSrcStride = static_cast<uint16_t>(((gRowDim - d) * 2U) / 32U);
     float aCache[2] = {0.0f, 0.0f};
     const bool useHeadCache = InitPrepareHeadCache(
-        core, lane, numCube, numPairs, totalJobs, d, inputList, b, aCache);
+        jobs.first, lane, jobs.stride, numPairs, totalJobs, d, inputList, b, aCache);
 
     uint32_t jobCount = 0;
-    for (uint32_t job = core; job < totalJobs; job += numCube, ++jobCount) {
+    for (uint32_t job = jobs.first; job < totalJobs; job += jobs.stride, ++jobCount) {
       const uint32_t j = jobCount;
       const uint32_t pair = job % numPairs;
       const uint32_t c = job / numPairs;
@@ -1261,7 +1281,8 @@ __aicore__ inline void RunCp1FusedPrepareAiv(uint32_t wid, GM_ADDR *inputList,
     }
     pipe.Destroy();
     PipeBarrier<PIPE_ALL>();
-    SyncAll();
+    // Explicit queues publish a class event after all final Cube handshakes.
+    if (stage == 0U) SyncAll();
   }
 }
 
@@ -1571,7 +1592,7 @@ __aicore__ inline void RunPrepareSchurInv64PairAndWyAic(
 }
 
 __aicore__ inline void RunCp1FusedPrepareAic(uint32_t core, GM_ADDR *inputList,
-                                             const HyperMegaKdaLaunchTilingData *t) {
+                                             const HyperMegaKdaLaunchTilingData *t, uint32_t stage, uint32_t pairId) {
   if ASCEND_IS_AIC {
     const uint32_t numCube = t->numCubeCores;
     const uint32_t H = t->numHeads;
@@ -1580,6 +1601,7 @@ __aicore__ inline void RunCp1FusedPrepareAic(uint32_t core, GM_ADDR *inputList,
     const uint32_t numChunks = t->numChunks;
     const uint32_t numPairs = H >> 1;
     const uint32_t totalJobs = numChunks * numPairs;
+    const auto jobs = PrepareRange(core, numPairs, numCube, stage, pairId);
     GM_ADDR ws = inputList[IDX_WORKSPACE];
     const KdaFwdBases fwdBases = ResolveKdaFwdBases(inputList, t);
     const auto cacheL = MegaKdaCache::ComputeLayout(t->seqLocal, H, d, C);
@@ -1608,7 +1630,7 @@ __aicore__ inline void RunCp1FusedPrepareAic(uint32_t core, GM_ADDR *inputList,
 
     bool eyeLoaded = false;
 
-    for (uint32_t j = 0, job = core; job < totalJobs; ++j, job += numCube) {
+    for (uint32_t j = 0, job = jobs.first; job < totalJobs; ++j, job += jobs.stride) {
       const uint32_t c = job / numPairs;
       const uint32_t pair = job % numPairs;
       const uint32_t slot = j & 1U;
@@ -2803,7 +2825,8 @@ __aicore__ inline void RunPairedHeadsAiv(uint32_t wid, int32_t gen, GM_ADDR *inp
 }
 
 __aicore__ inline void RunPrefixPipelineAic(
-    uint32_t core, bool pairSummary, GM_ADDR *inputs, const HyperMegaKdaLaunchTilingData *t) {
+    uint32_t core, bool pairSummary, GM_ADDR *inputs, const HyperMegaKdaLaunchTilingData *t,
+    bool grouped, uint32_t first) {
   const uint32_t cp = t->cpSize;
   const uint32_t rank = t->cpRank;
   const uint32_t H = t->numHeads;
@@ -2863,7 +2886,11 @@ __aicore__ inline void RunPrefixPipelineAic(
   const uint32_t stride = pairSummary ? (2U * numCube) : numCube;
   GM_ADDR scratch = inputs[IDX_WORKSPACE] + t->wsSubInOff + core * CP1_PREP_CORE_BYTES;
 
-  for (uint32_t base = core; base < H; base += stride) {
+  // Two groups per worker. Their Prepare prerequisites coincide because
+  // advancing 48 heads advances 24 pairs. The first task only publishes R0.
+  const bool ahead = grouped && H == 96U && rank != 0U && rank + 1U < cp;
+  const uint32_t end = grouped ? first + 1U : H;
+  for (uint32_t base = grouped ? first : core; base < end; base += stride) {
     const uint32_t count = (pairSummary && base + numCube < H) ? 2U : 1U;
     if (rank == 0U) {
       for (uint32_t slot = 0; slot < count; ++slot) {
@@ -2878,9 +2905,24 @@ __aicore__ inline void RunPrefixPipelineAic(
         ExecuteInterSummaryAic(base, inputs, t);
       }
     }
-    for (uint32_t slot = 0; slot < count; ++slot) {
-      const uint32_t head = base + slot * numCube;
-      RunPrefixWaveTreeAic(head, inputs, t);
+    if (ahead && first == core) continue;
+    const uint32_t slots = ahead ? 4U : count;
+    const uint32_t start = ahead ? core : base;
+    // With two heads advance a round on both before starting either output.
+    const bool interleave = grouped && H == 32U && count == 2U;
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+      const uint32_t head = start + slot * numCube;
+      if (!interleave || slot == 0U) {
+        for (uint32_t round = 0; round < t->scanRounds; ++round) {
+          const uint32_t width = interleave ? 2U : 1U;
+          for (uint32_t j = 0; j < width; ++j) {
+            const uint32_t h = head + j * numCube;
+            if (rank >= (1U << round)) {
+              ExecuteScanMergeAic(h, 1U, round, inputs, t);
+            }
+          }
+        }
+      }
       RunCp1FusedFwdHAic(core, inputs, t, head);
     }
   }
@@ -2888,7 +2930,8 @@ __aicore__ inline void RunPrefixPipelineAic(
 
 __aicore__ inline void RunPrefixPipelineAiv(
     uint32_t wid, int32_t gen, bool pairSummary, GM_ADDR *inputs,
-    const HyperMegaKdaLaunchTilingData *t) {
+    const HyperMegaKdaLaunchTilingData *t,
+    bool grouped, uint32_t first) {
   const uint32_t core = wid >> 1;
   const uint32_t sub = wid & 1U;
   const uint32_t cp = t->cpSize;
@@ -2979,7 +3022,11 @@ __aicore__ inline void RunPrefixPipelineAiv(
   const uint32_t stride = pairSummary ? (2U * numCube) : numCube;
   GM_ADDR scratch = inputs[IDX_WORKSPACE] + t->wsSubInOff + core * CP1_PREP_CORE_BYTES;
 
-  for (uint32_t base = core; base < H; base += stride) {
+  // Two groups per worker. Their Prepare prerequisites coincide because
+  // advancing 48 heads advances 24 pairs. The first task only publishes R0.
+  const bool ahead = grouped && H == 96U && rank != 0U && rank + 1U < cp;
+  const uint32_t end = grouped ? first + 1U : H;
+  for (uint32_t base = grouped ? first : core; base < end; base += stride) {
     const uint32_t count = (pairSummary && base + numCube < H) ? 2U : 1U;
     if (rank == 0U) {
       for (uint32_t slot = 0; slot < count; ++slot) {
@@ -3005,9 +3052,28 @@ __aicore__ inline void RunPrefixPipelineAiv(
         SendPrefixWaveHead(head, sub, 0U, gen, inputs, t);
       }
     }
-    for (uint32_t slot = 0; slot < count; ++slot) {
-      const uint32_t head = base + slot * numCube;
-      RunPrefixWaveTreeAiv(head, sub, gen, inputs, t);
+    if (ahead && first == core) continue;
+    const uint32_t slots = ahead ? 4U : count;
+    const uint32_t start = ahead ? core : base;
+    // With two heads advance a round on both before starting either output.
+    const bool interleave = grouped && H == 32U && count == 2U;
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+      const uint32_t head = start + slot * numCube;
+      if (!interleave || slot == 0U) {
+        for (uint32_t round = 0; round < t->scanRounds; ++round) {
+          const uint32_t width = interleave ? 2U : 1U;
+          for (uint32_t j = 0; j < width; ++j) {
+            const uint32_t h = head + j * numCube;
+            if (rank >= (1U << round)) {
+              WaitPrefixWave(inputs[IDX_EVENT], PrefixWaveSignal(t, round, h, sub), gen);
+              ExecuteScanMergeAiv(h, 1U, round, inputs, t);
+            }
+            if (round + 1U < t->scanRounds) {
+              SendPrefixWaveHead(h, sub, round + 1U, gen, inputs, t);
+            }
+          }
+        }
+      }
       RunCp1FusedFwdHAiv(wid, inputs, t, true, t->selectivePrefix && rank + 1U < cp, head);
     }
   }
@@ -3171,13 +3237,14 @@ __aicore__ inline void RunStatePassingPass1Aiv(
 
 __aicore__ inline void RunStatePassingCpAic(
     uint32_t core, bool isPrefix, bool prefixWaves, bool pairSummary, bool checkZero,
-    GM_ADDR *inputList, const HyperMegaKdaLaunchTilingData *t) {
+    GM_ADDR *inputList, const HyperMegaKdaLaunchTilingData *t,
+    bool grouped, uint32_t first) {
   const uint32_t cp = t->cpSize;
   const uint32_t rank = t->cpRank;
   const uint32_t H = t->numHeads;
   const uint32_t numCube = t->numCubeCores;
   if (prefixWaves) {
-    RunPrefixPipelineAic(core, pairSummary, inputList, t);
+    RunPrefixPipelineAic(core, pairSummary, inputList, t, grouped, first);
     return;
   }
   if (rank == 0U) {

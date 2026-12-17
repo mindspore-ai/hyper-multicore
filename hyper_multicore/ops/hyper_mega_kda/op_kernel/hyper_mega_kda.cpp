@@ -27,7 +27,7 @@ using namespace AscendC;
 
 class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
                                            RuntimeStorageBoundsPolicy::GRAPH_OWNED,
-                                           LocalInvocationProtocol, TaskDescriptorPolicy::PHASE_ONLY> {
+                                           LocalInvocationProtocol, TaskDescriptorPolicy::FULL> {
  public:
   using Tiling = HyperMegaKdaLaunchTilingData;
   static constexpr uint32_t TILING_IDX = 21;
@@ -39,7 +39,9 @@ class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     GM_ADDR *io = this->input_list;
     const uint32_t id = task.task_index;
-    if (id != this->worker_id_) AscendC::Trap();
+    if (id != this->worker_id_ || task.num_inputs || task.num_outputs ||
+        (!this->explicit_queues_ &&
+         (task.dependent_event != EVENT_INVALID_ID || task.trigger_event != EVENT_INVALID_ID))) AscendC::Trap();
     using namespace MulticoreKda;
     const bool stateful = t->cpMode >= 8U && t->cpMode < 16U;
     const uint32_t flags = stateful ? t->cpMode - 8U : 0U;
@@ -52,10 +54,25 @@ class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
       case TaskType::TASK_KDA_CONV:
         if ASCEND_IS_AIV { RunCp1ShortConv(id, io, t, (flags & 2U) != 0U || (t->cpSize > 1U && t->cpRank > 0U)); }
         break;
-      case TaskType::TASK_KDA_PREPARE:
-        if ASCEND_IS_AIV { RunCp1FusedPrepareAiv(id, io, t); }
-        if ASCEND_IS_AIC { RunCp1FusedPrepareAic(id, io, t); }
+      case TaskType::TASK_KDA_PREPARE: {
+        const uint32_t stage = this->explicit_queues_ ? task.extra_value_1 : 0U;
+        const uint32_t pair = this->explicit_queues_ ? task.extra_value_0 : 0U;
+        uint32_t core = id;
+        if ASCEND_IS_AIV { core = id >> 1U; }
+        if (this->explicit_queues_) {
+          if (stage < 1U || stage > 2U || t->numCubeCores != 24U ||
+              (t->numHeads != 32U && t->numHeads != 96U) || pair >= t->numHeads / 2U) AscendC::Trap();
+          // These workers already have both heads. Do not enter a second
+          // collective while the remaining workers prepare the singletons.
+          if (stage == 2U && t->numHeads == 32U && core < 8U) break;
+        }
+        if ASCEND_IS_AIV { RunCp1FusedPrepareAiv(id, io, t, stage, pair); }
+        if ASCEND_IS_AIC {
+          RunCp1FusedPrepareAic(id, io, t, stage, pair);
+          if (this->explicit_queues_) PipeBarrier<PIPE_ALL>();
+        }
         break;
+      }
       case TaskType::TASK_KDA_RECURRENCE:
         if ASCEND_IS_AIV {
           RunCp1FusedFwdHAiv(id, io, t, false, saveFinal, 0xFFFFFFFFU, (flags & 1U) != 0U, checkpoint);
@@ -79,9 +96,20 @@ class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
         break;
       case TaskType::TASK_KDA_SCAN: {
         const auto plan = BuildCpFastPlan(t);
+        const bool grouped = this->explicit_queues_;
+        const uint32_t first = grouped ? task.extra_value_0 : 0U;
+        if (grouped) {
+          const uint32_t owner = id;
+          if (!plan.prefixWaves || !plan.pairSummary || !t->hasVarlen || t->cpSize != 16U ||
+              first >= t->numHeads || task.extra_value_1 != (first + t->numCubeCores < t->numHeads ? 2U : 1U)) {
+            AscendC::Trap();
+          }
+          if ASCEND_IS_AIC { if (first % (2U * t->numCubeCores) != owner) AscendC::Trap(); }
+          if ASCEND_IS_AIV { if (first % (2U * t->numCubeCores) != owner / 2U) AscendC::Trap(); }
+        }
         if ASCEND_IS_AIV {
           if (plan.prefixWaves) {
-            RunPrefixPipelineAiv(id, gen, plan.pairSummary, io, t);
+            RunPrefixPipelineAiv(id, gen, plan.pairSummary, io, t, grouped, first);
           } else {
             RunStatePassingPass1Aiv(id, plan.pairSummary, io, t);
             if (plan.isPrefix) {
@@ -93,7 +121,7 @@ class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
           }
         }
         if ASCEND_IS_AIC {
-          RunStatePassingCpAic(id, plan.isPrefix, plan.prefixWaves, plan.pairSummary, plan.checkZero, io, t);
+          RunStatePassingCpAic(id, plan.isPrefix, plan.prefixWaves, plan.pairSummary, plan.checkZero, io, t, grouped, first);
         }
         break;
       }
@@ -160,6 +188,10 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
       bwd_cache, varlen_meta, out, userWorkspace, tiling, local_events,
       hidden, wfa, wfb, wbeta, wg, fa_tmp};
   if (MulticoreRuntime::getNumWorkers(runtime_config) != 2U * tilingData.numCubeCores) AscendC::Trap();
+  // The public KDA launch has no per-task trace or tensor dump buffers.
+  if (MulticoreRuntime::getDiagnosticMode(runtime_config) != MulticoreRuntime::DeviceDiagnosticMode::DISABLED) {
+    AscendC::Trap();
+  }
   KdaWorker worker;
   worker.t = &tilingData;
   worker.Init(GetBlockIdx(), runtime_config, bindings);
