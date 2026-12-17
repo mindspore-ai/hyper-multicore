@@ -91,6 +91,8 @@ add_library(hyper_multicore_torch SHARED
     csrc/mega_moe_utilities.cpp
     ${UTILITY_OBJECTS}
     csrc/registration.cpp
+    csrc/registration_kda.cpp
+    csrc/mega_kda.cpp
     csrc/registration_mhc.cpp
     csrc/mega_mhc.cpp
     csrc/mega_moe.cpp

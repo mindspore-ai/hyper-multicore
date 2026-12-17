@@ -1,0 +1,20 @@
+case,field,value,error
+unsupported_dimension,head_dim,64,head_dim
+unsupported_chunk,chunk_size,32,chunk_size
+unsupported_convolution,conv_size,3,conv_size
+odd_heads,num_heads,3,even
+empty_sequence,seq_local,0,seq_local
+invalid_rank,cp_rank,1,CP config
+empty_group,cp_size,0,CP config
+non_divisible_ulysses,cp_mode,ulysses,divisible
+non_divisible_prefix,cp_mode,prefix_sum,
+non_divisible_allgather,cp_mode,allgather,
+descending,cu_seqlens,0 80 64 128,non-decreasing
+wrong_start,cu_seqlens,1 128,start at 0
+wrong_end,cu_seqlens,0 64,end at
+duplicate_boundary,cu_seqlens,0 64 64 128,
+zero_decay,gate_lower_bound,0,
+positive_lower_bound,gate_lower_bound,1,non-positive
+infinite_lower_bound,gate_lower_bound,-inf,finite
+nan_lower_bound,gate_lower_bound,nan,finite
+zero_eps,rms_norm_eps,0,positive

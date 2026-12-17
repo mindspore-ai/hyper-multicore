@@ -41,6 +41,9 @@ set(CANN_ARCH_LIBRARY
 )
 
 set(OP_SCHEMA_SOURCES
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda/op_host/hyper_mega_kda_def.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_grad/op_host/hyper_mega_kda_grad_def.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_decode/op_host/hyper_mega_kda_decode_def.cpp
     ${FWD_HOST}/hyper_mega_moe_def.cpp
     ${FWD_HOST}/hyper_mega_moe_infershape.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_def.cpp
@@ -57,6 +60,9 @@ set(OP_SCHEMA_SOURCES
     ${MX_GRAD_HOST}/hyper_mega_moe_mxfp8_grad_def.cpp
 )
 set(OP_TILING_SOURCES
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda/op_host/hyper_mega_kda_tiling.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_grad/op_host/hyper_mega_kda_grad_tiling.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_decode/op_host/hyper_mega_kda_decode_tiling.cpp
     ${FWD_HOST}/hyper_mega_moe_tiling.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_tiling.cpp
     ${MHC_HOST}/hyper_mega_mhc_tiling.cpp
@@ -98,6 +104,11 @@ foreach(hp_soc IN LISTS HP_MULTICORE_REGISTERED_SOCS)
         if(NOT hp_filter_result STREQUAL "0")
             message(FATAL_ERROR "Failed to filter MXFP8 from ${hp_ops_ini}: ${hp_filter_result}")
         endif()
+    else()
+        execute_process(
+            COMMAND "${ASCEND_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/filter_kda_ops_info.py" "${hp_ops_ini}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
     endif()
     if(NOT hp_soc STREQUAL ASCEND_COMPUTE_UNIT)
         set(hp_ops_info "${CMAKE_CURRENT_BINARY_DIR}/aic-${hp_soc}-ops-info.json")
@@ -110,7 +121,23 @@ foreach(hp_soc IN LISTS HP_MULTICORE_REGISTERED_SOCS)
     endif()
 endforeach()
 
+# Keep CANN output untouched. Compile a checked copy of each non-MC2 wrapper.
+set(KDA_ACLNN_SOURCES)
+foreach(kda_op IN ITEMS hyper_mega_kda hyper_mega_kda_grad hyper_mega_kda_decode)
+    set(kda_input "${ASCEND_AUTOGEN_PATH}/aclnn_${kda_op}.cpp")
+    set(kda_output "${CMAKE_CURRENT_BINARY_DIR}/aclnn_${kda_op}.cpp")
+    set(kda_filter "${CMAKE_CURRENT_LIST_DIR}/filter_kda_ops_info.py")
+    add_custom_command(
+        OUTPUT "${kda_output}"
+        COMMAND "${ASCEND_PYTHON_EXECUTABLE}" "${kda_filter}" --aclnn "${kda_input}" "${kda_output}"
+        DEPENDS "${kda_input}" "${kda_filter}"
+        VERBATIM
+    )
+    list(APPEND KDA_ACLNN_SOURCES "${kda_output}")
+endforeach()
+
 set(ACLNN_SOURCES
+    ${KDA_ACLNN_SOURCES}
     ${FWD_HOST}/op_api/aclnn_hyper_mega_moe.cpp
     ${FWD_HOST}/op_api/hyper_mega_moe.cpp
     ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.cpp
@@ -133,6 +160,7 @@ list(APPEND ACLNN_SOURCES
 npu_op_library(cust_opapi ACLNN ${ACLNN_SOURCES})
 target_compile_options(cust_opapi PRIVATE -fvisibility=hidden)
 target_include_directories(cust_opapi PRIVATE
+    ${ASCEND_AUTOGEN_PATH}
     ${FWD_HOST}/op_api
     ${BWD_HOST}/op_api
     ${MHC_HOST}/op_api

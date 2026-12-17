@@ -90,6 +90,24 @@ if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
         SOC_SERIES ${ASCEND_COMPUTE_UNIT})
 endif()
 
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b" OR ASCEND_COMPUTE_UNIT STREQUAL "ascend910_93")
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaKda
+        KERNEL_DIR ./hyper_mega_kda/op_kernel
+        KERNEL_FILE hyper_mega_kda.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaKdaGrad
+        KERNEL_DIR ./hyper_mega_kda_grad/op_kernel
+        KERNEL_FILE hyper_mega_kda_grad.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaKdaDecode
+        KERNEL_DIR ./hyper_mega_kda_decode/op_kernel
+        KERNEL_FILE hyper_mega_kda_decode.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+endif()
+
 npu_op_package_add(${package_name}
     LIBRARY ascendc_kernels
 )

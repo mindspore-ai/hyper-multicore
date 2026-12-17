@@ -99,6 +99,9 @@ class _HandoffCommands:
         return None
 
 
+_KDA_OPS = ("hyper_mega_kda", "hyper_mega_kda_grad", "hyper_mega_kda_decode")
+
+
 class BuildChecks(unittest.TestCase):
     """Protect dependency requests, cached kernels, output commits and owned paths."""
 
@@ -110,6 +113,28 @@ class BuildChecks(unittest.TestCase):
             tempfile.TemporaryDirectory(prefix="hyper-multicore-build-check-")))
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
 
+    def test_kda_aclnn_filter_preserves_generator_output(self):
+        """Only an undeclared standalone HCCL call may be omitted from the compiled copy."""
+        script = ROOT / "hyper_multicore/cmake/vendor/op_host/filter_kda_ops_info.py"
+        source, output = self.root / "input.cpp", self.root / "output.cpp"
+        cmd = [sys.executable, str(script), "--aclnn", str(source), str(output)]
+        call = ("  NnopbaseSetHcclServerTypeList( *executor,\n"
+                "      hcclServerTypeList, socSupportList, socSupportListLen );")
+        for original, expected in [
+            ("other();", "other();"),
+            (call + "\nother();", "\nother();"),
+            ("int hcclServerTypeList[] = {0};\n" + call, "int hcclServerTypeList[] = {0};\n" + call),
+        ]:
+            write(source, original)
+            subprocess.run(cmd, check=True)
+            self.assertEqual(source.read_text(), original)
+            self.assertEqual(output.read_text(), expected)
+        for bad in (call.replace("socSupportListLen", "unknown"), call + "\n" + call):
+            write(source, bad)
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unexpected HCCL server list", result.stderr)
+
     def test_assembled_vendor_keeps_transitive_transport_headers(self):
         """Device transport includes must resolve inside the isolated vendor source tree."""
         ops = self.root / "ops"
@@ -118,7 +143,7 @@ class BuildChecks(unittest.TestCase):
         write(ops / "common/mega_moe/adapters/arch35/backward_epilogue.h")
         write(ops / "common/mega_moe/transport_task.h", '#include "data_plane/dual_qp_rma.h"\n')
         # pylint: disable-next=protected-access
-        for operator in (*ASSEMBLY._HYPER_OPERATORS, "hyper_mega_mhc", "hyper_mega_mhc_grad"):
+        for operator in (*ASSEMBLY._HYPER_OPERATORS, *_KDA_OPS, "hyper_mega_mhc", "hyper_mega_mhc_grad"):
             write(ops / operator / "op_kernel/task.h")
         for name in ("device.h", "signal.h"):
             write(shmem / "cann" / name)
@@ -699,7 +724,7 @@ time.sleep(30)
                 self.assertIn(f"-DSOC_TYPE={backend}", Path(fixture.env["TOOL_CALLS"]).read_text(encoding="utf-8"))
 
     def vendor_fixture(self, compile_soc: str, series: list[str]) -> Path:
-        """Build the smallest complete six-operator vendor with shared host fixtures."""
+        """Build a vendor with shared hosts and architecture-specific device kernels."""
         vendor = self.root / compile_soc / "hyper_multicore_nn"
         for name in ("op_api/lib/libcust_opapi.so", "op_impl/ai_core/tbe/op_tiling/liboptiling.so",
                      "op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64/libcust_opmaster_rt2.0.so",
@@ -709,8 +734,9 @@ time.sleep(30)
         for soc in series:
             write(tbe / f"config/{soc}/aic-{soc}-ops-info.json", "{}")
         index = {}
+        extra = _KDA_OPS if SOC_SELECTION.SOC_ARCHITECTURES[compile_soc] == "arch22" else ()
         for operator in ("hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
-                         "hyper_mega_gate_route", "hyper_mega_gate_route_grad"):
+                         "hyper_mega_gate_route", "hyper_mega_gate_route_grad", *extra):
             relative = f"{compile_soc}/{operator}/kernel"
             write(tbe / f"kernel/{relative}.o")
             write(tbe / f"kernel/{relative}.json", "{}")
@@ -735,6 +761,9 @@ time.sleep(30)
             ARTIFACTS._validate_vendor_resources(self.root / "payload", socs, "aarch64")
             kernel = output / "op_impl/ai_core/tbe/kernel"
             self.assertEqual({p.name for p in kernel.iterdir()}, {"arch22", "arch35", "config"})
+            for operator in _KDA_OPS:
+                self.assertTrue((kernel / "arch22" / operator / "kernel.o").is_file())
+                self.assertFalse((kernel / "arch35" / operator).exists())
             left = kernel / "config/ascend910b/hyper_mega_moe.json"
             right = kernel / "config/ascend910_93/hyper_mega_moe.json"
             self.assertEqual(json.loads(left.read_text()), json.loads(right.read_text()))

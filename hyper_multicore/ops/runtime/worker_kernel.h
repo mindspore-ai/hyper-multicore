@@ -73,9 +73,14 @@ struct LocalInvocationProtocol {
   }
 };
 
+// Portless phases bind tensors once at launch and use in-kernel synchronization.
+// All other workers retain full TaskDesc loading and event handling.
+enum class TaskDescriptorPolicy : uint32_t { FULL, PHASE_ONLY };
+
 template <typename Derived, VectorWorkerPolicy WorkerPolicy = VectorWorkerPolicy::LEGACY_ODD,
           RuntimeStorageBoundsPolicy StorageBoundsPolicy = RuntimeStorageBoundsPolicy::NATIVE_TILING,
-          typename InvocationProtocol = LocalInvocationProtocol>
+          typename InvocationProtocol = LocalInvocationProtocol,
+          TaskDescriptorPolicy DescriptorPolicy = TaskDescriptorPolicy::FULL>
 class KernelWorkerBase {
   friend InvocationProtocol;
 
@@ -149,6 +154,13 @@ class KernelWorkerBase {
     bool has_ready = LoadReadyHandshakeMeta(&meta);
     pull_protocol_ = meta.completion_event != 0;
     const auto mode = getDiagnosticMode(this->runtimeConfigPtr);
+    if constexpr (DescriptorPolicy == TaskDescriptorPolicy::PHASE_ONLY) {
+      // Phase-only launches provide placeholders, never trace or tensor-dump storage.
+      if (mode != DeviceDiagnosticMode::DISABLED) {
+        AscendC::Trap();
+        return;
+      }
+    }
     if (isTaskProfileMode(mode)) {
       recorder.Init(this->worker_id_, this->input_list[Derived::DIAGNOSTIC_IDX],
                     getAicProfileRecordCapacity(this->runtimeConfigPtr),
@@ -393,6 +405,21 @@ class KernelWorkerBase {
   __aicore__ inline void LoadTaskDescriptor(TaskId task_id, TaskDesc &task_desc) {
     if (task_id >= runtime_task_capacity) {
       AscendC::Trap();
+    }
+    if constexpr (DescriptorPolicy == TaskDescriptorPolicy::PHASE_ONLY) {
+      auto tasks = reinterpret_cast<__gm__ TaskDesc *>(runtimeConfigPtr + getAllTasksOffset(runtimeConfigPtr));
+      auto phase = tasks + task_id;
+      if (phase->num_inputs != 0 || phase->num_outputs != 0 ||
+          phase->trigger_event != EVENT_INVALID_ID || phase->dependent_event != EVENT_INVALID_ID) {
+        AscendC::Trap();
+      }
+      // The derived phase worker may only consume task_type and task_index.
+      task_desc.task_type = phase->task_type;
+      task_desc.task_index = phase->task_index;
+      task_desc.dependent_event = EVENT_INVALID_ID;
+      task_desc.trigger_event = EVENT_INVALID_ID;
+      task_desc.dependency_poll_interval_us = 0;
+      return;
     }
     getTaskDesc(this->runtimeConfigPtr, &task_desc, task_id);
     if ((task_desc.dependent_event != EVENT_INVALID_ID &&

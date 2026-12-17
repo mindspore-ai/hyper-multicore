@@ -389,6 +389,8 @@ def _compose_hyper_multicore_ops(
         ops_nn_copy / "activation" / "swi_glu_grad" / "op_kernel",
         source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad",
     )
+    for name in ('hyper_mega_kda', 'hyper_mega_kda_grad', 'hyper_mega_kda_decode'):
+        shutil.copytree(_MULTICORE_OPS / name, source_root / name)
     mhc_root = source_root / "hyper_mega_mhc"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_mhc", mhc_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", mhc_root / "op_kernel" / "runtime")
