@@ -118,9 +118,10 @@ class TestMegaMoeExperts(unittest.TestCase):
                               torch.empty(4, 8, 16, dtype=torch.bfloat16))
                 with patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True):
                     for rows in (0, 1, 127, 128, 129, 257, 4097):
-                        result = layer._validate_forward_inputs(
+                        result, checked = layer._validate_forward_inputs(
                             torch.empty(1, rows, 16, dtype=torch.bfloat16),
                             torch.zeros(rows, 2, dtype=torch.int32), torch.ones(rows, 2), parameters)
+                        self.assertIs(checked, parameters)
                         self.assertEqual(tuple(result.shape), (rows, 16))
         for keyword in ("local_num_tokens", "max_local_num_tokens"):
             with self.subTest(keyword=keyword), self.assertRaisesRegex(TypeError, keyword):
@@ -187,17 +188,16 @@ class TestMegaMoeExperts(unittest.TestCase):
                 resources = self._cache_resources(128, automatic=True, mode=mode)
                 resources.spec = replace(resources.spec, expert_weight_layout=layout)
                 resources.workspace = Mock()
-                resources.heap_manager = Mock()
+                resources.heap_manager = Mock(dtype=torch.bfloat16, device=torch.device("cpu"))
                 physical = replace(resources.spec, local_num_tokens=4096, receive_capacity=32768)
                 resources.heap_manager.ensure_token_capacity.return_value = physical
-                tensor = torch.empty(1, 16, dtype=torch.bfloat16)
-                resources.prepare_auto_workspace(4096, 32768, tensor)
+                resources.prepare_auto_workspace(4096, 32768)
                 with patch.object(bf16_resources, "build_mega_moe_plan",
                                   side_effect=lambda spec, device: SimpleNamespace(spec=spec)):
                     plan = resources.plan_for_tokens(4096, "cpu")
                     self.assertEqual(plan.spec.plan_tokens, 4096)
                     self.assertEqual(plan.spec.expert_weight_layout, layout)
-                resources.workspace.ensure.assert_called_once_with(physical, tensor.dtype, tensor.device)
+                resources.workspace.ensure.assert_called_once_with(physical, torch.bfloat16, torch.device("cpu"))
                 self.assertEqual(resources.workspace.claim.call_count, int(mode == "pull"))
                 self.assertEqual(resources.spec.local_num_tokens, 128)
                 self.assertEqual(resources._token_capacity, 4096)
@@ -242,7 +242,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         resources.heap_manager = Mock()
         resources.heap_manager.ensure_token_capacity.return_value = replace(resources.spec, local_num_tokens=4096)
         with self.assertRaisesRegex(RuntimeError, "workspace failed"):
-            resources.prepare_auto_workspace(4096, 8192, torch.empty(1, 16))
+            resources.prepare_auto_workspace(4096, 8192)
         self.assertEqual(resources._token_capacity, 128)
         with (patch.object(bf16_resources, "build_mega_moe_plan") as build,
               self.assertRaisesRegex(RuntimeError, "requested=4096, capacity=128")):
@@ -319,6 +319,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                              ("apply_probs_before_fc2", True),
                              ("shared_stage_endpoints", ("up", "da")),
                              ("prioritize_routed", True),
+                             ("fuse_route_metadata", True),
                              ("compute_split", 512)):
             peer_manifest = []
             with patch.object(mega_moe_module.dist, "all_gather_object",
@@ -805,7 +806,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         tokens_per_expert = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
-                                                         apply_probs_before_fc2=False),
+                                                         apply_probs_before_fc2=False, fuse_route_metadata=False),
                                     plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
                                     plan_for_tokens=Mock())
         route = SimpleNamespace(forward_preparation=None, execution_resources=None,
@@ -884,7 +885,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         workspace = Mock()
         resources = SimpleNamespace(
-            spec=SimpleNamespace(auto_tokens=True, route_mode="exact", apply_probs_before_fc2=False,
+            spec=SimpleNamespace(auto_tokens=True, fuse_route_metadata=False, route_mode="exact",
+                                 apply_probs_before_fc2=False,
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -899,7 +901,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True),
             patch.object(torch, "npu", Mock(is_current_stream_capturing=Mock(return_value=False)), create=True),
             patch.object(experts, "_get_execution_resources", return_value=resources),
-            patch.object(common_invocation, "prepare_topk_route", side_effect=_prepare) as mock_prepare,
+            patch.object(common_invocation, "prepare_topk_route", side_effect=_prepare),
             patch.object(bf16_execution, "execute_mega_moe_with_permutation", return_value=hidden) as mock_execute,
             patch.object(bf16_execution, "restore_topk_output") as mock_restore,
         ):
@@ -907,7 +909,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                               torch.empty(4, 8, 16, dtype=torch.bfloat16))
             actual = experts(hidden, ids, weights, expert_weights=expert_weights)
         torch.testing.assert_close(actual, hidden)
-        resources.prepare_auto_workspace.assert_called_once_with(128, 4, mock_prepare.call_args.args[0])
+        resources.prepare_auto_workspace.assert_called_once_with(128, 4)
         self.assertIs(mock_execute.call_args.kwargs["topk_weights"], weights)
         self.assertTrue(mock_execute.call_args.kwargs["workspace_claimed"])
         workspace.release.assert_called_once_with()
@@ -930,7 +932,8 @@ class TestMegaMoeExperts(unittest.TestCase):
             metadata=SimpleNamespace(plan_tokens=128), maximum_received_slots=4,
         )
         resources = SimpleNamespace(
-            spec=SimpleNamespace(auto_tokens=False, dispatch_mode="push", apply_probs_before_fc2=True),
+            spec=SimpleNamespace(auto_tokens=False, dispatch_mode="push", fuse_route_metadata=False,
+                                 apply_probs_before_fc2=True),
             workspace=object(), ensure_capacity=Mock(), placement=None, plan_for_tokens=Mock(return_value=object()),
         )
         with (

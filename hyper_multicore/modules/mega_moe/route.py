@@ -113,7 +113,6 @@ class PreparedTopKRoute:
     routed_tokens: torch.Tensor | None
     unpermute_mapping: torch.Tensor
     tokens_per_expert: torch.Tensor
-    received_counts: torch.Tensor
     metadata: RouteMetadata
     maximum_received_slots: int = 0
     weight_binding: Any = field(default=None, repr=False, compare=False)
@@ -126,7 +125,15 @@ class PreparedTopKRoute:
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
+    route_operands: tuple[torch.Tensor, ...] = field(default=(), repr=False, compare=False)
+    route_mask: int = 0
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    caller_stream: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def received_counts(self) -> torch.Tensor:
+        """View row counts by source rank and local expert only when requested."""
+        return self.metadata.combine_size.reshape(-1, self.metadata.group_list.numel())
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -188,11 +195,21 @@ class _RouteHeaderCache:
                 self.tensor.record_stream(current)
 
 
+def _validate_topk_shapes(tokens: int, top_k: int, ids: torch.Tensor, weights: torch.Tensor) -> None:
+    """Check the two route matrices against the flattened input."""
+    expected = (tokens, top_k)
+    for name, tensor in (("topk_ids", ids), ("topk_weights", weights)):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a Tensor.")
+        if tensor.shape != expected:
+            raise ValueError(f"{name} must have shape {expected}, got {tuple(tensor.shape)}.")
+
+
 def _validate_topk_inputs(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-) -> torch.Tensor:
+) -> None:
     """Validate route tensor metadata without synchronizing tensor contents."""
     if topk_ids.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"topk_ids must be int32 or int64, got {topk_ids.dtype}.")
@@ -207,7 +224,6 @@ def _validate_topk_inputs(
         raise ValueError(
             "hidden_states, topk_ids and topk_weights must be on one device."
         )
-    return topk_ids.reshape(-1)
 
 
 def _validate_supplied_counts(
@@ -649,7 +665,8 @@ def prepare_topk_route(
     Returns:
         Permuted tokens and exact native route metadata.
     """
-    flat_ids = _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
+    _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
+    flat_ids = topk_ids.reshape(-1)
     if tokens_per_expert is not None:
         try:
             _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
@@ -696,7 +713,6 @@ def prepare_topk_route(
         routed_tokens=routed_tokens,
         unpermute_mapping=unpermute_mapping,
         tokens_per_expert=counts,
-        received_counts=received_counts,
         maximum_received_slots=maximum_received_slots,
         metadata=metadata,
     )
@@ -1164,10 +1180,8 @@ def _finalize_dynamic_route(
         metadata = metadata.with_active_experts(summary.all_experts_active, tokens, summary.plan_tokens)
         if host_rows is not None:
             _cache_host_route(workspace, spec, host_rows, summary, metadata, device)
-    received_counts = metadata.combine_size.reshape(spec.ep_size, spec.local_experts)
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
-        received_counts=received_counts,
         maximum_received_slots=summary.maximum,
         metadata=metadata,
     )
@@ -1299,13 +1313,18 @@ def _bind_metadata_views(views, capacity, tokens, plan_tokens, hidden_size, summ
     for buffer in (views[0], views[2], *spatial_buffers):
         if buffer is not None:
             buffer.record_stream(caller)
-    geometry = (capacity, tokens, plan_tokens)
-    elements = (None if hidden_size == 1 else
-                (hidden_size, RouteMetadata(*views[7:], *geometry)))
-    metadata = RouteMetadata(*views[:7], *geometry, _elements=elements)
+    metadata = _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size)
     if summary is not None:
         metadata = metadata.with_active_experts(summary.all_experts_active, tokens, plan_tokens)
     return metadata
+
+
+def _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size):
+    """Interpret the native row planes followed by optional element planes."""
+    geometry = (capacity, tokens, plan_tokens)
+    elements = (None if hidden_size == 1 else
+                (hidden_size, RouteMetadata(*views[7:], *geometry)))
+    return RouteMetadata(*views[:7], *geometry, _elements=elements)
 
 
 def _read_exact_capacity(gathered, spec):
@@ -1367,7 +1386,9 @@ def _select_metadata_stream(hidden, ids, flat_ids, supplied_counts, probabilitie
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
-    return caller, single_stream, stream_scope
+    reuse_caller = (single_stream and spec.fuse_token_permute and spec.dispatch_mode != "pull"
+                    and hidden.device.index == torch.npu.current_device())
+    return caller, single_stream, caller if reuse_caller else None, stream_scope
 
 
 def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
@@ -1415,14 +1436,14 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     needs_growth = not exact and _workspace_needs_growth()
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
-    caller, single_stream, stream_scope = _select_metadata_stream(
+    caller, single_stream, lease_stream, stream_scope = _select_metadata_stream(
         hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
         exact, needs_growth, invalid_preparation,
     )
     scratch_sizer = _bounded_scratch_sizer(size_launch_scratch, plan_tokens, pull=pull, exact=exact)
     summary = None
     with stream_scope as stream:
-        with torch.npu.stream(stream):
+        with (nullcontext() if lease_stream is not None else torch.npu.stream(stream)):
             if indexed_dispatch and not (exact and pull):
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
             counts, gathered, scratch_bytes, permuted = _gather_device_route(
@@ -1459,10 +1480,10 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
     )
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
-        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
         maximum_received_slots=maximum, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
-        indexed_dispatch=indexed_dispatch, dispatch_records=records, indexed_layout_mapping=index_layout_mapping)
+        indexed_dispatch=indexed_dispatch, dispatch_records=records,
+        indexed_layout_mapping=index_layout_mapping, caller_stream=lease_stream)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

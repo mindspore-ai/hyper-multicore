@@ -129,13 +129,15 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     if host.native_operator == 'HyperMegaMoeMxfp8':
         # Each worker emits at most one record per additional forward stage.
         extra = (int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
-                 + int(spec.forward_dispatch_dtype == "mxfp8"))
-        if extra and floors:
-            floors = {name: (aic, aiv + extra) for name, (aic, aiv) in floors.items()}
-        elif extra:
-            queues = host.config.worker_queues[spec.num_cube_cores:]
-            vector_records = max((4 * len(range(q.begin, q.end, q.stride)) for q in queues), default=0)
-            floors = {'task': (0, vector_records + extra)}
+                 + int(spec.forward_dispatch_dtype == "mxfp8") + 5 * int(spec.fuse_route_metadata))
+    else:
+        extra = int(bool(host.row_plan.replay_ready))
+    if extra and floors:
+        floors = {name: (aic, aiv + extra) for name, (aic, aiv) in floors.items()}
+    elif extra:
+        queues = host.config.worker_queues[spec.num_cube_cores:]
+        vector_records = max((4 * len(range(q.begin, q.end, q.stride)) for q in queues), default=0)
+        floors = {'task': (0, vector_records + extra)}
     return prepare_mega_kernel_diagnostics(
         host.graph, host.config, kernel_name=host.native_operator, parameter_count=RUNTIME_INPUT_COUNT, device=device,
         rank=spec.rank_id, owner_label='Expert', owner_resolver=resolve_mx_profile_owner,
@@ -146,7 +148,10 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
                              0x1000D: 'TokenUnpermute', 0x1000E: 'QuantXRow',
                              0x1000F: 'ReadyHandshake', 0x10010: 'WaitForDispatchReady',
                              0x10011: 'WaitForQuantXRow', 0x10012: 'QuantDyRow',
-                             0x10013: 'WaitForQuantDyRow'},
+                             0x10013: 'WaitForQuantDyRow',
+                             0x10014: 'PrepareReplayX', 0x10015: 'RouteHistogram',
+                             0x10016: 'PublishRouteCountsAndPack', 0x10017: 'WaitForRouteCounts',
+                             0x10018: 'RouteMetadata', 0x10019: 'JoinRouteCounts'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
         format_profile_record=_format_wave_profile_record if host.wave_descriptor else None,
     )

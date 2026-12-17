@@ -75,7 +75,7 @@ def _forward(
         del output
         activations.extend((dispatch, up, activation, mapping))
 
-    with executor._prepare_invocation(x, ids, probs, None, (w1, w2)) as (hidden, resources, route):
+    with executor._prepare_invocation(x, ids, probs, None, (w1, w2)) as (hidden, _, resources, route):
         plan = (route.forward_preparation[0] if route.forward_preparation is not None
                 else resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device))
         output = _execute_mega_moe_without_autograd(

@@ -15,7 +15,9 @@
 """MoE byte-list launch bounds; independent of the GMM task contract."""
 import ctypes
 from collections.abc import Sequence
-MAX_GRAPH_BUFFERS = 72
+from dataclasses import dataclass
+
+MAX_GRAPH_BUFFERS = 84
 RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
 # The indexed forward tail now also carries received probabilities for backward.
 INDEXED_DISPATCH_VERSION = 9
@@ -25,8 +27,27 @@ INDEXED_MXFP8_PUSH_VERSION = 13
 INDEXED_BACKWARD_PUSH_VERSION = 14
 INDEXED_MXFP8_BACKWARD_VERSION = 15
 INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16
+ROUTE_ABORT_VERSION = 17
+ROUTE_OPERANDS = 7
 # TaskDesc.extra_value_0 on indexed replay transfers.
 INDEXED_INPUT_REPLAY = 1
+
+
+@dataclass(frozen=True)
+class MxRowPlan:
+    """Local BMM readiness, indexed replay operands and forward routing events."""
+    shared_x_event: int = 0
+    shared_tile_rows: int = 0
+    replay_slot: int = 0
+    replay_ready: int = 0
+    route_event: int = 0
+    route_bound: int = 0
+
+
+def replay_operands(spec):
+    """Receive, source, their scales, BF16 input, and Pull-only mapping/packed scales."""
+    return 5 if spec.dispatch_mode == 'push' else 7
+
 
 class MxLaunchDescriptor(ctypes.LittleEndianStructure):
     """Launch bounds and the rank/topology prefix consumed by SHMEM workers."""
@@ -40,6 +61,10 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('unpermute_event', ctypes.c_uint32), ('unpermute_top_k', ctypes.c_uint32),
         ('unpermute_ub_bytes', ctypes.c_uint32), ('source_quant_ub_bytes', ctypes.c_uint32),
         ('source_quant_event', ctypes.c_uint32),
+        ('shared_x_event', ctypes.c_uint32), ('shared_tile_rows', ctypes.c_uint32),
+        ('replay_slot', ctypes.c_uint32), ('replay_ready', ctypes.c_uint32),
+        ('route_event', ctypes.c_uint32), ('route_mask', ctypes.c_uint32), ('route_bound', ctypes.c_uint32),
+        ('route_receive_bound', ctypes.c_uint32),
     ]
 
 
@@ -68,7 +93,8 @@ def serialize_mx_launch_metadata(
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
-    shared_quant_ub_bytes: int = 0,
+    route_mask: int = 0, route_receive_bound: int = 0,
+    shared_quant_ub_bytes: int = 0, row_plan: MxRowPlan = MxRowPlan(),
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -96,6 +122,14 @@ def serialize_mx_launch_metadata(
         source_quant_ub_bytes=source_quant_ub_bytes, source_quant_event=source_quant_event, wave_buffer=wave_buffer,
     )
     record.source_quant_ub_bytes = source_quant_ub_bytes or shared_quant_ub_bytes
+    record.shared_x_event = row_plan.shared_x_event
+    record.shared_tile_rows = row_plan.shared_tile_rows
+    record.replay_slot = row_plan.replay_slot
+    record.replay_ready = row_plan.replay_ready
+    record.route_event = row_plan.route_event
+    record.route_mask = route_mask
+    record.route_bound = row_plan.route_bound
+    record.route_receive_bound = route_receive_bound
     record.wave_buffer = wave_buffer
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):

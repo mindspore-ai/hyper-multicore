@@ -77,6 +77,33 @@ class TestLifecycle(unittest.TestCase):
             member._get_execution_resources(SimpleNamespace(device="cpu", dtype="float32"))
         return member, resources
 
+    def test_rejected_binding_precedes_signature_check(self):
+        """A failed peer joins the first exchange without binding native resources."""
+        member = module_api.MulticoreModule(
+            resource_specification="spec", resource_compatibility_key="key", resource_scope_key="scope")
+        with patch.object(self.manager, "_exchange", side_effect=lambda value: [
+                value, ((), None, [], ("ValueError", "invalid route"))]) as exchange:
+            with self.assertRaisesRegex(ValueError, "rank=1: ValueError: invalid route"):
+                member._get_execution_resources(SimpleNamespace(device="cpu", dtype="float32"))
+        exchange.assert_called_once()
+        self.assertIsNone(member._resource_group.resources)
+        member.close()
+
+    def test_fatal_device_trap_skips_collective_release(self):
+        """Neither explicit close nor exit can use a trapped rank's communicator."""
+        member, resources = self._bind()
+        trap = RuntimeError("NPU function error: device error type 3, error code is 507015")
+        with patch.object(self.manager, "_exchange") as exchange:
+            try:
+                raise ValueError("invalid route") from trap
+            except ValueError:
+                member.close()
+            self.manager.close_groups()
+            exchange.assert_not_called()
+        resources.close.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "process restart"):
+            self._bind()
+
     def test_failed_close_retains_handles_for_retry(self):
         """Failed explicit close keeps its finalizer, handles and retry path."""
         member, resources = self._bind()
@@ -293,7 +320,7 @@ class TestLifecycle(unittest.TestCase):
         resources.can_close.return_value = True
         del replacement
         with patch.object(self.manager, "_exchange", side_effect=lambda value: [
-                value, (value[0], value[1], [(False, compatible) for _, compatible in value[2]])]):
+                value, (value[0], value[1], [(False, compatible) for _, compatible in value[2]], None)]):
             replacement, _ = self._bind()
         self.assertIsNot(replacement._resource_group.resources, resources)
         resources.close.assert_not_called()

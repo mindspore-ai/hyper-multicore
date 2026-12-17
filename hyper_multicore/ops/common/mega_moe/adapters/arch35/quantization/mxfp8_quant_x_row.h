@@ -74,9 +74,48 @@ __aicore__ inline uint64_t QuantizeMxRows(GM_ADDR source, GM_ADDR row, GM_ADDR s
   return rows_per_worker;
 }
 
-__aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
-                                         uint32_t lane, uint32_t workers) {
-  using AscendC::PipeBarrier;
+// Pull publishes scales in route order. Each worker packs only its own completed rows.
+__aicore__ inline void PackSourceScales(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+                                        uint32_t packed_slot, GM_ADDR scale, uint64_t rows,
+                                        uint64_t start, uint64_t count) {
+  using AscendC::Trap;
+  if (start >= rows) return;
+  const uint32_t mapping_slot = packed_slot - 1;
+  const uint64_t routes = launch->buffer_bytes[mapping_slot] / sizeof(int32_t);
+  const uint32_t scale_bytes = launch->hidden / 32;
+  if (routes == 0 || routes % rows || routes * scale_bytes > launch->buffer_bytes[packed_slot]) Trap();
+  const uint32_t live = count < rows - start ? count : rows - start;
+  const uint32_t top_k = routes / rows;
+  auto packed = inputs[packed_slot], mapping = inputs[mapping_slot];
+  if (scale_bytes % sizeof(uint64_t) == 0) {
+    PackScaleRows<uint64_t, 16>(packed, scale, mapping, start, live, top_k, scale_bytes);
+  } else {
+    PackScaleRows<uint16_t, 32>(packed, scale, mapping, start, live, top_k, scale_bytes);
+  }
+  AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+#ifdef HMC_MX_INDEXED_BACKWARD
+__aicore__ __attribute__((noinline)) void PrepareReplayRows(
+    GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch, uint32_t lane, uint32_t workers) {
+  const uint32_t base = launch->replay_slot;
+  const uint64_t width = launch->hidden;
+  const auto raw_bytes = launch->buffer_bytes[base + REPLAY_HIDDEN];
+  const auto bytes = launch->buffer_bytes[base + REPLAY_SOURCE];
+  const uint64_t rows = bytes / width;
+  if (rows > launch->local_tokens || bytes % width || (raw_bytes && raw_bytes != bytes * sizeof(bfloat16_t)) ||
+      launch->buffer_bytes[base + REPLAY_SOURCE_SCALE] < bytes / 32) AscendC::Trap();
+  auto scale = inputs[base + REPLAY_SOURCE_SCALE];
+  const auto count = raw_bytes ? QuantizeMxRows(inputs[base + REPLAY_HIDDEN], inputs[base + REPLAY_SOURCE],
+      scale, rows, width, lane, workers, launch->source_quant_ub_bytes) : (rows + workers - 1) / workers;
+  if (count && !IsIndexedPush(launch->version) && launch->ep > 1)
+    PackSourceScales(inputs, launch, base + REPLAY_PACKED_SCALE, scale, rows, lane * count, count);
+}
+#endif
+
+template <class Worker>
+__aicore__ __attribute__((noinline)) void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+                                         uint32_t lane, uint32_t workers, Worker &worker) {
   using AscendC::Trap;
   const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
   const uint32_t hidden_slot = operands - MX_QUANT_X_ROW_OPERANDS;
@@ -90,27 +129,22 @@ __aicore__ inline void QuantizeSourceRows(GM_ADDR *inputs, const __gm__ MxLaunch
   if (rows > static_cast<uint64_t>(launch->local_tokens) ||
       launch->buffer_bytes[MX_FORWARD_SOURCE_Q] != planned_elements ||
       launch->buffer_bytes[scale_slot] != planned_elements / 32) Trap();
-  const auto rows_per_worker = QuantizeMxRows(inputs[hidden_slot], inputs[MX_FORWARD_SOURCE_Q],
-                                              inputs[scale_slot], rows, width, lane, workers,
-                                              launch->source_quant_ub_bytes);
-  if (rows_per_worker == 0) return;
-  const uint64_t row_start = lane * rows_per_worker;
-  if (PackedPullScaleOperands(launch)) {
-    const uint32_t packed_slot = PackedPullScaleSlot(launch);
-    const uint32_t mapping_slot = packed_slot - 1;
-    const uint64_t routes = launch->buffer_bytes[mapping_slot] / sizeof(int32_t);
-    const uint32_t scale_bytes = width / 32;
-    if (routes == 0 || routes % rows || routes * scale_bytes > launch->buffer_bytes[packed_slot]) Trap();
-    const uint32_t live = rows_per_worker < rows - row_start ? rows_per_worker : rows - row_start;
-    const uint32_t top_k = routes / rows;
-    auto packed = inputs[packed_slot], scale = inputs[scale_slot], mapping = inputs[mapping_slot];
-    // Naturally aligned rows use wider stores and share a SIMT group across two tokens.
-    if (scale_bytes % sizeof(uint64_t) == 0) {
-      PackScaleRows<uint64_t, 16>(packed, scale, mapping, row_start, live, top_k, scale_bytes);
-    } else {
-      PackScaleRows<uint16_t, 32>(packed, scale, mapping, row_start, live, top_k, scale_bytes);
+  const uint64_t step = launch->shared_tile_rows ? launch->shared_tile_rows : rows;
+  uint32_t event = launch->shared_x_event;
+  // Publish local BMM readiness before packing remote scales or waiting for peers.
+  for (uint64_t first = 0; first < rows; first += step) {
+    const uint64_t count = step < rows - first ? step : rows - first;
+    const uint64_t offset = first * width;
+    const auto block = QuantizeMxRows(inputs[hidden_slot] + offset * sizeof(bfloat16_t),
+        inputs[MX_FORWARD_SOURCE_Q] + offset, inputs[scale_slot] + offset / 32,
+        count, width, lane, workers, launch->source_quant_ub_bytes);
+    if (event) worker.PublishSharedRows(event++);
+    if (block && PackedPullScaleOperands(launch)) {
+      const uint64_t begin = lane * block;
+      PackSourceScales(inputs, launch, PackedPullScaleSlot(launch), inputs[scale_slot], rows,
+                       first + begin, block < count - begin ? block : count - begin);
     }
-    PipeBarrier<PIPE_ALL>();
   }
+  if (!rows && event) worker.PublishSharedRows(event);
 }
 }  // namespace MulticoreMx

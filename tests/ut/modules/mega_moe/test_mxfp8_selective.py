@@ -172,7 +172,7 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
                                    torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
     route = PreparedTopKRoute(metadata=route_metadata, routed_tokens=routed,
                               unpermute_mapping=torch.arange(4, dtype=torch.int32),
-                              tokens_per_expert=sizes, received_counts=sizes.reshape(spec.ep_size, -1))
+                              tokens_per_expert=sizes)
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     adapter = execution.MXFP8Execution(resources)
     monkeypatch.setattr(adapter, '_launch', Mock())
@@ -332,20 +332,20 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
              torch.ones((2, 2)), torch.arange(4), *(torch.empty(0) for _ in range(7)))
     if shared:
         saved += (empty, hidden, empty, empty, empty, empty)
-    workspace = SimpleNamespace(claim=Mock(), release=Mock())
+    workspace = SimpleNamespace(claim=Mock(), release=Mock(), lease_stream=object())
     adapter = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
     seen = []
     monkeypatch.setattr(adapter, '_restore_input', lambda *args: seen.append('input_replay'))
     def _shared_replay(*_args):
         seen.append('shared_fc1_replay')
-        return empty, empty, empty
+        return empty, empty, empty, None
     monkeypatch.setattr(execution, '_replay_shared_up', _shared_replay)
     class StopAfterReplay(Exception):
         pass
     def _allocate_gradients(*_args):
         seen.append('_allocate_gradients')
         raise StopAfterReplay
-    monkeypatch.setattr(execution, '_quantized_buffers', _allocate_gradients)
+    monkeypatch.setattr(execution, '_prepare_backward_buffers', _allocate_gradients)
     # pylint: disable-next=protected-access
     meta = execution._ExecutionMetadata(
         SimpleNamespace(spec=spec, input_recompute=object()), tuple(hidden.shape), 4, torch.float32,
@@ -354,7 +354,7 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
         adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']
     workspace.claim.assert_called_once()
-    workspace.release.assert_called_once()
+    workspace.release.assert_called_once_with(stream=workspace.lease_stream)
 
 
 @pytest.mark.parametrize('recompute', [False, True])
@@ -376,7 +376,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
     metadata = RouteMetadata(offsets, offsets, counts, offsets, offsets, counts, offsets, rows,
                              local_num_tokens=2, plan_tokens=4)
     route = PreparedTopKRoute(hidden.repeat_interleave(spec.top_k, dim=0), torch.arange(rows, dtype=torch.int32),
-                              counts, counts.reshape(spec.ep_size, -1), metadata, indexed_dispatch=True)
+                              counts, metadata, indexed_dispatch=True)
     planes = torch.zeros((4, rows), dtype=torch.float32)
     probabilities = SimpleNamespace(planes=planes, slice=lambda _, gradient=False: planes[3 if gradient else 0])
     workspace = SimpleNamespace(

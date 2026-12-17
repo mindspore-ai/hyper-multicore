@@ -118,7 +118,7 @@ def test_existing_bank_growth_respects_hard_receive_limit(mandatory):
     """A failed placed growth may retry the original route only when allowed."""
     hidden = torch.empty((1, 4))
     ids = torch.zeros((1, 1), dtype=torch.int32)
-    spec = SimpleNamespace(dispatch_mode="push", auto_tokens=True, route_mode="exact")
+    spec = SimpleNamespace(dispatch_mode="push", auto_tokens=True, route_mode="exact", fuse_route_metadata=False)
     binding = SimpleNamespace(placement=SimpleNamespace(receive_capacity=4), mandatory=mandatory)
     prepare = Mock(side_effect=[_HeapCapacityError("fixed heap"), None])
     original = route._RouteSummary(2, 128, 2)
@@ -145,12 +145,12 @@ def test_existing_bank_growth_respects_hard_receive_limit(mandatory):
         if mandatory:
             with pytest.raises(_HeapCapacityError, match="fixed heap"), call:
                 pytest.fail("required placement exceeded the heap")
-            prepare.assert_called_once_with(128, 4, hidden)
+            prepare.assert_called_once_with(128, 4)
             finalize.assert_not_called()
         else:
             with call as prepared:
                 assert prepared is home
-            assert [entry.args for entry in prepare.call_args_list] == [(128, 4, hidden), (128, 2, hidden)]
+            assert [entry.args for entry in prepare.call_args_list] == [(128, 4), (128, 2)]
     assert owner.placement.statistics == {"heap_rejections": 1, "placements": 0}
 
 
@@ -193,11 +193,12 @@ def test_active_replica_dump_is_rejected_before_forward(mode, replay):
     snapshot = object()
     binding = ExpertWeightBinding(pool, Mock(), "EOI", snapshot=snapshot, execution_mode=mode)
     hidden, ids = torch.empty(2, 8), torch.zeros(2, 1, dtype=torch.int32)
-    prepared = route.PreparedTopKRoute(hidden, ids, ids, ids, Mock(), weight_binding=binding, tensor_dump=True)
+    prepared = route.PreparedTopKRoute(hidden, ids, ids, Mock(), weight_binding=binding, tensor_dump=True)
     record = SimpleNamespace(route=replace(prepared, tensor_dump=False), allow_activation=True) if replay else None
     workspace = Mock()
     placement = SimpleNamespace(statistics={"placements": 0, "route_replays": 0})
-    resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=False),
+    resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=False,
+                                                     fuse_route_metadata=False),
                                 workspace=workspace, placement=placement)
     launch = Mock()
     with (

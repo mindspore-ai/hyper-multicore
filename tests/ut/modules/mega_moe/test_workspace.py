@@ -235,6 +235,17 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         completion_event.record.assert_called_once_with(current_stream)
         mock_npu.synchronize.assert_not_called()
 
+        other = Mock()
+        with patch.object(workspace_module.torch, "npu", create=True) as mock_npu:
+            for stream in (current_stream, other):
+                workspace.claim(stream=stream)
+                self.assertIs(workspace.lease_stream, stream)
+                workspace.release(stream=stream)
+            mock_npu.current_stream.assert_not_called()
+        current_stream.wait_event.assert_called_once_with(completion_event)
+        other.wait_event.assert_called_once_with(completion_event)
+        completion_event.record.assert_called_with(other)
+
 
 class TestReadyEventWorkspace(unittest.TestCase):
     """Keep each direction's peer generations alive across per-call clears."""

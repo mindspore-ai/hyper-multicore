@@ -339,7 +339,7 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
   // Existing two-output replay also writes only column data, with the dual-axis provider policy.
   const bool column_only = task.num_outputs == 2 && !row_only;
   if (!ValidateMxQuantPorts(task, axes, backward)) return;
-  const bool requantize = IsQuantizedBackward(launch->version) &&
+  const bool requantize = (IsQuantizedBackward(launch->version) || launch->replay_slot) &&
       task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
   const uint32_t group_slot = backward || requantize ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;

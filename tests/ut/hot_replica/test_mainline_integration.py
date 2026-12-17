@@ -204,7 +204,7 @@ def test_checkpoint_vote(monkeypatch, case, error, message):
     hidden, probs, ids = torch.ones(1, 4), torch.ones(1, 2), torch.tensor([[0, 1]], dtype=torch.int32)
     counts = torch.ones(2, dtype=torch.int32)
     spec = SimpleNamespace(ep_size=2, ep_group=object(), num_experts=2)
-    meta = route.PreparedTopKRoute(hidden, ids, counts, counts, object())
+    meta = route.PreparedTopKRoute(hidden, ids, counts, object())
     tape = replay.ReplayCheckpoint(Mock(side_effect=(0, int(case == "changed_version"))))
     owner = object()
     with tape.scope(False):

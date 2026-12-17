@@ -26,7 +26,7 @@ from hyper_multicore.modules.mega_moe.spec import (
     SharedForwardStage as Forward,
     expert_event_layout,
 )
-from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import OperatorNode, OpType, SplitSpec, TensorSpec
 from hyper_multicore.tasks.bmm_mxfp8 import (
     Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, make_mx_bmm_tiling, mx_bmm_tiling_scope,
@@ -141,7 +141,14 @@ def shared_quantized_layout(name, rows, columns):
     )
 
 
+def reuse_source_rows(spec, retain_backward):
+    """The dual-axis path still owns X when it must save columns for dW1."""
+    return spec.forward_dispatch_dtype == "mxfp8" and (
+        spec.shared_single_axis or not retain_backward or spec.recompute.shared == "full")
+
+
 def shared_forward_quantized_layout(spec, rows, retain_backward):
+    """Select the shared X and activation axes not provided by Dispatch or recomputation."""
     x = shared_quantized_layout('x', rows, spec.hidden_size)
     activation = shared_quantized_layout('activation', rows, spec.shared_intermediate_size)
     if spec.shared_single_axis:
@@ -149,6 +156,8 @@ def shared_forward_quantized_layout(spec, rows, retain_backward):
             x = x[:2]
         if not retain_backward or spec.recompute.shared != "none":
             activation = activation[:2]
+    if reuse_source_rows(spec, retain_backward):
+        x = x[2:] if retain_backward and spec.recompute.shared != "full" else ()
     return x, activation
 
 
@@ -176,15 +185,20 @@ def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, tile
     w2 = _weight(buffer, 'w2', h, width, forward=True)
     gate_up = buffer('gate_up', (rows, 2 * width))
     x_layout, activation_layout = shared_forward_quantized_layout(spec, rows, retain_backward)
-    x = tuple(buffer(name, shape, dtype.itemsize) for name, shape, dtype in x_layout)
+    reuse = reuse_source_rows(spec, retain_backward)
+    # BMM reads the local token-major source, never the expert-major receive buffer.
+    x = tuple(buffer(name, shape, dtype.itemsize) for name, shape, dtype in
+              (shared_quantized_layout('x', rows, h)[:2] if reuse else ()) + x_layout)
     activation = tuple(buffer(name, shape, dtype.itemsize) for name, shape, dtype in activation_layout)
-    source = buffer('x', (rows, h))
+    source = buffer('x', (rows, h)) if not reuse or len(x) == 4 else None
     output = buffer('output', (rows, h))
     x_axes = MxQuantAxes.ROW if spec.shared_single_axis else MxQuantAxes.DUAL
     activation_axes = MxQuantAxes.ROW if len(activation) == 2 else MxQuantAxes.DUAL
     for tile in tiles or (None,):
-        quant_x = quant(Forward.QUANT_X, MX_QUANT_TASK, h, (source,),
-                        x[:2] if x_axes == MxQuantAxes.ROW else x, axes=x_axes, tile=tile)
+        quant_x = None
+        if not reuse:
+            quant_x = quant(Forward.QUANT_X, MX_QUANT_TASK, h, (source,),
+                            x[:2] if x_axes == MxQuantAxes.ROW else x, axes=x_axes, tile=tile)
         up = matmul(Forward.UP, x[:2], w1, gate_up, quant_x, tile=tile)
         swiglu = quant(Forward.SWIGLU_QUANT, MX_SWIGLU_TASK, width, (gate_up,), activation, up,
                        axes=activation_axes, tile=tile)
@@ -451,21 +465,27 @@ def _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join
     cfg.all_event_num_triggers[join_event] += ready_count
 
 
-def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops):
-    """Lower shared compute dependencies and the routed completion join."""
-    start = values.pre_task_num
-    ready = next((op for op in ops if op.name == 'shared_ready'), None)
-    ready_count = ready.task_num if ready is not None else 0
-    stages = (op for op in ops if op is not ready)
-    first_quant = start + ready_count
-    local = replace(
+def _shared_task_cursor(values, ready_count, head_only, event_start):
+    """Start the local expert after the ready gate on its Cube or Vector queue."""
+    return replace(
         values, ep=1, all_expert_num=1, top_k=1, rank_id=0,
-        pre_task_num=first_quant,
+        pre_task_num=values.pre_task_num + ready_count,
         pre_cube_task_num=values.pre_cube_task_num + (ready_count if head_only else 0),
         pre_vector_task_num=values.pre_vector_task_num + (0 if head_only else ready_count),
         pre_event_num=event_start,
     )
-    join = next(iter(ready.successors), None) if ready is not None else None
+
+
+def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops, shared_x_event=0):
+    """Lower shared compute dependencies and the routed completion join."""
+    start = values.pre_task_num
+    ready = next((op for op in ops if op.name == 'shared_ready'), None)
+    ready_count, join = 0, None
+    if ready is not None:
+        ready_count = ready.task_num
+        join = next(iter(ready.successors), None)
+    stages = (op for op in ops if op is not ready)
+    local = _shared_task_cursor(values, ready_count, head_only, event_start)
     join_event = event_start
     stage_events = {}
     candidates: set[int] = set()
@@ -476,6 +496,11 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
             # Share the dependency counter between the local producer and the route join.
             join_event = event_start if dependency == EVENT_INVALID_ID else dependency
             dependency = join_event
+        if shared_x_event and op.op_type == OpType.BMM and op.inputs[0].name == 'shared_x_row':
+            # Local data readiness must not release a FIFO BMM ahead of the routed join.
+            dependency = (shared_x_event if dependency == EVENT_INVALID_ID else
+                          event_pair(cfg, shared_x_event, dependency, shared_x_event))
+            shared_x_event += 1
         # One local expert: the task filler uses the event cursor plus one.
         local.pre_pre_event_num = dependency - 1
         stage_events[op.name] = local.pre_event_num + 1
@@ -487,8 +512,6 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
         if op.name in candidate_ops:
             candidates.update(range(task_start, local.pre_task_num))
 
-    if ready is None:
-        return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events
-
-    _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only)
+    if ready is not None:
+        _fill_shared_ready_gate(cfg, values, start, ready_count, routed_events, join_event, head_only)
     return range(start, local.pre_task_num), local.pre_vector_task_num, candidates, stage_events

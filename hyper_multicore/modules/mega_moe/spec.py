@@ -77,7 +77,7 @@ def expert_event_layout(
     if precision == 'mxfp8':
         # A fused input replay has an independent Dispatch counter per expert.
         # Keep this geometry identical in forward, replay and backward launches.
-        routed_slots += num_experts + num_experts // ep_size + ATOMIC_ADD_VALUE_LEN
+        routed_slots += num_experts + num_experts // ep_size + 1 + ATOMIC_ADD_VALUE_LEN
     # Place the shared events at the end, allowing a full atomic write at the last event.
     shared_slots = (max(_SHARED_EXPERT_EVENTS, shared_events) + ATOMIC_ADD_VALUE_LEN - 1
                     if shared_intermediate_size is not None else 0)
@@ -113,6 +113,7 @@ class MegaMoeSpec:
     auto_tokens: bool = False
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
+    device_route_receive_factor: float = 1.0
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False
@@ -133,11 +134,13 @@ class MegaMoeSpec:
     shared_compute_split: int | None = None
     fuse_backward_epilogue: bool = False
     fuse_token_permute: bool = False
+    fuse_route_metadata: bool = False
     forward_dispatch_dtype: str = "bf16"
     backward_dispatch_dtype: str = "bf16"
+    input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
     prioritize_routed: bool = False
-    input_replay_quant: str = "deferred"
+    early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
 
@@ -166,10 +169,17 @@ def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     """Bound receive storage without reading this invocation's counts to Host."""
     if spec.route_mode != "bounded_device":
         raise ValueError("Device routing capacity requires bounded_device routing")
-    rows = _align_capacity(tokens * spec.top_k)
-    rows = max(128, rows)
+    if _align_capacity(tokens) * max(spec.hidden_size, spec.top_k) > 2**31 - 1:
+        raise ValueError("Device routing source capacity exceeds int32 element offsets")
+    rows = tokens * spec.top_k
+    if spec.dispatch_mode == "push":
+        # A token can select at most one copy of each local expert on a destination.
+        max_rows_per_token = spec.ep_size * min(spec.top_k, spec.local_experts)
+        rows = math.ceil(tokens * min(spec.top_k * spec.device_route_receive_factor, max_rows_per_token))
+    rows = max(128, _align_capacity(rows))
     if rows * spec.hidden_size > 2**31 - 1:
-        raise ValueError("Device routing receive capacity exceeds int32 element offsets")
+        raise ValueError(f"Device routing receive capacity exceeds int32 element offsets: "
+                         f"{rows} rows x {spec.hidden_size} hidden elements")
     return rows
 
 
@@ -214,6 +224,20 @@ def _grow_source_capacity(current: int, required: int, factor: float, hidden_siz
     return _align_capacity(max(required, math.ceil(min(limit, current * factor))))
 
 
+def _capacity_factor(name: str, value: float | None, default: float = _DEFAULT_CAPACITY_FACTOR) -> float:
+    """Normalize an optional capacity multiplier before binding EP resources."""
+    if value is None:
+        return default
+    try:
+        valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
+        valid = valid_type and math.isfinite(value) and value >= 1.0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(f"{name} must be a finite number at least 1.0, got {value!r}")
+    return float(value)
+
+
 def _resolve_capacity_factors(
     dispatch_mode: str,
     initial_capacity_factor: float | None,
@@ -223,21 +247,10 @@ def _resolve_capacity_factors(
     if dispatch_mode not in ("push", "pull"):
         raise ValueError("dispatch_mode must be push or pull")
     initial_default = 1.0 if dispatch_mode == "pull" else _DEFAULT_CAPACITY_FACTOR
-    factors = {
-        "initial_capacity_factor": (
-            initial_default if initial_capacity_factor is None else initial_capacity_factor),
-        "capacity_growth_factor": (
-            _DEFAULT_CAPACITY_FACTOR if capacity_growth_factor is None else capacity_growth_factor),
-    }
-    for name, value in factors.items():
-        valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
-        try:
-            valid = valid_type and math.isfinite(value) and value >= 1.0
-        except OverflowError:
-            valid = False
-        if not valid:
-            raise ValueError(f"{name} must be a finite number at least 1.0, got {value!r}")
-    return float(factors["initial_capacity_factor"]), float(factors["capacity_growth_factor"])
+    return (
+        _capacity_factor("initial_capacity_factor", initial_capacity_factor, initial_default),
+        _capacity_factor("capacity_growth_factor", capacity_growth_factor),
+    )
 
 
 def _bind_ep_rank(ep_group, ep_size: int) -> int:
@@ -307,22 +320,18 @@ def bind_mega_moe_spec(
     if device.type != "npu":
         raise ValueError(f"MegaMoeExperts requires an NPU input, got {device}.")
     if tensor.dtype != torch.bfloat16:
-        raise TypeError(
-            f"MegaMoeExperts supports BF16 activations, got {tensor.dtype}."
-        )
+        raise TypeError(f"MegaMoeExperts supports BF16 activations, got {tensor.dtype}.")
 
     ep_group = specification["ep_group"]
     ep_size = specification["ep_size"]
     rank_id = _bind_ep_rank(ep_group, ep_size)
 
-    device_index = (
-        device.index if device.index is not None else torch.npu.current_device()
-    )
+    device_index = device.index if device.index is not None else torch.npu.current_device()
     core_spec = get_device_core_spec(device_index)
+    if specification.get("fuse_route_metadata") and core_spec.num_cube_cores < 2:
+        raise ValueError("fuse_route_metadata requires separate Ready and counting workers")
     architecture = query_npu_arch(device_index)
     transport_engine, activation = _bind_execution_options(specification, architecture)
-    forward_schedule = specification.get("forward_schedule")
-    backward_schedule = specification.get("backward_schedule")
     local_num_tokens = specification["local_num_tokens"]
     top_k = specification["top_k"]
     initial_capacity_factor = specification["initial_capacity_factor"]
@@ -355,6 +364,8 @@ def bind_mega_moe_spec(
         auto_tokens=specification.get("auto_tokens", False),
         route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
+        device_route_receive_factor=specification.get(
+            "device_route_receive_factor", MegaMoeSpec.device_route_receive_factor),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
@@ -374,12 +385,14 @@ def bind_mega_moe_spec(
         compute_split=specification.get("compute_split"),
         shared_compute_split=specification.get("shared_compute_split"),
         fuse_backward_epilogue=specification.get("fuse_backward_epilogue", False),
+        fuse_route_metadata=specification.get("fuse_route_metadata", False),
         fuse_token_permute=specification.get("fuse_token_permute", False),
         forward_dispatch_dtype=specification.get("forward_dispatch_dtype", "bf16"),
         backward_dispatch_dtype=specification.get("backward_dispatch_dtype", "bf16"),
+        input_replay_dtype=specification.get("input_replay_dtype", "bf16"),
         fuse_token_unpermute=specification.get("fuse_token_unpermute", False),
         prioritize_routed=specification.get("prioritize_routed", False),
-        input_replay_quant=specification.get("input_replay_quant", "deferred"),
-        forward_schedule=forward_schedule,
-        backward_schedule=backward_schedule,
+        early_replay_quant_experts=specification.get("early_replay_quant_experts", 0),
+        forward_schedule=specification.get("forward_schedule"),
+        backward_schedule=specification.get("backward_schedule"),
     )

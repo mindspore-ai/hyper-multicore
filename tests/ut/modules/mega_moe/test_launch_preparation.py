@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -26,7 +26,7 @@ import torch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor, MxRowPlan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
 
@@ -54,6 +54,28 @@ def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
     changed=prepare_mxfp8_launch([torch.empty(65)],runtime,events,replace(spec,rank_id=49),cache=cache)
     assert changed is not larger
     assert len(cache)==3
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction):
+    """A new consumer waits for the upload and keeps the descriptor alive on its stream."""
+    cache = OrderedDict()
+    spec = replace(specification(), dispatch_mode="push")
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)]
+    prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache, direction=direction)
+    descriptor, producer, ready, consumer = Mock(), Mock(), Mock(), Mock()
+    cache[next(iter(cache))] = descriptor, producer, ready
+    resources = SimpleNamespace(launch_cache=cache, workspace=SimpleNamespace(lease_stream=consumer))
+    plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
+    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: False)
+    monkeypatch.setattr(execution, 'launch_mxfp8_experts', Mock())
+    # Test the descriptor hand-off directly, without launching an NPU kernel.
+    # pylint: disable-next=protected-access
+    execution.MXFP8Execution(resources)._launch(buffers, plan, events, direction=direction)
+    consumer.wait_event.assert_called_once_with(ready)
+    descriptor.record_stream.assert_called_once_with(consumer)
 
 
 def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
@@ -171,9 +193,9 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
-                              host=SimpleNamespace(source_quant_event=expected_ready),
+                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan()),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
-    resources = SimpleNamespace(launch_cache=OrderedDict())
+    resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)
     enabled = False
     calls = []
@@ -232,3 +254,27 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
     assert record.version == 1
     assert record.source_quant_event == 0
     assert record.source_quant_ub_bytes == 253952
+
+
+def test_fused_route_launch_cache_tracks_participation_and_token_bound(monkeypatch):
+    """Equal buffer sizes can share a launch only within the same count protocol."""
+    monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 192 * 1024)
+    cache = OrderedDict()
+    spec = replace(specification(), rank_id=0, ep_size=32, num_experts=256, dispatch_mode="push",
+                   forward_dispatch_dtype="mxfp8", device_route_token_bound=4096, fuse_route_metadata=True)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(65536, dtype=torch.uint8)
+
+    def _descriptor(config, mask, received=32768):
+        """Deserialize exactly what the driver will consume."""
+        plan = MxRowPlan(route_event=32, route_bound=config.device_route_token_bound)
+        tensor = prepare_mxfp8_launch([runtime], runtime, events, config, cache=cache, indexed_dispatch=True,
+                                      unpermute_event=8, source_quant_event=16, row_plan=plan, route_mask=mask,
+                                      route_receive_bound=received)
+        return MxLaunchDescriptor.from_buffer_copy(tensor.numpy().tobytes())
+
+    assert _descriptor(spec, 0).route_event == 32
+    assert _descriptor(spec, 3).route_mask == 3
+    assert _descriptor(replace(spec, device_route_token_bound=4095), 3).route_bound == 4095
+    assert _descriptor(spec, 3, 32767).route_receive_bound == 32767
+    assert len(cache) == 4

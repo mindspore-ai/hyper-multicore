@@ -19,6 +19,7 @@ from __future__ import annotations
 import atexit
 import functools
 import logging
+import sys
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -28,6 +29,18 @@ import torch.distributed.distributed_c10d as c10d
 from . import _collective
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def unwinding_device_trap() -> bool:
+    """Recognize torch_npu's terminal AICore trap during explicit or backend teardown."""
+    error = sys.exc_info()[1]
+    # A rejected route chains the stream failure to the original input error.
+    for cause in (error, error.__cause__ if error is not None else None):
+        if isinstance(cause, RuntimeError):
+            message = str(cause)
+            if "NPU function error:" in message and "error code is 507015" in message:
+                return True
+    return False
 
 
 def exchange(value: Any) -> list[Any]:

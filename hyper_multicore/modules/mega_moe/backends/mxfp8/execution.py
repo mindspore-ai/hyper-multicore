@@ -26,7 +26,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from .autograd import MXFP8ForwardState
 from .diagnostics import current_mx_profile_scope, mx_profile_capture_enabled, profile_mx_launch
 from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
-from .shared_expert import shared_forward_quantized_layout, shared_quantized_layout
+from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
 from ...spec import _COMMUNICATION_SPLIT
@@ -64,21 +64,71 @@ class _ForwardBuffers:
     activation: tuple[torch.Tensor, ...]
     up: torch.Tensor
     down: torch.Tensor
+    source_bytes: torch.Tensor | None = None
+    origin: torch.Tensor | None = None
+    scratch: torch.Tensor | None = None
+    output: torch.Tensor | None = None
 
 
-def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor) -> _ForwardBuffers:
-    """Allocate from known capacity without consuming current route counts."""
-    spec, workspace, device = resources.spec, resources.workspace, rows.device
-    if spec.forward_dispatch_dtype == "mxfp8":
-        dispatch = rows.new_empty(0)
-        if spec.dispatch_mode == "push":
-            # All ranks use the same physical boundary for remote scale writes.
-            elements = workspace.expert_capacity * spec.hidden_size
+def _mx_receive_views(workspace, hidden_size):
+    """Alias the symmetric receive area at its physical data/scale boundary."""
+    if workspace.mx_receive_views is None:
+        elements = workspace.expert_capacity * hidden_size
+        with torch.inference_mode(False):
             receive = workspace.expert_buffer.view(torch.uint8).view(-1)
-            q = receive[:elements].view(torch.float8_e4m3fn).view(-1, spec.hidden_size)
-            scale = receive[elements:elements + elements // 32].view(-1, spec.hidden_size // 64, 2)
-        else:
-            q, scale = _row_buffers(capacity, spec.hidden_size, device)
+            q = receive[:elements].view(torch.float8_e4m3fn).view(-1, hidden_size)
+            scale = receive[elements:elements + elements // 32].view(-1, hidden_size // 64, 2)
+            workspace.mx_receive_views = q, scale
+    return workspace.mx_receive_views
+
+
+def _indexed_push_scratch_shape(spec, pack_scales):
+    row_bytes = 4 + (spec.hidden_size // 32 if pack_scales else 0)
+    return spec.num_cube_cores, _COMMUNICATION_SPLIT * row_bytes
+
+
+def _mx_source_views(workspace, spec, source_bytes):
+    """Split X or dY at the invocation's planned stride, even for a shorter live input."""
+    if spec.dispatch_mode == 'pull':
+        source_bytes = workspace.source_buffer.view(torch.uint8).view(-1)
+    elements = spec.local_num_tokens * spec.hidden_size
+    return source_bytes[:elements], source_bytes[elements:elements + elements // 32]
+
+
+def _forward_source(workspace, spec, prepared, route):
+    """Select the source plane and optional row scales using the invocation's plan stride."""
+    if spec.forward_dispatch_dtype == "mxfp8":
+        return _mx_source_views(workspace, spec, prepared.source_bytes)
+    source = workspace.source_buffer if spec.dispatch_mode == "pull" else route.routed_tokens
+    return source, None
+
+
+def _mx_push_buffer_sizes(spec):
+    elements = spec.local_num_tokens * spec.hidden_size
+    return elements + elements // 32, *_indexed_push_scratch_shape(spec, spec.ep_size > 1)
+
+
+def _prepare_push_forward_buffers(workspace, spec, capacity, hidden):
+    """Use planned source strides but size the unpermuted output from the actual input."""
+    dispatch, row, row_scale, col, col_scale, up, down, source, origin, scratch, output = (
+        multicore_ops.mx_push_forward_buffers(
+            hidden, capacity, spec.intermediate_size, spec.local_experts,
+            *_mx_push_buffer_sizes(spec), spec.fuse_token_unpermute))
+    return _ForwardBuffers(
+        dispatch=dispatch, x=(*_mx_receive_views(workspace, spec.hidden_size), dispatch, dispatch),
+        activation=(row, row_scale, col, col_scale), up=up, down=down,
+        source_bytes=source, origin=origin, scratch=scratch, output=output if spec.fuse_token_unpermute else None,
+    )
+
+
+def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor) -> _ForwardBuffers:
+    """Allocate from known capacity without consuming current route counts."""
+    device = rows.device
+    if spec.forward_dispatch_dtype == "mxfp8":
+        if spec.dispatch_mode == "push":
+            return _prepare_push_forward_buffers(workspace, spec, capacity, rows)
+        dispatch = rows.new_empty(0)
+        q, scale = _row_buffers(capacity, spec.hidden_size, device)
         x = (q, scale, dispatch, dispatch)
     else:
         dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
@@ -93,21 +143,17 @@ def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor) 
     )
 
 
-def _indexed_push_scratch(spec, device, pack_scales):
-    row_bytes = 4 + (spec.hidden_size // 32 if pack_scales else 0)
-    return torch.empty((spec.num_cube_cores, _COMMUNICATION_SPLIT * row_bytes), dtype=torch.uint8, device=device)
-
-
-def _shared_quant_buffers(name, rows, columns, device):
-    return {key: torch.empty(shape, dtype=dtype, device=device)
-            for key, shape, dtype in shared_quantized_layout(name, rows, columns)}
-
-
-def prepare_shared_forward_buffers(hidden, spec, scratch_bytes, *, retain_backward, bounded=False):
+def prepare_shared_forward_buffers(hidden, spec, scratch_bytes, *, retain_backward, bounded=False, workspace=None):
     """Allocate this call's shared states before their physical weight binding."""
     h, device = hidden.shape[-1], hidden.device
     source = hidden.reshape(-1, h).contiguous()
     rows = source.shape[0]
+    if workspace is not None:
+        # Keep one shape on its allocation stream. Only temporary destinations may survive this call.
+        key = (rows, scratch_bytes, workspace.lease_stream)
+        if workspace.shared_forward_scratch is not None and workspace.shared_forward_scratch[0] == key:
+            return {'x': source, **workspace.shared_forward_scratch[1]}
+        workspace.shared_forward_scratch = None
     x_layout, activation_layout = shared_forward_quantized_layout(spec, rows, retain_backward)
     layout = (
         ('gate_up', (rows, 2 * spec.shared_intermediate_size), torch.bfloat16),
@@ -119,11 +165,126 @@ def prepare_shared_forward_buffers(hidden, spec, scratch_bytes, *, retain_backwa
     names, shapes, dtypes = zip(*layout)
     buffers = (multicore_ops.mx_shared_forward_buffers(source, shapes, dtypes) if bounded else
                (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in zip(shapes, dtypes)))
-    return {'x': source, **dict(zip(names, buffers))}
+    destinations = dict(zip(names, buffers))
+    if workspace is not None:
+        workspace.shared_forward_scratch = key, destinations
+    return {'x': source, **destinations}
 
 
-def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2, destinations=()):
-    """Allocate the shared expert's activation and gradient workspaces."""
+def _shared_forward_state(hidden, shared, recompute):
+    """Keep only tensors needed by backward, without modifying the launch bindings."""
+    if recompute.shared == "full":
+        # All intermediate destinations may be overwritten by the next layer.
+        empty_scale = hidden.new_empty(0, dtype=torch.uint8)
+        return (shared['group'], hidden, empty_scale, hidden.new_empty(0, dtype=torch.float8_e4m3fn),
+                empty_scale, hidden.new_empty(0))
+    if recompute.shared != "none":
+        activation = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
+        scale = hidden.new_empty(0, dtype=torch.uint8)
+    else:
+        activation, scale = shared['activation_col'], shared['activation_col_scale']
+    return shared['group'], shared['x_col'], shared['x_col_scale'], activation, scale, shared['gate_up']
+
+
+@dataclass(frozen=True)
+class _BackwardBuffers:
+    """Per-call gradient operands. Saved columns stay bound unless their stage is replayed."""
+    x_columns: tuple[torch.Tensor, torch.Tensor]
+    activation: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+    dy: tuple[torch.Tensor, ...]
+    du: tuple[torch.Tensor, ...]
+    da: torch.Tensor
+    dx: torch.Tensor
+    source_bytes: torch.Tensor | None = None
+    scratch: torch.Tensor | None = None
+    shared: list[torch.Tensor] | None = None
+
+
+def _prepare_push_backward_buffers(workspace, spec, capacity, dy, activation):
+    """Indexed MX Push replays X and receives quantized dY in the forward receive area."""
+    routed, shared = multicore_ops.mx_push_backward_buffers(
+        dy, capacity, spec.intermediate_size, spec.local_experts, spec.shared_intermediate_size or 0,
+        *_mx_push_buffer_sizes(spec),
+        activation=spec.recompute.activation, shared_activation=spec.recompute.shared != "none")
+    (x_col, x_scale, dy_col, dy_col_scale, du_row, du_row_scale, du_col, du_col_scale,
+     da, dx, source, scratch, *replayed) = routed
+    if spec.recompute.activation:
+        activation = tuple(replayed)
+    return _BackwardBuffers(
+        x_columns=(x_col, x_scale), activation=activation,
+        dy=(*_mx_receive_views(workspace, spec.hidden_size), dy_col, dy_col_scale),
+        du=(du_row, du_row_scale, du_col, du_col_scale), da=da, dx=dx,
+        source_bytes=source, scratch=scratch, shared=shared,
+    )
+
+
+def _prepare_backward_buffers(workspace, spec, capacity, dy, x_columns, activation):
+    """Allocate after standalone replay has released its scratch."""
+    if spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'mxfp8':
+        return _prepare_push_backward_buffers(workspace, spec, capacity, dy, activation)
+    h, width, experts = spec.hidden_size, spec.intermediate_size, spec.local_experts
+    if x_columns is None:
+        x_columns = _column_buffers(capacity, h, experts, dy.device)
+    if spec.recompute.activation:
+        origin = (torch.empty((capacity, width), dtype=torch.bfloat16, device=dy.device)
+                  if spec.apply_probs_before_fc2 else None)
+        activation = (*_column_buffers(capacity, width, experts, dy.device), origin)
+    return _BackwardBuffers(
+        x_columns, activation, _quantized_buffers(capacity, h, experts, dy.device),
+        _quantized_buffers(capacity, 2 * width, experts, dy.device),
+        torch.empty((capacity, width), dtype=torch.bfloat16, device=dy.device),
+        torch.empty((capacity, h), dtype=torch.bfloat16, device=dy.device),
+    )
+
+
+def _stage_backward_source(workspace, metadata, dy, source_bytes, expert_output, mapping, probs):
+    """Return the dY source, optional MX scales and any precomputed probability gradients."""
+    spec = metadata.plan.spec
+    pull = spec.dispatch_mode == 'pull'
+    if spec.backward_dispatch_dtype == 'mxfp8':
+        return (*_mx_source_views(workspace, spec, source_bytes), None)
+    if metadata.indexed_dispatch:
+        if not pull:
+            return dy, None, None
+        source = workspace.source_buffer[:spec.local_num_tokens]
+        source[:dy.shape[0]].copy_(dy)
+        return source, None, None
+
+    rows = metadata.source_rows
+    source = (workspace.source_buffer[:rows] if pull else
+              torch.empty((rows, spec.hidden_size), dtype=torch.bfloat16, device=dy.device))
+    grad_probs = None
+    if spec.apply_probs_before_fc2:
+        if rows:
+            multicore_ops.moe_token_permute_from_mapping_out(
+                dy, mapping, probs, source, workspace.probabilities(spec).slice(rows))
+    else:
+        grad_probs = torch.empty_like(probs)
+        multicore_ops.mega_moe_unpermute_grad_out(expert_output, dy, mapping, probs, source, grad_probs)
+    return (workspace.source_buffer if pull else source), None, grad_probs
+
+
+def _shared_backward_temporaries(dy, width, replay_activation, buffers):
+    """Match the shared portion of mx_push_backward_buffers for both allocation paths."""
+    names = ('da', 'dx', 'dy_row', 'dy_row_scale', 'dy_col', 'dy_col_scale',
+             'du_row', 'du_row_scale', 'du_col', 'du_col_scale')
+    if replay_activation:
+        names += ('activation_col', 'activation_col_scale')
+    if buffers is None:
+        rows, h = dy.shape
+        buffers = (
+            torch.empty((rows, width), dtype=torch.bfloat16, device=dy.device), torch.empty_like(dy),
+            *_quantized_buffers(rows, h, 1, dy.device),
+            *_quantized_buffers(rows, 2 * width, 1, dy.device),
+        )
+        if replay_activation:
+            buffers += _column_buffers(rows, width, 1, dy.device)
+    return dict(zip(names, buffers, strict=True))
+
+
+def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2, *, destinations, replay_activation,
+                             temporaries):
+    """Keep saved activations and caller-owned gradient targets out of the temporary allocation."""
     rows, h = dy.shape
     device = dy.device
     group, x_col, x_scale, a_col, a_scale, gate_up = saved
@@ -140,27 +301,27 @@ def _shared_backward_buffers(dy, width, dtype, saved, weight1, weight2, destinat
         zeros = torch.zeros(3 * weight_elements, dtype=dtype, device=device)
         dw1 = zeros[:2 * weight_elements].view(2 * width, h)
         dw2 = zeros[2 * weight_elements:].view(h, width)
+    shared = _shared_backward_temporaries(dy, width, replay_activation, temporaries)
+    if not replay_activation:
+        shared.update(activation_col=a_col, activation_col_scale=a_scale)
     return {
         'group': group,
         'w1': weight1.col_data, 'w1_scale': weight1.col_scale,
         'w2': weight2.col_data, 'w2_scale': weight2.col_scale,
         'dy': dy, 'gate_up': gate_up,
         'x_col': x_col, 'x_col_scale': x_scale,
-        'activation_col': a_col, 'activation_col_scale': a_scale,
-        'da': torch.empty((rows, width), dtype=torch.bfloat16, device=device),
-        'dx': torch.empty_like(dy),
         'dw1': dw1, 'dw2': dw2,
-        **_shared_quant_buffers('dy', rows, h, device),
-        **_shared_quant_buffers('du', rows, 2 * width, device),
+        **shared,
     }
 
 
-def _replay_shared_up(hidden, weight, width):
+def _replay_shared_up(hidden, weight, width, keep_rows):
     """Recreate Dense FC1 inputs with the current FSDP forward axis."""
     source = hidden.reshape(-1, hidden.shape[-1]).contiguous()
     if not source.shape[0]:
         column, scale = _column_buffers(0, source.shape[1], 1, source.device)
-        return column, scale, source.new_empty((0, 2 * width))
+        return column, scale, source.new_empty((0, 2 * width)), (
+            _row_buffers(0, source.shape[1], source.device) if keep_rows else None)
     row, row_scale, column, column_scale = torch_npu.npu_dynamic_mx_quant_with_dual_axis(
         source, dst_type=torch.float8_e4m3fn, scale_alg=1)
     gate_up = torch_npu.npu_quant_matmul(
@@ -170,7 +331,40 @@ def _replay_shared_up(hidden, weight, width):
         scale_dtype=torch_npu.float8_e8m0fnu, pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
         group_sizes=[1, 1, 32],
     )
-    return column, column_scale.view(torch.uint8), gate_up
+    rows = (row, row_scale.view(torch.uint8)) if keep_rows else None
+    return column, column_scale.view(torch.uint8), gate_up, rows
+
+
+def _mx_replay_buffers(workspace, spec, hidden, shared_rows, mapping, dispatch, capacity):
+    """Bind ReplayOperand slots. Push sends from local storage. Pull exposes symmetric sources."""
+    h = spec.hidden_size
+    raw = hidden.reshape(-1, h).contiguous() if shared_rows is None else hidden.new_empty(0)
+    if spec.dispatch_mode == 'push':
+        source, scale = shared_rows or _row_buffers(raw.shape[0], h, hidden.device)
+        receive = workspace.input_replay_buffer.view(torch.uint8).view(-1)
+        elements = workspace.expert_capacity * h
+        return (receive[:elements], source, receive[elements:elements + elements // 32], scale, raw), None
+
+    tokens = spec.local_num_tokens
+    plane = workspace.source_buffer[tokens:2 * tokens].view(torch.uint8).view(-1)
+    # The view describes live rows. The symmetric addresses use the aligned plan stride.
+    live = hidden.numel()
+    source = plane[:live].view(torch.float8_e4m3fn).view(-1, h)
+    if shared_rows is None:
+        scale = plane[tokens * h:tokens * h + live // 32]
+    else:
+        rows, scale = shared_rows
+        source.copy_(rows)
+        # Only local indexing and packing read the natural scale. Peers GET packed scales.
+    # dY row data is separate for MX transport. BF16 dY readers still own slot 0.
+    if spec.backward_dispatch_dtype == 'mxfp8':
+        receive = dispatch.view(torch.uint8).view(-1)
+        elements = capacity * h
+        row, row_scale = receive[:elements], receive[elements:elements + elements // 32]
+    else:
+        row, row_scale = _row_buffers(capacity, h, hidden.device)
+    packed_x, packed_dy = workspace.replay_scales(spec)
+    return (row, source, row_scale, scale, raw, mapping, packed_x), packed_dy
 
 
 class MXFP8Execution:
@@ -184,7 +378,8 @@ class MXFP8Execution:
         self._profile_scope = None
 
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
-                wave_scratch=None, indexed_dispatch=False, unpermute_event=0):
+                wave_scratch=None, indexed_dispatch=False, unpermute_event=0, route_mask=0,
+                route_receive_bound=0):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
@@ -192,7 +387,8 @@ class MXFP8Execution:
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
-                                     unpermute_event=unpermute_event)
+                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan,
+                                     route_mask=route_mask, route_receive_bound=route_receive_bound)
             if runtime.host.source_quant_event:
                 prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
         profile = mx_profile_capture_enabled()
@@ -211,16 +407,27 @@ class MXFP8Execution:
             profile_mx_launch(buffers, runtime, events, direction,
                               prepare_launch, launch_graph, scope=scope)
             return
-        launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec)
+        stream = self.resources.workspace.lease_stream if runtime.spec.dispatch_mode == 'push' else None
+        launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec, stream=stream)
         # Disabled diagnostics never read this binding, matching the BF16 adapter.
         launch_graph(buffers, runtime.runtime, events, events, launch)
 
+    @staticmethod
+    def _bind_forward_output(buffers, spec, route, hidden, output):
+        """Keep the unpermute pair immediately before the indexed Dispatch tail."""
+        if spec.fuse_route_metadata:
+            buffers.extend(route.route_operands)
+        if output is None:
+            output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
+        buffers.extend((route.unpermute_mapping, output))
+        return output
+
     def _bind_indexed_dispatch(self, buffers, workspace, spec, route, capacity, device, indexed_push,
-                               indexed_dispatch, pack_scales, retain_backward):
+                               indexed_dispatch, scratch, retain_backward):
         """Append current indexed transfer descriptors and reserve the backward record outputs."""
         token_ids = received_probs = None
         if indexed_push:
-            buffers.extend((route.dispatch_records, _indexed_push_scratch(spec, device, pack_scales)))
+            buffers.extend((route.dispatch_records, scratch))
         elif indexed_dispatch:
             # MetaData aligns each remote peer's record range to four rows.
             index_staging = torch.empty((capacity + 3 * (spec.ep_size - 1), 2),
@@ -264,38 +471,29 @@ class MXFP8Execution:
             shared_output = shared['output']
             output = output + shared_output
             if retain_backward:
-                if spec.recompute.shared != "none":
-                    shared['activation_col'] = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
-                    shared['activation_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
-                if spec.recompute.shared == "full":
-                    shared['x_col'] = hidden
-                    shared['x_col_scale'] = hidden.new_empty(0, dtype=torch.uint8)
-                    shared['gate_up'] = hidden.new_empty(0)
-                saved += tuple(shared[name] for name in (
-                    'group', 'x_col', 'x_col_scale', 'activation_col', 'activation_col_scale', 'gate_up',
-                ))
+                saved += _shared_forward_state(hidden, shared, spec.recompute)
         return output, saved
 
-    def _bind_shared_forward(self, buffers, route, shared_weights, hidden, spec, plan, retain_backward):
-        """Bind current shared weight views and preserve any preallocated local preparation."""
-        shared = None
-        if shared_weights is not None:
-            shared = route.local_preparation
-            if shared is None:
-                shared = prepare_shared_forward_buffers(
-                    hidden, spec, plan.forward.host.shared_scratch_bytes, retain_backward=retain_backward)
-            w1, w2 = shared_weights
-            shared.update(group=plan.forward.shared_group, bmm=plan.forward.bmm,
-                          w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
-            buffers.extend(shared[name] for name in plan.forward.host.shared_buffer_names)
+    def _bind_shared_forward(self, hidden, route, plan, weights, retain_backward):
+        """Bind current weights after claiming any shared Push scratch for this call."""
+        shared = route.local_preparation
+        if shared is None:
+            reuse = retain_backward and self.resources.reuse_shared_buffers
+            shared = prepare_shared_forward_buffers(
+                hidden, plan.spec, plan.forward.host.shared_scratch_bytes, retain_backward=retain_backward,
+                bounded=reuse, workspace=self.resources.workspace if reuse else None)
+        w1, w2 = weights
+        shared.update(group=plan.forward.shared_group, bmm=plan.forward.bmm,
+                      w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
         return shared
 
-    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, indexed_dispatch):
+    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, origin):
         """Bind preweighted forward operands when selected."""
-        origin, probabilities = None, probs
+        probabilities = probs
         if spec.apply_probs_before_fc2:
-            origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-            if probs.numel() and not indexed_dispatch:
+            if origin is None:
+                origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
+            if probs.numel() and not route.indexed_dispatch:
                 probabilities = probs.float().contiguous()
                 torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),
                                                 route.unpermute_mapping.view(-1, 1), probabilities.reshape(-1))
@@ -305,8 +503,11 @@ class MXFP8Execution:
     def _launch_forward(self, buffers, plan, events, route, indexed_dispatch, unpermute_event):
         """Submit forward with the same indexed epilogue and Wave scratch options."""
         if indexed_dispatch or unpermute_event:
+            # The physical workspace can be larger after growth or a previous invocation.
+            bound = route.maximum_received_slots if route.route_operands else 0
             self._launch(buffers, plan.forward, events, wave_scratch=route.launch_scratch,
-                         indexed_dispatch=indexed_dispatch, unpermute_event=unpermute_event)
+                         indexed_dispatch=indexed_dispatch, unpermute_event=unpermute_event,
+                         route_mask=route.route_mask, route_receive_bound=bound)
         elif route.launch_scratch is None:
             self._launch(buffers, plan.forward, events)
         else:
@@ -317,7 +518,7 @@ class MXFP8Execution:
         if route.forward_preparation is None:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings)
-            prepared = _prepare_forward_buffers(resources, capacity, rows)
+            prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows)
             events = None
         else:
             plan, (prepared, events) = route.forward_preparation
@@ -327,20 +528,6 @@ class MXFP8Execution:
             if not unpermute_event:
                 raise RuntimeError("fuse_token_unpermute requires a forward Combine completion event")
         return plan, prepared, events, unpermute_event
-
-    def _bind_forward_source(self, workspace, route, spec, hidden, indexed_push, pull):
-        """Select the current source storage and derive packed row and scale views."""
-        source_buffer = workspace.source_buffer if pull else route.routed_tokens
-        quantize_source = spec.forward_dispatch_dtype == "mxfp8"
-        pack_scales = quantize_source and spec.ep_size > 1
-        source_scale = None
-        if quantize_source:
-            planned_elements = spec.local_num_tokens * spec.hidden_size
-            source_bytes = (hidden.new_empty(planned_elements + planned_elements // 32, dtype=torch.uint8)
-                            if indexed_push else source_buffer.view(torch.uint8).view(-1))
-            source_buffer = source_bytes[:planned_elements]
-            source_scale = source_bytes[planned_elements:planned_elements + planned_elements // 32]
-        return source_buffer, source_scale, quantize_source, pack_scales
 
     def _save_forward_activations(self, retain_backward, spec, hidden, prepared, expert_output, probabilities,
                                    route, metadata, kernel_metadata):
@@ -394,14 +581,12 @@ class MXFP8Execution:
         # Scalar planes must use this invocation's plan stride, including older/dynamic plans.
         spec = plan.spec
         dispatch_buffer = prepared.dispatch
-        source_buffer, source_scale, quantize_source, pack_scales = self._bind_forward_source(
-            workspace, route, spec, hidden, indexed_push, pull,
-        )
+        source_buffer, source_scale = _forward_source(workspace, spec, prepared, route)
         x_row, x_scale, x_col, x_col_scale = prepared.x
         a_row, a_scale, a_col, a_col_scale = prepared.activation
         up, down = prepared.up, prepared.down
         if not pull:
-            workspace.claim()
+            workspace.claim(stream=route.caller_stream)
         try:
             buffers = [
                 dispatch_buffer, kernel_metadata.dispatch_target_off, source_buffer,
@@ -413,21 +598,25 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, indexed_dispatch,
+                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
             )
-            shared = self._bind_shared_forward(buffers, route, shared_weights, hidden, spec, plan, retain_backward)
+            shared = None
+            if shared_weights is not None:
+                shared = self._bind_shared_forward(hidden, route, plan, shared_weights, retain_backward)
+                if plan.forward.host.row_plan.shared_x_event:
+                    shared.update(x_row=source_buffer, x_row_scale=source_scale)
+                buffers.extend(shared[name] for name in plan.forward.host.shared_buffer_names)
             if events is None:
                 events = workspace.prepare_event_counters(forward=True)
-            output = None
+            output = prepared.output
             if unpermute_event:
-                output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
-                buffers.extend((route.unpermute_mapping, output))
+                output = self._bind_forward_output(buffers, spec, route, hidden, output)
             token_ids, received_probs = self._bind_indexed_dispatch(
                 buffers, workspace, spec, route, capacity, device, indexed_push, indexed_dispatch,
-                pack_scales, retain_backward,
+                prepared.scratch, retain_backward,
             )
-            if quantize_source:
-                if pull and pack_scales:
+            if source_scale is not None:
+                if pull and spec.ep_size > 1:
                     buffers.extend((route.unpermute_mapping, workspace.packed_dispatch_scales(spec)))
                 buffers.extend((hidden.reshape(-1, spec.hidden_size).contiguous(), source_scale))
             self._launch_forward(buffers, plan, events, route, indexed_dispatch, unpermute_event)
@@ -451,7 +640,7 @@ class MXFP8Execution:
             )
         finally:
             if not pull:
-                workspace.release()
+                workspace.release(stream=workspace.lease_stream)
 
     def _restore_input(self, hidden, probs, mapping, group, capacity, x_col, x_scale, route, plan):
         """Replay the routed input and quantize it for the weight gradient."""
@@ -494,7 +683,8 @@ class MXFP8Execution:
         pull = spec.dispatch_mode == 'pull'
         indexed_push = indexed_dispatch and not pull
         quantize_dy = spec.backward_dispatch_dtype == "mxfp8"
-        pack_scales = quantize_dy and spec.ep_size > 1
+        quantize_x = spec.input_replay_dtype == "mxfp8"
+        pack_scales = (quantize_dy or quantize_x) and spec.ep_size > 1
         if indexed_push:
             dispatch_records = shared_saved.pop()
         elif indexed_dispatch:
@@ -505,10 +695,12 @@ class MXFP8Execution:
         original_hidden = x_col if spec.recompute.permute else None
         workspace.claim()
         try:
+            # Return forward-only scratch to the allocator before allocating backward temporaries.
+            workspace.shared_forward_scratch = None
             # Fused input replay feeds dW1 inside the main graph. Ordinary Push
             # releases the temporary receive storage in a separate launch.
-            if original_hidden is not None:
-                x_col, x_col_scale = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+            x_columns = None if original_hidden is not None else (x_col, x_col_scale)
+            if original_hidden is not None and not quantize_x:
                 if indexed_push:
                     input_replay_source = original_hidden.reshape(-1, spec.hidden_size).contiguous()
                 elif indexed_dispatch:
@@ -519,39 +711,27 @@ class MXFP8Execution:
                     input_replay_source = workspace.source_buffer[plan_tokens:2 * plan_tokens]
                     input_replay_source[:tokens].copy_(hidden_rows)
                 elif plan.input_recompute is not None:
-                    self._restore_input(original_hidden, probs, mapping, group_list, capacity, x_col, x_col_scale,
+                    x_columns = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+                    self._restore_input(original_hidden, probs, mapping, group_list, capacity, *x_columns,
                                         (dispatch_target, dispatch_source, dispatch_size), plan)
                 elif probs.numel():
                     multicore_ops.moe_token_permute_from_mapping_out(
                         original_hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs,
                         workspace.routed_buffer[:probs.numel()], probs.new_empty(probs.numel()))
+            shared_rows = None
             if shared_weights is not None and spec.recompute.shared == "full":
-                sx, scale, gate_up = _replay_shared_up(shared_saved[1], shared_forward_weight1,
-                                                      spec.shared_intermediate_size)
+                sx, scale, gate_up, shared_rows = _replay_shared_up(
+                    shared_saved[1], shared_forward_weight1, spec.shared_intermediate_size, quantize_x)
                 shared_saved[1], shared_saved[2], shared_saved[5] = sx, scale, gate_up
-            if spec.recompute.activation:
-                a_col, a_col_scale = _column_buffers(
-                    capacity, spec.intermediate_size, spec.local_experts, device)
-                if spec.apply_probs_before_fc2:
-                    origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-            dy_col, dy_col_scale = _column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
-            dy_row, dy_scale = ((None, None) if quantize_dy and indexed_push
-                                else _row_buffers(capacity, spec.hidden_size, device))
-            du_row, du_scale, du_col, du_col_scale = _quantized_buffers(
-                capacity, 2 * spec.intermediate_size, spec.local_experts, device)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
-            source_rows = spec.local_num_tokens if indexed_dispatch else metadata.source_rows
-            if pull:
-                source = workspace.source_buffer[:source_rows]
-            elif indexed_push:
-                source = dy
-            else:
-                source = torch.empty((metadata.source_rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
+            prepared = _prepare_backward_buffers(
+                workspace, spec, capacity, dy, x_columns, (a_col, a_col_scale, origin))
+            x_col, x_col_scale = prepared.x_columns
+            a_col, a_col_scale, origin = prepared.activation
+            dy_row, dy_scale, dy_col, dy_col_scale = prepared.dy
+            du_row, du_scale, du_col, du_col_scale = prepared.du
             dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
                         if pull else workspace.expert_buffer)
-            grad_probs = torch.empty_like(probs)
-            da = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
-            dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
             direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
             # TN tasks overwrite every output tile, including empty experts.
@@ -563,31 +743,12 @@ class MXFP8Execution:
             else:
                 dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
                 dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
-            if quantize_dy:
-                elements = spec.local_num_tokens * spec.hidden_size
-                if pull:
-                    source_bytes = source.view(torch.uint8).view(-1)
-                else:
-                    source_bytes = torch.empty(elements + elements // 32, dtype=torch.uint8, device=device)
-                    received = workspace.expert_buffer.view(torch.uint8).view(-1)
-                    count = capacity * spec.hidden_size
-                    dy_row = received[:count].view(torch.float8_e4m3fn).view(capacity, spec.hidden_size)
-                    dy_scale = received[count:count + count // 32].view(capacity, spec.hidden_size // 64, 2)
-                source = source_bytes[:elements]
-                source_scale = source_bytes[elements:elements + elements // 32]
-            elif indexed_dispatch:
-                if pull:
-                    source[:dy.shape[0]].copy_(dy)
-            elif spec.apply_probs_before_fc2:
-                if metadata.source_rows:
-                    multicore_ops.moe_token_permute_from_mapping_out(
-                        dy, mapping, probs, source, workspace.probabilities(spec).slice(metadata.source_rows))
-            else:
-                multicore_ops.mega_moe_unpermute_grad_out(expert_output, dy, mapping, probs, source, grad_probs)
+            source, source_scale, grad_probs = _stage_backward_source(
+                workspace, metadata, dy, prepared.source_bytes, expert_output, mapping, probs)
             buffers = [
-                dispatch, dispatch_target, workspace.source_buffer if pull and not indexed_dispatch else source,
+                dispatch, dispatch_target, source,
                 dispatch_source, dispatch_size,
-                a_col, dw2, weight2.row_data, da, up, du_row, weight1.row_data, dx,
+                a_col, dw2, weight2.row_data, prepared.da, up, du_row, weight1.row_data, prepared.dx,
                 workspace.routed_buffer, combine_target, combine_source,
                 combine_size, x_col, dw1, group_list, dy_row, dy_scale, dy_col, dy_col_scale,
                 a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
@@ -595,17 +756,23 @@ class MXFP8Execution:
             ]
             if spec.apply_probs_before_fc2:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
-            if indexed_push and plan.backward.wave is not None:
-                buffers.extend((workspace.input_replay_buffer, input_replay_source))
+            replay_buffers = ()
+            packed_dy = None
+            if quantize_x:
+                replay_buffers, packed_dy = _mx_replay_buffers(
+                    workspace, spec, original_hidden, shared_rows, mapping, dispatch, capacity)
+                input_replay_source = replay_buffers[1]
+            elif indexed_push:
+                replay_buffers = (workspace.input_replay_buffer, input_replay_source)
+            if replay_buffers and plan.backward.wave is not None:
+                buffers.extend(replay_buffers)
             shared = None
             if shared_weights is not None:
                 shared = _shared_backward_buffers(
                     dy, spec.shared_intermediate_size, partial_dtype, shared_saved, *shared_weights,
-                    destinations=direct[2:],
+                    destinations=direct[2:], replay_activation=spec.recompute.shared != "none",
+                    temporaries=prepared.shared,
                 )
-                if spec.recompute.shared != "none":
-                    shared['activation_col'], shared['activation_col_scale'] = _column_buffers(
-                        dy.shape[0], spec.shared_intermediate_size, 1, device)
                 shared['bmm'] = plan.backward.bmm
                 if plan.backward.host.shared_scratch_bytes:
                     shared['bmm_scratch'] = torch.empty(plan.backward.host.shared_scratch_bytes,
@@ -621,16 +788,22 @@ class MXFP8Execution:
                             if weight_grad_destinations else absent)
                     buffers.extend((mask, *targets))
             events = workspace.prepare_event_counters(forward=False)
+            if replay_buffers and plan.backward.wave is None:
+                buffers.extend(replay_buffers)
             if indexed_push:
-                if plan.backward.wave is None:
-                    buffers.extend((workspace.input_replay_buffer, input_replay_source))
-                buffers.extend((dispatch_records, _indexed_push_scratch(spec, device, pack_scales)))
+                push_scratch = prepared.scratch
+                if push_scratch is None:
+                    shape = _indexed_push_scratch_shape(spec, pack_scales)
+                    push_scratch = torch.empty(shape, dtype=torch.uint8, device=device)
+                buffers.extend((dispatch_records, push_scratch))
             elif indexed_dispatch:
                 buffers.extend((input_replay_source if original_hidden is not None else source[:0],
                                 token_ids, received_probs))
             if quantize_dy:
                 if pull and pack_scales:
-                    buffers.extend((mapping, workspace.packed_dispatch_scales(spec)))
+                    if packed_dy is None:
+                        packed_dy = workspace.packed_dispatch_scales(spec)
+                    buffers.extend((mapping, packed_dy))
                 buffers.extend((dy, source_scale))
             self._launch(buffers, plan.backward, events, direction="backward",
                          indexed_dispatch=indexed_dispatch)
@@ -650,4 +823,4 @@ class MXFP8Execution:
             return (grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype),
                     dw1, dw2, shared_grads)
         finally:
-            workspace.release()
+            workspace.release(stream=workspace.lease_stream if not pull else None)

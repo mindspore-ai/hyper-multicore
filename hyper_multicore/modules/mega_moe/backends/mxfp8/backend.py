@@ -38,11 +38,12 @@ from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_byte
                          validate_token_wave_device)
 from .input_pipeline import fuse_input_replay
 from .launch import require_mxfp8_backend
+from .fused_route import allocate_route, reject_input
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
 from .vector_schedule import finalize_backward_vector_schedule
-from .weights import MXFP8ExpertWeightBinding, MXFP8SharedForwardWeights
+from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
 
 if TYPE_CHECKING:
@@ -118,6 +119,7 @@ class _MXFP8Plan:
 
 class Resources(_MegaMoeExecutionResources):
     """Own MX execution plans for the bound workspace."""
+
     def __init__(
         self,
         specification: dict[str, Any],
@@ -132,6 +134,10 @@ class Resources(_MegaMoeExecutionResources):
             specification, tensor, expert_weight_layout=expert_weight_layout, shared=shared,
             active_specifications=active_specifications,
         )
+        # Only serial layers with full shared replay can discard all shared forward intermediates.
+        self.reuse_shared_buffers = (shared and self.spec.recompute.shared == "full"
+                                     and self.spec.dispatch_mode == "push"
+                                     and self.spec.route_mode == "bounded_device")
         self._plans = OrderedDict()
         self._shared_templates = OrderedDict()
         # Only immutable launch bounds are cached; route contents and pointers
@@ -160,9 +166,20 @@ class Resources(_MegaMoeExecutionResources):
     ) -> tuple[_MXFP8Plan, tuple[_ForwardBuffers, torch.Tensor]]:
         """Prepare one bounded invocation while count metadata remains on Device."""
         plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens, shared_tilings=shared_tilings)
-        buffers = _prepare_forward_buffers(self, capacity, rows)
+        buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows)
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
+
+    def reject_fused_route(self, hidden: torch.Tensor, error: Exception) -> None:
+        """Notify peers of an input error before route allocation."""
+        reject_input(self, hidden, error)
+
+    def prepare_fused_route(
+        self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, counts: torch.Tensor | None,
+        mask: int, prepare_local: Callable[[], Any] | None,
+    ) -> PreparedTopKRoute:
+        """Bind this invocation's input and output planes without a separate metadata kernel."""
+        return allocate_route(self, hidden, ids, probs, counts, mask, prepare_local)
 
     def bounded_wave_scratch_bytes(self, tokens: int) -> int:
         """Size Wave scratch for initialization by the device metadata kernel."""
@@ -171,6 +188,9 @@ class Resources(_MegaMoeExecutionResources):
 
     def prepare_bounded_shared(self, hidden: torch.Tensor, shared_tilings: SharedMatmulTilings) -> Any:
         """Allocate shared operands on the caller stream without reading route counts."""
+        if self.reuse_shared_buffers and shared_tilings.backward is not None:
+            # The Push workspace lease starts after route preparation.
+            return None
         scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
         return prepare_shared_forward_buffers(
             hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
@@ -180,7 +200,8 @@ class Resources(_MegaMoeExecutionResources):
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
             matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
             topology = tuple(tiling.native_cubes for tiling in matmuls.values())
-            retain_columns = self.spec.shared_single_axis and shared_tilings.backward is not None
+            retain_columns = ((spec.shared_single_axis or spec.forward_dispatch_dtype == "mxfp8")
+                              and shared_tilings.backward is not None)
             template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
             template = self._shared_templates.get(template_key)
             if template is not None:
@@ -218,16 +239,19 @@ class Resources(_MegaMoeExecutionResources):
         coverage = self.spec.local_num_tokens if tokens is None else tokens
         if coverage > self._token_capacity:
             raise ValueError("MX plan exceeds committed source capacity")
-        active_spec = replace(self.spec, local_num_tokens=coverage)
-        if active_spec.dispatch_mode == 'pull':
-            limit = min(active_spec.ep_size * active_spec.routed_slots, (1 << 32) - 1)
+        if self.spec.dispatch_mode == 'pull':
+            limit = min(self.spec.ep_size * coverage * self.spec.top_k, (1 << 32) - 1)
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
         shared_key = None if shared_tilings is None else shared_tilings.plan_key()
         key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
-        spec = replace(active_spec, receive_capacity=capacity) if plan is None else plan.spec
+        need_backward = shared_tilings is None or shared_tilings.backward is not None
+        if plan is not None and (not need_backward or plan.backward is not None):
+            self._plans.move_to_end(key)
+            return plan
+        spec = replace(self.spec, local_num_tokens=coverage, receive_capacity=capacity) if plan is None else plan.spec
         fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)
@@ -235,7 +259,7 @@ class Resources(_MegaMoeExecutionResources):
         if plan is None:
             forward_runtime = self._build_phase_runtime(spec, device, shared_tilings, True, fuse_expert_replay)
             plan = _MXFP8Plan(spec, forward_runtime)
-        if plan.backward is None and (shared_tilings is None or shared_tilings.backward is not None):
+        if plan.backward is None and need_backward:
             backward = self._build_phase_runtime(spec, device, shared_tilings, False, fuse_expert_replay)
             plan = replace(plan, backward=backward)
         plan = self._with_standalone_replay(plan, spec, device, fuse_expert_replay, fuse_wave_replay)
@@ -246,55 +270,50 @@ class Resources(_MegaMoeExecutionResources):
         return plan
 
 
-def validate_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
-                     hidden: torch.Tensor) -> None:
-    """Check logical shapes and physical forward inputs."""
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
-    for root, shape in zip(weights, shapes):
-        binding = MXFP8ExpertWeightBinding(root, shape)
-        physical = binding.resolve("forward")
-        if any(t.device != hidden.device for t in (root, physical.col_data, physical.col_scale)):
-            raise ValueError("MX physical weights and hidden states must share a device")
+def _forward_weights(first: MXFP8ExpertWeightBinding, second: MXFP8ExpertWeightBinding,
+                     hidden: torch.Tensor) -> MXFP8ForwardWeights:
+    if first.root.device != hidden.device or second.root.device != hidden.device:
+        raise ValueError("MX physical weights and hidden states must share a device")
+    return MXFP8ForwardWeights((first, second), (first.resolve("forward"), second.resolve("forward")))
+
+
+def prepare_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
+                    hidden: torch.Tensor) -> MXFP8ForwardWeights:
+    """Resolve both routed forward axes once, before collective error agreement."""
+    e, h, width = module.local_experts, module.hidden_size, module.intermediate_size
+    first = MXFP8ExpertWeightBinding(weights[0], (e, h, 2 * width))
+    second = MXFP8ExpertWeightBinding(weights[1], (e, width, h))
+    return _forward_weights(first, second, hidden)
 
 
 def prepare_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
-                           hidden: torch.Tensor) -> MXFP8SharedForwardWeights:
+                           hidden: torch.Tensor) -> MXFP8ForwardWeights:
     """Check and borrow the current Dense forward views before route agreement."""
     h, width = module.hidden_size, module.shared_intermediate_size
     weight1, weight2 = weights
 
-    def bind(root, shape):
-        if not isinstance(root, torch.Tensor) or tuple(root.shape) != shape:
-            raise ValueError(
-                f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}"
-            )
-        if root.device != hidden.device:
-            raise ValueError("MX shared expert weights and hidden states must share a device")
-        binding = MXFP8ExpertWeightBinding(root, (1, *shape), forward_axis="row")
-        return binding, binding.resolve("forward")
-
-    first, first_physical = bind(weight1, (2 * width, h))
-    second, second_physical = bind(weight2, (h, width))
-    return MXFP8SharedForwardWeights((first, second), (first_physical, second_physical))
+    if (not isinstance(weight1, torch.Tensor) or tuple(weight1.shape) != (2 * width, h)
+            or not isinstance(weight2, torch.Tensor) or tuple(weight2.shape) != (h, width)):
+        raise ValueError(f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}")
+    first = MXFP8ExpertWeightBinding(weight1, (1, 2 * width, h), forward_axis="row")
+    second = MXFP8ExpertWeightBinding(weight2, (1, h, width), forward_axis="row")
+    return _forward_weights(first, second, hidden)
 
 
 def forward(
     module: MegaMoeExperts, hidden_states: torch.Tensor, hidden_flat: torch.Tensor,
-    topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor],
+    topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: MXFP8ForwardWeights,
     resources: Resources, route: PreparedTopKRoute, *,
-    shared_weights: MXFP8SharedForwardWeights | None = None,
+    shared_weights: MXFP8ForwardWeights | None = None,
     shared_tilings: SharedMatmulTilings | None = None,
     weight_grad_buffers: Callable | None = None,
     routed_up_offload: Callable | None = None,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
-    shapes = ((module.local_experts, module.hidden_size, 2 * module.intermediate_size),
-              (module.local_experts, module.intermediate_size, module.hidden_size))
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
                                shared_tilings=shared_tilings)
-    args = (hidden_states, *weights, route, topk_weights, shapes, execution)
+    args = (hidden_states, route, topk_weights, weights, execution)
     extras = {}
     if weight_grad_buffers is not None:
         extras["direct_weight_grad"] = resources.spec.partial_weight_grad_dtype == "float32"

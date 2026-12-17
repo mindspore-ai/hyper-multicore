@@ -384,6 +384,36 @@ def _tasks_by_stage(program):
     return stages
 
 
+@pytest.mark.parametrize('single_axis,full,training', [
+    (True, False, True), (False, True, True), (False, False, False), (False, False, True),
+])
+@pytest.mark.usefixtures("dense_tiler")
+def test_shared_input_reuse_preserves_fifo_join_and_saved_columns(single_axis, full, training):
+    """Check the shared FC1 readiness join and columns retained for backward."""
+    spec = MegaMoeSpec(
+        512, 512, 256, 8, 2, None, 2048, 2, None, 0, 32,
+        precision='mxfp8', architecture=3510, transport_engine='udma', dispatch_mode='pull',
+        shared_single_axis=single_axis, shared_intermediate_size=256, ready_depth=8,
+        apply_probs_before_fc2=True, fuse_token_permute=True, forward_dispatch_dtype='mxfp8',
+        recompute=MegaMoeRecomputeOptions(permute=True, shared="full" if full else "none"),
+    )
+    tilings = shared_expert.prepare_shared_tilings(spec, 512, 'cpu', with_backward=training)
+    runtime = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    stages = _tasks_by_stage(runtime)
+    buffers = execution.prepare_shared_forward_buffers(
+        torch.empty((512, 512), dtype=torch.bfloat16), spec, 0, retain_backward=training)
+    assert ('x_col' in buffers) == (training and not full)
+    if training and not single_axis and not full:
+        assert 'x_row' in buffers and 'shared_quant_x' in stages
+        assert not runtime.row_plan.shared_x_event
+        return
+    assert 'x_row' not in buffers and 'shared_quant_x' not in stages
+    dependency = stages['shared_up'][0].dependent_event
+    assert dependency & EVENT_PAIR_FLAG
+    pair = runtime.config.all_events[dependency & ~EVENT_PAIR_FLAG]
+    assert {pair.first_event, pair.second_event} == {
+        runtime.row_plan.shared_x_event, stages['shared_ready'][0].trigger_event}
+
 
 def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tiler):
     """Check shared single axis wave preserves quant axes and complete dx."""
@@ -407,13 +437,12 @@ def test_shared_single_axis_wave_preserves_quant_axes_and_complete_dx(dense_tile
     assert len(stages['shared_quant_x_col']) == spec.num_cube_cores
     assert all(t.extra_value_1 == MxQuantAxes.COLUMN and t.task_split_value == 1
                for t in stages['shared_quant_x_col'])
-    for index, count in enumerate((512, 512, 1)):
-        quant = stages[f'shared_quant_x_tile_{index}'][0]
+    assert forward.row_plan.shared_tile_rows == split
+    assert not any(name.startswith('shared_quant_x_tile_') for name in stages)
+    for index in range(3):
         up = stages[f'shared_up_tile_{index}'][0]
-        assert quant.extra_value_1 == MxQuantAxes.ROW
-        assert quant.inputs[0].base_ptr_offset == index * split * hidden
-        assert quant.task_split_value == count + 1
-        assert up.dependent_event == quant.trigger_event
+        assert up.dependent_event == forward.row_plan.shared_x_event + index
+        assert forward.config.all_event_num_triggers[up.dependent_event] == 2 * spec.num_cube_cores - 1
         assert up.inputs[0].base_ptr_offset == index * split * hidden
     backward = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
     stages = _tasks_by_stage(backward)
@@ -748,7 +777,7 @@ def test_shared_weight_gradients_participate_in_existing_route_agreement():
     """A rank with only a shared gradient must still participate in backward."""
     weights = (torch.ones(1), torch.ones(1))
     shared = (torch.ones(1, requires_grad=True), torch.ones(1))
-    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact")
+    spec = SimpleNamespace(dispatch_mode='push', auto_tokens=True, route_mode="exact", fuse_route_metadata=False)
     resources = SimpleNamespace(spec=spec, workspace=Mock(), placement=None)
     with patch.object(invocation, 'prepare_topk_route', return_value=object()) as route:
         with invocation.prepare_expert_invocation(
@@ -782,13 +811,14 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     plan = SimpleNamespace(spec=spec, forward=forward, backward=backward)
     buffers_owner = Mock(source_buffer=torch.zeros((rows, 64), dtype=torch.bfloat16),
                      routed_buffer=torch.zeros((rows, 64), dtype=torch.bfloat16))
-    resources = SimpleNamespace(spec=spec, workspace=buffers_owner, plan_for_capacity=Mock(return_value=plan))
+    resources = SimpleNamespace(spec=spec, workspace=buffers_owner, reuse_shared_buffers=False,
+                                plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(1, dtype=torch.long)
     counts = torch.tensor([rows])
     metadata = RouteMetadata(offsets, offsets, offsets, offsets, offsets, offsets, counts,
                              expert_capacity=max(1, rows), plan_tokens=128)
     route = PreparedTopKRoute(buffers_owner.source_buffer, torch.arange(rows, dtype=torch.int32),
-                              counts, counts.view(1, 1), metadata)
+                              counts, metadata)
     h = torch.full((rows, 64), 1, dtype=torch.bfloat16, requires_grad=True)
     probs = torch.ones(rows, 1, requires_grad=True)
     shapes = ((1, 64, 128), (1, 64, 64))
@@ -832,16 +862,17 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad',
                         lambda output, mapping, rows, top_k: output.clone())
 
-    layer = SimpleNamespace(hidden_size=64, shared_intermediate_size=128)
+    layer = SimpleNamespace(hidden_size=64, shared_intermediate_size=128, local_experts=1, intermediate_size=64)
+    routed_weights = backend.prepare_weights(layer, routed, h)
     prepared_weights = backend.prepare_shared_weights(layer, shared, h)
     resolve = backend.MXFP8ExpertWeightBinding.resolve
 
     def resolve_current(binding, phase):
-        assert phase != 'forward' or binding.forward_axis != 'row'
+        assert phase != 'forward'
         return resolve(binding, phase)
 
     monkeypatch.setattr(backend.MXFP8ExpertWeightBinding, 'resolve', resolve_current)
-    y = execute_mxfp8_experts(h, *routed, route, probs, shapes, runner, shared_weights=prepared_weights)
+    y = execute_mxfp8_experts(h, route, probs, routed_weights, runner, shared_weights=prepared_weights)
     torch.testing.assert_close(y, torch.full_like(h, 7))
     for root, col_data in zip(shared, fresh_col_data):
         root.row_data = root.row_scale = None

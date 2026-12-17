@@ -76,6 +76,7 @@ def _workspace_allocation_specs(
     precision: str = 'bf16',
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
+    fuse_route_metadata: bool = False,
     top_k: int = 1,
     packed_pull_scales: bool = False,
     compute_split: int | None = None,
@@ -95,11 +96,17 @@ def _workspace_allocation_specs(
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
+    # Persistent generation lines and padded [status, tokens, mask, counts...] rows.
+    # Only the graph counter prefix is reset between invocations.
+    route_bytes = 0
+    if fuse_route_metadata:
+        lines_per_peer = (num_experts + 3 + 15) // 16 + int(ep_size > 1)
+        route_bytes = ep_size * lines_per_peer * 64
     allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
         (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
         ("routed_buffer", allocation_spec((routed_slots, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
-        ("forward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
+        ("forward_event_counters", allocation_spec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
     if fuse_token_permute:
@@ -143,6 +150,7 @@ def _spec_workspace_bytes(
         precision=specification.get("precision", "bf16"),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
+        fuse_route_metadata=specification.get("fuse_route_metadata", False),
         top_k=specification["top_k"],
         packed_pull_scales=(specification.get("dispatch_mode") == "pull"
                             and specification.get("forward_dispatch_dtype") == "mxfp8"),
@@ -168,6 +176,7 @@ def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_
         precision=spec.precision,
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
+        fuse_route_metadata=spec.fuse_route_metadata,
         top_k=spec.top_k,
         packed_pull_scales=spec.dispatch_mode == "pull" and spec.forward_dispatch_dtype == "mxfp8",
         compute_split=spec.compute_split,
@@ -221,6 +230,9 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    mx_receive_views: tuple[torch.Tensor, torch.Tensor] | None = field(default=None, init=False, repr=False)
+    shared_forward_scratch: tuple[tuple[int, int, Any], dict[str, torch.Tensor]] | None = field(
+        default=None, init=False, repr=False)
     input_replay_buffer: Any | None = None
     routed_buffer: Any | None = None
     dispatch_indices: Any | None = None
@@ -271,6 +283,7 @@ class MegaMoeWorkspace:
             shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
             dtype=dtype,
             fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            fuse_route_metadata=spec.fuse_route_metadata,
             top_k=getattr(spec, "top_k", 1),
             compute_split=getattr(spec, "compute_split", None),
             packed_pull_scales=(spec.dispatch_mode == "pull"
@@ -278,6 +291,16 @@ class MegaMoeWorkspace:
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
         )
         return allocations
+
+    def replay_scales(self, spec: MegaMoeSpec) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack both scales behind token-major dY and MX X within the same symmetric allocation."""
+        # One BF16 plane for dY, then X rows and natural scales. The second BF16
+        # plane leaves 31 scales per token free, and larger Top-K has routed_slots rows.
+        elements = spec.local_num_tokens * spec.hidden_size
+        offset = 3 * elements + elements // 32
+        size = spec.routed_slots * (spec.hidden_size // 32) if spec.ep_size > 1 else 0
+        packed = self.source_buffer.view(torch.uint8).view(-1)
+        return packed.narrow(0, offset, size), packed.narrow(0, offset + size, size)
 
     def probabilities(self, spec: MegaMoeSpec) -> ProbabilityWorkspace:
         """Rebind aliases when heap storage or a retained plan's stride changes."""
@@ -343,10 +366,12 @@ class MegaMoeWorkspace:
         """Bind validated replacement Tensors without allocating or running collectives."""
         targets = self._allocation_specs(spec, dtype, receive_capacity)
         self.probability_views = None
+        self.mx_receive_views = None
         self.source_buffer = None
         self.expert_buffer = None
         for tensor, (field_name, _) in zip(tensors, targets):
             setattr(self, field_name, tensor)
+        self.shared_forward_scratch = None
         self.completion_stream = None
         self.dispatch_mode = spec.dispatch_mode
         self.dtype = dtype
@@ -362,8 +387,8 @@ class MegaMoeWorkspace:
             event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
             if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
         )
-        self.forward_ready_initialized = False
-        self.backward_ready_initialized = False
+        self.forward_ready_initialized = spec.ep_size == 1
+        self.backward_ready_initialized = spec.ep_size == 1
 
     def validate_restarted_allocations(
         self,
@@ -433,6 +458,9 @@ class MegaMoeWorkspace:
             return
 
         self._allocate_buffers(spec, dtype, device, requested_capacity)
+        # A local count row is overwritten each call. EP1 has no signal lines to initialize.
+        self.forward_ready_initialized = spec.ep_size == 1
+        self.backward_ready_initialized = spec.ep_size == 1
 
     @torch.inference_mode(False)
     def _allocate_buffers(self, spec, dtype, device, requested_capacity):
@@ -526,16 +554,17 @@ class MegaMoeWorkspace:
         with self._access(), self.lock:
             self._wait_for_completion(stream)
 
-    def claim(self) -> None:
+    def claim(self, *, stream: Any = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
         with self._access(), self.lock:
             if self.closing:
                 raise RuntimeError("cannot claim a closing MegaMoe workspace.")
             if self.in_use:
                 raise RuntimeError("MegaMoe execution resources do not support concurrent calls.")
-            self.lease_stream = (torch.npu.current_stream(self.device)
-                                 if getattr(self.device, "type", None) == "npu" else None)
-            self._wait_for_completion(self.lease_stream)
+            if stream is None and getattr(self.device, "type", None) == "npu":
+                stream = torch.npu.current_stream(self.device)
+            self._wait_for_completion(stream)
+            self.lease_stream = stream
             self.in_use = True
 
     def release(self, *, stream: Any = None) -> None:
@@ -554,6 +583,7 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
+        self.mx_receive_views = None
         fields = ("source_buffer", "expert_buffer", "input_replay_buffer", "routed_buffer", "forward_event_counters",
                   "backward_event_counters", "probability_workspace", "dispatch_indices")
         if self.closing:
@@ -572,6 +602,7 @@ class MegaMoeWorkspace:
 
     def _free_local_tensors(self) -> None:
         """Release local-only workspaces after all queued kernels complete."""
+        self.shared_forward_scratch = None
         for field_name in ("gmm_workspace", "swiglu_grad_workspace"):
             tensor = getattr(self, field_name)
             if tensor is None:

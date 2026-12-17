@@ -20,6 +20,8 @@ struct ExactRouteValidation {
 // source and destination is checked by its existing metadata owner block;
 // dependent expert work waits for the complete metadata kernel.
 struct BoundedRouteValidation {
+    // Routed participation, shared gradients, indexed source format and framework callbacks.
+    static constexpr int32_t kRouteMask = 0x1f | (3 << 12) | (3 << 14) | (3 << 17);
     int64_t capacity;
     int32_t tokens;
     int32_t topk;
@@ -27,15 +29,11 @@ struct BoundedRouteValidation {
     int32_t source_tokens = 0;
 
     __aicore__ inline void Source(LocalTensor<int32_t> counts, int64_t base) {
-        // Bits 0–4 describe routed participation and 12–13 shared weight gradients.
-  // Bits 14 and 15 describe indexed source rows and MXFP8 source data.
-        // Bits 17–18 carry the optional gradient-buffer and activation-offload contracts.
-        constexpr int32_t routeMask = 0x1f | (3 << 12) | (3 << 14) | (3 << 17);
         const int32_t mask = counts.GetValue(2);
         source_tokens = counts.GetValue(base + 1);
         const bool valid_tokens = source_token_bound == 0 ? source_tokens == tokens :
             static_cast<uint32_t>(source_tokens) <= static_cast<uint32_t>(source_token_bound);
-        if ((mask & ~routeMask) != 0 || counts.GetValue(base) != 0 ||
+        if ((mask & ~kRouteMask) != 0 || counts.GetValue(base) != 0 ||
             !valid_tokens || counts.GetValue(base + 2) != mask) AscendC::Trap();
     }
     __aicore__ inline void Count(int32_t n) const {
