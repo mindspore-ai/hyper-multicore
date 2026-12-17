@@ -258,6 +258,8 @@ GradOutputs AllocateGradOutputs(const at::Tensor &d_o_normed, int64_t num_heads,
       at::empty({proj_dim}, fp32_opts), at::empty({head_dim}, fp32_opts));
 }
 
+using Projection = c10::optional<std::vector<at::Tensor>>;
+
 at::Tensor &MegaKdaNpu(
     const at::Tensor &q_in, const at::Tensor &k_in, const at::Tensor &v_in,
     const at::Tensor &g_in, const at::Tensor &beta_in, const at::Tensor &g_out,
@@ -269,7 +271,8 @@ at::Tensor &MegaKdaNpu(
     const at::Tensor &local_events,
     at::Tensor &out, int64_t num_heads, int64_t head_dim, int64_t chunk_size, int64_t cp_size,
     int64_t cp_rank, int64_t head_groups, int64_t num_segs, bool has_lower_bound, double lower_bound,
-    double norm_eps, double scale, int64_t cp_mode, bool save_for_bwd, bool has_varlen, bool prefix_replay) {
+    double norm_eps, double scale, int64_t cp_mode, bool save_for_bwd, bool has_varlen, bool prefix_replay,
+    const Projection &projection) {
   CheckScalars("mega_kda", has_lower_bound, lower_bound, norm_eps, scale);
   CheckMinNumel(diagnostic_buffer, 16, "mega_kda", "diagnostic_buffer");
   CheckNpuArch22(q_in.device(), "mega_kda");
@@ -280,11 +283,40 @@ at::Tensor &MegaKdaNpu(
                     diagnostic_buffer, bwd_cache, varlen_meta, out,
                     num_heads, head_dim, cp_size, save_for_bwd);
   CheckTensorAccess(local_events, q_in.device(), at::kInt, "hyper_mega_kda", "local_events");
+  std::array<c10::optional<at::Tensor>, 6> dense{};
+  if (projection.has_value()) {
+    const auto &inputs = *projection;
+    TORCH_CHECK(inputs.size() == 5 && cp_mode >= 0 && cp_mode <= 2 && (cp_size == 1 || cp_mode == 2),
+                "mega_kda: expected hidden and four gate weights for CP1 or PrefixSum");
+    const int64_t s = ExtractFwdSeqLocal(q_in);
+    const int64_t width = num_heads * head_dim;
+    TORCH_CHECK(s % 64 == 0 && head_dim == 128 && (num_heads == 32 || num_heads == 96), "unsupported projection shape");
+    const int64_t rows[] = {s, 128, width, num_heads, width};
+    const auto buffers = {&g_in, &beta_in, &g_out};
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const auto &x = inputs[i];
+      CheckTensorAccess(x, q_in.device(), at::kBFloat16, "mega_kda", "projection");
+      CheckRows(x, rows[i], i == 2 ? 128 : 4096, "mega_kda projection", false);
+      CheckNoOverlapList(x, {&out, &comm_send_buf, &comm_recv_buf, &all_event_counters, &bwd_cache});
+      for (const auto *buf : buffers) at::assert_no_overlap(x, *buf);
+      dense[i] = x;
+    }
+    for (const auto *buf : buffers) {
+      for (const auto *other : buffers) {
+        if (buf != other) at::assert_no_overlap(*buf, *other);
+      }
+      CheckNoOverlapList(*buf, {&q_in, &k_in, &v_in, &w_conv_q, &w_conv_k, &w_conv_v, &a_log, &dt_bias, &o_norm_weight,
+                                &runtime_config, &varlen_meta, &local_events, &out, &bwd_cache,
+                                &comm_send_buf, &comm_recv_buf, &all_event_counters, &diagnostic_buffer});
+    }
+    dense[5] = at::empty({s, 128}, q_in.options());
+  }
   HYPER_EXEC_NPU_CMD_EXT(
       aclnnHyperMegaKda, q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
       comm_send_buf, comm_recv_buf, runtime_config, all_event_counters,
       diagnostic_buffer, bwd_cache, varlen_meta, local_events,
+      dense[0], dense[1], dense[2], dense[3], dense[4], dense[5],
       num_heads, head_dim, chunk_size, cp_size, cp_rank,
       head_groups, num_segs, has_lower_bound, lower_bound, norm_eps, scale,
       cp_mode, save_for_bwd, has_varlen, prefix_replay, out);
@@ -303,7 +335,7 @@ at::Tensor &MegaKdaMeta(
     at::Tensor &out, int64_t num_heads, int64_t head_dim, int64_t /*chunk_size*/,
     int64_t /*cp_size*/, int64_t /*cp_rank*/, int64_t /*head_groups*/, int64_t /*num_segs*/,
     bool has_lower_bound, double lower_bound, double norm_eps, double scale,
-    int64_t /*cp_mode*/, bool /*save_for_bwd*/, bool /*has_varlen*/, bool /*prefix_replay*/) {
+    int64_t /*cp_mode*/, bool /*save_for_bwd*/, bool /*has_varlen*/, bool /*prefix_replay*/, const Projection & /*projection*/) {
   CheckScalars("mega_kda", has_lower_bound, lower_bound, norm_eps, scale);
   CheckMinNumel(diagnostic_buffer, 16, "mega_kda", "diagnostic_buffer");
   const int64_t width = ProjectionWidth("mega_kda", num_heads, head_dim);

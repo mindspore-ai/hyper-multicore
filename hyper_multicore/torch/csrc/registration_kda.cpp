@@ -20,7 +20,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def(
       "mega_kda("
       "  Tensor q_in, Tensor k_in, Tensor v_in,"
-      "  Tensor g_in, Tensor beta_in, Tensor g_out,"
+      "  Tensor(j!) g_in, Tensor(k!) beta_in, Tensor(l!) g_out,"
       "  Tensor w_conv_q, Tensor w_conv_k, Tensor w_conv_v,"
       "  Tensor a_log, Tensor dt_bias, Tensor o_norm_weight,"
       "  Tensor(b!) comm_send_buf, Tensor(c!) comm_recv_buf,"
@@ -30,7 +30,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
       "  Tensor(a!) out,"
       "  int num_heads, int head_dim, int chunk_size, int cp_size, int cp_rank,"
       "  int head_groups, int num_segs, bool has_lower_bound,"
-      "  float lower_bound, float norm_eps, float scale, int cp_mode, bool save_for_bwd, bool has_varlen, bool prefix_replay"
+      "  float lower_bound, float norm_eps, float scale, int cp_mode, bool save_for_bwd, bool has_varlen, bool prefix_replay,"
+      "  Tensor[]? projection=None"
       ") -> Tensor(a!)");
 
   m.def(

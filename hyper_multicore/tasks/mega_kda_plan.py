@@ -15,10 +15,13 @@ from hyper_multicore.tasks.aimix import AIMixTaskSpec, build_aimix_schedule
 
 def _phases(direction, cubes, cp, rank, replay):
     vector = TaskAiCoreType.TASK_AICORE_VECTOR
-    if direction == "forward":
+    if direction in ("forward", "gates"):
         if cp > 1:
             yield AIMixTaskSpec(TaskType.TASK_KDA_HALO, cubes, vector)
         yield AIMixTaskSpec(TaskType.TASK_KDA_CONV, cubes, vector)
+        if direction == "gates":
+            # Cube starts immediately. Vector joins after Halo and ShortConv.
+            yield AIMixTaskSpec(TaskType.TASK_KDA_GATES, cubes)
         yield AIMixTaskSpec(TaskType.TASK_KDA_PREPARE, cubes)
         if cp == 1:
             yield AIMixTaskSpec(TaskType.TASK_KDA_RECURRENCE, cubes)
@@ -92,7 +95,7 @@ def schedule_for_layout(device, direction, cubes, cp, rank, replay):
         raise ValueError("An indexed NPU device is required for the KDA schedule cache")
     # All shape and peer information remains in the operator tiling. Only
     # CP1, scan, forward-confirm and recompute differ in their queue layout.
-    if direction != "forward" or cp == 1:
+    if direction not in ("forward", "gates") or cp == 1:
         return _device_schedule(device, direction, cubes, 1, 0, False)
     if not replay or rank == 0:
         return _device_schedule(device, direction, cubes, 2, 0, False)

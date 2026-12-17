@@ -1153,6 +1153,7 @@ def mega_kda(
     save_for_bwd: bool = False,
     varlen_meta: torch.Tensor | None = None,
     has_varlen: bool = False,
+    projection: tuple[torch.Tensor, ...] = (),
 ) -> torch.Tensor:
     """Run fused HyperMegaKda core forward kernel (CP=1 or CP>1).
 
@@ -1179,6 +1180,7 @@ def mega_kda(
         save_for_bwd: Whether to write activation cache for backward.
         varlen_meta: Packed int32 varlen metadata tensor (required when has_varlen=True).
         has_varlen: Whether packed variable-length sequence boundaries are enabled.
+        projection: Optional hidden rows and four gate weights. The kernel writes fresh gate buffers.
 
     Returns:
         Output tensor written in place.
@@ -1204,6 +1206,7 @@ def mega_kda(
         head_groups, num_segs, has_lower_bound,
         float(lower_bound), float(norm_eps), float(scale), int(cp_mode), bool(save_for_bwd),
         bool(has_varlen), cp_size > 2 and cp_mode == 2 and replay_enabled(),
+        projection or None,
     )
 
 

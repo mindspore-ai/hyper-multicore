@@ -62,6 +62,39 @@ done
 
 要单独测量 MegaKDA 前反向，在上面的 `latency.py` 命令中追加 `--core-only --rank-timings --fingerprints`。输入投影在计时前完成，输出投影不参与测试。脚本记录各卡耗时，并在计时结束后单独计算六个输入、输出和 12 项梯度的摘要，供版本间逐卡比对。
 
+## 变长训练中的门控投影与短卷积并行
+
+`forward_with_gates` 是可选入口，默认的 `forward` 不变。框架计算 Q/K/V 和最终输出投影。AIV 交换卷积历史并执行短卷积，AIC 同时计算低秩衰减门、beta 和输出门，在 Prepare 前等待门控就绪。无需图模式。输出门 `g_proj` 与最终输出投影 `o_proj` 是不同的权重。
+
+```python
+y = core.forward_with_gates(
+    q_proj(x), k_proj(x), v_proj(x), x,
+    f_a_proj.weight, f_b_proj.weight, b_proj.weight, g_proj.weight,
+    cu_seqlens_cpu=global_doc_offsets,
+)
+out = o_proj(y)
+```
+
+每次传入一个 pack，使用连续 BF16 的二维张量或首维为 1 的三维张量。门控层不带偏置，输出门是全秩 Linear。已支持的投影尺寸见 [gates.py](../hyper_multicore/modules/mega_kda/gates.py)。适用于无外部状态的 CP1 和 PrefixSum，所有 rank 使用相同入口及全局边界。其他配置继续使用标准接口。
+
+开启变长对齐时，Q/K/V 和 hidden 一起按文档边界移位和补齐。门控按本卡对齐后的行数计算，末尾不足 128 行时只处理剩余的 64 行。反向先还原每个原始 token 所在的 rank，再按未补齐的输入计算门控投影梯度。更换动态库时需要同时更新 Python 包与自定义算子。
+
+### 性能与一致性回归
+
+用 [packed_gates.py](../tests/torch/mega_kda/packed_gates.py) 对比框架投影和门控并行。将 `HEADS` 设为待验证的头数，确保每次都覆盖短序列。两个 pack 分别发射，两条路径都使用相同的文档边界、相同的输入和权重。每个 pack 的本地长度乘以 CP 数即全局长度。
+
+```bash
+export CLOSE_MATMUL_K_SHIFT=1 HCCL_DETERMINISTIC=True
+export HYPER_MEGA_KDA_PREFIX_REPLAY=1 HYPER_MEGA_KDA_ALIGN_VARLEN=1
+python -m torch.distributed.run --standalone --nproc-per-node=16 \
+  tests/torch/mega_kda/packed_gates.py --heads "$HEADS" --lengths 1024 2048 \
+  --packs 1 2 --layouts aligned tail mixed dynamic --max-regression-pct 1 --output packed.json
+```
+
+`dynamic` 每步改变文档边界，两个 pack 使用不同边界。每轮清空对齐计划和元数据缓存，计时包含重新生成计划和元数据的成本。对第一步与最后一步的边界分别做精度检查。其余三组固定边界，用于区分缓存命中和动态规划的开销。
+
+增加 `--slow` 复测单头慢衰减。默认逐位比较全部输入和参数梯度、整层和核心输出，并按每篇文档重置 CP1 Chunk Replay。每组预热后按两个顺序测试，每步取跨卡最大值，保留原始耗时、前向和反向中位数、整层中位数与 P95。正的 saving_pct 表示耗时降低。若任一组的前向或整层中位数较同轮框架投影基线回退超过指定阈值，脚本写出结果后以非零状态退出。复测时分别核对各组数据，不用定长均值替代变长结果。
+
 ## 调度缓存和跨流复用
 
 固定队列按设备编号、核数和阶段顺序缓存。序列长度、文档边界和真实 CP 拓扑仍由各次启动的 tiling 提供。只对不读写本地事件和诊断区的 KDA 阶段复用这两个预留张量。若后续启用本地事件或诊断写入，应按流隔离这些张量。SHMEM 通信计数器和反向激活缓存保持原生命周期。

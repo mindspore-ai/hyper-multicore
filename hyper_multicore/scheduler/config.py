@@ -132,6 +132,7 @@ class TaskType(IntEnum):
     TASK_KDA_COMPLETE = 171
     TASK_KDA_CONFIRM = 172
     TASK_KDA_OUTPUT = 173
+    TASK_KDA_GATES = 175
 
 
 

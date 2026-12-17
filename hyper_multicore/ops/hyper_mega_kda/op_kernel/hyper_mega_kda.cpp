@@ -17,6 +17,7 @@
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #include "kda_cp1_fast.h"
+#include "kda_gate_projection.h"
 
 #include "runtime/worker_kernel.h"
 
@@ -45,6 +46,9 @@ class KdaWorker : public KernelWorkerBase<KdaWorker, VectorWorkerPolicy::ALL,
     const uint32_t checkpoint = stateful ? t->cpRank : 0xFFFFFFFFU;
     const bool saveFinal = (flags & 4U) != 0U;
     switch (task.task_type) {
+      case TaskType::TASK_KDA_GATES:
+        RunGateProjection(id, io, t);
+        break;
       case TaskType::TASK_KDA_CONV:
         if ASCEND_IS_AIV { RunCp1ShortConv(id, io, t, (flags & 2U) != 0U || (t->cpSize > 1U && t->cpRank > 0U)); }
         break;
@@ -142,7 +146,10 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
     GM_ADDR a_log, GM_ADDR dt_bias, GM_ADDR o_norm_weight,
     GM_ADDR comm_send_buf, GM_ADDR comm_recv_buf,
     GM_ADDR runtime_config, GM_ADDR all_event_counters, GM_ADDR diagnostic_buffer,
-    GM_ADDR bwd_cache, GM_ADDR varlen_meta, GM_ADDR local_events, GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling) {
+    GM_ADDR bwd_cache, GM_ADDR varlen_meta, GM_ADDR local_events,
+    GM_ADDR hidden,
+    GM_ADDR wfa, GM_ADDR wfb, GM_ADDR wbeta, GM_ADDR wg, GM_ADDR fa_tmp,
+    GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(tilingData, tiling);
   GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
@@ -150,7 +157,8 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
       q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
       comm_send_buf, comm_recv_buf, runtime_config, all_event_counters, diagnostic_buffer,
-      bwd_cache, varlen_meta, out, userWorkspace, tiling, local_events};
+      bwd_cache, varlen_meta, out, userWorkspace, tiling, local_events,
+      hidden, wfa, wfb, wbeta, wg, fa_tmp};
   if (MulticoreRuntime::getNumWorkers(runtime_config) != 2U * tilingData.numCubeCores) AscendC::Trap();
   KdaWorker worker;
   worker.t = &tilingData;

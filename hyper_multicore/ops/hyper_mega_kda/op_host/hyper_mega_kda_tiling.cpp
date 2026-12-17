@@ -214,6 +214,25 @@ inline bool CheckOptOutputMeta(const gert::TilingContext *context, uint64_t seqP
          CheckMinShape(outShape, seqProj);
 }
 
+// Gate operands are all present or all absent. Q/K/V are always external.
+inline bool ValidateProjection(const gert::TilingContext *ctx, const KdaParsedAttrs &p) {
+  const int64_t width = p.numHeads * p.d;
+  const int64_t rows[] = {p.seqLocal, 128, width, p.numHeads, width, p.seqLocal};
+  const int64_t cols[] = {4096, 4096, 128, 4096, 4096, 128};
+  const bool gates = ctx->GetOptionalInputShape(20) != nullptr;
+  if (gates && (p.seqLocal % 64 != 0 || (p.numHeads != 32 && p.numHeads != 96) ||
+                p.d != 128 || p.cpMode > 2 || (p.cpSize > 1 && p.cpMode != 2))) return false;
+  for (size_t i = 0; i < 6; ++i) {
+    const auto *s = ctx->GetOptionalInputShape(20 + i);
+    if ((s != nullptr) != gates) return false;
+    if (s == nullptr) continue;
+    const auto &shape = s->GetStorageShape();
+    if (shape.GetDimNum() != 2 || shape.GetDim(0) != rows[i] || shape.GetDim(1) != cols[i] ||
+        !CheckDtype(ctx, 20 + i, ge::DT_BF16)) return false;
+  }
+  return true;
+}
+
 inline bool ValidateTensorTypesAndShapes(const gert::TilingContext *context, const KdaParsedAttrs &p) {
   const size_t bf16Inputs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 11};
   if (!std::all_of(std::begin(bf16Inputs), std::end(bf16Inputs),
@@ -276,7 +295,7 @@ inline bool ValidateCommBuffers(const gert::TilingContext *context, const KdaPar
 
 inline bool ValidateInputBuffers(const gert::TilingContext *context, const KdaParsedAttrs &p,
                                  uint32_t scanRounds, uint64_t minSendBytes, uint64_t minRecvBytes) {
-  if (!ValidateTensorTypesAndShapes(context, p) ||
+  if (!ValidateProjection(context, p) || !ValidateTensorTypesAndShapes(context, p) ||
       !ValidateCommBuffers(context, p, scanRounds, minSendBytes, minRecvBytes)) {
     return false;
   }

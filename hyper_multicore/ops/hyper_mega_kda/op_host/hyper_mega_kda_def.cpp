@@ -43,6 +43,11 @@ class HyperMegaKda : public OpDef {
     AddInput("varlen_meta", {ge::DT_INT32});
     AddInput("local_events", {ge::DT_INT32});
 
+    for (const char *input : {"hidden", "wfa", "wfb", "wbeta", "wg", "fa_tmp"}) {
+      this->Input(input).ParamType(OPTIONAL).DataType({ge::DT_BF16})
+          .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+    }
+
     this->Output("out")
       .ParamType(REQUIRED)
       .DataType({ge::DT_BF16})

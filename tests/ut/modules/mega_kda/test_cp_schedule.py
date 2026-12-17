@@ -167,3 +167,15 @@ def test_training_stream_falls_back_without_accelerator(monkeypatch):
     monkeypatch.setattr(pool, "prepare_stream", Mock())
     assert pool.prepare_training_stream(device) is pool.prepare_stream.return_value
     pool.prepare_stream.assert_called_once_with(device)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 15])
+@pytest.mark.parametrize("replay", [False, True])
+def test_gate_overlap_preserves_cp_lanes(rank, replay):
+    cfg = build_schedule("gates", 24, cp=16, rank=rank, replay=replay)
+    paired = ["GATES", "PREPARE", "SCAN"]
+    if replay and rank >= 2:
+        paired.extend(["CONFIRM", "OUTPUT"])
+    check_lanes(cfg, 0, paired)
+    extra = ["CONFIRM"] if replay and rank == 1 else []
+    check_lanes(cfg, 1, ["HALO", "CONV"] + paired + extra + ["COMPLETE"])

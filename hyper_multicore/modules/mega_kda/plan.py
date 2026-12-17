@@ -24,8 +24,9 @@ def check_prefix_group(group, device):
         raise ValueError("All PrefixSum ranks must agree on HYPER_MEGA_KDA_PREFIX_REPLAY (0 or 1)")
 
 
-def forward_schedule(device, spec):
+def forward_schedule(device, spec, *, gates=False):
     """Bind the forward graph before entering the autograd function."""
     from .graph import CP_MODE_PREFIX_SUM
     replay = spec.cp_size > 2 and spec.cp_mode == CP_MODE_PREFIX_SUM and replay_enabled()
-    return schedule_for_layout(device, "forward", spec.num_cube_cores, spec.cp_size, spec.cp_rank, replay)
+    return schedule_for_layout(device, "gates" if gates else "forward", spec.num_cube_cores,
+                               spec.cp_size, spec.cp_rank, replay)

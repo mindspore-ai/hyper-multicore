@@ -168,6 +168,7 @@ def _invoke_kda_fwd_kernel(
     cp_size_override: int | None = None,
     cp_rank_override: int | None = None,
     cp_mode_override: int | None = None,
+    projection: tuple[torch.Tensor, ...] = (),
 ) -> None:
     """Dispatch the HyperMegaKda core ACLNN operator."""
     mega_kda_op(
@@ -193,7 +194,7 @@ def _invoke_kda_fwd_kernel(
         cp_mode=spec.cp_mode if cp_mode_override is None else cp_mode_override,
         save_for_bwd=save_for_bwd,
         varlen_meta=varlen_meta,
-        has_varlen=has_varlen,
+        has_varlen=has_varlen, projection=projection,
     )
 
 
@@ -218,6 +219,13 @@ def _release_after_backward(backward):
         return result
 
     return run
+
+
+def _align_gate_inputs(q, k, v, projection, plan, group):
+    """Shift just Q/K/V and hidden. Gate outputs are already allocated at kernel length."""
+    shifted = shift_boundary_fwd((q, k, v, projection[0]), plan, group)
+    q, k, v, hidden = scatter_pad_inputs(shifted, plan)
+    return q, k, v, (hidden, *projection[1:])
 
 
 class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract-method
@@ -250,6 +258,7 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
         has_varlen: bool,
         align_plan: ChunkAlignPlan | None = None,
         cp_group: Any = None,
+        *projection: torch.Tensor,
     ) -> torch.Tensor:
         """Launch HyperMegaKda forward with optional 1-Hop shift + scatter-pad and bwd cache."""
         q_c = _ensure_zero_offset_contiguous(q_in)
@@ -258,7 +267,12 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
         g_c = _ensure_zero_offset_contiguous(g_in)
         beta_c = _ensure_zero_offset_contiguous(beta_in)
         g_out_c = _ensure_zero_offset_contiguous(g_out)
-        if align_plan is not None:
+        kernel_projection = projection
+        if align_plan is not None and projection:
+            q_c, k_c, v_c, kernel_projection = _align_gate_inputs(
+                q_c, k_c, v_c, projection, align_plan, cp_group,
+            )
+        elif align_plan is not None:
             shifted = shift_boundary_fwd((q_c, k_c, v_c, g_c, beta_c, g_out_c), align_plan, cp_group)
             q_c, k_c, v_c, g_c, beta_c, g_out_c = scatter_pad_inputs(shifted, align_plan)
         seq_kernel = q_c.shape[-2]
@@ -283,7 +297,7 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
                 bufs.comm_send_buf, bufs.comm_recv_buf, cfg_tensor,
                 bufs.event_counters, bufs.diagnostic_buffer, bwd_cache, o_pad, spec,
                 lower_bound=lower_bound, norm_eps=norm_eps, scale=scale,
-                save_for_bwd=True, varlen_meta=varlen_c, has_varlen=has_varlen,
+                save_for_bwd=True, varlen_meta=varlen_c, has_varlen=has_varlen, projection=kernel_projection,
             )
             bufs.record_completion(launch_stream)
         finally:
@@ -297,7 +311,7 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
 
         ctx.save_for_backward(
             q_c, k_c, v_c, g_c, beta_c, g_out_c,
-            wcq_2d, wck_2d, wcv_2d, alog_c, dt_c, onorm_c, bwd_cache, varlen_c,
+            wcq_2d, wck_2d, wcv_2d, alog_c, dt_c, onorm_c, bwd_cache, varlen_c, *projection,
         )
         ctx.pool = pool
         ctx.spec = spec
@@ -319,7 +333,7 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
         """Launch fused HyperMegaKdaGrad backward kernel with symmetric shift and scatter/gather."""
         (
             q_c, k_c, v_c, g_c, beta_c, g_out_c,
-            wcq_2d, wck_2d, wcv_2d, alog_c, dt_c, onorm_c, bwd_cache, varlen_meta,
+            wcq_2d, wck_2d, wcv_2d, alog_c, dt_c, onorm_c, bwd_cache, varlen_meta, *projection,
         ) = ctx.saved_tensors
         spec: MegaKdaScheduleSpec = ctx.spec
         pool: MegaKdaResourcePool = ctx.pool
@@ -369,12 +383,18 @@ class _MegaKdaCoreFunction(torch.autograd.Function):  # pylint: disable=abstract
             grads = (d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out)
             if q_c.dim() == 3:
                 grads = tuple(t.unsqueeze(0) for t in grads)
+            gate_grads = ()
+            if projection:
+                # The owner of the original rows must also own their weight gradients.
+                from .gates import gate_backward
+                gate_grads = gate_backward(projection, grads[3:])
+                grads = (*grads[:3], None, None, None)
             conv_grads = d_w_conv.to(ctx.w_conv_dtype).unsqueeze(2).unbind(0)
             return (
                 *grads,
                 *conv_grads,
                 d_a_log, d_dt_bias, d_o_norm_weight.to(ctx.o_norm_dtype),
-                None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, *gate_grads,
             )
         finally:
             pool.end_launch(bufs)
@@ -804,6 +824,10 @@ class MegaKda(nn.Module):
     ) -> None:
         """Validate inputs, core parameters, FP32 controls, and CP group."""
         in_dev = self._validate_input_tensors(q, k, v, g, beta, g_out)
+        self._validate_core_parameters(in_dev)
+
+    def _validate_core_parameters(self, in_dev: torch.device) -> None:
+        """Validate the core parameters and the process group for either producer."""
         if self.A_log.dtype != torch.float32 or self.dt_bias.dtype != torch.float32:
             raise TypeError(
                 f"MegaKda requires FP32 A_log and dt_bias, got {self.A_log.dtype} and {self.dt_bias.dtype}"
@@ -824,6 +848,8 @@ class MegaKda(nn.Module):
         cp_mode_override: str | None = None,
         cp_size_override: int | None = None,
         num_heads_override: int | None = None,
+        *,
+        gates: bool = False,
     ) -> tuple[MegaKdaScheduleSpec, torch.Tensor, int]:
         """Resolve and cache schedule parameters keyed by shape, CP settings, and device."""
         mode_str = cp_mode_override if cp_mode_override is not None else self.cp_mode
@@ -853,7 +879,7 @@ class MegaKda(nn.Module):
         if spec.cp_size > 2 and spec.cp_mode == CP_MODE_PREFIX_SUM and not self._prefix_checked:
             check_prefix_group(self.cp_group, device)
             self._prefix_checked = True
-        return spec, forward_schedule(device, spec), 256
+        return spec, forward_schedule(device, spec, gates=gates), 256
 
     def _resolve_effective_cp_mode(self, cp_mode: str | None, seq_local: int) -> tuple[int, str]:
         """Resolve CP mode ID statically and identically across all ranks in cp_group."""
@@ -1439,6 +1465,7 @@ class MegaKda(nn.Module):
         need_grad: bool,
         align_plan: ChunkAlignPlan | None = None,
         allow_external_share: bool = True,
+        projection: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
         """Run one fused MegaKda core invocation (CP=1 or CP>1 state-passing) for train or infer."""
         pool = self._ensure_pool(q_in.device)
@@ -1450,7 +1477,7 @@ class MegaKda(nn.Module):
                 self.A_log, self.dt_bias, self.o_norm_weight,
                 pool, bufs, cfg_tensor, spec,
                 self.gate_lower_bound, self.rms_norm_eps, self.scale,
-                varlen_meta, has_varlen, align_plan, self.cp_group,
+                varlen_meta, has_varlen, align_plan, self.cp_group, *projection,
             )
         q_c = _ensure_zero_offset_contiguous(q_in)
         k_c = _ensure_zero_offset_contiguous(k_in)
@@ -1458,7 +1485,12 @@ class MegaKda(nn.Module):
         g_c = _ensure_zero_offset_contiguous(g_in)
         beta_c = _ensure_zero_offset_contiguous(beta_in)
         g_out_c = _ensure_zero_offset_contiguous(g_out)
-        if align_plan is not None:
+        kernel_projection = projection
+        if align_plan is not None and projection:
+            q_c, k_c, v_c, kernel_projection = _align_gate_inputs(
+                q_c, k_c, v_c, projection, align_plan, self.cp_group,
+            )
+        elif align_plan is not None:
             shifted = shift_boundary_fwd((q_c, k_c, v_c, g_c, beta_c, g_out_c), align_plan, self.cp_group)
             q_c, k_c, v_c, g_c, beta_c, g_out_c = scatter_pad_inputs(shifted, align_plan)
         o_pad = torch.empty((1, q_c.shape[0], self.proj_dim), device=q_c.device, dtype=q_c.dtype)
@@ -1475,7 +1507,7 @@ class MegaKda(nn.Module):
             bufs.event_counters, bufs.diagnostic_buffer,
             _fresh_dummy_bwd_cache(q_c.device), o_pad, spec,
             lower_bound=self.gate_lower_bound, norm_eps=self.rms_norm_eps, scale=self.scale,
-            save_for_bwd=False, varlen_meta=varlen_meta, has_varlen=has_varlen,
+            save_for_bwd=False, varlen_meta=varlen_meta, has_varlen=has_varlen, projection=kernel_projection,
         )
         bufs.record_completion(launch_stream)
         if align_plan is not None:
@@ -1483,14 +1515,36 @@ class MegaKda(nn.Module):
             return unshift_output_fwd(o_local, align_plan, self.cp_group).unsqueeze(0)
         return o_pad
 
+    def forward_with_gates(
+        self, q, k, v, hidden, wfa, wfb, wbeta, wg, *, cu_seqlens=None, cu_seqlens_cpu=None,
+    ):
+        """Run a single local pack with external Q/K/V and bias-free gate projections.
+
+        Q/K/V and hidden use [S,C] or [1,S,C]. Boundaries follow forward().
+        The caller retains its own output projection and the Q/K/V autograd graph.
+        """
+        from .gates import check_gate_inputs
+        check_gate_inputs(q, k, v, hidden, wfa, wfb, wbeta, wg, self.num_heads, self.head_dim)
+        if q.device.type != "npu":
+            raise TypeError("Gate overlap requires NPU inputs")
+        _require_arch22(q.device)
+        self._validate_core_parameters(q.device)
+        projection = tuple(_ensure_zero_offset_contiguous(t) for t in (hidden.view(-1, 4096), wfa, wfb, wbeta, wg))
+        return self._forward_b1_stateless(
+            q.view(-1, self.proj_dim), k.view(-1, self.proj_dim), v.view(-1, self.proj_dim),
+            None, None, None, was_3d=q.ndim == 3, cp_mode=None, cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu, need_grad=self._needs_grad(q, k, v, *projection),
+            align_varlen=resolve_align_varlen_flag(), projection=projection,
+        )
+
     def _forward_b1_stateless(
         self,
         q2d: torch.Tensor,
         k2d: torch.Tensor,
         v2d: torch.Tensor,
-        g2d: torch.Tensor,
-        beta2d: torch.Tensor,
-        g_out2d: torch.Tensor,
+        g2d: torch.Tensor | None,
+        beta2d: torch.Tensor | None,
+        g_out2d: torch.Tensor | None,
         *,
         was_3d: bool,
         cp_mode: str | None,
@@ -1498,11 +1552,14 @@ class MegaKda(nn.Module):
         cu_seqlens_cpu: torch.Tensor | Sequence[int] | None,
         need_grad: bool,
         align_varlen: bool,
+        projection: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
         """Run stateless B=1 forward across CP=1, Ulysses, and state-passing CP."""
         seq_local = q2d.shape[0]
         mode_id, eff_mode = self._resolve_effective_cp_mode(cp_mode, seq_local)
 
+        if projection and self.cp_size > 1 and mode_id != CP_MODE_PREFIX_SUM:
+            raise ValueError("Gate overlap requires PrefixSum for CP > 1")
         if mode_id == CP_MODE_ULYSSES and self.cp_size > 1:
             o_normed = self._run_ulysses_core(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
@@ -1517,7 +1574,13 @@ class MegaKda(nn.Module):
             align_varlen=align_varlen,
         )
         seq_kernel = plan.local_pad_len if plan is not None else seq_local
-        spec, cfg_tensor, ev_cap = self._get_schedule(seq_kernel, q2d.device, cp_mode_override=eff_mode)
+        spec, cfg_tensor, ev_cap = self._get_schedule(
+            seq_kernel, q2d.device, cp_mode_override=eff_mode, gates=bool(projection),
+        )
+        if projection:
+            g2d = q2d.new_empty((seq_kernel, self.proj_dim))
+            beta2d = q2d.new_empty((seq_kernel, self.num_heads))
+            g_out2d = q2d.new_empty((seq_kernel, self.proj_dim))
         if plan is not None:
             varlen_meta, has_varlen = build_local_varlen_meta(plan, self.chunk_size, q2d.device)
         else:
@@ -1528,7 +1591,7 @@ class MegaKda(nn.Module):
             q2d, k2d, v2d, g2d, beta2d, g_out2d,
             spec, cfg_tensor, ev_cap, varlen_meta, has_varlen,
             need_grad=need_grad, align_plan=plan,
-            allow_external_share=(eff_mode != "auto"),
+            allow_external_share=(eff_mode != "auto"), projection=projection,
         )
         return o_normed if was_3d else o_normed.squeeze(0)
 

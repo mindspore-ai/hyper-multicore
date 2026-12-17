@@ -118,3 +118,40 @@ def test_missing_retention_api_defers_release_until_context_dies(pool, monkeypat
     del y
     gc.collect()
     pool.release()
+
+
+def test_gate_backward_uses_original_pack_after_padding(pool, monkeypatch):
+    """The padded hidden rows feed the kernel, but never the gate weight gradients."""
+    size, heads, width = 129, 2, 256
+    plan = module.build_chunk_align_plan((0, 63, size), size, 0, 1, 64, torch.device("cpu"), align_varlen=True)
+    rows = plan.local_pad_len
+    spec = resolve_schedule_spec(rows, heads, 128)
+    gen = torch.Generator().manual_seed(85)
+    operands = [torch.randn(shape, generator=gen, requires_grad=True)
+                for shape in ((size, 8), (4, 8), (width, 4), (heads, 8), (width, 8))]
+    hidden, wa, wb, beta, gate = operands
+    qkv = [torch.ones(size, width, requires_grad=True) for _ in range(3)]
+
+    def capture(*args, projection, **kwargs):
+        assert kwargs["has_varlen"] and projection[0].shape == (rows, 8)
+        torch.testing.assert_close(module.gather_unpad_output(projection[0], plan), hidden)
+        for t in args[:6]:
+            assert t.shape[0] == rows
+        for t in args[3:6]:
+            t.zero_()
+        args[18].fill_(1)
+
+    monkeypatch.setattr(module, "_invoke_kda_fwd_kernel", capture)
+    out = module._MegaKdaCoreFunction.apply(
+        *qkv, torch.empty(rows, width), torch.empty(rows, heads), torch.empty(rows, width),
+        *[torch.ones(width, 1, 4) for _ in range(3)], torch.ones(heads), torch.ones(width), torch.ones(128),
+        pool, pool.get(spec), torch.empty(0), spec, -5., 1e-5, 0.1, torch.empty(0, dtype=torch.int32),
+        True, plan, None, *operands,
+    )
+    assert out.shape == (1, size, width)
+    grads = torch.autograd.grad(out.sum(), (*qkv, *operands))
+    for dx in grads[:3]:
+        torch.testing.assert_close(dx, torch.ones_like(dx))
+    gates = (hidden @ wa.t() @ wb.t(), hidden @ beta.t(), hidden @ gate.t())
+    expected = torch.autograd.grad(sum(g.sum() for g in gates), operands)
+    torch.testing.assert_close(grads[3:], expected)
