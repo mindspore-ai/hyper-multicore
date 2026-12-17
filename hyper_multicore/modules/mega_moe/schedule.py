@@ -29,10 +29,12 @@ _SHARED_EXPERT_STAGES = {
 }
 
 
-def _validate_phase_options(options, direction):
+def _validate_phase_options(options, direction, *, share_gradients=False):
     """Normalize a phase override and reject choices outside whole-expert scheduling."""
     if options is None:
-        return None
+        if not share_gradients:
+            return None
+        options = PhaseScheduleOptions()
     if not isinstance(options, PhaseScheduleOptions):
         raise TypeError(f"scheduler.{direction} must be PhaseScheduleOptions")
     if not isinstance(options.cube, CubeScheduleOptions) or not isinstance(options.vector, VectorScheduleOptions):
@@ -41,13 +43,17 @@ def _validate_phase_options(options, direction):
         if role.order not in (None, TWO_EXPERT_PIPELINE, BUILDER_ORDER):
             raise ValueError(f"scheduler.{direction} order must be two_expert_pipeline or builder_order")
     sharing = options.vector.comm_aiv_work_sharing
+    if sharing is None:
+        sharing = "swiglu_grad_quant" if share_gradients else "default"
     if sharing not in ("default", "swiglu_grad_quant"):
         raise ValueError(
             f"scheduler.{direction}.vector.comm_aiv_work_sharing must be default or swiglu_grad_quant"
         )
     if direction == "forward" and sharing != "default":
         raise ValueError("Vector swiglu_grad_quant currently requires a backward plan")
-    return None if options == PhaseScheduleOptions() else options
+    if sharing == "default" and options.cube.order is None and options.vector.order is None:
+        return None
+    return replace(options, vector=replace(options.vector, comm_aiv_work_sharing=sharing))
 
 
 def _validate_priority(options):
@@ -57,11 +63,13 @@ def _validate_priority(options):
     if not isinstance(options.priority.routed, bool):
         raise TypeError('scheduler.priority.routed must be a boolean')
     count = options.early_replay_quant_experts
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+    if count is not None and (not isinstance(count, int) or isinstance(count, bool) or count < 0):
         raise ValueError('early_replay_quant_experts must be a non-negative integer')
 
 
-def validate_schedule_options(options: MegaMoeSchedulerOptions | None) -> MegaMoeSchedulerOptions:
+def validate_schedule_options(
+    options: MegaMoeSchedulerOptions | None, *, precision: str = "bf16",
+) -> MegaMoeSchedulerOptions:
     """Validate explicit options before binding a device-specific profile."""
     if options is not None and not isinstance(options, MegaMoeSchedulerOptions):
         raise TypeError('scheduler must be MegaMoeSchedulerOptions or None')
@@ -77,8 +85,9 @@ def validate_schedule_options(options: MegaMoeSchedulerOptions | None) -> MegaMo
     for name, flag in (('batch_experts', options.batch_experts), ('nominal_schedule', options.nominal_schedule)):
         if flag is not None and not isinstance(flag, bool):
             raise TypeError(f'{name} must be bool or None')
+    share_gradients = precision == "mxfp8" and options.policy != TOKEN_WAVE
     options = replace(options, forward=_validate_phase_options(options.forward, "forward"),
-                      backward=_validate_phase_options(options.backward, "backward"))
+                      backward=_validate_phase_options(options.backward, "backward", share_gradients=share_gradients))
     if options.policy == TOKEN_WAVE:
         if options.forward is not None or options.backward is not None:
             raise ValueError("Token Wave requires its joint Cube/Vector schedule without phase overrides")

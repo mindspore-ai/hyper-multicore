@@ -78,13 +78,15 @@ def test_swiglu_grad_quant_rejects_bf16_math():
 
 def test_phase_schedule_separates_resources_and_lifecycle():
     """The immutable phase plan participates in resource identity."""
-    phase = PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant"))
+    phase = PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="default"))
     options = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 4, "top_k": 2, "precision": "mxfp8"}
     with closing(MegaMoeExperts(**options)) as base:
         with closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
                 scheduler=MegaMoeSchedulerOptions(backward=phase)))) as changed:
             assert base._resource_group is not changed._resource_group
-            assert changed._resource_group.specification["backward_schedule"] == phase
+            backward = base._resource_group.specification["backward_schedule"]
+            assert backward.vector.comm_aiv_work_sharing == "swiglu_grad_quant"
+            assert changed._resource_group.specification["backward_schedule"] is None
     resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
     resources.placement = None
     resources.spec = MegaMoeSpec(128, 512, 128, 4, 2, None, 1024, 1, None, 0, 4)
@@ -175,11 +177,6 @@ def test_only_implemented_policies_are_available():
 def test_early_replay_quant_experts_rejects_invalid_counts(value):
     with pytest.raises(ValueError, match='early_replay_quant_experts'):
         validate_schedule_options(MegaMoeSchedulerOptions(early_replay_quant_experts=value))
-
-
-def test_early_replay_quant_experts_default():
-    """Leave all replay columns deferred unless an expert count is requested."""
-    assert validate_schedule_options(None).early_replay_quant_experts == 0
 
 
 @pytest.mark.parametrize('precision,replay,lookahead,policy', [
@@ -541,8 +538,13 @@ def test_routed_priority_is_effective_for_mxfp8_pull_input_replay(
         tuning_options=MegaMoeTuningOptions(dispatch_mode=dispatch_mode, scheduler=scheduler),
     )
     try:
-        assert layer._resource_group.specification['prioritize_routed'] is expected
-        assert layer._resource_group.specification['ready_depth'] == lookahead
+        spec = layer._resource_group.specification
+        assert spec['prioritize_routed'] is expected
+        assert spec['ready_depth'] == lookahead
+        assert spec['early_replay_quant_experts'] == (2 if expected and overrides.get('policy') != 'token_wave' else 0)
+        assert spec['fuse_route_metadata'] is False
+        if precision == 'bf16' or overrides.get('policy') == 'token_wave':
+            assert spec['backward_schedule'] is None
     finally:
         layer.close()
 

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Device routing configuration and the no-readback routing contract."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -22,7 +22,9 @@ import pytest
 import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
-from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.experimental import (
+    MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
+)
 from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
@@ -399,8 +401,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
 
 def _route_module(monkeypatch, ep, experts, **kwargs):
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
-    options = {"dispatch_mode": "push", "forward_dispatch_dtype": "mxfp8",
-               "route_mode": "bounded_device", "fuse_route_metadata": True}
+    options = {"dispatch_mode": "push", "forward_dispatch_dtype": "mxfp8", "route_mode": "bounded_device"}
     with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=ep):
         return MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=experts, top_k=2,
                               precision="mxfp8", tuning_options=MegaMoeTuningOptions(**(options | kwargs)),
@@ -460,7 +461,7 @@ def test_fused_route_accepts_divisible_topologies(monkeypatch, ep, experts):
 def test_fused_route_rejects_unsupported_config(monkeypatch, options, reason):
     """Reject incompatible protocols and invalid limits before allocating SHMEM."""
     with pytest.raises((TypeError, ValueError), match=reason):
-        _route_module(monkeypatch, 8, 64, **options)
+        _route_module(monkeypatch, 8, 64, **({"fuse_route_metadata": True} | options))
 
 
 @pytest.mark.parametrize("factor", [True, 0, 0.99, float("nan"), float("inf"), "1.25", 10**400])
@@ -469,24 +470,57 @@ def test_invalid_receive_factor(monkeypatch, factor):
         _route_module(monkeypatch, 8, 64, device_route_receive_factor=factor)
 
 
-@pytest.mark.parametrize("fused", [False, True])
-def test_receive_factor_default(monkeypatch, fused):
-    model = _route_module(monkeypatch, 8, 64, fuse_route_metadata=fused)
-    try:
-        # pylint: disable=protected-access
-        assert model._resource_group.specification["device_route_receive_factor"] == 1.25
-    finally:
-        model.close()
+def test_indexed_push_defaults_match_vlm_settings(monkeypatch):
+    """Implicit and explicit VLM settings must be able to share a workspace."""
+    scheduler = MegaMoeSchedulerOptions(
+        early_replay_quant_experts=2,
+        backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")),
+    )
+    with (
+        closing(_route_module(monkeypatch, 32, 256, device_route_token_bound=4096)) as implicit,
+        closing(_route_module(
+            monkeypatch, 32, 256, device_route_token_bound=4096, fuse_route_metadata=True,
+            device_route_receive_factor=1.0, input_replay_dtype="bf16", scheduler=scheduler,
+        )) as explicit,
+    ):
+        MegaMoeExperts.share_execution_resources([implicit, explicit])
+
+
+@pytest.mark.parametrize("override", [
+    {"fuse_route_metadata": False},
+    {"device_route_receive_factor": 1.25},
+    {"input_replay_dtype": "mxfp8"},
+    {"scheduler": MegaMoeSchedulerOptions(early_replay_quant_experts=0)},
+])
+def test_indexed_push_override_requires_separate_workspace(monkeypatch, override):
+    """Each override changes the route, storage or replay contract independently."""
+    with (
+        closing(_route_module(monkeypatch, 8, 64)) as implicit,
+        closing(_route_module(monkeypatch, 8, 64, **override)) as changed,
+        pytest.raises(ValueError, match="identical configuration"),
+    ):
+        MegaMoeExperts.share_execution_resources([implicit, changed])
+
+
+def test_bounded_wave_keeps_standalone_route(monkeypatch):
+    """Wave defaults remain compatible with standalone routing and deferred replay."""
+    wave = MegaMoeSchedulerOptions(policy="token_wave")
+    deferred = replace(wave, early_replay_quant_experts=0)
+    with (
+        closing(_route_module(monkeypatch, 8, 64, scheduler=wave)) as implicit,
+        closing(_route_module(monkeypatch, 8, 64, scheduler=deferred, fuse_route_metadata=False)) as standalone,
+    ):
+        MegaMoeExperts.share_execution_resources([implicit, standalone])
 
 
 def test_receive_factor_bounds_skew_without_changing_source_capacity():
     """Bound receive rows by both the requested headroom and distinct expert placement."""
     spec = replace(specification(), route_mode="bounded_device", dispatch_mode="push", top_k=8,
                    hidden_size=3584, num_experts=256, ep_size=32)
-    assert _device_route_capacity(spec, 4096) == 40960
-    assert _device_route_capacity(replace(spec, device_route_receive_factor=1.0), 4096) == 32768
+    assert _device_route_capacity(spec, 4096) == 32768
+    assert _device_route_capacity(replace(spec, device_route_receive_factor=1.25), 4096) == 40960
     assert _device_route_capacity(spec, 0) == 128
-    assert _device_route_capacity(spec, 129) == 1408
+    assert _device_route_capacity(spec, 129) == 1152
     assert _device_route_capacity(replace(spec, device_route_receive_factor=1.00001), 128) == 1152
     # A token selects distinct experts. At most min(Top-K, local experts) can be on one rank.
     assert _device_route_capacity(replace(spec, ep_size=1), 4096) == 32768
@@ -522,7 +556,7 @@ def test_fused_route_rejects_local_error_without_stranding_peers(monkeypatch, ep
             reserve.assert_not_called()
             reject.assert_not_called()
         else:
-            reserve.assert_called_once_with(256, 640)
+            reserve.assert_called_once_with(256, 512)
             reject.assert_called_once_with(resources.spec, resources.workspace, resources.heap_manager.device)
             assert error.value.__cause__ is fault
     finally:

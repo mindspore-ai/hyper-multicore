@@ -366,23 +366,24 @@ return self.experts.forward_fx(
 
 - `device_route_token_bound` 是单个来源 rank 的输入 token 上界。各 rank 输入不等长时必须指定。
   记该上界为 T，省略时 T 为各 rank 本次共同的输入行数。
-- `device_route_receive_factor` 是单个目标 rank 的接收容量系数，默认为 1.25，须为不小于 1 的有限数。
+- `device_route_receive_factor` 是单个目标 rank 的接收容量系数，默认为 1.0，须为不小于 1 的有限数。
   系数只影响接收容量，不会增加发送端输入行数。
 
 每个 token 的 K 个专家互不重复，每个目标 rank 有 L 个本地专家，最多接收该 token 的
 `min(K, L)` 行。因此 Push 预留 `ceil(T × min(K × factor, EP × min(K, L)))` 行。
 Pull 和 Push 的接收容量都向上对齐到 128 行，最少 128 行。设备按本次对齐后的容量校验。
 
-以 EP32、每卡 8 个专家、4096 tokens、Top-8 为例，默认预留 40960 行。
-固定路由且确认最忙 rank 的接收量不超过 32768 行时，可显式配置 1.0。
-真实路由即使做了负载均衡，也可能出现超过 25% 的偏斜。超限时设备报错，不截断、不自动扩容重试。
-请按各 rank 的接收峰值调高系数，或改用精确路由并关闭路由准备融合。
+**默认系数 1.0 适合已确认接收上界的均衡路由。** 以 EP32、每卡 8 个专家、T=4096、Top-8 为例，
+每卡默认预留 32768 行。存在偏斜时，请按最忙 rank 的接收峰值显式调高系数。
+例如 `device_route_receive_factor=1.25` 对应 40960 行。独立和融合路径超限都会报错，不截断或自动重试。
+无法预估峰值时可改用精确路由，并省略有界路由专用选项。
 旧实验参数 `device_route_receive_bound` 已移除。若原上界为 R 且 T 固定，可按 `max(1, R / (T × K))` 迁移。
 
 ### 前向路由准备融合
 
-在 Ascend 950PR&950DT系列产品上给所有 EP 成员传入相同的实验配置。下面的示例使用 200B VLM 的输入上界，
-可用于每卡 8 个路由专家的 EP8 或 EP32 对照。模型仍需设置 `precision="mxfp8"`、
+在 Ascend 950PR&950DT系列产品上，整专家有界 MXFP8 索引 Push 默认融合路由准备。
+所有 EP 成员须使用相同配置。下面的示例使用 200B VLM 的输入上界和均衡路由，保留默认的 BF16 输入重传。
+模型仍需设置 `precision="mxfp8"`、
 `MegaMoeNumericsOptions(apply_probs_before_fc2=True)` 和 `MegaMoeRecomputeOptions(permute=True)`。
 
 ```python
@@ -391,9 +392,9 @@ from hyper_multicore.experimental import MegaMoeTuningOptions
 tuning = MegaMoeTuningOptions(
     dispatch_mode="push",
     forward_dispatch_dtype="mxfp8",
+    backward_dispatch_dtype="mxfp8",
     route_mode="bounded_device",
     device_route_token_bound=4096,
-    fuse_route_metadata=True,
 )
 ```
 
@@ -414,7 +415,7 @@ Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expe
 使用 task profiling 可以查看 `RouteHistogram`、`PublishRouteCountsAndPack`、`WaitForRouteCounts`、
 `JoinRouteCounts` 和 `RouteMetadata`。`WaitForRouteCounts` 记录本核等待所负责来源的信号，
 `JoinRouteCounts` 记录本地各核汇合。前者受来源就绪时间影响，无法单独衡量网络传输时延。
-关闭 `fuse_route_metadata` 即可对照原有 AllGather 和独立 Metadata 路径。
+显式设置 `fuse_route_metadata=False` 可恢复计数 AllGather 和独立 Metadata 路径。
 
 ## 执行调优
 
@@ -430,9 +431,9 @@ Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expe
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
-| `fuse_route_metadata` | `False` | 将有界索引 Push 的计数、交换和偏移计算并入前向主核，见[前向路由准备融合](#前向路由准备融合) |
+| `fuse_route_metadata` | `None` | 仅整专家有界 MXFP8 索引 Push 默认开启，见[前向路由准备融合](#前向路由准备融合) |
 | `device_route_token_bound` | `None` | 有界 MXFP8 索引 Push 每个来源的 token 上界，不等长时必填 |
-| `device_route_receive_factor` | `None` | 有界 MXFP8 索引 Push 接收容量系数，默认 1.25，见[设备路由](#设备路由) |
+| `device_route_receive_factor` | `None` | 有界 MXFP8 索引 Push 接收容量系数，实际默认 1.0，见[设备路由](#设备路由) |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
 | `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、FC2 前加权和 `permute=True` |
@@ -451,17 +452,19 @@ Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expe
 | `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
-| `early_replay_quant_experts` | `0` | 提前调度反向重算输入 X 列量化的本地路由专家数，取非负整数 |
+| `early_replay_quant_experts` | `None` | 整专家路由优先生效时默认提前量化前 2 个本地专家，其余路径取 0 |
 | `forward`、`backward` | `None` | 在 Ascend 950PR&950DT系列产品的整专家路径中，用 `PhaseScheduleOptions` 覆盖指定方向的 Cube 或 Vector 顺序。未指定的项继承 `policy` |
 
 `early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
-`0` 保留原有顺序，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
+省略时按原有路由优先条件判断，整专家使用窗口 8 且路由优先生效时取 2，其他情况取 0。
+显式设置 `0` 会延后全部专家的列量化，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
 `recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。
 计算 AIV 按主队列长度调整有效窗口，上限为 256，以便越过等待 X 的列量化，推进其他就绪任务。
-例如，以下配置提前调度前两个本地专家，保持 X 的通信精度不变。
+例如，以下配置在窗口 4 下显式提前调度前两个本地专家，保持 X 的通信精度不变。
 
 ```python
 scheduler = MegaMoeSchedulerOptions(
+    queue_ready_lookahead=4,
     priority=MegaMoePriorityOptions(routed=True),
     early_replay_quant_experts=2,
 )
@@ -471,13 +474,13 @@ scheduler = MegaMoeSchedulerOptions(
 旧实验字段 `input_replay_quant` 已移除。迁移时，整数值不变，`"deferred"`、`"first_expert"`、`"first_two_experts"` 分别改为 `0`、`1`、`2`。
 
 `CubeScheduleOptions.order` 和 `VectorScheduleOptions.order` 可选 `"two_expert_pipeline"` 或 `"builder_order"`。
-`VectorScheduleOptions.comm_aiv_work_sharing` 默认为 `"default"`，沿用现有放置策略。Ascend 950PR&950DT系列产品
-的整专家 MXFP8 反向可选 `"swiglu_grad_quant"`，最多将后半组本地专家各一半的 SwiGLU 梯度量化分片分配给通信 AIV。
+`VectorScheduleOptions.comm_aiv_work_sharing` 省略或为 `None` 时，整专家 MXFP8 反向默认使用
+`"swiglu_grad_quant"`，其他路径保持原有分工。该策略最多将后半组本地专家各一半的 SwiGLU 梯度量化分片分配给通信 AIV。
 后半组的专家数量按本地专家总数除以二向下取整。
 每个 AIV0 仅将分片交给同核 AIV1，空闲的 AIV1 也可参与。AIV1 先完成 dY 和重放 X 的 Dispatch，
 再依次检查借入的梯度、已有的 X 列量化候选，最后按原顺序推进 Combine 等任务。
 若 Dispatch 依赖其他任务、队列不满足配对条件或候选总数超过 256，整层保留原调度。
-以下配置只开启反向借核，两个方向的计算顺序继续继承预设。Token Wave 使用联合调度。
+以下配置关闭反向借核，两个方向的计算顺序继续继承预设。Token Wave 使用联合调度。
 
 ```python
 from hyper_multicore.experimental import (
@@ -489,7 +492,7 @@ from hyper_multicore.experimental import (
 
 scheduler = MegaMoeSchedulerOptions(
     backward=PhaseScheduleOptions(
-        vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant"),
+        vector=VectorScheduleOptions(comm_aiv_work_sharing="default"),
     ),
 )
 tuning = MegaMoeTuningOptions(scheduler=scheduler)

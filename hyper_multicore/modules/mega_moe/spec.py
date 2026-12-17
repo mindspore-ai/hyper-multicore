@@ -113,7 +113,7 @@ class MegaMoeSpec:
     auto_tokens: bool = False
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
-    device_route_receive_factor: float = _DEFAULT_CAPACITY_FACTOR
+    device_route_receive_factor: float = 1.0
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False
@@ -364,7 +364,8 @@ def bind_mega_moe_spec(
         auto_tokens=specification.get("auto_tokens", False),
         route_mode=specification.get("route_mode", "exact"),
         device_route_token_bound=specification.get("device_route_token_bound"),
-        device_route_receive_factor=specification.get("device_route_receive_factor", _DEFAULT_CAPACITY_FACTOR),
+        device_route_receive_factor=specification.get(
+            "device_route_receive_factor", MegaMoeSpec.device_route_receive_factor),
         batch_experts=specification.get("batch_experts", False),
         nominal_schedule=specification.get("nominal_schedule", False),
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),

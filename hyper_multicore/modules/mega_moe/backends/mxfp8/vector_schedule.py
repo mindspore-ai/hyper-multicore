@@ -93,7 +93,7 @@ def _late_gradients(cfg, math, comm, gradients, cores, count):
 def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Share gradients within a core only when all pairs preserve Dispatch progress."""
     phase = spec.backward_schedule
-    if phase is None or phase.vector.comm_aiv_work_sharing == 'default':
+    if phase is None or phase.vector.comm_aiv_work_sharing != 'swiglu_grad_quant':
         return host
     cfg = host.config
     cores = spec.num_cube_cores

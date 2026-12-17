@@ -391,14 +391,15 @@ def _check_exact_pull_ub_fallback(options, fixture, invoke, gradients, rank):
 
 def _check_mxfp8_phase_schedules(options, tuning, fixtures, invoke, gradients):
     """Compare phase overrides with the baseline and require actual Vector remapping."""
-    scheduler = replace(
-        tuning.scheduler or MegaMoeSchedulerOptions(),
-        forward=PhaseScheduleOptions(cube=CubeScheduleOptions(order='builder_order')),
-        backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')),
+    base = tuning.scheduler or MegaMoeSchedulerOptions()
+    original = replace(
+        base, backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="default")),
     )
-    with closing(MegaMoeExperts(**options, tuning_options=tuning)) as baseline, closing(MegaMoeExperts(
-        **options, tuning_options=replace(tuning, scheduler=scheduler),
-    )) as scheduled:
+    scheduler = replace(base, forward=PhaseScheduleOptions(cube=CubeScheduleOptions(order="builder_order")))
+    with (
+        closing(MegaMoeExperts(**options, tuning_options=replace(tuning, scheduler=original))) as baseline,
+        closing(MegaMoeExperts(**options, tuning_options=replace(tuning, scheduler=scheduler))) as scheduled,
+    ):
         # Capture the compiled plans to distinguish actual placement from a no-op.
         compile_runtime = mx_backend._device_runtime  # pylint: disable=protected-access
         with patch.object(mx_backend, '_device_runtime', wraps=compile_runtime) as build:
@@ -632,7 +633,8 @@ def _check_mxfp8_replay(*, fuse_permutations):
             indexed_push = fuse_permutations and mode == 'push'
             if indexed_push:
                 transport["forward_dispatch_dtype"] = "mxfp8"
-                reference_transport = {**transport, "route_mode": "bounded_device", "device_route_token_bound": 512}
+                reference_transport = {**transport, "route_mode": "bounded_device", "device_route_token_bound": 512,
+                                       "fuse_route_metadata": False}
             else:
                 reference_transport = transport
             reference = patch.object(MegaMoeExperts, "_resolve_specification", side_effect=_unfused)
@@ -684,13 +686,15 @@ def _compare_fused_routes(options, tuning, batches, routed, shared):
         x, _, probs, dy, _ = batch
         return (y.detach(), *torch.autograd.grad(y, (x, probs, *routed, *(shared or ())), dy))
 
-    # Keep the reference on deferred replay to cover column scheduling as well as route fusion.
-    reference = tuning
-    if tuning.scheduler is not None:
-        reference = replace(tuning, scheduler=replace(tuning.scheduler, early_replay_quant_experts=0))
+    # Compare the new defaults with standalone routing and the previous backward placement.
+    baseline = replace(
+        tuning.scheduler or MegaMoeSchedulerOptions(), early_replay_quant_experts=0,
+        backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="default")),
+    )
+    reference = replace(tuning, fuse_route_metadata=False, scheduler=baseline)
     with closing(MegaMoeExperts(**options, tuning_options=reference)) as original:
         expected = [_gradients(_apply_batch(original, batch), batch) for batch in batches]
-    with closing(MegaMoeExperts(**options, tuning_options=replace(tuning, fuse_route_metadata=True))) as fused:
+    with closing(MegaMoeExperts(**options, tuning_options=tuning)) as fused:
         with (patch("hyper_multicore.modules.mega_moe.route._start_dynamic_gather",
                     side_effect=AssertionError("unexpected count collective")),
               patch.object(ops, "bounded_indexed_route", side_effect=AssertionError("standalone metadata"))):
@@ -751,9 +755,10 @@ def test_mxfp8_fused_route_metadata():
         }
         tuning = MegaMoeTuningOptions(
             dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=4096,
+            device_route_receive_factor=1.25,  # The second microbatch uses random Top-K routes.
             forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
             scheduler=MegaMoeSchedulerOptions(
-                queue_ready_lookahead=8, early_replay_quant_experts=2,
+                queue_ready_lookahead=8,
                 priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}, routed=True),
             ),
         )

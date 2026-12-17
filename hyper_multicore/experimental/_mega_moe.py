@@ -72,7 +72,9 @@ class CubeScheduleOptions:
 class VectorScheduleOptions:
     """Set Vector order and select compute work eligible for idle communication AIVs.
 
-    The default uses the preset's placement. The swiglu_grad_quant option shares
+    When omitted, whole-expert MXFP8 backward uses swiglu_grad_quant.
+    Other phases retain preset placement. Set "default" to keep the preset
+    explicitly. The swiglu_grad_quant option shares
     up to half the partitions of the last half of the local experts, rounded
     down, with the same core's communication AIV during whole-expert MXFP8
     backward. Both Dispatch stages run first. Ready gradients precede deferred X
@@ -80,7 +82,7 @@ class VectorScheduleOptions:
     """
 
     order: _ExpertOrder | None = None
-    comm_aiv_work_sharing: Literal["default", "swiglu_grad_quant"] = "default"
+    comm_aiv_work_sharing: Literal["default", "swiglu_grad_quant"] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,8 @@ class MegaMoeSchedulerOptions:
         priority: Shared and routed expert scheduling options.
         early_replay_quant_experts: Number of local routed experts whose restored X columns
             are quantized immediately after their SwiGLU gradient tasks in each
-            math worker's primary queue. Zero keeps the default replay order. Counts above the
+            math worker's primary queue. Defaults to two for whole-expert routed priority
+            with input replay, otherwise zero. Zero defers all columns. Counts above the
             local expert count select all of them. Positive counts require whole-expert
             MXFP8 input replay and routed priority. Base windows from 1 to 256
             are supported. Math workers may look ahead up to 256 primary tasks.
@@ -127,7 +130,7 @@ class MegaMoeSchedulerOptions:
     nominal_schedule: bool | None = None
     lowering: Literal["auto", "dense", "compact"] = "auto"
     priority: MegaMoePriorityOptions = field(default_factory=MegaMoePriorityOptions)
-    early_replay_quant_experts: int = 0
+    early_replay_quant_experts: int | None = None
     forward: PhaseScheduleOptions | None = None
     backward: PhaseScheduleOptions | None = None
 
@@ -174,7 +177,8 @@ class MegaMoeTuningOptions:
             routing. Requires bounded_device routing and indexed MXFP8 Push. If omitted,
             all EP ranks must have equal input lengths on each call.
         device_route_receive_factor: Receive capacity multiplier for bounded indexed MXFP8
-            Push. Defaults to 1.25. Must be finite and at least 1.0. Capacity is capped
+            Push. Defaults to 1.0 for balanced routing. Set a larger finite value to
+            cover the peak incoming rows of skewed routes. Capacity is capped
             by distinct Top-K placement and rounded up to 128 rows. Overflow fails the call.
         expert_placement: BF16 HotReplica planner for a multi-rank EP group on ``ascend910_93``.
             None keeps experts on their home ranks.
@@ -182,7 +186,8 @@ class MegaMoeTuningOptions:
             "dedicated" reserves a separate bank for this executor's resource group.
         fuse_route_metadata: Build indexed Push records and exchange counts over UDMA
             inside the forward kernel. Requires bounded_device and whole-expert indexed
-            MXFP8 Push. EP1 uses local counts. Defaults to False.
+            MXFP8 Push. EP1 uses local counts. Enabled by default on this path only.
+            Set False to use the standalone metadata kernel.
             Optional tokens_per_expert must match the final Top-K IDs on each rank.
             A device-side rejection is terminal and requires a process restart.
     """
@@ -202,5 +207,5 @@ class MegaMoeTuningOptions:
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
     input_replay_dtype: Literal["bf16", "mxfp8"] = "bf16"
-    fuse_route_metadata: bool = False
+    fuse_route_metadata: bool | None = None
     device_route_receive_factor: float | None = None

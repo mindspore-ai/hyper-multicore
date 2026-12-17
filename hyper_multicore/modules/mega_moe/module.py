@@ -43,6 +43,7 @@ from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_t
 from .hot_replica.planner.api import BasePlanner
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .spec import (
+    MegaMoeSpec,
     _COMMUNICATION_SPLIT,
     _capacity_factor,
     _grow_source_capacity,
@@ -109,7 +110,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
     if tuning.dispatch_mode is None:
         tuning = replace(tuning, dispatch_mode="push" if tuning.expert_placement is not None else "pull")
-    scheduler = validate_schedule_options(tuning.scheduler)
+    scheduler = validate_schedule_options(tuning.scheduler, precision=precision)
     _validate_precision_schedule(precision, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
@@ -192,11 +193,11 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
     return recompute
 
 
-def _validate_device_route(tuning, compute_split, indexed_push):
+def _resolve_route_fusion(tuning, compute_split, indexed_push):
     """Bounded Push can reserve source tokens and destination rows independently."""
     if tuning.route_mode not in ("exact", "bounded_device"):
         raise ValueError("route_mode must be exact or bounded_device")
-    if not isinstance(tuning.fuse_route_metadata, bool):
+    if tuning.fuse_route_metadata is not None and not isinstance(tuning.fuse_route_metadata, bool):
         raise TypeError("fuse_route_metadata must be a bool")
     if tuning.fuse_route_metadata and compute_split is not None:
         raise ValueError("fuse_route_metadata requires whole-expert MXFP8 Push")
@@ -208,6 +209,9 @@ def _validate_device_route(tuning, compute_split, indexed_push):
             raise ValueError("Device route options require bounded_device route_mode")
         if not indexed_push:
             raise ValueError("Device route options require indexed MXFP8 Push")
+    if tuning.fuse_route_metadata is None:
+        return indexed_push and tuning.route_mode == "bounded_device" and compute_split is None
+    return tuning.fuse_route_metadata
 
 
 def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_push):
@@ -237,6 +241,19 @@ def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_pu
     return transport, indexed, dispatch_dtype, backward_dtype
 
 
+def _resolve_routed_replay(scheduler, replay, whole_expert):
+    """Apply early columns only when the routed replay schedule is active."""
+    count = scheduler.early_replay_quant_experts
+    routed = replay and scheduler.priority.routed and (
+        not whole_expert or scheduler.queue_ready_lookahead == 8 or bool(count))
+    if count and not (routed and whole_expert):
+        raise ValueError('Positive early_replay_quant_experts requires whole-expert MXFP8 input replay '
+                         'and routed priority')
+    if count is None:
+        count = 2 if routed and whole_expert else 0
+    return routed, count
+
+
 def _expert_specification(
     hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
     numerics, tuning, scheduler, recompute, activation_parameters, placement_options,
@@ -244,13 +261,15 @@ def _expert_specification(
     transport, indexed, dispatch_dtype, backward_dtype, indexed_push,
 ):
     """Bind validated constructor options into immutable execution choices."""
-    specification = {
+    replay = precision == "mxfp8" and recompute.permute and (tuning.dispatch_mode == "pull" or indexed_push)
+    routed, early_count = _resolve_routed_replay(scheduler, replay, compute_split is None)
+    return {
         'recompute': recompute,
         "route_mode": tuning.route_mode,
-        "fuse_route_metadata": tuning.fuse_route_metadata,
+        "fuse_route_metadata": _resolve_route_fusion(tuning, compute_split, indexed_push),
         "device_route_token_bound": tuning.device_route_token_bound,
         "device_route_receive_factor": _capacity_factor(
-            "device_route_receive_factor", tuning.device_route_receive_factor),
+            "device_route_receive_factor", tuning.device_route_receive_factor, MegaMoeSpec.device_route_receive_factor),
         "local_num_tokens": _COMMUNICATION_SPLIT,
         "hidden_size": hidden_size,
         "intermediate_size": intermediate_size,
@@ -283,27 +302,15 @@ def _expert_specification(
         "udma_dual_qp": None,
         "pair_peer_puts": None if compute_split is None else False,
         "ready_depth": scheduler.queue_ready_lookahead,
-        "prioritize_routed": (
-            scheduler.priority.routed and precision == "mxfp8"
-            and (tuning.dispatch_mode == "pull" or indexed_push)
-            and recompute.permute
-            and (compute_split is not None or scheduler.queue_ready_lookahead == 8
-                 or scheduler.early_replay_quant_experts > 0)
-        ),
+        "prioritize_routed": routed,
         "schedule_policy": scheduler.policy or "auto",
-        "early_replay_quant_experts": scheduler.early_replay_quant_experts,
+        "early_replay_quant_experts": early_count,
         "forward_schedule": scheduler.forward,
         "backward_schedule": scheduler.backward,
         "batch_experts": bool(scheduler.batch_experts),
         "nominal_schedule": bool(scheduler.nominal_schedule),
         "lowering": scheduler.lowering,
     }
-    if scheduler.early_replay_quant_experts and (
-        not specification['prioritize_routed'] or compute_split is not None
-    ):
-        raise ValueError('Positive early_replay_quant_experts requires whole-expert MXFP8 input replay '
-                         'and routed priority')
-    return specification
 
 
 class MegaMoeExperts(MulticoreModule):
@@ -382,7 +389,6 @@ class MegaMoeExperts(MulticoreModule):
         indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
         planner, ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, num_experts)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
-        _validate_device_route(tuning, compute_split, indexed_push)
         transport, indexed, dispatch_dtype, backward_dtype = _resolve_dispatch_options(
             tuning, precision, numerics, recompute, indexed_push,
         )
