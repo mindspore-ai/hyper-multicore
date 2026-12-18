@@ -86,6 +86,20 @@ _FLA_NPU_ARCH22_PATHS = (
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_layout.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_utils.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_base.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_common.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_cube.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_vector.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch22",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_common.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_cube.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h",
 )
 _HYPER_OPERATORS = (
     "hyper_mega_moe",
@@ -440,6 +454,8 @@ def _compose_hyper_multicore_ops(
     shutil.copytree(_MULTICORE_OPS / "common", kda_fs_root / "op_kernel" / "common")
     kda_root = source_root / "hyper_mega_kda"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_kda", kda_root)
+    kda_grad_root = source_root / "hyper_mega_kda_grad"
+    shutil.copytree(_MULTICORE_OPS / "hyper_mega_kda_grad", kda_grad_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", kda_root / "op_kernel" / "runtime")
     shutil.copytree(_MULTICORE_OPS / "common", kda_root / "op_kernel" / "common")
     shutil.copytree(_MULTICORE_OPS / "common", kda_root / "op_host" / "common")

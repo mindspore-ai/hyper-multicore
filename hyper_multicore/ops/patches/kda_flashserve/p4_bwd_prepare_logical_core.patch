@@ -1,0 +1,36 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_cube.h
+index 1d73c9f0..630bf7a0 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_cube.h
+@@ -38,9 +38,10 @@ public:
+         AllocateEvents<AscendC::HardEvent::FIX_M>(pipe_, cFree_, 2, true);
+         AllocateEvents<AscendC::HardEvent::M_FIX>(pipe_, resultReady_, 2, false);
+     }
+-    __aicore__ inline void Process()
++    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0)
+     {
+-        const int64_t block = AscendC::GetBlockIdx(), blocks = AscendC::GetBlockNum();
++        const int64_t block = (logicalCore >= 0) ? logicalCore : static_cast<int64_t>(AscendC::GetBlockIdx());
++        const int64_t blocks = (logicalCores > 0) ? logicalCores : static_cast<int64_t>(AscendC::GetBlockNum());
+         uint64_t generation = 0, formula = 0;
+         for (int64_t work = block; work < t_->workTaskNum; work += blocks) {
+             const int64_t window = work / t_->chunkTaskNum;
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_vector.h
+index cac29d60..d44aa0b8 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_vector.h
+@@ -26,10 +26,11 @@ public:
+         for (uint16_t record = 0; record < 4; ++record)
+             AscendC::CrossCoreSetFlag<CROSS_MODE, PIPE_MTE2>(FREE_BASE + record);
+     }
+-    __aicore__ inline void Process()
++    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0)
+     {
+-        const int64_t block = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+-        const int64_t blocks = AscendC::GetBlockNum();
++        const int64_t block = (logicalCore >= 0) ? logicalCore
++            : static_cast<int64_t>(AscendC::GetBlockIdx() / AscendC::GetSubBlockNum());
++        const int64_t blocks = (logicalCores > 0) ? logicalCores : static_cast<int64_t>(AscendC::GetBlockNum());
+         const uint32_t aiv = AscendC::GetSubBlockIdx();
+         uint64_t generation = 0;
+         for (int64_t work = block; work < t_->workTaskNum; work += blocks) {

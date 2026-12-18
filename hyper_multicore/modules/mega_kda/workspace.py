@@ -38,7 +38,6 @@ def compute_bwd_cache_bytes(seq_len: int, num_heads: int, total_chunks: int, sav
     b128_bf16 = align_up(hs * 128 * 2)
     b128_fp32 = align_up(hs * 128 * 4)
     b64_bf16 = align_up(hs * 64 * 2)
-    b1_bf16 = align_up(hs * 2)
     b1_fp32 = align_up(hs * 4)
     b_h = align_up(total_chunks * num_heads * 128 * 128 * 2)
 
@@ -48,12 +47,12 @@ def compute_bwd_cache_bytes(seq_len: int, num_heads: int, total_chunks: int, sav
         + b128_bf16     # gHm
         + b1_fp32       # betaEff (FP32)
         + b64_bf16      # aqk
-        + b128_bf16     # u
+        + b64_bf16      # akk (needed by P6 and P7)
         + b_h           # h
         + b128_bf16     # vNew
         + b128_bf16     # oAttn
         + b1_fp32       # oRstd
     )
     if save_mode == FS_SAVE_MODE_SAVE:
-        total += b128_fp32 + b64_bf16 + 3 * b128_bf16  # gk, akk, w, qg, kg
+        total += b128_fp32 + 3 * b128_bf16  # gk, w, qg, kg
     return total

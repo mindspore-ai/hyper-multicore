@@ -1,0 +1,55 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_cube.h b/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_cube.h
+index bafced16..8b2dfed4 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_cube.h
+@@ -68,6 +68,7 @@ public:
+         uint64_t chunkSize;
+         uint64_t usedAic;
+         int64_t isVariable;
++        uint32_t logicalCoreId = 0xFFFFFFFFu;
+     };
+ 
+     template <int32_t CORE_TYPE = g_coreType>
+@@ -77,7 +78,7 @@ public:
+     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const &params)
+     {
+         Arch::Resource<ArchTag> resource;
+-        uint32_t coreIdx = AscendC::GetBlockIdx();
++        uint32_t coreIdx = (params.logicalCoreId != 0xFFFFFFFFu) ? params.logicalCoreId : AscendC::GetBlockIdx();
+         const uint32_t coreNumAic = params.usedAic > 0 ? static_cast<uint32_t>(params.usedAic)
+                                                         : AscendC::GetBlockNum();
+         if (coreIdx >= coreNumAic) return;
+@@ -186,7 +187,7 @@ public:
+         isVariable_ = tiling->isVariable;
+     }
+ 
+-    __aicore__ inline void Process()
++    __aicore__ inline void Process(uint32_t logicalCoreId = 0xFFFFFFFFu)
+     {
+         using LayoutTagA = layout::RowMajor;
+         using LayoutTagKbg = layout::RowMajor;
+@@ -224,7 +225,7 @@ public:
+         typename MatmulKernel::Params param{
+             a_, MakeLayoutFromTag(tagA), workspace_, MakeLayoutFromTag(tagVb), u_, MakeLayoutFromTag(tagU),
+             MakeLayoutFromTag(tagKbg), w_, MakeLayoutFromTag(tagW),
+-            cuSeqlens_, chunkIndices_, chunkNum_, B_, Hv_, T_, K_, V_, chunkSize_, usedAic_, isVariable_};
++            cuSeqlens_, chunkIndices_, chunkNum_, B_, Hv_, T_, K_, V_, chunkSize_, usedAic_, isVariable_, logicalCoreId};
+         kernel(param);
+     }
+ 
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h
+index 702921b6..259ac82d 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h
+@@ -65,9 +65,9 @@ public:
+         gateScale_ = lowerBound_ * (useExp2_ ? KDA_BWD_RECOMPUTE_RCP_LN2 : 1.0f);
+     }
+ 
+-    __aicore__ inline void Process()
++    __aicore__ inline void Process(uint32_t logicalCoreId = 0xFFFFFFFFu)
+     {
+-        const uint32_t coreIdx = GetBlockIdx() / GetSubBlockNum();
++        const uint32_t coreIdx = (logicalCoreId != 0xFFFFFFFFu) ? logicalCoreId : (GetBlockIdx() / GetSubBlockNum());
+         const uint32_t coreNumAic = tiling_->usedAic;
+         if (coreIdx >= coreNumAic) return;
+         const uint64_t groupsPerChunk = (Hv_ + RECOMPUTE_HEADS_PER_GROUP - 1) / RECOMPUTE_HEADS_PER_GROUP;

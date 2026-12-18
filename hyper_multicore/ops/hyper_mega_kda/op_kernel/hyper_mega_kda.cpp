@@ -100,12 +100,12 @@ __aicore__ inline FsFwdArena ResolveFwdArena(GM_ADDR bwdCache, GM_ADDR userWs,
   a.kRstd       = (c.kRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.kRstdOff) : nullptr;
   a.gHm         = PickArenaAddr(bwdCache, userWs, c.gHmOff, w.gHmOff);
   a.betaHm      = userWs + w.betaHmOff;
-  a.betaEff     = (c.betaEffOff != FS_INVALID_OFFSET) ? (bwdCache + c.betaEffOff) : nullptr;
+  a.betaEff     = PickArenaAddr(bwdCache, userWs, c.betaEffOff, w.betaEffOff);
   a.gk          = PickArenaAddr(bwdCache, userWs, c.gkOff, w.gkOff);
   a.aqk         = PickArenaAddr(bwdCache, userWs, c.aqkOff, w.aqkOff);
   a.akk         = PickArenaAddr(bwdCache, userWs, c.akkOff, w.akkOff);
   a.w           = PickArenaAddr(bwdCache, userWs, c.wOff, w.wOff);
-  a.u           = PickArenaAddr(bwdCache, userWs, c.uOff, w.uOff);
+  a.u           = userWs + w.uOff;
   a.qg          = PickArenaAddr(bwdCache, userWs, c.qgOff, w.qgOff);
   a.kg          = PickArenaAddr(bwdCache, userWs, c.kgOff, w.kgOff);
   a.qgScaled    = userWs + w.qgScaledOff;

@@ -43,6 +43,7 @@ set(CANN_ARCH_LIBRARY
 set(OP_SCHEMA_SOURCES
     ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_fs_core/op_host/hyper_mega_kda_fs_core_def.cpp
     ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda/op_host/hyper_mega_kda_def.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_grad/op_host/hyper_mega_kda_grad_def.cpp
     ${FWD_HOST}/hyper_mega_moe_def.cpp
     ${FWD_HOST}/hyper_mega_moe_infershape.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_def.cpp
@@ -61,6 +62,7 @@ set(OP_SCHEMA_SOURCES
 set(OP_TILING_SOURCES
     ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_fs_core/op_host/hyper_mega_kda_fs_core_tiling.cpp
     ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda/op_host/hyper_mega_kda_tiling.cpp
+    ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_grad/op_host/hyper_mega_kda_grad_tiling.cpp
     ${FWD_HOST}/hyper_mega_moe_tiling.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_tiling.cpp
     ${MHC_HOST}/hyper_mega_mhc_tiling.cpp
@@ -120,7 +122,7 @@ foreach(hp_soc IN LISTS HP_MULTICORE_REGISTERED_SOCS)
 endforeach()
 
 set(KDA_ACLNN_SOURCES)
-foreach(kda_op IN ITEMS hyper_mega_kda_fs_core hyper_mega_kda)
+foreach(kda_op IN ITEMS hyper_mega_kda_fs_core hyper_mega_kda hyper_mega_kda_grad)
     set(kda_input "${ASCEND_AUTOGEN_PATH}/aclnn_${kda_op}.cpp")
     set(kda_output "${CMAKE_CURRENT_BINARY_DIR}/aclnn_${kda_op}.cpp")
     set(kda_filter "${CMAKE_CURRENT_LIST_DIR}/filter_kda_ops_info.py")

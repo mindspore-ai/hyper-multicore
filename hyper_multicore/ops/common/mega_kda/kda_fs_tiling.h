@@ -44,6 +44,8 @@ constexpr uint32_t KDA_FS_FLAG_USE_INIT_STATE  = 1U << 1;
 constexpr uint32_t KDA_FS_FLAG_STORE_FINAL_ST  = 1U << 2;
 constexpr uint32_t KDA_FS_FLAG_HAS_CONV_STATE  = 1U << 3;
 constexpr uint32_t KDA_FS_FLAG_STORE_FINAL_CV  = 1U << 4;
+constexpr uint32_t KDA_FS_FLAG_HAS_DHT         = 1U << 5;
+constexpr uint32_t KDA_FS_FLAG_STORE_DH0       = 1U << 6;
 
 }  // namespace MulticoreKdaFs
 

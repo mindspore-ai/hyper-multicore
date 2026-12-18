@@ -109,6 +109,7 @@ add_library(hyper_multicore_torch SHARED
     csrc/mega_mhc.cpp
     csrc/mega_kda_fs_core.cpp
     csrc/mega_kda.cpp
+    csrc/mega_kda_grad.cpp
     csrc/mega_moe.cpp
     csrc/mega_moe_grad.cpp
     csrc/moe_token_permute_grad.cpp

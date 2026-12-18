@@ -352,6 +352,38 @@
             "architectures": [
               "arch22"
             ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p4_bwd_prepare_logical_core.patch",
+            "sha256": "4fb0c1ee5bd7e3b87cefd9c0329f12fd2c1477a5baf5368c2c05984903fb9c8e",
+            "purpose": "add logicalCore/logicalCores parameters to arch22 chunk_kda_bwd_prepare cube/vector",
+            "architectures": [
+              "arch22"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p5_bwd_dhu_logical_core.patch",
+            "sha256": "05f953dc47a250f3a03ebeca01d3fedfd072b56d143c5de5e3113e6f878be4a9",
+            "purpose": "add logicalCore/logicalCores, skipDh0Clear, and embedded guard to chunk_gated_delta_rule_bwd_dhu",
+            "architectures": [
+              "arch22"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p6_bwd_finalize_logical_core.patch",
+            "sha256": "5f25b6c003d806261233b233d0ea10db6841c3392ca281fe1069678fb602986c",
+            "purpose": "add logicalCoreId and skipStage12 to arch22 chunk_kda_bwd_finalize to eliminate SyncAll",
+            "architectures": [
+              "arch22"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p7_bwd_recompute_logical_core.patch",
+            "sha256": "f6a26a489a7a1b65feb582371d720162b9ea4440addafcfe272bfd81b8902a13",
+            "purpose": "add logicalCoreId parameter to chunk_kda_bwd_recompute cube/vector",
+            "architectures": [
+              "arch22"
+            ]
           }
         ],
         "upgrade_policy": "preserve arch22 task-local logical core binding and 0-SyncAll clean-exit contracts"

@@ -1,132 +1,232 @@
 # Copyright 2026 Huawei Technologies Co., Ltd
 # Licensed under the Apache License, Version 2.0.
-"""Flashserve-native fused MegaKda module (ShortConv+L2Norm + KDA Core + GatedRMSNorm)."""
+"""Flashserve-native HyperMegaKda PyTorch nn.Module (Phase 2 Fwd + Phase 3 Bwd)."""
 from __future__ import annotations
 
-from collections.abc import Sequence
 import math
-import os
-from typing import Any
-
+from typing import Sequence
 import torch
-from torch import nn
+import torch.nn as nn
 
-from hyper_multicore.modules.mega_kda.plan import (
+from hyper_multicore.torch.ops import (
+    mega_kda as mega_kda_op,
+    mega_kda_grad as mega_kda_grad_op,
+)
+from .plan import (
     KDA_FS_FLAG_BETA_SIGMOID,
     KDA_FS_FLAG_HAS_CONV_STATE,
     KDA_FS_FLAG_STORE_FINAL_CV,
     KDA_FS_FLAG_STORE_FINAL_ST,
     KDA_FS_FLAG_USE_INIT_STATE,
+    build_bwd_schedule,
     build_fwd_schedule,
 )
-from hyper_multicore.modules.mega_kda.workspace import (
+from .workspace import (
     FS_SAVE_MODE_INFER,
     compute_bwd_cache_bytes,
     resolve_save_mode,
 )
-from hyper_multicore.torch.ops import mega_kda as mega_kda_op
+
+
+def _ensure_zero_offset_contiguous(t: torch.Tensor) -> torch.Tensor:
+    if t.is_contiguous() and t.storage_offset() == 0:
+        return t
+    return t.contiguous().clone()
 
 
 def _detect_num_cube_cores(device: torch.device) -> int:
-    from hyper_multicore._device import device_core_limit  # pylint: disable=import-outside-toplevel
-    return int(device_core_limit(device, "cube_core_num"))
+    try:
+        import torch_npu
+        props = torch_npu.npu.get_device_properties(device)
+        if hasattr(props, "cube_core_num") and int(props.cube_core_num) > 0:
+            return int(props.cube_core_num)
+    except Exception:
+        pass
+    return 24
 
 
-def _ensure_zero_offset_contiguous(tensor: torch.Tensor) -> torch.Tensor:
-    contig = tensor.contiguous()
-    return contig.clone() if contig.storage_offset() != 0 else contig
+def build_chunk_indices(cu_seqlens: Sequence[int], chunk_size: int = 64) -> list[int]:
+    indices: list[int] = []
+    for seq_idx in range(len(cu_seqlens) - 1):
+        seg_len = int(cu_seqlens[seq_idx + 1]) - int(cu_seqlens[seq_idx])
+        num_c = (seg_len + chunk_size - 1) // chunk_size
+        for local_c in range(num_c):
+            indices.extend((seq_idx, local_c))
+    return indices
 
 
-def _build_cu_seqlens_and_chunk_indices(
-    cu_seqlens: torch.Tensor | Sequence[int],
-    seq_len: int,
-    chunk_size: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-    if isinstance(cu_seqlens, torch.Tensor):
-        cu_list = [int(x) for x in cu_seqlens.detach().cpu().tolist()]
-    else:
-        cu_list = [int(x) for x in cu_seqlens]
-    if len(cu_list) < 2 or cu_list[0] != 0 or cu_list[-1] != seq_len:
-        raise ValueError(f"cu_seqlens must start at 0 and end at {seq_len}, got {cu_list}")
-    rows: list[list[int]] = []
-    for s in range(len(cu_list) - 1):
-        seg_len = cu_list[s + 1] - cu_list[s]
-        if seg_len <= 0:
-            raise ValueError(f"cu_seqlens must be strictly increasing, got {cu_list}")
-        n_chunks = (seg_len + chunk_size - 1) // chunk_size
-        for c in range(n_chunks):
-            rows.append([s, c])
-    cu_t = torch.tensor(cu_list, dtype=torch.int64, device=device)
-    ci_t = torch.tensor(rows, dtype=torch.int64, device=device)
-    return cu_t, ci_t, len(cu_list) - 1, len(rows)
+class _MegaKdaAutogradFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q2d: torch.Tensor,
+        k2d: torch.Tensor,
+        v2d: torch.Tensor,
+        g2d: torch.Tensor,
+        beta2d: torch.Tensor,
+        g_out2d: torch.Tensor,
+        w_conv_q: torch.Tensor,
+        w_conv_k: torch.Tensor,
+        w_conv_v: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        o_norm_weight: torch.Tensor,
+        module: "MegaKda",
+        cu_seqlens_list: tuple[int, ...] | None,
+        save_mode_int: int,
+    ) -> torch.Tensor:
+        out, _fh, _fc, bwd_cache, meta = module._launch_fwd_single(
+            q2d, k2d, v2d, g2d, beta2d, g_out2d,
+            w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+            cu_seqlens_list=cu_seqlens_list,
+            save_mode_int=save_mode_int,
+            initial_state=None,
+            conv_state=None,
+            return_final_state=False,
+        )
+        cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, num_cores = meta
+        ctx.module = module
+        ctx.meta = (seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int)
+        ctx.w_dtypes = (w_conv_q.dtype, w_conv_k.dtype, w_conv_v.dtype, o_norm_weight.dtype)
+        ctx.save_for_backward(
+            q2d, k2d, v2d, g2d, beta2d, g_out2d,
+            w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+            cu_t, ci_t, bwd_cache,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out2d: torch.Tensor):
+        (
+            q2d, k2d, v2d, g2d, beta2d, g_out2d,
+            w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
+            cu_t, ci_t, bwd_cache,
+        ) = ctx.saved_tensors
+        seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int = ctx.meta
+        module: MegaKda = ctx.module
+        device = q2d.device
+        dummies = module._get_dummies(device)
+
+        bwd_sched = build_bwd_schedule(
+            num_cube_cores=num_cores,
+            num_heads=module.num_heads,
+            seq_len=seq_len,
+            seq_num=seq_num,
+            total_chunks=total_chunks,
+            is_varlen=is_varlen,
+            save_mode=save_mode_int,
+            flags=KDA_FS_FLAG_BETA_SIGMOID,
+            lower_bound=module.lower_bound,
+            scale=module.scale,
+            qk_eps=module.qk_norm_eps,
+            norm_eps=module.rms_norm_eps,
+            device=device,
+        )
+
+        events = torch.zeros((bwd_sched.event_capacity,), dtype=torch.int32, device=device)
+        d_q = torch.empty_like(q2d)
+        d_k = torch.empty_like(k2d)
+        d_v = torch.empty_like(v2d)
+        d_g = torch.empty_like(g2d)
+        d_beta = torch.empty_like(beta2d)
+        d_g_out = torch.empty_like(g_out2d)
+        d_wcq = torch.empty((module.num_heads * module.head_dim, module.conv_size), dtype=torch.float32, device=device)
+        d_wck = torch.empty((module.num_heads * module.head_dim, module.conv_size), dtype=torch.float32, device=device)
+        d_wcv = torch.empty((module.num_heads * module.head_dim, module.conv_size), dtype=torch.float32, device=device)
+        d_a_log = torch.empty((module.num_heads,), dtype=torch.float32, device=device)
+        d_dt_bias = torch.empty((module.num_heads * module.head_dim,), dtype=torch.float32, device=device)
+        d_o_norm_w = torch.empty((module.head_dim,), dtype=torch.float32, device=device)
+
+        mega_kda_grad_op(
+            _ensure_zero_offset_contiguous(d_out2d),
+            _ensure_zero_offset_contiguous(q2d),
+            _ensure_zero_offset_contiguous(k2d),
+            _ensure_zero_offset_contiguous(v2d),
+            _ensure_zero_offset_contiguous(g2d),
+            _ensure_zero_offset_contiguous(beta2d),
+            _ensure_zero_offset_contiguous(g_out2d),
+            _ensure_zero_offset_contiguous(w_conv_q),
+            _ensure_zero_offset_contiguous(w_conv_k),
+            _ensure_zero_offset_contiguous(w_conv_v),
+            _ensure_zero_offset_contiguous(a_log),
+            _ensure_zero_offset_contiguous(dt_bias),
+            _ensure_zero_offset_contiguous(o_norm_weight),
+            cu_t, ci_t,
+            bwd_sched.tiling_table, bwd_sched.runtime_config,
+            events, dummies["diag"], bwd_cache,
+            dummies["dht"], dummies["dh0"],
+            d_q, d_k, d_v, d_g, d_beta, d_g_out,
+            d_wcq, d_wck, d_wcv, d_a_log, d_dt_bias, d_o_norm_w,
+            bwd_sched.num_cube_cores, module.num_heads, seq_len, total_chunks, save_mode_int,
+        )
+
+        wq_dt, wk_dt, wv_dt, on_dt = ctx.w_dtypes
+        return (
+            d_q, d_k, d_v, d_g, d_beta, d_g_out,
+            d_wcq.to(wq_dt), d_wck.to(wk_dt), d_wcv.to(wv_dt),
+            d_a_log.to(a_log.dtype), d_dt_bias.to(dt_bias.dtype), d_o_norm_w.to(on_dt),
+            None, None, None,
+        )
 
 
 class MegaKda(nn.Module):
-    """Fused KDA core layer powered by flashserve arch22 kernels & AIMIX C-V overlap."""
+    """Fused KDA layer backed by flashserve AscendC kernels (P1-P7) and AIMIX runtime."""
 
     def __init__(
         self,
-        num_heads: int,
+        num_heads: int = 32,
         head_dim: int = 128,
-        *,
-        conv_size: int = 4,
         chunk_size: int = 64,
-        head_groups: int = 2,
-        cp_size: int = 1,
-        cp_rank: int = 0,
-        cp_mode: str = "auto",
-        cp_group: Any = None,
-        lower_bound: float | None = -5.0,
-        rms_norm_eps: float = 1e-5,
-        qk_norm_eps: float = 1e-6,
+        conv_size: int = 4,
+        *,
+        lower_bound: float = -5.0,
         scale: float | None = None,
+        qk_norm_eps: float = 1e-6,
+        rms_norm_eps: float = 1e-5,
         save_mode: str = "save",
+        head_groups: int = 2,
         num_cube_cores: int | None = None,
+        dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        if head_dim != 128 or chunk_size != 64 or conv_size != 4:
-            raise ValueError(
-                f"MegaKda requires head_dim=128, chunk_size=64, conv_size=4; "
-                f"got {head_dim}, {chunk_size}, {conv_size}"
-            )
-        if num_heads <= 0:
-            raise ValueError(f"num_heads must be positive, got {num_heads}")
+        if head_dim != 128:
+            raise ValueError(f"Flashserve MegaKda requires head_dim=128, got {head_dim}")
+        if chunk_size != 64:
+            raise ValueError(f"Flashserve MegaKda requires chunk_size=64, got {chunk_size}")
+        if conv_size != 4:
+            raise ValueError(f"Flashserve MegaKda requires conv_size=4, got {conv_size}")
+
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
-        self.proj_dim = self.num_heads * self.head_dim
-        self.conv_size = int(conv_size)
         self.chunk_size = int(chunk_size)
-        self.head_groups = int(head_groups)
-        self.cp_size = int(cp_size)
-        self.cp_rank = int(cp_rank)
-        self.cp_mode = str(cp_mode)
-        self.cp_group = cp_group
-        self.lower_bound = -5.0 if lower_bound is None else float(lower_bound)
-        self.rms_norm_eps = float(rms_norm_eps)
+        self.conv_size = int(conv_size)
+        self.lower_bound = float(lower_bound)
+        self.scale = float(scale if scale is not None else (head_dim ** -0.5))
         self.qk_norm_eps = float(qk_norm_eps)
-        self.scale = (1.0 / math.sqrt(self.head_dim)) if scale is None else float(scale)
-        self.save_mode = os.environ.get("HYPER_MEGA_KDA_SAVE_MODE", save_mode)
+        self.rms_norm_eps = float(rms_norm_eps)
+        self.save_mode = str(save_mode)
+        self.head_groups = int(head_groups)
         self._num_cube_cores_override = num_cube_cores
 
-        dev = torch.device(device) if device is not None else None
-        self.q_conv1d_weight = nn.Parameter(torch.empty((self.proj_dim, self.conv_size), dtype=torch.bfloat16, device=dev))
-        self.k_conv1d_weight = nn.Parameter(torch.empty((self.proj_dim, self.conv_size), dtype=torch.bfloat16, device=dev))
-        self.v_conv1d_weight = nn.Parameter(torch.empty((self.proj_dim, self.conv_size), dtype=torch.bfloat16, device=dev))
-        self.A_log = nn.Parameter(torch.empty((self.num_heads,), dtype=torch.float32, device=dev))
-        self.dt_bias = nn.Parameter(torch.empty((self.proj_dim,), dtype=torch.float32, device=dev))
-        self.o_norm_weight = nn.Parameter(torch.ones((self.head_dim,), dtype=torch.bfloat16, device=dev))
-        self.reset_parameters()
+        factory = {"device": device, "dtype": dtype}
+        hd = self.num_heads * self.head_dim
+        self.q_conv1d_weight = nn.Parameter(torch.empty((hd, conv_size), **factory))
+        self.k_conv1d_weight = nn.Parameter(torch.empty((hd, conv_size), **factory))
+        self.v_conv1d_weight = nn.Parameter(torch.empty((hd, conv_size), **factory))
+        self.A_log = nn.Parameter(torch.empty((self.num_heads,), device=device, dtype=torch.float32))
+        self.dt_bias = nn.Parameter(torch.empty((hd,), device=device, dtype=torch.float32))
+        self.o_norm_weight = nn.Parameter(torch.ones((head_dim,), **factory))
 
+        self.reset_parameters()
         self._dummy_cache: dict[str, dict[str, torch.Tensor]] = {}
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
-            nn.init.normal_(self.q_conv1d_weight, mean=0.0, std=0.1)
-            nn.init.normal_(self.k_conv1d_weight, mean=0.0, std=0.1)
-            nn.init.normal_(self.v_conv1d_weight, mean=0.0, std=0.1)
-            self.A_log.uniform_(-1.5, -0.5)
+            std = 1.0 / math.sqrt(self.conv_size)
+            for p in (self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight):
+                p.uniform_(-std, std)
+            self.A_log.uniform_(-1.0, 0.0)
             self.dt_bias.zero_()
             self.o_norm_weight.fill_(1.0)
 
@@ -136,21 +236,28 @@ class MegaKda(nn.Module):
         if d is None:
             d = {
                 "cu": torch.zeros((2,), dtype=torch.int64, device=device),
-                "ci": torch.zeros((1, 2), dtype=torch.int64, device=device),
-                "diag": torch.zeros((256,), dtype=torch.int32, device=device),
-                "cache": torch.empty((64,), dtype=torch.uint8, device=device),
-                "init_state": torch.zeros((1,), dtype=torch.float32, device=device),
-                "conv_state": torch.zeros((1,), dtype=torch.bfloat16, device=device),
-                "final_state": torch.zeros((1,), dtype=torch.float32, device=device),
-                "final_conv": torch.zeros((1,), dtype=torch.bfloat16, device=device),
+                "ci": torch.zeros((2,), dtype=torch.int64, device=device),
+                "diag": torch.zeros((64,), dtype=torch.int32, device=device),
+                "cache": torch.zeros((64,), dtype=torch.uint8, device=device),
+                "init": torch.zeros((1,), dtype=torch.float32, device=device),
+                "conv": torch.zeros((1,), dtype=torch.bfloat16, device=device),
+                "dht": torch.zeros((1,), dtype=torch.float32, device=device),
+                "dh0": torch.zeros((1,), dtype=torch.bfloat16, device=device),
             }
             self._dummy_cache[key] = d
         return d
 
-    def release_resources(self) -> None:
-        self._dummy_cache.clear()
+    def _normalize_cu_seqlens(
+        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int
+    ) -> tuple[int, ...] | None:
+        if cu_seqlens is None:
+            return None
+        cu_list = [int(x) for x in (cu_seqlens.detach().cpu().tolist() if isinstance(cu_seqlens, torch.Tensor) else cu_seqlens)]
+        if len(cu_list) < 2 or cu_list[0] != 0 or cu_list[-1] != seq_len:
+            raise ValueError(f"Invalid cu_seqlens={cu_list} for seq_len={seq_len}")
+        return tuple(cu_list)
 
-    def _run_single_sequence(
+    def _launch_fwd_single(
         self,
         q2d: torch.Tensor,
         k2d: torch.Tensor,
@@ -158,49 +265,66 @@ class MegaKda(nn.Module):
         g2d: torch.Tensor,
         beta2d: torch.Tensor,
         g_out2d: torch.Tensor,
+        w_conv_q: torch.Tensor,
+        w_conv_k: torch.Tensor,
+        w_conv_v: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        o_norm_weight: torch.Tensor,
         *,
-        cu_seqlens: torch.Tensor | Sequence[int] | None,
+        cu_seqlens_list: tuple[int, ...] | None,
         save_mode_int: int,
         initial_state: torch.Tensor | None,
         conv_state: torch.Tensor | None,
         return_final_state: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, tuple]:
         device = q2d.device
         seq_len = int(q2d.shape[0])
         num_cores = self._num_cube_cores_override or _detect_num_cube_cores(device)
         dummies = self._get_dummies(device)
 
-        is_varlen = cu_seqlens is not None
+        is_varlen = cu_seqlens_list is not None
         if is_varlen:
-            cu_t, ci_t, seq_num, total_chunks = _build_cu_seqlens_and_chunk_indices(
-                cu_seqlens, seq_len, self.chunk_size, device
-            )
+            assert cu_seqlens_list is not None
+            seq_num = len(cu_seqlens_list) - 1
+            ci_list = build_chunk_indices(cu_seqlens_list, self.chunk_size)
+            total_chunks = len(ci_list) // 2
+            cu_t = torch.tensor(cu_seqlens_list, dtype=torch.int64, device=device)
+            ci_t = torch.tensor(ci_list, dtype=torch.int64, device=device)
         else:
-            cu_t, ci_t = dummies["cu"], dummies["ci"]
             seq_num = 1
             total_chunks = (seq_len + self.chunk_size - 1) // self.chunk_size
+            cu_t = dummies["cu"]
+            ci_t = dummies["ci"]
 
         flags = KDA_FS_FLAG_BETA_SIGMOID
-        use_init = initial_state is not None
-        has_conv = conv_state is not None
-        if use_init:
+        if initial_state is not None:
             flags |= KDA_FS_FLAG_USE_INIT_STATE
-            init_t = _ensure_zero_offset_contiguous(initial_state.to(dtype=torch.float32))
+            init_t = _ensure_zero_offset_contiguous(initial_state.to(torch.float32))
         else:
-            init_t = dummies["init_state"]
-        if has_conv:
+            init_t = dummies["init"]
+
+        if conv_state is not None:
             flags |= KDA_FS_FLAG_HAS_CONV_STATE
-            conv_t = _ensure_zero_offset_contiguous(conv_state.to(dtype=torch.bfloat16))
+            conv_t = _ensure_zero_offset_contiguous(conv_state.to(torch.bfloat16))
         else:
-            conv_t = dummies["conv_state"]
+            conv_t = dummies["conv"]
 
         if return_final_state:
             flags |= KDA_FS_FLAG_STORE_FINAL_ST | KDA_FS_FLAG_STORE_FINAL_CV
-            final_state_out = torch.empty((seq_num, self.num_heads, 128, 128), dtype=torch.float32, device=device)
-            final_conv_out = torch.empty((self.num_heads, 3, 3, 128), dtype=torch.bfloat16, device=device)
+            final_state_out = torch.empty(
+                (seq_num, self.num_heads, self.head_dim, self.head_dim),
+                dtype=torch.float32,
+                device=device,
+            )
+            final_conv_out = torch.empty(
+                (self.num_heads, 3, 3, self.head_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
         else:
-            final_state_out = dummies["final_state"]
-            final_conv_out = dummies["final_conv"]
+            final_state_out = dummies["init"]
+            final_conv_out = dummies["conv"]
 
         sched = build_fwd_schedule(
             num_cube_cores=num_cores,
@@ -234,12 +358,12 @@ class MegaKda(nn.Module):
             _ensure_zero_offset_contiguous(g2d),
             _ensure_zero_offset_contiguous(beta2d),
             _ensure_zero_offset_contiguous(g_out2d),
-            _ensure_zero_offset_contiguous(self.q_conv1d_weight),
-            _ensure_zero_offset_contiguous(self.k_conv1d_weight),
-            _ensure_zero_offset_contiguous(self.v_conv1d_weight),
-            _ensure_zero_offset_contiguous(self.A_log),
-            _ensure_zero_offset_contiguous(self.dt_bias),
-            _ensure_zero_offset_contiguous(self.o_norm_weight),
+            _ensure_zero_offset_contiguous(w_conv_q),
+            _ensure_zero_offset_contiguous(w_conv_k),
+            _ensure_zero_offset_contiguous(w_conv_v),
+            _ensure_zero_offset_contiguous(a_log),
+            _ensure_zero_offset_contiguous(dt_bias),
+            _ensure_zero_offset_contiguous(o_norm_weight),
             cu_t, ci_t,
             sched.tiling_table, sched.runtime_config,
             events, dummies["diag"], bwd_cache,
@@ -247,12 +371,53 @@ class MegaKda(nn.Module):
             out,
             sched.num_cube_cores, self.num_heads, seq_len, total_chunks, save_mode_int,
         )
+        meta = (cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, sched.num_cube_cores)
         return (
             out,
             final_state_out if return_final_state else None,
             final_conv_out if return_final_state else None,
             bwd_cache,
+            meta,
         )
+
+    def _run_single_sequence(
+        self,
+        q2d: torch.Tensor,
+        k2d: torch.Tensor,
+        v2d: torch.Tensor,
+        g2d: torch.Tensor,
+        beta2d: torch.Tensor,
+        g_out2d: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor | Sequence[int] | None,
+        save_mode_int: int,
+        initial_state: torch.Tensor | None,
+        conv_state: torch.Tensor | None,
+        return_final_state: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        cu_list = self._normalize_cu_seqlens(cu_seqlens, int(q2d.shape[0]))
+        if save_mode_int != FS_SAVE_MODE_INFER:
+            if initial_state is not None or conv_state is not None or return_final_state:
+                raise NotImplementedError("Training autograd with initial_state/conv_state is not yet enabled")
+            out = _MegaKdaAutogradFn.apply(
+                q2d, k2d, v2d, g2d, beta2d, g_out2d,
+                self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
+                self.A_log, self.dt_bias, self.o_norm_weight,
+                self, cu_list, save_mode_int,
+            )
+            return out, None, None
+
+        out, fh, fc, _, _ = self._launch_fwd_single(
+            q2d, k2d, v2d, g2d, beta2d, g_out2d,
+            self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
+            self.A_log, self.dt_bias, self.o_norm_weight,
+            cu_seqlens_list=cu_list,
+            save_mode_int=save_mode_int,
+            initial_state=initial_state,
+            conv_state=conv_state,
+            return_final_state=return_final_state,
+        )
+        return out, fh, fc
 
     def forward(
         self,
@@ -283,7 +448,7 @@ class MegaKda(nn.Module):
         if was_3d:
             bsz = int(q.shape[0])
             if bsz == 1:
-                out, fh, fc, _ = self._run_single_sequence(
+                out, fh, fc = self._run_single_sequence(
                     q.squeeze(0), k.squeeze(0), v.squeeze(0),
                     g.squeeze(0), beta.squeeze(0), g_out.squeeze(0),
                     cu_seqlens=cu, save_mode_int=eff_save_mode,
@@ -298,7 +463,7 @@ class MegaKda(nn.Module):
             for b_idx in range(bsz):
                 init_b = None if initial_state is None else initial_state[b_idx:b_idx + 1]
                 conv_b = None if conv_state is None else conv_state[b_idx]
-                o_b, fh_b, fc_b, _ = self._run_single_sequence(
+                o_b, fh_b, fc_b = self._run_single_sequence(
                     q[b_idx], k[b_idx], v[b_idx], g[b_idx], beta[b_idx], g_out[b_idx],
                     cu_seqlens=None, save_mode_int=eff_save_mode,
                     initial_state=init_b, conv_state=conv_b,
@@ -313,7 +478,7 @@ class MegaKda(nn.Module):
                 return out_all, torch.stack(fhs, dim=0), torch.stack(fcs, dim=0)
             return out_all
 
-        out, fh, fc, _ = self._run_single_sequence(
+        out, fh, fc = self._run_single_sequence(
             q, k, v, g, beta, g_out,
             cu_seqlens=cu, save_mode_int=eff_save_mode,
             initial_state=initial_state, conv_state=conv_state,
