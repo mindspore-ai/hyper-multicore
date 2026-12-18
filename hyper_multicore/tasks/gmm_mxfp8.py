@@ -28,6 +28,7 @@ MX_GMM_VERSION = 1
 MX_GMM_TASK_TYPE = 142
 MX_GMM_MAX_BUFFERS = 64
 MX_GMM_DYNAMIC_GROUP = 1
+MX_GMM_PREZEROED_OUTPUT = 2
 MX_GMM_LAYOUTS = {'NN': 0, 'NT': 1, 'TN': 2}
 MX_GMM_OUTPUT_BF16 = 0
 MX_GMM_OUTPUT_FP32 = 1
@@ -112,6 +113,19 @@ def make_mx_gmm_descriptor(
             raise ValueError(f'MX field {name} exceeds its serialized range: {value}')
         setattr(record, name, value)
     return record
+
+
+def prezeroed_weight_grad_descriptors(data: bytes) -> bytes:
+    """Mark dynamic FP32 TN outputs initialized by the caller, preserving the original plan."""
+    size = ctypes.sizeof(MxGmmDescriptor)
+    if len(data) % size:
+        raise ValueError("Incomplete MX GMM descriptor")
+    records = (MxGmmDescriptor * (len(data) // size)).from_buffer_copy(data)
+    for record in records:
+        if (record.layout == MX_GMM_LAYOUTS["TN"] and record.output_dtype == MX_GMM_OUTPUT_FP32
+                and record.flags == MX_GMM_DYNAMIC_GROUP):
+            record.flags |= MX_GMM_PREZEROED_OUTPUT
+    return bytes(records)
 
 
 def mx_gmm_l1_bytes(record: MxGmmDescriptor) -> int:

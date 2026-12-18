@@ -23,6 +23,8 @@ constexpr uint32_t MX_GMM_VERSION = 1;
 constexpr uint32_t MX_GMM_TASK_TYPE = 142;
 constexpr uint32_t MX_GMM_MAX_BUFFERS = 64;
 constexpr uint32_t MX_GMM_DYNAMIC_GROUP = 1;
+// The caller initialized the entire routed TN destination on the launch stream.
+constexpr uint32_t MX_GMM_PREZEROED_OUTPUT = 2;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -75,6 +77,10 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
 MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r) {
   return r.magic == MX_GMM_MAGIC && r.version == MX_GMM_VERSION && r.size == sizeof(r)
     && r.layout <= static_cast<uint32_t>(MxLayout::TN) && r.cube_count > 0 && r.cube_index < r.cube_count
+    && ((r.flags & ~MX_GMM_DYNAMIC_GROUP) == 0 ||
+        (r.flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT) &&
+         r.layout == static_cast<uint32_t>(MxLayout::TN) &&
+         r.output_dtype == static_cast<uint32_t>(MxOutput::FP32)))
     && r.n > 0
     && IsMxGmmTilingValid(r) && r.base_k == 128
     && r.x_scale_position < MX_GMM_MAX_BUFFERS && r.w_scale_position < MX_GMM_MAX_BUFFERS

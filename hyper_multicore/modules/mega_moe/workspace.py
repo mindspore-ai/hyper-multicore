@@ -126,6 +126,7 @@ def _spec_workspace_bytes(
         specification["initial_capacity_factor"],
         routed_slots,
         specification["ep_size"],
+        specification.get("initial_receive_capacity", 0),
     )
     if receive_capacity is not None:
         capacity = receive_capacity

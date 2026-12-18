@@ -495,6 +495,26 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_push_workspace_reservations(self):
+        """Preallocate aligned Push storage without changing the BF16 execution policy."""
+        from hyper_multicore.modules.mega_moe.heap_manager import _workspace_layout
+        options = MegaMoeTuningOptions(dispatch_mode="push", initial_token_capacity=257,
+                                       initial_receive_capacity=1025, initial_capacity_factor=1.0)
+        layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                               tuning_options=options)
+        self.addCleanup(layer.close)
+        spec = layer._resource_group.specification
+        layout = _workspace_layout(spec, torch.bfloat16)
+        self.assertEqual((spec["route_mode"], layout.token_capacity, layout.receive_capacity),
+                         ("exact", 384, 1152))
+        for invalid in ({"initial_token_capacity": True}, {"initial_receive_capacity": 0},
+                        {"initial_receive_capacity": 2**31}):
+            with self.assertRaisesRegex(ValueError, "initial_"):
+                MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                               tuning_options=MegaMoeTuningOptions(dispatch_mode="push", **invalid))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_tuning_options_control_specification_and_resource_sharing(self) -> None:
         """Feature: Experimental execution options.
         Description: Construct tuned push/pull owners and compare each resource compatibility key.

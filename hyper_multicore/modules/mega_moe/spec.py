@@ -192,11 +192,12 @@ def _resolve_receive_capacity(
     initial_capacity_factor: float | None,
     routed_slots: int,
     ep_size: int,
+    minimum: int = 0,
 ) -> int:
-    """Resolve initial receive rows without exceeding the lossless route bound."""
+    """Apply an optional Push reservation floor to the factor-based estimate."""
     factor = 1.0 if initial_capacity_factor is None else initial_capacity_factor
     requested = math.ceil(min(factor, ep_size) * routed_slots)
-    return _align_capacity(requested)
+    return _align_capacity(max(requested, minimum))
 
 
 def _grow_receive_capacity(spec: MegaMoeSpec, current: int, required: int) -> int:
@@ -331,6 +332,7 @@ def bind_mega_moe_spec(
         initial_capacity_factor if dispatch_mode == "push" else None,
         local_num_tokens * top_k,
         ep_size,
+        specification.get("initial_receive_capacity", 0),
     )
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,

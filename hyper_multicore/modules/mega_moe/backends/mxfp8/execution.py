@@ -39,6 +39,7 @@ class _ExecutionMetadata:
     source_rows: int
     probs_dtype: torch.dtype
     indexed_dispatch: bool = False
+    exact_physical: bool = False
 
 
 def _row_buffers(rows, columns, device):
@@ -66,14 +67,14 @@ class _ForwardBuffers:
     down: torch.Tensor
 
 
-def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor) -> _ForwardBuffers:
+def _prepare_forward_buffers(resources: Any, capacity: int, rows: torch.Tensor, *, exact_physical=False) -> _ForwardBuffers:
     """Allocate from known capacity without consuming current route counts."""
     spec, workspace, device = resources.spec, resources.workspace, rows.device
     if spec.forward_dispatch_dtype == "mxfp8":
         dispatch = rows.new_empty(0)
         if spec.dispatch_mode == "push":
             # All ranks use the same physical boundary for remote scale writes.
-            elements = workspace.expert_capacity * spec.hidden_size
+            elements = (capacity if exact_physical else workspace.expert_capacity) * spec.hidden_size
             receive = workspace.expert_buffer.view(torch.uint8).view(-1)
             q = receive[:elements].view(torch.float8_e4m3fn).view(-1, spec.hidden_size)
             scale = receive[elements:elements + elements // 32].view(-1, spec.hidden_size // 64, 2)
@@ -317,7 +318,10 @@ class MXFP8Execution:
         if route.forward_preparation is None:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings)
-            prepared = _prepare_forward_buffers(resources, capacity, rows)
+            if getattr(route, "weight_binding", None) is not None:
+                prepared = _prepare_forward_buffers(resources, capacity, rows, exact_physical=True)
+            else:
+                prepared = _prepare_forward_buffers(resources, capacity, rows)
             events = None
         else:
             plan, (prepared, events) = route.forward_preparation
@@ -385,7 +389,8 @@ class MXFP8Execution:
         kernel_metadata = metadata.for_kernel(spec.hidden_size)
         pull = spec.dispatch_mode == "pull"
         indexed_push = indexed_dispatch and not pull
-        capacity = metadata.expert_capacity if pull else workspace.expert_capacity
+        exact_physical = getattr(route, "weight_binding", None) is not None
+        capacity = metadata.expert_capacity if pull or exact_physical else workspace.expert_capacity
         rows = hidden if indexed_push else route.routed_tokens
         source_rows = route.unpermute_mapping.numel() if indexed_push else rows.shape[0]
         plan, prepared, events, unpermute_event = self._prepare_forward_plan(
@@ -417,7 +422,10 @@ class MXFP8Execution:
             )
             shared = self._bind_shared_forward(buffers, route, shared_weights, hidden, spec, plan, retain_backward)
             if events is None:
-                events = workspace.prepare_event_counters(forward=True)
+                if exact_physical:
+                    events = workspace.prepare_event_counters(forward=True, counter_bytes=plan.forward.event_capacity * 4)
+                else:
+                    events = workspace.prepare_event_counters(forward=True)
             output = None
             if unpermute_event:
                 output = hidden.new_empty((hidden.numel() // spec.hidden_size, spec.hidden_size))
@@ -446,7 +454,7 @@ class MXFP8Execution:
             return MXFP8ForwardState(
                 output.reshape_as(hidden), saved,
                 _ExecutionMetadata(plan, tuple(hidden.shape), source_rows, probs.dtype,
-                                   indexed_dispatch and retain_backward),
+                                   indexed_dispatch and retain_backward, exact_physical),
                 workspace, routed_up=up if retain_backward else None,
             )
         finally:
@@ -554,7 +562,9 @@ class MXFP8Execution:
             dx = torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
             direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
-            # TN tasks overwrite every output tile, including empty experts.
+            # Only owned managed FP32 outputs may use the prezeroed TN contract.
+            # Keep the original descriptors for direct writes, shared experts and Wave.
+            gmm = plan.backward.gmm
             if direct:
                 if accumulate_mask:
                     raise ValueError("FP32 gradient destinations require overwrite mode")
@@ -563,6 +573,11 @@ class MXFP8Execution:
             else:
                 dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
                 dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
+            if (getattr(metadata, "exact_physical", False) and not direct and shared_weights is None
+                    and partial_dtype == torch.float32 and plan.backward.wave is None):
+                gmm = plan.backward.prezeroed_gmm
+                dw1.zero_()
+                dw2.zero_()
             if quantize_dy:
                 elements = spec.local_num_tokens * spec.hidden_size
                 if pull:
@@ -591,7 +606,7 @@ class MXFP8Execution:
                 workspace.routed_buffer, combine_target, combine_source,
                 combine_size, x_col, dw1, group_list, dy_row, dy_scale, dy_col, dy_col_scale,
                 a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
-                plan.backward.gmm, plan.backward.quant,
+                gmm, plan.backward.quant,
             ]
             if spec.apply_probs_before_fc2:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
@@ -620,7 +635,10 @@ class MXFP8Execution:
                     mask = (torch.tensor(accumulate_mask, dtype=torch.int32, device=device)
                             if weight_grad_destinations else absent)
                     buffers.extend((mask, *targets))
-            events = workspace.prepare_event_counters(forward=False)
+            if getattr(metadata, "exact_physical", False):
+                events = workspace.prepare_event_counters(forward=False, counter_bytes=plan.backward.event_capacity * 4)
+            else:
+                events = workspace.prepare_event_counters(forward=False)
             if indexed_push:
                 if plan.backward.wave is None:
                     buffers.extend((workspace.input_replay_buffer, input_replay_source))

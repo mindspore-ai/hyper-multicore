@@ -150,7 +150,7 @@ __aicore__ inline void ZeroMxWeightGradient(const MxGmmDescriptor& r, GM_ADDR y)
 __aicore__ inline void ExecuteMxGmm(const MxGmmDescriptor& r, GM_ADDR x, GM_ADDR w,
                                    GM_ADDR xs, GM_ADDR ws, GM_ADDR y) {
   if (r.m == 0 || r.k == 0) {
-    if (r.layout == static_cast<uint32_t>(MxLayout::TN)) {
+    if (r.layout == static_cast<uint32_t>(MxLayout::TN) && !(r.flags & MX_GMM_PREZEROED_OUTPUT)) {
       ZeroMxWeightGradient(r, y);
     }
     return;
@@ -211,7 +211,7 @@ __aicore__ inline MxGmmDescriptor LoadMxGmmTask(const Task& task, GM_ADDR* input
   auto table = reinterpret_cast<__gm__ MxGmmDescriptor*>(inputs[task.inputs[3].input_position]);
   MxGmmDescriptor r = LoadMxGmmDescriptor(table + task.extra_value_0);
   if (!IsMxGmmDescriptorValid(r) || r.x_scale_position >= launch->buffer_count ||
-      r.w_scale_position >= launch->buffer_count || (r.flags & ~MX_GMM_DYNAMIC_GROUP) != 0) {
+      r.w_scale_position >= launch->buffer_count) {
     AscendC::Trap();
   }
   return r;

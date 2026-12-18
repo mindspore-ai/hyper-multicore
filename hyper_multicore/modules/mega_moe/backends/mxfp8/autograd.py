@@ -116,6 +116,11 @@ def _resolve_backward_weights(ctx):
 
 def _prepare_backward(ctx):
     """Resolve current physical weights and restore saved state before submission."""
+    if getattr(ctx, "managed_weights", None) is not None:
+        ctx.managed_weights.begin_backward()
+        saved = ctx.saved_tensors
+        weight1, weight2 = ctx.managed_weights.acquire(None)
+        return weight1, weight2, None, {}, None, saved
     weight1, weight2, shared_weights, replay = _resolve_backward_weights(ctx)
     saved = ctx.saved_tensors
     external = None
@@ -163,15 +168,22 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         direct_weight_grad: bool,
     ) -> torch.Tensor:
         """Run the MX graph and retain this invocation when gradients are required."""
-        ctx.weight1 = MXFP8ExpertWeightBinding(root1, shapes[0])
-        ctx.weight2 = MXFP8ExpertWeightBinding(root2, shapes[1])
+        ctx.managed_weights = getattr(route, "weight_binding", None)
         del shared_root1, shared_root2  # Explicit tensor inputs carry the shared weight gradients.
         ctx.shared_weights = shared_weights.bindings if shared_weights is not None else None
         retain_backward = grad_enabled and any(ctx.needs_input_grad)
-        state = execution.forward(
-            hidden, route, probs, ctx.weight1.resolve('forward'), ctx.weight2.resolve('forward'),
-            retain_backward, shared_weights.physical if shared_weights is not None else None,
-        )
+        if ctx.managed_weights is None:
+            ctx.weight1 = MXFP8ExpertWeightBinding(root1, shapes[0])
+            ctx.weight2 = MXFP8ExpertWeightBinding(root2, shapes[1])
+            physical = ctx.weight1.resolve('forward'), ctx.weight2.resolve('forward')
+        else:
+            physical = ctx.managed_weights.acquire((root1, root2))
+        try:
+            state = execution.forward(hidden, route, probs, *physical, retain_backward,
+                                      shared_weights.physical if shared_weights is not None else None)
+        finally:
+            if ctx.managed_weights is not None:
+                ctx.managed_weights.release()
         ctx.execution = execution
         ctx.weight_grad_buffers = weight_grad_buffers
         ctx.execution_metadata = state.metadata
@@ -195,9 +207,18 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         completed = False
         try:
             weight1, weight2, shared_weights, replay, external, saved = _prepare_backward(ctx)
-            dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
-                gradient, saved, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
-            )
+            managed = ctx.managed_weights
+            try:
+                dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
+                    gradient, saved, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
+                )
+                if managed is not None:
+                    dw1, dw2 = managed.gradients((dw1, dw2), None)
+            finally:
+                if managed is not None:
+                    managed.release()
+            if managed is not None:
+                managed.finish_backward()
             dw_shared1, dw_shared2 = None, None
             if external is not None:
                 external[2]()
@@ -205,7 +226,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
             elif shared_grads is not None:
                 dw_shared1, dw_shared2 = (grad.reshape(binding.root.shape).to(dtype=binding.root.dtype)
                                           for binding, grad in zip(ctx.shared_weights, shared_grads))
-            if dw1 is not None:
+            if dw1 is not None and managed is None:
                 dw1 = dw1.reshape(ctx.weight1.root.shape).to(dtype=ctx.weight1.root.dtype)
                 dw2 = dw2.reshape(ctx.weight2.root.shape).to(dtype=ctx.weight2.root.dtype)
             completed = True
@@ -215,6 +236,8 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
                 # Preparation may already have consumed a one-shot restore handle.
                 ctx.backward_failed = True
                 ctx.routed_up_restore = None
+                if ctx.managed_weights is not None:
+                    ctx.managed_weights.fail()
             # The native autograd task owns the retain_graph flag.
             if ctx.workspace is not None and (
                 not completed or not torch._C._autograd._get_current_graph_task_keep_graph()  # pylint: disable=protected-access

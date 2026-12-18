@@ -145,6 +145,9 @@ class MegaMoeTuningOptions:
         dispatch_mode: ``"push"`` uses PUT dispatch; ``"pull"`` uses GET dispatch.
             Omitted selects Pull, or Push when expert placement is configured.
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
+        initial_token_capacity: Optional initial Push source rows, rounded up to 128.
+        initial_receive_capacity: Optional minimum initial Push receive rows. Both
+            reservations may grow and do not change route admission or execution counts.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
         capacity_growth_factor: Growth multiplier for source tokens and the Push
@@ -190,3 +193,5 @@ class MegaMoeTuningOptions:
     shared_compute_split: int | None = None
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
+    initial_token_capacity: int | None = None
+    initial_receive_capacity: int | None = None

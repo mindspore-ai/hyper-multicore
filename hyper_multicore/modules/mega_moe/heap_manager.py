@@ -151,6 +151,7 @@ def _workspace_layout(
             specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
             physical["local_num_tokens"] * specification["top_k"],
             specification["ep_size"],
+            specification.get("initial_receive_capacity", 0),
         )
     signature = tuple(sorted((key, value) for key, value in specification.items() if key != "ep_group"))
     return _WorkspaceLayout(
