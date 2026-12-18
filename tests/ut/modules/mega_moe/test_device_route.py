@@ -143,7 +143,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
 
     scratch = torch.zeros(256, dtype=torch.uint8) if wave else None
 
-    def indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
+    def _indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
         assert not expert_order
         assert pull and wave_compute_rows == source_token_bound == 0
         assert scratch_bytes == (256 if wave else 0)
@@ -162,7 +162,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     monkeypatch.setattr(route.torch.npu, 'stream', lambda _: nullcontext())
     monkeypatch.setattr(route, '_dynamic_route_payload', lambda *_, **__: (counts[0], object(), False))
     monkeypatch.setattr(route, '_start_dynamic_gather', lambda *_: (counts, Mock()))
-    monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', indexed)
+    monkeypatch.setattr(route.multicore_ops, 'bounded_indexed_route', _indexed)
     monkeypatch.setattr(route, '_permute_dynamic_pull', Mock(side_effect=AssertionError('external Permute')))
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, _: recorded_tensors.append(tensor))
     monkeypatch.setattr(route, 'device_ub_bytes', lambda _: 256 * 1024)
@@ -237,6 +237,26 @@ def test_exact_indexed_route_uses_group_bound_and_local_execution_capacity(monke
         assert result.dispatch_records.numel() == 2 * ids.numel()
 
 
+def test_oversized_pull_participates_before_rejecting_source(monkeypatch):
+    """Peers must receive the invalid length without writing past symmetric storage."""
+    spec = replace(specification(), dispatch_mode="pull", route_mode="bounded_device",
+                   ep_size=2, num_experts=8, top_k=2, fuse_token_permute=True, device_route_token_bound=128)
+    source = torch.zeros(128, spec.hidden_size)
+    workspace = SimpleNamespace(routed_slots=256, source_buffer=source)
+    hidden = torch.ones(129, spec.hidden_size)
+    ids = torch.zeros(129, 2, dtype=torch.int32)
+    work, prepare = Mock(), Mock()
+    monkeypatch.setattr(route.torch.npu, "current_stream", lambda _: Mock())
+    monkeypatch.setattr(route.torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(route, "_dynamic_route_payload", lambda *_, **__: (None, None, False))
+    monkeypatch.setattr(route, "_start_dynamic_gather", lambda *_: (None, work))
+    with pytest.raises(ValueError, match="device_route_token_bound"):
+        _prepare_device_metadata_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, prepare)
+    work.wait.assert_called_once_with()
+    prepare.assert_not_called()
+    assert not source.count_nonzero()
+
+
 @pytest.mark.parametrize("tokens,same_device,factor,capacity", [(4045, True, 1.25, 40960), (4096, False, 1.0, 32768)])
 def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_device, factor, capacity, monkeypatch):
     """Hold the EP workspace constant without padding the mapping or adding a synchronization."""
@@ -254,7 +274,7 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_d
     gather = Mock(return_value=(payload, Mock()))
     prepare_workspace = Mock()
 
-    def bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
+    def _bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
         assert not expert_order
         assert operands[0] is payload
         assert operands[4:7] == (capacity, tokens, topk)
@@ -268,7 +288,7 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_d
     monkeypatch.setattr(route.torch.npu, "stream", scope)
     monkeypatch.setattr(route, "_dynamic_route_payload", lambda *_, **__: (counts, payload, False))
     monkeypatch.setattr(route, "_start_dynamic_gather", gather)
-    monkeypatch.setattr(route.multicore_ops, "bounded_indexed_route", bind)
+    monkeypatch.setattr(route.multicore_ops, "bounded_indexed_route", _bind)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     monkeypatch.setattr(route, "device_ub_bytes", lambda _: 256 * 1024)
     meta = _prepare_device_metadata_route(
@@ -456,16 +476,31 @@ def test_fused_route_accepts_divisible_topologies(monkeypatch, ep, experts):
 @pytest.mark.parametrize("options,reason", [
     ({"fuse_route_metadata": 1}, "fuse_route_metadata"),
     ({"scheduler": MegaMoeSchedulerOptions(policy="token_wave")}, "whole-expert"),
-    ({"dispatch_mode": "pull"}, "indexed MXFP8 Push"),
     ({"route_mode": "exact"}, "bounded_device"),
     ({"fuse_route_metadata": False, "route_mode": "exact", "device_route_receive_factor": 1.0}, "bounded_device"),
-    ({"fuse_route_metadata": False, "dispatch_mode": "pull", "device_route_receive_factor": 1.0}, "indexed MXFP8 Push"),
     ({"device_route_token_bound": -1}, "positive integer"),
 ])
 def test_fused_route_rejects_unsupported_config(monkeypatch, options, reason):
     """Reject incompatible protocols and invalid limits before allocating SHMEM."""
     with pytest.raises((TypeError, ValueError), match=reason):
         _route_module(monkeypatch, 8, 64, **({"fuse_route_metadata": True} | options))
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("dtype", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("fused", [True, False])
+def test_indexed_capacity_is_independent_of_transport(monkeypatch, mode, dtype, fused):
+    """A common source bound and a skew allowance are valid with either metadata producer."""
+    with closing(_route_module(monkeypatch, 8, 64, dispatch_mode=mode, forward_dispatch_dtype=dtype,
+                               fuse_route_metadata=fused, device_route_token_bound=4071,
+                               device_route_receive_factor=1.25)) as layer:
+        options = layer._resource_group.specification  # pylint: disable=protected-access
+        assert options["fuse_token_permute"] and options["fuse_token_unpermute"]
+        assert options["fuse_route_metadata"] is fused
+        spec = replace(specification(), dispatch_mode=mode, ep_size=8, num_experts=64, top_k=8,
+                       fuse_token_permute=True, device_route_receive_factor=options["device_route_receive_factor"],
+                       route_mode="bounded_device")
+        assert _device_route_capacity(spec, options["device_route_token_bound"]) == 40832
 
 
 @pytest.mark.parametrize("factor", [True, 0, 0.99, float("nan"), float("inf"), "1.25", 10**400])
@@ -567,14 +602,17 @@ def test_fused_route_rejects_local_error_without_stranding_peers(monkeypatch, ep
         model.close()
 
 
-@pytest.mark.parametrize("ep,experts", [(1, 8), (32, 256), (64, 512)])
-def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts):
-    """Every AIV1 joins four short phases. The backward graph keeps its replay range."""
+@pytest.mark.parametrize("ep,experts,mode,dtype", [
+    (1, 8, "push", "mxfp8"), (32, 256, "push", "mxfp8"), (64, 512, "push", "mxfp8"),
+    (2, 2, "pull", "mxfp8"), (8, 64, "pull", "bf16"), (8, 64, "push", "bf16"),
+])
+def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts, mode, dtype):
+    """Count all route participants independently of the local quantizers."""
     spec = replace(specification(), architecture=3510, precision="mxfp8", num_experts=experts,
-                   ep_size=ep, rank_id=0, num_cube_cores=32, top_k=8, hidden_size=3584,
+                   ep_size=ep, rank_id=0, num_cube_cores=32, top_k=min(8, experts), hidden_size=3584,
                    intermediate_size=1792, local_num_tokens=4096, receive_capacity=32768,
-                   dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=4096,
-                   transport_engine="udma", forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                   dispatch_mode=mode, route_mode="bounded_device", device_route_token_bound=4096,
+                   transport_engine="udma", forward_dispatch_dtype=dtype, backward_dispatch_dtype="mxfp8",
                    fuse_token_permute=True, fuse_token_unpermute=True, apply_probs_before_fc2=True,
                    fuse_route_metadata=True, fuse_backward_epilogue=True,
                    recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
@@ -583,8 +621,12 @@ def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts):
     event = forward.row_plan.route_event
     if ep > 1:
         assert event >= forward.config.ready_event + 2 * ATOMIC_ADD_VALUE_LEN
-    assert forward.config.all_event_num_triggers[event:event + 4] == [spec.num_cube_cores] * 4
-    assert forward.config.all_event_num_triggers[forward.source_quant_event] == spec.num_cube_cores - int(ep > 1)
+    joins = 7 if mode == "pull" and ep > 1 else 4
+    assert forward.config.all_event_num_triggers[event:event + joins] == [spec.num_cube_cores] * joins
+    if dtype == "mxfp8":
+        assert forward.config.all_event_num_triggers[forward.source_quant_event] == spec.num_cube_cores - int(ep > 1)
+    else:
+        assert not forward.source_quant_event
     backward = build_mxfp8_runtime(spec, forward=False)
     assert backward.row_plan.route_event == 0
     # The extra row index is an operand only. It cannot consume a readiness/join counter.

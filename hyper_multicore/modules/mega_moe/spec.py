@@ -173,7 +173,7 @@ def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     if _align_capacity(tokens) * max(spec.hidden_size, spec.top_k) > 2**31 - 1:
         raise ValueError("Device routing source capacity exceeds int32 element offsets")
     rows = tokens * spec.top_k
-    if spec.dispatch_mode == "push":
+    if spec.fuse_token_permute or spec.dispatch_mode == "push":
         # A token can select at most one copy of each local expert on a destination.
         max_rows_per_token = spec.ep_size * min(spec.top_k, spec.local_experts)
         rows = math.ceil(tokens * min(spec.top_k * spec.device_route_receive_factor, max_rows_per_token))

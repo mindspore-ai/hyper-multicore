@@ -83,10 +83,12 @@ def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_pu
     """Resolve the transport and its dependent features from the acquired Runtime."""
     engine, qps = _runtime_transport(spec.transport_engine)
     use_indices = engine == "udma"
+    if not use_indices and spec.fuse_token_permute and spec.route_mode == "bounded_device":
+        raise ValueError("Bounded indexed Dispatch requires the UDMA runtime")
     if spec.reduction_cores and not use_indices:
         raise ValueError("expert_order_fp32 requires the UDMA runtime")
-    if not use_indices and spec.forward_dispatch_dtype == "mxfp8":
-        raise ValueError("MXFP8 forward Dispatch requires the UDMA runtime")
+    if not use_indices and "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype):
+        raise ValueError("MXFP8 Dispatch requires the UDMA runtime")
     dual = (spec.architecture == 3510 and qps >= 2) if dual_qp is None else dual_qp
     if dual and qps < 2:
         raise ValueError("Dual-QP transport requires a SHMEM runtime with both UDMA queues")

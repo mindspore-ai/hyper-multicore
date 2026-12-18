@@ -72,11 +72,24 @@ class MXFP8Runtime:
     combine_event: int = 0
     source_quant_event: int = 0
     row_plan: MxRowPlan = MxRowPlan()
+    save_x_columns: bool = False
+
+
+def _backward_stages(spec):
+    """Include the activation replay credit when reserving backward event slots."""
+    return 7 if spec.recompute.activation else 6
+
+
+def backward_replay_events(spec: MegaMoeSpec) -> tuple[int, int]:
+    """Keep the dY row credit after the two handshake lines and all X replay credits."""
+    last = 1 + spec.num_experts + _backward_stages(spec) * spec.local_experts
+    dispatch_base = last + 3 + 2 * ATOMIC_ADD_VALUE_LEN
+    return dispatch_base, dispatch_base + spec.num_experts + spec.local_experts
 
 
 def bind_source_rows(spec, cfg, event, plan: MxRowPlan, tiles=0):
-    """The Push leader publishes Ready while the remaining lanes quantize their rows."""
-    leader = spec.dispatch_mode == 'push' and spec.ep_size > 1 and spec.num_cube_cores > 1
+    """A dedicated Ready leader does not contribute to the source row events."""
+    leader = (spec.dispatch_mode == 'push' or plan.route_event) and spec.ep_size > 1 and spec.num_cube_cores > 1
     workers = spec.num_cube_cores * (2 if plan.shared_x_event else 1) - int(leader)
     cfg.all_event_num_triggers[event] = workers
     for offset in range(tiles):
@@ -251,14 +264,19 @@ def _fill_dx_join(cfg, values, count, dx_event_base):
     return event, range(begin, begin + count)
 
 
-def _declare_forward_experts(quant, gmm, h, width, capacity, quantize_source):
+def _declare_forward_experts(quant, gmm, h, width, capacity, quantize_source, save_x_columns):
     """Declare the forward expert path through GMM, activation and Combine."""
+    predecessors = {}
     if not quantize_source:
         quant('quant_x', MX_QUANT_TASK, h, [0], [16, 17, 18, 19], first=True)
+        predecessors['quant_x'] = 'dispatch'
+    elif save_x_columns:
+        # FC1 reads the received rows independently. Only backward dW1 needs these columns.
+        quant('requantize_x_col', MX_QUANT_TASK, h, [16, 17], [18, 19], first=True)
+        predecessors['requantize_x_col'] = 'dispatch'
     gmm('up', 'NN', (capacity, 2 * width, h), [16, 5], 7, (17, 23), first=quantize_source)
     quant('swiglu_quant', MX_SWIGLU_TASK, width, [7], [8, 20, 21, 22])
     gmm('down', 'NN', (capacity, h, width), [8, 9], 11, (20, 24))
-    predecessors = {} if quantize_source else {'quant_x': 'dispatch'}
     predecessors.update(up='dispatch' if quantize_source else 'quant_x',
                         swiglu_quant='up', down='swiglu_quant', combine='down')
     return predecessors
@@ -332,7 +350,7 @@ def _connect_routed_backward(graph, spec, routed_names, forward, wave_rows,
 
 
 def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
-                           requantize_dy, wave_replay, overlap_weights, independent_activation):
+                           requantize_dy, wave_replay, overlap_weights, independent_activation, save_x_columns):
     """Build the routed DAG while preserving tensor slots and runtime ordering."""
     wave_rows = spec.compute_split
     h, width, capacity, cubes = spec.hidden_size, spec.intermediate_size, spec.receive_capacity, spec.num_cube_cores
@@ -357,7 +375,7 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
                                        tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first), cubes)
 
     if forward:
-        predecessors = _declare_forward_experts(_quant, _gmm, h, width, capacity, quantize_source)
+        predecessors = _declare_forward_experts(_quant, _gmm, h, width, capacity, quantize_source, save_x_columns)
     else:
         predecessors = _declare_backward_experts(
             graph, spec, _quant, _gmm, h, width, capacity, requantize_dy, independent_activation,
@@ -449,6 +467,15 @@ def _fill_shared_graph(cfg, values, spec, shared_ops, predecessors, event_bases,
     return shared_tasks, shared_candidates, shared_events, terminate_values
 
 
+def _source_quant_event(spec, values, forward, wave_replay):
+    """Whole-expert backward reserves +2 for the dX join even without X replay."""
+    if forward or wave_replay:
+        return values.all_event_num + 2
+    if spec.recompute.permute:
+        return 0  # The input replay pass binds the credit after composing both graphs.
+    return backward_replay_events(spec)[1]
+
+
 def _finalize_mx_tasks(cfg, values, terminate_values, combine, graph, spec, task_starts, glist,
                        combine_vector_begin, vector_epilogue, wave_replay, wave_push, quantize_source,
                        forward, task_count, row_plan, row_events):
@@ -477,9 +504,8 @@ def _finalize_mx_tasks(cfg, values, terminate_values, combine, graph, spec, task
     cfg.task_num = task_count
     cfg.atomic_add_values[0] = 1
     configure_ready_handshake(cfg, values)
-    source_quant_event = 0
-    if quantize_source and (forward or wave_replay):
-        source_quant_event = values.all_event_num + 2
+    source_quant_event = _source_quant_event(spec, values, forward, wave_replay) if quantize_source else 0
+    if source_quant_event:
         bind_source_rows(spec, cfg, source_quant_event, row_plan, row_events)
     validate_runtime_config(cfg, values, cubes)
     return replay_gets, source_quant_event
@@ -558,7 +584,7 @@ def _validate_wave_mode(spec):
         raise ValueError('token_wave does not support pair_peer_puts')
 
 
-def _configure_routed_execution(spec, forward, wave_rows):
+def _configure_routed_execution(spec, forward, wave_rows, retain_backward):
     """Select payload quantization, Wave replay and the routed event capacity."""
     activation_parameters = spec.activation_parameters
     validate_mxfp8_activation(activation_parameters)
@@ -568,13 +594,17 @@ def _configure_routed_execution(spec, forward, wave_rows):
     requantize_dy = not forward and quantize_source
     wave_replay = not forward and uses_wave_input_replay(spec)
     wave_push = wave_rows is not None and spec.dispatch_mode == "push"
-    compute_stages = (3 if quantize_source else 4) if forward else (7 if spec.recompute.activation else 6)
+    save_x_columns = forward and quantize_source and retain_backward and not spec.recompute.permute
+    if forward:
+        compute_stages = 3 if quantize_source and not save_x_columns else 4
+    else:
+        compute_stages = _backward_stages(spec)
     values = _MXTaskValues(tp=1, ep=spec.ep_size, seq_size=spec.local_num_tokens,
                            all_expert_num=spec.num_experts, top_k=spec.top_k,
                            compute_stages=compute_stages,
                            replay_events=spec.num_experts + spec.local_experts if wave_replay else 0,
                            dispatch_mode=spec.dispatch_mode)
-    return clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values
+    return clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns
 
 
 def _shared_row_layout(spec, has_shared_expert, shared_tilings, forward):
@@ -673,7 +703,9 @@ def _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_
         return replay_row_plan(spec, cfg, replay_slot, first)
     plan = MxRowPlan(shared_event_start, tile_rows) if row_events else MxRowPlan()
     if forward and spec.fuse_route_metadata:
-        cfg.all_event_num_triggers[first:first + 4] = [spec.num_cube_cores] * 4
+        # Remote Pull also joins record publication, scale packing and index staging.
+        joins = 7 if spec.dispatch_mode == 'pull' and spec.ep_size > 1 else 4
+        cfg.all_event_num_triggers[first:first + joins] = [spec.num_cube_cores] * joins
         return replace(plan, route_event=first, route_bound=spec.device_route_token_bound or 0)
     return plan
 
@@ -688,14 +720,14 @@ def _restore_worker_count(spec, epilogue, overlap_weights):
 
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
-    include_shared: bool = True,
+    include_shared: bool = True, retain_backward: bool = True,
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     _validate_wave_mode(spec)
     wave_rows = spec.compute_split
     epilogue = spec.fuse_backward_epilogue and not forward
-    clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values = (
-        _configure_routed_execution(spec, forward, wave_rows)
+    clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns = (
+        _configure_routed_execution(spec, forward, wave_rows, retain_backward)
     )
     has_shared_expert = include_shared and spec.shared_intermediate_size is not None
     overlap_weights = not forward and wave_rows is None and spec.prioritize_routed
@@ -708,7 +740,7 @@ def build_mxfp8_runtime(
                    combine_split=spec.combine_split, quantize_source=quantize_source)
     predecessors, routed_names, replay_slot = _populate_routed_graph(
         graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
-        requantize_dy, wave_replay, overlap_weights, independent_activation,
+        requantize_dy, wave_replay, overlap_weights, independent_activation, save_x_columns,
     )
     glist, qtable = (6, 26) if forward else (19, 32)
     _describe_routed_tensor_effects(graph, spec, specs, forward, quantize_source)
@@ -767,4 +799,4 @@ def build_mxfp8_runtime(
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
                         wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0,
-                        source_quant_event=source_quant_event, row_plan=row_plan)
+                        source_quant_event=source_quant_event, row_plan=row_plan, save_x_columns=save_x_columns)

@@ -265,10 +265,14 @@ def test_permutation_fusion_has_no_public_toggle(name):
 
 @pytest.mark.parametrize('mode, dtype, before_fc2, replay, engine, error', [
     ('pull', 'bf16', False, False, 'mte', None),
+    ('push', 'bf16', True, False, 'mte_udma', None),
+    ('push', 'bf16', True, True, 'mte', 'indexed MXFP8'),
+    ('push', 'bf16', False, True, 'mte_udma', 'indexed MXFP8'),
     ('pull', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
-    ('push', 'mxfp8', True, False, 'mte_udma', 'requires MXFP8'),
+    ('push', 'mxfp8', True, False, 'mte_udma', None),
+    ('pull', 'mxfp8', True, False, 'mte_udma', None),
     ('pull', 'mxfp8', True, True, 'mte', 'requires MXFP8'),
     ('pull', 'fp16', True, True, 'mte_udma', 'forward_dispatch_dtype'),
 ])
@@ -293,13 +297,15 @@ def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, before_f
         spec = layer._resource_group.specification
         assert spec['dispatch_mode'] == mode and spec['forward_dispatch_dtype'] == dtype
         if mode == 'push':
-            assert spec['fuse_token_permute'] and spec['fuse_token_unpermute'] and spec['prioritize_routed']
+            assert spec['fuse_token_permute'] and spec['fuse_token_unpermute']
+            assert spec['prioritize_routed'] is replay
     finally:
         layer.close()
 
 
 @pytest.mark.parametrize('mode,forward,backward,error', [
-    ('pull', 'bf16', 'mxfp8', 'requires indexed MXFP8 forward Dispatch'),
+    ('pull', 'bf16', 'mxfp8', None),
+    ('push', 'bf16', 'mxfp8', None),
     ('pull', 'mxfp8', 'fp16', 'backward_dispatch_dtype'),
     ('pull', 'mxfp8', 'mxfp8', None),
     ('push', 'mxfp8', 'mxfp8', None),
@@ -322,6 +328,22 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
         assert layer._resource_group.specification['backward_dispatch_dtype'] == 'mxfp8'
     finally:
         layer.close()
+
+
+@pytest.mark.parametrize('forward,backward,replay,policy,error', [
+    ('mxfp8', 'bf16', 'mxfp8', 'two_expert_pipeline', 'input replay requires permute=True'),
+    ('mxfp8', 'bf16', 'bf16', 'token_wave', 'token_wave with MXFP8'),
+    ('bf16', 'mxfp8', 'bf16', 'token_wave', 'token_wave with MXFP8'),
+])
+def test_invalid_transport_without_input_replay(monkeypatch, forward, backward, replay, policy, error):
+    """Reject replay-only formats or unsupported wave combinations before binding."""
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype=forward,
+                                  backward_dispatch_dtype=backward, input_replay_dtype=replay,
+                                  scheduler=MegaMoeSchedulerOptions(policy=policy))
+    with pytest.raises(ValueError, match=error):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                       numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
 
 
 @pytest.mark.parametrize('forward,replay,error', [
@@ -385,14 +407,15 @@ def test_token_wave_rejects_incompatible_tuning(tuning, match):
 def test_token_reduction_contract(monkeypatch):
     """Select only indexed, preweighted MXFP8 and preserve the existing default."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
-    args = dict(hidden_size=512, intermediate_size=128, num_experts=8, top_k=4, precision="mxfp8")
+    args = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 4, "precision": "mxfp8"}
     ordered = MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="expert_order_fp32")
     with pytest.raises(ValueError, match="token_reduction"):
         MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="invalid"))
     with pytest.raises(ValueError, match="preweighting"):
         MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="expert_order_fp32"))
-    with pytest.raises(ValueError, match="indexed MXFP8"):
-        MegaMoeExperts(**args, numerics_options=ordered, tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))
+    with closing(MegaMoeExperts(**args, numerics_options=ordered,
+                                tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))) as push:
+        assert push.token_reduction == "expert_order_fp32"
     layer = MegaMoeExperts(**args, numerics_options=ordered)
     try:
         assert layer.token_reduction == "expert_order_fp32"

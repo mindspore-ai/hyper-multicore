@@ -5,7 +5,7 @@
  #ifndef HYPER_MULTICORE_MX_LOGICAL_VECTOR
  #include "dynamic_mx_quant_with_dual_axis_struct.h"
  #endif
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +#include "anti_mx_quant/arch35/anti_mx_quant_tail_axis.h"
 +#endif
  #include "dynamic_mx_quant_with_dual_axis_tilingdata.h"
@@ -18,7 +18,7 @@
 +    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2, GM_ADDR mxScale2,
 +                               bool columnOnly = false);
      __aicore__ inline void Process();
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +    __aicore__ inline void BindRowMxInput(GM_ADDR q, GM_ADDR scale) {
 +        rowMxQ_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(q));
 +        rowMxScale_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(scale));
@@ -40,7 +40,7 @@
      TBuf<TPosition::VECCALC> mxScale2ReciprocalBuf;
      TBuf<TPosition::VECCALC> tmpScale2Buf;
  
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +    __aicore__ inline void DecodeRowMx(LocalTensor<xDtype> output, int64_t offset,
 +                                     uint16_t rows, uint32_t columns);
 +    GlobalTensor<uint8_t> rowMxQ_;
@@ -236,7 +236,7 @@
  }
  
 +
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +template <typename xDtype, typename y1Dtype, typename y2Dtype, AscendC::RoundMode roundMode, uint64_t scaleAlg>
 +__aicore__ inline void DynamicMxQuantWithDualAxisBase<xDtype, y1Dtype, y2Dtype, roundMode, scaleAlg>::DecodeRowMx(
 +    LocalTensor<xDtype> output, int64_t offset, uint16_t rows, uint32_t columns)
@@ -304,7 +304,7 @@
          SetFlag<HardEvent::V_MTE2>(eventIDVToMTE2);
          WaitFlag<HardEvent::V_MTE2>(eventIDVToMTE2);
      }
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +    if constexpr (IsSameType<xDtype, bfloat16_t>::value) {
 +        if (rowMxInput_) {
 +            DecodeRowMx(xLocal, offset, blockCount, dataLen);
@@ -331,7 +331,7 @@
      // -1轴 1/scale
      tmpScale1BufferSize_ = ubRowCount_ * UBBlockSize_;
  
-+#ifdef HMC_MX_INDEXED_BACKWARD
++#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 +    if (rowMxInput_) {
 +        const uint32_t elements = ubRowLen_ * ubRowCount_;
 +        const uint32_t scales = elements / blockSize_;

@@ -18,6 +18,7 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -26,12 +27,14 @@ import torch
 from hyper_multicore import _collective
 from hyper_multicore.modules.mega_moe import workspace as workspace_module
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapManager, _workspace_layout
+from hyper_multicore.modules.mega_moe.recompute import MegaMoeRecomputeOptions
 from hyper_multicore.modules.mega_moe.spec import (
     MegaMoeSpec,
     _resolve_receive_capacity,
 )
 from hyper_multicore.modules.mega_moe.workspace import (
     _WORKSPACE_ALIGNMENT,
+    _bound_workspace_allocations,
     MegaMoeWorkspace,
     _spec_workspace_bytes,
     _workspace_allocation_specs,
@@ -45,28 +48,61 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
 
     def test_packed_pull_scales_follow_both_token_major_regions(self):
         """Check packed pull scales follow both token major regions."""
-        for top_k in (1, 2, 6):
+        for top_k, forward, backward in ((1, 'bf16', 'mxfp8'), (2, 'mxfp8', 'bf16'), (6, 'mxfp8', 'mxfp8'),
+                                         (64, 'mxfp8', 'mxfp8')):
             spec = MegaMoeSpec(local_num_tokens=128, hidden_size=64, intermediate_size=128,
                                num_experts=512, top_k=top_k, initial_capacity_factor=1.0,
                                receive_capacity=128 * top_k, ep_size=64, ep_group=None, rank_id=0,
                                num_cube_cores=32, precision='mxfp8', dispatch_mode='pull',
-                               fuse_token_permute=True, forward_dispatch_dtype='mxfp8')
-            # pylint: disable-next=protected-access
-            allocations = dict(workspace_module._bound_workspace_allocations(spec, torch.bfloat16,
-                                                                             spec.receive_capacity))
+                               fuse_token_permute=True, forward_dispatch_dtype=forward,
+                               backward_dispatch_dtype=backward)
+            allocations = dict(_bound_workspace_allocations(spec, torch.bfloat16, spec.receive_capacity))
             source = torch.empty(allocations['source_buffer'].shape, dtype=torch.bfloat16)
             workspace = MegaMoeWorkspace(shared=False, source_buffer=source)
             packed = workspace.packed_dispatch_scales(spec)
             assert packed.storage_offset() == 2 * 128 * 64 * 2
             assert packed.numel() == 128 * top_k * 2
-            if top_k == 6:
-                assert source.shape == (spec.routed_slots, spec.hidden_size)
+            packed_x, packed_dy = workspace.replay_scales(spec)
+            assert packed_x.storage_offset() + packed_x.numel() == packed_dy.storage_offset()
+            last_byte = max(packed.storage_offset() + packed.numel(), packed_dy.storage_offset() + packed_dy.numel())
+            assert source.numel() * source.element_size() == last_byte
+
+    def test_indexed_push_reserves_only_live_receive_planes(self) -> None:
+        """Match the 200B heap budget and physical buffers for mixed Dispatch and replay precision."""
+        formats = (("bf16", None), ("bf16", "bf16"), ("mxfp8", None), ("mxfp8", "bf16"), ("mxfp8", "mxfp8"))
+        for (forward, replay), backward in product(formats, ("bf16", "mxfp8")):
+            spec = MegaMoeSpec(
+                4096, 3584, 1792, 256, 8, 1.0, 32768, 32, None, 0, 32,
+                precision="mxfp8", dispatch_mode="push", transport_engine="udma",
+                fuse_token_permute=True, apply_probs_before_fc2=True,
+                forward_dispatch_dtype=forward, backward_dispatch_dtype=backward,
+                recompute=MegaMoeRecomputeOptions(permute=replay is not None, activation=True),
+                input_replay_dtype=replay or "bf16",
+            )
+            workspace = MegaMoeWorkspace(shared=True)
+            for rows in (spec.receive_capacity, 40960):
+                with self.subTest(forward=forward, backward=backward, replay=replay, rows=rows):
+                    allocations = _bound_workspace_allocations(spec, torch.bfloat16, rows)
+                    tensors = tuple(torch.empty(buf.shape, dtype=buf.dtype, device="meta") for _, buf in allocations)
+                    workspace.bind_restarted_allocations(spec, torch.bfloat16, torch.device("meta"), rows, tensors)
+                    elements = rows * spec.hidden_size
+                    expected = {"bf16": 2 * elements, "mxfp8": elements + elements // 32}
+                    self.assertEqual(workspace.expert_buffer.nbytes, max(expected[forward], expected[backward]))
+                    if replay is None:
+                        self.assertIsNone(workspace.input_replay_buffer)
+                    else:
+                        self.assertEqual(workspace.input_replay_buffer.nbytes, expected[replay])
+                    self.assertEqual(workspace.routed_buffer.nbytes, 2 * spec.routed_slots * spec.hidden_size)
+                    self.assertEqual(
+                        _spec_workspace_bytes(vars(spec), torch.bfloat16, receive_capacity=rows),
+                        sum(t.nbytes + _WORKSPACE_ALIGNMENT - 1 for t in tensors),
+                    )
 
     def test_ep1_does_not_allocate_packed_scales(self):
         allocations = dict(_workspace_allocation_specs(
             dispatch_mode='pull', routed_slots=128, receive_capacity=128, hidden_size=64,
             ep_size=1, num_experts=2, dtype=torch.bfloat16, fuse_token_permute=True,
-            packed_pull_scales=True,
+            dispatch_dtypes=("mxfp8", "bf16"),
         ))
         assert allocations['source_buffer'].shape == (256, 64)
 

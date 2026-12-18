@@ -28,6 +28,7 @@ INDEXED_BACKWARD_PUSH_VERSION = 14
 INDEXED_MXFP8_BACKWARD_VERSION = 15
 INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16
 ROUTE_ABORT_VERSION = 17
+INDEXED_PUSH_VERSION = 18
 ROUTE_OPERANDS = 7
 # TaskDesc.extra_value_0 on indexed replay transfers.
 INDEXED_INPUT_REPLAY = 1
@@ -82,7 +83,7 @@ def _set_dispatch_version(record, *, direction, indexed_dispatch, indexed_push, 
     elif indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:
-        record.version = INDEXED_DISPATCH_VERSION
+        record.version = INDEXED_PUSH_VERSION if indexed_push else INDEXED_DISPATCH_VERSION
     else:
         record.version = 2 if wave_buffer else 1
 

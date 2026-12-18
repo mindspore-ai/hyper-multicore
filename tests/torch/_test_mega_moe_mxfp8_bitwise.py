@@ -769,7 +769,7 @@ def test_mxfp8_token_wave_indexed_push():
             reference_dw1 = None
             results = []
             for policy, split, replay in (("two_expert_pipeline", None, "bf16"), ("token_wave", 256, "bf16"),
-                                          ("token_wave", 256, "mxfp8")):
+                                          ("token_wave", 256, "mxfp8"), ("two_expert_pipeline", None, None)):
                 scheduler = MegaMoeSchedulerOptions(
                     policy=policy, queue_ready_lookahead=8,
                     priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}, routed=True),
@@ -779,15 +779,15 @@ def test_mxfp8_token_wave_indexed_push():
                     precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=shared_width,
                     numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
                                                           apply_probs_before_fc2=True),
-                    recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
+                    recompute_options=MegaMoeRecomputeOptions(permute=replay is not None, activation=True),
                     tuning_options=MegaMoeTuningOptions(
                         dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,
                         combine_split=128, compute_split=split,
                         forward_dispatch_dtype="mxfp8", backward_dispatch_dtype=backward_dtype,
-                        input_replay_dtype=replay, scheduler=scheduler),
+                        input_replay_dtype=replay or "bf16", scheduler=scheduler),
                 )) as layer:
                     values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
-                    if policy == "two_expert_pipeline":
+                    if policy == "two_expert_pipeline" and replay is not None:
                         rounded = _roundtrip_input_rows(x)
                         reference_dw1 = _outputs_and_grads(
                             layer, rounded, ids, probs, dy, counts, weights[:2], weights[2:])[3].cpu()
@@ -795,13 +795,14 @@ def test_mxfp8_token_wave_indexed_push():
                         output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
                                        shared_expert_weights=weights[2:])
                     results.append(tuple(value.detach().cpu() for value in (*values, output)))
-            expected, actual, low = results
+            expected, actual, low, saved = results
             checks = _compare_outputs(actual[:-1], expected[:-1])
             checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
             assert reference_dw1 is not None
             reference = (*expected[:3], reference_dw1, *expected[4:])
-            checks.extend(compare_bytes("replay_" + name, value, ref)
-                          for name, value, ref in zip((*_OUTPUT_NAMES, "no_grad"), low, reference, strict=True))
+            for mode, values in (("replay", low), ("saved", saved)):
+                checks.extend(compare_bytes(mode + "_" + name, value, ref)
+                              for name, value, ref in zip((*_OUTPUT_NAMES, "no_grad"), values, reference, strict=True))
             assert all(check["bitwise"] for check in checks), (rank, backward_dtype, checks)
             cases.append({"backward_dispatch_dtype": backward_dtype, "checks": checks})
         write_evidence({"rank": rank, "status": "passed", "cases": cases})

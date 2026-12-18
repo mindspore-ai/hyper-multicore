@@ -223,6 +223,8 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
     if 'restore_input_quant' in offsets:
         vectors += ('restore_input_quant',)
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
+    if 'requantize_x_col' in offsets:
+        ranges['requantize_x_col'] = offsets['requantize_x_col']
     cube_indices = cfg.cube_task_indices[:cfg.task_index_num[0]]
     if cube_path:
         # The routed plan supplies the stage order; tasks within each stage keep their builder order.
@@ -335,6 +337,17 @@ def _shared_cube_producers(cfg, shared_candidates, output_event):
     return cubes
 
 
+def _defer_input_columns(stages, vectors, fifo):
+    """Use idle AIV0 slots after ready routed and shared work, never the transport lanes."""
+    if 'requantize_x_col' not in stages.ranges:
+        return
+    for lane in range(stages.cores):
+        for expert in range(stages.experts):
+            tasks = stages.tasks('requantize_x_col', expert, lane)
+            vectors[2 * lane].extend(tasks)
+            fifo.update(tasks)
+
+
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
                           shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
                           vector_epilogue=(), wave_transfers=(), shared_ready_depth=1):
@@ -394,11 +407,13 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
         sum(tid in window_candidates for tid in queue) for queue in cubes)) if window_candidates else 1
     candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
                         else [candidate_depth] * len(cubes) + [1] * len(vectors))
+    fifo = set(shared_candidates) - window_candidates
+    _defer_input_columns(stages, vectors, fifo)
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=depth,
         vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],
         candidate_tasks=window_candidates, candidate_depths=candidate_depths,
-        fifo_candidates=set(shared_candidates) - window_candidates, template_tasks=templates,
+        fifo_candidates=fifo, template_tasks=templates,
     )
     result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
                             'phase': 'forward' if forward else 'backward',

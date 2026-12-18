@@ -112,6 +112,6 @@ def test_mxfp8_permutation_fusion(monkeypatch, tmp_path):
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
 def test_mxfp8_fused_route_metadata(monkeypatch, tmp_path):
-    """Compare the two bounded Push prologues on the 200B VLM expert geometry."""
+    """Compare fused and standalone Pull and Push routing on the 200B VLM expert geometry."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_fused_route_metadata', cards=8, timeout=600)

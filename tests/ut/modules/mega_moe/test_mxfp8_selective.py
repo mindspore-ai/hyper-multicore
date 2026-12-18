@@ -34,6 +34,7 @@ from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetad
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
@@ -59,6 +60,31 @@ def test_selective_options_validate_before_resource_allocation():
                        recompute_options=MegaMoeRecomputeOptions(shared="full"))
     with pytest.raises(ValueError, match="shared recompute"):
         MegaMoeRecomputeOptions(shared="unsupported")
+
+
+@pytest.mark.parametrize('mode, ep, depth, activation', [('pull', 2, 1, False), ('push', 64, 8, True)])
+def test_saved_input_columns_are_independent_of_up(mode, ep, depth, activation):
+    """Keep column work on AIV0 and the dY credit separate from the dX join."""
+    spec = replace(_spec(), num_experts=4 * ep, ep_size=ep, rank_id=ep // 2, dispatch_mode=mode,
+                   transport_engine='udma', ready_depth=depth, apply_probs_before_fc2=True,
+                   fuse_token_permute=True, forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8',
+                   recompute=MegaMoeRecomputeOptions(activation=activation))
+    forward = build_mxfp8_runtime(spec, forward=True)
+    graph, cfg = forward.graph, forward.config
+    columns = graph.get_op('requantize_x_col')
+    assert columns.predecessors == graph.get_op('up').predecessors == [graph.get_op('dispatch')]
+    assert [tensor.param_position for tensor in columns.outputs] == [18, 19]
+    tasks = task_ranges(graph)[columns.name]
+    assert all(cfg.all_tasks[tid].num_inputs == 4 for tid in tasks)
+    for lane in range(spec.num_cube_cores):
+        queue = cfg.worker_queues[spec.num_cube_cores + 2 * lane]
+        ids = cfg.vector_task_indices[queue.begin:queue.end]
+        assert [tid for tid in ids if tid in tasks] == list(tasks[lane::spec.num_cube_cores])
+    backward = build_mxfp8_runtime(spec, forward=False)
+    event = backward.source_quant_event
+    assert 0 < event < backward.config.event_capacity == cfg.event_capacity
+    assert event not in {task.trigger_event for task in backward.config.all_tasks[:backward.config.task_num]}
+    assert backward.config.all_event_num_triggers[event] == spec.num_cube_cores - int(mode == 'push')
 
 
 def test_forward_unpermute_is_a_logical_stage_without_queue_tasks():
@@ -164,7 +190,8 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
     routed = hidden.repeat_interleave(spec.top_k, dim=0)
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
+        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
@@ -391,7 +418,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
         source_buffer=torch.empty((2 * spec.local_num_tokens, spec.hidden_size), dtype=hidden.dtype),
         dispatch_indices=empty, probabilities=lambda _: probabilities,
     )
-    kernels = SimpleNamespace(gmm=empty, quant=empty, host=SimpleNamespace(combine_event=32))
+    kernels = SimpleNamespace(gmm=empty, quant=empty, host=SimpleNamespace(combine_event=32, save_x_columns=False))
     plan = SimpleNamespace(spec=spec, forward=kernels, backward=kernels)
     runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
                                                       plan_for_capacity=Mock(return_value=plan)))
@@ -462,7 +489,8 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 probabilities=lambda _: probability_buffer,
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
+        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)

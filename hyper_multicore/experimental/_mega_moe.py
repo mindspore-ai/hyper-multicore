@@ -148,6 +148,8 @@ class MegaMoeTuningOptions:
         dispatch_mode: ``"push"`` uses PUT dispatch; ``"pull"`` uses GET dispatch.
             Omitted selects Pull, or Push when expert placement is configured.
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
+            MXFP8 experts with UDMA and FC2 pre-weighting automatically use indexed
+            Dispatch and fused token restoration in either direction, including BF16 payloads.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
         capacity_growth_factor: Growth multiplier for source tokens and the Push
@@ -164,29 +166,30 @@ class MegaMoeTuningOptions:
             requires token_wave and a fused shared expert. Full shared priority
             selects tiles for each direction when its Dense tilings are supported.
         forward_dispatch_dtype: Experimental forward X transport format. "mxfp8"
-            requires ``ascend950`` UDMA, indexed token permutation, and input replay. Supports Pull and Push.
+            requires ``ascend950`` UDMA, indexed token permutation and FC2 pre-weighting.
+            Without input replay, whole-expert training saves columns requantized from received rows.
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
-            "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
+            "mxfp8" requires indexed UDMA Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
         route_mode: Exact routing uses the actual receive counts. Experimental
             bounded_device routing uses a receive bound and validates counts on Device.
         input_replay_dtype: Routed X transport during input recomputation, independent of dY.
-            "mxfp8" requires MXFP8 forward Dispatch. Requantizing received rows for dW1
+            "mxfp8" requires MXFP8 forward Dispatch and permute=True. Requantizing received rows for dW1
             changes routed dW1 numerics. Defaults to "bf16".
         device_route_token_bound: Common maximum input rows per EP rank for variable-length
-            routing. Requires bounded_device routing and indexed MXFP8 Push. If omitted,
+            routing. Requires bounded_device routing and indexed MXFP8 Dispatch. If omitted,
             all EP ranks must have equal input lengths on each call.
         device_route_receive_factor: Receive capacity multiplier for bounded indexed MXFP8
-            Push. Defaults to 1.0 for balanced routing. Set a larger finite value to
+            Dispatch. Defaults to 1.0 for balanced routing. Set a larger finite value to
             cover the peak incoming rows of skewed routes. Capacity is capped
             by distinct Top-K placement and rounded up to 128 rows. Overflow fails the call.
         expert_placement: BF16 HotReplica planner for a multi-rank EP group on ``ascend910_93``.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
-        fuse_route_metadata: Build indexed Push records and exchange counts over UDMA
+        fuse_route_metadata: Build indexed Dispatch records and exchange counts over UDMA
             inside the forward kernel. Requires bounded_device and whole-expert indexed
-            MXFP8 Push. EP1 uses local counts. Enabled by default on this path only.
+            MXFP8 Dispatch. EP1 uses local counts. Enabled by default on this path only.
             Set False to use the standalone metadata kernel.
             Optional tokens_per_expert must match the final Top-K IDs on each rank.
             A device-side rejection is terminal and requires a process restart.

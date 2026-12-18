@@ -125,13 +125,13 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
-| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull，或启用 MXFP8 前向 Dispatch 的 Push |
+| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull 或索引 Push |
 | HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | — |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
 | [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |
 | [路由专家 FC1 激活换出](#训练框架回调) | — | — | — | 支持 |
-| 索引 Dispatch | — | — | — | UDMA、FC2 前加权，支持 Pull 或启用 MXFP8 前向 Dispatch 的 Push |
+| 索引 Dispatch | — | — | — | UDMA、FC2 前加权，支持 Pull 和 Push |
 | 核内前向输出恢复 | — | — | — | 随索引 Dispatch 启用，要求 `top_k ≤ 512` |
 | MXFP8 Dispatch | — | — | — | UDMA，见前反向 Dispatch 的[配置条件](#公开实验性调优配置) |
 | Token Wave | — | — | — | UDMA，支持 Pull 或启用 MXFP8 前向 Dispatch 的 Push |
@@ -144,12 +144,19 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 
 | 路径 | 前向 / 反向 Dispatch 载荷 | 路由 | Token Wave |
 | --- | --- | --- | --- |
-| Pull | BF16 / BF16，或 MXFP8 / BF16、MXFP8 / MXFP8 | 精确或有界 | UDMA 下可开启 |
+| Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
+| 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 仅 MXFP8 前向通信 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
-| MXFP8 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 精确或有界 | UDMA 下可开启 |
 
-UDMA Pull 采用 FC2 前加权时可以自动使用索引 Dispatch，BF16 载荷也适用。前向 MXFP8 载荷要求
-UDMA、FC2 前加权和输入重放。设备路由的等长和容量约束见[设备路由](#设备路由)。
+MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
+前向 BF16 的 Push 也遵循这一规则。普通 Push 用于不满足索引条件的配置。MXFP8 通信要求索引 Dispatch。
+整专家调度下，X 和 dY 的通信精度均不要求输入重算。Token Wave 使用 MXFP8 通信时，仍要求前向
+MXFP8 Dispatch 和 `permute=True`。设备路由的等长和容量约束见[设备路由](#设备路由)。
+
+前向 MXFP8 Dispatch 直接将接收的 X 行表示交给 FC1。关闭输入重算时，训练前向另由 AIV0 的
+`RequantizeXCol` 在 UB 内解码行表示并按专家列量化，保存结果及 scale 供反向 dW1 使用。
+无梯度前向不执行该任务。开启输入重算时，若需要相同的列量化输入，设置 `input_replay_dtype="mxfp8"`。
+默认的 BF16 重传从原始 X 生成列表示，结果可能不同。
 
 启用 MXFP8 前向 Dispatch 并融合共享专家时，BMM1 直接复用源端 X 的行量化数据和 scale。
 AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，前向终点至少指定到 `up`。
@@ -241,7 +248,7 @@ numerics_options = MegaMoeNumericsOptions(
 ```
 
 将此对象传给 `MegaMoeExperts` 的 `numerics_options`。该选项要求 Ascend 950PR&950DT系列产品、
-MXFP8 专家计算和 UDMA 索引 Dispatch。Pull 支持 BF16 或 MXFP8 前向通信，Push 要求 MXFP8 前向通信。
+MXFP8 专家计算和 UDMA 索引 Dispatch。Pull 和 Push 均支持 BF16 或 MXFP8 前向通信。
 保留原有通信和重算约束。逻辑专家 ID 须可由 FP32 精确表示。归并支持沿隐藏维度分块，
 隐藏维度遵循 MXFP8 的通用约束。
 
@@ -335,6 +342,17 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 即使输入 token 数固定，Push 也可能因热点专家触发接收区扩容。改变堆容量时，SHMEM root 的成员共同协调重建，
 模型持有的专家参数仍由框架管理。
 
+索引 Pull 按计划 token 数预留两份 BF16 源数据空间，供反向 dY 和重放 X 同时使用。
+低精度通信另预留打包 scale 所需的空间。索引目录仍按计划路由行数存储，专家接收缓冲在本地分配。
+
+索引 Push 按配置确定每行接收存储。正反向 Dispatch 均为 MXFP8 时，X 和 dY 共用一份 MXFP8 数据及 scale
+空间，任一方向使用 BF16 时保留完整 BF16 空间。仅在 `recompute_options.permute=True` 时为输入重算单独
+预留接收区，格式由 `input_replay_dtype` 决定。存储格式不改变接收行数上限，也不随本轮路由负载切换。
+
+从普通 BF16 Push 迁移到自动索引 Push 后，反向可在同一内核中分发 dY 和重传 X。
+若开启输入重算，需为重传 X 增加一份 BF16 接收区。例如接收容量为 32768 行、隐藏维为 3584 时，
+每份工作区增加 224 MiB。SHMEM 预算紧张时可选索引 Pull，同时核对接收容量系数和堆上限。
+
 `HYPER_MULTICORE_SHMEM_HEAP_SIZE` 可限制每 rank 的 SHMEM 堆大小，单位为字节，须为 2 MiB 的整数倍。
 所需布局超出上限时会报错。通信容量倍数见[实验性调优配置](#公开实验性调优配置)，
 堆重建及错误处理见 [SHMEM runtime restart](shmem.md#runtime-restart)。
@@ -386,18 +404,15 @@ return self.experts.forward_fx(
 ### 设备路由
 
 默认的 `route_mode="exact"` 使用本轮精确接收量，支持各 EP 成员输入长度不同。
-普通精确 Pull 会在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
+普通精确路由会在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
 实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。该模式与 HotReplica 互斥。
 
 `dispatch_mode` 选择 Pull 或 Push，`forward_dispatch_dtype` 单独选择前向 Dispatch 的载荷精度。
-有界路由支持 Pull。使用有界 Push 时，需设置 `dispatch_mode="push"` 和 `forward_dispatch_dtype="mxfp8"`，
-同时使用 UDMA、FC2 前加权和 `MegaMoeRecomputeOptions(permute=True)`。
-执行器会自动使用索引 Dispatch，下文称为 MXFP8 索引 Push。
-使用 BF16 载荷的 Push 时，应选择精确路由。
+有界路由支持 Pull 和索引 Push。`backward_dispatch_dtype` 独立控制 dY 的通信精度。
 
 有界路由默认要求同一次调用中各 EP 成员的输入 token 数相同，跨调用可以变化。
-有界 Pull 按本次输入行数乘以 Top-K 预留接收容量。以下两个选项仅用于有界 MXFP8 索引 Push，
+非索引 Pull 按输入行数乘以 Top-K 预留接收容量。以下两个选项适用于有界索引 Pull 和 Push，
 独立元数据和融合元数据使用相同的计算方式，所有 EP 成员必须使用相同配置。
 
 - `device_route_token_bound` 是单个来源 rank 的输入 token 上界。各 rank 输入不等长时必须指定。
@@ -406,7 +421,7 @@ return self.experts.forward_fx(
   系数只影响接收容量，不会增加发送端输入行数。
 
 每个 token 的 K 个专家互不重复，每个目标 rank 有 L 个本地专家，最多接收该 token 的
-`min(K, L)` 行。因此 Push 预留 `ceil(T × min(K × factor, EP × min(K, L)))` 行。
+`min(K, L)` 行。因此索引 Dispatch 预留 `ceil(T × min(K × factor, EP × min(K, L)))` 行。
 Pull 和 Push 的接收容量都向上对齐到 128 行，最少 128 行。设备按本次对齐后的容量校验。
 
 **默认系数 1.0 适合已确认接收上界的均衡路由。** 以 EP32、每卡 8 个专家、T=4096、Top-8 为例，
@@ -417,10 +432,10 @@ Pull 和 Push 的接收容量都向上对齐到 128 行，最少 128 行。设�
 
 ### 前向路由准备融合
 
-在 Ascend 950PR&950DT系列产品上，整专家有界 MXFP8 索引 Push 默认融合路由准备。
-所有 EP 成员须使用相同配置。下面的示例使用 200B VLM 的输入上界和均衡路由，保留默认的 BF16 输入重传。
-模型仍需设置 `precision="mxfp8"`、
-`MegaMoeNumericsOptions(apply_probs_before_fc2=True)` 和 `MegaMoeRecomputeOptions(permute=True)`。
+在 Ascend 950PR&950DT系列产品上，整专家有界索引 Dispatch 默认融合路由准备。
+所有 EP 成员须使用相同配置。下面的示例使用 200B VLM 的输入上界和均衡路由，可用于每卡 8 个路由专家的 EP8 或 EP32 对照。
+模型需设置 `precision="mxfp8"` 和 `MegaMoeNumericsOptions(apply_probs_before_fc2=True)`。
+输入重算可独立开启，开启后默认以 BF16 重传 X。
 
 ```python
 from hyper_multicore.experimental import MegaMoeTuningOptions
@@ -434,14 +449,15 @@ tuning = MegaMoeTuningOptions(
 )
 ```
 
-传给 `MegaMoeExperts(tuning_options=tuning, ...)`。该路径要求 UDMA、整专家编排和有界 MXFP8 索引 Push。
+传给 `MegaMoeExperts(tuning_options=tuning, ...)`。该路径要求 UDMA、整专家编排和有界索引 Dispatch。
 全局专家数须能被 EP 大小整除。支持 EP1 和非 2 次幂 EP，融合本身不再限制为 EP32 或 256 个专家。
-实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave、Pull、精确路由和 HotReplica 不支持此开关。
+实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave、精确路由和 HotReplica 不支持此开关。
 反向 dY 和重算 X 的通信精度仍由各自选项控制。共享专家融合可独立启用。
 
 前向 `HyperMegaMoeMxfp8` 根据最终 Top-K ID 生成稳定的专家内顺序和反向映射。
 EP1 直接使用本地计数。多卡时每个来源用 UDMA QP0 发布本轮计数，保留 Ready 握手和逐源到达检查。只交换控制信息，
-Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expert`。若提供，
+Push 可在生成索引记录时通知对端计数已就绪。Pull 等到本地源数据、索引记录和所需的 scale 全部就绪后才通知对端发起 GET。
+Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 主核会逐专家核对它与 ID 的一致性。ID 越界、计数不匹配或接收超限会触发设备错误，
 可能在后续同步时报告。首次绑定时，输入形状、Top-K 张量、可选计数张量、token 上界和专家权重的 Host 校验失败通过已有资源协商传给其他 rank。
 绑定后，只要能确定共同工作区，输入校验失败的 rank 就用本轮失败头通知其他 rank。出错端保留原始异常，
@@ -467,14 +483,14 @@ Dispatch 和 Combine 数据仍沿用原通信配置。可省略 `tokens_per_expe
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
-| `fuse_route_metadata` | `None` | 仅整专家有界 MXFP8 索引 Push 默认开启，见[前向路由准备融合](#前向路由准备融合) |
-| `device_route_token_bound` | `None` | 有界 MXFP8 索引 Push 每个来源的 token 上界，不等长时必填 |
-| `device_route_receive_factor` | `None` | 有界 MXFP8 索引 Push 接收容量系数，实际默认 1.0，见[设备路由](#设备路由) |
+| `fuse_route_metadata` | `None` | 仅整专家有界索引 Dispatch 默认开启，见[前向路由准备融合](#前向路由准备融合) |
+| `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填 |
+| `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，实际默认 1.0，见[设备路由](#设备路由) |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
-| `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、FC2 前加权和 `permute=True` |
-| `backward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 MXFP8 前向 Dispatch，启用后会改变 dW2 的量化数值 |
-| `input_replay_dtype` | `"bf16"` | 可选 `"mxfp8"`，要求 MXFP8 前向 Dispatch，可能改变路由 dW1 |
+| `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、索引分发和 FC2 前加权 |
+| `backward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求索引 Dispatch，启用后会改变 dW2 的量化数值 |
+| `input_replay_dtype` | `"bf16"` | 可选 `"mxfp8"`，要求 MXFP8 前向 Dispatch 和 `permute=True`，可能改变路由 dW1 |
 | `scheduler` | `None` | 可传入 `MegaMoeSchedulerOptions` |
 | `compute_split` | `None` | Token Wave 计算分片，支持 256 或 512 行，启用 Wave 后默认 256 |
 | `shared_compute_split` | `None` | 共享专家计算分片。须为 64 的正整数倍，要求同时启用 Token Wave 和共享专家 |

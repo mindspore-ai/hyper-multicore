@@ -95,7 +95,8 @@ class _MegaMoeExecutionResources:
         self._plans = {}
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
         if not has_route_ub:
-            if (self.spec.route_mode == "bounded_device" or self.spec.forward_dispatch_dtype == "mxfp8"
+            if (self.spec.route_mode == "bounded_device"
+                    or "mxfp8" in (self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype)
                     or self.spec.shared_single_axis or self.spec.reduction_cores):
                 raise ValueError(
                     "The selected MegaMoE configuration requires a packaged UB size for every EP device "
@@ -202,7 +203,8 @@ class _MegaMoeExecutionResources:
             self.spec.activation_parameters,
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
-            self.spec.schedule_policy, self.spec.lowering, self.spec.input_replay_dtype,
+            self.spec.schedule_policy, self.spec.lowering,
+            self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype, self.spec.input_replay_dtype,
             self.spec.early_replay_quant_experts,
             self.spec.forward_schedule, self.spec.backward_schedule,
             self.spec.initial_capacity_factor, self.spec.capacity_growth_factor,
@@ -215,14 +217,16 @@ class _MegaMoeExecutionResources:
     def prepare_auto_workspace(self, tokens: int, received: int) -> None:
         """Commit physical capacity before taking a pull lease and publishing source rows.
 
+        Standalone Pull publishes during preparation. Fused Pull claims at launch.
+
         Args:
-            tokens: Aligned group-maximum actual input length.
-            received: Group-maximum received route rows.
+            tokens: Aligned group input length or configured source bound.
+            received: Group-maximum received route rows or bounded capacity.
         """
         physical_spec = self.heap_manager.ensure_token_capacity(self.workspace, tokens, received)
         self.workspace.ensure(physical_spec, self.heap_manager.dtype, self.heap_manager.device)
         self._token_capacity = physical_spec.local_num_tokens
-        if self.spec.dispatch_mode == "pull":
+        if self.spec.dispatch_mode == "pull" and not self.spec.fuse_route_metadata:
             self.workspace.claim()
 
     def prepare_forward(self, tokens: int, capacity: int, rows: torch.Tensor) -> Any:
@@ -239,7 +243,8 @@ class _MegaMoeExecutionResources:
     ) -> bool:
         """Agree on allocation manifests and UB-dependent routing before reserving memory."""
         needs_ub = any(
-            spec.get("route_mode") == "bounded_device" or spec.get("forward_dispatch_dtype") == "mxfp8"
+            spec.get("route_mode") == "bounded_device"
+            or "mxfp8" in (spec.get("forward_dispatch_dtype"), spec.get("backward_dispatch_dtype"))
             or spec.get("shared_single_axis") or spec.get("fuse_token_permute")
             for spec in specifications
         )

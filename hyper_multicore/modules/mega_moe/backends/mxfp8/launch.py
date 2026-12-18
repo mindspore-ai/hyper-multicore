@@ -30,7 +30,7 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 32
+_MXFP8_ABI_VERSION = 33
 
 
 @lru_cache(maxsize=1)
@@ -88,8 +88,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     transport_dtype = spec.forward_dispatch_dtype if direction == 'forward' else spec.backward_dispatch_dtype
     quantize_source = indexed_dispatch and transport_dtype == "mxfp8"
     quantize_shared = direction == 'forward' and spec.shared_single_axis
-    indexed_push = (indexed_dispatch and spec.dispatch_mode == 'push'
-                    and spec.forward_dispatch_dtype == "mxfp8")
+    indexed_push = indexed_dispatch and spec.dispatch_mode == 'push'
     key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
            indexed_push, row_plan, reduction_span)

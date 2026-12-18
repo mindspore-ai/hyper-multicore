@@ -96,7 +96,7 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_requantize_column.patch",
-                "sha256": "26186e13ca935052875224c75965581516d7fd8375f8644f838ddfb66de8277e",
+                "sha256": "5573b90dcb737b9e8846c536322807e7aaad8d30ece0eecdee38aa8a5d0d6f57",
                 "purpose": "Reuse AntiMxQuant in UB before column-only quantization",
                 "architectures": [
                   "arch35"

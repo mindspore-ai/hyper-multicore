@@ -163,7 +163,8 @@ __aicore__ inline void ExecuteMxSwiGLUGradRange(const MxQuantDescriptor& r, Asce
   }
 }
 
-__aicore__ inline void ExecuteMxDualAxisRange(const MxQuantDescriptor& r, AscendC::TPipe& pipe, GM_ADDR source,
+__aicore__ inline __attribute__((noinline)) void ExecuteMxDualAxisRange(
+    const MxQuantDescriptor& r, AscendC::TPipe& pipe, GM_ADDR source,
     GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale, GM_ADDR input_scale,
     int64_t count, int64_t width, MxQuantAxes axes) {
       DynamicMxQuantWithDualAxisTilingData tiling{};
@@ -191,7 +192,7 @@ __aicore__ inline void ExecuteMxDualAxisRange(const MxQuantDescriptor& r, Ascend
       DynamicMxQuantWithDualAxis::DynamicMxQuantWithDualAxisBase<
         bfloat16_t, fp8_e4m3fn_t, fp8_e4m3fn_t, AscendC::RoundMode::CAST_RINT, 1>
         op(&tiling, &pipe, r.worker_index);
-  #ifdef HMC_MX_INDEXED_BACKWARD
+  #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
       if (input_scale) op.BindRowMxInput(source, input_scale);
   #endif
       op.Init(source, row, row_scale, column, column_scale, input_scale != nullptr || axes == MxQuantAxes::COLUMN);
@@ -352,11 +353,11 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
   const auto axes = static_cast<MxQuantAxes>(task.extra_value_1);
   const bool row_only = axes == MxQuantAxes::ROW;
-  // Existing two-output replay also writes only column data, with the dual-axis provider policy.
+  // Saved and replayed input columns use the same packed group layout.
   const bool column_only = task.num_outputs == 2 && !row_only;
   if (!ValidateMxQuantPorts(task, axes, backward)) return;
-  const bool requantize = (IsQuantizedBackward(launch->version) || launch->replay_slot) &&
-      task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
+  // MX row input carries an extra scale port before the group list and descriptor table.
+  const bool requantize = task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
   const uint32_t group_slot = backward || requantize ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;
   records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(

@@ -32,6 +32,7 @@ from hyper_multicore.scheduler.config import (
     event_workspace_bytes,
 )
 from hyper_multicore.shmem import _lifecycle
+from hyper_multicore.shmem._lifecycle import _AllocationSpec
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
 from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout, token_wave_tile_capacity
@@ -63,6 +64,30 @@ def indexed_route_words(routes: int, ep_size: int, *, wave_experts: int = 0) -> 
     return 6 * aligned, 8 * aligned + metadata_words
 
 
+def _pull_source_rows(routed_slots: int, top_k: int, dtype: torch.dtype, *, indexed: bool, packed_scales: bool) -> int:
+    """Allow dY and replay X to coexist before the optional packed scale plane."""
+    if not indexed:
+        return routed_slots
+    tokens = routed_slots // top_k
+    if not packed_scales:
+        return 2 * tokens
+    # Count bytes per hidden column. Ordinary Dispatch packs one scale per route
+    # after two BF16 planes. MX replay packs two after dY, X and its natural scale.
+    planes = 2 * tokens * dtype.itemsize
+    replay = tokens * (dtype.itemsize + 1)
+    groups = max(planes * 32 + routed_slots, replay * 32 + tokens + 2 * routed_slots)
+    per_row = 32 * dtype.itemsize
+    return (groups + per_row - 1) // per_row
+
+
+def _push_receive_spec(rows: int, hidden_size: int, dtype: torch.dtype, *, mxfp8: bool) -> _AllocationSpec:
+    """Keep the MX data plane followed by one scale byte per 32 elements."""
+    if mxfp8:
+        elements = rows * hidden_size
+        return _AllocationSpec((elements + elements // 32,), torch.uint8, _WORKSPACE_ALIGNMENT)
+    return _AllocationSpec((rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)
+
+
 def _workspace_allocation_specs(
     *,
     dispatch_mode: str,
@@ -78,20 +103,19 @@ def _workspace_allocation_specs(
     fuse_token_permute: bool = False,
     fuse_route_metadata: bool = False,
     top_k: int = 1,
-    packed_pull_scales: bool = False,
+    dispatch_dtypes: tuple[str, str] = ("bf16", "bf16"),
+    replay_dtype: str | None = None,
     compute_split: int | None = None,
-) -> tuple[tuple[str, _lifecycle._AllocationSpec], ...]:  # pylint: disable=protected-access
+) -> tuple[tuple[str, _AllocationSpec], ...]:
     """Return the single ordered physical Allocation description for a workspace."""
-    data_field = "source_buffer" if dispatch_mode == "pull" else "expert_buffer"
-    data_rows = routed_slots if dispatch_mode == "pull" else receive_capacity
-    if fuse_token_permute and dispatch_mode == "pull" and top_k == 1:
-        # Indexed backward can keep dY and X live together. Top-K >= 2 already has room for both.
-        data_rows = 2 * routed_slots
-    if packed_pull_scales and ep_size > 1:
-        # Keep the token-major dY/Q and X replay regions before the packed scale plane.
-        scale_rows_per_input_row = 32 * dtype.itemsize
-        packed_rows = (routed_slots + scale_rows_per_input_row - 1) // scale_rows_per_input_row
-        data_rows = max(data_rows, 2 * (routed_slots // top_k) + packed_rows)
+    if dispatch_mode == "pull":
+        rows = _pull_source_rows(routed_slots, top_k, dtype, indexed=fuse_token_permute,
+                                 packed_scales=ep_size > 1 and "mxfp8" in dispatch_dtypes)
+        data = ("source_buffer", _AllocationSpec((rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT))
+    else:
+        # X and dY share one Push destination. Either BF16 transfer needs the full plane.
+        compact = dispatch_dtypes == ("mxfp8", "mxfp8")
+        data = ("expert_buffer", _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=compact))
     event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
@@ -102,23 +126,22 @@ def _workspace_allocation_specs(
     if fuse_route_metadata:
         lines_per_peer = (num_experts + 3 + 15) // 16 + int(ep_size > 1)
         route_bytes = ep_size * lines_per_peer * 64
-    allocation_spec = _lifecycle._AllocationSpec  # pylint: disable=protected-access
     allocations = (
-        (data_field, allocation_spec((data_rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
-        ("routed_buffer", allocation_spec((routed_slots, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
-        ("forward_event_counters", allocation_spec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
-        ("backward_event_counters", allocation_spec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
+        data,
+        ("routed_buffer", _AllocationSpec((routed_slots, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),
+        ("forward_event_counters", _AllocationSpec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
+        ("backward_event_counters", _AllocationSpec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
     if fuse_token_permute:
         if dispatch_mode == "pull":
             _, index_words = indexed_route_words(routed_slots, ep_size)
-            allocations += (("dispatch_indices", allocation_spec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
-        else:
-            allocations += (("input_replay_buffer", allocation_spec(
-                (receive_capacity, hidden_size), dtype, _WORKSPACE_ALIGNMENT)),)
+            allocations += (("dispatch_indices", _AllocationSpec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
+        elif replay_dtype is not None:
+            replay = _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=replay_dtype == "mxfp8")
+            allocations += (("input_replay_buffer", replay),)
     if apply_probs_before_fc2:
         # Cover every lossless destination before expert placement changes rows.
-        allocations += (("probability_workspace", allocation_spec(
+        allocations += (("probability_workspace", _AllocationSpec(
             (PROBABILITY_PLANES, ep_size * routed_slots), torch.float32, _WORKSPACE_ALIGNMENT)),)
     return allocations
 
@@ -138,6 +161,7 @@ def _spec_workspace_bytes(
         capacity = receive_capacity
     if specification.get("dispatch_mode", "push") == "pull":
         capacity = routed_slots
+    recompute = specification.get("recompute")
     allocations = _workspace_allocation_specs(
         dispatch_mode=specification.get("dispatch_mode", "push"),
         routed_slots=routed_slots,
@@ -152,8 +176,9 @@ def _spec_workspace_bytes(
         fuse_token_permute=specification.get("fuse_token_permute", False),
         fuse_route_metadata=specification.get("fuse_route_metadata", False),
         top_k=specification["top_k"],
-        packed_pull_scales=(specification.get("dispatch_mode") == "pull"
-                            and specification.get("forward_dispatch_dtype") == "mxfp8"),
+        dispatch_dtypes=(specification.get("forward_dispatch_dtype", "bf16"),
+                         specification.get("backward_dispatch_dtype", "bf16")),
+        replay_dtype=specification.get("input_replay_dtype", "bf16") if recompute and recompute.permute else None,
         compute_split=specification.get("compute_split"),
     )
     return sum(
@@ -163,14 +188,16 @@ def _spec_workspace_bytes(
     )
 
 
-def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int):
+def _bound_workspace_allocations(
+    spec: MegaMoeSpec, dtype: torch.dtype, receive_capacity: int, *, event_experts: int | None = None,
+):
     return _workspace_allocation_specs(
         dispatch_mode=spec.dispatch_mode,
         routed_slots=spec.routed_slots,
         receive_capacity=receive_capacity,
         hidden_size=spec.hidden_size,
         ep_size=spec.ep_size,
-        num_experts=spec.num_experts,
+        num_experts=event_experts or spec.num_experts,
         dtype=dtype,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         precision=spec.precision,
@@ -178,7 +205,8 @@ def _bound_workspace_allocations(spec: MegaMoeSpec, dtype: torch.dtype, receive_
         fuse_token_permute=spec.fuse_token_permute,
         fuse_route_metadata=spec.fuse_route_metadata,
         top_k=spec.top_k,
-        packed_pull_scales=spec.dispatch_mode == "pull" and spec.forward_dispatch_dtype == "mxfp8",
+        dispatch_dtypes=(spec.forward_dispatch_dtype, spec.backward_dispatch_dtype),
+        replay_dtype=spec.input_replay_dtype if spec.recompute.permute else None,
         compute_split=spec.compute_split,
     )
 
@@ -270,32 +298,12 @@ class MegaMoeWorkspace:
         return base.view(torch.uint8).view(-1).narrow(0, byte_offset, scale_bytes)
 
     def _allocation_specs(self, spec, dtype, capacity):
-        """Derive the symmetric allocations for this workspace layout."""
-        precision = getattr(spec, "precision", "bf16")
-        allocations = _workspace_allocation_specs(
-            dispatch_mode=spec.dispatch_mode,
-            routed_slots=spec.routed_slots,
-            receive_capacity=capacity,
-            hidden_size=spec.hidden_size,
-            ep_size=spec.ep_size,
-            num_experts=self.event_experts or spec.num_experts,
-            precision=precision,
-            shared_intermediate_size=getattr(spec, "shared_intermediate_size", None),
-            dtype=dtype,
-            fuse_token_permute=getattr(spec, "fuse_token_permute", False),
-            fuse_route_metadata=spec.fuse_route_metadata,
-            top_k=getattr(spec, "top_k", 1),
-            compute_split=getattr(spec, "compute_split", None),
-            packed_pull_scales=(spec.dispatch_mode == "pull"
-                                and getattr(spec, "forward_dispatch_dtype", "bf16") == "mxfp8"),
-            apply_probs_before_fc2=spec.apply_probs_before_fc2,
-        )
-        return allocations
+        """Reserve event storage for all placements sharing this workspace."""
+        return _bound_workspace_allocations(spec, dtype, capacity, event_experts=self.event_experts)
 
     def replay_scales(self, spec: MegaMoeSpec) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack both scales behind token-major dY and MX X within the same symmetric allocation."""
-        # One BF16 plane for dY, then X rows and natural scales. The second BF16
-        # plane leaves 31 scales per token free, and larger Top-K has routed_slots rows.
+        # One BF16 plane for dY, then X rows and natural scales.
         elements = spec.local_num_tokens * spec.hidden_size
         offset = 3 * elements + elements // 32
         size = spec.routed_slots * (spec.hidden_size // 32) if spec.ep_size > 1 else 0

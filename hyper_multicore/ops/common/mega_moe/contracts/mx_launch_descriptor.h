@@ -25,7 +25,8 @@ constexpr uint32_t MX_INDEXED_MXFP8_PUSH_VERSION = 13;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_VERSION = 14;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 15;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16;
-constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 4;
+constexpr uint32_t MX_INDEXED_PUSH_VERSION = 18;
+constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
 constexpr uint32_t MX_QUANT_X_ROW_OPERANDS = 2;
@@ -46,7 +47,7 @@ enum ReplayOperand : uint32_t {
   REPLAY_RECEIVE, REPLAY_SOURCE, REPLAY_RECEIVED_SCALE, REPLAY_SOURCE_SCALE, REPLAY_HIDDEN,
   REPLAY_MAPPING, REPLAY_PACKED_SCALE
 };
-// Forward only, immediately before the unpermute pair and the indexed Push tail.
+// Forward only, immediately before the unpermute pair and the indexed Dispatch tail.
 enum RouteOperand : uint32_t {
   ROUTE_IDS, ROUTE_PROBS, ROUTE_COUNTS, ROUTE_PARTIALS, ROUTE_HEADER, ROUTE_OFFSETS, ROUTE_SIZES, ROUTE_OPERANDS
 };
@@ -85,7 +86,8 @@ uint32_t ForwardIndexedOperands(uint32_t version) {
   switch (version) {
     case MX_INDEXED_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS;
     case MX_INDEXED_MXFP8_DISPATCH_VERSION: return MX_INDEXED_DISPATCH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
-    case MX_INDEXED_MXFP8_PUSH_VERSION: return MX_INDEXED_PUSH_OPERANDS;
+    case MX_INDEXED_PUSH_VERSION: return MX_INDEXED_PUSH_OPERANDS;
+    case MX_INDEXED_MXFP8_PUSH_VERSION: return MX_INDEXED_PUSH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
     default: return 0;
   }
 }
@@ -126,8 +128,16 @@ __aicore__ inline
 #else
 inline
 #endif
+bool IsForwardPush(uint32_t version) {
+  return version == MX_INDEXED_PUSH_VERSION || version == MX_INDEXED_MXFP8_PUSH_VERSION;
+}
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
 bool IsIndexedPush(uint32_t version) {
-  return version == MX_INDEXED_MXFP8_PUSH_VERSION || version == MX_INDEXED_BACKWARD_PUSH_VERSION ||
+  return IsForwardPush(version) || version == MX_INDEXED_BACKWARD_PUSH_VERSION ||
          version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
 }
 

@@ -663,7 +663,9 @@ def _vlm_route_inputs(rank, experts, device):
     """Preserve eight local experts and exercise both ID widths and both count sources."""
     generator = torch.Generator().manual_seed(1215 + rank)
     for tokens in (4096, 4045 - rank):
-        x = torch.randn(tokens, 3584, device=device, dtype=torch.bfloat16) * 0.25
+        # A narrow view of a padded batch exercises direct BF16 source binding.
+        width = 3584 if tokens == 4096 else 3584 + 32
+        x = (torch.randn(tokens, width, device=device, dtype=torch.bfloat16) * 0.25)[:, :3584]
         if tokens == 4096:
             ids = torch.arange(tokens * 8, dtype=torch.int32).view(tokens, 8) % experts
             counts = None
@@ -726,7 +728,8 @@ def _check_skewed_route(device, ep, local):
     probs = torch.rand(tokens, topk, device=device)
     ids = torch.arange(tokens * topk).view(tokens, topk) % local + experts - local
     batch = (x.requires_grad_(), ids.to(device), probs.requires_grad_(), torch.randn_like(x), None)
-    _compare_fused_routes(options, tuning, [batch], weights, None)
+    for direction in ("push", "pull"):
+        _compare_fused_routes(options, replace(tuning, dispatch_mode=direction), [batch], weights, None)
 
 
 def test_mxfp8_fused_route_metadata():
@@ -765,7 +768,11 @@ def test_mxfp8_fused_route_metadata():
         batches = list(_vlm_route_inputs(rank, experts, device))
         _compare_fused_routes(options, tuning, batches, roots[:2], roots[2:])
         options["numerics_options"] = replace(options["numerics_options"], token_reduction="expert_order_fp32")
-        _compare_fused_routes(options, replace(tuning, input_replay_dtype="mxfp8"), batches, roots[:2], roots[2:])
+        for direction in ("push", "pull"):
+            for dtype in ("bf16", "mxfp8"):
+                variant = replace(tuning, dispatch_mode=direction, forward_dispatch_dtype=dtype,
+                                  input_replay_dtype=dtype)
+                _compare_fused_routes(options, variant, batches, roots[:2], roots[2:])
         # EP8 covers resident buckets (264 experts) and tiled counts with GM metadata (3080).
         for local in (33, 385):
             _check_skewed_route(device, dist.get_world_size(), local)

@@ -195,53 +195,67 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
     return recompute
 
 
-def _resolve_route_fusion(tuning, compute_split, indexed_push):
-    """Bounded Push can reserve source tokens and destination rows independently."""
-    if tuning.route_mode not in ("exact", "bounded_device"):
-        raise ValueError("route_mode must be exact or bounded_device")
-    if tuning.fuse_route_metadata is not None and not isinstance(tuning.fuse_route_metadata, bool):
-        raise TypeError("fuse_route_metadata must be a bool")
-    if tuning.fuse_route_metadata and compute_split is not None:
-        raise ValueError("fuse_route_metadata requires whole-expert MXFP8 Push")
+def _validate_device_route_options(tuning, indexed):
+    """Reserve bounded capacities only for an indexed device route."""
     bound = tuning.device_route_token_bound
     if bound is not None and (isinstance(bound, bool) or not isinstance(bound, int) or bound <= 0):
         raise ValueError("device_route_token_bound must be a positive integer")
     if tuning.fuse_route_metadata or bound is not None or tuning.device_route_receive_factor is not None:
         if tuning.route_mode != "bounded_device":
             raise ValueError("Device route options require bounded_device route_mode")
-        if not indexed_push:
-            raise ValueError("Device route options require indexed MXFP8 Push")
+        if not indexed:
+            raise ValueError("Device route options require indexed MXFP8 Dispatch")
+
+
+def _resolve_route_fusion(tuning, compute_split, indexed):
+    """Indexed routes can reserve source tokens and destination rows independently."""
+    if tuning.route_mode not in ("exact", "bounded_device"):
+        raise ValueError("route_mode must be exact or bounded_device")
+    if tuning.fuse_route_metadata is not None and not isinstance(tuning.fuse_route_metadata, bool):
+        raise TypeError("fuse_route_metadata must be a bool")
+    if tuning.fuse_route_metadata and compute_split is not None:
+        raise ValueError("fuse_route_metadata requires whole-expert MXFP8")
+    _validate_device_route_options(tuning, indexed)
     if tuning.fuse_route_metadata is None:
-        return indexed_push and tuning.route_mode == "bounded_device" and compute_split is None
+        return indexed and tuning.route_mode == "bounded_device" and compute_split is None
     return tuning.fuse_route_metadata
 
 
-def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_push):
+def _validate_wave_transport(tuning, recompute):
+    """Wave replay owns the X column task in the low-precision template."""
+    if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype):
+        if tuning.forward_dispatch_dtype != "mxfp8" or not recompute.permute:
+            raise ValueError('token_wave with MXFP8 communication requires MXFP8 forward Dispatch and permute=True')
+
+
+def _validate_replay_precision(replay_dtype, dispatch_dtype, recompute):
+    """An MXFP8 replay consumes the same row representation as forward."""
+    if replay_dtype not in ("bf16", "mxfp8"):
+        raise ValueError('input_replay_dtype must be "bf16" or "mxfp8"')
+    if replay_dtype == "mxfp8" and dispatch_dtype != "mxfp8":
+        raise ValueError('MXFP8 input replay requires MXFP8 forward Dispatch')
+    if replay_dtype == "mxfp8" and not recompute.permute:
+        raise ValueError('MXFP8 input replay requires permute=True')
+
+
+def _resolve_dispatch_options(tuning, precision, numerics, recompute):
     """Resolve indexed transport and validate forward and backward payload types."""
     transport = requested_transport()
     indexed = (precision == "mxfp8" and numerics.apply_probs_before_fc2
-               and (tuning.dispatch_mode == "pull" or indexed_push) and transport != "mte")
+               and transport != "mte")
     if numerics.token_reduction == "expert_order_fp32" and not indexed:
         raise ValueError("expert_order_fp32 requires indexed MXFP8, UDMA and FC2 preweighting")
     dispatch_dtype = tuning.forward_dispatch_dtype
     if dispatch_dtype not in ("bf16", "mxfp8"):
         raise ValueError('forward_dispatch_dtype must be "bf16" or "mxfp8"')
-    if dispatch_dtype == "mxfp8" and (
-        not indexed or not recompute.permute
-    ):
-        raise ValueError('MXFP8 forward Dispatch requires MXFP8, UDMA, '
-                         'FC2 preweighting and input recomputation')
+    if dispatch_dtype == "mxfp8" and not indexed:
+        raise ValueError('MXFP8 forward Dispatch requires MXFP8, UDMA and FC2 preweighting')
     backward_dtype = tuning.backward_dispatch_dtype
     if backward_dtype not in ("bf16", "mxfp8"):
         raise ValueError('backward_dispatch_dtype must be "bf16" or "mxfp8"')
-    if backward_dtype == "mxfp8" and (
-        dispatch_dtype != "mxfp8" or not numerics.apply_probs_before_fc2
-    ):
-        raise ValueError('MXFP8 backward Dispatch requires indexed MXFP8 forward Dispatch and FC2 preweighting')
-    if tuning.input_replay_dtype not in ("bf16", "mxfp8"):
-        raise ValueError('input_replay_dtype must be "bf16" or "mxfp8"')
-    if tuning.input_replay_dtype == "mxfp8" and dispatch_dtype != "mxfp8":
-        raise ValueError('MXFP8 input replay requires MXFP8 forward Dispatch')
+    if backward_dtype == "mxfp8" and not indexed:
+        raise ValueError('MXFP8 backward Dispatch requires UDMA, FC2 preweighting and indexed Dispatch')
+    _validate_replay_precision(tuning.input_replay_dtype, dispatch_dtype, recompute)
     return transport, indexed, dispatch_dtype, backward_dtype
 
 
@@ -262,15 +276,15 @@ def _expert_specification(
     hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
     numerics, tuning, scheduler, recompute, activation_parameters, placement_options,
     shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
-    transport, indexed, dispatch_dtype, backward_dtype, indexed_push,
+    transport, indexed, dispatch_dtype, backward_dtype,
 ):
     """Bind validated constructor options into immutable execution choices."""
-    replay = precision == "mxfp8" and recompute.permute and (tuning.dispatch_mode == "pull" or indexed_push)
+    replay = precision == "mxfp8" and recompute.permute and (tuning.dispatch_mode == "pull" or indexed)
     routed, early_count = _resolve_routed_replay(scheduler, replay, compute_split is None)
     return {
         'recompute': recompute,
         "route_mode": tuning.route_mode,
-        "fuse_route_metadata": _resolve_route_fusion(tuning, compute_split, indexed_push),
+        "fuse_route_metadata": _resolve_route_fusion(tuning, compute_split, indexed),
         "device_route_token_bound": tuning.device_route_token_bound,
         "device_route_receive_factor": _capacity_factor(
             "device_route_receive_factor", tuning.device_route_receive_factor, MegaMoeSpec.device_route_receive_factor),
@@ -391,17 +405,18 @@ class MegaMoeExperts(MulticoreModule):
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, precision, shared_intermediate_size,
         )
-        indexed_push = tuning.dispatch_mode == "push" and tuning.forward_dispatch_dtype == "mxfp8"
         planner, ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, num_experts)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         transport, indexed, dispatch_dtype, backward_dtype = _resolve_dispatch_options(
-            tuning, precision, numerics, recompute, indexed_push,
+            tuning, precision, numerics, recompute,
         )
+        if compute_split is not None:
+            _validate_wave_transport(tuning, recompute)
         specification = _expert_specification(
             hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
             numerics, tuning, scheduler, recompute, activation_parameters, placement_options,
             shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
-            transport, indexed, dispatch_dtype, backward_dtype, indexed_push,
+            transport, indexed, dispatch_dtype, backward_dtype,
         )
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
@@ -468,7 +483,7 @@ class MegaMoeExperts(MulticoreModule):
         if specification.get("route_mode", "exact") == "bounded_device":
             if specification["hot_replica"]:
                 raise ValueError("MegaMoE device routing does not support HotReplica placement")
-            if specification["dispatch_mode"] != "pull" and specification["forward_dispatch_dtype"] != "mxfp8":
+            if specification["dispatch_mode"] != "pull" and not specification["fuse_token_permute"]:
                 raise ValueError("MegaMoE device routing requires Pull dispatch or indexed MXFP8 Push")
         cls._validate_topology(
             local_num_tokens=specification["local_num_tokens"],
