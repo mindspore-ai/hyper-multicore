@@ -157,16 +157,21 @@ class Resources(_MegaMoeExecutionResources):
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
+        if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
+            raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
 
     def prepare_forward(
         self, tokens: int, capacity: int, rows: torch.Tensor, *, shared_tilings: SharedMatmulTilings | None = None,
+        retain_backward: bool = True,
     ) -> tuple[_MXFP8Plan, tuple[_ForwardBuffers, torch.Tensor]]:
         """Prepare one bounded invocation while count metadata remains on Device."""
-        plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens, shared_tilings=shared_tilings)
-        buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows)
+        plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens, shared_tilings=shared_tilings,
+                                      retain_backward=retain_backward)
+        buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows,
+                                           save_x_columns=plan.forward.host.save_x_columns)
         events = self.workspace.prepare_event_counters(forward=True)
         return plan, (buffers, events)
 
@@ -195,7 +200,8 @@ class Resources(_MegaMoeExecutionResources):
         return prepare_shared_forward_buffers(
             hidden, self.spec, scratch_bytes, retain_backward=shared_tilings.backward is not None, bounded=True)
 
-    def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay):
+    def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay, *,
+                             retain_backward=True):
         """Create a phase runtime or bind its shared tilings to a cached template."""
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
             matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
@@ -209,7 +215,8 @@ class Resources(_MegaMoeExecutionResources):
                 return _bind_shared_tilings(template, matmuls, shared_tilings.rows)
         else:
             template_key = None
-        host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings)
+        host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
+                                    retain_backward=retain_backward)
         if not is_forward:
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
@@ -233,7 +240,7 @@ class Resources(_MegaMoeExecutionResources):
 
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
-        shared_tilings: SharedMatmulTilings | None = None,
+        shared_tilings: SharedMatmulTilings | None = None, retain_backward: bool = True,
     ) -> _MXFP8Plan:
         """Cache pointer-free plans independently of the live per-expert loads."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
@@ -244,25 +251,25 @@ class Resources(_MegaMoeExecutionResources):
             if not 1 <= capacity <= limit:
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
-        shared_key = None if shared_tilings is None else shared_tilings.plan_key()
-        key = (coverage, capacity, shared_key)
+        # Checkpoint replay needs saved columns even if a no-grad plan was cached first.
+        need_backward = retain_backward if shared_tilings is None else shared_tilings.backward is not None
+        key = (coverage, capacity, need_backward if shared_tilings is None else shared_tilings.plan_key())
         plan = self._plans.get(key)
-        need_backward = shared_tilings is None or shared_tilings.backward is not None
-        if plan is not None and (not need_backward or plan.backward is not None):
+        if plan is not None:
             self._plans.move_to_end(key)
             return plan
-        spec = replace(self.spec, local_num_tokens=coverage, receive_capacity=capacity) if plan is None else plan.spec
+        spec = replace(self.spec, local_num_tokens=coverage, receive_capacity=capacity)
         fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)
 
-        if plan is None:
-            forward_runtime = self._build_phase_runtime(spec, device, shared_tilings, True, fuse_expert_replay)
-            plan = _MXFP8Plan(spec, forward_runtime)
-        if plan.backward is None and need_backward:
+        forward_runtime = self._build_phase_runtime(
+            spec, device, shared_tilings, True, fuse_expert_replay, retain_backward=need_backward)
+        plan = _MXFP8Plan(spec, forward_runtime)
+        if need_backward:
             backward = self._build_phase_runtime(spec, device, shared_tilings, False, fuse_expert_replay)
             plan = replace(plan, backward=backward)
-        plan = self._with_standalone_replay(plan, spec, device, fuse_expert_replay, fuse_wave_replay)
+            plan = self._with_standalone_replay(plan, spec, device, fuse_expert_replay, fuse_wave_replay)
         self._plans[key] = plan
         self._plans.move_to_end(key)
         while len(self._plans) > 4:

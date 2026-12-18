@@ -13,6 +13,9 @@ struct MoeTokenPermuteGradTilingData {
   int64_t buffer_num;
 };
 #include "moe_token_permute_grad.h"
+#ifdef HMC_MX_INDEXED_BACKWARD
+#include "token_unpermute.h"
+#endif
 
 namespace MulticoreMx {
 constexpr uint32_t kGradChunk = 2048;
@@ -97,6 +100,23 @@ __aicore__ inline void TransformGradient(GM_ADDR source, GM_ADDR destination,
   PipeBarrier<PIPE_ALL>();
 }
 
+__aicore__ inline void RestoreSlotOrder(GM_ADDR input, GM_ADDR mapping, GM_ADDR output, uint64_t hidden,
+                                       uint64_t top_k, uint64_t routes, uint64_t worker,
+                                       uint64_t chunk, uint64_t remainder) {
+  const uint64_t hidden_tile = hidden < 4096 ? hidden : 4096;
+  MoeTokenPermuteGradTilingData tiling{
+      static_cast<int64_t>(hidden), static_cast<int64_t>(top_k), static_cast<int64_t>(routes),
+      static_cast<int64_t>(hidden_tile), static_cast<int64_t>(hidden / hidden_tile),
+      static_cast<int64_t>(hidden % hidden_tile), static_cast<int64_t>(chunk),
+      static_cast<int64_t>(remainder), 32, static_cast<int64_t>(chunk / 32), static_cast<int64_t>(chunk % 32), 1};
+  {
+    KernelMoeTokenUnpermute<bfloat16_t, int32_t, bfloat16_t, false> provider;
+    provider.Init(input, mapping, nullptr, output, &tiling, static_cast<int64_t>(worker));
+    provider.Process();
+    AscendC::PipeBarrier<PIPE_ALL>();
+  }
+}
+
 template <class Task>
 __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
                                             const __gm__ MxLaunchDescriptor *launch) {
@@ -110,21 +130,21 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const uint64_t chunk = rows / workers, remainder = rows % workers;
   const uint64_t length = chunk + (worker < remainder);
   if (length == 0) return;
-  const uint64_t hidden_tile = hidden < 4096 ? hidden : 4096;
-  MoeTokenPermuteGradTilingData tiling{
-      static_cast<int64_t>(hidden), static_cast<int64_t>(top_k), static_cast<int64_t>(routes),
-      static_cast<int64_t>(hidden_tile), static_cast<int64_t>(hidden / hidden_tile),
-      static_cast<int64_t>(hidden % hidden_tile), static_cast<int64_t>(chunk),
-      static_cast<int64_t>(remainder), 32, static_cast<int64_t>(chunk / 32), static_cast<int64_t>(chunk % 32), 1};
-  {
-    KernelMoeTokenUnpermute<bfloat16_t, int32_t, bfloat16_t, false> provider;
-    provider.Init(buffers[task.inputs[0].input_position], buffers[mapping], nullptr,
-                  buffers[output], &tiling, static_cast<int64_t>(worker));
-    provider.Process();
-    AscendC::PipeBarrier<PIPE_ALL>();
+  const uint64_t first = worker * chunk + (worker < remainder ? worker : remainder);
+  auto input = buffers[task.inputs[0].input_position];
+  if (launch->reduction_span) {
+#ifdef HMC_MX_INDEXED_BACKWARD
+    // Restore tasks can run on any AIV. Partition by logical task, never by physical core.
+    UnpermuteTokensExpertOrder(input, buffers[mapping], buffers[output], rows, hidden, top_k,
+                              launch->unpermute_ub_bytes, first, length, launch->reduction_span);
+#else
+    AscendC::Trap();
+#endif
+  } else {
+    RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
   }
   if (task.num_inputs == 3) {
-    const uint64_t begin = (worker * chunk + (worker < remainder ? worker : remainder)) * hidden;
+    const uint64_t begin = first * hidden;
     TransformGradient<bfloat16_t>(buffers[output], buffers[output], buffers[task.inputs[2].input_position],
                                  begin, begin + length * hidden);
   }

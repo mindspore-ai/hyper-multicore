@@ -48,6 +48,8 @@ def append_epilogue_tasks(
         op = OperatorNode(name, OpType.BARRIER, inputs, [output], [port.param_position for port in ports],
                           1, SplitSpec(None, lambda _: workers), -1, None)
         op.task_num = workers
+        if kind == TaskType.TASK_MX_RESTORE_DX and spec.reduction_cores:
+            op.diagnostic_stage_name = "BackwardRestoreDxExpertOrder"
         operators.append(op)
         for lane in range(workers):
             task = TaskDescC()

@@ -207,6 +207,8 @@ python -m pytest tests/torch/test_mega_moe.py::test_mega_moe_numerical_modes -v 
 
 在 Ascend 950PR&950DT系列产品上，使用与当前环境配套的 native 制品。第一项是单卡独立 CANN 参考，需安装与 CANN
 版本匹配的 `cann_ops_nn` Torch 扩展。它检查 FC2 前后加权、路由及共享重算的输出和全部梯度。
+FC2 前加权的概率梯度用 PyTorch 显式重放 FP32 行规约，逐位检查，避免依赖扩展版本的求和顺序。
+专家序用例覆盖常规宽度、1792 列的非整幂向量数和 9216 列的宽行。
 第二项是双卡 Push/Pull 回归，覆盖零概率、冷专家、尾块、多个待反向前向和乱序反向，并在反向前替换物理权重轴。
 
 ```bash

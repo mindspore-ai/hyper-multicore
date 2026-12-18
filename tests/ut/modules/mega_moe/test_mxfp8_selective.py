@@ -34,6 +34,7 @@ from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetad
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
@@ -59,6 +60,31 @@ def test_selective_options_validate_before_resource_allocation():
                        recompute_options=MegaMoeRecomputeOptions(shared="full"))
     with pytest.raises(ValueError, match="shared recompute"):
         MegaMoeRecomputeOptions(shared="unsupported")
+
+
+@pytest.mark.parametrize('mode, ep, depth, activation', [('pull', 2, 1, False), ('push', 64, 8, True)])
+def test_saved_input_columns_are_independent_of_up(mode, ep, depth, activation):
+    """Keep column work on AIV0 and the dY credit separate from the dX join."""
+    spec = replace(_spec(), num_experts=4 * ep, ep_size=ep, rank_id=ep // 2, dispatch_mode=mode,
+                   transport_engine='udma', ready_depth=depth, apply_probs_before_fc2=True,
+                   fuse_token_permute=True, forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8',
+                   recompute=MegaMoeRecomputeOptions(activation=activation))
+    forward = build_mxfp8_runtime(spec, forward=True)
+    graph, cfg = forward.graph, forward.config
+    columns = graph.get_op('requantize_x_col')
+    assert columns.predecessors == graph.get_op('up').predecessors == [graph.get_op('dispatch')]
+    assert [tensor.param_position for tensor in columns.outputs] == [18, 19]
+    tasks = task_ranges(graph)[columns.name]
+    assert all(cfg.all_tasks[tid].num_inputs == 4 for tid in tasks)
+    for lane in range(spec.num_cube_cores):
+        queue = cfg.worker_queues[spec.num_cube_cores + 2 * lane]
+        ids = cfg.vector_task_indices[queue.begin:queue.end]
+        assert [tid for tid in ids if tid in tasks] == list(tasks[lane::spec.num_cube_cores])
+    backward = build_mxfp8_runtime(spec, forward=False)
+    event = backward.source_quant_event
+    assert 0 < event < backward.config.event_capacity == cfg.event_capacity
+    assert event not in {task.trigger_event for task in backward.config.all_tasks[:backward.config.task_num]}
+    assert backward.config.all_event_num_triggers[event] == spec.num_cube_cores - int(mode == 'push')
 
 
 def test_forward_unpermute_is_a_logical_stage_without_queue_tasks():
@@ -164,7 +190,8 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
     routed = hidden.repeat_interleave(spec.top_k, dim=0)
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
+        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
@@ -358,9 +385,12 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
 
 
 @pytest.mark.parametrize('recompute', [False, True])
-def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeypatch):
+@pytest.mark.parametrize('ordered', [False, True])
+def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered, monkeypatch):
     """Check indexed backward uses the route saved by its forward."""
-    spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True,
+    spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=ordered,
+                         fuse_backward_epilogue=ordered, partial_weight_grad_dtype="float32",
+                         reduction_cores=2 if ordered else 0,
                          recompute=MegaMoeRecomputeOptions(permute=recompute)), local_num_tokens=4)
     hidden = torch.ones((2, spec.hidden_size), dtype=torch.bfloat16)
     dy = torch.zeros_like(hidden)
@@ -377,7 +407,10 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
                              local_num_tokens=2, plan_tokens=4)
     route = PreparedTopKRoute(hidden.repeat_interleave(spec.top_k, dim=0), torch.arange(rows, dtype=torch.int32),
                               counts, metadata, indexed_dispatch=True)
+    if ordered:
+        route = replace(route, reduction_mapping=route.unpermute_mapping.view_as(probs).flip(1).flatten())
     planes = torch.zeros((4, rows), dtype=torch.float32)
+    planes[3].copy_(received_probs)
     probabilities = SimpleNamespace(planes=planes, slice=lambda _, gradient=False: planes[3 if gradient else 0])
     workspace = SimpleNamespace(
         claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
@@ -385,7 +418,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
         source_buffer=torch.empty((2 * spec.local_num_tokens, spec.hidden_size), dtype=hidden.dtype),
         dispatch_indices=empty, probabilities=lambda _: probabilities,
     )
-    kernels = SimpleNamespace(gmm=empty, quant=empty)
+    kernels = SimpleNamespace(gmm=empty, quant=empty, host=SimpleNamespace(combine_event=32, save_x_columns=False))
     plan = SimpleNamespace(spec=spec, forward=kernels, backward=kernels)
     runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
                                                       plan_for_capacity=Mock(return_value=plan)))
@@ -406,7 +439,8 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
     indexed = runner.forward(hidden, route, probs, weight, weight, True)
     assert indexed.saved_tensors[6] is probs
     later_hidden = torch.full_like(hidden, 2)
-    later = runner.forward(later_hidden, route, probs, weight, weight, True)
+    later_route = replace(route, reduction_mapping=route.unpermute_mapping.clone()) if ordered else route
+    later = runner.forward(later_hidden, later_route, probs, weight, weight, True)
     with torch.no_grad():
         inference = runner.forward(hidden, route, probs, weight, weight, False)
     assert not inference.saved_tensors
@@ -418,9 +452,14 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
     for state, expected_x, expected_ids, expected_probs in (
         (later, later_hidden, later_indices, later_probs), (indexed, hidden, indices, received_probs),
     ):
-        runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        _, dp, *_ = runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        torch.testing.assert_close(dp, received_probs.view_as(probs).to(dp.dtype))
         assert launch.call_args.kwargs["indexed_dispatch"]
         buffers = launch.call_args.args[0]
+        if ordered:
+            expected_order = later_route.reduction_mapping if state is later else route.reduction_mapping
+            assert buffers[-5] is expected_order
+            assert launch.call_args.kwargs["reduction_span"] == rows // spec.reduction_cores
         dy_source = buffers[2]
         replay_source, saved_indices, saved_probabilities = buffers[-3:]
         assert saved_indices is state.saved_tensors[-2]
@@ -450,7 +489,8 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 probabilities=lambda _: probability_buffer,
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1)))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
+        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)

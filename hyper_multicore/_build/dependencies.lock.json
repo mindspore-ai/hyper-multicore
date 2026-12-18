@@ -96,7 +96,7 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_requantize_column.patch",
-                "sha256": "26186e13ca935052875224c75965581516d7fd8375f8644f838ddfb66de8277e",
+                "sha256": "5573b90dcb737b9e8846c536322807e7aaad8d30ece0eecdee38aa8a5d0d6f57",
                 "purpose": "Reuse AntiMxQuant in UB before column-only quantization",
                 "architectures": [
                   "arch35"
@@ -165,6 +165,18 @@
             "tag_object": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
             "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
             "version": "v9.2.0"
+          },
+          "mxfp8_swiglu_grad": {
+            "commit": "dd746f626ccdf4741a8f3905ce2dc11767d4c12c",
+            "version": "dd746f626c",
+            "tag_object": null,
+            "fetch_ref": "dd746f626ccdf4741a8f3905ce2dc11767d4c12c",
+            "tree": "330d467f0501d8ecaafafcd7e5fc633388407590",
+            "git_archive_tar_sha256": "b44bb84f000afd65a3e153fc8093fec6ec791f2416f8ab3b14609ea8191d17b6",
+            "architectures": [
+              "arch35"
+            ],
+            "resolution": "Arch35 routed SwiGLU dual-axis backward with batched probability gradient reduction"
           }
         }
       },
@@ -208,6 +220,14 @@
             "tree": "01e1956b487d5529dc2f7915a42fe45b45ccb720",
             "git_archive_tar_sha256": "640902e1edc2fcc5d3c7a07d2d3f634dca80ebb59e36b0883fceb43016634d83",
             "resolution": "Ascend950 MoeInitRoutingV2 stable route-index sort",
+            "patches": [
+              {
+                "path": "hyper_multicore/ops/patches/moe_unpermute_expert_order.patch",
+                "sha256": "9d36131c2030f819c1f220bbfced8b392283553e3c53df5fc90acc6bd1d0c018",
+                "purpose": "Preserve segmented FP32 addition order in the full-load token reduction",
+                "architectures": ["arch35"]
+              }
+            ],
             "architectures": [
               "arch35"
             ]
@@ -257,7 +277,7 @@
         "commit": "ed07fa687d1ca30e636b5a86e1e6ceba82d88535",
         "tree": "4de052f7d50cecf19da4dbbc89102879aba69b05",
         "git_archive_tar_sha256": "6216bf7f2281627d5e792d9b329d033883f528d2a524155b89ea2aa0c151da96",
-        "resolution": "Exact v1.8.0 plus runtime symbol resolution and private logging adapters",
+        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging and aligned allocation fixes",
         "patches": [
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_runtime_symbols.patch",
@@ -269,6 +289,11 @@
             "sha256": "3ec6f508509a70add2bb55671acf32cbfa77ef4eb2f75e2a56da2080607c2eb5",
             "upstream_issue": "https://gitcode.com/cann/shmem/issues/704",
             "purpose": "provide the HP-private hpshmem_log sink interface"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_aligned_alloc.patch",
+            "sha256": "a3ce0840d2e6ce0c0e79b6fcb2bfb991fbeec128fbb2706684984e7770452699",
+            "purpose": "remove the selected free range from both indexes before splitting an aligned allocation"
           }
         ],
         "packaging_policy": {

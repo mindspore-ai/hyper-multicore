@@ -139,7 +139,7 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 #if defined(HMC_UTILITY_ARCH3510)
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t, uint8_t*);
 #endif
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
@@ -278,9 +278,11 @@ std::vector<at::Tensor> RouteViews(const RouteBuffers& buffers, const RouteLayou
 // Allocate the same metadata planes as BoundedRoute without submitting a kernel.
 // Keep temporary histograms separate from the records retained for backward.
 std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxRouteBuffers(
-    const at::Tensor& ids, int64_t experts, int64_t peers, int64_t workers) {
+    const at::Tensor& ids, int64_t experts, int64_t peers, int64_t workers, int64_t pull_slots) {
   TORCH_CHECK(experts > 0 && experts <= INT32_MAX / 16 && peers > 0 && experts % peers == 0 &&
-              workers > 0 && workers <= INT32_MAX && ids.numel() <= INT32_MAX, "invalid fused route layout");
+              workers > 0 && workers <= INT32_MAX && ids.numel() <= INT32_MAX &&
+              (pull_slots == 0 || (pull_slots >= ids.numel() && pull_slots <= INT32_MAX)),
+              "invalid fused route layout");
   const auto options = ids.options().dtype(at::kInt);
   const auto stride = (experts + 31) / 32 * 32;
   const auto local = experts / peers;
@@ -289,16 +291,17 @@ std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxRouteBuffers(
   const auto header = at::empty({experts + 3}, options);
   const RouteLayout layout{peers, experts, local, stride, 0, 0, 0, 0, 2};
   std::vector<at::Tensor> stores{
-      at::empty({ids.numel()}, options), at::empty({2 * ids.numel()}, options),
+      at::empty({pull_slots ? pull_slots : ids.numel()}, options),
+      at::empty({pull_slots ? 0 : 2 * ids.numel()}, options),
       at::empty({workers, experts}, options), header, offsets, sizes};
-  return {RouteViews({offsets, sizes}, layout, false), std::move(stores)};
+  return {RouteViews({offsets, sizes}, layout, pull_slots != 0), std::move(stores)};
 }
 
 std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
     const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers,
-    bool pull, int64_t wave_compute_rows, int64_t source_token_bound) {
+    bool pull, int64_t wave_compute_rows, int64_t source_token_bound, bool expert_order) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3, true);
   CheckBoundedRouteLimits(capacity, tokens, topk, hidden_size, g.experts, scratch_bytes,
                           pull, ids.has_value(), wave_compute_rows, source_token_bound);
@@ -311,6 +314,9 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     CheckIndexedRouteOperands(payload, g, workers, tokens * topk, layout_routes, wave_compute_rows,
                               ids, probabilities, mapping, index_scratch);
   }
+  TORCH_CHECK(!expert_order || ids, "Expert order requires indexed routing");
+  at::Tensor order;
+  if (expert_order) order = at::empty_like(*mapping);
   auto buffers = BuildRouteMetadata(payload, g, ids ? "HmcBoundedIndexedRoute" : "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
     if (ids) {
@@ -320,7 +326,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
-          wave_compute_rows, source_token_bound, layout_routes);
+          wave_compute_rows, source_token_bound, layout_routes, expert_order ? address(order) : nullptr);
       return;
 #else
       TORCH_CHECK(false, "Indexed route requires NPU_ARCH=3510");
@@ -334,6 +340,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
            scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
   });
   auto views = RouteViews(buffers, g, pull);
+  if (expert_order) views.push_back(order);
   if (scratch_bytes) views.push_back(scratch);
   return views;
 }
@@ -348,20 +355,25 @@ std::vector<at::Tensor> MxSharedForwardBuffers(const at::Tensor& like,
   }
   return buffers;
 }
+
+bool ValidPushDimensions(int64_t rows, int64_t width, int64_t experts) {
+  return rows > 0 && rows <= INT32_MAX && width > 0 && width <= INT32_MAX && width % 64 == 0 &&
+         experts > 0 && experts <= INT32_MAX;
+}
+
 std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t rows, int64_t width,
                                             int64_t experts, int64_t source_bytes, int64_t workers,
-                                            int64_t scratch_bytes, bool unpermute) {
+                                            int64_t scratch_bytes, bool unpermute, bool save_x_columns) {
   TORCH_CHECK(hidden.dim() >= 2 && hidden.scalar_type() == at::kBFloat16 && hidden.size(-1) > 0,
               "MXFP8 Push requires BF16 hidden states");
-  TORCH_CHECK(rows > 0 && rows <= INT32_MAX && width > 0 && width % 64 == 0 && width <= INT32_MAX &&
-              experts > 0 && experts <= INT32_MAX && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
+  TORCH_CHECK(ValidPushDimensions(rows, width, experts) && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
               "invalid MXFP8 Push forward buffer dimensions");
   const auto h = hidden.size(-1);
   const auto bf16 = hidden.options();
   const auto fp8 = bf16.dtype(at::kFloat8_e4m3fn);
   const auto bytes = bf16.dtype(at::kByte);
   // Keep each allocation independent: only selected operands survive until backward.
-  return {
+  std::vector<at::Tensor> buffers = {
       at::empty({0}, bf16),
       at::empty({rows, width}, fp8),
       at::empty({rows, width / 64, 2}, bytes),
@@ -373,16 +385,22 @@ std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t r
       at::empty({rows, width}, bf16),
       at::empty({workers, scratch_bytes}, bytes),
       at::empty({unpermute ? hidden.numel() / h : 0, h}, bf16)};
+  if (save_x_columns) {
+    buffers.push_back(at::empty({rows, h}, fp8));
+    buffers.push_back(at::empty({(rows + 63) / 64 + experts, h, 2}, bytes));
+  }
+  return buffers;
 }
 
 std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxPushBackwardBuffers(
     const at::Tensor& dy, int64_t rows, int64_t width, int64_t experts, int64_t shared_width,
-    int64_t source_bytes, int64_t workers, int64_t scratch_bytes, bool activation, bool shared_activation) {
+    int64_t source_bytes, int64_t workers, int64_t scratch_bytes, bool activation, bool shared_activation,
+    bool replay_x) {
   TORCH_CHECK(dy.dim() == 2 && dy.scalar_type() == at::kBFloat16 && dy.size(1) > 0 && dy.size(1) % 64 == 0,
               "MXFP8 Push requires BF16 gradients with a packed hidden dimension");
-  TORCH_CHECK(rows > 0 && rows <= INT32_MAX && width > 0 && width <= INT32_MAX && width % 64 == 0 &&
-              shared_width >= 0 && shared_width <= INT32_MAX && shared_width % 64 == 0 &&
-              experts > 0 && experts <= INT32_MAX && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
+  TORCH_CHECK(ValidPushDimensions(rows, width, experts) && shared_width >= 0 &&
+              shared_width <= INT32_MAX && shared_width % 64 == 0 &&
+              source_bytes > 0 && workers > 0 && scratch_bytes > 0,
               "invalid MXFP8 Push backward buffer dimensions");
   const auto h = dy.size(1);
   const auto bf16 = dy.options();
@@ -400,7 +418,7 @@ std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxPushBackwardBuffe
   // Routed dY rows live in the symmetric receive area. Dense dY needs both axes locally.
   Buffers routed, shared;
   routed.reserve(15);
-  column(routed, rows, h, experts);  // Replayed X
+  if (replay_x) column(routed, rows, h, experts);
   column(routed, rows, h, experts);  // dY
   row(routed, rows, 2 * width);
   column(routed, rows, 2 * width, experts);
@@ -464,14 +482,14 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
          "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
         "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, "
-    "int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
-  m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers) -> (Tensor[], Tensor[])");
+    "int wave_compute_rows=0, int source_token_bound=0, bool expert_order=False) -> Tensor[]");
+  m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers, int pull_slots=0) -> (Tensor[], Tensor[])");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "
-        "int workers, int scratch_bytes, bool unpermute) -> Tensor[]");
+        "int workers, int scratch_bytes, bool unpermute, bool save_x_columns=False) -> Tensor[]");
   m.def("mx_push_backward_buffers(Tensor dy, int rows, int width, int experts, int shared_width, "
-        "int source_bytes, int workers, int scratch_bytes, bool activation, bool shared_activation) "
-        "-> (Tensor[], Tensor[])");
+        "int source_bytes, int workers, int scratch_bytes, bool activation, bool shared_activation, "
+        "bool replay_x=True) -> (Tensor[], Tensor[])");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
         "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None) -> Tensor[]");

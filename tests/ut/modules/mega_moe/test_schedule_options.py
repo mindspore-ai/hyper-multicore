@@ -16,7 +16,7 @@
 
 # The assertions verify internal ownership and the native ABI.
 # pylint: disable=protected-access
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 import json
 import struct
@@ -30,6 +30,7 @@ from hyper_multicore.experimental import (
     CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     PhaseScheduleOptions, VectorScheduleOptions,
 )
+from hyper_multicore.modules.mega_moe import preset
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import (
@@ -61,10 +62,113 @@ def test_phase_schedule_rejects_invalid_overrides(options, message):
         validate_schedule_options(options)
 
 
+def test_aiv_bound_matches_explicit_options(monkeypatch):
+    """A sparse model configuration must match the explicitly tuned EP32 executor."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")
+    tuning = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=8192)
+    model = {
+        "hidden_size": 3584, "intermediate_size": 1792, "num_experts": 256, "top_k": 8, "precision": "mxfp8",
+        "shared_intermediate_size": 1792, "recompute_options": MegaMoeRecomputeOptions(permute=True, activation=True),
+    }
+    scheduler = MegaMoeSchedulerOptions(
+        priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"}),
+        early_replay_quant_experts=2,
+        backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")),
+    )
+    manual = replace(tuning, dispatch_mode="push", forward_dispatch_dtype="mxfp8", fuse_route_metadata=True,
+                     device_route_receive_factor=1.25, scheduler=scheduler)
+    with (
+        patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=32),
+        closing(MegaMoeExperts(**model, numerics_options=numerics, tuning_options=tuning)) as implicit,
+        closing(MegaMoeExperts(**model, preset=None, tuning_options=manual,
+                               numerics_options=replace(numerics, token_reduction="expert_order_fp32"))) as explicit,
+        closing(MegaMoeExperts(**model, preset=None, numerics_options=numerics, tuning_options=tuning)) as base,
+    ):
+        assert implicit._resource_group.specification == explicit._resource_group.specification
+        MegaMoeExperts.share_execution_resources([implicit, explicit])
+        spec = base._resource_group.specification
+        assert (spec["dispatch_mode"], spec["forward_dispatch_dtype"]) == ("pull", "bf16")
+        assert base.token_reduction == "default"
+        assert not spec["fuse_route_metadata"] and spec["device_route_receive_factor"] == 1.25
+        assert spec["shared_stage_endpoints"] == (None, None)
+        assert spec["early_replay_quant_experts"] == 0 and spec["backward_schedule"] is None
+
+
+def test_aiv_bound_respects_explicit_base_values(monkeypatch):
+    """Opting out of individual defaults keeps the other preset choices."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    scheduler = MegaMoeSchedulerOptions(priority=MegaMoePriorityOptions(shared={}), early_replay_quant_experts=0)
+    tuning = MegaMoeTuningOptions(
+        dispatch_mode="pull", forward_dispatch_dtype="bf16", scheduler=scheduler,
+        route_mode="bounded_device", fuse_route_metadata=False, device_route_receive_factor=1.0,
+    )
+    with closing(MegaMoeExperts(
+        hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision="mxfp8",
+        shared_intermediate_size=128, recompute_options=MegaMoeRecomputeOptions(permute=True),
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="default"),
+        tuning_options=tuning,
+    )) as layer:
+        spec = layer._resource_group.specification
+        assert (spec["dispatch_mode"], spec["forward_dispatch_dtype"]) == ("pull", "bf16")
+        assert layer.token_reduction == "default"
+        assert not spec["fuse_route_metadata"] and spec["device_route_receive_factor"] == 1.0
+        assert spec["shared_stage_endpoints"] == (None, None)
+        assert spec["early_replay_quant_experts"] == 0
+        assert spec["backward_schedule"].vector.comm_aiv_work_sharing == "swiglu_grad_quant"
+
+
+def test_preset_payloads_and_windows_are_configurable(monkeypatch):
+    """Changing YAML defaults must affect omitted fields only, including BF16 and False overrides."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    alternative = preset._make_preset(numerics_options={}, tuning_options={
+        "forward_dispatch_dtype": "mxfp8",
+        "backward_dispatch_dtype": "mxfp8", "input_replay_dtype": "mxfp8", "dispatch_split": 512, "combine_split": 256,
+        "scheduler": {"queue_ready_lookahead": 4, "priority": {"routed": False}},
+    })
+    tuning = MegaMoeTuningOptions(backward_dispatch_dtype="bf16", combine_split=4096)
+    with (
+        patch.object(preset, "_load_preset", return_value=alternative),
+        closing(MegaMoeExperts(
+            hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision="mxfp8",
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+            recompute_options=MegaMoeRecomputeOptions(permute=True), tuning_options=tuning,
+        )) as layer,
+    ):
+        spec = layer._resource_group.specification
+        assert (spec["backward_dispatch_dtype"], spec["input_replay_dtype"]) == ("bf16", "mxfp8")
+        assert (spec["dispatch_split"], spec["combine_split"]) == (512, 4096)
+        assert spec["ready_depth"] == 4 and not spec["prioritize_routed"]
+
+
+def test_preset_is_cached_outside_forward(monkeypatch):
+    """Load once across constructors. No preset resolution is permitted in forward."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    model = {
+        "hidden_size": 512, "intermediate_size": 128, "num_experts": 4, "top_k": 2, "precision": "mxfp8",
+        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+    }
+    preset._load_preset.cache_clear()
+    with pytest.raises(ValueError, match="Unknown MegaMoE preset"):
+        MegaMoeExperts(**model, preset="unknown")
+    with closing(MegaMoeExperts(**model, preset=None)):
+        assert preset._load_preset.cache_info().misses == 0
+    with (
+        closing(MegaMoeExperts(**model)) as layer,
+        closing(MegaMoeExperts(**model, preset="aiv_bound")),
+        patch.object(layer, "_prepare_invocation", return_value=nullcontext((None, None, None, None))),
+        patch.object(layer._backend, "forward"),
+        patch("hyper_multicore.modules.mega_moe.module.resolve_preset", side_effect=AssertionError),
+    ):
+        assert preset._load_preset.cache_info().misses == 1
+        for _ in range(3):
+            layer.forward(None, None, None, expert_weights=())
+
+
 def test_empty_phase_overrides_inherit_defaults():
     """An explicitly empty phase has the same resource identity as the default."""
     options = MegaMoeSchedulerOptions(forward=PhaseScheduleOptions(), backward=PhaseScheduleOptions())
-    assert validate_schedule_options(options) == MegaMoeSchedulerOptions()
+    assert validate_schedule_options(options) == validate_schedule_options(None)
 
 
 def test_swiglu_grad_quant_rejects_bf16_math():
@@ -76,10 +180,12 @@ def test_swiglu_grad_quant_rejects_bf16_math():
                        tuning_options=MegaMoeTuningOptions(scheduler=options))
 
 
-def test_phase_schedule_separates_resources_and_lifecycle():
+def test_phase_schedule_separates_resources_and_lifecycle(monkeypatch):
     """The immutable phase plan participates in resource identity."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     phase = PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="default"))
     options = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 4, "top_k": 2, "precision": "mxfp8"}
+    options["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
     with closing(MegaMoeExperts(**options)) as base:
         with closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(
                 scheduler=MegaMoeSchedulerOptions(backward=phase)))) as changed:
@@ -255,6 +361,9 @@ def test_permutation_fusion_follows_effective_capability(monkeypatch, route_mode
         spec = layer._resource_group.specification
         assert (spec["fuse_token_permute"], spec["fuse_token_unpermute"]) == (expected, expected)
         assert spec["route_mode"] == route_mode
+        assert spec["forward_dispatch_dtype"] == ("mxfp8" if expected else "bf16")
+        assert layer.token_reduction == ("expert_order_fp32" if expected else "default")
+        assert spec["fuse_route_metadata"] == (expected and route_mode == "bounded_device")
 
 
 @pytest.mark.parametrize("name", ["fuse_token_permute", "fuse_token_unpermute"])
@@ -265,10 +374,14 @@ def test_permutation_fusion_has_no_public_toggle(name):
 
 @pytest.mark.parametrize('mode, dtype, before_fc2, replay, engine, error', [
     ('pull', 'bf16', False, False, 'mte', None),
+    ('push', 'bf16', True, False, 'mte_udma', None),
+    ('push', 'bf16', True, True, 'mte', 'indexed MXFP8'),
+    ('push', 'bf16', False, True, 'mte_udma', 'indexed MXFP8'),
     ('pull', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
-    ('push', 'mxfp8', True, False, 'mte_udma', 'requires MXFP8'),
+    ('push', 'mxfp8', True, False, 'mte_udma', None),
+    ('pull', 'mxfp8', True, False, 'mte_udma', None),
     ('pull', 'mxfp8', True, True, 'mte', 'requires MXFP8'),
     ('pull', 'fp16', True, True, 'mte_udma', 'forward_dispatch_dtype'),
 ])
@@ -293,13 +406,15 @@ def test_forward_dispatch_dtype_configuration(monkeypatch, mode, dtype, before_f
         spec = layer._resource_group.specification
         assert spec['dispatch_mode'] == mode and spec['forward_dispatch_dtype'] == dtype
         if mode == 'push':
-            assert spec['fuse_token_permute'] and spec['fuse_token_unpermute'] and spec['prioritize_routed']
+            assert spec['fuse_token_permute'] and spec['fuse_token_unpermute']
+            assert spec['prioritize_routed'] is replay
     finally:
         layer.close()
 
 
 @pytest.mark.parametrize('mode,forward,backward,error', [
-    ('pull', 'bf16', 'mxfp8', 'requires indexed MXFP8 forward Dispatch'),
+    ('pull', 'bf16', 'mxfp8', None),
+    ('push', 'bf16', 'mxfp8', None),
     ('pull', 'mxfp8', 'fp16', 'backward_dispatch_dtype'),
     ('pull', 'mxfp8', 'mxfp8', None),
     ('push', 'mxfp8', 'mxfp8', None),
@@ -322,6 +437,22 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
         assert layer._resource_group.specification['backward_dispatch_dtype'] == 'mxfp8'
     finally:
         layer.close()
+
+
+@pytest.mark.parametrize('forward,backward,replay,policy,error', [
+    ('mxfp8', 'bf16', 'mxfp8', 'two_expert_pipeline', 'input replay requires permute=True'),
+    ('mxfp8', 'bf16', 'bf16', 'token_wave', 'token_wave with MXFP8'),
+    ('bf16', 'mxfp8', 'bf16', 'token_wave', 'token_wave with MXFP8'),
+])
+def test_invalid_transport_without_input_replay(monkeypatch, forward, backward, replay, policy, error):
+    """Reject replay-only formats or unsupported wave combinations before binding."""
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype=forward,
+                                  backward_dispatch_dtype=backward, input_replay_dtype=replay,
+                                  scheduler=MegaMoeSchedulerOptions(policy=policy))
+    with pytest.raises(ValueError, match=error):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                       numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
 
 
 @pytest.mark.parametrize('forward,replay,error', [
@@ -380,6 +511,29 @@ def test_token_wave_rejects_incompatible_tuning(tuning, match):
     with pytest.raises(ValueError, match=match):
         MegaMoeExperts(hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
                        precision='mxfp8', tuning_options=tuning)
+
+
+def test_token_reduction_contract(monkeypatch):
+    """Expert order requires indexed, preweighted MXFP8."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    args = {"hidden_size": 512, "intermediate_size": 128, "num_experts": 8, "top_k": 4, "precision": "mxfp8"}
+    ordered = MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="expert_order_fp32")
+    with pytest.raises(ValueError, match="token_reduction"):
+        MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="invalid"))
+    with pytest.raises(ValueError, match="preweighting"):
+        MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="expert_order_fp32"))
+    with closing(MegaMoeExperts(**args, numerics_options=ordered,
+                                tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))) as push:
+        assert push.token_reduction == "expert_order_fp32"
+    layer = MegaMoeExperts(**args, numerics_options=ordered)
+    try:
+        assert layer.token_reduction == "expert_order_fp32"
+        assert MegaMoeNumericsOptions().token_reduction is None
+    finally:
+        layer.close()
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    with pytest.raises(ValueError, match="UDMA"):
+        MegaMoeExperts(**args, numerics_options=ordered)
 
 
 def test_token_wave_accepts_pre_fc2_weighting():
@@ -491,10 +645,11 @@ def test_wave_ignores_public_lookahead_after_validation():
         validate_schedule_options(MegaMoeSchedulerOptions(policy="token_wave", queue_ready_lookahead=value))
         for value in (1, 8, 256)
     ]
-    assert normalized == [MegaMoeSchedulerOptions(policy="token_wave")] * 3
+    assert all(item.queue_ready_lookahead == 8 for item in normalized)
+    assert normalized[0] == normalized[1] == normalized[2]
 
 
-@pytest.mark.parametrize('value', [True, None, -1, 0, 257, 1.0, '8'])
+@pytest.mark.parametrize('value', [True, -1, 0, 257, 1.0, '8'])
 def test_unsupported_lookahead_rejected(value):
     """Reject values outside the allowed lookahead set."""
     with pytest.raises(ValueError, match='integer in'):
@@ -541,7 +696,8 @@ def test_routed_priority_is_effective_for_mxfp8_pull_input_replay(
         spec = layer._resource_group.specification
         assert spec['prioritize_routed'] is expected
         assert spec['ready_depth'] == lookahead
-        assert spec['early_replay_quant_experts'] == (2 if expected and overrides.get('policy') != 'token_wave' else 0)
+        # Post-FC2 weighting uses the base schedule even when routed priority is active.
+        assert spec['early_replay_quant_experts'] == 0
         assert spec['fuse_route_metadata'] is False
         if precision == 'bf16' or overrides.get('policy') == 'token_wave':
             assert spec['backward_schedule'] is None

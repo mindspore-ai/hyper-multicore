@@ -1085,20 +1085,20 @@ def bounded_indexed_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidde
                           capacity: int, tokens: int, topk: int, ids: torch.Tensor, probabilities: torch.Tensor,
                           mapping: torch.Tensor, index_storage: torch.Tensor, workers: int, *,
                           scratch_bytes: int = 0, pull: bool = True, wave_compute_rows: int = 0,
-                          source_token_bound: int = 0) -> list[torch.Tensor]:
-    """Build indexed route metadata and append zeroed Wave scratch when requested."""
+                          source_token_bound: int = 0, expert_order: bool = False) -> list[torch.Tensor]:
+    """Append optional expert-ordered indices, then zeroed Wave scratch, to the metadata views."""
     _load_native()
     return torch.ops.hyper_multicore.bounded_route(
         payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, scratch_bytes,
-        ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows, source_token_bound)
+        ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows, source_token_bound, expert_order)
 
 
 def mx_route_buffers(
-    ids: torch.Tensor, experts: int, peers: int, workers: int,
+    ids: torch.Tensor, experts: int, peers: int, workers: int, pull_slots: int = 0,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Allocate indexed Push stores and row/element views without launching route kernels."""
+    """Allocate indexed route stores and row/element views without launching route kernels."""
     _load_native()
-    return torch.ops.hyper_multicore.mx_route_buffers(ids, experts, peers, workers)
+    return torch.ops.hyper_multicore.mx_route_buffers(ids, experts, peers, workers, pull_slots)
 
 
 def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...], ...],
@@ -1109,21 +1109,23 @@ def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...],
 
 
 def mx_push_forward_buffers(hidden: torch.Tensor, rows: int, width: int, experts: int, source_bytes: int,
-                            workers: int, scratch_bytes: int, unpermute: bool) -> list[torch.Tensor]:
+                            workers: int, scratch_bytes: int, unpermute: bool, *,
+                            save_x_columns: bool = False) -> list[torch.Tensor]:
     """Allocate per-invocation indexed Push operands in one native call."""
     _load_native()
     return torch.ops.hyper_multicore.mx_push_forward_buffers(
-        hidden, rows, width, experts, source_bytes, workers, scratch_bytes, unpermute)
+        hidden, rows, width, experts, source_bytes, workers, scratch_bytes, unpermute, save_x_columns)
 
 
 def mx_push_backward_buffers(
     dy: torch.Tensor, rows: int, width: int, experts: int, shared_width: int, source_bytes: int,
-    workers: int, scratch_bytes: int, *, activation: bool, shared_activation: bool,
+    workers: int, scratch_bytes: int, *, activation: bool, shared_activation: bool, replay_x: bool = True,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Allocate routed and shared temporaries without taking ownership of weight gradients."""
     _load_native()
     return torch.ops.hyper_multicore.mx_push_backward_buffers(
-        dy, rows, width, experts, shared_width, source_bytes, workers, scratch_bytes, activation, shared_activation)
+        dy, rows, width, experts, shared_width, source_bytes, workers, scratch_bytes,
+        activation, shared_activation, replay_x)
 
 
 def bf16_forward_buffers(like: torch.Tensor, rows: int, intermediate: int,

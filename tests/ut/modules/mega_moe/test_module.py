@@ -886,7 +886,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         workspace = Mock()
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=True, fuse_route_metadata=False, route_mode="exact",
-                                 apply_probs_before_fc2=False,
+                                 apply_probs_before_fc2=False, forward_dispatch_dtype="bf16",
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -1163,7 +1163,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                     patch.object(common_transport.shmem, "debug_state",
                                  return_value={"config": {"data_engine": "mte"}}),
                     patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan") as build_plan,
-                    self.assertRaisesRegex(RuntimeError, "MXFP8 forward Dispatch requires the UDMA runtime"),
+                    self.assertRaisesRegex(RuntimeError, "MXFP8 Dispatch requires the UDMA runtime"),
                 ):
                     common_resources._MegaMoeExecutionResources(
                         {}, tensor, expert_weight_layout="EIO", shared=False, active_specifications=(),

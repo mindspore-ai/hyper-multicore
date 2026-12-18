@@ -28,7 +28,8 @@ class MegaMoePriorityOptions:
     Args:
         shared: Optional mapping from ``"forward"`` or ``"backward"`` to
             the last shared expert stage eligible for early scheduling. The prefix
-            includes that stage. Omitted directions and stages after the endpoint
+            includes that stage. None inherits the preset. An empty mapping keeps both
+            directions at the tail. Omitted directions and stages after the endpoint
             use tail scheduling. A nonempty mapping requires an MXFP8 shared expert.
             Workers check the shared candidate head when neither window offers
             a ready task. All supported main window sizes allow
@@ -55,7 +56,7 @@ class MegaMoePriorityOptions:
     """
 
     shared: Mapping[Literal["forward", "backward"], str] | None = None
-    routed: bool = True
+    routed: bool | None = None
 
 
 _ExpertOrder = Literal["two_expert_pipeline", "builder_order"]
@@ -72,9 +73,9 @@ class CubeScheduleOptions:
 class VectorScheduleOptions:
     """Set Vector order and select compute work eligible for idle communication AIVs.
 
-    When omitted, whole-expert MXFP8 backward uses swiglu_grad_quant.
-    Other phases retain preset placement. Set "default" to keep the preset
-    explicitly. The swiglu_grad_quant option shares
+    None inherits the preset. The aiv_bound preset selects swiglu_grad_quant
+    for whole-expert indexed MXFP8 backward. Set "default" to disable sharing.
+    The swiglu_grad_quant option shares
     up to half the partitions of the last half of the local experts, rounded
     down, with the same core's communication AIV during whole-expert MXFP8
     backward. Both Dispatch stages run first. Ready gradients precede deferred X
@@ -115,8 +116,8 @@ class MegaMoeSchedulerOptions:
         priority: Shared and routed expert scheduling options.
         early_replay_quant_experts: Number of local routed experts whose restored X columns
             are quantized immediately after their SwiGLU gradient tasks in each
-            math worker's primary queue. Defaults to two for whole-expert routed priority
-            with input replay, otherwise zero. Zero defers all columns. Counts above the
+            math worker's primary queue. The aiv_bound preset selects two for routed
+            input replay with window eight, otherwise zero. Zero defers all columns. Counts above the
             local expert count select all of them. Positive counts require whole-expert
             MXFP8 input replay and routed priority. Base windows from 1 to 256
             are supported. Math workers may look ahead up to 256 primary tasks.
@@ -125,7 +126,7 @@ class MegaMoeSchedulerOptions:
             Vector ``swiglu_grad_quant`` currently supports MXFP8 backward.
     """
     policy: str | None = None
-    queue_ready_lookahead: int = 8
+    queue_ready_lookahead: int | None = None
     batch_experts: bool | None = None
     nominal_schedule: bool | None = None
     lowering: Literal["auto", "dense", "compact"] = "auto"
@@ -141,13 +142,16 @@ class MegaMoeTuningOptions:
 
     Pass this immutable value to ``MegaMoeExperts(tuning_options=...)``.
     The executor validates and normalizes its fields during construction; all
-    corresponding EP ranks must use the same effective configuration. Fields,
+    corresponding EP ranks must use the same effective configuration. Omitted
+    tuning fields inherit the preset, then the base values described below. Fields,
     accepted values and default policies may change between releases.
 
     Args:
         dispatch_mode: ``"push"`` uses PUT dispatch; ``"pull"`` uses GET dispatch.
-            Omitted selects Pull, or Push when expert placement is configured.
+            Omitted selects Pull, or Push with aiv_bound or expert placement.
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
+            MXFP8 experts with UDMA and FC2 pre-weighting automatically use indexed
+            Dispatch and fused token restoration in either direction, including BF16 payloads.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
         capacity_growth_factor: Growth multiplier for source tokens and the Push
@@ -163,30 +167,31 @@ class MegaMoeTuningOptions:
             retains whole-matrix shared tasks. An explicit positive multiple of 64
             requires token_wave and a fused shared expert. Full shared priority
             selects tiles for each direction when its Dense tilings are supported.
-        forward_dispatch_dtype: Experimental forward X transport format. "mxfp8"
-            requires ``ascend950`` UDMA, indexed token permutation, and input replay. Supports Pull and Push.
+        forward_dispatch_dtype: None selects BF16, or MXFP8 with aiv_bound. "mxfp8"
+            requires ``ascend950`` UDMA, indexed token permutation and FC2 pre-weighting.
+            Without input replay, whole-expert training saves columns requantized from received rows.
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
-            "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
+            "mxfp8" requires indexed UDMA Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
         route_mode: Exact routing uses the actual receive counts. Experimental
             bounded_device routing uses a receive bound and validates counts on Device.
         input_replay_dtype: Routed X transport during input recomputation, independent of dY.
-            "mxfp8" requires MXFP8 forward Dispatch. Requantizing received rows for dW1
+            "mxfp8" requires MXFP8 forward Dispatch and permute=True. Requantizing received rows for dW1
             changes routed dW1 numerics. Defaults to "bf16".
         device_route_token_bound: Common maximum input rows per EP rank for variable-length
-            routing. Requires bounded_device routing and indexed MXFP8 Push. If omitted,
+            routing. Requires bounded_device routing and indexed MXFP8 Dispatch. If omitted,
             all EP ranks must have equal input lengths on each call.
         device_route_receive_factor: Receive capacity multiplier for bounded indexed MXFP8
-            Push. Defaults to 1.0 for balanced routing. Set a larger finite value to
+            Dispatch. Defaults to 1.25. Set a larger finite value to
             cover the peak incoming rows of skewed routes. Capacity is capped
             by distinct Top-K placement and rounded up to 128 rows. Overflow fails the call.
         expert_placement: BF16 HotReplica planner for a multi-rank EP group on ``ascend910_93``.
             None keeps experts on their home ranks.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
-        fuse_route_metadata: Build indexed Push records and exchange counts over UDMA
+        fuse_route_metadata: Build indexed Dispatch records and exchange counts over UDMA
             inside the forward kernel. Requires bounded_device and whole-expert indexed
-            MXFP8 Push. EP1 uses local counts. Enabled by default on this path only.
+            MXFP8 Dispatch. EP1 uses local counts. Enabled by aiv_bound on this path only.
             Set False to use the standalone metadata kernel.
             Optional tokens_per_expert must match the final Top-K IDs on each rank.
             A device-side rejection is terminal and requires a process restart.
@@ -195,17 +200,17 @@ class MegaMoeTuningOptions:
     dispatch_mode: Literal["push", "pull"] | None = None
     initial_capacity_factor: float | None = None
     capacity_growth_factor: float | None = None
-    dispatch_split: int = 4096
-    combine_split: int = 4096
+    dispatch_split: int | None = None
+    combine_split: int | None = None
     scheduler: MegaMoeSchedulerOptions | None = None
     expert_placement: BasePlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
     compute_split: int | None = None
-    forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
-    backward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16"
+    forward_dispatch_dtype: Literal["bf16", "mxfp8"] | None = None
+    backward_dispatch_dtype: Literal["bf16", "mxfp8"] | None = None
     shared_compute_split: int | None = None
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
-    input_replay_dtype: Literal["bf16", "mxfp8"] = "bf16"
+    input_replay_dtype: Literal["bf16", "mxfp8"] | None = None
     fuse_route_metadata: bool | None = None
     device_route_receive_factor: float | None = None

@@ -826,9 +826,9 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     shared = _root((256, 64)), _root((64, 128))
     fresh_col_data = [torch.zeros_like(root.col_data) for root in shared]
 
-    def launch(buffers, runtime, events, direction='forward', *, indexed_dispatch=False):
+    def _launch(buffers, runtime, events, direction='forward', *, indexed_dispatch=False, reduction_span=0):
         del events
-        assert not indexed_dispatch
+        assert not indexed_dispatch and reduction_span == 0
         names = runtime.host.shared_buffer_names
         assert len(buffers) == runtime.host.buffer_count
         binds = dict(zip(names, buffers[-len(names):]))
@@ -854,7 +854,7 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
             buffers_owner.routed_buffer.fill_(4)
 
     runner = execution.MXFP8Execution(resources, shared_tilings=tilings)
-    monkeypatch.setattr(runner, '_launch', launch)
+    monkeypatch.setattr(runner, '_launch', _launch)
     monkeypatch.setattr(execution.torch_npu, 'npu_moe_token_unpermute',
                         lambda output, mapping, probs: output.clone())
     monkeypatch.setattr(execution.multicore_ops, 'mega_moe_unpermute_grad_out',

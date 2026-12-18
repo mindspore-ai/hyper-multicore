@@ -1,0 +1,31 @@
+# MegaMoeExperts.__init__(preset="aiv_bound")
+# Model-owned init arguments: dimensions, ep_group, precision, activation,
+# shared_intermediate_size and recompute_options. The preset never changes them.
+
+numerics_options:
+  # apply_probs_before_fc2 and partial_weight_grad_dtype come from the caller.
+  token_reduction: expert_order_fp32
+
+tuning_options:
+  dispatch_mode: push
+  forward_dispatch_dtype: mxfp8  # X
+  backward_dispatch_dtype: bf16  # dY
+  input_replay_dtype: bf16       # X during input recomputation
+  dispatch_split: 4096
+  combine_split: 4096
+
+  # Only for route_mode=bounded_device. The caller supplies the token bound.
+  fuse_route_metadata: true
+  device_route_receive_factor: 1.25  # Increase for skewed routing.
+
+  scheduler:
+    queue_ready_lookahead: 8
+    early_replay_quant_experts: 2
+    priority:
+      routed: true
+      shared:
+        forward: down
+        backward: dx
+    backward:
+      vector:
+        comm_aiv_work_sharing: swiglu_grad_quant

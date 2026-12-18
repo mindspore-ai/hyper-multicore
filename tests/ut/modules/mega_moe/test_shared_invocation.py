@@ -42,7 +42,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MX_SWIGLU_TA
 def test_error_converges_in_existing_route_and_releases_source_lease(mode):
     """Use the existing collective to reject weights and release the Pull lease."""
     resources = SimpleNamespace(spec=SimpleNamespace(dispatch_mode=mode, auto_tokens=True,
-                                                   route_mode="exact", fuse_route_metadata=False),
+                                                   route_mode="exact", fuse_route_metadata=False,
+                                                   forward_dispatch_dtype="bf16"),
                                 workspace=Mock(), prepare_auto_workspace=Mock(), placement=None)
     hidden, ids, probs = torch.ones(1, 64), torch.zeros(1, 1), torch.ones(1, 1)
     def _reject(*args, **options):
@@ -77,7 +78,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
     prepared = Mock()
     resources = SimpleNamespace(
         spec=SimpleNamespace(dispatch_mode="pull", auto_tokens=True, route_mode=route_mode,
-                             compute_split=None, fuse_route_metadata=False),
+                             compute_split=None, fuse_route_metadata=False, forward_dispatch_dtype="mxfp8"),
         workspace=Mock(), prepare_auto_workspace=Mock(), prepare_forward=Mock(return_value=prepared), placement=None,
     )
     hidden, weights = torch.ones(1, 64), (torch.ones(1), torch.ones(1))
@@ -88,6 +89,7 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
         options["prepare_workspace"](128, 1)
         if route_mode == "bounded_device":
             route.forward_preparation = options["prepare_execution"](128, 1, hidden)
+            resources.prepare_forward.assert_called_once_with(128, 1, hidden, retain_backward=False)
         else:
             assert "prepare_execution" not in options
         return route
@@ -214,6 +216,20 @@ def test_mx_plan_cache_distinguishes_committed_token_coverage():
         assert small.forward.graph.get_op('dispatch').task_num < large.forward.graph.get_op('dispatch').task_num
         with pytest.raises(ValueError, match='committed'):
             resources.plan_for_capacity(8192, 'cpu', tokens=2048)
+
+
+def test_mx_checkpoint_rebuilds_saved_columns_only_for_training():
+    """Replaying a checkpoint must retain columns even after caching a no-grad forward."""
+    spec = MegaMoeSpec(128, 512, 128, 8, 2, None, 512, 2, None, 0, 4, dispatch_mode='pull',
+                       transport_engine='udma', architecture=3510, precision='mxfp8', apply_probs_before_fc2=True,
+                       fuse_token_permute=True, forward_dispatch_dtype='mxfp8')
+    resources = _plan_resources(spec)
+    with patch.object(backend, '_device_runtime', side_effect=lambda host, device, spec: host):
+        no_grad = resources.plan_for_capacity(512, 'cpu', retain_backward=False)
+        training = resources.plan_for_capacity(512, 'cpu')
+        assert not no_grad.forward.save_x_columns and no_grad.backward is None
+        assert training.forward.save_x_columns and training.backward is not None
+        assert resources.plan_for_capacity(512, 'cpu', retain_backward=False) is no_grad
 
 
 def test_mx_plan_cache_promotes_forward_only_shared_plan():
@@ -351,7 +367,7 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
                                      intermediate_size=128, local_experts=6, forward_dispatch_dtype='bf16')
     first_event, second_event = torch.zeros(16), torch.ones(16)
     resources.workspace = SimpleNamespace(prepare_event_counters=Mock(side_effect=[first_event, second_event]))
-    plan = SimpleNamespace(spec=resources.spec)
+    plan = SimpleNamespace(spec=resources.spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
     resources.plan_for_capacity = Mock(return_value=plan)
     rows = torch.empty((128, 64), dtype=torch.bfloat16)
     first = resources.prepare_forward(128, 128, rows)
@@ -370,7 +386,8 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
     assert first[1][0].x[2].data_ptr() != second[1][0].x[2].data_ptr()
     assert first[1][0].up.data_ptr() != second[1][0].up.data_ptr()
     assert [call.kwargs for call in resources.plan_for_capacity.call_args_list] == [
-        {'tokens': 128, 'shared_tilings': None}, {'tokens': 256, 'shared_tilings': tilings},
+        {'tokens': 128, 'shared_tilings': None, 'retain_backward': True},
+        {'tokens': 256, 'shared_tilings': tilings, 'retain_backward': True},
     ]
 
 
@@ -384,8 +401,8 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
                        dispatch_mode='pull', precision='mxfp8', fuse_token_unpermute=missing_combine)
     workspace = SimpleNamespace(source_buffer=torch.empty(8, 64), routed_buffer=torch.zeros(4, 64),
                                 prepare_event_counters=Mock(return_value=torch.zeros(16)))
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1),
-                                                            host=SimpleNamespace(combine_event=0)))
+    host = SimpleNamespace(combine_event=0, save_x_columns=False)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1), host=host))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     prepared = _prepare_forward_buffers(workspace, spec, 128, hidden)
     events = torch.zeros(32)
@@ -414,5 +431,6 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
         resources.plan_for_capacity.assert_not_called()
         workspace.prepare_event_counters.assert_not_called()
     else:
-        resources.plan_for_capacity.assert_called_once_with(128, hidden.device, tokens=2, shared_tilings=None)
+        resources.plan_for_capacity.assert_called_once_with(128, hidden.device, tokens=2, shared_tilings=None,
+                                                               retain_backward=True)
         workspace.prepare_event_counters.assert_called_once_with(forward=True)

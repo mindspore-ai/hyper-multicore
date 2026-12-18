@@ -205,7 +205,7 @@ __aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::L
   using AscendC::TPosition;
   using AscendC::WaitFlag;
   TBuf<TPosition::VECCALC> probability_buffer;
-  pipe.InitBuffer(probability_buffer, kDispatchTileRows * sizeof(uint32_t));
+  pipe.InitBuffer(probability_buffer, (rows + 7) / 8 * 8 * sizeof(uint32_t));
   auto probabilities = probability_buffer.Get<uint32_t>();
   for (uint32_t row = 0; row < rows; ++row) {
     probabilities.SetValue(row, records.GetValue(kIndexedRecordWords * row + 1));
@@ -320,8 +320,8 @@ __aicore__ inline void MoveIndexedPushRows(GM_ADDR data, GM_ADDR input, GM_ADDR 
     plane::gather_udma_complete<false>(rows, row_bytes, peer, dual_qp, pipe,
         IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes}, &scales);
   } else {
-    plane::gather_udma_complete<false>(rows, row_bytes, peer, dual_qp, pipe,
-        IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes});
+    const IndexedRows<kIndexedRecordWords> span{data, input, records, row_bytes};
+    plane::put_indexed_rows_complete(rows, peer, dual_qp, pipe, span);
   }
 }
 
@@ -344,7 +344,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   GM_ADDR remote_probs = nullptr;
   TPipe pipe;
   TBuf<TPosition::VECCALC> index_buffer;
-  pipe.InitBuffer(index_buffer, kDispatchTileRows * record_bytes);
+  pipe.InitBuffer(index_buffer, (rows + 3) / 4 * 4 * record_bytes);
   auto records = index_buffer.Get<uint32_t>();
   GlobalTensor<uint32_t> index;
   index.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(inputs[base] + source_row * record_bytes));
@@ -370,6 +370,11 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   if (tiled) CreditIndexedPushRows(credit, destination, destination_row, rows, peer);
 }
 
+__aicore__ inline uint32_t IndexedPushTileRows(bool forward, bool quantized, bool local) {
+  // Remote BF16 forward uses a larger window without scale scratch.
+  return forward && !quantized && !local ? 512 : kDispatchTileRows;
+}
+
 __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR descriptor, GM_ADDR events,
                                       const __gm__ MxLaunchDescriptor *launch, uint32_t worker,
@@ -391,7 +396,7 @@ __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime:
   // first carries the empty credits; every populated fragment still waits for its own PUTs.
   const uint32_t empty = first && slice.valid_tiles < static_cast<uint64_t>(route.fragments)
       ? route.fragments - slice.valid_tiles : 0;
-  const bool forward = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION;
+  const bool forward = IsForwardPush(launch->version);
   const bool replay = !forward && task.extra_value_0 == MX_INDEXED_INPUT_REPLAY;
   if (slice.count > 0) {
     CheckIndexedSlice(slice);
@@ -400,9 +405,8 @@ __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime:
     const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
     const auto slots = DispatchScales(launch, operands, replay);
     const bool quantized = slots.received != 0;
-    const uint32_t base = operands -
-        (forward ? MX_INDEXED_PUSH_OPERANDS : MX_INDEXED_BACKWARD_PUSH_OPERANDS) -
-        (IsQuantizedBackward(launch->version) ? MX_QUANT_X_ROW_OPERANDS : 0);
+    const uint32_t base = operands - (forward ? ForwardIndexedOperands(launch->version) :
+        MX_INDEXED_BACKWARD_PUSH_OPERANDS + (IsQuantizedBackward(launch->version) ? MX_QUANT_X_ROW_OPERANDS : 0));
     const uint32_t row_bytes = slice.hidden * (quantized ? 1 : sizeof(bfloat16_t));
     const uint32_t scale_bytes = slice.hidden / 32;
     const uint32_t source_slot = task.inputs[1].input_position;
@@ -414,7 +418,8 @@ __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime:
     const uint64_t layout_bytes = credit.counters == nullptr ? 0 : route.experts * sizeof(WaveDestination);
     const uint64_t record_limit = launch->buffer_bytes[base] - layout_bytes;
     constexpr uint32_t record_bytes = kIndexedRecordWords * sizeof(uint32_t);
-    constexpr uint32_t probability_bytes = kDispatchTileRows * sizeof(uint32_t);
+    const uint32_t tile_rows = IndexedPushTileRows(forward, quantized, local);
+    const uint32_t probability_bytes = tile_rows * sizeof(uint32_t);
     ValidateIndexedPushBounds(launch, base, layout_bytes, record_limit, source_row + count, target_row + count,
         record_bytes, row_bytes, scale_bytes, output_slot, source_slot, slots, worker,
         probability_bytes, local, replay, quantized);
@@ -429,8 +434,8 @@ __aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime:
     const auto input_scale = quantized ? inputs[slots.source] : nullptr;
     const uint32_t scale_tile_bytes = kDispatchTileRows * scale_bytes;
     const uint32_t probability_scratch_bytes = launch->cube_count * probability_bytes;
-    for (uint32_t offset = 0; offset < count; offset += kDispatchTileRows) {
-      const uint32_t rows = count - offset < kDispatchTileRows ? count - offset : kDispatchTileRows;
+    for (uint32_t offset = 0; offset < count; offset += tile_rows) {
+      const uint32_t rows = count - offset < tile_rows ? count - offset : tile_rows;
       const uint64_t destination_row = target_row + offset;
       ExecuteIndexedPushTile(task, inputs, launch, credit, destination, source_row + offset,
           destination_row, rows, base, output_slot, slots.received, input, input_scale, scratch, row_bytes,

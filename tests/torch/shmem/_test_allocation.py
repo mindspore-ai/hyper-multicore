@@ -35,13 +35,23 @@ def _native_log_text() -> str:
 def test_binding_allocation_and_release() -> None:
     """Exercise ordinary/aligned Allocation and final Runtime release."""
     acquire_runtime()
-    regular = shmem.empty((256,), dtype=torch.uint8)
-    aligned = shmem.empty((256,), dtype=torch.uint8, alignment=512)
-    assert aligned.data_ptr() % 512 == 0, (
-        f"aligned SHMEM pointer is not 512-byte aligned: address={aligned.data_ptr()}"
-    )
-    shmem.free(regular)
-    shmem.free(aligned)
+    # Bound a small free range so the aligned allocations leave a gap before the second block.
+    arena = shmem.empty(1024, dtype=torch.uint8)
+    guard = shmem.empty(512, dtype=torch.uint8)
+    shmem.free(arena)
+    first = shmem.empty(128, dtype=torch.uint8, alignment=512)
+    second = shmem.empty(128, dtype=torch.uint8, alignment=512)
+    assert first.data_ptr() % 512 == second.data_ptr() % 512 == 0
+    shmem.free(first)
+
+    # Coalescing the first block with the gap must not reclaim the live second block.
+    replacement = shmem.empty(1024, dtype=torch.uint8, alignment=512)
+    start = replacement.data_ptr()
+    other = second.data_ptr()
+    assert start + replacement.nbytes <= other or other + second.nbytes <= start
+    shmem.free(replacement)
+    shmem.free(second)
+    shmem.free(guard)
     release_runtime()
 
 

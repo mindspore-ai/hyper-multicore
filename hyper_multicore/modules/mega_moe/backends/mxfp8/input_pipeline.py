@@ -17,7 +17,7 @@ from collections import Counter
 from copy import copy
 from dataclasses import replace
 
-from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType, event_pair
+from hyper_multicore.scheduler.config import TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import ComputeGraph
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import (
@@ -25,7 +25,7 @@ from hyper_multicore.scheduler.worker_queues import (
 )
 from ...transport import validate_transport_owners
 from ...spec import MegaMoeSpec
-from .graph import MXFP8Runtime, bind_source_rows, declare_received_scale, replay_row_plan
+from .graph import MXFP8Runtime, backward_replay_events, bind_source_rows, declare_received_scale, replay_row_plan
 from .launch_contract import INDEXED_INPUT_REPLAY, MxRowPlan, replay_operands
 from .recompute import build_input_recompute_runtime
 from .vector_schedule import task_ranges, transport_prefix_ready
@@ -88,10 +88,7 @@ def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, over
     """Reserve replay credits and connect dW1 and Combine dependencies."""
     # Counters after the main launch's ready/completion records were reserved by
     # expert_event_layout; their physical offsets are shared by all invocations.
-    dispatch_base = (1 + spec.num_experts +
-                     (7 if spec.recompute.activation else 6) * spec.local_experts + 3 +
-                     2 * ATOMIC_ADD_VALUE_LEN)
-    source_event = dispatch_base + spec.num_experts + spec.local_experts
+    dispatch_base, source_event = backward_replay_events(spec)
     row_plan = replay_row_plan(spec, cfg, replay_slot, source_event + 1) if replay_slot else MxRowPlan()
     source_quant_event = 0
     if spec.backward_dispatch_dtype == 'mxfp8':

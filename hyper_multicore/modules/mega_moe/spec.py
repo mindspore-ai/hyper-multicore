@@ -113,7 +113,7 @@ class MegaMoeSpec:
     auto_tokens: bool = False
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
-    device_route_receive_factor: float = 1.0
+    device_route_receive_factor: float = _DEFAULT_CAPACITY_FACTOR
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False
@@ -139,6 +139,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
+    reduction_cores: int = 0  # Native scatter AIV count, zero for default token reduction.
     prioritize_routed: bool = False
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
@@ -172,7 +173,7 @@ def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     if _align_capacity(tokens) * max(spec.hidden_size, spec.top_k) > 2**31 - 1:
         raise ValueError("Device routing source capacity exceeds int32 element offsets")
     rows = tokens * spec.top_k
-    if spec.dispatch_mode == "push":
+    if spec.fuse_token_permute or spec.dispatch_mode == "push":
         # A token can select at most one copy of each local expert on a destination.
         max_rows_per_token = spec.ep_size * min(spec.top_k, spec.local_experts)
         rows = math.ceil(tokens * min(spec.top_k * spec.device_route_receive_factor, max_rows_per_token))
@@ -353,6 +354,8 @@ def bind_mega_moe_spec(
         ep_group=ep_group,
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
+        reduction_cores=(core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32"
+                         else 0),
         activation_parameters=activation,
         partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
         dispatch_mode=dispatch_mode,

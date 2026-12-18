@@ -1,3 +1,4 @@
 # Python runtime dependencies.
 numpy>=1.26,<2
 torch
+PyYAML>=6.0

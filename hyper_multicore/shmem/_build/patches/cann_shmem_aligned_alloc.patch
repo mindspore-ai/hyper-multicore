@@ -1,0 +1,8 @@
+--- a/src/host/mem/shmem_mgr.cpp
++++ b/src/host/mem/shmem_mgr.cpp
+@@ -104,4 +104,5 @@
+     auto target_offset = size_pos->offset;
+     auto target_size = size_pos->size;
+     memory_range result_range{size_pos->offset + head_skip, aligned_size};
++    address_idle_tree_.erase(target_offset);
+     size_idle_tree_.erase(size_pos);

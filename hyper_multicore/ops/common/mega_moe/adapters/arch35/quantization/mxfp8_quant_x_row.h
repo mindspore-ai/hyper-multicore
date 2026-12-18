@@ -139,7 +139,7 @@ __aicore__ __attribute__((noinline)) void QuantizeSourceRows(GM_ADDR *inputs, co
         inputs[MX_FORWARD_SOURCE_Q] + offset, inputs[scale_slot] + offset / 32,
         count, width, lane, workers, launch->source_quant_ub_bytes);
     if (event) worker.PublishSharedRows(event++);
-    if (block && PackedPullScaleOperands(launch)) {
+    if (block && !launch->route_event && PackedPullScaleOperands(launch)) {
       const uint64_t begin = lane * block;
       PackSourceScales(inputs, launch, PackedPullScaleSlot(launch), inputs[scale_slot], rows,
                        first + begin, block < count - begin ? block : count - begin);

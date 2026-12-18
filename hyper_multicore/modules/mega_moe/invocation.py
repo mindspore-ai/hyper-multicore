@@ -52,6 +52,18 @@ def _route_participation_mask(
     return mask | _TENSOR_DUMP_MASK if tensor_dump else mask
 
 
+def _pull_plan_callback(resources, prepare_execution, hidden, probs, weights, weight_error):
+    """Capture gradient participation before routing enters its no-grad scope.
+
+    Shared tilings already encode the training mode in their own callback.
+    """
+    if prepare_execution is not None or resources.spec.forward_dispatch_dtype != "mxfp8":
+        return prepare_execution
+    retain = not weight_error and torch.is_grad_enabled() and any(
+        tensor.requires_grad for tensor in (hidden, probs, *weights))
+    return partial(resources.prepare_forward, retain_backward=retain)
+
+
 def _add_auto_workspace_options(options, resources, prepare_workspace, prepare_execution, prepare_local):
     """Install the callbacks required by automatic route preparation."""
     options["prepare_workspace"] = prepare_workspace
@@ -127,6 +139,9 @@ def prepare_expert_invocation(
             options["select_placement"] = partial(placement.select, planner=planner)
             options["placement_wire_cache"] = placement.wire_cache
         if resources.spec.auto_tokens:
+            if pull:
+                prepare_execution = _pull_plan_callback(
+                    resources, prepare_execution, hidden, probs, weights, weight_error)
             _add_auto_workspace_options(options, resources, prepare_workspace, prepare_execution, prepare_local)
         elif pull:
             with torch.inference_mode(False):

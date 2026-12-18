@@ -46,6 +46,26 @@ __aicore__ inline void Store(GM_ADDR address, LocalTensor<T> local, int64_t coun
     WaitFlag<HardEvent::MTE3_S>(0);
 }
 
+// Each remote peer keeps its records until this invocation finishes.
+__aicore__ inline void BuildIndexStaging(GM_ADDR ranges, int32_t ep, int64_t capacity) {
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> storage;
+    const int32_t range_words = Aligned(2 * ep);
+    pipe.InitBuffer(storage, (range_words + Aligned(ep)) * sizeof(int32_t));
+    auto layout = storage.Get<int32_t>();
+    auto offsets = layout[range_words];
+    Load(layout, ranges, 2 * ep);
+    int32_t prefix = 0;
+    for (int32_t peer = 0; peer < ep; ++peer) {
+        // The local peer's range is zero and needs no staging.
+        const int32_t rows = layout.GetValue(2 * peer + 1);
+        offsets.SetValue(peer, prefix);
+        prefix += (rows + 3) / 4 * 4;
+    }
+    if (prefix > capacity + 3 * (ep - 1)) AscendC::Trap();
+    Store(ranges + 2 * ep * sizeof(int32_t), offsets, ep);
+}
+
 // The row prefix is computed once. Reuse its scratch for the element units
 // after the row store completes; no larger UB contract or second count scan.
 template <typename T>

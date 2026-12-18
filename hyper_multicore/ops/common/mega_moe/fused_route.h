@@ -6,7 +6,8 @@
 #include "data_plane/rma.h"
 #include "invocation_protocol.h"
 #include "route_metadata.h"
-#include "simt_api/asc_simt.h"
+#include "indexed_route_record.h"
+#include "adapters/arch35/expert_order.h"
 
 namespace MulticoreMx::route {
 namespace transport = hyper_multicore::shmem::data_plane;
@@ -22,10 +23,6 @@ constexpr int kHistogramWords = 8192;
 constexpr int kMaxBuckets = 2048;
 constexpr int kScanWords = kThreads + kThreads / 16;
 constexpr int kMaxRuns = kHistogramWords / kThreads;
-
-__simt_callee__ inline int64_t ExpertId(Global ids, bool wide, int slot) {
-  return wide ? reinterpret_cast<__gm__ int64_t *>(ids)[slot] : ids[slot];
-}
 
 // A run owns consecutive slots, so its ordinal is a stable secondary key.
 // Ignore invalid IDs until every peer has published. SourceTotal detects the missing slots.
@@ -127,14 +124,18 @@ __simt_vf__ __launch_bounds__(256) inline void ApplyTilePrefix(
 }
 
 __simt_vf__ __launch_bounds__(256) inline void Scatter(
-    Global ids, bool wide, Global probabilities, Global mapping, Global records,
+    Global ids, bool wide, Global probabilities, Global mapping, Global records, Global order,
     Local hist, Local within, Local base, int lane, int slots, int span, int experts, int topk,
     int runs, int pitch, bool cache) {
   for (int i = threadIdx.x; i < span; i += kThreads) {
     const int slot = lane * span + i;
     if (slot >= slots) break;
     const int64_t id = ExpertId(ids, wide, slot);
-    if (id < 0 || id >= experts) continue;
+    if (id < 0 || id >= experts) {
+      // Scale packing precedes collective validation. Never index it with an unwritten slot.
+      mapping[slot] = slot;
+      continue;
+    }
     int row;
     if (experts <= kMaxBuckets) {
       const int index = cache ? within[i] : mapping[slot];
@@ -143,6 +144,7 @@ __simt_vf__ __launch_bounds__(256) inline void Scatter(
     } else {
       row = mapping[slot];
     }
+    if (order) order[ExpertOrderSlot(ids, wide, slot, topk, id)] = row;
     records[2LL * row] = slot / topk;
     records[2LL * row + 1] = probabilities[slot];
   }
@@ -168,13 +170,14 @@ __aicore__ inline int MetadataGroup(int ep, int experts, int stride, int pitch) 
 // corresponding destination. Preserve the exact source and expert order.
 using Offsets = __gm__ int64_t *;
 __simt_callee__ inline bool SourceOffsets(Global table, Offsets offsets, Global sizes, int peer, int rank,
-    int experts, int local, int pitch, int stride, int hidden, int bound, int topk, int tokens) {
+    int experts, int local, int pitch, int stride, int hidden, int bound, int topk, int tokens, Global ranges) {
   const auto row = table + static_cast<int64_t>(peer) * pitch;
   const int count = row[1];
   const int unit = 4 * stride + local;
   bool valid = !row[0] && row[2] == table[2] && !(row[2] & ~metadata::BoundedRouteValidation::kRouteMask) &&
                (bound ? count >= 0 && count <= bound : count == tokens);
   int64_t prefix = 0;
+  int64_t first = 0;
   for (int e = 0; e < experts; ++e) {
     const int n = row[kHeader + e];
     valid &= n >= 0 && n <= count;
@@ -186,6 +189,11 @@ __simt_callee__ inline bool SourceOffsets(Global table, Offsets offsets, Global 
     }
     const int j = e - rank * local;
     if (j >= 0 && j < local) {
+      if (j == 0) first = prefix;
+      if (ranges != nullptr && j == local - 1) {
+        ranges[2 * peer] = peer == rank ? 0 : first;
+        ranges[2 * peer + 1] = peer == rank ? 0 : prefix + n - first;
+      }
       const int index = 3 * stride + peer * local + j;
       offsets[index] = prefix;
       offsets[unit + index] = prefix * hidden;
@@ -226,12 +234,12 @@ __simt_callee__ inline int64_t DestinationOffsets(Global table, Offsets offsets,
 
 __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
     Global table, Offsets offsets, Global sizes, int ep, int experts, int rank, int hidden, int pitch,
-    int stride, int lane, int lanes, int bound, int topk, int tokens, int capacity, Local errors) {
+    int stride, int lane, int lanes, int bound, int topk, int tokens, int capacity, Global ranges, Local errors) {
   const int local = experts / ep;
   bool valid = true;
   for (int peer = lane + threadIdx.x * lanes; peer < ep; peer += kThreads * lanes) {
     valid &= SourceOffsets(table, offsets, sizes, peer, rank, experts, local, pitch, stride, hidden, bound,
-                           topk, tokens);
+                           topk, tokens, ranges);
     valid &= DestinationOffsets(table, offsets, sizes, peer, rank, ep, local, pitch, stride, hidden) <= capacity;
   }
   errors[threadIdx.x] = !valid;
@@ -266,7 +274,7 @@ struct CountExchange {
     return generation.GetValue(0);
   }
 
-  __aicore__ inline void Publish(GM_ADDR header, int lane, int lanes, int generation) const {
+  __aicore__ inline void Publish(GM_ADDR header, int lane, int lanes, int generation, bool defer = false) const {
     auto dst = reinterpret_cast<GM_ADDR>(table + static_cast<int64_t>(rank) * pitch);
     for (int relative = lane; relative < ep; relative += lanes) {
       const int peer = (rank + relative) % ep;
@@ -282,8 +290,16 @@ struct CountExchange {
       } else {
         // put_udma completes QP0 before the out-of-band signal is issued.
         transport::put_udma<int32_t>(dst, header, experts + kHeader, peer, 0);
-        transport::signal_set(signals + rank * kLine, generation, peer);
+        if (!defer) transport::signal_set(signals + rank * kLine, generation, peer);
       }
+    }
+  }
+
+  // Pull receivers may issue GET immediately after consuming this generation.
+  __aicore__ inline void Notify(int lane, int lanes, int generation) const {
+    for (int relative = lane; relative < ep; relative += lanes) {
+      const int peer = (rank + relative) % ep;
+      if (peer != rank) transport::signal_set(signals + rank * kLine, generation, peer);
     }
   }
 
@@ -295,7 +311,7 @@ struct CountExchange {
   }
 
   __aicore__ inline void Build(GM_ADDR offsets, GM_ADDR sizes, const __gm__ MxLaunchDescriptor *launch,
-                              int tokens, int lane, int lanes) const {
+                              int tokens, int lane, int lanes, GM_ADDR ranges) const {
     const int stride = (experts + 31) / 32 * 32;
     const int group = MetadataGroup(ep, experts, stride, pitch);
     const int topk = launch->unpermute_top_k;
@@ -305,7 +321,8 @@ struct CountExchange {
       AscendC::LocalTensor<int32_t> errors(AscendC::TPosition::VECCALC, 0, kThreads);
       asc_vf_call<ParallelMetadata>(dim3(kThreads), table, reinterpret_cast<Offsets>(offsets),
           reinterpret_cast<Global>(sizes), ep, experts, rank, static_cast<int>(launch->hidden), pitch, stride,
-          lane, lanes, bound, topk, tokens, capacity, reinterpret_cast<Local>(errors.GetPhyAddr()));
+          lane, lanes, bound, topk, tokens, capacity, reinterpret_cast<Global>(ranges),
+          reinterpret_cast<Local>(errors.GetPhyAddr()));
       AscendC::PipeBarrier<PIPE_ALL>();
       for (int i = 0; i < kThreads; ++i)
         if (errors.GetValue(i)) AscendC::Trap();
@@ -313,7 +330,7 @@ struct CountExchange {
     }
     metadata::BuildMetadata<false>(reinterpret_cast<GM_ADDR>(table), offsets, sizes, ep, experts, rank,
         launch->hidden, stride, group, (ep + group - 1) / group, MX_ROUTE_UB_BYTES, pitch, kHeader,
-        metadata::BoundedRouteValidation{capacity, tokens, topk, bound}, nullptr, nullptr, 0, nullptr,
+        metadata::BoundedRouteValidation{capacity, tokens, topk, bound}, nullptr, nullptr, 0, ranges,
         nullptr, 0, lane, lanes);
   }
 };
@@ -336,7 +353,8 @@ __aicore__ inline void Reject(const __gm__ MxLaunchDescriptor *launch, GM_ADDR e
 
 struct LocalRoute {
   GM_ADDR *args;
-  Global mapping, records;
+  Global mapping, records, order;
+  GM_ADDR ranges = nullptr;
   int lane, workers, slots, span, experts, topk, count_bytes;
   int runs, pitch;
   bool wide, cache;
@@ -344,12 +362,26 @@ struct LocalRoute {
 
   __aicore__ inline LocalRoute(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch, int index, int lanes)
       : lane(index), workers(lanes - 1), experts(launch->experts), topk(launch->unpermute_top_k) {
-    const int pair = launch->buffer_count - MX_INDEXED_PUSH_OPERANDS - 2;
+    const int pair = launch->buffer_count - ForwardIndexedOperands(launch->version) -
+                     PackedPullScaleOperands(launch) - 2;
     const int first = pair - ROUTE_OPERANDS;
     args = inputs + first;
     mapping = reinterpret_cast<Global>(inputs[pair]);
-    records = reinterpret_cast<Global>(inputs[pair + 2]);
+    order = launch->reduction_span ? reinterpret_cast<Global>(inputs[first - 1]) : nullptr;
     slots = launch->buffer_bytes[pair] / sizeof(int32_t);
+    if (IsIndexedPush(launch->version)) {
+      records = reinterpret_cast<Global>(inputs[pair + 2]);
+      if (launch->buffer_bytes[pair + 2] < 2 * sizeof(int32_t) * slots) AscendC::Trap();
+    } else {
+      // Use the physical record stride shared by all peers, not this rank's live rows.
+      const uint32_t routes = launch->buffer_bytes[pair + 2] / sizeof(int32_t);
+      const uint64_t end = IndexedSortWords(routes) + uint64_t(kIndexedRecordWords) * IndexedAlignedRoutes(routes);
+      if (routes < slots || (end + 3 * launch->ep) * sizeof(int32_t) > launch->buffer_bytes[pair + 3])
+        AscendC::Trap();
+      records = reinterpret_cast<Global>(inputs[pair + 3]) + IndexedSortWords(routes);
+      if (launch->ep > 1)
+        ranges = inputs[pair + 3] + end * sizeof(int32_t);
+    }
     // Trade runs for buckets, skewing consecutive runs across UB banks.
     // Above the resident limit, process one thread block of experts at a time.
     int buckets = kThreads;
@@ -380,8 +412,7 @@ struct LocalRoute {
         launch->buffer_bytes[first + ROUTE_PARTIALS] < sizeof(int32_t) * workers * experts ||
         launch->buffer_bytes[first + ROUTE_HEADER] < (experts + kHeader) * sizeof(int32_t) ||
         launch->buffer_bytes[first + ROUTE_OFFSETS] < 2 * (4 * stride + experts / launch->ep) * sizeof(int64_t) ||
-        launch->buffer_bytes[first + ROUTE_SIZES] < 4 * stride * sizeof(int32_t) ||
-        launch->buffer_bytes[pair + 2] < 2 * sizeof(int32_t) * slots) AscendC::Trap();
+        launch->buffer_bytes[first + ROUTE_SIZES] < 4 * stride * sizeof(int32_t)) AscendC::Trap();
   }
 
   __aicore__ inline Global Data(int i) const { return reinterpret_cast<Global>(args[i]); }
@@ -410,7 +441,7 @@ struct LocalRoute {
 
   __aicore__ inline void Pack() const {
     if (lane < workers)
-      asc_vf_call<Scatter>(dim3(kThreads), Data(ROUTE_IDS), wide, Data(ROUTE_PROBS), mapping, records,
+      asc_vf_call<Scatter>(dim3(kThreads), Data(ROUTE_IDS), wide, Data(ROUTE_PROBS), mapping, records, order,
                            hist, within, base, lane, slots, span, experts, topk, runs, pitch, cache);
   }
 };

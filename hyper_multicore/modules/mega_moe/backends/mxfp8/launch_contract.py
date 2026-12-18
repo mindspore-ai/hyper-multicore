@@ -28,6 +28,7 @@ INDEXED_BACKWARD_PUSH_VERSION = 14
 INDEXED_MXFP8_BACKWARD_VERSION = 15
 INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16
 ROUTE_ABORT_VERSION = 17
+INDEXED_PUSH_VERSION = 18
 ROUTE_OPERANDS = 7
 # TaskDesc.extra_value_0 on indexed replay transfers.
 INDEXED_INPUT_REPLAY = 1
@@ -64,7 +65,7 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('shared_x_event', ctypes.c_uint32), ('shared_tile_rows', ctypes.c_uint32),
         ('replay_slot', ctypes.c_uint32), ('replay_ready', ctypes.c_uint32),
         ('route_event', ctypes.c_uint32), ('route_mask', ctypes.c_uint32), ('route_bound', ctypes.c_uint32),
-        ('route_receive_bound', ctypes.c_uint32),
+        ('route_receive_bound', ctypes.c_uint32), ('reduction_span', ctypes.c_uint32),
     ]
 
 
@@ -82,9 +83,24 @@ def _set_dispatch_version(record, *, direction, indexed_dispatch, indexed_push, 
     elif indexed_dispatch and direction == 'backward':
         record.version = INDEXED_BACKWARD_PUSH_VERSION if indexed_push else INDEXED_BACKWARD_VERSION
     elif indexed_dispatch:
-        record.version = INDEXED_DISPATCH_VERSION
+        record.version = INDEXED_PUSH_VERSION if indexed_push else INDEXED_DISPATCH_VERSION
     else:
         record.version = 2 if wave_buffer else 1
+
+
+def _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, unpermute_top_k,
+                         unpermute_ub_bytes, reduction_span):
+    """Bind the forward restoration event and the optional ordered reduction in either direction."""
+    if unpermute_event:
+        if direction != 'forward' or not 1 <= unpermute_top_k <= 512:
+            raise ValueError("MX fused token unpermute requires forward and top_k in [1, 512]")
+        record.unpermute_event = unpermute_event
+        record.unpermute_top_k = unpermute_top_k
+    if reduction_span and not (indexed_dispatch and (unpermute_event or direction == 'backward')):
+        raise ValueError("Ordered reduction requires indexed forward or backward token restoration")
+    if unpermute_event or reduction_span:
+        record.unpermute_ub_bytes = unpermute_ub_bytes
+    record.reduction_span = reduction_span
 
 
 def serialize_mx_launch_metadata(
@@ -93,7 +109,7 @@ def serialize_mx_launch_metadata(
     direction: str = 'forward', indexed_dispatch: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
-    route_mask: int = 0, route_receive_bound: int = 0,
+    route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
     shared_quant_ub_bytes: int = 0, row_plan: MxRowPlan = MxRowPlan(),
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
@@ -111,12 +127,8 @@ def serialize_mx_launch_metadata(
     record.magic = 0x4D584C47
     if wave_buffer and not 0 < wave_buffer == len(buffer_sizes) - 2:
         raise ValueError("MX Wave plan and scratch must follow all operator operands")
-    if unpermute_event:
-        if direction != 'forward' or not 1 <= unpermute_top_k <= 512:
-            raise ValueError("MX fused token unpermute requires forward and top_k in [1, 512]")
-        record.unpermute_event = unpermute_event
-        record.unpermute_top_k = unpermute_top_k
-        record.unpermute_ub_bytes = unpermute_ub_bytes
+    _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, unpermute_top_k,
+                         unpermute_ub_bytes, reduction_span)
     _set_dispatch_version(
         record, direction=direction, indexed_dispatch=indexed_dispatch, indexed_push=indexed_push,
         source_quant_ub_bytes=source_quant_ub_bytes, source_quant_event=source_quant_event, wave_buffer=wave_buffer,

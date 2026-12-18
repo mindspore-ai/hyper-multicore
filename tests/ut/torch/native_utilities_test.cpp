@@ -71,7 +71,8 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
-    int32_t compute_rows, int32_t source_token_bound) {
+    int32_t compute_rows, int32_t source_token_bound, int32_t, uint8_t* order) {
+  TORCH_CHECK(order != nullptr, "expert order output must be forwarded");
   launch_test::selected_arch = 3510;
   launch_test::forwarded_compute_rows = compute_rows;
   launch_test::forwarded_source_token_bound = source_token_bound;
@@ -109,41 +110,43 @@ void CheckForwardAllocations() {
 void CheckMxPushForwardAllocations() {
   const auto hidden = at::empty({2, 3, 64}, at::TensorOptions().dtype(at::kBFloat16));
   using Forward = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                          int64_t, bool);
+                                          int64_t, bool, bool);
   auto forward = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_push_forward_buffers", "")
                      .typed<Forward>();
-  const auto values = forward.call(hidden, 129, 128, 2, 8448, 32, 768, true);
+  const auto values = forward.call(hidden, 129, 128, 2, 8448, 32, 768, true, false);
   TORCH_CHECK(values.size() == 11 && values[0].numel() == 0, "wrong Push buffer layout");
   TORCH_CHECK(values[1].scalar_type() == at::kFloat8_e4m3fn && values[2].sizes() == at::IntArrayRef({129, 2, 2}) &&
               values[3].sizes() == values[1].sizes() && values[4].sizes() == at::IntArrayRef({5, 128, 2}),
               "wrong packed activation or grouped column padding");
   TORCH_CHECK(values[7].nbytes() == 8448 && values[9].sizes() == at::IntArrayRef({32, 768}) &&
               values[10].sizes() == at::IntArrayRef({6, 64}), "planned and actual rows were confused");
-  const auto next = forward.call(hidden, 129, 128, 2, 8448, 32, 768, false);
+  const auto next = forward.call(hidden, 129, 128, 2, 8448, 32, 768, false, true);
+  TORCH_CHECK(next.size() == 13 && next[11].sizes() == at::IntArrayRef({129, 64}) &&
+              next[12].sizes() == at::IntArrayRef({5, 64, 2}), "missing saved input columns");
   TORCH_CHECK(next[10].numel() == 0 && !next[5].is_alias_of(values[5]), "unexpected Push storage reuse");
 }
 
 void CheckMxPushBackwardAllocations() {
   using Buffers = std::vector<at::Tensor>;
   using Backward = std::tuple<Buffers, Buffers>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t,
-                                                int64_t, int64_t, int64_t, bool, bool);
+                                                int64_t, int64_t, int64_t, bool, bool, bool);
   auto backward = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_push_backward_buffers", "")
                       .typed<Backward>();
   const auto dy = at::empty({65, 64}, at::TensorOptions().dtype(at::kBFloat16));
-  const auto [routed, shared] = backward.call(dy, 129, 128, 2, 192, 8448, 32, 768, true, true);
+  const auto [routed, shared] = backward.call(dy, 129, 128, 2, 192, 8448, 32, 768, true, true, true);
   TORCH_CHECK(routed.size() == 15 && shared.size() == 12, "missing activation replay buffers");
   TORCH_CHECK(routed[1].sizes() == at::IntArrayRef({5, 64, 2}) && !routed[0].is_alias_of(routed[2]) &&
               routed[10].nbytes() == 8448 && routed[11].sizes() == at::IntArrayRef({32, 768}) &&
               routed[14].sizes() == at::IntArrayRef({129, 128}), "invalid routed Push backward layout");
   TORCH_CHECK(shared[0].sizes() == at::IntArrayRef({65, 192}) && shared[1].sizes() == dy.sizes() &&
               shared[11].sizes() == at::IntArrayRef({3, 192, 2}), "shared replay must use actual rows");
-  const auto [saved, dense] = backward.call(dy, 129, 128, 2, 192, 8448, 32, 768, false, true);
-  TORCH_CHECK(saved.size() == 12 && dense.size() == 12 && !saved[0].is_alias_of(routed[0]),
+  const auto [saved, dense] = backward.call(dy, 129, 128, 2, 192, 8448, 32, 768, false, true, false);
+  TORCH_CHECK(saved.size() == 10 && dense.size() == 12 && !saved[0].is_alias_of(routed[0]),
               "routed replay must be independent of shared replay and previous calls");
-  const auto [replay, empty] = backward.call(dy.narrow(0, 0, 0), 129, 128, 2, 192, 8448, 32, 768, true, false);
+  const auto [replay, empty] = backward.call(dy.narrow(0, 0, 0), 129, 128, 2, 192, 8448, 32, 768, true, false, true);
   TORCH_CHECK(replay.size() == 15 && empty.size() == 10 && empty[0].numel() == 0,
               "an empty source rank may still receive routed rows");
-  const auto no_shared = backward.call(dy, 129, 128, 2, 0, 8448, 32, 768, true, false);
+  const auto no_shared = backward.call(dy, 129, 128, 2, 0, 8448, 32, 768, true, false, true);
   TORCH_CHECK(std::get<1>(no_shared).empty(), "unexpected shared expert storage");
 }
 
@@ -190,7 +193,7 @@ void CheckRouteLaunch(const std::string& mode) {
     using Optional = std::optional<at::Tensor>;
     using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
                                           int64_t, int64_t, const Optional&, const Optional&, const Optional&,
-                                          const Optional&, int64_t, bool, int64_t, int64_t);
+                                          const Optional&, int64_t, bool, int64_t, int64_t, bool);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
     auto payload = at::zeros({2, 7}, counts.options());
     const bool indexed = mode == "indexed";
@@ -204,11 +207,12 @@ void CheckRouteLaunch(const std::string& mode) {
     auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
                                   0, 262144, 128, 384, 128, 2, 0,
                                   ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
-                                  indexed ? 192 : 0);
-    TORCH_CHECK(views.size() == 14 && views[6].numel() == 2 && views[13].numel() == 2,
+                                  indexed ? 192 : 0, indexed);
+    TORCH_CHECK(views.size() == (indexed ? 15 : 14) && views[6].numel() == 2 && views[13].numel() == 2,
                 "bounded route must return row and element views");
     if (indexed) {
-      TORCH_CHECK(launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
+      TORCH_CHECK(views.back().sizes() == mapping->sizes() &&
+                  launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
                   views[0].data_ptr() != views[4].data_ptr(),
                   "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
     } else {

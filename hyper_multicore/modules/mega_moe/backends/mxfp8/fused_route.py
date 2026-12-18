@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Invocation-owned stores for the forward kernel's bounded indexed Push prologue."""
+"""Invocation-owned stores for the forward kernel's bounded indexed prologue."""
 
 from __future__ import annotations
 
@@ -70,16 +70,23 @@ def allocate_route(
     tokens = hidden.shape[0]
     plan_tokens, capacity = _prepare_envelope(resources, tokens)
     flat_ids = ids.contiguous().view(-1)
-    views, stores = mx_route_buffers(flat_ids, spec.num_experts, spec.ep_size, spec.num_cube_cores - 1)
-    mapping, records, partials, header, offsets, sizes = stores
+    pull = spec.dispatch_mode == "pull"
+    pull_slots = plan_tokens * spec.top_k if pull else 0
+    views, stores = mx_route_buffers(flat_ids, spec.num_experts, spec.ep_size, spec.num_cube_cores - 1, pull_slots)
+    layout, records, partials, header, offsets, sizes = stores
+    mapping = layout[:flat_ids.numel()] if pull else layout
+    if spec.forward_dispatch_dtype == "mxfp8":
+        mask |= _MXFP8_SOURCE_MASK
     metadata = _metadata_from_views(views, capacity, tokens, plan_tokens, spec.hidden_size)
     supplied = counts.contiguous() if counts is not None else header[:0]
     operands = (flat_ids, probs.float().contiguous(), supplied, partials, header, offsets, sizes)
     return PreparedTopKRoute(
-        routed_tokens=None, unpermute_mapping=mapping, tokens_per_expert=header[3:],
+        routed_tokens=hidden if pull else None, unpermute_mapping=mapping, tokens_per_expert=header[3:],
         maximum_received_slots=capacity, metadata=metadata,
         local_preparation=prepare_local() if prepare_local is not None else None,
-        indexed_dispatch=True, dispatch_records=records,
+        indexed_dispatch=True, dispatch_records=None if pull else records,
+        indexed_layout_mapping=layout if pull else None,
+        reduction_mapping=torch.empty_like(mapping) if spec.reduction_cores else None,
         caller_stream=torch.npu.current_stream(hidden.device), route_operands=operands,
-        route_mask=mask | _INDEXED_SOURCE_MASK | _MXFP8_SOURCE_MASK,
+        route_mask=mask | _INDEXED_SOURCE_MASK,
     )

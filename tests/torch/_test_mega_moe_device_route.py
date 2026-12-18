@@ -369,7 +369,7 @@ def _check_mxfp8_backward_failures(module, fixture, roots, reset_axes):
 
 def _check_exact_pull_ub_fallback(options, fixture, invoke, gradients, rank):
     """Compare indexed Pull with ordinary Pull when one rank lacks a UB-table entry."""
-    options = dict(options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"),
+    options = dict(options, preset=None, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"),
                    numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
     with closing(MegaMoeExperts(**options)) as baseline:
         expected = gradients(invoke(baseline, fixture))
@@ -395,7 +395,10 @@ def _check_mxfp8_phase_schedules(options, tuning, fixtures, invoke, gradients):
     original = replace(
         base, backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="default")),
     )
-    scheduler = replace(base, forward=PhaseScheduleOptions(cube=CubeScheduleOptions(order="builder_order")))
+    scheduler = replace(
+        base, forward=PhaseScheduleOptions(cube=CubeScheduleOptions(order="builder_order")),
+        backward=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")),
+    )
     with (
         closing(MegaMoeExperts(**options, tuning_options=replace(tuning, scheduler=original))) as baseline,
         closing(MegaMoeExperts(**options, tuning_options=replace(tuning, scheduler=scheduler))) as scheduled,
@@ -575,6 +578,39 @@ def _compare_replay_gradients(actual, expected, *, bitwise):
             assert bool(found.isfinite().all().item())
 
 
+@contextmanager
+def _replay_pair(options, mode, fuse_permutations):
+    """Isolate replay or permutation fusion from the preset's numerical and transport defaults."""
+    transport = {"dispatch_mode": mode}
+    if fuse_permutations:
+        transport["dispatch_split"] = 256
+    indexed_push = fuse_permutations and mode == "push"
+    if indexed_push:
+        transport["forward_dispatch_dtype"] = "mxfp8"
+        reference = dict(transport, route_mode="bounded_device", device_route_token_bound=512,
+                         fuse_route_metadata=False)
+    else:
+        reference = transport
+
+    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
+    resolve = MegaMoeExperts._resolve_specification  # pylint: disable=protected-access
+
+    def _unfused(specification):
+        return resolve({**specification, "fuse_token_permute": False, "fuse_token_unpermute": False})
+
+    unfused_pull = fuse_permutations and not indexed_push
+    override = patch.object(MegaMoeExperts, "_resolve_specification", side_effect=_unfused)
+    with override if unfused_pull else nullcontext():
+        baseline = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**reference),
+                                  recompute_options=recompute if fuse_permutations else None)
+    with (
+        closing(baseline),
+        closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**transport),
+                               recompute_options=recompute)) as candidate,
+    ):
+        yield baseline, candidate, unfused_pull
+
+
 def _check_mxfp8_replay(*, fuse_permutations):
     """Compare routed and shared gradients across replay and permutation modes."""
 
@@ -613,46 +649,24 @@ def _check_mxfp8_replay(*, fuse_permutations):
         axes()
         return (output.detach(), *torch.autograd.grad(output, (hidden, probs, *roots, *shared), dy))
 
-    recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
     configurations = (('pull', True), ('push', True)) if fuse_permutations else (
         ('pull', False), ('pull', True), ('push', False), ('push', True))
-    resolve = MegaMoeExperts._resolve_specification  # pylint: disable=protected-access
-
-    def _unfused(specification):
-        return resolve({**specification, "fuse_token_permute": False, "fuse_token_unpermute": False})
-
     reports = []
     try:
         for mode, weighted in configurations:
-            options = {"hidden_size": h, "intermediate_size": width, "num_experts": local * world, "top_k": topk,
-                           "precision": 'mxfp8', "ep_group": dist.group.WORLD, "shared_intermediate_size": width,
-                           "numerics_options": MegaMoeNumericsOptions(
-                               apply_probs_before_fc2=weighted, partial_weight_grad_dtype='float32')}
-            transport = ({"dispatch_mode": mode, "dispatch_split": 256} if fuse_permutations
-                         else {"dispatch_mode": mode})
-            indexed_push = fuse_permutations and mode == 'push'
-            if indexed_push:
-                transport["forward_dispatch_dtype"] = "mxfp8"
-                reference_transport = {**transport, "route_mode": "bounded_device", "device_route_token_bound": 512,
-                                       "fuse_route_metadata": False}
-            else:
-                reference_transport = transport
-            reference = patch.object(MegaMoeExperts, "_resolve_specification", side_effect=_unfused)
-            with reference if fuse_permutations and not indexed_push else nullcontext():
-                baseline = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**reference_transport),
-                                          recompute_options=recompute if fuse_permutations else None)
-            candidate = MegaMoeExperts(**options, recompute_options=recompute,
-                                       tuning_options=MegaMoeTuningOptions(**transport))
-            try:
+            options = {
+                "preset": None, "hidden_size": h, "intermediate_size": width, "shared_intermediate_size": width,
+                "num_experts": local * world, "top_k": topk, "precision": "mxfp8", "ep_group": dist.group.WORLD,
+                "numerics_options": MegaMoeNumericsOptions(
+                    apply_probs_before_fc2=weighted, partial_weight_grad_dtype="float32"),
+            }
+            with _replay_pair(options, mode, fuse_permutations) as (baseline, candidate, bitwise):
                 expected = [gradients(invoke(baseline, fixture)) for fixture in fixtures]
                 pending = [invoke(candidate, fixture) for fixture in fixtures]
                 for index in reversed(range(len(pending))):
                     actual = gradients(pending[index])
-                    _compare_replay_gradients(actual, expected[index], bitwise=fuse_permutations and not indexed_push)
+                    _compare_replay_gradients(actual, expected[index], bitwise=bitwise)
                 reports.append({'mode': mode, 'before_fc2': weighted, 'pending_replay': True, 'passed': True})
-            finally:
-                candidate.close()
-                baseline.close()
         key = 'mxfp8_permutation_fusion' if fuse_permutations else 'mxfp8_selective_recompute'
         write_evidence({'rank': rank, key: reports})
     finally:
@@ -663,7 +677,9 @@ def _vlm_route_inputs(rank, experts, device):
     """Preserve eight local experts and exercise both ID widths and both count sources."""
     generator = torch.Generator().manual_seed(1215 + rank)
     for tokens in (4096, 4045 - rank):
-        x = torch.randn(tokens, 3584, device=device, dtype=torch.bfloat16) * 0.25
+        # A narrow view of a padded batch exercises direct BF16 source binding.
+        width = 3584 if tokens == 4096 else 3584 + 32
+        x = (torch.randn(tokens, width, device=device, dtype=torch.bfloat16) * 0.25)[:, :3584]
         if tokens == 4096:
             ids = torch.arange(tokens * 8, dtype=torch.int32).view(tokens, 8) % experts
             counts = None
@@ -726,7 +742,8 @@ def _check_skewed_route(device, ep, local):
     probs = torch.rand(tokens, topk, device=device)
     ids = torch.arange(tokens * topk).view(tokens, topk) % local + experts - local
     batch = (x.requires_grad_(), ids.to(device), probs.requires_grad_(), torch.randn_like(x), None)
-    _compare_fused_routes(options, tuning, [batch], weights, None)
+    for direction in ("push", "pull"):
+        _compare_fused_routes(options, replace(tuning, dispatch_mode=direction), [batch], weights, None)
 
 
 def test_mxfp8_fused_route_metadata():
@@ -749,7 +766,7 @@ def test_mxfp8_fused_route_metadata():
             "hidden_size": h, "intermediate_size": width, "num_experts": experts, "top_k": 8,
             "precision": "mxfp8", "ep_group": dist.group.WORLD, "shared_intermediate_size": width,
             "activation": SwiGLUParameters(clamp_limit=10.0),
-            "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True,
+            "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="default",
                                                        partial_weight_grad_dtype="float32"),
             "recompute_options": MegaMoeRecomputeOptions(permute=True, activation=True, shared="full"),
         }
@@ -764,6 +781,12 @@ def test_mxfp8_fused_route_metadata():
         )
         batches = list(_vlm_route_inputs(rank, experts, device))
         _compare_fused_routes(options, tuning, batches, roots[:2], roots[2:])
+        options["numerics_options"] = replace(options["numerics_options"], token_reduction="expert_order_fp32")
+        for direction in ("push", "pull"):
+            for dtype in ("bf16", "mxfp8"):
+                variant = replace(tuning, dispatch_mode=direction, forward_dispatch_dtype=dtype,
+                                  input_replay_dtype=dtype)
+                _compare_fused_routes(options, variant, batches, roots[:2], roots[2:])
         # EP8 covers resident buckets (264 experts) and tiled counts with GM metadata (3080).
         for local in (33, 385):
             _check_skewed_route(device, dist.get_world_size(), local)

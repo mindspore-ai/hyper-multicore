@@ -82,6 +82,7 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
         file(GLOB_RECURSE route_sort_dependencies CONFIGURE_DEPENDS "${HP_ROUTE_SORT_HEADERS}/*.h")
         list(APPEND route_sort_dependencies
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/expert_order.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h")
     endif()
     add_custom_command(OUTPUT "${utility_object}"

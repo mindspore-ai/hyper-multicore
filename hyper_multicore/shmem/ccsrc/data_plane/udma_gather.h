@@ -23,6 +23,37 @@ __aicore__ inline void post_indexed_span(const UdmaSpan &span, __ubuf__ uint8_t 
   }
 }
 
+/** Submit bounded groups of PUTs on the caller-owned queues, then retire the whole
+ * window before the caller publishes credits. Split even a single contiguous span. */
+template <typename Span>
+__aicore__ inline void put_indexed_rows_complete(uint32_t rows, int32_t peer, bool dual_qp,
+                                                AscendC::TPipe &pipe, const Span &span) {
+  constexpr uint32_t kBatch = 32;
+  constexpr uint32_t kWqeBytes = 64;
+  AscendC::TBuf<AscendC::TPosition::VECCALC> staging;
+  pipe.InitBuffer(staging, kBatch * kWqeBytes);
+  auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
+  const uint32_t split = dual_qp ? (rows + 1) / 2 : rows;
+  uint32_t batches = 0;
+  for (uint32_t row = 0; row < rows;) {
+    const uint32_t limit = row < split ? split : rows;
+    const uint32_t qp = dual_qp ? batches % 2 : 0;
+    aclshmemx_submit_state_t state{};
+    for (uint32_t i = 0; i < kBatch; ++i) {
+      const auto item = span(row, limit);
+      row = item.end;
+      if (row == limit || i + 1 == kBatch) {
+        post_indexed_span<false>(item, scratch, peer, qp, aclshmemx_submit_t{state});
+        break;
+      }
+      post_indexed_span<false>(item, scratch, peer, qp, aclshmemx_defer_t{state});
+    }
+    ++batches;
+  }
+  if (batches) aclshmemx_udma_qp_quiet(peer, 0);
+  if (dual_qp && batches > 1) aclshmemx_udma_qp_quiet(peer, 1);
+}
+
 /** Complete a gather of up to 128 ordered entries on the caller-owned QPs.
  * `span` coalesces consecutive entries. Stripe across address ranges without splitting a span.
  * The optional contiguous tail shares the last submission and completion wait.
