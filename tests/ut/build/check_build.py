@@ -110,6 +110,30 @@ class BuildChecks(unittest.TestCase):
             tempfile.TemporaryDirectory(prefix="hyper-multicore-build-check-")))
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
 
+    def test_package_description_resolves_readme_links(self):
+        """Keep links usable outside the checkout without editing the source README."""
+        readme = (
+            "[English](README.en.md) [构建](./docs/build.md#默认构建) ![diagram](docs/diagram.svg)\n"
+            '<source srcset="small.png 1x, ./large.png 2x"><a href="docs">Docs</a>\n'
+            '![Logo][brand] [More][guide]\n\n[brand]: logo.svg\n[guide]: docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        )
+        (self.root / "docs").mkdir()
+        source = write(self.root / "README.md", readme)
+        description = ARTIFACTS.package_description(self.root)
+        repo = "https://github.com/mindspore-ai/hyper-multicore/blob/master"
+        raw = "https://raw.githubusercontent.com/mindspore-ai/hyper-multicore/master"
+        tree = "https://github.com/mindspore-ai/hyper-multicore/tree/master"
+        self.assertEqual(description, (
+            f"[English]({repo}/README.en.md) [构建]({repo}/docs/build.md#默认构建) ![diagram]({raw}/docs/diagram.svg)\n"
+            f'<source srcset="{raw}/small.png 1x, {raw}/large.png 2x"><a href="{tree}/docs">Docs</a>\n'
+            f'![Logo][brand] [More][guide]\n\n[brand]: {raw}/logo.svg\n[guide]: {repo}/docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        ))
+        self.assertEqual(source.read_text(encoding="utf-8"), readme)
+
     def test_assembled_vendor_keeps_transitive_transport_headers(self):
         """Device transport includes must resolve inside the isolated vendor source tree."""
         ops = self.root / "ops"
