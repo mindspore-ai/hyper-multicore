@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from packaging.utils import canonicalize_name
@@ -49,6 +50,61 @@ _VENDOR_OPERATORS = (
     "hyper_mega_gate_route",
     "hyper_mega_gate_route_grad",
 )
+
+
+def package_description(root: Path) -> str:
+    """Resolve README links for PyPI without modifying the source document.
+
+    Args:
+        root: Source tree or unpacked source distribution containing README.md.
+
+    Returns:
+        Markdown with repository links and direct image URLs.
+    """
+    repo = "mindspore-ai/hyper-multicore"
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    # A reference definition can point to either a document or a raw image.
+    image_labels = {
+        (label or alt).casefold()
+        for alt, label in re.findall(r"!\[([^\]\n]*)\](?!\()(?:\[([^\]\n]*)\])?", readme)
+    }
+
+    def absolute_url(target: str, *, image: bool) -> str:
+        """Map repository paths to GitHub pages or raw images, keeping external URLs and fragments intact."""
+        parsed = urlsplit(target)
+        if parsed.scheme or not parsed.path or target.startswith("/"):
+            return target
+        relative = target.removeprefix("./")
+        if image:
+            return f"https://raw.githubusercontent.com/{repo}/master/{relative}"
+        view = "tree" if (root / parsed.path).is_dir() else "blob"
+        return f"https://github.com/{repo}/{view}/master/{relative}"
+
+    def resolve(match: re.Match[str]) -> str:
+        """Rewrite a matched link or image while preserving code examples and srcset descriptors."""
+        if match["srcset"]:
+            # Preserve the descriptors and spacing between image candidates.
+            return match["srcset"] + re.sub(
+                r"(^\s*|,\s*)(\S+?)(?=,\s|\s|$)",
+                lambda item: item[1] + absolute_url(item[2], image=True),
+                match["candidates"],
+            )
+        if not match["target"]:
+            return match.group()
+        prefix = match["prefix"]
+        label = match["label"]
+        image = label.casefold() in image_labels if label else prefix.startswith(("!", "src"))
+        return prefix + absolute_url(match["target"], image=image)
+
+    # Match code first so examples are copied verbatim.
+    links = (
+        r"^ {0,3}(?P<fence>```|~~~)[\s\S]*?^ {0,3}(?P=fence)[ \t]*$|`[^`\n]*`"
+        r"""|(?P<srcset>\bsrcset\s*=\s*["'])(?P<candidates>[^"']*)"""
+        r"""|(?P<prefix>!\[[^\]\n]*\]\(|\]\(|\b(?:href|src)\s*=\s*["']"""
+        r"|^ {0,3}\[(?P<label>[^\]\n]+)\]:[ \t]+)"
+        r"""(?P<target>[^"'\s)]+)"""
+    )
+    return re.sub(links, resolve, readme, flags=re.MULTILINE)
 
 
 def artifact_version(pta_version: str) -> str:
