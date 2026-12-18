@@ -11,6 +11,7 @@
 #include "arch22/flashserve_kda/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h"
 #include "arch22/flashserve_kda/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h"
 #include "common/mega_kda/fs_bwd_cache_layout.h"
+#include "common/mega_kda/fs_cp_shmem.h"
 #include "common/mega_kda/kda_fs_tiling.h"
 #include "kda_fs_outer_fwd.h"
 #include "runtime/worker_kernel.h"
@@ -43,18 +44,21 @@ constexpr uint32_t IDX_INIT_STATE   = 19U;
 constexpr uint32_t IDX_CONV_STATE   = 20U;
 constexpr uint32_t IDX_FINAL_STATE  = 21U;
 constexpr uint32_t IDX_FINAL_CONV   = 22U;
-constexpr uint32_t IDX_OUT          = 23U;
-constexpr uint32_t IDX_WORKSPACE    = 24U;
-constexpr uint32_t IDX_TILING       = 25U;
+constexpr uint32_t IDX_COMM_SEND    = 23U;
+constexpr uint32_t IDX_COMM_RECV    = 24U;
+constexpr uint32_t IDX_OUT          = 25U;
+constexpr uint32_t IDX_WORKSPACE    = 26U;
+constexpr uint32_t IDX_TILING       = 27U;
 
-__aicore__ inline void LoadSubtaskRecord(GM_ADDR table, uint32_t byteOffset, KdaFsSubtaskRecord &rec) {
-  auto base = reinterpret_cast<__gm__ uint32_t *>(table + byteOffset);
+__aicore__ inline void LoadSubtaskRecord(GM_ADDR tableBase, uint32_t byteOffset, KdaFsSubtaskRecord &rec) {
+  auto base = reinterpret_cast<__gm__ uint32_t *>(tableBase + byteOffset);
   AscendC::GlobalTensor<uint32_t> gt;
-  gt.SetGlobalBuffer(base, sizeof(KdaFsSubtaskRecord) / sizeof(uint32_t));
+  constexpr uint32_t kWords = sizeof(KdaFsSubtaskRecord) / sizeof(uint32_t);
+  gt.SetGlobalBuffer(base, kWords);
   AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(gt[0]);
   AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(gt[16]);
-  auto *dst = reinterpret_cast<uint32_t *>(&rec);
-  for (uint32_t i = 0; i < sizeof(KdaFsSubtaskRecord) / sizeof(uint32_t); ++i) {
+  uint32_t *dst = reinterpret_cast<uint32_t *>(&rec);
+  for (uint32_t i = 0U; i < kWords; ++i) {
     dst[i] = gt.GetValue(i);
   }
 }
@@ -80,6 +84,11 @@ struct FsFwdArena {
   GM_ADDR vNew;
   GM_ADDR oAttn;
   GM_ADDR oRstd;
+  GM_ADDR cpInitState;
+  GM_ADDR cpFinalState;
+  GM_ADDR cpConvState;
+  GM_ADDR cpTransMSave;
+  GM_ADDR cpScanTmp;
   GM_ADDR coreScratch;
 };
 
@@ -89,31 +98,39 @@ __aicore__ inline GM_ADDR PickArenaAddr(GM_ADDR bwdCache, GM_ADDR userWs, uint64
 
 __aicore__ inline FsFwdArena ResolveFwdArena(GM_ADDR bwdCache, GM_ADDR userWs,
                                              uint32_t S, uint32_t H, uint32_t totalChunks,
-                                             uint32_t saveMode, uint32_t numCubeCores) {
-  const auto c = ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode);
-  const auto w = ComputeFsFwdWorkspaceLayout(S, H, totalChunks, saveMode, numCubeCores);
+                                             uint32_t saveMode, uint32_t numCubeCores,
+                                             uint32_t seqNum, uint32_t cpSize) {
+  const auto c = ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode, cpSize);
+  const auto w = ComputeFsFwdWorkspaceLayout(S, H, totalChunks, saveMode, numCubeCores, seqNum, cpSize);
   FsFwdArena a{};
-  a.qNorm       = PickArenaAddr(bwdCache, userWs, c.qNormOff, w.qNormOff);
-  a.kNorm       = PickArenaAddr(bwdCache, userWs, c.kNormOff, w.kNormOff);
-  a.vConv       = PickArenaAddr(bwdCache, userWs, c.vConvOff, w.vConvOff);
-  a.qRstd       = (c.qRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.qRstdOff) : nullptr;
-  a.kRstd       = (c.kRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.kRstdOff) : nullptr;
-  a.gHm         = PickArenaAddr(bwdCache, userWs, c.gHmOff, w.gHmOff);
-  a.betaHm      = userWs + w.betaHmOff;
-  a.betaEff     = PickArenaAddr(bwdCache, userWs, c.betaEffOff, w.betaEffOff);
-  a.gk          = PickArenaAddr(bwdCache, userWs, c.gkOff, w.gkOff);
-  a.aqk         = PickArenaAddr(bwdCache, userWs, c.aqkOff, w.aqkOff);
-  a.akk         = PickArenaAddr(bwdCache, userWs, c.akkOff, w.akkOff);
-  a.w           = PickArenaAddr(bwdCache, userWs, c.wOff, w.wOff);
-  a.u           = userWs + w.uOff;
-  a.qg          = PickArenaAddr(bwdCache, userWs, c.qgOff, w.qgOff);
-  a.kg          = PickArenaAddr(bwdCache, userWs, c.kgOff, w.kgOff);
-  a.qgScaled    = userWs + w.qgScaledOff;
-  a.h           = PickArenaAddr(bwdCache, userWs, c.hOff, w.hOff);
-  a.vNew        = PickArenaAddr(bwdCache, userWs, c.vNewOff, w.vNewOff);
-  a.oAttn       = PickArenaAddr(bwdCache, userWs, c.oAttnOff, w.oAttnOff);
-  a.oRstd       = (c.oRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.oRstdOff) : nullptr;
-  a.coreScratch = userWs + w.coreScratchOff;
+  a.qNorm        = PickArenaAddr(bwdCache, userWs, c.qNormOff, w.qNormOff);
+  a.kNorm        = PickArenaAddr(bwdCache, userWs, c.kNormOff, w.kNormOff);
+  a.vConv        = PickArenaAddr(bwdCache, userWs, c.vConvOff, w.vConvOff);
+  a.qRstd        = (c.qRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.qRstdOff) : nullptr;
+  a.kRstd        = (c.kRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.kRstdOff) : nullptr;
+  a.gHm          = PickArenaAddr(bwdCache, userWs, c.gHmOff, w.gHmOff);
+  a.betaHm       = userWs + w.betaHmOff;
+  a.betaEff      = PickArenaAddr(bwdCache, userWs, c.betaEffOff, w.betaEffOff);
+  a.gk           = PickArenaAddr(bwdCache, userWs, c.gkOff, w.gkOff);
+  a.aqk          = PickArenaAddr(bwdCache, userWs, c.aqkOff, w.aqkOff);
+  a.akk          = PickArenaAddr(bwdCache, userWs, c.akkOff, w.akkOff);
+  a.w            = PickArenaAddr(bwdCache, userWs, c.wOff, w.wOff);
+  a.u            = userWs + w.uOff;
+  a.qg           = PickArenaAddr(bwdCache, userWs, c.qgOff, w.qgOff);
+  a.kg           = PickArenaAddr(bwdCache, userWs, c.kgOff, w.kgOff);
+  a.qgScaled     = userWs + w.qgScaledOff;
+  a.h            = PickArenaAddr(bwdCache, userWs, c.hOff, w.hOff);
+  a.vNew         = PickArenaAddr(bwdCache, userWs, c.vNewOff, w.vNewOff);
+  a.oAttn        = PickArenaAddr(bwdCache, userWs, c.oAttnOff, w.oAttnOff);
+  a.oRstd        = (c.oRstdOff != FS_INVALID_OFFSET) ? (bwdCache + c.oRstdOff) : nullptr;
+  a.cpInitState  = (w.cpInitStateOff != FS_INVALID_OFFSET) ? (userWs + w.cpInitStateOff) : nullptr;
+  a.cpFinalState = (w.cpFinalStateOff != FS_INVALID_OFFSET) ? (userWs + w.cpFinalStateOff) : nullptr;
+  a.cpConvState  = (c.cpConvStateOff != FS_INVALID_OFFSET)
+                       ? (bwdCache + c.cpConvStateOff)
+                       : ((w.cpConvStateOff != FS_INVALID_OFFSET) ? (userWs + w.cpConvStateOff) : nullptr);
+  a.cpTransMSave = (c.cpTransMOff != FS_INVALID_OFFSET) ? (bwdCache + c.cpTransMOff) : nullptr;
+  a.cpScanTmp    = (w.cpScanTmpOff != FS_INVALID_OFFSET) ? (userWs + w.cpScanTmpOff) : nullptr;
+  a.coreScratch  = userWs + w.coreScratchOff;
   return a;
 }
 
@@ -155,6 +172,9 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
   uint32_t seqLen_ = 0U;
   uint32_t totalChunks_ = 0U;
   uint32_t saveMode_ = 0U;
+  uint32_t seqNum_ = 1U;
+  uint32_t cpSize_ = 1U;
+  uint32_t cpRank_ = 0U;
 
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     GM_ADDR *io = this->input_list;
@@ -165,7 +185,7 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
 
     const FsFwdArena arena = ResolveFwdArena(
         io[IDX_BWD_CACHE], io[IDX_WORKSPACE],
-        seqLen_, numHeads_, totalChunks_, saveMode_, numCubeCores_);
+        seqLen_, numHeads_, totalChunks_, saveMode_, numCubeCores_, seqNum_, cpSize_);
 
     const uint64_t headTokenOff128Bf16 =
         static_cast<uint64_t>(rec.headOffset) * rec.seqLen * 128ULL * sizeof(bfloat16_t);
@@ -181,19 +201,35 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
     const uint64_t dtBiasOff = static_cast<uint64_t>(rec.headOffset) * 128ULL * sizeof(float);
 
     switch (task.task_type) {
+      case TaskType::TASK_KDA_FS_CP_CONV_HALO: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpConvHaloFwdAiv(
+            io[IDX_Q_IN], io[IDX_K_IN], io[IDX_V_IN],
+            rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr,
+            arena.cpConvState,
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
+            rec.totalHeads, rec.seqLen, rec.seqNum, rec.isVarLen != 0U,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
+            cpSize_, cpRank_, logicalCore);
+#endif
+        break;
+      }
+
       case TaskType::TASK_KDA_CONV: {
 #ifndef HMC_RUNTIME_CUBE
+        const bool useConvState = (rec.flags & KDA_FS_FLAG_HAS_CONV_STATE) != 0U;
+        GM_ADDR convIn = useConvState ? ((cpSize_ > 1U) ? arena.cpConvState : io[IDX_CONV_STATE]) : nullptr;
         RunFsShortConvL2NormAndRepackAiv(
             io[IDX_Q_IN], io[IDX_K_IN], io[IDX_V_IN], io[IDX_G_IN], io[IDX_BETA_IN],
             io[IDX_W_CONV_Q], io[IDX_W_CONV_K], io[IDX_W_CONV_V],
             rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr,
-            (rec.flags & KDA_FS_FLAG_HAS_CONV_STATE) ? io[IDX_CONV_STATE] : nullptr,
+            convIn,
             (rec.flags & KDA_FS_FLAG_STORE_FINAL_CV) ? io[IDX_FINAL_CONV] : nullptr,
             arena.qNorm, arena.kNorm, arena.vConv, arena.gHm, arena.betaHm,
             arena.qRstd, arena.kRstd,
             rec.headOffset, rec.headCount, rec.totalHeads,
             rec.seqLen, rec.seqNum, rec.isVarLen != 0U,
-            (rec.flags & KDA_FS_FLAG_HAS_CONV_STATE) != 0U,
+            useConvState,
             (rec.flags & KDA_FS_FLAG_STORE_FINAL_CV) != 0U,
             rec.epsilon, logicalCore, logicalCount);
 #endif
@@ -239,12 +275,12 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         args.tiling.lowerBound = rec.lowerBound;
         args.tiling.scale = rec.scale;
         args.tiling.isVarLen = (rec.isVarLen != 0U);
-        args.tiling.inputSequenceMajor = false;  // head-major BNSD/NTD
+        args.tiling.inputSequenceMajor = false;
         args.tiling.hasDtBias = (rec.hasDtBias != 0U);
-        args.tiling.normMode = 0U;               // NORM_IDENTITY (external L2Norm)
+        args.tiling.normMode = 0U;
         args.tiling.betaMode = (rec.flags & KDA_FS_FLAG_BETA_SIGMOID) ? 1U : 0U;
-        args.tiling.gateMode = 2U;               // GATE_SAFE_SIGMOID
-        args.tiling.outputMode = rec.outputMode; // 1=Recompute, 2=Save, 3=Forward
+        args.tiling.gateMode = 2U;
+        args.tiling.outputMode = rec.outputMode;
         args.tiling.pipelineVariant = 0U;
         args.tiling.useExp2 = (rec.useExp2 != 0U);
         args.logicalCoreId = logicalCore;
@@ -258,19 +294,23 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         const auto p2ws = ComputeP2Workspace(logicalCount);
         const bool useInit = (rec.flags & KDA_FS_FLAG_USE_INIT_STATE) != 0U;
         const bool storeFinal = (rec.flags & KDA_FS_FLAG_STORE_FINAL_ST) != 0U;
+        // opKind == 1 -> Pass 1 CP summary P2 writes finalState into arena.cpFinalState;
+        // opKind == 19 -> Pass 2 CP replay P2 reads initialState from arena.cpInitState.
+        GM_ADDR initPtr = useInit ? ((cpSize_ > 1U && rec.opKind == 19U) ? arena.cpInitState : io[IDX_INIT_STATE]) : nullptr;
+        GM_ADDR finalPtr = storeFinal ? ((cpSize_ > 1U && rec.opKind == 1U) ? arena.cpFinalState : io[IDX_FINAL_STATE]) : nullptr;
 
         GDN::FwdHKernelArgs args{};
-        args.k = arena.kg + headTokenOff128Bf16;   // P2 takes kg (NOT raw k!)
+        args.k = arena.kg + headTokenOff128Bf16;
         args.w = arena.w + headTokenOff128Bf16;
         args.u = arena.u + headTokenOff128Bf16;
         args.g = nullptr;
         args.gk = arena.gk + headTokenOff128Fp32;
-        args.initialState = useInit ? io[IDX_INIT_STATE] : nullptr;
+        args.initialState = initPtr;
         args.cuSeqlens = rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr;
         args.chunkIndices = rec.isVarLen ? io[IDX_CHUNK_IDX] : nullptr;
-        args.h = arena.h;  // unshifted base; sliced via stateHeadOffset/stateHeadStride
+        args.h = arena.h;
         args.vNew = arena.vNew + headTokenOff128Bf16;
-        args.finalState = storeFinal ? io[IDX_FINAL_STATE] : nullptr;
+        args.finalState = finalPtr;
         args.workspace = arena.coreScratch + rec.workspaceByteOffset;
 
         args.tiling.batch = rec.isVarLen ? rec.seqNum : rec.batch;
@@ -305,12 +345,65 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         break;
       }
 
+      case TaskType::TASK_KDA_FS_CP_TRANSITION: {
+        RunFsCpTransitionMix(
+            arena.kg, arena.w, arena.gk,
+            arena.cpFinalState, arena.cpTransMSave,
+            io[IDX_COMM_SEND], arena.coreScratch,
+            rec.totalHeads, rec.seqLen, rec.seqNum, rec.totalChunks,
+            (rec.flags & KDA_FS_FLAG_CP_ZERO_TRANS) != 0U,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF) != 0U,
+            logicalCore, logicalCount);
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_PUT: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanPutAiv(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_SYNC: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanSyncAiv(
+            io[IDX_COMM_RECV],
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_CUBE: {
+        RunFsCpScanCubeAic(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_UPDATE: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanUpdateAiv(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
+            arena.cpInitState,
+            rec.totalHeads, rec.seqNum,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
+            cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+#endif
+        break;
+      }
+
       case TaskType::TASK_KDA_FS_FWD_FINALIZE: {
         KdaFinalize::FinalizeArgs args{};
         args.qgScaled = arena.qgScaled + headTokenOff128Bf16;
         args.aqk = arena.aqk + headTokenOff64Bf16;
         args.vNew = arena.vNew + headTokenOff128Bf16;
-        args.h = arena.h;  // unshifted base; sliced via stateHeadOffset/stateHeadStride
+        args.h = arena.h;
         args.cuSeqlens = rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr;
         args.chunkIndices = rec.isVarLen ? io[IDX_CHUNK_IDX] : nullptr;
         args.attnOut = arena.oAttn + headTokenOff128Bf16;
@@ -323,7 +416,7 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         args.tiling.usedCoreNum = logicalCount;
         args.tiling.headsPerPartition = 1U;
         args.tiling.isVarLen = (rec.isVarLen != 0U);
-        args.tiling.outputSequenceMajor = false;  // head-major BNSD/NTD
+        args.tiling.outputSequenceMajor = false;
         args.tiling.stateVFirst = false;
         args.logicalCoreId = logicalCore;
         args.stateHeadOffset = rec.headOffset;
@@ -362,6 +455,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
     GM_ADDR kda_tiling_table, GM_ADDR runtime_config,
     GM_ADDR all_event_counters, GM_ADDR diagnostic_buffer, GM_ADDR bwd_cache,
     GM_ADDR initial_state, GM_ADDR conv_state, GM_ADDR final_state_out, GM_ADDR final_conv_out,
+    GM_ADDR comm_send_buf, GM_ADDR comm_recv_buf,
     GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(tilingData, tiling);
@@ -369,7 +463,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
   if (userWorkspace == nullptr || runtime_config == nullptr || all_event_counters == nullptr) {
     return;
   }
-  GM_ADDR io[26] = {
+  GM_ADDR io[28] = {
       q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v,
       a_log, dt_bias, o_norm_weight,
@@ -377,6 +471,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
       kda_tiling_table, runtime_config,
       all_event_counters, diagnostic_buffer, bwd_cache,
       initial_state, conv_state, final_state_out, final_conv_out,
+      comm_send_buf, comm_recv_buf,
       out, userWorkspace, tiling};
   HyperMegaKdaWorker worker;
   worker.numCubeCores_ = tilingData.numCubeCores;
@@ -384,6 +479,9 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
   worker.seqLen_ = tilingData.seqLen;
   worker.totalChunks_ = tilingData.totalChunks;
   worker.saveMode_ = tilingData.saveMode;
+  worker.seqNum_ = tilingData.seqNum;
+  worker.cpSize_ = tilingData.cpSize;
+  worker.cpRank_ = tilingData.cpRank;
   worker.Init(GetBlockIdx(), reinterpret_cast<__gm__ uint8_t *>(runtime_config), io);
   worker.Process();
 }

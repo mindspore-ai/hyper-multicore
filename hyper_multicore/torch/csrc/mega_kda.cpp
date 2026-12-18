@@ -20,9 +20,11 @@ at::Tensor &MegaKdaNpu(
     at::Tensor &bwd_cache,
     const at::Tensor &initial_state, const at::Tensor &conv_state,
     at::Tensor &final_state_out, at::Tensor &final_conv_out,
+    at::Tensor &comm_send_buf, at::Tensor &comm_recv_buf,
     at::Tensor &out,
     int64_t num_cube_cores, int64_t num_heads, int64_t seq_len,
-    int64_t total_chunks, int64_t save_mode) {
+    int64_t total_chunks, int64_t save_mode,
+    int64_t seq_num, int64_t cp_size, int64_t cp_rank) {
   const c10::DeviceGuard device_guard(q_in.device());
   HYPER_EXEC_NPU_CMD_EXT(
       aclnnHyperMegaKda,
@@ -33,7 +35,9 @@ at::Tensor &MegaKdaNpu(
       kda_tiling_table, runtime_config,
       all_event_counters, diagnostic_buffer, bwd_cache,
       initial_state, conv_state, final_state_out, final_conv_out,
+      comm_send_buf, comm_recv_buf,
       num_cube_cores, num_heads, seq_len, total_chunks, save_mode,
+      seq_num, cp_size, cp_rank,
       out);
   return out;
 }
@@ -51,8 +55,10 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
       "  Tensor(e!) all_event_counters, Tensor(d!) diagnostic_buffer, Tensor(c!) bwd_cache,"
       "  Tensor initial_state, Tensor conv_state,"
       "  Tensor(f!) final_state_out, Tensor(v!) final_conv_out,"
+      "  Tensor(s!) comm_send_buf, Tensor(r!) comm_recv_buf,"
       "  Tensor(o!) out,"
-      "  int num_cube_cores, int num_heads, int seq_len, int total_chunks, int save_mode"
+      "  int num_cube_cores, int num_heads, int seq_len, int total_chunks, int save_mode,"
+      "  int seq_num, int cp_size, int cp_rank"
       ") -> Tensor(o!)");
 }
 

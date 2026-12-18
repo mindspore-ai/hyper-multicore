@@ -9,6 +9,9 @@ FS_SAVE_MODE_SAVE = 2
 
 FS_ALIGN_BYTES = 512
 P1_CORE_WORKSPACE_BYTES = 0x98000  # 608 KiB per logical core
+FS_CP_MAX_SCAN_ROUNDS = 5
+FS_CP_SIG_STRIDE_INTS = 16
+FS_CP_SIG_COUNT = 64
 
 
 def align_up(num_bytes: int, align: int = FS_ALIGN_BYTES) -> int:
@@ -30,7 +33,19 @@ def resolve_save_mode(save_mode: str | int | None, need_grad: bool) -> int:
     raise ValueError(f"Unsupported save_mode={save_mode!r}; expected save or recompute")
 
 
-def compute_bwd_cache_bytes(seq_len: int, num_heads: int, total_chunks: int, save_mode: int) -> int:
+def compute_cp_comm_bytes(num_heads: int) -> tuple[int, int]:
+    """Return (send_bytes, recv_bytes) matching ComputeFsCpCommLayout in C++."""
+    mat_bytes = align_up(num_heads * 128 * 128 * 4)
+    halo_bytes = align_up(3 * num_heads * 3 * 128 * 4)
+    sig_bytes = align_up(FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4)
+    send_total = 2 * mat_bytes + halo_bytes
+    recv_total = FS_CP_MAX_SCAN_ROUNDS * (2 * mat_bytes) + mat_bytes + halo_bytes + sig_bytes
+    return send_total, recv_total
+
+
+def compute_bwd_cache_bytes(
+    seq_len: int, num_heads: int, total_chunks: int, save_mode: int, cp_size: int = 1
+) -> int:
     """Return required bwd_cache bytes matching ComputeFsBwdCacheLayout in C++."""
     if save_mode == FS_SAVE_MODE_INFER:
         return 0
@@ -47,7 +62,7 @@ def compute_bwd_cache_bytes(seq_len: int, num_heads: int, total_chunks: int, sav
         + b128_bf16     # gHm
         + b1_fp32       # betaEff (FP32)
         + b64_bf16      # aqk
-        + b64_bf16      # akk (needed by P6 and P7)
+        + b64_bf16      # akk
         + b_h           # h
         + b128_bf16     # vNew
         + b128_bf16     # oAttn
@@ -55,4 +70,7 @@ def compute_bwd_cache_bytes(seq_len: int, num_heads: int, total_chunks: int, sav
     )
     if save_mode == FS_SAVE_MODE_SAVE:
         total += b128_fp32 + 3 * b128_bf16  # gk, w, qg, kg
+    if cp_size > 1:
+        total += align_up(num_heads * 128 * 128 * 4)        # cpTransM
+        total += align_up(num_heads * 3 * 3 * 128 * 2)      # cpConvState
     return total

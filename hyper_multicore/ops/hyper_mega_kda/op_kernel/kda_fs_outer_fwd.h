@@ -186,7 +186,7 @@ __aicore__ inline void RunFsShortConvL2NormAndRepackAiv(
         const uint32_t tok = rStart + r;
         const uint32_t segStart = FindSegmentStart(cuGm, seqNum, tok);
         const uint32_t fv = tok - segStart;
-        if (fv < 3U) {
+        if (fv < 3U && !(hasConvState && segStart == 0U)) {
           const uint32_t firstTap = 3U - fv;
           Mul(acc[r * D], inFp[(r + firstTap) * D], wTapFp[firstTap * D], D);
           PipeBarrier<PIPE_V>();

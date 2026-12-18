@@ -1143,6 +1143,7 @@ def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: to
         like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype)
 
 
+
 def mega_kda(
     q_in: torch.Tensor,
     k_in: torch.Tensor,
@@ -1167,25 +1168,31 @@ def mega_kda(
     conv_state: torch.Tensor,
     final_state_out: torch.Tensor,
     final_conv_out: torch.Tensor,
+    comm_send_buf: torch.Tensor,
+    comm_recv_buf: torch.Tensor,
     out: torch.Tensor,
     num_cube_cores: int,
     num_heads: int,
     seq_len: int,
     total_chunks: int,
     save_mode: int,
+    seq_num: int = 1,
+    cp_size: int = 1,
+    cp_rank: int = 0,
 ) -> torch.Tensor:
-    """Launch flashserve-native fused HyperMegaKda forward operator."""
+    """Invoke the fused HyperMegaKda (flashserve P1-P3 + AIV outer + SHMEM v1.8.0 CP) forward operator."""
     _load_native()
     return torch.ops.hyper_multicore.mega_kda(
         q_in, k_in, v_in, g_in, beta_in, g_out,
-        w_conv_q, w_conv_k, w_conv_v,
-        a_log, dt_bias, o_norm_weight,
+        w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
         cu_seqlens, chunk_indices,
         kda_tiling_table, runtime_config,
         all_event_counters, diagnostic_buffer, bwd_cache,
         initial_state, conv_state, final_state_out, final_conv_out,
+        comm_send_buf, comm_recv_buf,
         out,
-        num_cube_cores, num_heads, seq_len, total_chunks, save_mode,
+        int(num_cube_cores), int(num_heads), int(seq_len), int(total_chunks), int(save_mode),
+        int(seq_num), int(cp_size), int(cp_rank),
     )
 
 
@@ -1212,6 +1219,8 @@ def mega_kda_grad(
     bwd_cache: torch.Tensor,
     dht: torch.Tensor,
     dh0_out: torch.Tensor,
+    comm_send_buf: torch.Tensor,
+    comm_recv_buf: torch.Tensor,
     d_q_in: torch.Tensor,
     d_k_in: torch.Tensor,
     d_v_in: torch.Tensor,
@@ -1229,8 +1238,11 @@ def mega_kda_grad(
     seq_len: int,
     total_chunks: int,
     save_mode: int,
+    seq_num: int = 1,
+    cp_size: int = 1,
+    cp_rank: int = 0,
 ) -> torch.Tensor:
-    """Invoke the fused HyperMegaKdaGrad (flashserve P4-P7 + AIV outer) backward operator."""
+    """Invoke the fused HyperMegaKdaGrad (flashserve P4-P7 + AIV outer + SHMEM v1.8.0 CP) backward operator."""
     _load_native()
     return torch.ops.hyper_multicore.mega_kda_grad(
         d_out,
@@ -1239,8 +1251,9 @@ def mega_kda_grad(
         cu_seqlens, chunk_indices,
         kda_tiling_table, runtime_config,
         all_event_counters, diagnostic_buffer, bwd_cache,
-        dht, dh0_out,
+        dht, dh0_out, comm_send_buf, comm_recv_buf,
         d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out,
         d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight,
         int(num_cube_cores), int(num_heads), int(seq_len), int(total_chunks), int(save_mode),
+        int(seq_num), int(cp_size), int(cp_rank),
     )

@@ -18,7 +18,9 @@ TILING_DATA_FIELD_DEF(uint32_t, numHeads);
 TILING_DATA_FIELD_DEF(uint32_t, seqLen);
 TILING_DATA_FIELD_DEF(uint32_t, totalChunks);
 TILING_DATA_FIELD_DEF(uint32_t, saveMode);
-TILING_DATA_FIELD_DEF(uint32_t, reserved);
+TILING_DATA_FIELD_DEF(uint32_t, seqNum);
+TILING_DATA_FIELD_DEF(uint32_t, cpSize);
+TILING_DATA_FIELD_DEF(uint32_t, cpRank);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HyperMegaKdaGrad, HyperMegaKdaGradTilingData)

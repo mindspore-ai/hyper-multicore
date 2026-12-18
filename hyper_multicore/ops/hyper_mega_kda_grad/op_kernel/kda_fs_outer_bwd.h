@@ -287,7 +287,9 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
     GM_ADDR dwConvQOutAddr, GM_ADDR dwConvKOutAddr, GM_ADDR dwConvVOutAddr,
     uint32_t headOffset, uint32_t headCount, uint32_t totalHeads,
     uint32_t S, uint32_t seqNum, bool isVarLen,
-    uint32_t logicalWorker, uint32_t logicalWorkers) {
+    uint32_t logicalWorker, uint32_t logicalWorkers,
+    GM_ADDR convStateInAddr = nullptr, bool hasConvState = false,
+    GM_ADDR dzHaloOutAddr = nullptr) {
   using namespace AscendC;
   if (logicalWorkers == 0U || logicalWorker >= logicalWorkers || headCount == 0U || S == 0U) {
     return;
@@ -433,7 +435,18 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
       PipeBarrier<PIPE_ALL>();
 
       if (zeroHist > 0U) {
-        Duplicate(xWinFp, 0.0f, zeroHist * D);
+        if (hasConvState && convStateInAddr != nullptr && rAbs == 0U) {
+          GlobalTensor<bfloat16_t> cGm;
+          cGm.SetGlobalBuffer(
+              reinterpret_cast<__gm__ bfloat16_t *>(convStateInAddr) +
+              ((static_cast<uint64_t>(h) * 3ULL + which) * 3ULL) * D,
+              3U * D);
+          DataCopy(xWinBf, cGm, 3U * D);
+          PipeBarrier<PIPE_ALL>();
+          Cast(xWinFp, xWinBf, RoundMode::CAST_NONE, 3U * D);
+        } else {
+          Duplicate(xWinFp, 0.0f, zeroHist * D);
+        }
       }
       Cast(xWinFp[zeroHist * D], xWinBf[zeroHist * D], RoundMode::CAST_NONE, loadRows * D);
       Cast(tmp1, dyBf, RoundMode::CAST_NONE, elems);  // tmp1 = dy
@@ -503,7 +516,7 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
           const uint32_t segStart = static_cast<uint32_t>(cuGm[sIdx]);
           for (uint32_t tap = 0U; tap < 4U; ++tap) {
             const uint32_t lag = 3U - tap;
-            if (tok >= segStart + lag) {
+            if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
               Mul(tmp2, xWinFp[(r + tap) * D], wTapFp[tap * D], D);
               PipeBarrier<PIPE_V>();
               Add(zSiluFp[r * D], zSiluFp[r * D], tmp2, D);
@@ -589,7 +602,7 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
           const uint32_t segEnd = static_cast<uint32_t>(cuGm[sIdx + 1U]);
           for (uint32_t tap = 0U; tap < 4U; ++tap) {
             const uint32_t lag = 3U - tap;
-            if (tok >= segStart + lag) {
+            if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
               Mul(tmp2, dzWinFp[r * D], xWinFp[(r + tap) * D], D);
               PipeBarrier<PIPE_V>();
               Add(dwTapFp[tap * D], dwTapFp[tap * D], tmp2, D);
@@ -603,6 +616,27 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
             }
           }
         }
+      }
+
+      if (dzHaloOutAddr != nullptr && rAbs == 0U) {
+        const uint32_t seg0End = (isVarLen && cuGm != nullptr) ? static_cast<uint32_t>(cuGm[1]) : S;
+        const uint32_t keepRows = (seg0End < 3U) ? seg0End : ((curR < 3U) ? curR : 3U);
+        __gm__ float *dzOutBase = reinterpret_cast<__gm__ float *>(dzHaloOutAddr) +
+                                  (static_cast<uint64_t>(which) * totalHeads + h) * 3ULL * D;
+        if (keepRows > 0U) {
+          GlobalTensor<float> dzOutGm;
+          dzOutGm.SetGlobalBuffer(dzOutBase, keepRows * D);
+          PipeBarrier<PIPE_ALL>();
+          DataCopy(dzOutGm, dzWinFp, keepRows * D);
+        }
+        if (keepRows < 3U) {
+          Duplicate(tmp2, 0.0f, (3U - keepRows) * D);
+          PipeBarrier<PIPE_ALL>();
+          GlobalTensor<float> dzZ;
+          dzZ.SetGlobalBuffer(dzOutBase + static_cast<uint64_t>(keepRows) * D, (3U - keepRows) * D);
+          DataCopy(dzZ, tmp2, (3U - keepRows) * D);
+        }
+        PipeBarrier<PIPE_ALL>();
       }
 
       Cast(outBf, zSiluFp, RoundMode::CAST_RINT, elems);

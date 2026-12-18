@@ -30,27 +30,32 @@ class HyperMegaKdaGrad : public OpDef {
     AddReq("all_event_counters", {ge::DT_INT32}); // 17
     AddReq("diagnostic_buffer", {ge::DT_INT32});  // 18
     AddReq("bwd_cache", {ge::DT_UINT8});          // 19
-    AddReq("dht", {ge::DT_FLOAT});                // 20
+    AddReq("dht", {ge::DT_BF16});                 // 20 (matches P5 DT=bfloat16_t)
     AddReq("dh0_out", {ge::DT_BF16});             // 21
+    AddReq("comm_send_buf", {ge::DT_UINT8});      // 22
+    AddReq("comm_recv_buf", {ge::DT_UINT8});      // 23
 
-    AddOut("d_q_in", {ge::DT_BF16});              // 22 (out 0)
-    AddOut("d_k_in", {ge::DT_BF16});              // 23 (out 1)
-    AddOut("d_v_in", {ge::DT_BF16});              // 24 (out 2)
-    AddOut("d_g_in", {ge::DT_BF16});              // 25 (out 3)
-    AddOut("d_beta_in", {ge::DT_BF16});           // 26 (out 4)
-    AddOut("d_g_out", {ge::DT_BF16});             // 27 (out 5)
-    AddOut("d_w_conv_q", {ge::DT_FLOAT});         // 28 (out 6)
-    AddOut("d_w_conv_k", {ge::DT_FLOAT});         // 29 (out 7)
-    AddOut("d_w_conv_v", {ge::DT_FLOAT});         // 30 (out 8)
-    AddOut("d_a_log", {ge::DT_FLOAT});            // 31 (out 9)
-    AddOut("d_dt_bias", {ge::DT_FLOAT});          // 32 (out 10)
-    AddOut("d_o_norm_weight", {ge::DT_FLOAT});    // 33 (out 11)
+    AddOut("d_q_in", {ge::DT_BF16});              // 24 (out 0)
+    AddOut("d_k_in", {ge::DT_BF16});              // 25 (out 1)
+    AddOut("d_v_in", {ge::DT_BF16});              // 26 (out 2)
+    AddOut("d_g_in", {ge::DT_BF16});              // 27 (out 3)
+    AddOut("d_beta_in", {ge::DT_BF16});           // 28 (out 4)
+    AddOut("d_g_out", {ge::DT_BF16});             // 29 (out 5)
+    AddOut("d_w_conv_q", {ge::DT_FLOAT});         // 30 (out 6)
+    AddOut("d_w_conv_k", {ge::DT_FLOAT});         // 31 (out 7)
+    AddOut("d_w_conv_v", {ge::DT_FLOAT});         // 32 (out 8)
+    AddOut("d_a_log", {ge::DT_FLOAT});            // 33 (out 9)
+    AddOut("d_dt_bias", {ge::DT_FLOAT});          // 34 (out 10)
+    AddOut("d_o_norm_weight", {ge::DT_FLOAT});    // 35 (out 11)
 
     this->Attr("num_cube_cores").AttrType(REQUIRED).Int();
     this->Attr("num_heads").AttrType(REQUIRED).Int();
     this->Attr("seq_len").AttrType(REQUIRED).Int();
     this->Attr("total_chunks").AttrType(REQUIRED).Int();
     this->Attr("save_mode").AttrType(REQUIRED).Int();
+    this->Attr("seq_num").AttrType(REQUIRED).Int();
+    this->Attr("cp_size").AttrType(REQUIRED).Int();
+    this->Attr("cp_rank").AttrType(REQUIRED).Int();
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)

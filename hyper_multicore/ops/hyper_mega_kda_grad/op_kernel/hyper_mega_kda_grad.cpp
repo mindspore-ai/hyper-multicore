@@ -22,6 +22,7 @@
 #include "arch22/flashserve_kda/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_vector.h"
 
 #include "common/mega_kda/fs_bwd_cache_layout.h"
+#include "common/mega_kda/fs_cp_shmem.h"
 #include "common/mega_kda/kda_fs_tiling.h"
 #include "kda_fs_outer_bwd.h"
 #include "runtime/worker_kernel.h"
@@ -53,20 +54,22 @@ constexpr uint32_t IDX_DIAG          = 18U;
 constexpr uint32_t IDX_BWD_CACHE     = 19U;
 constexpr uint32_t IDX_DHT           = 20U;
 constexpr uint32_t IDX_DH0_OUT       = 21U;
-constexpr uint32_t IDX_D_Q_IN        = 22U;
-constexpr uint32_t IDX_D_K_IN        = 23U;
-constexpr uint32_t IDX_D_V_IN        = 24U;
-constexpr uint32_t IDX_D_G_IN        = 25U;
-constexpr uint32_t IDX_D_BETA_IN     = 26U;
-constexpr uint32_t IDX_D_G_OUT       = 27U;
-constexpr uint32_t IDX_D_W_CONV_Q    = 28U;
-constexpr uint32_t IDX_D_W_CONV_K    = 29U;
-constexpr uint32_t IDX_D_W_CONV_V    = 30U;
-constexpr uint32_t IDX_D_A_LOG       = 31U;
-constexpr uint32_t IDX_D_DT_BIAS     = 32U;
-constexpr uint32_t IDX_D_O_NORM_W    = 33U;
-constexpr uint32_t IDX_WORKSPACE     = 34U;
-constexpr uint32_t IDX_TILING        = 35U;
+constexpr uint32_t IDX_COMM_SEND     = 22U;
+constexpr uint32_t IDX_COMM_RECV     = 23U;
+constexpr uint32_t IDX_D_Q_IN        = 24U;
+constexpr uint32_t IDX_D_K_IN        = 25U;
+constexpr uint32_t IDX_D_V_IN        = 26U;
+constexpr uint32_t IDX_D_G_IN        = 27U;
+constexpr uint32_t IDX_D_BETA_IN     = 28U;
+constexpr uint32_t IDX_D_G_OUT       = 29U;
+constexpr uint32_t IDX_D_W_CONV_Q    = 30U;
+constexpr uint32_t IDX_D_W_CONV_K    = 31U;
+constexpr uint32_t IDX_D_W_CONV_V    = 32U;
+constexpr uint32_t IDX_D_A_LOG       = 33U;
+constexpr uint32_t IDX_D_DT_BIAS     = 34U;
+constexpr uint32_t IDX_D_O_NORM_W    = 35U;
+constexpr uint32_t IDX_WORKSPACE     = 36U;
+constexpr uint32_t IDX_TILING        = 37U;
 
 __aicore__ inline void LoadSubtaskRecord(GM_ADDR tableBase, uint32_t byteOffset, KdaFsSubtaskRecord &rec) {
   const __gm__ uint32_t *src = reinterpret_cast<const __gm__ uint32_t *>(tableBase + byteOffset);
@@ -87,7 +90,6 @@ __aicore__ inline uint32_t FloatToU32Bits(float v) {
 }
 
 struct FsBwdArena {
-  // From bwd_cache:
   GM_ADDR qNorm;
   GM_ADDR kNorm;
   GM_ADDR vConv;
@@ -101,12 +103,12 @@ struct FsBwdArena {
   GM_ADDR vNew;
   GM_ADDR oAttn;
   GM_ADDR oRstd;
-  // From bwd_cache (save) OR workspace (recompute via P7):
   GM_ADDR gk;
   GM_ADDR w;
   GM_ADDR qg;
   GM_ADDR kg;
-  // Transient backward workspace:
+  GM_ADDR cpTransMSaved;
+  GM_ADDR cpConvState;
   GM_ADDR dOAttn;
   GM_ADDR dNormWPartial;
   GM_ADDR dAqk;
@@ -117,6 +119,10 @@ struct FsBwdArena {
   GM_ADDR dqHm;
   GM_ADDR dkHm;
   GM_ADDR dvHm;
+  GM_ADDR cpDh0;
+  GM_ADDR cpDht;
+  GM_ADDR cpScanTmp;
+  GM_ADDR cpDzHaloOut;
   GM_ADDR coreScratch;
   uint64_t p6PartialRelOff;
 };
@@ -127,9 +133,10 @@ __aicore__ inline GM_ADDR PickArenaAddr(GM_ADDR bwdCache, GM_ADDR userWs, uint64
 
 __aicore__ inline FsBwdArena ResolveBwdArena(GM_ADDR bwdCache, GM_ADDR userWs,
                                              uint32_t S, uint32_t H, uint32_t totalChunks,
-                                             uint32_t saveMode, uint32_t numCubeCores) {
-  const auto c = ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode);
-  const auto w = ComputeFsBwdWorkspaceLayout(S, H, totalChunks, saveMode, numCubeCores);
+                                             uint32_t saveMode, uint32_t numCubeCores,
+                                             uint32_t seqNum, uint32_t cpSize) {
+  const auto c = ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode, cpSize);
+  const auto w = ComputeFsBwdWorkspaceLayout(S, H, totalChunks, saveMode, numCubeCores, seqNum, cpSize);
   FsBwdArena a{};
   a.qNorm         = bwdCache + c.qNormOff;
   a.kNorm         = bwdCache + c.kNormOff;
@@ -149,6 +156,8 @@ __aicore__ inline FsBwdArena ResolveBwdArena(GM_ADDR bwdCache, GM_ADDR userWs,
   a.w             = PickArenaAddr(bwdCache, userWs, c.wOff, w.wOff);
   a.qg            = PickArenaAddr(bwdCache, userWs, c.qgOff, w.qgOff);
   a.kg            = PickArenaAddr(bwdCache, userWs, c.kgOff, w.kgOff);
+  a.cpTransMSaved = (c.cpTransMOff != FS_INVALID_OFFSET) ? (bwdCache + c.cpTransMOff) : nullptr;
+  a.cpConvState   = (c.cpConvStateOff != FS_INVALID_OFFSET) ? (bwdCache + c.cpConvStateOff) : nullptr;
 
   a.dOAttn        = userWs + w.dOAttnOff;
   a.dNormWPartial = userWs + w.dNormWPartialOff;
@@ -160,6 +169,10 @@ __aicore__ inline FsBwdArena ResolveBwdArena(GM_ADDR bwdCache, GM_ADDR userWs,
   a.dqHm          = userWs + w.dqHmOff;
   a.dkHm          = userWs + w.dkHmOff;
   a.dvHm          = userWs + w.dvHmOff;
+  a.cpDh0         = (w.cpDh0Off != FS_INVALID_OFFSET) ? (userWs + w.cpDh0Off) : nullptr;
+  a.cpDht         = (w.cpDhtOff != FS_INVALID_OFFSET) ? (userWs + w.cpDhtOff) : nullptr;
+  a.cpScanTmp     = (w.cpScanTmpOff != FS_INVALID_OFFSET) ? (userWs + w.cpScanTmpOff) : nullptr;
+  a.cpDzHaloOut   = (w.cpDzHaloOutOff != FS_INVALID_OFFSET) ? (userWs + w.cpDzHaloOutOff) : nullptr;
   a.coreScratch   = userWs + w.coreScratchOff;
   a.p6PartialRelOff = w.p6PartialRelOff;
   return a;
@@ -180,6 +193,9 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
   uint32_t seqLen_ = 0U;
   uint32_t totalChunks_ = 0U;
   uint32_t saveMode_ = 0U;
+  uint32_t seqNum_ = 1U;
+  uint32_t cpSize_ = 1U;
+  uint32_t cpRank_ = 0U;
 
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     GM_ADDR *io = this->input_list;
@@ -190,7 +206,7 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
 
     const FsBwdArena arena = ResolveBwdArena(
         io[IDX_BWD_CACHE], io[IDX_WORKSPACE],
-        seqLen_, numHeads_, totalChunks_, saveMode_, numCubeCores_);
+        seqLen_, numHeads_, totalChunks_, saveMode_, numCubeCores_, seqNum_, cpSize_);
 
     switch (task.task_type) {
       case TaskType::TASK_KDA_NORM_GRAD: {
@@ -206,7 +222,6 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
       }
 
       case TaskType::TASK_KDA_FS_BWD_RECOMPUTE: {
-        // P7: Recompute w, (unused u -> arena.dqHm), qg, kg, gk from saved qNorm/kNorm/vConv/gHm/betaEff/akk.
         KDA::ChunkKdaBwdRecomputeTilingData t{};
         t.B = static_cast<int64_t>(rec.batch);
         t.Hk = static_cast<int64_t>(rec.totalHeads);
@@ -258,7 +273,6 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
       }
 
       case TaskType::TASK_KDA_FS_BWD_PREPARE: {
-        // P4: Inputs (aqk, vNew, dOAttn, h) -> Outputs (dAqk [FP32], dvLocal [BF16], dqRaw [FP32])
         KDA::ChunkKdaBwdPrepareTilingData t{};
         t.B = static_cast<int64_t>(rec.batch);
         t.NV = static_cast<int64_t>(rec.totalHeads);
@@ -275,7 +289,7 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         t.stateVFirst = 0U;
         t.isVariable = rec.isVarLen;
         t.scale = rec.scale;
-        t.inputLayout = rec.isVarLen ? 2U : 0U;  // NTD = 2, BNSD = 0
+        t.inputLayout = rec.isVarLen ? 2U : 0U;
         const uint32_t p4Cores = (static_cast<int64_t>(logicalCount) < t.workTaskNum)
             ? logicalCount : static_cast<uint32_t>(t.workTaskNum);
         if (logicalCore >= p4Cores) {
@@ -313,13 +327,13 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
       case TaskType::TASK_KDA_FS_DH0_ZERO: {
 #ifndef HMC_RUNTIME_CUBE
         const uint64_t elems = static_cast<uint64_t>(rec.seqNum) * rec.totalHeads * 128ULL * 128ULL;
-        RunFsDh0ZeroAiv(io[IDX_DH0_OUT], elems, logicalCore, logicalCount);
+        GM_ADDR dh0Dst = (cpSize_ > 1U) ? arena.cpDh0 : io[IDX_DH0_OUT];
+        RunFsDh0ZeroAiv(dh0Dst, elems, logicalCore, logicalCount);
 #endif
         break;
       }
 
       case TaskType::TASK_KDA_FS_BWD_DHU: {
-        // P5: Backward state scan (qg, kg, w, dOAttn, dvLocal, gk, [dht]) -> (dh, [dh0], dvScan)
         GDN::ChunkGatedDeltaRuleBwdDhuTilingData t{};
         t.B = static_cast<int64_t>(rec.batch);
         t.HK = static_cast<int64_t>(rec.totalHeads);
@@ -333,7 +347,6 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         t.totalChunkNum = static_cast<int64_t>(rec.totalChunks);
         t.chunkTaskNum = static_cast<int64_t>(rec.totalChunks);
         t.seqNum = static_cast<int64_t>(rec.seqNum);
-        // Select headsPerTask matching upstream heuristic (max 4, balanced across logicalCount)
         const int64_t maxHeads = (t.HV < 4) ? t.HV : 4;
         int64_t bestHeads = maxHeads;
         int64_t bestCost = 0x7FFFFFFFFFFFFFFFLL;
@@ -381,15 +394,15 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         t.termQWorkspaceOffset = 8192 + 32768 + 8192;
         t.dv2WorkspaceOffset = 8192 + 32768 + 8192 + 16384;
         t.termWWorkspaceOffset = t.dv2WorkspaceOffset;
-        t.workspaceElemsPerSubBlock = t.termWWorkspaceOffset + 16384;  // 81920
+        t.workspaceElemsPerSubBlock = t.termWWorkspaceOffset + 16384;
         t.vecRow = 32;
         t.stateResident = 0;
         t.scale = rec.scale;
 
         GM_ADDR cu = rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr;
         GM_ADDR ci = rec.isVarLen ? io[IDX_CHUNK_IDX] : nullptr;
-        GM_ADDR dhtPtr = hasDht ? io[IDX_DHT] : nullptr;
-        GM_ADDR dh0Ptr = storeDh0 ? io[IDX_DH0_OUT] : nullptr;
+        GM_ADDR dhtPtr = hasDht ? ((cpSize_ > 1U) ? arena.cpDht : io[IDX_DHT]) : nullptr;
+        GM_ADDR dh0Ptr = storeDh0 ? ((cpSize_ > 1U) ? arena.cpDh0 : io[IDX_DH0_OUT]) : nullptr;
 
         if ASCEND_IS_AIC {
           GDN::ChunkGatedDeltaRuleBwdDhuCube<bfloat16_t, 128> cube;
@@ -409,10 +422,61 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         break;
       }
 
+      case TaskType::TASK_KDA_FS_CP_BWD_INIT: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpBwdInitAiv(
+            arena.cpDh0, arena.cpTransMSaved,
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
+            rec.totalHeads,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
+            (rec.flags & KDA_FS_FLAG_CP_ZERO_TRANS) != 0U,
+            cpSize_, logicalCore, logicalCount);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_PUT: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanPutAiv(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_SYNC: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanSyncAiv(
+            io[IDX_COMM_RECV],
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_CUBE: {
+        RunFsCpScanCubeAic(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
+            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_UPDATE: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpScanUpdateAiv(
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
+            arena.cpDht,
+            rec.totalHeads, rec.seqNum,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF) != 0U,
+            cpSize_, cpRank_, rec.cpRound,
+            logicalCore, logicalCount);
+#endif
+        break;
+      }
+
       case TaskType::TASK_KDA_FS_BWD_FINALIZE: {
-        // P6: Arch22 Finalize Stages 0..11 (skipStage12 = true -> no SyncAll!).
-        // Outputs: dqHm/dkHm/dvHm (head-major [H,S,128] BF16), d_g_in (token-major [S,H*128] BF16),
-        //          d_beta_in (token-major [S,H] BF16), partial [H, totalChunks, 136] FP32.
         KDA::Arch22::FinalizeTilingData t{};
         t.batch = static_cast<int64_t>(rec.batch);
         t.heads = static_cast<int64_t>(rec.totalHeads);
@@ -426,12 +490,12 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         }
         t.usedCoreNum = p6Cores;
         t.isVariable = rec.isVarLen;
-        t.outputTokenMajor = 0U;      // dq, dk, dv head-major for ShortConvL2NormBwd
-        t.hasQkL2Norm = 0U;           // Norm=0 in kernel (external ShortConvL2NormBwd handles Q/K L2Norm)
+        t.outputTokenMajor = 0U;
+        t.hasQkL2Norm = 0U;
         t.qkTokenMajor = 0U;
         t.vTokenMajor = 0U;
-        t.rawTokenMajor = 0U;         // gHm is head-major [H, S, 128] BF16
-        t.gateOutputTokenMajor = 1U;  // d_g_in & d_beta_in written directly in token-major output layout!
+        t.rawTokenMajor = 0U;
+        t.gateOutputTokenMajor = 1U;
         t.betaMode = (rec.flags & KDA_FS_FLAG_BETA_SIGMOID) ? 1U : 0U;
         t.scale = rec.scale;
         t.lowerBound = rec.lowerBound;
@@ -464,7 +528,6 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
       }
 
       case TaskType::TASK_KDA_FS_PARAM_REDUCE: {
-        // Pure-AIV Stage 12 deterministic reduction for dA_log & d_dt_bias + d_o_norm_weight reduction!
 #ifndef HMC_RUNTIME_CUBE
         KDA::Arch22::FinalizeTilingData t{};
         t.batch = static_cast<int64_t>(rec.batch);
@@ -490,7 +553,6 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
           pipe.Destroy();
         }
         if (logicalCore == 0U) {
-          // aivElems stores the number of AIV workers that ran GatedRMSNormBwd (rec.aivElems)
           const uint32_t normWorkers = (rec.aivElems > 0U) ? rec.aivElems : logicalCount;
           RunFsNormWeightReduceAiv(arena.dNormWPartial, io[IDX_D_O_NORM_W], normWorkers);
         }
@@ -500,6 +562,7 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
 
       case TaskType::TASK_KDA_CONV_GRAD: {
 #ifndef HMC_RUNTIME_CUBE
+        const bool hasConvState = (cpSize_ > 1U) && ((rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U);
         RunFsShortConvL2NormBwdAndReduceAiv(
             arena.dqHm, arena.dkHm, arena.dvHm,
             io[IDX_Q_IN], io[IDX_K_IN], io[IDX_V_IN],
@@ -510,7 +573,25 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
             io[IDX_D_W_CONV_Q], io[IDX_D_W_CONV_K], io[IDX_D_W_CONV_V],
             rec.headOffset, rec.headCount, rec.totalHeads,
             rec.seqLen, rec.seqNum, rec.isVarLen != 0U,
-            logicalCore, logicalCount);
+            logicalCore, logicalCount,
+            (cpSize_ > 1U) ? arena.cpConvState : nullptr,
+            hasConvState,
+            (cpSize_ > 1U) ? arena.cpDzHaloOut : nullptr);
+#endif
+        break;
+      }
+
+      case TaskType::TASK_KDA_FS_CP_CONV_HALO_BWD: {
+#ifndef HMC_RUNTIME_CUBE
+        RunFsCpConvHaloBwdAiv(
+            arena.cpDzHaloOut,
+            io[IDX_W_CONV_Q], io[IDX_W_CONV_K], io[IDX_W_CONV_V],
+            rec.isVarLen ? io[IDX_CU_SEQLENS] : nullptr,
+            io[IDX_D_Q_IN], io[IDX_D_K_IN], io[IDX_D_V_IN],
+            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
+            rec.totalHeads, rec.seqLen, rec.seqNum, rec.isVarLen != 0U,
+            (rec.flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF) != 0U,
+            cpSize_, cpRank_, logicalCore);
 #endif
         break;
       }
@@ -532,6 +613,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda_grad(
     GM_ADDR kda_tiling_table, GM_ADDR runtime_config,
     GM_ADDR all_event_counters, GM_ADDR diagnostic_buffer,
     GM_ADDR bwd_cache, GM_ADDR dht, GM_ADDR dh0_out,
+    GM_ADDR comm_send_buf, GM_ADDR comm_recv_buf,
     GM_ADDR d_q_in, GM_ADDR d_k_in, GM_ADDR d_v_in,
     GM_ADDR d_g_in, GM_ADDR d_beta_in, GM_ADDR d_g_out,
     GM_ADDR d_w_conv_q, GM_ADDR d_w_conv_k, GM_ADDR d_w_conv_v,
@@ -546,11 +628,12 @@ extern "C" __global__ __aicore__ void hyper_mega_kda_grad(
   }
 
   GET_TILING_DATA(tilingData, tiling);
-  GM_ADDR inputList[36] = {
+  GM_ADDR inputList[38] = {
       d_out, q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
       cu_seqlens, chunk_indices, kda_tiling_table, runtime_config,
       all_event_counters, diagnostic_buffer, bwd_cache, dht, dh0_out,
+      comm_send_buf, comm_recv_buf,
       d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out,
       d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight,
       userWorkspace, tiling};
@@ -561,6 +644,9 @@ extern "C" __global__ __aicore__ void hyper_mega_kda_grad(
   worker.seqLen_ = tilingData.seqLen;
   worker.totalChunks_ = tilingData.totalChunks;
   worker.saveMode_ = tilingData.saveMode;
+  worker.seqNum_ = tilingData.seqNum;
+  worker.cpSize_ = tilingData.cpSize;
+  worker.cpRank_ = tilingData.cpRank;
   worker.Init(GetBlockIdx(), reinterpret_cast<__gm__ uint8_t *>(runtime_config), inputList);
   worker.Process();
 }

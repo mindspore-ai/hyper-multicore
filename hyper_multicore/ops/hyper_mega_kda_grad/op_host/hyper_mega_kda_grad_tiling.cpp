@@ -20,13 +20,18 @@ static ge::graphStatus TilingFuncHyperMegaKdaGrad(gert::TilingContext *context) 
   const int64_t *seqLenPtr = attrs->GetInt(2);
   const int64_t *totalChunksPtr = attrs->GetInt(3);
   const int64_t *saveModePtr = attrs->GetInt(4);
+  const int64_t *seqNumPtr = attrs->GetInt(5);
+  const int64_t *cpSizePtr = attrs->GetInt(6);
+  const int64_t *cpRankPtr = attrs->GetInt(7);
   if (numCoresPtr == nullptr || numHeadsPtr == nullptr || seqLenPtr == nullptr ||
-      totalChunksPtr == nullptr || saveModePtr == nullptr) {
+      totalChunksPtr == nullptr || saveModePtr == nullptr ||
+      seqNumPtr == nullptr || cpSizePtr == nullptr || cpRankPtr == nullptr) {
     return ge::GRAPH_FAILED;
   }
   if (*numCoresPtr <= 0 || *numHeadsPtr <= 0 || *seqLenPtr <= 0 || *totalChunksPtr <= 0 ||
       (*saveModePtr != MulticoreKdaFs::FS_SAVE_MODE_RECOMPUTE &&
-       *saveModePtr != MulticoreKdaFs::FS_SAVE_MODE_SAVE)) {
+       *saveModePtr != MulticoreKdaFs::FS_SAVE_MODE_SAVE) ||
+      *seqNumPtr <= 0 || *cpSizePtr <= 0 || *cpRankPtr < 0 || *cpRankPtr >= *cpSizePtr) {
     return ge::GRAPH_FAILED;
   }
 
@@ -37,7 +42,6 @@ static ge::graphStatus TilingFuncHyperMegaKdaGrad(gert::TilingContext *context) 
     return ge::GRAPH_FAILED;
   }
 
-  // Input 16 = runtime_config (uint8), Input 17 = all_event_counters (int32), Input 19 = bwd_cache (uint8)
   const auto *cfgShape = context->GetInputShape(16);
   const auto *evShape = context->GetInputShape(17);
   const auto *cacheShape = context->GetInputShape(19);
@@ -50,12 +54,15 @@ static ge::graphStatus TilingFuncHyperMegaKdaGrad(gert::TilingContext *context) 
   const uint32_t S = static_cast<uint32_t>(*seqLenPtr);
   const uint32_t totalChunks = static_cast<uint32_t>(*totalChunksPtr);
   const uint32_t saveMode = static_cast<uint32_t>(*saveModePtr);
+  const uint32_t seqNum = static_cast<uint32_t>(*seqNumPtr);
+  const uint32_t cpSize = static_cast<uint32_t>(*cpSizePtr);
+  const uint32_t cpRank = static_cast<uint32_t>(*cpRankPtr);
 
-  const auto cacheLayout = MulticoreKdaFs::ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode);
+  const auto cacheLayout = MulticoreKdaFs::ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode, cpSize);
   if (cacheBytes < cacheLayout.totalBytes) {
     return ge::GRAPH_FAILED;
   }
-  const auto wsLayout = MulticoreKdaFs::ComputeFsBwdWorkspaceLayout(S, H, totalChunks, saveMode, numCores);
+  const auto wsLayout = MulticoreKdaFs::ComputeFsBwdWorkspaceLayout(S, H, totalChunks, saveMode, numCores, seqNum, cpSize);
 
   HyperMegaKdaGradTilingData tiling;
   tiling.set_scheduleBytes(cfgBytes);
@@ -65,7 +72,9 @@ static ge::graphStatus TilingFuncHyperMegaKdaGrad(gert::TilingContext *context) 
   tiling.set_seqLen(S);
   tiling.set_totalChunks(totalChunks);
   tiling.set_saveMode(saveMode);
-  tiling.set_reserved(0U);
+  tiling.set_seqNum(seqNum);
+  tiling.set_cpSize(cpSize);
+  tiling.set_cpRank(cpRank);
 
   context->SetBlockDim(numCores);
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

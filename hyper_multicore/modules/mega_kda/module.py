@@ -1,19 +1,24 @@
 # Copyright 2026 Huawei Technologies Co., Ltd
 # Licensed under the Apache License, Version 2.0.
-"""Flashserve-native HyperMegaKda PyTorch nn.Module (Phase 2 Fwd + Phase 3 Bwd)."""
+"""Flashserve-native HyperMegaKda PyTorch nn.Module (CP=1 & CP=16 PrefixSum SHMEM v1.8.0)."""
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from hyper_multicore.torch.ops import (
     mega_kda as mega_kda_op,
     mega_kda_grad as mega_kda_grad_op,
 )
+from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens
 from .plan import (
     KDA_FS_FLAG_BETA_SIGMOID,
+    KDA_FS_FLAG_CP_HAS_IN_PREFIX,
+    KDA_FS_FLAG_CP_HAS_OUT_SUFF,
+    KDA_FS_FLAG_CP_ZERO_TRANS,
     KDA_FS_FLAG_HAS_CONV_STATE,
     KDA_FS_FLAG_STORE_FINAL_CV,
     KDA_FS_FLAG_STORE_FINAL_ST,
@@ -84,9 +89,9 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             conv_state=None,
             return_final_state=False,
         )
-        cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, num_cores = meta
+        cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, num_cores, cp_flags = meta
         ctx.module = module
-        ctx.meta = (seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int)
+        ctx.meta = (seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int, cp_flags)
         ctx.w_dtypes = (w_conv_q.dtype, w_conv_k.dtype, w_conv_v.dtype, o_norm_weight.dtype)
         ctx.save_for_backward(
             q2d, k2d, v2d, g2d, beta2d, g_out2d,
@@ -102,10 +107,17 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             cu_t, ci_t, bwd_cache,
         ) = ctx.saved_tensors
-        seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int = ctx.meta
+        seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int, cp_flags = ctx.meta
         module: MegaKda = ctx.module
         device = q2d.device
         dummies = module._get_dummies(device)
+        cp_size = module.cp_size
+        cp_rank = module.cp_rank
+
+        if cp_size > 1:
+            comm_send, comm_recv = FsCpShmemPool.get_buffers(module.num_heads, module.cp_group, device)
+        else:
+            comm_send, comm_recv = dummies["comm"], dummies["comm"]
 
         bwd_sched = build_bwd_schedule(
             num_cube_cores=num_cores,
@@ -115,12 +127,14 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             total_chunks=total_chunks,
             is_varlen=is_varlen,
             save_mode=save_mode_int,
-            flags=KDA_FS_FLAG_BETA_SIGMOID,
+            flags=KDA_FS_FLAG_BETA_SIGMOID | cp_flags,
             lower_bound=module.lower_bound,
             scale=module.scale,
             qk_eps=module.qk_norm_eps,
             norm_eps=module.rms_norm_eps,
             device=device,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
         )
 
         events = torch.zeros((bwd_sched.event_capacity,), dtype=torch.int32, device=device)
@@ -155,10 +169,23 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             bwd_sched.tiling_table, bwd_sched.runtime_config,
             events, dummies["diag"], bwd_cache,
             dummies["dht"], dummies["dh0"],
+            comm_send, comm_recv,
             d_q, d_k, d_v, d_g, d_beta, d_g_out,
             d_wcq, d_wck, d_wcv, d_a_log, d_dt_bias, d_o_norm_w,
             bwd_sched.num_cube_cores, module.num_heads, seq_len, total_chunks, save_mode_int,
+            seq_num, cp_size, cp_rank,
         )
+
+        if cp_size > 1 and dist.is_initialized():
+            # Reduce parameter grads across CP ranks in a single packed all_reduce (tiny ~98 KB)
+            param_grads = (d_wcq, d_wck, d_wcv, d_a_log, d_dt_bias, d_o_norm_w)
+            flat = torch.cat([g.reshape(-1) for g in param_grads], dim=0)
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=module.cp_group)
+            off = 0
+            for g in param_grads:
+                n = g.numel()
+                g.copy_(flat[off:off + n].view_as(g))
+                off += n
 
         wq_dt, wk_dt, wv_dt, on_dt = ctx.w_dtypes
         return (
@@ -170,7 +197,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
 
 
 class MegaKda(nn.Module):
-    """Fused KDA layer backed by flashserve AscendC kernels (P1-P7) and AIMIX runtime."""
+    """Fused KDA layer backed by flashserve AscendC kernels (P1-P7) and built-in SHMEM v1.8.0 CP=16."""
 
     def __init__(
         self,
@@ -180,34 +207,51 @@ class MegaKda(nn.Module):
         conv_size: int = 4,
         *,
         lower_bound: float = -5.0,
+        gate_lower_bound: float | None = None,
         scale: float | None = None,
         qk_norm_eps: float = 1e-6,
         rms_norm_eps: float = 1e-5,
         save_mode: str = "save",
         head_groups: int = 2,
         num_cube_cores: int | None = None,
+        cp_size: int = 1,
+        cp_rank: int = 0,
+        cp_group: Any = None,
+        cp_mode: str = "auto",
+        share_pool: bool = True,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
+        del cp_mode, share_pool
         if head_dim != 128:
             raise ValueError(f"Flashserve MegaKda requires head_dim=128, got {head_dim}")
         if chunk_size != 64:
             raise ValueError(f"Flashserve MegaKda requires chunk_size=64, got {chunk_size}")
         if conv_size != 4:
             raise ValueError(f"Flashserve MegaKda requires conv_size=4, got {conv_size}")
+        if cp_size < 1 or (cp_size & (cp_size - 1)) != 0:
+            raise ValueError(f"cp_size must be a power of 2, got {cp_size}")
+        if cp_rank < 0 or cp_rank >= cp_size:
+            raise ValueError(f"cp_rank={cp_rank} out of range for cp_size={cp_size}")
 
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.chunk_size = int(chunk_size)
         self.conv_size = int(conv_size)
-        self.lower_bound = float(lower_bound)
+        self.lower_bound = float(gate_lower_bound if gate_lower_bound is not None else lower_bound)
         self.scale = float(scale if scale is not None else (head_dim ** -0.5))
         self.qk_norm_eps = float(qk_norm_eps)
         self.rms_norm_eps = float(rms_norm_eps)
         self.save_mode = str(save_mode)
         self.head_groups = int(head_groups)
         self._num_cube_cores_override = num_cube_cores
+        if cp_group is not None and int(cp_size) == 1 and dist.is_initialized():
+            cp_size = dist.get_world_size(cp_group)
+            cp_rank = dist.get_rank(cp_group)
+        self.cp_size = int(cp_size)
+        self.cp_rank = int(cp_rank)
+        self.cp_group = cp_group
 
         factory = {"device": device, "dtype": dtype}
         hd = self.num_heads * self.head_dim
@@ -239,9 +283,10 @@ class MegaKda(nn.Module):
                 "ci": torch.zeros((2,), dtype=torch.int64, device=device),
                 "diag": torch.zeros((64,), dtype=torch.int32, device=device),
                 "cache": torch.zeros((64,), dtype=torch.uint8, device=device),
+                "comm": torch.zeros((64,), dtype=torch.uint8, device=device),
                 "init": torch.zeros((1,), dtype=torch.float32, device=device),
                 "conv": torch.zeros((1,), dtype=torch.bfloat16, device=device),
-                "dht": torch.zeros((1,), dtype=torch.float32, device=device),
+                "dht": torch.zeros((1,), dtype=torch.bfloat16, device=device),
                 "dh0": torch.zeros((1,), dtype=torch.bfloat16, device=device),
             }
             self._dummy_cache[key] = d
@@ -253,8 +298,9 @@ class MegaKda(nn.Module):
         if cu_seqlens is None:
             return None
         cu_list = [int(x) for x in (cu_seqlens.detach().cpu().tolist() if isinstance(cu_seqlens, torch.Tensor) else cu_seqlens)]
-        if len(cu_list) < 2 or cu_list[0] != 0 or cu_list[-1] != seq_len:
-            raise ValueError(f"Invalid cu_seqlens={cu_list} for seq_len={seq_len}")
+        expected = seq_len * self.cp_size
+        if len(cu_list) < 2 or cu_list[0] != 0 or cu_list[-1] != expected:
+            raise ValueError(f"Invalid cu_seqlens={cu_list} for seq_local={seq_len}, cp_size={self.cp_size}")
         return tuple(cu_list)
 
     def _launch_fwd_single(
@@ -282,14 +328,20 @@ class MegaKda(nn.Module):
         seq_len = int(q2d.shape[0])
         num_cores = self._num_cube_cores_override or _detect_num_cube_cores(device)
         dummies = self._get_dummies(device)
+        cp_size = self.cp_size
+        cp_rank = self.cp_rank
 
-        is_varlen = cu_seqlens_list is not None
+        local_cu, has_in, has_out, zero_trans = slice_global_cu_seqlens(
+            cu_seqlens_list, seq_local=seq_len, cp_size=cp_size, cp_rank=cp_rank
+        )
+
+        is_varlen = local_cu is not None and len(local_cu) > 2
         if is_varlen:
-            assert cu_seqlens_list is not None
-            seq_num = len(cu_seqlens_list) - 1
-            ci_list = build_chunk_indices(cu_seqlens_list, self.chunk_size)
+            assert local_cu is not None
+            seq_num = len(local_cu) - 1
+            ci_list = build_chunk_indices(local_cu, self.chunk_size)
             total_chunks = len(ci_list) // 2
-            cu_t = torch.tensor(cu_seqlens_list, dtype=torch.int64, device=device)
+            cu_t = torch.tensor(local_cu, dtype=torch.int64, device=device)
             ci_t = torch.tensor(ci_list, dtype=torch.int64, device=device)
         else:
             seq_num = 1
@@ -297,7 +349,19 @@ class MegaKda(nn.Module):
             cu_t = dummies["cu"]
             ci_t = dummies["ci"]
 
-        flags = KDA_FS_FLAG_BETA_SIGMOID
+        cp_flags = 0
+        if cp_size > 1:
+            if has_in:
+                cp_flags |= KDA_FS_FLAG_CP_HAS_IN_PREFIX
+            if has_out:
+                cp_flags |= KDA_FS_FLAG_CP_HAS_OUT_SUFF
+            if zero_trans:
+                cp_flags |= KDA_FS_FLAG_CP_ZERO_TRANS
+            comm_send, comm_recv = FsCpShmemPool.get_buffers(self.num_heads, self.cp_group, device)
+        else:
+            comm_send, comm_recv = dummies["comm"], dummies["comm"]
+
+        flags = KDA_FS_FLAG_BETA_SIGMOID | cp_flags
         if initial_state is not None:
             flags |= KDA_FS_FLAG_USE_INIT_STATE
             init_t = _ensure_zero_offset_contiguous(initial_state.to(torch.float32))
@@ -341,11 +405,15 @@ class MegaKda(nn.Module):
             norm_eps=self.rms_norm_eps,
             head_groups=self.head_groups,
             device=device,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
         )
 
         events = torch.zeros((sched.event_capacity,), dtype=torch.int32, device=device)
         if save_mode_int != FS_SAVE_MODE_INFER:
-            cache_bytes = compute_bwd_cache_bytes(seq_len, self.num_heads, total_chunks, save_mode_int)
+            cache_bytes = compute_bwd_cache_bytes(
+                seq_len, self.num_heads, total_chunks, save_mode_int, cp_size=cp_size
+            )
             bwd_cache = torch.empty((cache_bytes,), dtype=torch.uint8, device=device)
         else:
             bwd_cache = dummies["cache"]
@@ -368,10 +436,12 @@ class MegaKda(nn.Module):
             sched.tiling_table, sched.runtime_config,
             events, dummies["diag"], bwd_cache,
             init_t, conv_t, final_state_out, final_conv_out,
+            comm_send, comm_recv,
             out,
             sched.num_cube_cores, self.num_heads, seq_len, total_chunks, save_mode_int,
+            seq_num, cp_size, cp_rank,
         )
-        meta = (cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, sched.num_cube_cores)
+        meta = (cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, sched.num_cube_cores, cp_flags)
         return (
             out,
             final_state_out if return_final_state else None,

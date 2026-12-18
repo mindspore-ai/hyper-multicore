@@ -28,6 +28,11 @@ constexpr uint64_t P6_PARTIAL_FLOATS = 136ULL;
 constexpr uint64_t P7_CORE_WORKSPACE_BYTES = 262144ULL;     // 256 KiB per logical core
 constexpr uint64_t FS_MAX_AIV_WORKERS = 64ULL;
 
+// CP SHMEM constants (supports up to CP=32; 5 scan rounds + 1 final shift + 1 conv halo + signals)
+constexpr uint32_t FS_CP_MAX_SCAN_ROUNDS = 5U;
+constexpr uint64_t FS_CP_SIG_STRIDE_INTS = 16ULL;  // 64B cache-line aligned signals
+constexpr uint64_t FS_CP_SIG_COUNT = 64ULL;        // 64 cache-line-aligned int32 slots (4 KiB)
+
 HMC_FS_HD uint64_t FsAlignUp(uint64_t bytes, uint64_t align = FS_ALIGN_BYTES) {
   return (bytes + align - 1ULL) & ~(align - 1ULL);
 }
@@ -60,38 +65,77 @@ HMC_FS_HD P2WorkspaceLayout ComputeP2Workspace(uint32_t logicalCores) {
 
 constexpr uint64_t FS_INVALID_OFFSET = ~0ULL;
 
+// Symmetric SHMEM comm_send_buf & comm_recv_buf layout for CP > 1.
+struct FsCpCommLayout {
+  // Inside comm_send_buf (uint8):
+  uint64_t sendMOff;        // [H, 128, 128] FP32
+  uint64_t sendBOff;        // [H, 128, 128] FP32
+  uint64_t sendHaloOff;     // max([H,3,3,128] BF16, [3,H,3,128] FP32)
+  uint64_t sendTotalBytes;
+  // Inside comm_recv_buf (uint8):
+  uint64_t recvRoundStride; // 2 * [H, 128, 128] FP32 (aligned)
+  uint64_t recvRoundsOff;   // FS_CP_MAX_SCAN_ROUNDS * recvRoundStride
+  uint64_t recvShiftBOff;   // [H, 128, 128] FP32 (final exclusive shift)
+  uint64_t recvHaloOff;     // max([H,3,3,128] BF16, [3,H,3,128] FP32)
+  uint64_t recvSigOff;      // FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4B (cache-line signals)
+  uint64_t recvTotalBytes;
+  uint64_t stateMatBytes;   // H * 128 * 128 * 4B
+};
+
+HMC_FS_HD FsCpCommLayout ComputeFsCpCommLayout(uint32_t H) {
+  const uint64_t matBytes = FsAlignUp(static_cast<uint64_t>(H) * 128ULL * 128ULL * 4ULL);
+  const uint64_t haloBytes = FsAlignUp(3ULL * static_cast<uint64_t>(H) * 3ULL * 128ULL * 4ULL);
+  const uint64_t sigBytes = FsAlignUp(FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4ULL);
+
+  FsCpCommLayout l{};
+  l.stateMatBytes = matBytes;
+  l.sendMOff = 0ULL;
+  l.sendBOff = matBytes;
+  l.sendHaloOff = 2ULL * matBytes;
+  l.sendTotalBytes = l.sendHaloOff + haloBytes;
+
+  l.recvRoundStride = 2ULL * matBytes;
+  l.recvRoundsOff = 0ULL;
+  l.recvShiftBOff = static_cast<uint64_t>(FS_CP_MAX_SCAN_ROUNDS) * l.recvRoundStride;
+  l.recvHaloOff = l.recvShiftBOff + matBytes;
+  l.recvSigOff = l.recvHaloOff + haloBytes;
+  l.recvTotalBytes = l.recvSigOff + sigBytes;
+  return l;
+}
+
 // Byte offsets inside bwd_cache (FS_INVALID_OFFSET = not stored in bwd_cache).
-// Note: u is NEVER needed by backward (P4/P5/P6 do not read u; P7 writes u only as unused scratch).
-// akk IS needed by P6 and P7, so akk is stored in both RECOMPUTE and SAVE modes.
 struct FsBwdCacheLayout {
-  uint64_t qNormOff;    // [H, S, 128] BF16
-  uint64_t kNormOff;    // [H, S, 128] BF16
-  uint64_t vConvOff;    // [H, S, 128] BF16
-  uint64_t qRstdOff;    // [H, S] FP32
-  uint64_t kRstdOff;    // [H, S] FP32
-  uint64_t gHmOff;      // [H, S, 128] BF16
-  uint64_t betaEffOff;  // [H, S] FP32
-  uint64_t aqkOff;      // [H, S, 64] BF16
-  uint64_t akkOff;      // [H, S, 64] BF16
-  uint64_t hOff;        // [totalChunks, H, 128, 128] BF16
-  uint64_t vNewOff;     // [H, S, 128] BF16
-  uint64_t oAttnOff;    // [H, S, 128] BF16
-  uint64_t oRstdOff;    // [H, S] FP32
+  uint64_t qNormOff;        // [H, S, 128] BF16
+  uint64_t kNormOff;        // [H, S, 128] BF16
+  uint64_t vConvOff;        // [H, S, 128] BF16
+  uint64_t qRstdOff;        // [H, S] FP32
+  uint64_t kRstdOff;        // [H, S] FP32
+  uint64_t gHmOff;          // [H, S, 128] BF16
+  uint64_t betaEffOff;      // [H, S] FP32
+  uint64_t aqkOff;          // [H, S, 64] BF16
+  uint64_t akkOff;          // [H, S, 64] BF16
+  uint64_t hOff;            // [totalChunks, H, 128, 128] BF16
+  uint64_t vNewOff;         // [H, S, 128] BF16
+  uint64_t oAttnOff;        // [H, S, 128] BF16
+  uint64_t oRstdOff;        // [H, S] FP32
   // Save-mode only (FS_INVALID_OFFSET in recompute mode):
-  uint64_t gkOff;       // [H, S, 128] FP32
-  uint64_t wOff;        // [H, S, 128] BF16
-  uint64_t qgOff;       // [H, S, 128] BF16
-  uint64_t kgOff;       // [H, S, 128] BF16
+  uint64_t gkOff;           // [H, S, 128] FP32
+  uint64_t wOff;            // [H, S, 128] BF16
+  uint64_t qgOff;           // [H, S, 128] BF16
+  uint64_t kgOff;           // [H, S, 128] BF16
+  // CP > 1 only (FS_INVALID_OFFSET when cpSize == 1):
+  uint64_t cpTransMOff;     // [H, 128, 128] FP32 (saved forward M_r for backward SuffixSum)
+  uint64_t cpConvStateOff;  // [H, 3, 3, 128] BF16 (saved incoming 3-token conv halo for backward dw_conv)
   uint64_t totalBytes;
 };
 
 HMC_FS_HD FsBwdCacheLayout ComputeFsBwdCacheLayout(
-    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode) {
+    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode, uint32_t cpSize = 1U) {
   FsBwdCacheLayout l{
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
-      FS_INVALID_OFFSET, FS_INVALID_OFFSET, 0ULL};
+      FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, 0ULL};
   if (saveMode == FS_SAVE_MODE_INFER) {
     return l;
   }
@@ -123,15 +167,19 @@ HMC_FS_HD FsBwdCacheLayout ComputeFsBwdCacheLayout(
     l.qgOff = off;  off += b128Bf16;
     l.kgOff = off;  off += b128Bf16;
   }
+  if (cpSize > 1U) {
+    l.cpTransMOff = off;    off += FsAlignUp(static_cast<uint64_t>(H) * 128ULL * 128ULL * 4ULL);
+    l.cpConvStateOff = off; off += FsAlignUp(static_cast<uint64_t>(H) * 3ULL * 3ULL * 128ULL * 2ULL);
+  }
   l.totalBytes = off;
   return l;
 }
 
 // Byte offsets inside forward transient user workspace.
 struct FsFwdWorkspaceLayout {
-  uint64_t betaHmOff;      // [H, S] BF16 (transient between ShortConv+Repack and P1)
-  uint64_t uOff;           // [H, S, 128] BF16 (always transient between P1 and P2)
-  uint64_t qgScaledOff;    // [H, S, 128] BF16 (transient between P1 and P3)
+  uint64_t betaHmOff;
+  uint64_t uOff;
+  uint64_t qgScaledOff;
   // Transient buffers only allocated when NOT in bwd_cache:
   uint64_t qNormOff;
   uint64_t kNormOff;
@@ -147,15 +195,22 @@ struct FsFwdWorkspaceLayout {
   uint64_t wOff;
   uint64_t qgOff;
   uint64_t kgOff;
-  // Per-core kernel scratch (reused across sequential P1 / P2 stages; P3 uses 0 bytes):
+  // CP > 1 transient buffers:
+  uint64_t cpInitStateOff;   // [seqNum, H, 128, 128] FP32
+  uint64_t cpFinalStateOff;  // [seqNum, H, 128, 128] FP32
+  uint64_t cpConvStateOff;   // [H, 3, 3, 128] BF16 (when not in bwd_cache)
+  uint64_t cpScanTmpOff;     // [2, H, 128, 128] FP32 (tmpB, tmpM)
+  // Per-core kernel scratch (reused across sequential P1 / P2 / CP_TRANSITION stages):
   uint64_t coreScratchOff;
   uint64_t coreScratchBytes;
   uint64_t totalBytes;
 };
 
 HMC_FS_HD FsFwdWorkspaceLayout ComputeFsFwdWorkspaceLayout(
-    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode, uint32_t numCores) {
+    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode, uint32_t numCores,
+    uint32_t seqNum = 1U, uint32_t cpSize = 1U) {
   FsFwdWorkspaceLayout w{
+      FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
@@ -170,8 +225,8 @@ HMC_FS_HD FsFwdWorkspaceLayout ComputeFsFwdWorkspaceLayout(
   const uint64_t bH = FsAlignUp(static_cast<uint64_t>(totalChunks) * H * 128ULL * 128ULL * 2ULL);
 
   uint64_t off = 0ULL;
-  w.betaHmOff = off; off += b1Bf16;
-  w.uOff = off;      off += b128Bf16;
+  w.betaHmOff = off;   off += b1Bf16;
+  w.uOff = off;        off += b128Bf16;
   w.qgScaledOff = off; off += b128Bf16;
 
   if (saveMode == FS_SAVE_MODE_INFER) {
@@ -192,43 +247,65 @@ HMC_FS_HD FsFwdWorkspaceLayout ComputeFsFwdWorkspaceLayout(
     w.qgOff = off;  off += b128Bf16;
     w.kgOff = off;  off += b128Bf16;
   }
+  if (cpSize > 1U) {
+    const uint64_t bSeqState = FsAlignUp(static_cast<uint64_t>(seqNum) * H * 128ULL * 128ULL * 4ULL);
+    const uint64_t bScanTmp = FsAlignUp(2ULL * H * 128ULL * 128ULL * 4ULL);
+    w.cpInitStateOff = off;  off += bSeqState;
+    w.cpFinalStateOff = off; off += bSeqState;
+    if (saveMode == FS_SAVE_MODE_INFER) {
+      w.cpConvStateOff = off; off += FsAlignUp(static_cast<uint64_t>(H) * 3ULL * 3ULL * 128ULL * 2ULL);
+    }
+    w.cpScanTmpOff = off; off += bScanTmp;
+  }
 
   const uint64_t p1Bytes = FsAlignUp(static_cast<uint64_t>(numCores) * P1_CORE_WORKSPACE_BYTES);
   const uint64_t p2Bytes = FsAlignUp(ComputeP2Workspace(numCores).totalBytes);
+  // CP transition scratch per core: wFp[64,128] + kgFp[64,128] + uFp[64,128] + dMFp[128,128] + expG[128] = 160.5 KiB -> align 256 KiB
+  const uint64_t transBytes = FsAlignUp(static_cast<uint64_t>(numCores) * 262144ULL);
+  uint64_t maxScratch = (p1Bytes > p2Bytes) ? p1Bytes : p2Bytes;
+  if (cpSize > 1U && transBytes > maxScratch) maxScratch = transBytes;
+
   w.coreScratchOff = off;
-  w.coreScratchBytes = (p1Bytes > p2Bytes) ? p1Bytes : p2Bytes;
-  off += w.coreScratchBytes;
+  w.coreScratchBytes = maxScratch;
+  off += maxScratch;
   w.totalBytes = off;
   return w;
 }
 
 // Byte offsets inside backward transient user workspace.
 struct FsBwdWorkspaceLayout {
-  uint64_t dOAttnOff;        // [H, S, 128] BF16 (GatedRMSNormBwd -> P4 & P5)
-  uint64_t dNormWPartialOff; // [FS_MAX_AIV_WORKERS, 128] FP32 (GatedRMSNormBwd -> ParamReduce)
-  uint64_t dAqkOff;          // [H, S, 64] FP32 (P4 -> P6)
-  uint64_t dvLocalOff;       // [H, S, 128] BF16 (P4 -> P5)
-  uint64_t dqRawOff;         // [H, S, 128] FP32 (P4 -> P6)
-  uint64_t dhOff;            // [totalChunks, H, 128, 128] BF16 (P5 -> P6)
-  uint64_t dvScanOff;        // [H, S, 128] BF16 (P5 -> P6)
-  uint64_t dqHmOff;          // [H, S, 128] BF16 (P6 -> ShortConvL2NormBwd; also unused P7 u sink)
-  uint64_t dkHmOff;          // [H, S, 128] BF16 (P6 -> ShortConvL2NormBwd)
-  uint64_t dvHmOff;          // [H, S, 128] BF16 (P6 -> ShortConvL2NormBwd)
-  // Recompute-only (FS_INVALID_OFFSET in save mode):
-  uint64_t gkOff;            // [H, S, 128] FP32 (P7 -> P5 & P6)
-  uint64_t wOff;             // [H, S, 128] BF16 (P7 -> P5)
-  uint64_t qgOff;            // [H, S, 128] BF16 (P7 -> P5)
-  uint64_t kgOff;            // [H, S, 128] BF16 (P7 -> P5)
-  // Per-core kernel scratch (reused across sequential P7 / P4 / P5 / P6 stages):
+  uint64_t dOAttnOff;
+  uint64_t dNormWPartialOff;
+  uint64_t dAqkOff;
+  uint64_t dvLocalOff;
+  uint64_t dqRawOff;
+  uint64_t dhOff;
+  uint64_t dvScanOff;
+  uint64_t dqHmOff;
+  uint64_t dkHmOff;
+  uint64_t dvHmOff;
+  // Recompute-only:
+  uint64_t gkOff;
+  uint64_t wOff;
+  uint64_t qgOff;
+  uint64_t kgOff;
+  // CP > 1 transient buffers:
+  uint64_t cpDh0Off;       // [seqNum, H, 128, 128] BF16
+  uint64_t cpDhtOff;       // [seqNum, H, 128, 128] BF16
+  uint64_t cpScanTmpOff;   // [2, H, 128, 128] FP32 (tmpB, tmpM)
+  uint64_t cpDzHaloOutOff; // [3, H, 3, 128] FP32
+  // Per-core kernel scratch:
   uint64_t coreScratchOff;
-  uint64_t p6PartialRelOff;  // relative to coreScratchOff: usedCoreNum * P6_CORE_WORKSPACE_BYTES
+  uint64_t p6PartialRelOff;
   uint64_t coreScratchBytes;
   uint64_t totalBytes;
 };
 
 HMC_FS_HD FsBwdWorkspaceLayout ComputeFsBwdWorkspaceLayout(
-    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode, uint32_t numCores) {
+    uint32_t S, uint32_t H, uint32_t totalChunks, uint32_t saveMode, uint32_t numCores,
+    uint32_t seqNum = 1U, uint32_t cpSize = 1U) {
   FsBwdWorkspaceLayout w{
+      FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
       FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET, FS_INVALID_OFFSET,
@@ -257,6 +334,13 @@ HMC_FS_HD FsBwdWorkspaceLayout ComputeFsBwdWorkspaceLayout(
     w.wOff = off;  off += b128Bf16;
     w.qgOff = off; off += b128Bf16;
     w.kgOff = off; off += b128Bf16;
+  }
+  if (cpSize > 1U) {
+    const uint64_t bSeqStateBf16 = FsAlignUp(static_cast<uint64_t>(seqNum) * H * 128ULL * 128ULL * 2ULL);
+    w.cpDh0Off = off;       off += bSeqStateBf16;
+    w.cpDhtOff = off;       off += bSeqStateBf16;
+    w.cpScanTmpOff = off;   off += FsAlignUp(2ULL * H * 128ULL * 128ULL * 4ULL);
+    w.cpDzHaloOutOff = off; off += FsAlignUp(3ULL * H * 3ULL * 128ULL * 4ULL);
   }
 
   const uint64_t c = static_cast<uint64_t>(numCores);

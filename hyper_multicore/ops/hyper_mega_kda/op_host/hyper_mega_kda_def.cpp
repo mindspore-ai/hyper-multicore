@@ -33,8 +33,10 @@ class HyperMegaKda : public OpDef {
     AddReq("conv_state", {ge::DT_BF16});        // 20
     AddReq("final_state_out", {ge::DT_FLOAT});  // 21
     AddReq("final_conv_out", {ge::DT_BF16});    // 22
+    AddReq("comm_send_buf", {ge::DT_UINT8});    // 23
+    AddReq("comm_recv_buf", {ge::DT_UINT8});    // 24
 
-    this->Output("out")                         // 23
+    this->Output("out")                         // 25
         .ParamType(REQUIRED)
         .DataType({ge::DT_BF16})
         .Format({ge::FORMAT_ND})
@@ -45,6 +47,9 @@ class HyperMegaKda : public OpDef {
     this->Attr("seq_len").AttrType(REQUIRED).Int();
     this->Attr("total_chunks").AttrType(REQUIRED).Int();
     this->Attr("save_mode").AttrType(REQUIRED).Int();
+    this->Attr("seq_num").AttrType(REQUIRED).Int();
+    this->Attr("cp_size").AttrType(REQUIRED).Int();
+    this->Attr("cp_rank").AttrType(REQUIRED).Int();
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
