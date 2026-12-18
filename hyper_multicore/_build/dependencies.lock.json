@@ -277,7 +277,7 @@
         "commit": "ed07fa687d1ca30e636b5a86e1e6ceba82d88535",
         "tree": "4de052f7d50cecf19da4dbbc89102879aba69b05",
         "git_archive_tar_sha256": "6216bf7f2281627d5e792d9b329d033883f528d2a524155b89ea2aa0c151da96",
-        "resolution": "Exact v1.8.0 plus runtime symbol resolution and private logging adapters",
+        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging and aligned allocation fixes",
         "patches": [
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_runtime_symbols.patch",
@@ -289,6 +289,11 @@
             "sha256": "3ec6f508509a70add2bb55671acf32cbfa77ef4eb2f75e2a56da2080607c2eb5",
             "upstream_issue": "https://gitcode.com/cann/shmem/issues/704",
             "purpose": "provide the HP-private hpshmem_log sink interface"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_aligned_alloc.patch",
+            "sha256": "a3ce0840d2e6ce0c0e79b6fcb2bfb991fbeec128fbb2706684984e7770452699",
+            "purpose": "remove the selected free range from both indexes before splitting an aligned allocation"
           }
         ],
         "packaging_policy": {
