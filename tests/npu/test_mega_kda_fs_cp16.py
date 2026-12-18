@@ -83,6 +83,18 @@ def test_cp16_vs_cp1_parity(rank: int, world: int, device: torch.device):
             1000,
             [0, 130, 505, 1170, 2000, 3333, 7777, 12345, 1000 * world],
         ),
+        ("cp16_dense_2k", 2048, None),
+        (
+            "cp16_varlen_2k_nonaligned",
+            2048,
+            [0, 130, 505, 1170, 2048, 3333, 7777, 15000, 22222, 2048 * world],
+        ),
+        ("cp16_dense_4k", 4096, None),
+        (
+            "cp16_varlen_4k_nonaligned",
+            4096,
+            [0, 70, 505, 1170, 4096, 5500, 12345, 30000, 49155, 4096 * world],
+        ),
     ]
 
     mod_cp = MegaKda(
@@ -113,19 +125,27 @@ def test_cp16_vs_cp1_parity(rank: int, world: int, device: torch.device):
             out_cp.backward(do_cp)
             torch.npu.synchronize(device)
 
-            out_full = _all_gather_tokens(out_cp.detach(), world)
-            tok_grads_full = [_all_gather_tokens(t.grad.detach(), world) for t in inps_cp]
-            param_grads_cp = [
-                mod_cp.q_conv1d_weight.grad.detach(),
-                mod_cp.k_conv1d_weight.grad.detach(),
-                mod_cp.v_conv1d_weight.grad.detach(),
-                mod_cp.A_log.grad.detach(),
-                mod_cp.dt_bias.grad.detach(),
-                mod_cp.o_norm_weight.grad.detach(),
+            out_full_cpu = _all_gather_tokens(out_cp.detach(), world).cpu() if rank == 0 else _all_gather_tokens(out_cp.detach(), world)
+            tok_grads_full_cpu = []
+            for t in inps_cp:
+                g_full = _all_gather_tokens(t.grad.detach(), world)
+                tok_grads_full_cpu.append(g_full.cpu() if rank == 0 else None)
+                del g_full
+            param_grads_cp_cpu = [
+                p.grad.detach().cpu() if rank == 0 else None
+                for p in (
+                    mod_cp.q_conv1d_weight, mod_cp.k_conv1d_weight, mod_cp.v_conv1d_weight,
+                    mod_cp.A_log, mod_cp.dt_bias, mod_cp.o_norm_weight,
+                )
             ]
-            all_cp = tok_grads_full + param_grads_cp
+            del out_cp, inps_cp, do_cp
+            if rank != 0:
+                del out_full_cpu
+            mod_cp.zero_grad(set_to_none=True)
+            torch.npu.empty_cache()
 
             if rank == 0:
+                all_cp = tok_grads_full_cpu + param_grads_cp_cpu
                 assert mod_ref is not None
                 inps_ref = [
                     t.to(device=device).detach().clone().requires_grad_(True)
@@ -137,26 +157,30 @@ def test_cp16_vs_cp1_parity(rank: int, world: int, device: torch.device):
                 out_ref.backward(do_ref)
                 torch.npu.synchronize(device)
 
-                all_ref = [t.grad.detach() for t in inps_ref] + [
-                    mod_ref.q_conv1d_weight.grad.detach(),
-                    mod_ref.k_conv1d_weight.grad.detach(),
-                    mod_ref.v_conv1d_weight.grad.detach(),
-                    mod_ref.A_log.grad.detach(),
-                    mod_ref.dt_bias.grad.detach(),
-                    mod_ref.o_norm_weight.grad.detach(),
+                out_ref_cpu = out_ref.detach().cpu()
+                all_ref = [t.grad.detach().cpu() for t in inps_ref] + [
+                    p.grad.detach().cpu()
+                    for p in (
+                        mod_ref.q_conv1d_weight, mod_ref.k_conv1d_weight, mod_ref.v_conv1d_weight,
+                        mod_ref.A_log, mod_ref.dt_bias, mod_ref.o_norm_weight,
+                    )
                 ]
+                del out_ref, inps_ref, do_ref
+                mod_ref.zero_grad(set_to_none=True)
+                torch.npu.empty_cache()
 
-                oc = _cos(out_full, out_ref)
-                or2 = _rel_l2(out_full, out_ref)
+                oc = _cos(out_full_cpu, out_ref_cpu)
+                or2 = _rel_l2(out_full_cpu, out_ref_cpu)
                 print(f"\n=== [CP={world} vs CP=1 Parity] {name} [{mode}] ===", flush=True)
                 print(f"  fwd_out   : cos={oc:.6f}  rel_l2={or2:.5f}", flush=True)
-                assert torch.isfinite(out_full).all() and oc >= 0.9995, f"{name}/{mode} fwd cos={oc}"
+                assert torch.isfinite(out_full_cpu).all() and oc >= 0.9995, f"{name}/{mode} fwd cos={oc}"
                 for gname, ga, gb in zip(GRAD_NAMES, all_cp, all_ref):
                     assert torch.isfinite(ga).all(), f"{name}/{mode} {gname} non-finite!"
                     c = _cos(ga, gb)
                     r = _rel_l2(ga, gb)
                     print(f"  {gname:10s}: cos={c:.6f}  rel_l2={r:.5f}", flush=True)
                     assert c >= 0.999, f"{name}/{mode} {gname} cos={c:.6f} < 0.999"
+                del out_full_cpu, out_ref_cpu, all_cp, all_ref
 
             dist.barrier()
 
