@@ -82,6 +82,19 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_prepared_rejects_internal_route_fusion(self):
+        """External descriptors must not enter the fused device planner."""
+        engine = MegaMoeExperts(
+            hidden_size=5120, intermediate_size=2304, num_experts=16, top_k=6, precision="mxfp8",
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device",
+                                               fuse_route_metadata=True, device_route_token_bound=4096),
+        )
+        with closing(engine), self.assertRaisesRegex(ValueError, "fuse_route_metadata=False"):
+            engine.forward(None, None, None, expert_weights=(), prepared=object())
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_fp32_weight_gradient_plan_has_a_separate_cache_entry(self) -> None:
         """FP32 gradient plans cannot change a retained ordinary BF16 plan."""
         resources = self._cache_resources(256, automatic=True)
@@ -562,6 +575,26 @@ class TestMegaMoeExperts(unittest.TestCase):
                         group.resources = None
                         for layer in layers:
                             layer.close()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_push_workspace_reservations(self):
+        """Preallocate aligned Push storage without changing the BF16 execution policy."""
+        from hyper_multicore.modules.mega_moe.heap_manager import _workspace_layout
+        options = MegaMoeTuningOptions(dispatch_mode="push", initial_token_capacity=257,
+                                       initial_receive_capacity=1025, initial_capacity_factor=1.0)
+        layer = MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                               tuning_options=options)
+        self.addCleanup(layer.close)
+        spec = layer._resource_group.specification
+        layout = _workspace_layout(spec, torch.bfloat16)
+        self.assertEqual((spec["route_mode"], layout.token_capacity, layout.receive_capacity),
+                         ("exact", 384, 1152))
+        for invalid in ({"initial_token_capacity": True}, {"initial_receive_capacity": 0},
+                        {"initial_receive_capacity": 2**31}):
+            with self.assertRaisesRegex(ValueError, "initial_"):
+                MegaMoeExperts(hidden_size=16, intermediate_size=8, num_experts=4, top_k=2,
+                               tuning_options=MegaMoeTuningOptions(dispatch_mode="push", **invalid))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

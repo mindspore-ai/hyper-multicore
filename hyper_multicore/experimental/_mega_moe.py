@@ -153,6 +153,9 @@ class MegaMoeTuningOptions:
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
             Without replicas, MXFP8 experts with UDMA and FC2 pre-weighting use indexed
             Dispatch and fused token restoration in either direction, including BF16 payloads.
+        initial_token_capacity: Optional initial Push source rows, rounded up to 128.
+        initial_receive_capacity: Optional minimum initial Push receive rows. Both
+            reservations may grow and do not change route admission or execution counts.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
         capacity_growth_factor: Growth multiplier for source tokens and the Push
@@ -227,3 +230,5 @@ class MegaMoeTuningOptions:
     input_replay_dtype: Literal["bf16", "mxfp8"] | None = None
     fuse_route_metadata: bool | None = None
     device_route_receive_factor: float | None = None
+    initial_token_capacity: int | None = None
+    initial_receive_capacity: int | None = None

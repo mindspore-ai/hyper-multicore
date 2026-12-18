@@ -26,6 +26,7 @@ import torch
 
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
+from hyper_multicore.tasks.gmm_mxfp8 import prezeroed_weight_grad_descriptors
 from ...resources import _MegaMoeExecutionResources
 from ...schedule import TWO_EXPERT_PIPELINE
 from ...transport import require_queue_backend
@@ -69,6 +70,11 @@ class _DeviceRuntime:
     shared_group: torch.Tensor | None
     wave: torch.Tensor | None = None
     wave_scratch_bytes: int = 0
+
+    @cached_property
+    def prezeroed_gmm(self) -> torch.Tensor:
+        """Bind a separate descriptor table for managed, batch-cleared dW storage."""
+        return _device_bytes(prezeroed_weight_grad_descriptors(self.host.gmm_descriptors), self.runtime.device)
 
     @cached_property
     def diagnostics(self) -> Any:
@@ -191,6 +197,14 @@ class _MXResources(_MegaMoeExecutionResources):
 
 class Resources(_MXResources):
     """Build ordinary routed and shared plans."""
+
+    def prepare_indexed_push(self, tokens, capacity, rows):
+        """Allocate invocation-owned buffers only. Event counters remain consumer-owned."""
+        plan = self.plan_for_capacity(capacity, rows.device, tokens=tokens)
+        buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows,
+                                           save_x_columns=plan.forward.host.save_x_columns)
+        return (self, self.workspace.expert_buffer, torch.npu.current_stream(rows.device),
+                tokens, capacity, (plan, (buffers, None)))
 
     def prepare_forward(
         self, tokens: int, capacity: int, rows: torch.Tensor, *, shared_tilings: SharedMatmulTilings | None = None,
@@ -350,12 +364,13 @@ def prepare_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, 
 
 def forward(
     module: MegaMoeExperts, hidden_states: torch.Tensor, hidden_flat: torch.Tensor,
-    topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: MXFP8ForwardWeights,
+    topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: MXFP8ForwardWeights | tuple[torch.Tensor, torch.Tensor],
     resources: Resources, route: PreparedTopKRoute, *,
     shared_weights: MXFP8ForwardWeights | None = None,
     shared_tilings: SharedMatmulTilings | None = None,
     weight_grad_buffers: Callable | None = None,
     routed_up_offload: Callable | None = None,
+    managed: bool = False,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
@@ -371,4 +386,7 @@ def forward(
         extras["weight_grad_buffers"] = weight_grad_buffers
     if routed_up_offload is not None:
         extras["routed_up_offload"] = routed_up_offload
-    return execute_mxfp8_experts(*args, **extras)
+    output = execute_mxfp8_experts(*args, **extras)
+    if managed:
+        route.weight_binding.finish_forward(output.requires_grad)
+    return output

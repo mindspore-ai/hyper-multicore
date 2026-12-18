@@ -323,7 +323,8 @@ class _MegaMoeExecutionResources:
     ) -> bool:
         """Keep capability votes separate from the equal configuration fields."""
         fields = ("local_num_tokens", "max_local_num_tokens", "hidden_size", "intermediate_size",
-                  "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
+                  "num_experts", "top_k", "initial_receive_capacity",
+                  "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
                   "apply_probs_before_fc2", "token_reduction", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
