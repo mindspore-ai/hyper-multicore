@@ -440,6 +440,8 @@ def _compose_hyper_multicore_ops(
         transformer_mhc_copy / "mhc" / "mhc_pre_sinkhorn_backward" / "op_host" / "op_tiling",
         mhc_grad_root / "op_host" / "mhc_pre_sinkhorn_backward_tiling",
     )
+    shutil.copytree(_MULTICORE_OPS / "hyper_mega_engram", source_root / "hyper_mega_engram")
+    shutil.copytree(_MULTICORE_OPS / "hyper_mega_engram_grad", source_root / "hyper_mega_engram_grad")
 
 
 def _require_assembled_files(source_root: Path) -> None:
@@ -452,6 +454,10 @@ def _require_assembled_files(source_root: Path) -> None:
         source_root / "hyper_mega_moe_grad" / "op_host" / "hyper_mega_moe_grad_def.cpp",
         source_root / "hyper_mega_moe_grad" / "op_kernel" / "hyper_mega_moe_grad.cpp",
         source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad" / "swi_glu_grad.cpp",
+        source_root / "hyper_mega_engram" / "op_host" / "hyper_mega_engram_def.cpp",
+        source_root / "hyper_mega_engram" / "op_kernel" / "hyper_mega_engram.cpp",
+        source_root / "hyper_mega_engram_grad" / "op_host" / "hyper_mega_engram_grad_def.cpp",
+        source_root / "hyper_mega_engram_grad" / "op_kernel" / "hyper_mega_engram_grad.cpp",
         source_root / "hyper_mega_gate" / "op_kernel" / "route_pipeline.h",
         source_root / "hyper_mega_gate" / "op_kernel" / "runtime" / "aiv_pipeline_worker.h",
         source_root / "hyper_mega_gate" / "op_host" / "hyper_mega_gate_route_def.cpp",

@@ -1,0 +1,52 @@
+{
+  "op_type": "HyperMegaEngramGrad",
+  "dynamicParamMode": "folded_with_desc",
+  "op_list": [
+    {
+      "bin_filename": "HyperMegaEngramGrad_bf16",
+      "inputs": [
+        {"name": "hidden", "index": 0, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "kv", "index": 1, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "weight", "index": 2, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "upstream", "index": 3, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "raw_dot", "index": 4, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "dot", "index": 5, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "gate", "index": 6, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "rstd_x", "index": 7, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "rstd_k", "index": 8, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]}
+      ],
+      "outputs": [
+        {"name": "grad_hidden", "index": 0, "dtype": "bfloat16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "grad_kv", "index": 1, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "grad_weight", "index": 2, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]}
+      ],
+      "attrs": [
+        {"name": "eps", "dtype": "float", "value": 0.000001},
+        {"name": "clamp_value", "dtype": "float", "value": 0.000001}
+      ]
+    },
+    {
+      "bin_filename": "HyperMegaEngramGrad_fp16",
+      "inputs": [
+        {"name": "hidden", "index": 0, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "kv", "index": 1, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "weight", "index": 2, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "upstream", "index": 3, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "raw_dot", "index": 4, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "dot", "index": 5, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "gate", "index": 6, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "rstd_x", "index": 7, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "rstd_k", "index": 8, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]}
+      ],
+      "outputs": [
+        {"name": "grad_hidden", "index": 0, "dtype": "float16", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "grad_kv", "index": 1, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]},
+        {"name": "grad_weight", "index": 2, "dtype": "float", "format": "ND", "paramType": "required", "shape": [-2]}
+      ],
+      "attrs": [
+        {"name": "eps", "dtype": "float", "value": 0.000001},
+        {"name": "clamp_value", "dtype": "float", "value": 0.000001}
+      ]
+    }
+  ]
+}
