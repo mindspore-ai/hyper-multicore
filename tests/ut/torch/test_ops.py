@@ -114,6 +114,30 @@ class TestTorchOps(unittest.TestCase):
                 with self.assertRaisesRegex(NativeComponentUnavailableError, message):
                     ops._load_native()
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_symmetric_matrix_wrappers_forward_outputs(self):
+        """Verify native loading, workspace forwarding and returned output identity."""
+        x = ops.torch.empty((64, 128))
+        gram = ops.torch.empty((64, 64))
+        poly = ops.torch.empty_like(gram)
+        out = ops.torch.empty_like(x)
+        transpose = x.mT
+        namespace = ops.torch.ops.hyper_multicore
+        with (
+            patch.object(ops, "_load_native") as load,
+            patch.object(namespace, "symm_gemm", return_value=gram, create=True) as gemm,
+            patch.object(namespace, "newton_schulz_step", return_value=out, create=True) as step,
+        ):
+            self.assertIs(ops.symm_gemm(x, transpose, out=gram), gram)
+            load.assert_called_once_with()
+            gemm.assert_called_once_with(x, transpose, out=gram)
+
+            load.reset_mock()
+            self.assertIs(ops.newton_schulz_step(x, 1.5, -0.5, 0.25, gram=gram, poly=poly, out=out), out)
+            load.assert_called_once_with()
+            step.assert_called_once_with(x, 1.5, -0.5, 0.25, gram=gram, poly=poly, out=out)
+
     def test_import_and_gate_bridge_keep_shared_adapter_lazy(self):
         """Importing the shared wrappers and selecting them must not load native code."""
         code = """
