@@ -85,7 +85,7 @@ setup(
     name="hyper-multicore",
     version=info["artifact_version"] if info else COMPONENT_VERSION,
     description="Huawei Ascend SuperNode Megakernel Development Framework Based on Heterogeneous Multi-Core Scheduling",
-    long_description=(ROOT / "README.md").read_text(encoding="utf-8"),
+    long_description=BUILD_HELPERS.package_description(ROOT),
     long_description_content_type="text/markdown",
     url="https://github.com/mindspore-ai/hyper-multicore",
     license="Apache-2.0",
