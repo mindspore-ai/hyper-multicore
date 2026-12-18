@@ -113,7 +113,7 @@ class MegaMoeSpec:
     auto_tokens: bool = False
     route_mode: Literal["exact", "bounded_device"] = "exact"
     device_route_token_bound: int | None = None
-    device_route_receive_factor: float = 1.0
+    device_route_receive_factor: float = _DEFAULT_CAPACITY_FACTOR
     batch_experts: bool = False
     nominal_schedule: bool = False
     apply_probs_before_fc2: bool = False

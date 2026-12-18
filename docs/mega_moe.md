@@ -63,6 +63,7 @@ output = experts(
 | `top_k` | 必填 | 每个 token 选择的专家数 K。MXFP8 使用 FC2 前加权时，输出恢复要求 `top_k ≤ 512` |
 | `ep_group` | `None` | HCCL EP 组。独立单进程可省略。分布式多进程需显式传入 EP 组，包括单成员子组 |
 | `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"` |
+| `preset` | `"aiv_bound"` | [执行预设](#执行预设)。显式传入 `None` 时使用基础配置 |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
 | `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
 | `recompute_options` | `None` | 默认保存前向状态。MXFP8 可配置[选择性重算](#选择性重算) |
@@ -70,6 +71,40 @@ output = experts(
 | `shared_intermediate_size` | `None` | 设为共享专家的激活后宽度 (I_s) 时启用 MXFP8 共享专家，须为 64 的正整数倍 |
 
 构造参数在实例生命周期内固定。EP 大小由 `ep_group` 推导，专家归属按组内 rank 顺序确定。
+
+### 执行预设
+
+`MegaMoeExperts(...)` 和 `MegaMoeExperts(..., preset="aiv_bound")` 等价。
+[预设文件](../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml)随 wheel 安装。
+每个进程在首个适用的执行器构造时读取一次。后续实例复用解析结果，前反向只使用已确定的配置。
+文件按构造参数分组，`numerics_options` 管理归并顺序，`tuning_options` 管理通信和路由优化，
+`tuning_options.scheduler` 管理调度。表中的值为实例构造完成后的有效值，选项对象中可继承的字段以 `None` 表示未指定。
+
+`aiv_bound` 针对 AIV 计算受限的整专家 MXFP8 索引 Dispatch，需要 UDMA 和 FC2 前加权。
+BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础值。
+模型决定是否融合共享专家、是否重算以及是否使用设备路由，预设不改变这些选择。
+
+| 配置 | 基础值 | `aiv_bound` |
+| --- | --- | --- |
+| Dispatch 方向 | Pull，HotReplica 默认 Push | Push |
+| Dispatch / Combine 分片行数 | 4096 / 4096 | 4096 / 4096 |
+| 就绪窗口 / 路由优先 | 8 / 允许 | 8 / 允许 |
+| 前向 X 通信 | BF16 | MXFP8 |
+| 反向 dY / 输入重算通信 | BF16 / BF16 | BF16 / BF16 |
+| 输出和 dX 归并 | `default` | `expert_order_fp32` |
+| 有界设备路由 | 独立准备，接收系数 1.25 | 融合准备，接收系数 1.25 |
+| 共享专家提前调度 | 后置 | 前向到 `down`，反向到 `dx` |
+| 输入重算提前列量化 | 0 | 路由优先且窗口为 8 时取 2 |
+| 反向通信 AIV 借核 | `default` | `swiglu_grad_quant` |
+
+显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
+例如 `MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
+`priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
+
+**迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
+需要保留 BF16 通信与原归并时可使用 `preset=None` 再按需指定优化。
+使用有界路由前请确认接收峰值。增大接收系数会增加接收缓冲区的显存占用。
+若框架按缓冲区全容量换出激活，换入和换出的数据量也会增加。负载峰值难以估计时可使用精确路由。
 
 ### 输入与权重
 
@@ -228,7 +263,7 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
 | `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
-| `MegaMoeNumericsOptions.token_reduction` | `"default"` | 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
+| `MegaMoeNumericsOptions.token_reduction` | `None` | 继承执行预设。显式 `"default"` 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
 
 SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
@@ -261,7 +296,7 @@ MXFP8 专家计算和 UDMA 索引 Dispatch。Pull 和 Push 均支持 BF16 或 MX
 路由输入梯度转为 BF16 后再与共享输入梯度相加。概率梯度仍按原始 Top-K 槽位恢复。
 
 每次调用生成一张额外的 INT32 行号表，占用 `4 × T × K` 字节。需要反向时保留至本次调用的反向归并，
-例如 T=4096、K=8 时为 128 KiB。全局确定性开关不会自动切换策略。默认值沿用
+例如 T=4096、K=8 时为 128 KiB。全局确定性开关不会自动切换策略。显式选择 `"default"` 时沿用
 `TokenUnpermute` 和 `BackwardRestoreDx`，不生成额外索引。
 
 ### 裁剪与概率加权
@@ -417,22 +452,22 @@ return self.experts.forward_fx(
 
 - `device_route_token_bound` 是单个来源 rank 的输入 token 上界。各 rank 输入不等长时必须指定。
   记该上界为 T，省略时 T 为各 rank 本次共同的输入行数。
-- `device_route_receive_factor` 是单个目标 rank 的接收容量系数，默认为 1.0，须为不小于 1 的有限数。
+- `device_route_receive_factor` 是单个目标 rank 的接收容量系数，默认值为 1.25，须为不小于 1 的有限数。
   系数只影响接收容量，不会增加发送端输入行数。
 
 每个 token 的 K 个专家互不重复，每个目标 rank 有 L 个本地专家，最多接收该 token 的
 `min(K, L)` 行。因此索引 Dispatch 预留 `ceil(T × min(K × factor, EP × min(K, L)))` 行。
 Pull 和 Push 的接收容量都向上对齐到 128 行，最少 128 行。设备按本次对齐后的容量校验。
 
-**默认系数 1.0 适合已确认接收上界的均衡路由。** 以 EP32、每卡 8 个专家、T=4096、Top-8 为例，
-每卡默认预留 32768 行。存在偏斜时，请按最忙 rank 的接收峰值显式调高系数。
-例如 `device_route_receive_factor=1.25` 对应 40960 行。独立和融合路径超限都会报错，不截断或自动重试。
+以 EP32、每卡 8 个专家、T=4096、Top-8 为例，默认系数 1.25 每卡预留 40960 行。
+均衡路由下，确认每卡接收峰值不超过 32768 行后，可显式设置 `device_route_receive_factor=1.0`。
+存在偏斜时，按最忙 rank 的接收峰值选择系数。独立和融合路径超限都会报错，不截断或自动重试。
 无法预估峰值时可改用精确路由，并省略有界路由专用选项。
 旧实验参数 `device_route_receive_bound` 已移除。若原上界为 R 且 T 固定，可按 `max(1, R / (T × K))` 迁移。
 
 ### 前向路由准备融合
 
-在 Ascend 950PR&950DT系列产品上，整专家有界索引 Dispatch 默认融合路由准备。
+在 Ascend 950PR&950DT系列产品上，`aiv_bound` 为整专家有界索引 Dispatch 融合路由准备。
 所有 EP 成员须使用相同配置。下面的示例使用 200B VLM 的输入上界和均衡路由，可用于每卡 8 个路由专家的 EP8 或 EP32 对照。
 模型需设置 `precision="mxfp8"` 和 `MegaMoeNumericsOptions(apply_probs_before_fc2=True)`。
 输入重算可独立开启，开启后默认以 BF16 重传 X。
@@ -478,17 +513,17 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 
 | 字段 | 默认值 | 用途和限制 |
 | --- | --- | --- |
-| `dispatch_mode` | `None` | 可选 `"pull"` 或 `"push"`。普通路径默认 Pull，配置 HotReplica 后默认 Push |
+| `dispatch_mode` | `None` | 可选 `"pull"` 或 `"push"`。基础值为 Pull，`aiv_bound` 或 HotReplica 默认 Push |
 | `initial_capacity_factor` | `None` | 初始容量倍数，Pull 源数据默认 1.0，Push 接收默认 1.25 |
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
-| `fuse_route_metadata` | `None` | 仅整专家有界索引 Dispatch 默认开启，见[前向路由准备融合](#前向路由准备融合) |
+| `fuse_route_metadata` | `None` | 仅 `aiv_bound` 在有界索引 Dispatch 上默认开启，见[前向路由准备融合](#前向路由准备融合) |
 | `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填 |
-| `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，实际默认 1.0，见[设备路由](#设备路由) |
+| `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，默认值为 1.25，见[设备路由](#设备路由) |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
-| `forward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、索引分发和 FC2 前加权 |
+| `forward_dispatch_dtype` | `None` | 基础值 `"bf16"`，`aiv_bound` 取 `"mxfp8"`。后者要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、索引分发和 FC2 前加权 |
 | `backward_dispatch_dtype` | `"bf16"` | 可选 `"mxfp8"`。要求索引 Dispatch，启用后会改变 dW2 的量化数值 |
 | `input_replay_dtype` | `"bf16"` | 可选 `"mxfp8"`，要求 MXFP8 前向 Dispatch 和 `permute=True`，可能改变路由 dW1 |
 | `scheduler` | `None` | 可传入 `MegaMoeSchedulerOptions` |
@@ -504,11 +539,11 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
-| `early_replay_quant_experts` | `None` | 整专家路由优先生效时默认提前量化前 2 个本地专家，其余路径取 0 |
+| `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 在满足下述条件时取 2 |
 | `forward`、`backward` | `None` | 在 Ascend 950PR&950DT系列产品的整专家路径中，用 `PhaseScheduleOptions` 覆盖指定方向的 Cube 或 Vector 顺序。未指定的项继承 `policy` |
 
 `early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
-省略时按原有路由优先条件判断，整专家使用窗口 8 且路由优先生效时取 2，其他情况取 0。
+省略时，仅 `aiv_bound` 使用窗口 8 且路由优先生效时取 2，其他情况取 0。
 显式设置 `0` 会延后全部专家的列量化，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
 `recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。
 计算 AIV 按主队列长度调整有效窗口，上限为 256，以便越过等待 X 的列量化，推进其他就绪任务。
@@ -526,7 +561,7 @@ scheduler = MegaMoeSchedulerOptions(
 旧实验字段 `input_replay_quant` 已移除。迁移时，整数值不变，`"deferred"`、`"first_expert"`、`"first_two_experts"` 分别改为 `0`、`1`、`2`。
 
 `CubeScheduleOptions.order` 和 `VectorScheduleOptions.order` 可选 `"two_expert_pipeline"` 或 `"builder_order"`。
-`VectorScheduleOptions.comm_aiv_work_sharing` 省略或为 `None` 时，整专家 MXFP8 反向默认使用
+`VectorScheduleOptions.comm_aiv_work_sharing` 省略或为 `None` 时，`aiv_bound` 的反向默认使用
 `"swiglu_grad_quant"`，其他路径保持原有分工。该策略最多将后半组本地专家各一半的 SwiGLU 梯度量化分片分配给通信 AIV。
 后半组的专家数量按本地专家总数除以二向下取整。
 每个 AIV0 仅将分片交给同核 AIV1，空闲的 AIV1 也可参与。AIV1 先完成 dY 和重放 X 的 Dispatch，
@@ -594,7 +629,7 @@ tuning = MegaMoeTuningOptions(
 
 | 字段 | 默认值 | 用途和限制 |
 | --- | --- | --- |
-| `shared` | `None` | 指定[共享专家](#共享专家调度)前向或反向可提前执行的阶段。默认后置 |
+| `shared` | `None` | 指定[共享专家](#共享专家调度)前向或反向可提前执行的阶段。基础配置后置，`aiv_bound` 允许全量提前 |
 | `routed` | `True` | 允许在 MXFP8 输入重算时优先推进路由任务。适用于 Pull 或 MXFP8 索引 Push。整专家未开启提前列量化时要求就绪窗口为 8 |
 
 两个字段可以同时设置，任务依赖仍决定何时可执行。以下示例允许融合共享专家的前向计算提前执行到 FC1，

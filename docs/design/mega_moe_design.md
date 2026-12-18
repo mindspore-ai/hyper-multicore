@@ -187,7 +187,11 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
 数学队列独立进行就绪选择。整专家路径在正反向各自的任务图上生成 Cube 和 Vector 队列，两个方向继承同一个调度预设。
 方向覆盖只替换对应资源的顺序或放置，设备仍根据同一份事件表检查跨资源依赖。
 
-MXFP8 反向由后端选择后半组本地专家的 SwiGLU 梯度量化分片进行借核，保留原通信归属和顺序。
+[执行预设](../mega_moe.md#执行预设)只在构造执行器时解析。显式选项优先于预设，未配置的项使用基础值。
+资源共享和 EP 一致性检查比较解析后的配置。前反向均无需读取 YAML。
+
+整专家 MXFP8 反向启用 `comm_aiv_work_sharing="swiglu_grad_quant"` 时，
+后端选择后半组本地专家的 SwiGLU 梯度量化分片进行借核，保留原通信归属和顺序。
 后半组的大小按本地专家总数除以二向下取整。
 配对依据最终任务图和物理核拓扑。每个专家有两倍于 Cube 核数的梯度分片，计算 AIV0 将后半组专家的
 上半区分片交给同核 AIV1。AIV1 保留入口就绪的 dY 和 X Dispatch 前缀，主窗口设为 1。
@@ -204,7 +208,7 @@ Combine 等其余任务保持 FIFO 顺序。若任一配对不满足上述条件
 X 列量化仍需等待输入就绪，dW1 仍需等待列量化完成。
 
 同一路径开启反向尾处理融合且直接写入 FP32 权重梯度时，dX 恢复任务按 token 行分给 AIV0 和 AIV1。
-每行由一个 worker 按 `token_reduction` 配置的顺序归并 Top-K。默认任务为 `BackwardRestoreDx`，
+每行由一个 worker 按 `token_reduction` 配置的顺序归并 Top-K。`"default"` 对应 `BackwardRestoreDx`，
 按专家顺序归并时为 `BackwardRestoreDxExpertOrder`。两者均等待 Combine 和已融合的共享专家 dX 完成。
 其他反向尾处理配置继续由 AIV0 恢复 dX。
 

@@ -367,6 +367,7 @@ def _run(args):
         "all": {"forward": "down", "backward": "dx"},
     }[args.schedule]
     options = {
+        "preset": None,  # The native reference uses BF16 transport and slot order.
         "hidden_size": hidden, "intermediate_size": width, "num_experts": experts, "top_k": top_k,
         "precision": "mxfp8",
         "numerics_options": MegaMoeNumericsOptions(
@@ -496,11 +497,13 @@ def _verify_tiler_failure(layer, roots, shared):
     ids, counts = _streamk_routes(255, rank, device)
     probs = torch.ones((255, 2), device=device)
     bmm_mxfp8.clear_mx_bmm_tiling_cache()
-    failure = patch.object(bmm_mxfp8, "_native_tiling", side_effect=AttributeError("missing DoOpTilingForCompile"))
+    # Inject before both typed tiling and the compile-time fallback.
+    failure = patch("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling",
+                    side_effect=RuntimeError("injected tiling failure"))
     with (failure if rank == 0 else nullcontext()):
         with pytest.raises(ValueError, match=r"Shared expert tiling failed on EP ranks \[0\]") as caught:
             layer(hidden, ids, probs, expert_weights=roots, shared_expert_weights=shared, tokens_per_expert=counts)
-    assert ("missing DoOpTilingForCompile" in str(caught.value)) == (rank == 0)
+    assert ("injected tiling failure" in str(caught.value)) == (rank == 0)
     if rank == 0:
         assert "Shared expert up (NT, (255, 4096, 11008))" in str(caught.value)
     # Peers can finish local tiling before receiving the failure. Retry cold on every rank.
@@ -581,7 +584,7 @@ def _check_expert_order(tokens, width, hidden=512, *, compare_native=True):
     options = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32", apply_probs_before_fc2=True,
                                      token_reduction="expert_order_fp32")
     with closing(MegaMoeExperts(hidden_size=hidden, intermediate_size=width, num_experts=experts,
-                                top_k=experts, precision="mxfp8", numerics_options=options)) as model:
+                                top_k=experts, precision="mxfp8", preset=None, numerics_options=options)) as model:
         if compare_native:
             expected = _native_routed(*batch, torch.float32, apply_probs_before_fc2=True, expert_order=True)
         else:
@@ -778,7 +781,7 @@ def test_mxfp8_token_wave_indexed_push():
                     hidden_size=hidden, intermediate_size=width, num_experts=num_experts, top_k=top_k,
                     precision="mxfp8", ep_group=dist.group.WORLD, shared_intermediate_size=shared_width,
                     numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
-                                                          apply_probs_before_fc2=True),
+                                                          apply_probs_before_fc2=True, token_reduction="default"),
                     recompute_options=MegaMoeRecomputeOptions(permute=replay is not None, activation=True),
                     tuning_options=MegaMoeTuningOptions(
                         dispatch_mode="push", route_mode="bounded_device", dispatch_split=128,

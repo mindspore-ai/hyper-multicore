@@ -101,6 +101,8 @@ class MegaMoeNumericsOptions:
     partials; "float32" always uses FP32 partials. Both merge in FP32 and
     preserve the final parameter gradient dtype.
 
+    None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
+    for whole-expert indexed MXFP8. Other paths keep "default".
     "expert_order_fp32" reduces routed outputs and input gradients in stable
     expert ID order using segmented FP32 sums. For wide rows with fewer than
     four local routes per AIV on average, deterministic ScatterAdd may partition
@@ -109,4 +111,4 @@ class MegaMoeNumericsOptions:
 
     partial_weight_grad_dtype: Literal["native", "float32"] | None = None
     apply_probs_before_fc2: bool = False
-    token_reduction: Literal["default", "expert_order_fp32"] = "default"
+    token_reduction: Literal["default", "expert_order_fp32"] | None = None

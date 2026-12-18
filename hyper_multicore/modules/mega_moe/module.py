@@ -31,7 +31,7 @@ from hyper_multicore import shmem
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation,
 )
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 from ..module import MulticoreModule
 from .backends import get_backend
@@ -49,9 +49,10 @@ from .spec import (
     _grow_source_capacity,
     _resolve_capacity_factors,
 )
+from .preset import DEFAULT_PRESET, apply_tuning_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
-from .schedule import resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
+from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
 
 
 
@@ -94,8 +95,8 @@ def _resolve_activation_parameters(
     return activation_parameters
 
 
-def _resolve_expert_options(precision, activation, numerics_options, tuning_options):
-    """Validate options that bind numerical semantics and scheduling for the module."""
+def _validate_expert_options(precision, numerics_options, tuning_options):
+    """Validate caller-owned options before resolving dependent defaults."""
     if numerics_options is not None and not isinstance(numerics_options, MegaMoeNumericsOptions):
         raise TypeError("numerics_options must be MegaMoeNumericsOptions or None")
     if tuning_options is not None and not isinstance(tuning_options, MegaMoeTuningOptions):
@@ -108,16 +109,30 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     if numerics.partial_weight_grad_dtype not in (None, "native", "float32"):
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
+    return numerics, tuning
+
+
+def _resolve_expert_options(precision, activation, numerics_options, tuning_options, preset, recompute, *, shared):
+    """Validate options that bind numerical semantics and scheduling for the module."""
+    numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
+    transport = requested_transport()
+    indexed = precision == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
+    wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
+    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
+    tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
+    if numerics.token_reduction is None:
+        numerics = replace(numerics, token_reduction=defaults.numerics_options.token_reduction)
     if numerics.token_reduction not in ("default", "expert_order_fp32"):
         raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
-    if tuning.dispatch_mode is None:
-        tuning = replace(tuning, dispatch_mode="push" if tuning.expert_placement is not None else "pull")
-    scheduler = validate_schedule_options(tuning.scheduler, precision=precision)
+    scheduler = validate_schedule_options(
+        tuning.scheduler, defaults=defaults.tuning_options.scheduler, shared=shared,
+        replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
+    )
     _validate_precision_schedule(precision, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
-    return numerics, tuning, scheduler, activation_parameters
+    return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 
 def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
@@ -211,13 +226,11 @@ def _resolve_route_fusion(tuning, compute_split, indexed):
     """Indexed routes can reserve source tokens and destination rows independently."""
     if tuning.route_mode not in ("exact", "bounded_device"):
         raise ValueError("route_mode must be exact or bounded_device")
-    if tuning.fuse_route_metadata is not None and not isinstance(tuning.fuse_route_metadata, bool):
+    if not isinstance(tuning.fuse_route_metadata, bool):
         raise TypeError("fuse_route_metadata must be a bool")
     if tuning.fuse_route_metadata and compute_split is not None:
         raise ValueError("fuse_route_metadata requires whole-expert MXFP8")
     _validate_device_route_options(tuning, indexed)
-    if tuning.fuse_route_metadata is None:
-        return indexed and tuning.route_mode == "bounded_device" and compute_split is None
     return tuning.fuse_route_metadata
 
 
@@ -238,11 +251,8 @@ def _validate_replay_precision(replay_dtype, dispatch_dtype, recompute):
         raise ValueError('MXFP8 input replay requires permute=True')
 
 
-def _resolve_dispatch_options(tuning, precision, numerics, recompute):
-    """Resolve indexed transport and validate forward and backward payload types."""
-    transport = requested_transport()
-    indexed = (precision == "mxfp8" and numerics.apply_probs_before_fc2
-               and transport != "mte")
+def _validate_dispatch_options(tuning, indexed, numerics, recompute):
+    """Validate forward and backward payload types after applying the preset."""
     if numerics.token_reduction == "expert_order_fp32" and not indexed:
         raise ValueError("expert_order_fp32 requires indexed MXFP8, UDMA and FC2 preweighting")
     dispatch_dtype = tuning.forward_dispatch_dtype
@@ -256,31 +266,15 @@ def _resolve_dispatch_options(tuning, precision, numerics, recompute):
     if backward_dtype == "mxfp8" and not indexed:
         raise ValueError('MXFP8 backward Dispatch requires UDMA, FC2 preweighting and indexed Dispatch')
     _validate_replay_precision(tuning.input_replay_dtype, dispatch_dtype, recompute)
-    return transport, indexed, dispatch_dtype, backward_dtype
-
-
-def _resolve_routed_replay(scheduler, replay, whole_expert):
-    """Apply early columns only when the routed replay schedule is active."""
-    count = scheduler.early_replay_quant_experts
-    routed = replay and scheduler.priority.routed and (
-        not whole_expert or scheduler.queue_ready_lookahead == 8 or bool(count))
-    if count and not (routed and whole_expert):
-        raise ValueError('Positive early_replay_quant_experts requires whole-expert MXFP8 input replay '
-                         'and routed priority')
-    if count is None:
-        count = 2 if routed and whole_expert else 0
-    return routed, count
 
 
 def _expert_specification(
     hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
     numerics, tuning, scheduler, recompute, activation_parameters, placement_options,
     shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
-    transport, indexed, dispatch_dtype, backward_dtype,
+    transport, indexed,
 ):
     """Bind validated constructor options into immutable execution choices."""
-    replay = precision == "mxfp8" and recompute.permute and (tuning.dispatch_mode == "pull" or indexed)
-    routed, early_count = _resolve_routed_replay(scheduler, replay, compute_split is None)
     return {
         'recompute': recompute,
         "route_mode": tuning.route_mode,
@@ -312,8 +306,8 @@ def _expert_specification(
         "fuse_backward_epilogue": precision == "mxfp8",
         "fuse_token_permute": indexed,
         "fuse_token_unpermute": indexed,
-        "forward_dispatch_dtype": dispatch_dtype,
-        "backward_dispatch_dtype": backward_dtype,
+        "forward_dispatch_dtype": tuning.forward_dispatch_dtype,
+        "backward_dispatch_dtype": tuning.backward_dispatch_dtype,
         "input_replay_dtype": tuning.input_replay_dtype,
         "precision": precision,
         **placement_options,
@@ -321,9 +315,9 @@ def _expert_specification(
         "udma_dual_qp": None,
         "pair_peer_puts": None if compute_split is None else False,
         "ready_depth": scheduler.queue_ready_lookahead,
-        "prioritize_routed": routed,
+        "prioritize_routed": scheduler.priority.routed,
         "schedule_policy": scheduler.policy or "auto",
-        "early_replay_quant_experts": early_count,
+        "early_replay_quant_experts": scheduler.early_replay_quant_experts,
         "forward_schedule": scheduler.forward,
         "backward_schedule": scheduler.backward,
         "batch_experts": bool(scheduler.batch_experts),
@@ -369,10 +363,13 @@ class MegaMoeExperts(MulticoreModule):
         tuning_options: MegaMoeTuningOptions | None = None,
         recompute_options: MegaMoeRecomputeOptions | None = None,
         shared_intermediate_size: int | None = None,
+        preset: str | None = DEFAULT_PRESET,
     ) -> None:
         """Initialize a parameterless lazy execution owner.
 
         Args:
+            preset: "aiv_bound" selects defaults for whole-expert indexed MXFP8.
+                Explicit options take precedence. None keeps base settings on all paths.
             hidden_size: Input and output hidden dimension.
             intermediate_size: Intermediate dimension per expert after activation.
             num_experts: Global routed-expert count.
@@ -399,24 +396,23 @@ class MegaMoeExperts(MulticoreModule):
         Numerical choices and tuning options are fixed for this instance.
         Construct another executor to change them.
         """
-        numerics, tuning, scheduler, activation_parameters = _resolve_expert_options(
-            precision, activation, numerics_options, tuning_options,
+        recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
+        numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
+            precision, activation, numerics_options, tuning_options, preset, recompute,
+            shared=shared_intermediate_size is not None,
         )
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, precision, shared_intermediate_size,
         )
         planner, ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, num_experts)
-        recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
-        transport, indexed, dispatch_dtype, backward_dtype = _resolve_dispatch_options(
-            tuning, precision, numerics, recompute,
-        )
+        _validate_dispatch_options(tuning, indexed, numerics, recompute)
         if compute_split is not None:
             _validate_wave_transport(tuning, recompute)
         specification = _expert_specification(
             hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
             numerics, tuning, scheduler, recompute, activation_parameters, placement_options,
             shared_intermediate_size, shared_stage_endpoints, compute_split, shared_compute_split,
-            transport, indexed, dispatch_dtype, backward_dtype,
+            transport, indexed,
         )
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
