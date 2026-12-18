@@ -203,8 +203,9 @@ Combine 等其余任务保持 FIFO 顺序。若任一配对不满足上述条件
 其余专家的列量化保留在候选队列。主队列按任务数扩展就绪查看范围，最大为 256。
 X 列量化仍需等待输入就绪，dW1 仍需等待列量化完成。
 
-同一路径开启反向尾处理融合且直接写入 FP32 权重梯度时，`BackwardRestoreDx` 按 token 行分给 AIV0 和 AIV1。
-每行由一个 worker 按原顺序归并 top-k，仍等待 Combine 和已融合的共享专家 dX 完成。
+同一路径开启反向尾处理融合且直接写入 FP32 权重梯度时，dX 恢复任务按 token 行分给 AIV0 和 AIV1。
+每行由一个 worker 按 `token_reduction` 配置的顺序归并 Top-K。默认任务为 `BackwardRestoreDx`，
+按专家顺序归并时为 `BackwardRestoreDxExpertOrder`。两者均等待 Combine 和已融合的共享专家 dX 完成。
 其他反向尾处理配置继续由 AIV0 恢复 dX。
 
 BF16 离线生成路径还使用 RATR（Rank-Aware Tile Reordering），按目标 rank 交错排列 dispatch/combine
@@ -277,6 +278,14 @@ BF16 的 FC2 前加权路径在逻辑图中声明概率读写，再进行 loweri
 Push 在发布 token 通信通知之前完成概率 PUT，Pull 在更新本地 dispatch 依赖计数之前完成 token 与概率 GET。
 消费者等待条件涵盖 token 与概率数据可消费，不能只以其中一种传输的完成作为依据。
 
+MXFP8 的 FC2 前加权路径在 `SwigluGradQuant` 内计算概率梯度。
+[反向适配器](../../hyper_multicore/ops/common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h)
+复用[单独锁定的 ops-nn 内核](../../hyper_multicore/_build/dependencies.lock.json)，按行执行 FP32 AR 规约。
+整行所需 UB 包括两路双缓冲 BF16 输入、FP32 乘积和双缓冲输出队列。
+能复用量化输入队列时按多行成批处理。超过队列容量时，由 CANN 内核等待向量计算和输出搬运完成，
+再重新划分 UB，每次处理一行。只有整行所需空间超过 UB 容量时才沿特征维分块，
+按块累加部分和。提前分块会改变 FP32 加法顺序。
+
 ### 任务选项与参数校验
 
 数学、遍历、传输内容和通信引擎分别表达；依赖轮询间隔由执行配置的独立字段承载。
@@ -342,6 +351,21 @@ MXFP8 Push 在工作区内复用接收区的量化数据和 scale 视图，堆�
 多卡设备路由在当前设备上沿调用流执行且无需扩容时，索引 Push 将本次调用流传给工作区的申请与归还。
 Push 反向在申请工作区时获取本次反向的执行流，用于下发描述符和归还工作区。
 正反向各自获取执行流，跨流复用仍等待上一次归还记录的完成事件。
+
+[按专家顺序归并](../mega_moe.md#按专家顺序归并)时，独立 Metadata 与融合路由在打包 Dispatch 记录时，
+同时写出本次正反向共用的 INT32 行号表，额外占用 `4 × T × K` 字节。每个槽位只读本 token 的逻辑专家 ID，
+以较小 ID 数加上此前相同 ID 数确定目标位置，写入最终 Combine 行号。跨核写入无冲突，原始映射仍用于输入重算、通信和概率梯度恢复。
+排名比较量为 `O(T × K²)`，大 K 需一并评估路由打包成本。
+
+正反向描述符中的 `reduction_span` 为零时沿用原有归并。否则以当前 rank 的实际源槽位数除以设备 AIV 数向上取整，
+与确定性 ScatterAdd 和 IndexAdd 仅沿行分核时的分段一致。宽 H、小 token 数下，Native 可能沿列分核，
+此时 MegaMoE 仍沿用上述公式。跨段 token 在 UB 内按段序合并 FP32 部分和。分块只切 H，保留完整 K 维。
+分段与工作区容量和调度并行度无关。前向按 AIV、反向按 RestoreDx 逻辑任务分配连续 token 行，各自向 FullLoad
+传入全局首行和本任务行数，避免动态调度时用物理核编号计算读写位置。
+
+前向索引表位于可选的路由操作数和原有映射、输出对之前，索引 Dispatch 与 Wave 参数位置相对尾部保持不变。
+训练时由 autograd 保存每次调用的行号表，反向仅替换 RestoreDx 的索引操作数。该任务沿用 Combine 完成事件和
+可选的 SharedDx 依赖，不使用前向归并事件。两种策略的队列和完成计数相同。
 
 开启[前向路由准备融合](../mega_moe.md#前向路由准备融合)时，Host 按共同上界准备工作区。
 本次调用独立持有 mapping、索引记录和行与元素偏移，反向只保留需要的部分。

@@ -86,10 +86,10 @@ __aicore__ inline void ExecuteMxSwiGLUAxes(const MxQuantDescriptor& r, AscendC::
 }
 
 template <bool Clamp, bool Weighted = false>
-__aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
-                                          GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
-                                          GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability = nullptr,
-                                          GM_ADDR origin = nullptr, GM_ADDR grad_probability = nullptr) {
+__aicore__ inline __attribute__((noinline)) void ExecuteMxSwiGLUGrad(
+    const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count, GM_ADDR source, GM_ADDR gradient,
+    GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability = nullptr,
+    GM_ADDR origin = nullptr, GM_ADDR grad_probability = nullptr) {
   SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
   tiling.usedCoreNum = r.worker_count;
   tiling.totalRows = count;
@@ -103,14 +103,18 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
   tiling.nTiles = MxQuantCeil(tiling.dimN, tiling.tileN);
   tiling.alpha = 1.0f;
   tiling.clampLimit = r.clamp_limit;
-  // Match the CANN provider's queue-bounded probability-gradient tiling.
-  // A full row avoids per-chunk Vector-to-Scalar reduction synchronization.
-  // If a row exceeds the input queue, keep one token per batch: the provider's
-  // multi-chunk fallback has one scalar accumulator, not one per token.
-  const int64_t half_tile = tiling.tileM * tiling.tileN;
-  tiling.gradWeightTileH = tiling.dimN < half_tile ? tiling.dimN : half_tile;
-  const int64_t batch_tokens = half_tile / tiling.gradWeightTileH;
-  tiling.gradWeightTileTokens = batch_tokens < tiling.tileM ? batch_tokens : tiling.tileM;
+  if constexpr (Weighted) {
+    using SwigluBackwardGroupQuantWithDualAxisMx::DB_BUFFER;
+    using SwigluBackwardGroupQuantWithDualAxisMx::UB_BLOCK_SIZE;
+    // Match CANN's dP reduction order: two double-buffered BF16 inputs, FP32 products and output queue.
+    constexpr int64_t bytes_per_column = 2 * DB_BUFFER * sizeof(bfloat16_t) + sizeof(float);
+    const int64_t row_bytes = tiling.dimN * bytes_per_column + DB_BUFFER * UB_BLOCK_SIZE;
+    const int64_t queue_elements = tiling.tileM * tiling.tileN;
+    tiling.gradWeightTileH = row_bytes <= AscendC::GetUBSizeInBytes() ? tiling.dimN : queue_elements;
+    // Batch only within the existing input queue. Wider rows reuse the UB one row at a time.
+    const int64_t rows = tiling.dimN > queue_elements ? 1 : queue_elements / tiling.dimN;
+    tiling.gradWeightTileTokens = rows < tiling.tileM ? rows : tiling.tileM;
+  }
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
     bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
     op(&tiling, &pipe, r.worker_index);
@@ -206,6 +210,16 @@ __aicore__ inline void ExecuteMxSwiGLUForwardRange(const MxQuantDescriptor& r, A
   }
 }
 
+__aicore__ inline void OffsetMxQuantOutputs(const MxQuantDescriptor& r, int64_t expert_start, int64_t row_begin,
+    GM_ADDR& row, GM_ADDR& row_scale, GM_ADDR& column, GM_ADDR& column_scale) {
+  const int64_t start = expert_start + row_begin;
+  const int64_t width = r.columns;
+  if (row) row += start * width;
+  if (column) column += start * width;
+  if (row_scale) row_scale += start * (width / 32);
+  if (column_scale) column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
+}
+
 __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                          GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale,
                                          int64_t expert_start, int64_t row_begin, int64_t count, MxQuantAxes axes,
@@ -218,10 +232,7 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
   const int64_t source_width = r.task_type == MX_SWIGLU_TASK ? 2 * width : width;
   source += start * source_width * (input_scale ? 1 : sizeof(bfloat16_t));
   if (input_scale) input_scale += start * (width / 32);
-  if (row) row += start * width;
-  if (column) column += start * width;
-  if (row_scale) row_scale += start * (width / 32);
-  if (column_scale) column_scale += (expert_start / 64 + r.expert_index + row_begin / 64) * width * 2;
+  OffsetMxQuantOutputs(r, expert_start, row_begin, row, row_scale, column, column_scale);
 #if (__NPU_ARCH__ == 3510)
   const int64_t overflow_mode = AscendC::GetCtrlSpr<60, 60>();
 #endif
@@ -253,6 +264,12 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
 #endif
 }
 
+__aicore__ inline bool IsMxQuantRangeValid(int64_t begin, int64_t rows, int64_t total) {
+  if (begin < 0 || rows < 0 || begin > total || rows > total - begin) return false;
+  // Only the final range may end inside a column-scale group.
+  return begin % 64 == 0 && (rows % 64 == 0 || rows == total - begin);
+}
+
 __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
                                      GM_ADDR group_list, GM_ADDR row, GM_ADDR row_scale,
                                      GM_ADDR column, GM_ADDR column_scale,
@@ -272,14 +289,13 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
   }
   if (row_count == -1 && row_begin == 0) {
     row_count = count;
-  } else if (row_begin < 0 || row_count < 0 || row_begin > count || row_count > count - row_begin ||
-             row_begin % 64 != 0 || (row_count % 64 != 0 && row_count != count - row_begin)) {
+  } else if (!IsMxQuantRangeValid(row_begin, row_count, count)) {
     AscendC::Trap();
     return;
   }
   ExecuteMxQuantRange(r, source, gradient, row, row_scale, column, column_scale,
                       start, row_begin, row_count, axes, row_quant_ub_bytes,
-                                      probability, origin, grad_probability, input_scale);
+                      probability, origin, grad_probability, input_scale);
 }
 
 // Whole-expert and Wave queues share the quantization provider.

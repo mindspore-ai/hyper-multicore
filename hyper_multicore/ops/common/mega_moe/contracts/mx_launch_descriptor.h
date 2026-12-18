@@ -61,7 +61,9 @@ struct MxLaunchDescriptor {
   uint32_t source_quant_event;
   uint32_t shared_x_event, shared_tile_rows, replay_slot, replay_ready;
   uint32_t route_event, route_mask, route_bound, route_receive_bound;
+  uint32_t reduction_span;  // Routes per deterministic FP32 segment for Y or dX, zero for slot order.
 };
+static_assert(offsetof(MxLaunchDescriptor, reduction_span) == 804, "Reduction span offset mismatch");
 static_assert(sizeof(MxLaunchDescriptor) == 808, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 

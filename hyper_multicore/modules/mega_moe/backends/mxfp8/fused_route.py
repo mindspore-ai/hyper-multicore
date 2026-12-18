@@ -80,6 +80,7 @@ def allocate_route(
         maximum_received_slots=capacity, metadata=metadata,
         local_preparation=prepare_local() if prepare_local is not None else None,
         indexed_dispatch=True, dispatch_records=records,
+        reduction_mapping=torch.empty_like(mapping) if spec.reduction_cores else None,
         caller_stream=torch.npu.current_stream(hidden.device), route_operands=operands,
         route_mask=mask | _INDEXED_SOURCE_MASK | _MXFP8_SOURCE_MASK,
     )

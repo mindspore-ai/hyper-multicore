@@ -1,0 +1,121 @@
+--- a/moe/moe_init_routing_v2_grad/op_kernel/arch35/moe_init_routing_v2_grad_base_arch35.h
++++ b/moe/moe_init_routing_v2_grad/op_kernel/arch35/moe_init_routing_v2_grad_base_arch35.h
+@@ -199,5 +199,5 @@
+ }
+ 
+-template <typename T, typename U, bool withInit>
++template <typename T, typename U, bool withInit, bool serialK = false>
+ __aicore__ inline void SequenceReduceSum(__ubuf__ T* inputAddr, __ubuf__ U* outputAddr, int64_t currentN,
+                                          int64_t currentK, int64_t currentH, int64_t currentHAlign,
+@@ -248,5 +248,5 @@
+                 // K维度4路分块处理
+                 uint16_t kBlock = 0;
+-                while (kBlock + 3 < kLoopCount) {
++                while (!serialK && kBlock + 3 < kLoopCount) {
+                     LoadOneTensorForDtypeT(inputAddr, x0_0, pregMain,
+                                            nInputOffset + hOffset + (kBlock + 0) * nOutputStride);
+@@ -351,5 +351,5 @@
+                 }
+                 uint16_t kBlockTail = 0;
+-                while (kBlockTail + 3 < kLoopCount) {
++                while (!serialK && kBlockTail + 3 < kLoopCount) {
+                     RegTensor<float> x0, x1, x2, x3;
+                     LoadOneTensorForDtypeT(inputAddr, x0, pregLoop,
+--- a/moe/moe_init_routing_v2_grad/op_kernel/arch35/moe_init_routing_v2_grad_full_load.h
++++ b/moe/moe_init_routing_v2_grad/op_kernel/arch35/moe_init_routing_v2_grad_full_load.h
+@@ -19,5 +19,5 @@
+ 
+ namespace MoeInitRoutingV2Grad {
+-template <typename T, int64_t Mode = 0>
++template <typename T, int64_t Mode = 0, bool expertOrder = false>
+ class MoeInitRoutingV2GradFullLoadCompute {
+ public:
+@@ -30,10 +30,19 @@
+     __aicore__ inline void Init(GM_ADDR gradExpandedX, GM_ADDR expandedRowIdx, GM_ADDR gradX, TPipe* tPipe)
+     {
+-        auto blockIdx = GetBlockIdx();
+-
+-        this->singleN =
+-            (blockIdx == td_->numBlocks - 1) ? (td_->n - td_->nBlockFactor * (td_->numBlocks - 1)) : td_->nBlockFactor;
+-        int64_t indexGmOffset = td_->nBlockFactor * blockIdx * td_->k;
+-        int64_t outputGmOffset = td_->nBlockFactor * blockIdx * td_->h;
++        int64_t firstRow;
++        if constexpr (expertOrder) {
++            // HMC schedules logical row ranges independently of physical AIV IDs.
++            firstRow = td_->firstRow;
++            this->singleN = td_->nBlockFactor;
++            if (td_->partials) {
++                tPipe->InitBuffer(partialBuffer, td_->partials * td_->hUbFactor * sizeof(float));
++            }
++        } else {
++            auto blockIdx = GetBlockIdx();
++            firstRow = td_->nBlockFactor * blockIdx;
++            this->singleN = blockIdx == td_->numBlocks - 1 ? td_->n - firstRow : td_->nBlockFactor;
++        }
++        int64_t indexGmOffset = firstRow * td_->k;
++        int64_t outputGmOffset = firstRow * td_->h;
+         inputGm.SetGlobalBuffer((__gm__ T*)gradExpandedX);
+         indexGm.SetGlobalBuffer((__gm__ int32_t*)expandedRowIdx + indexGmOffset);
+@@ -70,5 +79,5 @@
+     {
+         CopyIn(indexOffset, inputOffset, currentN, currentH, currentHAlign);
+-        Compute(currentN, currentH, currentHAlign);
++        Compute(indexOffset, currentN, currentH, currentHAlign);
+         CopyOut(outputOffset, currentN, currentH, currentHAlign);
+     }
+@@ -106,5 +115,37 @@
+     }
+ 
+-    __aicore__ inline void Compute(int64_t currentN, int64_t currentH, int64_t currentHAlign)
++    __aicore__ inline void ReduceOrdered(__ubuf__ T* input, __ubuf__ T* output, int64_t indexOffset,
++                                          int64_t rows, int64_t width, int64_t stride)
++    {
++        const int64_t first = td_->firstRow * td_->k + indexOffset;
++        const int64_t span = td_->span;
++        if (!td_->partials || first / span == (first + rows * td_->k - 1) / span) {
++            SequenceReduceSum<T, T, true, true>(input, output, rows, td_->k, width, stride, td_->k);
++            return;
++        }
++        auto parts = (__ubuf__ float*)partialBuffer.Get<float>().GetPhyAddr();
++        for (int64_t i = 0; i < rows; ++i) {
++            auto x = input + i * td_->k * stride;
++            auto y = output + i * stride;
++            const int64_t offset = first + i * td_->k;
++            if (offset / span == (offset + td_->k - 1) / span) {
++                SequenceReduceSum<T, T, true, true>(x, y, 1, td_->k, width, stride, td_->k);
++                continue;
++            }
++            // Deterministic scatter merges contiguous FP32 segment sums in row order.
++            int64_t count = 0;
++            for (int64_t j = 0; j < td_->k;) {
++                const int64_t remaining = span - (offset + j) % span;
++                const int64_t length = remaining < td_->k - j ? remaining : td_->k - j;
++                SequenceReduceSum<T, float, true, true>(x + j * stride, parts + count * stride,
++                                                         1, length, width, stride, length);
++                j += length;
++                ++count;
++            }
++            SequenceReduceSum<float, T, true, true>(parts, y, 1, count, width, stride, count);
++        }
++    }
++
++    __aicore__ inline void Compute(int64_t indexOffset, int64_t currentN, int64_t currentH, int64_t currentHAlign)
+     {
+         LocalTensor<T> inputUb = inputQueue.template DeQue<T>();
+@@ -113,5 +154,9 @@
+         __ubuf__ T* outputUbAddr = (__ubuf__ T*)outputUb.GetPhyAddr();
+ 
+-        SequenceReduceSum<T, T, true>(inputUbAddr, outputUbAddr, currentN, td_->k, currentH, currentHAlign, td_->k);
++        if constexpr (expertOrder) {
++            ReduceOrdered(inputUbAddr, outputUbAddr, indexOffset, currentN, currentH, currentHAlign);
++        } else {
++            SequenceReduceSum<T, T, true>(inputUbAddr, outputUbAddr, currentN, td_->k, currentH, currentHAlign, td_->k);
++        }
+ 
+         inputQueue.FreeTensor(inputUb);
+@@ -133,4 +178,5 @@
+ 
+     const MoeInitRoutingV2GradRegbaseFullLoadTilingData* __restrict td_;
++    TBuf<TPosition::VECCALC> partialBuffer;
+     GlobalTensor<T> inputGm;
+     GlobalTensor<int32_t> indexGm;

@@ -200,18 +200,29 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         launch->buffer_bytes[output] != rows * token_bytes ||
         launch->buffer_bytes[MX_FORWARD_COMBINE_OUTPUT] / token_bytes < rows * top_k) AscendC::Trap();
     if (rows == 0) return;
-    const auto blocks = TileTokenUnpermute(rows, hidden, top_k, vector_num);
+    const auto span = launch->reduction_span;
+    const auto blocks = TileTokenUnpermute(rows, hidden, top_k, vector_num, span != 0);
     if (worker_id_ >= blocks.count) return;
     WaitForDependency(launch->unpermute_event, 1);
     const bool profile = isTaskProfileMode(mode);
     const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
     const uint64_t start = profile ? recorder.Now() : (sparse ? recorder.Stamp() : 0);
-    UnpermuteTokens(input_list[MX_FORWARD_COMBINE_OUTPUT], input_list[mapping], input_list[output],
-                    rows, hidden, top_k, launch->unpermute_ub_bytes, blocks);
+    const auto input = input_list[MX_FORWARD_COMBINE_OUTPUT];
+    if (span) {
+      const auto order = mapping - 1 - (launch->route_event ? MulticoreMx::ROUTE_OPERANDS : 0);
+      const int64_t first = worker_id_ * blocks.factor;
+      const int64_t length = worker_id_ + 1 == blocks.count ? rows - first : blocks.factor;
+      MulticoreMx::UnpermuteTokensExpertOrder(input, input_list[order], input_list[output], rows,
+                                             hidden, top_k, launch->unpermute_ub_bytes, first, length, span);
+    } else {
+      UnpermuteTokens(input, input_list[mapping], input_list[output], rows, hidden, top_k,
+                      launch->unpermute_ub_bytes, blocks);
+    }
+    const uint32_t stage = span ? 0x1001A : 0x1000D;
     if (profile) {
-      recorder.Record(0x1000D, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      recorder.Record(stage, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     } else if (sparse) {
-      recorder.RecordSparse(0x1000D, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Stamp());
+      recorder.RecordSparse(stage, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Stamp());
     }
   }
 #endif
@@ -1334,6 +1345,14 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
        launch->hidden <= 0 || launch->local_tokens <= 0 || launch->unpermute_ub_bytes == 0 ||
        operands < MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 2 +
                                   (indexed ? forward_tail : 0))) AscendC::Trap();
+  if (!launch->reduction_span) return;
+  if (!indexed || !launch->unpermute_ub_bytes) AscendC::Trap();
+  if constexpr (!Backward) {
+    const uint32_t mapping = operands - forward_tail - 2;
+    const uint32_t prefix = launch->route_event ? MulticoreMx::ROUTE_OPERANDS : 0;
+    if (!launch->unpermute_event || mapping <= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + prefix ||
+        launch->buffer_bytes[mapping - prefix - 1] != launch->buffer_bytes[mapping]) AscendC::Trap();
+  }
 }
 
 __aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,

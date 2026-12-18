@@ -157,6 +157,8 @@ class Resources(_MegaMoeExecutionResources):
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
+        if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
+            raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)

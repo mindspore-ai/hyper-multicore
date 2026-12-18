@@ -64,7 +64,7 @@ output = experts(
 | `ep_group` | `None` | HCCL EP 组。独立单进程可省略。分布式多进程需显式传入 EP 组，包括单成员子组 |
 | `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"` |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
-| `numerics_options` | `None` | 路由概率加权位置及 partial dW 精度 |
+| `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
 | `recompute_options` | `None` | 默认保存前向状态。MXFP8 可配置[选择性重算](#选择性重算) |
 | `tuning_options` | `None` | 选择[公开实验性配置](#公开实验性调优配置) |
 | `shared_intermediate_size` | `None` | 设为共享专家的激活后宽度 (I_s) 时启用 MXFP8 共享专家，须为 64 的正整数倍 |
@@ -221,9 +221,41 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
 | `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
+| `MegaMoeNumericsOptions.token_reduction` | `"default"` | 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
 
 SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
+
+### 按专家顺序归并
+
+当参考实现按逻辑专家 ID 稳定排序、在 FC2 前加权，前向用确定性 FP32 `scatter_add_` 恢复输出，
+反向用确定性 BF16 `index_add_` 恢复输入梯度时，可选择以下配置。
+
+```python
+from hyper_multicore import MegaMoeNumericsOptions
+
+numerics_options = MegaMoeNumericsOptions(
+    apply_probs_before_fc2=True,
+    token_reduction="expert_order_fp32",
+)
+```
+
+将此对象传给 `MegaMoeExperts` 的 `numerics_options`。该选项要求 Ascend 950PR&950DT系列产品、
+MXFP8 专家计算和 UDMA 索引 Dispatch。Pull 支持 BF16 或 MXFP8 前向通信，Push 要求 MXFP8 前向通信。
+保留原有通信和重算约束。逻辑专家 ID 须可由 FP32 精确表示。归并支持沿隐藏维度分块，
+隐藏维度遵循 MXFP8 的通用约束。
+
+当隐藏维度超出确定性 ScatterAdd 的整行分块容量（例如 248 KiB UB 下，按 64 对齐的隐藏维度超过 9856），
+且本地实际输入 token 数与 Top-K 的乘积小于设备 AIV 核数的 4 倍时，Native 可能沿列分核，
+改变 FP32 累加的分段边界。此时 MegaMoE 仍按原有分段顺序执行，不保证路由输出和输入梯度与 Native 逐位一致。
+
+`TokenUnpermuteExpertOrder` 和 `BackwardRestoreDxExpertOrder` 分别归并路由输出和路由输入梯度。
+两个任务都先在段内按序累加，再按段序合并 FP32 部分和，最后转为 BF16。启用共享专家融合时，
+路由输入梯度转为 BF16 后再与共享输入梯度相加。概率梯度仍按原始 Top-K 槽位恢复。
+
+每次调用生成一张额外的 INT32 行号表，占用 `4 × T × K` 字节。需要反向时保留至本次调用的反向归并，
+例如 T=4096、K=8 时为 128 KiB。全局确定性开关不会自动切换策略。默认值沿用
+`TokenUnpermute` 和 `BackwardRestoreDx`，不生成额外索引。
 
 ### 裁剪与概率加权
 
@@ -275,6 +307,10 @@ d_a = BF16(FP32(d_fc2_input) * p)
 `dW2` 使用前向实际送入 FC2 的加权激活。checkpoint 重算执行相同的裁剪位置、概率位置和两处 BF16 舍入。
 
 MXFP8 前加权时，概率乘法在激活量化前执行，dW2 使用 FC2 实际消费的激活。
+每条路由的概率梯度由未加权的 BF16 激活与 FC2 输入梯度做 FP32 点积得到，
+沿专家中间维度按 CANN 双轴 SwiGLU 反向算子的顺序规约。概率为零时仍计算该梯度。
+`token_reduction` 控制跨路由的输出和输入梯度归并，不改变这个点积的顺序。
+与使用旧版标量规约的参考算子对比时，概率梯度可能存在 FP32 末位差异。
 切换加权位置会改变舍入与量化边界，须与模型数值语义对齐。
 
 ## 训练与资源管理

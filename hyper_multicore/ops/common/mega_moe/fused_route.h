@@ -6,7 +6,7 @@
 #include "data_plane/rma.h"
 #include "invocation_protocol.h"
 #include "route_metadata.h"
-#include "simt_api/asc_simt.h"
+#include "adapters/arch35/expert_order.h"
 
 namespace MulticoreMx::route {
 namespace transport = hyper_multicore::shmem::data_plane;
@@ -22,10 +22,6 @@ constexpr int kHistogramWords = 8192;
 constexpr int kMaxBuckets = 2048;
 constexpr int kScanWords = kThreads + kThreads / 16;
 constexpr int kMaxRuns = kHistogramWords / kThreads;
-
-__simt_callee__ inline int64_t ExpertId(Global ids, bool wide, int slot) {
-  return wide ? reinterpret_cast<__gm__ int64_t *>(ids)[slot] : ids[slot];
-}
 
 // A run owns consecutive slots, so its ordinal is a stable secondary key.
 // Ignore invalid IDs until every peer has published. SourceTotal detects the missing slots.
@@ -127,7 +123,7 @@ __simt_vf__ __launch_bounds__(256) inline void ApplyTilePrefix(
 }
 
 __simt_vf__ __launch_bounds__(256) inline void Scatter(
-    Global ids, bool wide, Global probabilities, Global mapping, Global records,
+    Global ids, bool wide, Global probabilities, Global mapping, Global records, Global order,
     Local hist, Local within, Local base, int lane, int slots, int span, int experts, int topk,
     int runs, int pitch, bool cache) {
   for (int i = threadIdx.x; i < span; i += kThreads) {
@@ -143,6 +139,7 @@ __simt_vf__ __launch_bounds__(256) inline void Scatter(
     } else {
       row = mapping[slot];
     }
+    if (order) order[ExpertOrderSlot(ids, wide, slot, topk, id)] = row;
     records[2LL * row] = slot / topk;
     records[2LL * row + 1] = probabilities[slot];
   }
@@ -336,7 +333,7 @@ __aicore__ inline void Reject(const __gm__ MxLaunchDescriptor *launch, GM_ADDR e
 
 struct LocalRoute {
   GM_ADDR *args;
-  Global mapping, records;
+  Global mapping, records, order;
   int lane, workers, slots, span, experts, topk, count_bytes;
   int runs, pitch;
   bool wide, cache;
@@ -348,6 +345,7 @@ struct LocalRoute {
     const int first = pair - ROUTE_OPERANDS;
     args = inputs + first;
     mapping = reinterpret_cast<Global>(inputs[pair]);
+    order = launch->reduction_span ? reinterpret_cast<Global>(inputs[first - 1]) : nullptr;
     records = reinterpret_cast<Global>(inputs[pair + 2]);
     slots = launch->buffer_bytes[pair] / sizeof(int32_t);
     // Trade runs for buckets, skewing consecutive runs across UB banks.
@@ -410,7 +408,7 @@ struct LocalRoute {
 
   __aicore__ inline void Pack() const {
     if (lane < workers)
-      asc_vf_call<Scatter>(dim3(kThreads), Data(ROUTE_IDS), wide, Data(ROUTE_PROBS), mapping, records,
+      asc_vf_call<Scatter>(dim3(kThreads), Data(ROUTE_IDS), wide, Data(ROUTE_PROBS), mapping, records, order,
                            hist, within, base, lane, slots, span, experts, topk, runs, pitch, cache);
   }
 };

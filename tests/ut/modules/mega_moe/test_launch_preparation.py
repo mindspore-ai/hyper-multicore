@@ -146,6 +146,26 @@ def test_indexed_backward_has_its_own_launch_format():
     assert (record.version, record.wave_buffer, record.buffer_count) == (11, len(buffers) - 2, len(buffers))
 
 
+def test_ordered_backward_uses_no_forward_event(monkeypatch):
+    """Backward uses the RestoreDx task dependencies and the actual route span."""
+    monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 253952)
+    runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
+    buffers = [torch.empty(64)] * 41
+    cache = OrderedDict()
+    spec = specification()
+    args = (buffers, runtime, events, spec)
+    for span in (0, 65, 64):
+        tensor = prepare_mxfp8_launch(*args, direction='backward', cache=cache,
+                                      indexed_dispatch=True, reduction_span=span)
+        record = MxLaunchDescriptor.from_buffer_copy(tensor.numpy().tobytes())
+        assert (record.unpermute_event, record.unpermute_top_k, record.reduction_span) == (0, 0, span)
+        assert record.unpermute_ub_bytes == (253952 if span else 0)
+    with pytest.raises(ValueError, match="indexed"):
+        prepare_mxfp8_launch(*args, direction='backward', reduction_span=65)
+    with pytest.raises(ValueError, match="indexed"):
+        prepare_mxfp8_launch(*args, indexed_dispatch=True, reduction_span=65)
+
+
 def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
     """Bind the forward stage to this graph's Combine event and Top-K."""
     monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 253952)
@@ -160,6 +180,12 @@ def test_launch_cache_distinguishes_token_unpermute(monkeypatch):
     record = MxLaunchDescriptor.from_buffer_copy(enabled.numpy().tobytes())
     assert (record.version, record.unpermute_event, record.unpermute_top_k) == (9, 32, spec.top_k)
     assert record.unpermute_ub_bytes == 253952
+    assert record.reduction_span == 0
+    ordered = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
+                                   indexed_dispatch=True, unpermute_event=32, reduction_span=506)
+    assert ordered is not enabled
+    assert MxLaunchDescriptor.reduction_span.offset == 804
+    assert MxLaunchDescriptor.from_buffer_copy(ordered.numpy().tobytes()).reduction_span == 506
     assert enabled is prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache,
                                           indexed_dispatch=True, unpermute_event=32)
     wave = prepare_mxfp8_launch([*buffers, *buffers[:2]], runtime, events, replace(spec, compute_split=256),

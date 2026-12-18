@@ -96,10 +96,10 @@ class _MegaMoeExecutionResources:
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
         if not has_route_ub:
             if (self.spec.route_mode == "bounded_device" or self.spec.forward_dispatch_dtype == "mxfp8"
-                    or self.spec.shared_single_axis):
+                    or self.spec.shared_single_axis or self.spec.reduction_cores):
                 raise ValueError(
                     "The selected MegaMoE configuration requires a packaged UB size for every EP device "
-                    "(bounded device routing, low-precision Dispatch or fused shared-expert quantization)."
+                    "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
                 )
             self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
         # Agree on optional stages before any HotReplica-only collective.
@@ -267,7 +267,7 @@ class _MegaMoeExecutionResources:
         fields = ("local_num_tokens", "max_local_num_tokens", "hidden_size", "intermediate_size",
                   "num_experts", "top_k", "initial_capacity_factor", "capacity_growth_factor", "dispatch_mode",
                   "dispatch_split", "combine_split", "activation_parameters",
-                  "apply_probs_before_fc2", "partial_weight_grad_dtype", "expert_weight_layout",
+                  "apply_probs_before_fc2", "token_reduction", "partial_weight_grad_dtype", "expert_weight_layout",
                   "shared_intermediate_size", "shared_stage_endpoints", "shared_single_axis",
                   "ep_size", "auto_tokens", "route_mode", "device_route_token_bound",
                   "device_route_receive_factor", "fuse_route_metadata",

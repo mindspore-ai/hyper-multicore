@@ -139,6 +139,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
+    reduction_cores: int = 0  # Native scatter AIV count, zero for default token reduction.
     prioritize_routed: bool = False
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
@@ -353,6 +354,8 @@ def bind_mega_moe_spec(
         ep_group=ep_group,
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
+        reduction_cores=(core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32"
+                         else 0),
         activation_parameters=activation,
         partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
         dispatch_mode=dispatch_mode,

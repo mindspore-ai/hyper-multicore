@@ -126,6 +126,7 @@ class PreparedTopKRoute:
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
     route_operands: tuple[torch.Tensor, ...] = field(default=(), repr=False, compare=False)
+    reduction_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
     route_mask: int = 0
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
     caller_stream: Any = field(default=None, repr=False, compare=False)
@@ -1282,7 +1283,8 @@ def _build_device_metadata(spec, gathered, hidden, tokens, maximum, workspace, f
         views = multicore_ops.bounded_indexed_route(
             *args, flat_ids.contiguous(), probabilities.float().contiguous(),
             mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
-            wave_compute_rows=push_wave_rows, source_token_bound=token_bound or 0)
+            wave_compute_rows=push_wave_rows, source_token_bound=token_bound or 0,
+            expert_order=bool(spec.reduction_cores))
         launch_scratch = views.pop() if scratch_bytes else None
     elif scratch_bytes:
         views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
@@ -1464,11 +1466,14 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
                 plan_tokens, indexed_dispatch, exact, pull, needs_growth, single_stream, stream,
                 scratch_bytes, push_wave_rows, token_bound,
             )
+        order = views.pop() if spec.reduction_cores else None
         local = _prepare_metadata_consumers(stream, invalid_preparation, needs_growth, prepare_local)
         if not single_stream:
             permuted = _prepare_source()
             if indexed_dispatch:
                 mapping.record_stream(caller)
+                if order is not None:
+                    order.record_stream(caller)
         records = _publish_indexed_records(
             workspace, pull, index_storage, index_bounds, push_wave_rows, flat_ids.numel(), caller,
         )
@@ -1483,7 +1488,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         maximum_received_slots=maximum, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
         indexed_dispatch=indexed_dispatch, dispatch_records=records,
-        indexed_layout_mapping=index_layout_mapping, caller_stream=lease_stream)
+        indexed_layout_mapping=index_layout_mapping, reduction_mapping=order, caller_stream=lease_stream)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,

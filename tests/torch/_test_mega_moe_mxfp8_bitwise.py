@@ -17,6 +17,7 @@
 import argparse
 import json
 import os
+from collections.abc import Callable
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +59,7 @@ def _poison_routed_weight_gradients(enabled, roots):
         raise AssertionError(f'Expected {len(roots)} poisoned routed gradients, got {allocations}')
 
 
-def compare_bytes(name, actual, expected):
+def compare_bytes(name: str, actual: torch.Tensor, expected: torch.Tensor) -> dict:
     """Compare the byte representation of the tensors and record their error."""
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return {"tensor": name, "bitwise": False, "actual": [list(actual.shape), str(actual.dtype)],
@@ -175,8 +176,42 @@ def _native_shared(x, dy, shared, grad_dtype, *, include_no_grad=False):
     return result
 
 
+def _expert_order_sum(x, values, ids, order, *, backward):
+    """Reproduce Native's deterministic scatter_add_ for Y and index_add_ for dX."""
+    slots = ids.flatten().float().argsort(stable=True)
+    rows = values.index_select(0, order.long().flatten()[slots])
+    token_ids = slots // ids.size(1)
+    if backward:
+        return torch.zeros_like(x).index_add_(0, token_ids, rows)
+    index = token_ids.unsqueeze(1).expand_as(rows)
+    return torch.zeros_like(x, dtype=torch.float32).scatter_add_(0, index, rows.float()).bfloat16()
+
+
+def _probability_grad(da, origin):
+    """Reproduce CANN's FP32 AR reduction for the full-row widths in this replay."""
+    # Older cann_ops_nn wheels still use the scalar reduction for dP.
+    vectors = (da.float() * origin.float()).reshape(da.size(0), -1, 64)
+    full_groups = 1 << (vectors.size(1).bit_length() - 1)
+    tail = vectors.size(1) - full_groups
+    if tail:
+        vectors[:, :tail] += vectors[:, full_groups:]
+        vectors = vectors[:, :full_groups]
+    # Fold consecutive groups of up to 16 registers, then adjacent lanes of the final register.
+    while vectors.size(1) > 1:
+        group = min(16, vectors.size(1))
+        vectors = vectors.reshape(da.size(0), -1, group, 64)
+        while vectors.size(2) > 1:
+            left, right = vectors.chunk(2, dim=2)
+            vectors = left + right
+        vectors = vectors.squeeze(2)
+    sums = vectors.squeeze(1)
+    while sums.size(1) > 1:
+        sums = sums[:, ::2] + sums[:, 1::2]
+    return sums.flatten()
+
+
 def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
-                   include_no_grad=False, apply_probs_before_fc2=False):
+                   include_no_grad=False, apply_probs_before_fc2=False, expert_order=False):
     # EP1 still exercises token permutation and probability-weighted combine.
     """Compute the routed expert reference from the explicit route."""
     group = counts.cumsum(0)
@@ -199,7 +234,10 @@ def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
     if apply_probs_before_fc2:
         # pylint: disable-next=import-outside-toplevel
         from hyper_multicore.torch import ops as utilities
-        output = utilities.moe_token_permute_grad(down, order, x.shape[0], probs.shape[1])
+        if expert_order:
+            output = _expert_order_sum(x, down, ids, order, backward=False)
+        else:
+            output = utilities.moe_token_permute_grad(down, order, x.shape[0], probs.shape[1])
         dy_tokens = torch.empty_like(dispatched)
         scratch_probability = torch.empty_like(probability)
         utilities.moe_token_permute_from_mapping_out(dy, order, probs, dy_tokens, scratch_probability)
@@ -215,13 +253,17 @@ def _native_routed(x, ids, probs, dy, counts, weights, grad_dtype, *,
             clamp_limit=-1.0, quant_mode=1, dst_type=36,
         )
         du = _packed(result)
-        dp = result[4].index_select(0, order.long()).reshape_as(probs)
+        dp = _probability_grad(da, origin).index_select(0, order.long()).reshape_as(probs)
     else:
         du = _swiglu_grad(up, da, group)
     dx_tokens = _matmul(du, w1, "NT", group=group)
+    if expert_order:
+        dx = _expert_order_sum(x, dx_tokens, ids, order, backward=True)
+    else:
+        dx = torch_npu.npu_moe_token_permute_grad(x, dx_tokens, ids, order, False)
     result = {
         "output": output,
-        "dx": torch_npu.npu_moe_token_permute_grad(x, dx_tokens, ids, order, False),
+        "dx": dx,
         "dprobs": dp,
         "routed_dw1": _matmul(input_mx, du, "TN", grad_dtype, group).float(),
         "routed_dw2": _matmul(activation, dy_mx, "TN", grad_dtype, group).float(),
@@ -291,7 +333,8 @@ def _run(args):
     grad_dtype = bf16 if args.partial_weight_grad_dtype == "native" else fp32
     rng = torch.Generator().manual_seed(5587)
 
-    def sample(shape, scale):
+    def sample(shape: tuple[int, ...], scale: float) -> torch.Tensor:
+        """Draw a scaled BF16 tensor from the replay generator."""
         return (torch.randn(shape, generator=rng) * scale).to(device=device, dtype=bf16)
 
     x = sample((tokens, hidden), 0.25)
@@ -307,6 +350,7 @@ def _run(args):
                          for shape in ((experts, hidden, 2 * width), (experts, width, hidden)))
     shared = tuple(_weight_root(sample(shape, 0.02), fp32)
                    for shape in ((2 * shared_width, hidden), (hidden, shared_width)))
+    native = split = None
     native_shared = _native_shared(x, dy, shared, grad_dtype, include_no_grad=swiglu_case)
     for name in _SHARED_NAMES:
         native_shared[name] = native_shared[name].float()
@@ -350,29 +394,6 @@ def _run(args):
             fused = _run_megamoe(fused_layer, x, ids, probs, dy, counts, routed_roots, shared,
                                  include_no_grad=swiglu_case)
 
-    pairs = {}
-    if not streamk_case:
-        pairs["megamoe_fused_shared_vs_native"] = (fused, native)
-    if args.case != "routed-shared":
-        pairs["megamoe_fused_shared_vs_split"] = (fused, split)
-    if swiglu_case:
-        pairs["megamoe_routed_native_shared_vs_native"] = (split, native)
-    comparisons = {
-        name: [compare_bytes(tensor, actual[tensor], reference) for tensor, reference in expected.items()]
-        for name, (actual, expected) in pairs.items()
-    }
-    verdict = "megamoe_fused_shared_vs_native" if args.case == "routed-shared" else "megamoe_fused_shared_vs_split"
-    results = comparisons[verdict]
-    numerical_passed = all(item["bitwise"] for item in results)
-    if args.allow_fp32_reduction_roundoff:
-        actual, expected = pairs[verdict]
-        for name, reference in expected.items():
-            value = actual[name]
-            tolerance = 3e-5 if value.dtype == torch.float32 else 0
-            torch.testing.assert_close(value, reference, rtol=tolerance,
-                                       atol=1e-5 if tolerance else 0, msg=name)
-        numerical_passed = True
-
     report = {
         "poisoned_weight_gradients": len(poisoned), "cold_experts": args.cold_experts,
         "device": device_name, "seed": 5587, "ep": 1, "tokens": tokens,
@@ -380,13 +401,10 @@ def _run(args):
         "partial_weight_grad_dtype": args.partial_weight_grad_dtype, "schedule": args.schedule,
         "before_fc2": args.apply_probs_before_fc2, "permute_recompute": args.recompute_permute,
         "activation_recompute": args.recompute_activation, "shared_full_recompute": args.recompute_shared_full,
-        "numerical_passed": numerical_passed,
-        "fp32_reduction_tolerance": [3e-5, 1e-5] if args.allow_fp32_reduction_roundoff else [0, 0],
-        "bitwise": all(item["bitwise"] for item in results),
-        "tensors": results,
+        **_compare_replay(args, fused, native, split),
     }
     if args.case != "routed-shared":
-        report.update(case=args.case, shared_intermediate=shared_width, verdict=verdict, comparisons=comparisons)
+        report.update(case=args.case, shared_intermediate=shared_width)
     if trace is not None:
         with TemporaryDirectory() as directory:
             report["stages"] = _streamk_stages(trace, Path(directory) / "streamk.json")
@@ -395,6 +413,47 @@ def _run(args):
     if args.output is not None:
         args.output.write_text(encoded + "\n", encoding="utf-8")
     return 0 if report["numerical_passed"] else 1
+
+
+def _compare_replay(args, fused, native, split):
+    """Use the independent reference when available and compare separate and fused shared experts."""
+    pairs = {}
+    if native is not None:
+        pairs["megamoe_fused_shared_vs_native"] = (fused, native)
+    if split is not None:
+        pairs["megamoe_fused_shared_vs_split"] = (fused, split)
+    if native is not None and split is not None:
+        pairs["megamoe_routed_native_shared_vs_native"] = (split, native)
+    comparisons = {
+        name: [compare_bytes(tensor, actual[tensor], reference) for tensor, reference in expected.items()]
+        for name, (actual, expected) in pairs.items()
+    }
+    verdict = "megamoe_fused_shared_vs_native" if args.case == "routed-shared" else "megamoe_fused_shared_vs_split"
+    results = comparisons[verdict]
+    bitwise = all(item["bitwise"] for item in results)
+    if args.allow_fp32_reduction_roundoff:
+        _check_roundoff(results, *pairs[verdict], args.apply_probs_before_fc2)
+    report = {
+        "numerical_passed": bitwise or args.allow_fp32_reduction_roundoff,
+        "fp32_reduction_tolerance": [3e-5, 1e-5] if args.allow_fp32_reduction_roundoff else [0, 0],
+        "bitwise": bitwise,
+        "tensors": results,
+    }
+    if args.case != "routed-shared":
+        report.update(verdict=verdict, comparisons=comparisons)
+    return report
+
+
+def _check_roundoff(results, actual, expected, preweighted):
+    """Keep pre-FC2 dP bitwise even when the test allows FP32 reduction roundoff."""
+    for check in results:
+        name = check["tensor"]
+        value = actual[name]
+        if name == "dprobs" and preweighted:
+            assert check["bitwise"] and value.isfinite().all(), check
+            continue
+        tolerance = 3e-5 if value.dtype == torch.float32 else 0
+        torch.testing.assert_close(value, expected[name], rtol=tolerance, atol=1e-5 if tolerance else 0, msg=name)
 
 
 def _streamk_routes(tokens, rank, device):
@@ -466,7 +525,8 @@ def test_mxfp8_shared_streamk():
         dispatch = os.environ["HP_DYNAMIC_DISPATCH"]
         evidence = Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"]).parent
 
-        def sample_weight(shape):
+        def sample_weight(shape: tuple[int, ...]) -> torch.Tensor:
+            """Sample one BF16 weight on the local rank."""
             return torch.randn(shape, device=device, dtype=torch.bfloat16).mul_(0.02)
 
         roots = tuple(_weight_root(sample_weight(shape), torch.float32)
@@ -501,6 +561,38 @@ def test_mxfp8_shared_streamk():
         dist.destroy_process_group()
 
 
+def _check_expert_order(tokens, width, hidden=512, *, compare_native=True):
+    """Check rounding-sensitive sums with shuffled expert IDs and variable row widths."""
+    torch.use_deterministic_algorithms(True)
+    rng = torch.Generator().manual_seed(6019)
+    experts = 8
+
+    def sample(*shape: int) -> torch.Tensor:
+        """Draw a reproducible BF16 input for the expert-order comparison."""
+        return torch.randn(*shape, generator=rng).bfloat16().npu()
+
+    ids = torch.rand(tokens, experts, generator=rng).argsort().int().npu()
+    probs = torch.exp2(torch.randint(-22, 1, ids.shape, generator=rng).float()).npu()
+    counts = torch.full((experts,), tokens, dtype=torch.int32, device="npu")
+    routed = tuple(_weight_root(sample(*shape) * 0.02, torch.float32)
+                   for shape in ((experts, hidden, 2 * width), (experts, width, hidden)))
+    batch = sample(tokens, hidden), ids, probs, sample(tokens, hidden), counts, routed
+
+    options = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32", apply_probs_before_fc2=True,
+                                     token_reduction="expert_order_fp32")
+    with closing(MegaMoeExperts(hidden_size=hidden, intermediate_size=width, num_experts=experts,
+                                top_k=experts, precision="mxfp8", numerics_options=options)) as model:
+        if compare_native:
+            expected = _native_routed(*batch, torch.float32, apply_probs_before_fc2=True, expert_order=True)
+        else:
+            # Native can split wide rows across cores for small batches. Check repeatability instead.
+            expected = _run_megamoe(model, *batch)
+        actual = _run_megamoe(model, *batch)
+    for name, value in actual.items():
+        check = compare_bytes(name, value, expected[name])
+        assert check["bitwise"] and value.isfinite().all(), check
+
+
 def test_mxfp8_selective_oracle():
     """Compare pre-FC2 and selective replay with independent CANN operation composition."""
     # pylint: disable-next=import-outside-toplevel
@@ -528,7 +620,15 @@ def test_mxfp8_selective_oracle():
             raise AssertionError(f'MX selective CANN oracle mismatch: {vars(args)}')
         reports.append({'before_fc2': weighted, 'permute': permute, 'activation': activation,
                         'shared_full': shared, 'passed': True})
-    write_evidence({'mxfp8_selective_oracle': reports})
+    # Cover uneven tokens, a non-power-of-two vector count and a row wider than the input queue.
+    for tokens, width in ((513, 128), (129, 1792), (65, 9216)):
+        _check_expert_order(tokens, width)
+    _check_expert_order(257, 128, hidden=12288)
+    # Top-8 reaches four source routes per AIV at ceil(AIV count / 2) tokens.
+    cores = torch.npu.get_device_limit(0)["vector_core_num"]
+    _check_expert_order((cores + 1) // 2, 128, hidden=16384)
+    _check_expert_order(19, 128, hidden=16384, compare_native=False)
+    write_evidence({'mxfp8_selective_oracle': reports, 'expert_order_fp32': True})
 
 
 def _check_token_wave_trace(trace, capture_mode, split, rank):
@@ -650,7 +750,8 @@ def test_mxfp8_token_wave_indexed_push():
         tokens, hidden, width, shared_width, local_experts, top_k = 4096, 2304, 2560, 2304, 8, 6
         rng = torch.Generator().manual_seed(5587 + rank)
 
-        def sample(shape, scale):
+        def sample(shape: tuple[int, ...], scale: float) -> torch.Tensor:
+            """Draw a scaled BF16 tensor from the replay generator."""
             return (torch.randn(shape, generator=rng) * scale).to(device=device, dtype=torch.bfloat16)
 
         x = sample((tokens, hidden), 0.25).requires_grad_()
@@ -714,18 +815,19 @@ def _external_gradients_and_offload(device):
     publications = []
     restore_count = []
 
-    def provide(roots):
+    def provide(roots: tuple[torch.Tensor, ...]) -> tuple[tuple[torch.Tensor, ...], int, Callable[[], None]]:
         """Return new FP32 destinations and publish their completion event."""
         destinations = tuple(torch.full_like(root, float("nan"), dtype=torch.float32) for root in roots)
 
-        def commit():
+        def commit() -> None:
+            """Record completion after writing every destination."""
             completion = torch.npu.Event()
             completion.record()
             publications.append((completion, destinations))
 
         return destinations, 0, commit
 
-    def offload(tensor):
+    def offload(tensor: torch.Tensor) -> Callable[[], torch.Tensor]:
         """Copy the routed FC1 output to pinned host memory."""
         host = torch.empty_like(tensor, device="cpu", pin_memory=True)
         move_stream.wait_stream(torch.npu.current_stream(device))
@@ -735,7 +837,8 @@ def _external_gradients_and_offload(device):
             copied = torch.npu.Event()
             copied.record()
 
-        def restore():
+        def restore() -> torch.Tensor:
+            """Reload the activation after the host copy completes."""
             torch.npu.current_stream(device).wait_event(copied)
             restore_count.append(True)
             return host.to(device=device, non_blocking=True)
@@ -808,7 +911,8 @@ def test_mxfp8_framework_callbacks() -> None:
         dist.destroy_process_group()
 
 
-def main():
+def main() -> int:
+    """Run the requested standalone replay."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--poison-weight-gradients', action='store_true')
     parser.add_argument('--cold-experts', type=int, choices=(0, 8), default=0)

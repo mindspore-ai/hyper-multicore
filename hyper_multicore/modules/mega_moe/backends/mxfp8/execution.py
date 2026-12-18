@@ -41,6 +41,12 @@ class _ExecutionMetadata:
     indexed_dispatch: bool = False
 
 
+def _reduction_span(spec, mapping):
+    """Native Y and dX partition the actual routes by device AIV count, not scheduled workers."""
+    cores = spec.reduction_cores
+    return (mapping.numel() + cores - 1) // cores if cores else 0
+
+
 def _row_buffers(rows, columns, device):
     return (torch.empty((rows, columns), dtype=torch.float8_e4m3fn, device=device),
             torch.empty((rows, columns // 64, 2), dtype=torch.uint8, device=device))
@@ -379,7 +385,7 @@ class MXFP8Execution:
 
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
                 wave_scratch=None, indexed_dispatch=False, unpermute_event=0, route_mask=0,
-                route_receive_bound=0):
+                route_receive_bound=0, reduction_span=0):
         """Submit the graph with exact buffer bounds and optional profiling."""
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
@@ -388,7 +394,8 @@ class MXFP8Execution:
         if indexed_dispatch or unpermute_event:
             prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
                                      unpermute_event=unpermute_event, row_plan=runtime.host.row_plan,
-                                     route_mask=route_mask, route_receive_bound=route_receive_bound)
+                                     route_mask=route_mask, route_receive_bound=route_receive_bound,
+                                     reduction_span=reduction_span)
             if runtime.host.source_quant_event:
                 prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
         profile = mx_profile_capture_enabled()
@@ -415,6 +422,8 @@ class MXFP8Execution:
     @staticmethod
     def _bind_forward_output(buffers, spec, route, hidden, output):
         """Keep the unpermute pair immediately before the indexed Dispatch tail."""
+        if spec.reduction_cores:
+            buffers.append(route.reduction_mapping)
         if spec.fuse_route_metadata:
             buffers.extend(route.route_operands)
         if output is None:
@@ -507,7 +516,8 @@ class MXFP8Execution:
             bound = route.maximum_received_slots if route.route_operands else 0
             self._launch(buffers, plan.forward, events, wave_scratch=route.launch_scratch,
                          indexed_dispatch=indexed_dispatch, unpermute_event=unpermute_event,
-                         route_mask=route.route_mask, route_receive_bound=bound)
+                         route_mask=route.route_mask, route_receive_bound=bound,
+                         reduction_span=_reduction_span(plan.spec, route.unpermute_mapping))
         elif route.launch_scratch is None:
             self._launch(buffers, plan.forward, events)
         else:
@@ -555,6 +565,8 @@ class MXFP8Execution:
         if retain_backward and origin is not None:
             saved += (hidden.new_empty(0) if spec.recompute.activation else origin,)
         if indexed_dispatch and retain_backward:
+            if spec.reduction_cores:
+                saved += (route.reduction_mapping,)
             saved += (route.dispatch_records,) if indexed_push else (token_ids, received_probs)
         return saved
 
@@ -690,6 +702,8 @@ class MXFP8Execution:
         elif indexed_dispatch:
             token_ids, received_probs = shared_saved[-2:]
             del shared_saved[-2:]
+        # Only RestoreDx uses expert order. Replay, transport and dP still address original slots.
+        restore_mapping = shared_saved.pop() if spec.reduction_cores else mapping
         origin = shared_saved.pop() if spec.apply_probs_before_fc2 else None
         capacity = up.shape[0]
         original_hidden = x_col if spec.recompute.permute else None
@@ -780,7 +794,7 @@ class MXFP8Execution:
                 buffers.extend(shared[name] for name in plan.backward.host.shared_buffer_names)
             if spec.fuse_backward_epilogue:
                 grad_hidden = torch.empty_like(dy)
-                buffers.extend((mapping, grad_hidden))
+                buffers.extend((restore_mapping, grad_hidden))
                 if partial_dtype == torch.bfloat16:
                     absent = dy.new_empty(0)
                     targets = weight_grad_destinations or ((absent,) * (4 if shared is not None else 2))
@@ -806,7 +820,7 @@ class MXFP8Execution:
                     buffers.extend((mapping, packed_dy))
                 buffers.extend((dy, source_scale))
             self._launch(buffers, plan.backward, events, direction="backward",
-                         indexed_dispatch=indexed_dispatch)
+                         indexed_dispatch=indexed_dispatch, reduction_span=_reduction_span(spec, mapping))
             if not spec.fuse_backward_epilogue:
                 grad_hidden = multicore_ops.moe_token_permute_grad(
                     workspace.routed_buffer[:metadata.source_rows], mapping,

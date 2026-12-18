@@ -30,7 +30,7 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 30
+_MXFP8_ABI_VERSION = 32
 
 
 @lru_cache(maxsize=1)
@@ -76,7 +76,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          cache: OrderedDict | None = None, direction: str = 'forward',
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
                          source_quant_event: int = 0, row_plan: MxRowPlan = MxRowPlan(),
-                         route_mask: int = 0, route_receive_bound: int = 0, stream=None) -> torch.Tensor:
+                         route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
+                         stream=None) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
@@ -91,7 +92,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                     and spec.forward_dispatch_dtype == "mxfp8")
     key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
-           indexed_push, row_plan)
+           indexed_push, row_plan, reduction_span)
     cached = None if cache is None else cache.get(key)
     if stream is None and runtime.device.type == 'npu':
         stream = torch.npu.current_stream(runtime.device)
@@ -110,7 +111,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
         wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch,
         unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,
-        unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event else 0,
+        unpermute_ub_bytes=device_ub_bytes(runtime.device.index) if unpermute_event or reduction_span else 0,
+        reduction_span=reduction_span,
         source_quant_ub_bytes=quant_ub_bytes if quantize_source else 0,
         shared_quant_ub_bytes=quant_ub_bytes, row_plan=row_plan, route_mask=route_mask,
         route_receive_bound=route_receive_bound,

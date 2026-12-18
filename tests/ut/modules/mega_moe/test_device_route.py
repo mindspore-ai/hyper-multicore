@@ -25,6 +25,7 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecom
 from hyper_multicore.experimental import (
     MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
@@ -142,7 +143,8 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
 
     scratch = torch.zeros(256, dtype=torch.uint8) if wave else None
 
-    def indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+    def indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
+        assert not expert_order
         assert pull and wave_compute_rows == source_token_bound == 0
         assert scratch_bytes == (256 if wave else 0)
         if ep == 1:
@@ -202,7 +204,8 @@ def test_exact_indexed_route_uses_group_bound_and_local_execution_capacity(monke
         workspace.source_buffer = torch.empty((extent, spec.hidden_size), dtype=hidden.dtype)
         workspace.dispatch_indices = torch.zeros(scratch_words, dtype=torch.int32)
 
-    def _indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+    def _indexed(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
+        assert not expert_order
         assert operands[4:7] == (238, 3, 2)
         assert pull == (dispatch_mode == "pull")
         assert not scratch_bytes and not wave_compute_rows and source_token_bound == 256
@@ -251,7 +254,8 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_d
     gather = Mock(return_value=(payload, Mock()))
     prepare_workspace = Mock()
 
-    def bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound):
+    def bind(*operands, scratch_bytes, pull, wave_compute_rows, source_token_bound, expert_order):
+        assert not expert_order
         assert operands[0] is payload
         assert operands[4:7] == (capacity, tokens, topk)
         assert operands[7].numel() == operands[9].numel() == tokens * topk
@@ -572,7 +576,8 @@ def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts):
                    dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=4096,
                    transport_engine="udma", forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
                    fuse_token_permute=True, fuse_token_unpermute=True, apply_probs_before_fc2=True,
-                   fuse_route_metadata=True, recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+                   fuse_route_metadata=True, fuse_backward_epilogue=True,
+                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     forward = build_mxfp8_runtime(spec, forward=True)
     assert forward.row_plan.route_bound == spec.device_route_token_bound
     event = forward.row_plan.route_event
@@ -580,4 +585,29 @@ def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts):
         assert event >= forward.config.ready_event + 2 * ATOMIC_ADD_VALUE_LEN
     assert forward.config.all_event_num_triggers[event:event + 4] == [spec.num_cube_cores] * 4
     assert forward.config.all_event_num_triggers[forward.source_quant_event] == spec.num_cube_cores - int(ep > 1)
-    assert build_mxfp8_runtime(spec, forward=False).row_plan.route_event == 0
+    backward = build_mxfp8_runtime(spec, forward=False)
+    assert backward.row_plan.route_event == 0
+    # The extra row index is an operand only. It cannot consume a readiness/join counter.
+    for is_forward, original in ((True, forward), (False, backward)):
+        ordered = build_mxfp8_runtime(replace(spec, reduction_cores=64), forward=is_forward)
+        assert ordered.buffer_count == original.buffer_count + int(is_forward)
+        assert ordered.row_plan == original.row_plan
+        assert ordered.combine_event == original.combine_event
+        assert serialize_runtime_config(ordered.config) == serialize_runtime_config(original.config)
+        if not is_forward:
+            restore = ordered.graph.get_op("backward_restore_dx")
+            assert restore.diagnostic_stage_name == "BackwardRestoreDxExpertOrder"
+
+
+def test_expert_order_accepts_wide_rows_and_requires_exact_sort_keys():
+    """H tiling is independent of the FP32 representation of expert IDs."""
+    resources = Resources.__new__(Resources)
+    spec = replace(specification(), architecture=3510, precision="mxfp8", reduction_cores=64)
+    # pylint: disable=protected-access
+    with patch("hyper_multicore.modules.mega_moe.backends.mxfp8.backend.require_mxfp8_backend"):
+        for hidden in (3584, 9856, 9920, 12288, 16384, 32768):
+            resources.spec = replace(spec, hidden_size=hidden, num_experts=256)
+            resources._initial_plan(None)
+        resources.spec = replace(spec, hidden_size=512, num_experts=2**24 + 2)
+        with pytest.raises(ValueError, match="expert IDs"):
+            resources._initial_plan(None)

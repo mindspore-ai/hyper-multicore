@@ -358,9 +358,12 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
 
 
 @pytest.mark.parametrize('recompute', [False, True])
-def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeypatch):
+@pytest.mark.parametrize('ordered', [False, True])
+def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered, monkeypatch):
     """Check indexed backward uses the route saved by its forward."""
-    spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True,
+    spec = replace(_spec(apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=ordered,
+                         fuse_backward_epilogue=ordered, partial_weight_grad_dtype="float32",
+                         reduction_cores=2 if ordered else 0,
                          recompute=MegaMoeRecomputeOptions(permute=recompute)), local_num_tokens=4)
     hidden = torch.ones((2, spec.hidden_size), dtype=torch.bfloat16)
     dy = torch.zeros_like(hidden)
@@ -377,7 +380,10 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
                              local_num_tokens=2, plan_tokens=4)
     route = PreparedTopKRoute(hidden.repeat_interleave(spec.top_k, dim=0), torch.arange(rows, dtype=torch.int32),
                               counts, metadata, indexed_dispatch=True)
+    if ordered:
+        route = replace(route, reduction_mapping=route.unpermute_mapping.view_as(probs).flip(1).flatten())
     planes = torch.zeros((4, rows), dtype=torch.float32)
+    planes[3].copy_(received_probs)
     probabilities = SimpleNamespace(planes=planes, slice=lambda _, gradient=False: planes[3 if gradient else 0])
     workspace = SimpleNamespace(
         claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
@@ -385,7 +391,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
         source_buffer=torch.empty((2 * spec.local_num_tokens, spec.hidden_size), dtype=hidden.dtype),
         dispatch_indices=empty, probabilities=lambda _: probabilities,
     )
-    kernels = SimpleNamespace(gmm=empty, quant=empty)
+    kernels = SimpleNamespace(gmm=empty, quant=empty, host=SimpleNamespace(combine_event=32))
     plan = SimpleNamespace(spec=spec, forward=kernels, backward=kernels)
     runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
                                                       plan_for_capacity=Mock(return_value=plan)))
@@ -406,7 +412,8 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
     indexed = runner.forward(hidden, route, probs, weight, weight, True)
     assert indexed.saved_tensors[6] is probs
     later_hidden = torch.full_like(hidden, 2)
-    later = runner.forward(later_hidden, route, probs, weight, weight, True)
+    later_route = replace(route, reduction_mapping=route.unpermute_mapping.clone()) if ordered else route
+    later = runner.forward(later_hidden, later_route, probs, weight, weight, True)
     with torch.no_grad():
         inference = runner.forward(hidden, route, probs, weight, weight, False)
     assert not inference.saved_tensors
@@ -418,9 +425,14 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, monkeyp
     for state, expected_x, expected_ids, expected_probs in (
         (later, later_hidden, later_indices, later_probs), (indexed, hidden, indices, received_probs),
     ):
-        runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        _, dp, *_ = runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        torch.testing.assert_close(dp, received_probs.view_as(probs).to(dp.dtype))
         assert launch.call_args.kwargs["indexed_dispatch"]
         buffers = launch.call_args.args[0]
+        if ordered:
+            expected_order = later_route.reduction_mapping if state is later else route.reduction_mapping
+            assert buffers[-5] is expected_order
+            assert launch.call_args.kwargs["reduction_span"] == rows // spec.reduction_cores
         dy_source = buffers[2]
         replay_source, saved_indices, saved_probabilities = buffers[-3:]
         assert saved_indices is state.saved_tensors[-2]

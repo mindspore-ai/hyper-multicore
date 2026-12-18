@@ -764,6 +764,8 @@ def test_mxfp8_fused_route_metadata():
         )
         batches = list(_vlm_route_inputs(rank, experts, device))
         _compare_fused_routes(options, tuning, batches, roots[:2], roots[2:])
+        options["numerics_options"] = replace(options["numerics_options"], token_reduction="expert_order_fp32")
+        _compare_fused_routes(options, replace(tuning, input_replay_dtype="mxfp8"), batches, roots[:2], roots[2:])
         # EP8 covers resident buckets (264 experts) and tiled counts with GM metadata (3080).
         for local in (33, 385):
             _check_skewed_route(device, dist.get_world_size(), local)

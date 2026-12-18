@@ -382,6 +382,28 @@ def test_token_wave_rejects_incompatible_tuning(tuning, match):
                        precision='mxfp8', tuning_options=tuning)
 
 
+def test_token_reduction_contract(monkeypatch):
+    """Select only indexed, preweighted MXFP8 and preserve the existing default."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    args = dict(hidden_size=512, intermediate_size=128, num_experts=8, top_k=4, precision="mxfp8")
+    ordered = MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="expert_order_fp32")
+    with pytest.raises(ValueError, match="token_reduction"):
+        MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="invalid"))
+    with pytest.raises(ValueError, match="preweighting"):
+        MegaMoeExperts(**args, numerics_options=MegaMoeNumericsOptions(token_reduction="expert_order_fp32"))
+    with pytest.raises(ValueError, match="indexed MXFP8"):
+        MegaMoeExperts(**args, numerics_options=ordered, tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))
+    layer = MegaMoeExperts(**args, numerics_options=ordered)
+    try:
+        assert layer.token_reduction == "expert_order_fp32"
+        assert MegaMoeNumericsOptions().token_reduction == "default"
+    finally:
+        layer.close()
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    with pytest.raises(ValueError, match="UDMA"):
+        MegaMoeExperts(**args, numerics_options=ordered)
+
+
 def test_token_wave_accepts_pre_fc2_weighting():
     tuning = MegaMoeTuningOptions(dispatch_mode='pull',
                                   scheduler=MegaMoeSchedulerOptions(policy='token_wave'))

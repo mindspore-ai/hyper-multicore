@@ -619,13 +619,14 @@ def _allocate_mx_graph(graph, spec, values, routed_names, predecessors, restore_
 def _describe_forward_unpermute(graph, spec, specs, forward, buffer_count):
     """Describe the kernel epilogue that restores output token order."""
     if forward and spec.fuse_token_unpermute:
-        if spec.fuse_route_metadata:
-            buffer_count += ROUTE_OPERANDS
-        # Native Unpermute reads the completed Combine output after the worker queues drain.
-        mapping = TensorSpec('token_restore_indices', [spec.routed_slots], buffer_count, dtype_size=4)
+        # Ordered indices precede the route operands. The original mapping stays next to the output.
+        route_slots = ROUTE_OPERANDS if spec.fuse_route_metadata else 0
+        index_slot = buffer_count if spec.reduction_cores else buffer_count + route_slots
+        buffer_count += route_slots + int(bool(spec.reduction_cores))
+        mapping = TensorSpec('token_restore_indices', [spec.routed_slots], index_slot, dtype_size=4)
         output = TensorSpec('token_output', [spec.local_num_tokens, spec.hidden_size], buffer_count + 1, dtype_size=2)
         graph.add_op(OperatorNode(
-            'token_unpermute', OpType.REDUCE, [specs[12], mapping], [output], [12, buffer_count, buffer_count + 1],
+            'token_unpermute', OpType.REDUCE, [specs[12], mapping], [output], [12, index_slot, buffer_count + 1],
             1, SplitSpec(None, lambda _: 0), -1, None,
         ))
         graph.add_edge('combine', 'token_unpermute')

@@ -9,6 +9,7 @@ struct MoeInitRoutingV2GradRegbaseSplitHTilingData {
 };
 struct MoeInitRoutingV2GradRegbaseFullLoadTilingData {
   int64_t n, nBlockFactor, nUbFactor, k, activeNum, h, hUbFactor, numBlocks;
+  int64_t span = 0, partials = 0, firstRow = 0;
 };
 struct MoeInitRoutingV2GradRegbaseTilingData {
   int64_t n, nBlockFactor, nUbFactor, k, kUbFactor, activeNum, h, hUbFactor, numBlocks;
@@ -28,10 +29,10 @@ struct TokenUnpermuteBlocks {
 // Align with the arch35 tiler behind aclnnMoeTokenPermuteGrad. Full-load
 // and Regbase can group the Top-K sum differently, so keep the selection.
 __aicore__ inline TokenUnpermuteBlocks TileTokenUnpermute(
-    int64_t rows, int64_t hidden, int64_t top_k, int64_t workers) {
+    int64_t rows, int64_t hidden, int64_t top_k, int64_t workers, bool ordered = false) {
   constexpr int64_t kSplitHiddenTopK = 64;
   constexpr int64_t kCacheLineBytes = 512;
-  const bool split_hidden = top_k <= kSplitHiddenTopK && rows < workers &&
+  const bool split_hidden = !ordered && top_k <= kSplitHiddenTopK && rows < workers &&
                             rows < hidden / kCacheLineBytes / sizeof(bfloat16_t);
   const int64_t extent = split_hidden ? hidden : rows;
   const int64_t factor = Ops::Base::CeilDiv(extent, workers);
@@ -47,6 +48,24 @@ __aicore__ inline void RunTokenUnpermute(GM_ADDR input, GM_ADDR mapping, GM_ADDR
   kernel.Process();
   AscendC::PipeBarrier<PIPE_ALL>();
   pipe.Destroy();
+}
+
+// Stage all K rows together so H tiling never changes the FP32 addition order.
+__aicore__ __attribute__((noinline)) void UnpermuteTokensExpertOrder(
+    GM_ADDR input, GM_ADDR mapping, GM_ADDR output, int64_t rows, int64_t hidden, int64_t top_k,
+    int64_t ub_bytes, int64_t first, int64_t length, int64_t span) {
+  using namespace MoeInitRoutingV2Grad;
+  constexpr int64_t align = BLOCK_SIZE / sizeof(bfloat16_t);
+  const int64_t parts = (span == 1 || span % top_k == 0) ? 0 : Ops::Base::CeilDiv(top_k - 1, span) + 1;
+  const int64_t row_bytes = (DOUBLE_BUFFER * top_k + 1) * sizeof(bfloat16_t) + parts * sizeof(float);
+  const int64_t width = Ops::Base::CeilAlign(hidden, align);
+  const int64_t tile = Ops::Base::FloorAlign(ub_bytes / row_bytes, align);
+  if (!tile) AscendC::Trap();
+  const MoeInitRoutingV2GradRegbaseFullLoadTilingData tiling{
+      rows, length, tile < width ? 1 : tile / width, top_k, rows * top_k, hidden,
+      tile < width ? tile : width, 1, span, parts, first};
+  using Kernel = MoeInitRoutingV2GradFullLoadCompute<bfloat16_t, ACTIVE_MODE, true>;
+  RunTokenUnpermute<Kernel>(input, mapping, output, tiling);
 }
 
 __aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR mapping, GM_ADDR output,

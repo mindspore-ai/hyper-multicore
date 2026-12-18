@@ -139,7 +139,7 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
 #if defined(HMC_UTILITY_ARCH3510)
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t, uint8_t*);
 #endif
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
@@ -298,7 +298,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     int64_t ub, int64_t hidden_size, int64_t capacity, int64_t tokens, int64_t topk, int64_t scratch_bytes,
     const c10::optional<at::Tensor>& ids, const c10::optional<at::Tensor>& probabilities,
     const c10::optional<at::Tensor>& mapping, const c10::optional<at::Tensor>& index_scratch, int64_t workers,
-    bool pull, int64_t wave_compute_rows, int64_t source_token_bound) {
+    bool pull, int64_t wave_compute_rows, int64_t source_token_bound, bool expert_order) {
   const auto g = CheckRouteLayout(payload, rank, ub, hidden_size, 3, true);
   CheckBoundedRouteLimits(capacity, tokens, topk, hidden_size, g.experts, scratch_bytes,
                           pull, ids.has_value(), wave_compute_rows, source_token_bound);
@@ -311,6 +311,9 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     CheckIndexedRouteOperands(payload, g, workers, tokens * topk, layout_routes, wave_compute_rows,
                               ids, probabilities, mapping, index_scratch);
   }
+  TORCH_CHECK(!expert_order || ids, "Expert order requires indexed routing");
+  at::Tensor order;
+  if (expert_order) order = at::empty_like(*mapping);
   auto buffers = BuildRouteMetadata(payload, g, ids ? "HmcBoundedIndexedRoute" : "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
     if (ids) {
@@ -320,7 +323,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
-          wave_compute_rows, source_token_bound, layout_routes);
+          wave_compute_rows, source_token_bound, layout_routes, expert_order ? address(order) : nullptr);
       return;
 #else
       TORCH_CHECK(false, "Indexed route requires NPU_ARCH=3510");
@@ -334,6 +337,7 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
            scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
   });
   auto views = RouteViews(buffers, g, pull);
+  if (expert_order) views.push_back(order);
   if (scratch_bytes) views.push_back(scratch);
   return views;
 }
@@ -464,7 +468,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("bounded_route(Tensor payload, int rank, int ub, int hidden_size, "
          "int capacity, int tokens, int topk, int scratch_bytes=0, Tensor? ids=None, Tensor? probabilities=None, "
         "Tensor(a!)? mapping=None, Tensor(b!)? index_scratch=None, int workers=0, bool pull=True, "
-    "int wave_compute_rows=0, int source_token_bound=0) -> Tensor[]");
+    "int wave_compute_rows=0, int source_token_bound=0, bool expert_order=False) -> Tensor[]");
   m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers) -> (Tensor[], Tensor[])");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "

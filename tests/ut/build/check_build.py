@@ -150,8 +150,8 @@ class BuildChecks(unittest.TestCase):
         ops_nn = DEPENDENCIES.load_dependency_locks()["ops_nn"]
         for architectures, expected in (
             ({"arch22"}, {"common", "situ"}),
-            ({"arch35"}, {"common", "situ", "mxfp8"}),
-            ({"arch22", "arch35"}, {"common", "situ", "mxfp8"}),
+            ({"arch35"}, {"common", "situ", "mxfp8", "mxfp8_swiglu_grad"}),
+            ({"arch22", "arch35"}, {"common", "situ", "mxfp8", "mxfp8_swiglu_grad"}),
         ):
             with self.subTest(architectures=architectures):
                 self.assertEqual(set(DEPENDENCIES.dependency_revisions(ops_nn, architectures=frozenset(architectures))),

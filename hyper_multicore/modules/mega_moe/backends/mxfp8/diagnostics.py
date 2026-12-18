@@ -151,7 +151,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
                              0x10013: 'WaitForQuantDyRow',
                              0x10014: 'PrepareReplayX', 0x10015: 'RouteHistogram',
                              0x10016: 'PublishRouteCountsAndPack', 0x10017: 'WaitForRouteCounts',
-                             0x10018: 'RouteMetadata', 0x10019: 'JoinRouteCounts'},
+                             0x10018: 'RouteMetadata', 0x10019: 'JoinRouteCounts',
+                             0x1001A: 'TokenUnpermuteExpertOrder'},
         profile_separate_spans=frozenset({_DISPATCH_INDEX_PREFETCH}),
         format_profile_record=_format_wave_profile_record if host.wave_descriptor else None,
     )

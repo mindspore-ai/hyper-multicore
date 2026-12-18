@@ -1085,12 +1085,12 @@ def bounded_indexed_route(payload: torch.Tensor, rank: int, ub_bytes: int, hidde
                           capacity: int, tokens: int, topk: int, ids: torch.Tensor, probabilities: torch.Tensor,
                           mapping: torch.Tensor, index_storage: torch.Tensor, workers: int, *,
                           scratch_bytes: int = 0, pull: bool = True, wave_compute_rows: int = 0,
-                          source_token_bound: int = 0) -> list[torch.Tensor]:
-    """Build indexed route metadata and append zeroed Wave scratch when requested."""
+                          source_token_bound: int = 0, expert_order: bool = False) -> list[torch.Tensor]:
+    """Append optional expert-ordered indices, then zeroed Wave scratch, to the metadata views."""
     _load_native()
     return torch.ops.hyper_multicore.bounded_route(
         payload, rank, ub_bytes, hidden_size, capacity, tokens, topk, scratch_bytes,
-        ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows, source_token_bound)
+        ids, probabilities, mapping, index_storage, workers, pull, wave_compute_rows, source_token_bound, expert_order)
 
 
 def mx_route_buffers(

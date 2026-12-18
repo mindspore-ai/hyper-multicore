@@ -108,6 +108,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     if numerics.partial_weight_grad_dtype not in (None, "native", "float32"):
         raise ValueError("partial_weight_grad_dtype must be native, float32 or None")
+    if numerics.token_reduction not in ("default", "expert_order_fp32"):
+        raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
     if tuning.dispatch_mode is None:
         tuning = replace(tuning, dispatch_mode="push" if tuning.expert_placement is not None else "pull")
     scheduler = validate_schedule_options(tuning.scheduler, precision=precision)
@@ -219,6 +221,8 @@ def _resolve_dispatch_options(tuning, precision, numerics, recompute, indexed_pu
     transport = requested_transport()
     indexed = (precision == "mxfp8" and numerics.apply_probs_before_fc2
                and (tuning.dispatch_mode == "pull" or indexed_push) and transport != "mte")
+    if numerics.token_reduction == "expert_order_fp32" and not indexed:
+        raise ValueError("expert_order_fp32 requires indexed MXFP8, UDMA and FC2 preweighting")
     dispatch_dtype = tuning.forward_dispatch_dtype
     if dispatch_dtype not in ("bf16", "mxfp8"):
         raise ValueError('forward_dispatch_dtype must be "bf16" or "mxfp8"')
@@ -276,6 +280,7 @@ def _expert_specification(
         "num_experts": num_experts,
         "top_k": top_k,
         "partial_weight_grad_dtype": numerics.partial_weight_grad_dtype,
+        "token_reduction": numerics.token_reduction,
         "shared_intermediate_size": shared_intermediate_size,
         "shared_stage_endpoints": shared_stage_endpoints,
         "shared_single_axis": shared_intermediate_size is not None,
@@ -365,7 +370,7 @@ class MegaMoeExperts(MulticoreModule):
             precision: ``"bf16"`` for standard weights or ``"mxfp8"`` for external MX roots.
             activation: Immutable algorithm parameters. None selects ordinary SwiGLU.
                 SiTUGLUParameters requires an arch22 or arch35 BF16 backend.
-            numerics_options: Probability placement and partial-gradient precision.
+            numerics_options: Probability placement, token reduction and partial-gradient precision.
                 None uses after-FC2 probability weighting and native partial dW.
             tuning_options: Public experimental tuning controls, imported from
                 ``hyper_multicore.experimental``. None selects the default policy.
@@ -446,6 +451,11 @@ class MegaMoeExperts(MulticoreModule):
     def apply_probs_before_fc2(self) -> bool:
         """Report the fixed position of routing-probability multiplication."""
         return self._resource_group.specification["apply_probs_before_fc2"]
+
+    @property
+    def token_reduction(self) -> str:
+        """Return the Top-K summation policy for routed outputs and input gradients."""
+        return self._resource_group.specification["token_reduction"]
 
     @classmethod
     def _resolve_specification(cls, specification: dict[str, Any]) -> dict[str, Any]:
