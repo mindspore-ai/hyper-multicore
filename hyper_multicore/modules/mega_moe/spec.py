@@ -211,11 +211,12 @@ def _resolve_receive_capacity(
     initial_capacity_factor: float | None,
     routed_slots: int,
     ep_size: int,
+    minimum: int = 0,
 ) -> int:
-    """Resolve initial receive rows without exceeding the lossless route bound."""
+    """Apply an optional Push reservation floor to the factor-based estimate."""
     factor = 1.0 if initial_capacity_factor is None else initial_capacity_factor
     requested = math.ceil(min(factor, ep_size) * routed_slots)
-    return _align_capacity(requested)
+    return _align_capacity(max(requested, minimum))
 
 
 def _initial_receive_capacity(specification: Mapping[str, Any]) -> int:
@@ -227,6 +228,7 @@ def _initial_receive_capacity(specification: Mapping[str, Any]) -> int:
         specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
         specification["local_num_tokens"] * specification["top_k"],
         specification["ep_size"],
+        specification.get("initial_receive_capacity", 0),
     )
 
 

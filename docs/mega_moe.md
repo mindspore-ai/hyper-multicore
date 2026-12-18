@@ -208,12 +208,25 @@ AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，�
 
 ### 外部框架管理副本权重
 
-BF16 push 支持通过 `prepared=PreparedExpertInvocation(virtual_ids, counts_by_source, weight_binding)`
+BF16 Push 和 indexed MXFP8 Push 支持通过 `prepared=PreparedExpertInvocation(virtual_ids, counts_by_source, weight_binding)`
 向 `MegaMoeExperts.forward` 提交一次已经在 EP 组内校验的物理路由。模块用包含所有 home 和 guest
 槽的全组专家数初始化。调用仍传递本 rank 真实的 home 参数和可微 scores。INT32 counts 的行对应 EP 源 rank，列对应物理专家 ID。设备计数表须同时提供每个源 rank 的
 七字段 Host 摘要。设备上的 virtual_ids 保留原 source token 和 Top-K 次序。
 调用方负责在提交前对齐输入、错误状态和梯度参与。每个原始调用持有独立的 prepared 对象，重算可复用其
 离散路由，并使用本次输入重新做 token permutation。
+
+外部路由下，BF16 Push 保持 `exact`。indexed MXFP8 Push 可选 `bounded_device`，沿用外部已校验的
+物理计数，不再调用内置 planner 或额外收集计数。请显式设置 `fuse_route_metadata=False`。
+对于已均衡的物理路由，设置 `device_route_receive_factor=1.0`。`device_route_token_bound` 指定全组一致的单卡源 token
+上限，省略时采用已提交摘要的最大源长度。接收容量为该上限乘 Top-K 后向上对齐到 128 行。
+外部规划器须保证每个目的端收量不超过此容量。源长度或收量越界会在提交前报错。
+两种 Push 均可设置 `initial_token_capacity` 和 `initial_receive_capacity` 预留通信工作区，
+按 128 行对齐，后续允许扩容。初始预留不改变实际专家计数。
+
+对于已绑定、上界固定的 indexed MXFP8 Push，外部调用方可在等待路由控制信息时调用
+`module.prepare_indexed_push(hidden)`。将结果赋给本次 `prepared.forward_preparation`，
+并在同一设备、同一流中消费。首次绑定和扩容时返回空值，走按需准备。事件计数器始终在消费时
+初始化。预分配结果只消费一次，重算和工作区重建后不能复用。
 
 `weight_binding.home_experts` 声明本 rank 的真实参数行数。`acquire(owner_weights)` 在当前执行流等待调用方
 已提交的权重，并返回完整、连续的物理权重表。`release()` 在最后一次读取提交后调用，调用方可以延续重算期间

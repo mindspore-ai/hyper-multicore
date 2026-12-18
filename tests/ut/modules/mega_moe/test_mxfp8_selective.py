@@ -541,3 +541,84 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     torch.testing.assert_close(state.saved_tensors[6], expected)
     assert state.saved_tensors[6].is_contiguous()
     assert state.metadata.probs_dtype == dtype
+
+
+def test_precleared_tn_descriptors_round_trip(tmp_path):
+    """Only managed FP32 TN tasks may skip the empty group write."""
+    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_gmm_descriptor.h'), tmp_path)
+    spec = _spec(partial_weight_grad_dtype="float32")
+    host = build_mxfp8_runtime(spec, forward=False)
+    runtime = backend._device_runtime(host, torch.device("cpu"), spec)
+    original = runtime.gmm.clone()
+    (tmp_path / "gmm.bin").write_bytes(runtime.prezeroed_gmm.numpy().tobytes())
+    assert torch.equal(original, runtime.gmm)
+    assert runtime.prezeroed_gmm is runtime.prezeroed_gmm
+    (tmp_path / "check.cpp").write_text("""
+#include "mx_gmm_descriptor.h"
+#include <fstream>
+using namespace MulticoreMx;
+int main(int argc, char **argv) {
+  std::ifstream input(argv[1], std::ios::binary);
+  MxGmmDescriptor r{};
+  int marked = 0, ordinary = 0;
+  while (input.read(reinterpret_cast<char*>(&r), sizeof(r))) {
+    if (!IsMxGmmDescriptorValid(r, false)) return 1;
+    if (r.layout == static_cast<uint32_t>(MxLayout::TN)) {
+      if (!(r.flags & MX_GMM_PREZEROED_OUTPUT)) return 2;
+      ++marked;
+      r.output_dtype = static_cast<uint32_t>(MxOutput::BF16);
+      if (IsMxGmmDescriptorValid(r, false)) return 3;
+    } else {
+      if (r.flags != MX_GMM_DYNAMIC_GROUP) return 4;
+      ++ordinary;
+      r.flags |= MX_GMM_PREZEROED_OUTPUT;
+      if (IsMxGmmDescriptorValid(r, false)) return 5;
+    }
+  }
+  return marked && ordinary ? 0 : 6;
+}
+""")
+    binary = tmp_path / "check"
+    subprocess.run(["g++", "-std=c++17", "-I", str(header.parent), str(tmp_path / "check.cpp"),
+                    "-o", str(binary)], check=True)
+    subprocess.run([str(binary), str(tmp_path / "gmm.bin")], check=True)
+
+
+@pytest.mark.parametrize("managed,direct", [(True, False), (False, False), (False, True)])
+def test_only_owned_managed_fp32_gradients_are_precleared(managed, direct, monkeypatch):
+    """Poison output storage and inspect the actual tensors bound at launch."""
+    spec = _spec(partial_weight_grad_dtype="float32", fuse_backward_epilogue=True)
+    empty = torch.empty(0)
+    hidden = torch.ones((2, spec.hidden_size), dtype=torch.bfloat16)
+    saved = (empty, empty, empty, empty, hidden, empty, torch.ones((2, 2)), torch.arange(4),
+             *(empty for _ in range(7)))
+    workspace = SimpleNamespace(claim=Mock(), release=Mock(), source_buffer=hidden, routed_buffer=hidden,
+                                prepare_event_counters=Mock(return_value=empty))
+    runner = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
+    kernel = SimpleNamespace(wave=None, gmm=object(), prezeroed_gmm=object(), quant=empty, event_capacity=1)
+    plan = SimpleNamespace(spec=spec, backward=kernel)
+    meta = execution._ExecutionMetadata(plan, tuple(hidden.shape), 4, torch.float32, exact_physical=managed)
+    weight = SimpleNamespace(logical_shape=(4, 16, 32), row_data=empty, row_scale=empty)
+    targets = tuple(torch.full(weight.logical_shape, 7.) for _ in range(2)) if direct else ()
+    allocate = torch.empty
+
+    def poison(*args, **kwargs):
+        result = allocate(*args, **kwargs)
+        if result.dtype == torch.float32:
+            result.fill_(float("nan"))
+        return result
+
+    def check(buffers, *_args, **_kwargs):
+        assert buffers[31] is (kernel.prezeroed_gmm if managed else kernel.gmm)
+        for output in (buffers[6], buffers[18]):
+            if managed:
+                assert torch.count_nonzero(output) == 0
+            elif direct:
+                assert torch.all(output == 7)
+            else:
+                assert torch.isnan(output).all()
+
+    monkeypatch.setattr(torch, "empty", poison)
+    monkeypatch.setattr(execution.multicore_ops, "mega_moe_unpermute_grad_out", Mock())
+    monkeypatch.setattr(runner, "_launch", check)
+    runner.backward(hidden, saved, meta, weight, weight, weight_grad_destinations=targets)

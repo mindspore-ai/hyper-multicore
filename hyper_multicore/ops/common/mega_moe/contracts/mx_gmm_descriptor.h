@@ -82,9 +82,11 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replic
   const bool wave = replica && r.version == MX_GMM_WAVE_VERSION && r.layout != static_cast<uint32_t>(MxLayout::TN)
     && (flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
         flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_SECOND));
-  // The ordinary worker only supports whole groups. Only a replica TN
+  // A managed FP32 TN projection or a replica TN
   // projection can rely on empty outputs having been cleared at launch.
-  const bool prezeroed = replica && r.layout == static_cast<uint32_t>(MxLayout::TN);
+  const bool prezeroed = r.layout == static_cast<uint32_t>(MxLayout::TN) &&
+    (replica || (flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_PREZEROED_OUTPUT) &&
+                 r.output_dtype == static_cast<uint32_t>(MxOutput::FP32)));
   const uint32_t allowed = MX_GMM_DYNAMIC_GROUP | (prezeroed ? MX_GMM_PREZEROED_OUTPUT : 0U);
   const bool whole = r.version == MX_GMM_VERSION && !(flags & ~allowed);
   return whole || wave;

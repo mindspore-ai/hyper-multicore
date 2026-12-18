@@ -115,6 +115,19 @@ def make_mx_gmm_descriptor(
     return record
 
 
+def prezeroed_weight_grad_descriptors(data: bytes) -> bytes:
+    """Mark dynamic FP32 TN outputs initialized by the caller, preserving the original plan."""
+    size = ctypes.sizeof(MxGmmDescriptor)
+    if len(data) % size:
+        raise ValueError("Incomplete MX GMM descriptor")
+    records = (MxGmmDescriptor * (len(data) // size)).from_buffer_copy(data)
+    for record in records:
+        if (record.layout == MX_GMM_LAYOUTS["TN"] and record.output_dtype == MX_GMM_OUTPUT_FP32
+                and record.flags == MX_GMM_DYNAMIC_GROUP):
+            record.flags |= MX_GMM_PREZEROED_OUTPUT
+    return bytes(records)
+
+
 def mx_gmm_l1_bytes(record: MxGmmDescriptor) -> int:
     """Return conservative double-buffered data and scale L1 storage."""
     data = 2 * (record.base_m * record.k_al1 + record.base_n * record.k_bl1)
