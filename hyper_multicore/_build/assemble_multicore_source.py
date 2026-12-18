@@ -73,6 +73,15 @@ _OPS_TRANSFORMER_MHC_PATHS = (
     "mhc/mhc_pre_sinkhorn_backward/op_kernel/arch22",
     "mhc/mhc_pre_sinkhorn_backward/op_host/op_tiling",
 )
+_FLA_NPU_ARCH22_PATHS = (
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_policy.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_fields.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h",
+)
 _HYPER_OPERATORS = (
     "hyper_mega_moe",
     "hyper_mega_moe_grad",
@@ -91,6 +100,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--architecture", choices=("arch22", "arch35"))
     parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
+    parser.add_argument("--fla-npu-source", help="Locked flash-linear-attention-npu source for arch22 MegaKda")
+    parser.add_argument("--catlass-source", help="Locked header-only CATLASS source for arch22 MegaKda")
     parser.add_argument("--work-dir", required=True)
     return parser.parse_args()
 
@@ -123,10 +134,12 @@ def main() -> int:
     ops_nn_source = Path(args.ops_nn_source).resolve()
     ops_transformer_source = Path(args.ops_transformer_source).resolve()
     ops_tensor_source = Path(args.ops_tensor_source).resolve() if args.ops_tensor_source else None
+    fla_npu_source = Path(args.fla_npu_source).resolve() if args.fla_npu_source else None
+    catlass_source = Path(args.catlass_source).resolve() if args.catlass_source else None
     work_dir = Path(args.work_dir).resolve()
     _validate_new_work_dir(
         work_dir,
-        (ops_nn_source, ops_transformer_source, *((ops_tensor_source,) if ops_tensor_source else ())),
+        tuple(x for x in (ops_nn_source, ops_transformer_source, ops_tensor_source, fla_npu_source, catlass_source) if x),
     )
 
     nn_common = nn_revisions["common"]
@@ -204,9 +217,36 @@ def main() -> int:
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_tensor": lock["ops_tensor"],
             "token_unpermute": token_permute,
         })
+    if fla_npu_source is not None and catlass_source is not None:
+        verify_git_dependency(lock["flash_linear_attention_npu"], fla_npu_source, dependency_name="flash_linear_attention_npu")
+        verify_git_dependency(lock["catlass"], catlass_source, dependency_name="catlass")
+        fla_copy = work_dir / "adapter-inputs" / "flash-linear-attention-npu"
+        catlass_copy = work_dir / "adapter-inputs" / "catlass"
+        _export_git_tree(fla_npu_source, fla_copy, lock["flash_linear_attention_npu"]["commit"], _FLA_NPU_ARCH22_PATHS)
+        _apply_locked_adapters(fla_copy, lock["flash_linear_attention_npu"], architecture="arch22")
+        _export_git_tree(catlass_source, catlass_copy, lock["catlass"]["commit"], ("include",))
+        _compose_arch22_kda_sources(source_root, fla_copy, catlass_copy, {
+            "flash_linear_attention_npu": lock["flash_linear_attention_npu"],
+            "catlass": lock["catlass"],
+        })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
+
+
+def _compose_arch22_kda_sources(source_root: Path, fla_copy: Path, catlass_copy: Path,
+                                sources: dict[str, Any]) -> None:
+    """Export locked arch22 flashserve KDA kernel headers and header-only CATLASS."""
+    target = source_root / "arch22"
+    target.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(catlass_copy / "include", target / "catlass" / "include")
+    shutil.copytree(fla_copy / "fla" / "ops" / "ascendc", target / "flashserve_kda")
+    files = {str(path.relative_to(target)): _sha256(path)
+             for path in sorted(target.rglob("*")) if path.is_file()}
+    manifest = {"components": {name: {"commit": source["commit"], "patches": source.get("patches", [])}
+                               for name, source in sources.items()},
+                "files": files}
+    (target / "sources.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,
@@ -389,6 +429,10 @@ def _compose_hyper_multicore_ops(
         ops_nn_copy / "activation" / "swi_glu_grad" / "op_kernel",
         source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad",
     )
+    kda_fs_root = source_root / "hyper_mega_kda_fs_core"
+    shutil.copytree(_MULTICORE_OPS / "hyper_mega_kda_fs_core", kda_fs_root)
+    shutil.copytree(_MULTICORE_OPS / "runtime", kda_fs_root / "op_kernel" / "runtime")
+    shutil.copytree(_MULTICORE_OPS / "common", kda_fs_root / "op_kernel" / "common")
     mhc_root = source_root / "hyper_mega_mhc"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_mhc", mhc_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", mhc_root / "op_kernel" / "runtime")

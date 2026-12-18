@@ -437,6 +437,9 @@ function prepare_common() {
     if [[ ",${SOC_LIST}," == *",ascend950,"* ]]; then
         DEPENDENCY_ARGS+=(--dependency ops_tensor)
     fi
+    if [[ ",${SOC_LIST}," == *",ascend910b,"* || ",${SOC_LIST}," == *",ascend910_93,"* ]]; then
+        DEPENDENCY_ARGS+=(--dependency flash_linear_attention_npu --dependency catlass)
+    fi
     PREPARED_DEPENDENCIES=$("${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/prepare_dependencies.py" \
         "${DEPENDENCY_ARGS[@]}")
     OPS_NN_SOURCE_DIR=$("${PYTHON_BIN}" -c 'import json,sys; print(json.loads(sys.argv[1])["ops_nn"]["source_dir"])' \
@@ -444,6 +447,10 @@ function prepare_common() {
     OPS_TRANSFORMER_SOURCE_DIR=$("${PYTHON_BIN}" -c 'import json,sys; print(json.loads(sys.argv[1])["ops_transformer"]["source_dir"])' \
         "${PREPARED_DEPENDENCIES}")
     OPS_TENSOR_SOURCE_DIR=$("${PYTHON_BIN}" -c 'import json,sys; print(json.loads(sys.argv[1]).get("ops_tensor",{}).get("source_dir",""))' \
+        "${PREPARED_DEPENDENCIES}")
+    FLA_NPU_SOURCE_DIR=$("${PYTHON_BIN}" -c 'import json,sys; print(json.loads(sys.argv[1]).get("flash_linear_attention_npu",{}).get("source_dir",""))' \
+        "${PREPARED_DEPENDENCIES}")
+    CATLASS_SOURCE_DIR=$("${PYTHON_BIN}" -c 'import json,sys; print(json.loads(sys.argv[1]).get("catlass",{}).get("source_dir",""))' \
         "${PREPARED_DEPENDENCIES}")
 
     CURRENT_REASON_CODE="SHMEM_SDK_HANDOFF_FAILED"
@@ -515,11 +522,13 @@ case "${PHASE}" in
     prepare)
         prepare_common >&2
         "${PYTHON_BIN}" - "${OPS_NN_SOURCE_DIR}" "${OPS_TRANSFORMER_SOURCE_DIR}" "${OPS_TENSOR_SOURCE_DIR}" \
+            "${FLA_NPU_SOURCE_DIR}" "${CATLASS_SOURCE_DIR}" \
             "${COMMON_HOST_INPUT_IDENTITY}" "${PENDING_ARCHES[@]}" <<'PYCONTEXT'
 import json
 import sys
 print(json.dumps({"ops_nn_source": sys.argv[1], "ops_transformer_source": sys.argv[2],
-                  "ops_tensor_source": sys.argv[3], "host_input_identity": sys.argv[4], "pending": sys.argv[5:]}))
+                  "ops_tensor_source": sys.argv[3], "fla_npu_source": sys.argv[4],
+                  "catlass_source": sys.argv[5], "host_input_identity": sys.argv[6], "pending": sys.argv[7:]}))
 PYCONTEXT
         exit 0
         ;;
@@ -538,6 +547,9 @@ PYCONTEXT
                            --work-dir "${ASSEMBLY_ROOT}")
             if [[ "${device_arch}" == "arch35" ]]; then
                 ASSEMBLY_ARGS+=(--ops-tensor-source "${HP_OPS_TENSOR_SOURCE}")
+            fi
+            if [[ "${device_arch}" == "arch22" && -n "${HP_FLA_NPU_SOURCE:-}" && -n "${HP_CATLASS_SOURCE:-}" ]]; then
+                ASSEMBLY_ARGS+=(--fla-npu-source "${HP_FLA_NPU_SOURCE}" --catlass-source "${HP_CATLASS_SOURCE}")
             fi
             "${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/assemble_multicore_source.py" \
                 "${ASSEMBLY_ARGS[@]}"

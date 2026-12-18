@@ -25,7 +25,9 @@ npu_op_kernel_library(ascendc_kernels
 
 npu_op_kernel_options(ascendc_kernels ALL OPTIONS
     -I${HP_MULTICORE_SOURCE_ROOT}
-    -I${HP_MULTICORE_SOURCE_ROOT}/arch35/include
+    -I${HP_MULTICORE_SOURCE_ROOT}/arch35
+    -I${HP_MULTICORE_SOURCE_ROOT}/arch22/catlass/include
+    -I${HP_MULTICORE_SOURCE_ROOT}/arch22/flashserve_kda/include
     -I${HP_MULTICORE_SOURCE_ROOT}/arch35
     -I${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include
     -I${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc
@@ -87,6 +89,14 @@ if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
         OP_TYPE HyperMegaMoeMxfp8Grad
         KERNEL_DIR ./hyper_mega_moe_mxfp8_grad/op_kernel
         KERNEL_FILE hyper_mega_moe_mxfp8_grad.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+endif()
+
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b" OR ASCEND_COMPUTE_UNIT STREQUAL "ascend910_93")
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaKdaFsCore
+        KERNEL_DIR ./hyper_mega_kda_fs_core/op_kernel
+        KERNEL_FILE hyper_mega_kda_fs_core.cpp
         SOC_SERIES ${ASCEND_COMPUTE_UNIT})
 endif()
 

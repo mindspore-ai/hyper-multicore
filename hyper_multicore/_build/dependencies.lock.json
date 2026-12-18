@@ -318,6 +318,47 @@
           }
         ],
         "upgrade_policy": "preserve task-local numerical and resource contracts; verify BF16 and MX independently"
+      },
+      "flash_linear_attention_npu": {
+        "version": "v26.11.0-release",
+        "repository": "https://github.com/flashserve/flash-linear-attention-npu.git",
+        "fetch_ref": "v26.11.0-release",
+        "tag_object": "b2155d74d3e925c540c4b80d27e8d75846549214",
+        "commit": "b2155d74d3e925c540c4b80d27e8d75846549214",
+        "tree": "ed441b115df81fd9235c3d9eee9c27655a0d8d1d",
+        "git_archive_tar_sha256": "af19f863f8d4c93c5ace43f535f6841f0b300cc08fe516098d1993f2f3dbd151",
+        "resolution": "exact upstream release tag; only arch22 KDA op_kernel subtrees are exported and patched in isolation",
+        "patches": [
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p1_fwd_prepare_logical_core.patch",
+            "sha256": "2a8de44a0850a2c615464dd0d86e6bb877f017a11ca65a68018b162ee06862c8",
+            "purpose": "add logicalCoreId binding and AscendC::CacheMode qualification to arch22 chunk_kda_fwd_prepare",
+            "architectures": [
+              "arch22"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p3_fwd_finalize_logical_core.patch",
+            "sha256": "187ea22a8d461977f4b1530f740f25a2894257b171a103748f1dc48fdd030e7c",
+            "purpose": "add logicalCoreId and head-group state stride support to arch22 pure-AIC chunk_kda_fwd_finalize",
+            "architectures": [
+              "arch22"
+            ]
+          }
+        ],
+        "upgrade_policy": "preserve arch22 task-local logical core binding and 0-SyncAll clean-exit contracts"
+      },
+      "catlass": {
+        "version": "41bf90da65",
+        "repository": "https://gitcode.com/cann/catlass.git",
+        "fetch_ref": "41bf90da655bba3c66d0acd7e00abe33960ecfd6",
+        "tag_object": null,
+        "commit": "41bf90da655bba3c66d0acd7e00abe33960ecfd6",
+        "tree": "9caf097756785f7781c3f964f6b9200111e81a00",
+        "git_archive_tar_sha256": "624096a3230a2ddd0f8d28b70bf483560af68c5eb6e767f9eea9a3e93a195d8f",
+        "resolution": "header-only CATLASS/TLA revision pinned by flash-linear-attention-npu v26.11.0-release; only include/ is exported",
+        "patches": [],
+        "upgrade_policy": "track the catlass revision pinned by flash_linear_attention_npu"
       }
     }
   }

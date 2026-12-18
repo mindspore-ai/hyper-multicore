@@ -1,0 +1,65 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
+index 4414395..f899638 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
+@@ -387,7 +387,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
+ public:
+     __aicore__ inline Cube(const PrepareKernelArgs &a):a_(a) {}
+     __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
+-        pipe_=pipe;core_=GetBlockIdx();
++        pipe_=pipe;core_=(a.logicalCoreId!=0xFFFFFFFFu)?a.logicalCoreId:GetBlockIdx();
+         if constexpr(Norm!=0 && Gate!=0)SetHF32Mode(HF32Mode::DISABLE);
+         pipe_->InitBuffer(l1_,L1Bytes);pipe_->InitBuffer(la_,0x10000);
+         pipe_->InitBuffer(lb_,0x10000);pipe_->InitBuffer(lc_,0x10000);
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
+index 6091836..6a6fa1f 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
+@@ -33,7 +33,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+             static_cast<uint32_t>(tokenMajor?(heads-1)*width*sizeof(T):0),0,0};
+         DataCopyPadExtParams<T> pad{false,0,0,0};
+         auto source=Gm<T>(ptr,offset);
+-        if(streaming)source.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++        if(streaming)source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+         DataCopyPad(dst,source,p,pad);
+     }
+     __aicore__ inline void DrainStores() {
+@@ -165,12 +165,12 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+         if(t.outputMode==1||t.outputMode==2) {
+             VToMte3(); // Checkpoints remain read-only until the score batch is drained.
+             if(w_.owner[lane_]) {
+-                Store(a_.qHat,Out(t,w_,qh,t.qkHeadNum,128),q_,w_.rows*128);
+-                Store(a_.kHat,Out(t,w_,qh,t.qkHeadNum,128),k_,w_.rows*128);
+-                Store(a_.qRstd,Out(t,w_,qh,t.qkHeadNum,1),qr_,w_.rows);
+-                Store(a_.kRstd,Out(t,w_,qh,t.qkHeadNum,1),kr_,w_.rows);
++                if(a_.qHat!=nullptr)Store(a_.qHat,Out(t,w_,qh,t.qkHeadNum,128),q_,w_.rows*128);
++                if(a_.kHat!=nullptr)Store(a_.kHat,Out(t,w_,qh,t.qkHeadNum,128),k_,w_.rows*128);
++                if(a_.qRstd!=nullptr)Store(a_.qRstd,Out(t,w_,qh,t.qkHeadNum,1),qr_,w_.rows);
++                if(a_.kRstd!=nullptr)Store(a_.kRstd,Out(t,w_,qh,t.qkHeadNum,1),kr_,w_.rows);
+             }
+-            Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
++            if(a_.betaEff!=nullptr)Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
+         }
+         GatePrefix();
+         Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
+@@ -668,7 +668,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+ public:
+     __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a) {}
+     __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
+-        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=GetBlockIdx()/sub;lane_=GetSubBlockIdx();
++        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=(a.logicalCoreId!=0xFFFFFFFFu)?a.logicalCoreId:(GetBlockIdx()/sub);lane_=GetSubBlockIdx();
+         pipe_->InitBuffer(ub_,UbBytes);
+         // TBuf still owns the same single UB allocation. Explicitly initialize
+         // every descriptor field before it persists across stages.
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
+index 0d7bce0..044369f 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
+@@ -79,6 +79,7 @@ struct PrepareKernelArgs {
+     GM_ADDR workspace = nullptr;
+ 
+     PrepareRuntimeTiling tiling{};
++    uint32_t logicalCoreId = 0xFFFFFFFFu;
+ };
+ 
+ } // namespace KdaPrepare

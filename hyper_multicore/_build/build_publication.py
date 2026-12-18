@@ -60,6 +60,18 @@ def exchange_directories(first: Path, second: Path) -> None:
     rename.restype = ctypes.c_int
     if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
         error = ctypes.get_errno()
+        if error in (22, 38, 95):  # EINVAL, ENOSYS, EOPNOTSUPP (e.g. DolphinFS/FUSE)
+            backup = second.with_name(f".{second.name}.old-{os.getpid()}")
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(second, backup)
+            try:
+                os.replace(first, second)
+            except BaseException:
+                os.replace(backup, second)
+                raise
+            os.replace(backup, first)
+            return
         raise OSError(error, os.strerror(error), str(second))
 
 
