@@ -54,7 +54,10 @@ __aicore__ inline void RunTokenUnpermute(GM_ADDR input, GM_ADDR mapping, GM_ADDR
 __aicore__ __attribute__((noinline)) void UnpermuteTokensExpertOrder(
     GM_ADDR input, GM_ADDR mapping, GM_ADDR output, int64_t rows, int64_t hidden, int64_t top_k,
     int64_t ub_bytes, int64_t first, int64_t length, int64_t span) {
-  using namespace MoeInitRoutingV2Grad;
+  using MoeInitRoutingV2Grad::ACTIVE_MODE;
+  using MoeInitRoutingV2Grad::BLOCK_SIZE;
+  using MoeInitRoutingV2Grad::DOUBLE_BUFFER;
+  using MoeInitRoutingV2Grad::MoeInitRoutingV2GradFullLoadCompute;
   constexpr int64_t align = BLOCK_SIZE / sizeof(bfloat16_t);
   const int64_t parts = (span == 1 || span % top_k == 0) ? 0 : Ops::Base::CeilDiv(top_k - 1, span) + 1;
   const int64_t row_bytes = (DOUBLE_BUFFER * top_k + 1) * sizeof(bfloat16_t) + parts * sizeof(float);
