@@ -1,5 +1,5 @@
 diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
-index 4414395..f899638 100644
+index 4414395c..f899638f 100644
 --- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
 +++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_cube.h
 @@ -387,7 +387,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
@@ -12,7 +12,7 @@ index 4414395..f899638 100644
          pipe_->InitBuffer(l1_,L1Bytes);pipe_->InitBuffer(la_,0x10000);
          pipe_->InitBuffer(lb_,0x10000);pipe_->InitBuffer(lc_,0x10000);
 diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
-index 6091836..6a6fa1f 100644
+index 60918365..6b2b319d 100644
 --- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
 +++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_vector.h
 @@ -33,7 +33,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
@@ -42,7 +42,27 @@ index 6091836..6a6fa1f 100644
          }
          GatePrefix();
          Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
-@@ -668,7 +668,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+@@ -305,7 +305,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+         uint32_t bands=(w_.rows+15)/16,count=bands*2048;
+         for(uint32_t band=0;band<bands;++band) {
+             uint32_t begin=band*16,end=w_.rows<begin+16?w_.rows:begin+16;
+-            Difference(factor[begin*128],begin,(begin+end)/2,16,false,false);
++            uint32_t ref=a_.causalAnchor?begin:((begin+end)/2);
++            Difference(factor[begin*128],begin,ref,16,false,false);
+         }
+         VBarrier();Factor<Exp2>(factor,count,-126,120);
+         Cast(values,q_,RoundMode::CAST_NONE,count);VBarrier();
+@@ -319,7 +320,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+         for(uint32_t band=0;band<bands;++band) {
+             uint32_t begin=band*16,end=w_.rows<begin+16?w_.rows:begin+16;
+             uint32_t n=16*(band+1);
+-            Difference(factor,0,(begin+end)/2,n,true);Factor<Exp2>(factor,n*128,-126,120);
++            uint32_t ref=a_.causalAnchor?begin:((begin+end)/2);
++            Difference(factor,0,ref,n,true);Factor<Exp2>(factor,n*128,-126,120);
+             Cast(values,k_,RoundMode::CAST_NONE,n*128);VBarrier();
+             Mul(values,values,factor,n*128);VBarrier();
+             Cast(MinusBuffer(band),values,RoundMode::CAST_RINT,n*128);VBarrier();
+@@ -668,7 +670,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
  public:
      __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a) {}
      __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
@@ -52,14 +72,15 @@ index 6091836..6a6fa1f 100644
          // TBuf still owns the same single UB allocation. Explicitly initialize
          // every descriptor field before it persists across stages.
 diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
-index 0d7bce0..044369f 100644
+index 0d7bce0e..1a1836ea 100644
 --- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
 +++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h
-@@ -79,6 +79,7 @@ struct PrepareKernelArgs {
+@@ -79,6 +79,8 @@ struct PrepareKernelArgs {
      GM_ADDR workspace = nullptr;
  
      PrepareRuntimeTiling tiling{};
 +    uint32_t logicalCoreId = 0xFFFFFFFFu;
++    bool causalAnchor = false;
  };
  
  } // namespace KdaPrepare

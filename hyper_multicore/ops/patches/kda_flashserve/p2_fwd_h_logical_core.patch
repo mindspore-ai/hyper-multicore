@@ -1,0 +1,86 @@
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h
+index cc591f57..850d2285 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_cube.h
+@@ -31,8 +31,8 @@ public:
+     __aicore__ inline void Init(const FwdHKernelArgs &args)
+     {
+         args_ = args;
+-        coreIdx_ = AscendC::GetBlockIdx();
+-        coreNum_ = AscendC::GetBlockNum();
++        coreIdx_ = (args_.logicalCoreId != 0xFFFFFFFFu) ? args_.logicalCoreId : AscendC::GetBlockIdx();
++        coreNum_ = (args_.logicalCoreNum != 0u) ? args_.logicalCoreNum : AscendC::GetBlockNum();
+         hasCubeWork_ = args_.tiling.useInitialState || CompilePolicy::STORE_FINAL ||
+             args_.tiling.seqlen > static_cast<int64_t>(FWD_H_CHUNK);
+         if (!hasCubeWork_) {
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h
+index 892606fc..93b98807 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_vec.h
+@@ -23,8 +23,9 @@ public:
+     __aicore__ inline void Init(const FwdHKernelArgs &args)
+     {
+         args_ = args;
+-        coreIdx_ = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+-        coreNum_ = AscendC::GetBlockNum();
++        coreIdx_ = (args_.logicalCoreId != 0xFFFFFFFFu)
++            ? args_.logicalCoreId : (AscendC::GetBlockIdx() / AscendC::GetSubBlockNum());
++        coreNum_ = (args_.logicalCoreNum != 0u) ? args_.logicalCoreNum : AscendC::GetBlockNum();
+         aiv_ = AscendC::GetSubBlockIdx();
+         InitBuffers();
+         InitEvents();
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h
+index 5887d7bd..c054b3aa 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h
+@@ -176,6 +176,8 @@ struct FwdHRuntimeTiling {
+     // 也降级通用路径，保证 kernel 分派与 host 资源形状（blockDim/workspace）
+     // 恒一致。
+     uint32_t gatedEngine = 0;
++    uint32_t stateHeadOffset = 0;
++    uint32_t stateHeadStride = 0;
+ };
+ 
+ struct FwdHKernelArgs {
+@@ -192,6 +194,8 @@ struct FwdHKernelArgs {
+     GM_ADDR finalState = nullptr;
+     GM_ADDR workspace = nullptr;
+     FwdHRuntimeTiling tiling{};
++    uint32_t logicalCoreId = 0xFFFFFFFFu;
++    uint32_t logicalCoreNum = 0u;
+ };
+ 
+ // A5 mode=0x4 按 subblock stride 选择配对 AIV；A2/A3 mode=0x2 是 AIC:2*AIV
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h
+index 13ae0030..996752e9 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h
+@@ -275,20 +275,24 @@ __aicore__ inline uint64_t FwdHHOffset(const FwdHRuntimeTiling &tiling,
+                                        const FwdHSequenceSpan &sequence, uint32_t hv,
+                                        uint32_t globalChunk)
+ {
++    const uint32_t stride = tiling.stateHeadStride != 0U ? tiling.stateHeadStride : tiling.vNumHead;
++    const uint32_t hvGlobal = hv + tiling.stateHeadOffset;
+     if (tiling.isVariedLen != 0) {
+-        return (static_cast<uint64_t>(globalChunk) * tiling.vNumHead +
+-                hv) * FWD_H_K * FWD_H_V;
++        return (static_cast<uint64_t>(globalChunk) * stride +
++                hvGlobal) * FWD_H_K * FWD_H_V;
+     }
+     const uint32_t chunksPerSequence = FwdHCeilDiv(static_cast<uint32_t>(tiling.seqlen), FWD_H_CHUNK);
+     return ((static_cast<uint64_t>(sequence.physicalBatch) * chunksPerSequence +
+-                globalChunk - sequence.chunkPrefix) * tiling.vNumHead + hv) * FWD_H_K * FWD_H_V;
++                globalChunk - sequence.chunkPrefix) * stride + hvGlobal) * FWD_H_K * FWD_H_V;
+ }
+ 
+ template <bool STATE_V_FIRST>
+ __aicore__ inline uint64_t FwdHStateOffset(const FwdHRuntimeTiling &tiling,
+                                            uint32_t sequence, uint32_t hv, uint32_t k, uint32_t v)
+ {
+-    const uint64_t base = (static_cast<uint64_t>(sequence) * tiling.vNumHead + hv) * FWD_H_K * FWD_H_V;
++    const uint32_t stride = tiling.stateHeadStride != 0U ? tiling.stateHeadStride : tiling.vNumHead;
++    const uint32_t hvGlobal = hv + tiling.stateHeadOffset;
++    const uint64_t base = (static_cast<uint64_t>(sequence) * stride + hvGlobal) * FWD_H_K * FWD_H_V;
+     if constexpr (STATE_V_FIRST) {
+         return base + static_cast<uint64_t>(v) * FWD_H_K + k;
+     }

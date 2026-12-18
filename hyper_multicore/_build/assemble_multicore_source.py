@@ -78,6 +78,11 @@ _FLA_NPU_ARCH22_PATHS = (
     "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_fields.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch22",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22",
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h",
     "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h",
@@ -433,6 +438,11 @@ def _compose_hyper_multicore_ops(
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_kda_fs_core", kda_fs_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", kda_fs_root / "op_kernel" / "runtime")
     shutil.copytree(_MULTICORE_OPS / "common", kda_fs_root / "op_kernel" / "common")
+    kda_root = source_root / "hyper_mega_kda"
+    shutil.copytree(_MULTICORE_OPS / "hyper_mega_kda", kda_root)
+    shutil.copytree(_MULTICORE_OPS / "runtime", kda_root / "op_kernel" / "runtime")
+    shutil.copytree(_MULTICORE_OPS / "common", kda_root / "op_kernel" / "common")
+    shutil.copytree(_MULTICORE_OPS / "common", kda_root / "op_host" / "common")
     mhc_root = source_root / "hyper_mega_mhc"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_mhc", mhc_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", mhc_root / "op_kernel" / "runtime")

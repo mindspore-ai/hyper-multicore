@@ -38,6 +38,7 @@ __all__ = [
     "cann_mhc_pre_sinkhorn_with_cache",
     "hyper_mega_mhc",
     "hyper_mega_mhc_grad",
+    "mega_kda",
     "mega_moe",
     "mega_moe_grad",
     "moe_token_permute_grad",
@@ -1140,3 +1141,49 @@ def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: to
     _load_native()
     return torch.ops.hyper_multicore.bf16_backward_buffers(
         like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype)
+
+
+def mega_kda(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    g_in: torch.Tensor,
+    beta_in: torch.Tensor,
+    g_out: torch.Tensor,
+    w_conv_q: torch.Tensor,
+    w_conv_k: torch.Tensor,
+    w_conv_v: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    kda_tiling_table: torch.Tensor,
+    runtime_config: torch.Tensor,
+    all_event_counters: torch.Tensor,
+    diagnostic_buffer: torch.Tensor,
+    bwd_cache: torch.Tensor,
+    initial_state: torch.Tensor,
+    conv_state: torch.Tensor,
+    final_state_out: torch.Tensor,
+    final_conv_out: torch.Tensor,
+    out: torch.Tensor,
+    num_cube_cores: int,
+    num_heads: int,
+    seq_len: int,
+    total_chunks: int,
+    save_mode: int,
+) -> torch.Tensor:
+    """Launch flashserve-native fused HyperMegaKda forward operator."""
+    _load_native()
+    return torch.ops.hyper_multicore.mega_kda(
+        q_in, k_in, v_in, g_in, beta_in, g_out,
+        w_conv_q, w_conv_k, w_conv_v,
+        a_log, dt_bias, o_norm_weight,
+        cu_seqlens, chunk_indices,
+        kda_tiling_table, runtime_config,
+        all_event_counters, diagnostic_buffer, bwd_cache,
+        initial_state, conv_state, final_state_out, final_conv_out,
+        out,
+        num_cube_cores, num_heads, seq_len, total_chunks, save_mode,
+    )

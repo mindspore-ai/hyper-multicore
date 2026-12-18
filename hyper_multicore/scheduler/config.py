@@ -133,6 +133,7 @@ class TaskType(IntEnum):
     TASK_KDA_CONFIRM               = 172
     TASK_KDA_OUTPUT                = 173
     TASK_KDA_GATES                 = 175
+    TASK_KDA_NORM                  = 176
     TASK_KDA_FS_FWD_PREPARE        = 180
     TASK_KDA_FS_FWD_H              = 181
     TASK_KDA_FS_FWD_FINALIZE       = 182

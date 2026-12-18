@@ -1,0 +1,82 @@
+/*
+ * Copyright 2026 Huawei Technologies Co., Ltd
+ * Licensed under the Apache License, Version 2.0.
+ */
+#include "hyper_mega_kda_tiling.h"
+
+#include <cstdint>
+
+#include "common/mega_kda/fs_bwd_cache_layout.h"
+#include "register/op_def_registry.h"
+#include "tiling/platform/platform_ascendc.h"
+
+namespace optiling {
+
+static ge::graphStatus TilingFuncHyperMegaKda(gert::TilingContext *context) {
+  if (context == nullptr || context->GetAttrs() == nullptr) return ge::GRAPH_FAILED;
+  const auto *attrs = context->GetAttrs();
+  const int64_t *numCoresPtr = attrs->GetInt(0);
+  const int64_t *numHeadsPtr = attrs->GetInt(1);
+  const int64_t *seqLenPtr = attrs->GetInt(2);
+  const int64_t *totalChunksPtr = attrs->GetInt(3);
+  const int64_t *saveModePtr = attrs->GetInt(4);
+  if (numCoresPtr == nullptr || numHeadsPtr == nullptr || seqLenPtr == nullptr ||
+      totalChunksPtr == nullptr || saveModePtr == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  if (*numCoresPtr <= 0 || *numHeadsPtr <= 0 || *seqLenPtr <= 0 || *totalChunksPtr <= 0 ||
+      *saveModePtr < 0 || *saveModePtr > 2) {
+    return ge::GRAPH_FAILED;
+  }
+
+  auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+  const uint32_t maxCube = platform.GetCoreNumAic();
+  const uint32_t numCores = static_cast<uint32_t>(*numCoresPtr);
+  if (numCores == 0U || (maxCube > 0U && numCores > maxCube)) {
+    return ge::GRAPH_FAILED;
+  }
+
+  // Input 15 = runtime_config (uint8), Input 16 = all_event_counters (int32), Input 18 = bwd_cache (uint8)
+  const auto *cfgShape = context->GetInputShape(15);
+  const auto *evShape = context->GetInputShape(16);
+  const auto *cacheShape = context->GetInputShape(18);
+  if (cfgShape == nullptr || evShape == nullptr || cacheShape == nullptr) return ge::GRAPH_FAILED;
+  const uint64_t cfgBytes = static_cast<uint64_t>(cfgShape->GetStorageShape().GetShapeSize());
+  const uint64_t evBytes = static_cast<uint64_t>(evShape->GetStorageShape().GetShapeSize()) * sizeof(int32_t);
+  const uint64_t cacheBytes = static_cast<uint64_t>(cacheShape->GetStorageShape().GetShapeSize());
+
+  const uint32_t H = static_cast<uint32_t>(*numHeadsPtr);
+  const uint32_t S = static_cast<uint32_t>(*seqLenPtr);
+  const uint32_t totalChunks = static_cast<uint32_t>(*totalChunksPtr);
+  const uint32_t saveMode = static_cast<uint32_t>(*saveModePtr);
+
+  const auto cacheLayout = MulticoreKdaFs::ComputeFsBwdCacheLayout(S, H, totalChunks, saveMode);
+  if (saveMode != MulticoreKdaFs::FS_SAVE_MODE_INFER && cacheBytes < cacheLayout.totalBytes) {
+    return ge::GRAPH_FAILED;
+  }
+  const auto wsLayout = MulticoreKdaFs::ComputeFsFwdWorkspaceLayout(S, H, totalChunks, saveMode, numCores);
+
+  HyperMegaKdaTilingData tiling;
+  tiling.set_scheduleBytes(cfgBytes);
+  tiling.set_eventCounterBytes(evBytes);
+  tiling.set_numCubeCores(numCores);
+  tiling.set_numHeads(H);
+  tiling.set_seqLen(S);
+  tiling.set_totalChunks(totalChunks);
+  tiling.set_saveMode(saveMode);
+  tiling.set_reserved(0U);
+
+  context->SetBlockDim(numCores);
+  tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
+  context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+
+  size_t *workspaces = context->GetWorkspaceSizes(1);
+  if (workspaces == nullptr) return ge::GRAPH_FAILED;
+  const size_t sysWs = static_cast<size_t>(platform.GetLibApiWorkSpaceSize());
+  workspaces[0] = sysWs + static_cast<size_t>(wsLayout.totalBytes);
+  return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_OPTILING(HyperMegaKda).Tiling(TilingFuncHyperMegaKda);
+
+}  // namespace optiling

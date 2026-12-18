@@ -331,8 +331,16 @@
         "patches": [
           {
             "path": "hyper_multicore/ops/patches/kda_flashserve/p1_fwd_prepare_logical_core.patch",
-            "sha256": "2a8de44a0850a2c615464dd0d86e6bb877f017a11ca65a68018b162ee06862c8",
+            "sha256": "9eda750216a596a96891c8f2ba522f98f308bac639218e88cfaf2dee4ae4713c",
             "purpose": "add logicalCoreId binding and AscendC::CacheMode qualification to arch22 chunk_kda_fwd_prepare",
+            "architectures": [
+              "arch22"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_flashserve/p2_fwd_h_logical_core.patch",
+            "sha256": "05cb9ff8365606f7963602849395bde14339c1dac8d0784e26a33dfc938d4c35",
+            "purpose": "add logicalCoreId/logicalCoreNum and head-group state stride support to arch22 chunk_fwd_h",
             "architectures": [
               "arch22"
             ]

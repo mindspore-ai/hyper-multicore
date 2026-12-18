@@ -98,6 +98,11 @@ if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b" OR ASCEND_COMPUTE_UNIT STREQUAL "as
         KERNEL_DIR ./hyper_mega_kda_fs_core/op_kernel
         KERNEL_FILE hyper_mega_kda_fs_core.cpp
         SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaKda
+        KERNEL_DIR ./hyper_mega_kda/op_kernel
+        KERNEL_FILE hyper_mega_kda.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
 endif()
 
 npu_op_package_add(${package_name}

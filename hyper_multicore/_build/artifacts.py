@@ -261,7 +261,7 @@ def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) 
     for soc in soc_list:
         indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
         required = [*host_libraries, vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
-        extra = ("hyper_mega_kda_fs_core",) if SOC_ARCHITECTURES[soc] == "arch22" else ()
+        extra = ("hyper_mega_kda_fs_core", "hyper_mega_kda") if SOC_ARCHITECTURES[soc] == "arch22" else ()
         for operator in (*_VENDOR_OPERATORS, *extra):
             index = vendor / f"kernel/config/{soc}/{operator}.json"
             required.append(index)
