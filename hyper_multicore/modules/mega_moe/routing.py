@@ -32,7 +32,8 @@ class MegaMoeRoutingOptions:
     tokens before Top-K expansion. receive_factor controls the HotReplica live
     load cap or the MoonEP bounded workspace reservation, respectively.
 
-    An omitted Dispatch or replay dtype inherits the execution preset. MXFP8
+    Switching to token waves preserves the resolved transport and reduction
+    order. An omitted transfer dtype inherits the execution preset. MXFP8
     transfers require indexed MXFP8 execution. BF16 execution always exchanges
     BF16 rows. input_replay_dtype applies when recomputing the permutation.
     Ascend950 replicas use FP32 weight-gradient partials. MoonEPPlanner

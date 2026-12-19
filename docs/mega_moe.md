@@ -82,7 +82,8 @@ output = experts(
 `tuning_options.scheduler` 管理调度。表中的值为实例构造完成后的有效值，选项对象中可继承的字段以 `None` 表示未指定。
 
 `aiv_bound` 针对 AIV 计算受限的整专家 MXFP8 索引 Dispatch，需要 UDMA 和 FC2 前加权。
-BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础值。
+BF16 专家、非索引路径和显式 `preset=None` 使用基础值。
+使用 `MegaMoeRoutingOptions` 的 Token Wave 继承同一预设下整专家的通信方向、载荷精度、接收倍率及归约顺序，使用独立设备规划和分块调度。仅使用旧调优入口的 Token Wave 保持基础值。
 模型决定是否融合共享专家、是否重算以及是否使用设备路由，预设不改变这些选择。
 
 | 配置 | 基础值 | `aiv_bound` |
@@ -100,7 +101,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
-通过 `MegaMoeRoutingOptions` 启用 [HotReplica](hot_replica.md) 后，两种内置规划器均可使用索引 Push 或 Pull。整专家模式在满足索引条件时默认传输 MXFP8 前向输入，反向 dY 和重放 X 使用 BF16。`MoonEPPlanner` 固定按原始 Top-K 顺序归约输出与 dX。指定 `preset=None` 可保留基础通信配置。
+通过 `MegaMoeRoutingOptions` 启用 [HotReplica](hot_replica.md) 后，两种内置规划器均可使用索引 Push 或 Pull。满足索引条件时，整专家和 Token Wave 默认传输 MXFP8 前向输入，反向 dY 和重放 X 使用 BF16。`MoonEPPlanner` 固定按原始 Top-K 顺序归约输出与 dX。指定 `preset=None` 可保留基础通信配置。
 
 旧 `MegaMoeTuningOptions(expert_placement=...)` 保持原有预设选择。迁移时请显式指定需要对齐的通信精度、输入重放精度和归并顺序。
 

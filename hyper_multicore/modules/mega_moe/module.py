@@ -119,20 +119,19 @@ def _resolve_numerics(numerics, defaults, precision, planner, routing):
     if (planner is not None and routing is not None and precision == "mxfp8"
             and numerics.partial_weight_grad_dtype is None):
         numerics = replace(numerics, partial_weight_grad_dtype="float32")
+    if numerics.token_reduction not in (None, "default", "expert_order_fp32"):
+        raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
     if isinstance(planner, MoonEPPlanner):
-        if numerics.token_reduction not in (None, "default"):
+        if numerics.token_reduction == "expert_order_fp32":
             raise ValueError("MoonEPPlanner requires Top-K slot order, not expert_order_fp32")
         numerics = replace(numerics, token_reduction="default")
     elif numerics.token_reduction is None:
         numerics = replace(numerics, token_reduction=defaults.numerics_options.token_reduction)
-    if numerics.token_reduction not in ("default", "expert_order_fp32"):
-        raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
     return numerics
 
 
 def _resolve_expert_options(precision, activation, numerics, tuning, preset, recompute, *, shared, routing):
     """Validate options that bind numerical semantics and scheduling for the module."""
-    explicit_factor = tuning.device_route_receive_factor
     transport = requested_transport()
     indexed = precision == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
     replica = tuning.expert_placement is not None
@@ -141,13 +140,10 @@ def _resolve_expert_options(precision, activation, numerics, tuning, preset, rec
         indexed = supports_indexed_replica(
             tuning, stable=routing is not None, preset=preset, wave=wave, reduction=numerics.token_reduction,
         )
-    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
+    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave, stable_routing=routing is not None)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
-    if replica:
-        if tuning.fuse_route_metadata and not indexed:
-            raise ValueError("HotReplica uses its own route metadata without indexed MXFP8 Dispatch")
-        if explicit_factor is None:
-            tuning = replace(tuning, device_route_receive_factor=None)
+    if replica and tuning.fuse_route_metadata and not indexed:
+        raise ValueError("HotReplica uses its own route metadata without indexed MXFP8 Dispatch")
     numerics = _resolve_numerics(numerics, defaults, precision, tuning.expert_placement, routing)
     scheduler = validate_schedule_options(
         tuning.scheduler, defaults=defaults.tuning_options.scheduler, shared=shared,

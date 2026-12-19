@@ -23,7 +23,7 @@ from hyper_multicore import (
     HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions,
     MegaMoeRoutingOptions, MoonEPPlanner,
 )
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module
 
 
@@ -187,3 +187,42 @@ def test_explicit_order_enables_indexing_without_changing_wire_precision(topolog
     with pytest.raises(ValueError, match="expert_order_fp32"):
         MegaMoeExperts(**topology, preset=None, routing_options=options, precision="mxfp8",
                        numerics_options=numerics)
+
+
+@pytest.mark.parametrize("planner", [None, HotReplicaPlanner(cross_node_cost=1.0), MoonEPPlanner()])
+@pytest.mark.parametrize("bound", [None, 512])
+@pytest.mark.parametrize("preset", [None, "aiv_bound"])
+def test_wave_keeps_routing_semantics(topology, monkeypatch, planner, bound, preset):
+    """Changing only the wave schedule keeps the planner, transfer dtypes and reduction order."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    route = MegaMoeRoutingOptions(planner=planner, token_bound=bound)
+    topology.update(precision="mxfp8", routing_options=route, preset=preset,
+                    numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+                    recompute_options=MegaMoeRecomputeOptions(permute=True))
+    tuning = MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(policy="token_wave"), compute_split=256)
+    with closing(MegaMoeExperts(**topology)) as whole, \
+            closing(MegaMoeExperts(**topology, tuning_options=tuning)) as wave:
+        baseline, candidate = _spec(whole), _spec(wave)
+        for name in ("token_reduction", "dispatch_mode", "forward_dispatch_dtype", "backward_dispatch_dtype",
+                     "input_replay_dtype", "device_route_receive_factor", "replica_slots_per_rank"):
+            assert candidate.get(name) == baseline.get(name), name
+        assert not candidate["fuse_route_metadata"]
+        assert candidate["early_replay_quant_experts"] == 0
+
+
+def test_moon_rejects_invalid_order_before_planner_rules(topology):
+    """An unknown reduction name is an input error for any planner."""
+    with pytest.raises(ValueError, match="token_reduction must be"):
+        MegaMoeExperts(**topology, routing_options=MegaMoeRoutingOptions(planner=MoonEPPlanner()),
+                       numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="typo"))
+
+
+def test_legacy_wave_keeps_base_transport_and_order(topology, monkeypatch):
+    """The compatibility API still uses its historical wave defaults."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = MegaMoeTuningOptions(scheduler=MegaMoeSchedulerOptions(policy="token_wave"), compute_split=256)
+    with closing(MegaMoeExperts(**topology, precision="mxfp8", tuning_options=tuning,
+                                numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))) as layer:
+        assert layer.token_reduction == "default"
+        assert _spec(layer)["forward_dispatch_dtype"] == "bf16"
+        assert _spec(layer)["dispatch_mode"] == "pull"

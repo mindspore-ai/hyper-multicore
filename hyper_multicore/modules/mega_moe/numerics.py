@@ -104,7 +104,8 @@ class MegaMoeNumericsOptions:
     MXFP8 replicas require FP32 parameter roots and return FP32 dW.
 
     For token_reduction, None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
-    for whole-expert indexed MXFP8. Other paths keep "default".
+    for indexed MXFP8 with routing_options or whole-expert execution.
+    MoonEPPlanner always keeps Top-K order. Other paths keep "default".
     "expert_order_fp32" reduces routed outputs and input gradients in stable
     expert ID order using segmented FP32 sums. For wide rows with fewer than
     four local routes per AIV on average, deterministic ScatterAdd may partition

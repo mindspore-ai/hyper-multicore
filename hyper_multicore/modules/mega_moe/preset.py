@@ -74,15 +74,24 @@ def _load_preset(name: str) -> MegaMoePreset:
     return _make_preset(**yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
-def resolve_preset(name: str | None, *, indexed: bool, whole_expert: bool) -> MegaMoePreset:
+def resolve_preset(
+    name: str | None, *, indexed: bool, whole_expert: bool, stable_routing: bool,
+) -> MegaMoePreset:
     """A preset never enables indexed transport or changes the requested compute policy."""
     if name is not None and name != DEFAULT_PRESET:
         raise ValueError(f"Unknown MegaMoE preset {name!r}. Expected {DEFAULT_PRESET!r} or None")
-    if name is None or not indexed or not whole_expert:
+    if name is None or not indexed or (not whole_expert and not stable_routing):
         return BASE_PRESET
     # functools.cache alone can execute concurrent first calls more than once.
     with _LOAD_LOCK:
-        return _load_preset(name)
+        preset = _load_preset(name)
+    if whole_expert:
+        return preset
+    # A stable routing configuration binds the transfer and reduction semantics
+    # independently of the schedule. Waves have separate readiness and planning.
+    return replace(preset, tuning_options=replace(
+        preset.tuning_options, scheduler=BASE_PRESET.tuning_options.scheduler, fuse_route_metadata=False,
+    ))
 
 
 def apply_tuning_defaults(
@@ -97,7 +106,8 @@ def apply_tuning_defaults(
     if fusion is None:
         fusion = bounded and defaults.fuse_route_metadata
     factor = tuning.device_route_receive_factor
-    if bounded and factor is None:
+    # Replica planners own their live load budgets, including automatic MoonEP capacity.
+    if bounded and factor is None and tuning.expert_placement is None:
         factor = defaults.device_route_receive_factor
     forward = tuning.forward_dispatch_dtype
     if forward is None:
