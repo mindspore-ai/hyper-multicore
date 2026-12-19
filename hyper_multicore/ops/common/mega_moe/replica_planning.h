@@ -229,21 +229,6 @@ __aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor
     return cap;
 }
 
-template <class Plan>
-__aicore__ inline void RepairReplicaCapacity(Plan &plan, LocalTensor<int32_t> totals, LocalTensor<int32_t> access,
-    LocalTensor<int32_t> loads, LocalTensor<int32_t> logical, int32_t limit,
-    int32_t cap, int32_t slots, int32_t receive_percent) {
-    // Try the full slot budget at the live target first. The K64
-    // envelope is only a fallback for a failed construction.
-    if (!plan.Repair(totals, access, loads, logical, limit)) {
-        const auto bound = hyper_multicore::moe_route::ReplicaRepairLimit(
-            limit, cap, slots, receive_percent);
-        if (bound <= limit) AscendC::Trap();
-        plan.Clear();
-        if (!plan.Repair(totals, access, loads, logical, bound)) AscendC::Trap();
-    }
-}
-
 // Totals are dead after planning. Publish the capacity and empty decision
 // on this same line before the existing inter-lane decision fence.
 __aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32_t> totals,
@@ -315,12 +300,12 @@ __aicore__ inline void DecideReplicaPlan(
     }
     // The single-slot route stays in the final, banded position. Only
     // a failed match needs a wider set of K64 intervals and receivers.
-    plan.Clear();
     if (multi) {
+        plan.Clear();
         if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
         for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
     } else {
-        RepairReplicaCapacity(plan, totals, access, loads, logical, limit, cap, slots, receive_percent);
+        if (!plan.Fit(totals, access, loads, logical, limit, cap, receive_percent)) AscendC::Trap();
         // Suppress the narrow source-spreading pass. A negative keep
         // never denotes a valid K64 prefix.
         for (int32_t g = 0; g < peers; ++g) copies.SetValue(g, -1);

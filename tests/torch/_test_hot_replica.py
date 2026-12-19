@@ -203,6 +203,36 @@ def test_device_replica_training():
         _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
 
 
+def test_bf16_variable_repair():
+    """Replan a K64 split after an empty table without exceeding a 64-token reservation."""
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    with _ep() as (rank, device):
+        torch.manual_seed(3390 + rank)
+        options = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32", apply_probs_before_fc2=True)
+        routing = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), dispatch_mode=dispatch, token_bound=64)
+        replay = MegaMoeRecomputeOptions(permute=True, activation=True)
+
+        def tensor(*shape):
+            return (torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
+
+        weights = tensor(1, 1024, 1024), tensor(1, 512, 1024)
+        batches = [(torch.zeros((n, 1), dtype=torch.int32, device=device),
+                    (tensor(n, 1024), tensor(n, 1), *weights), tensor(n, 1024).detach())
+                   for n in (64, 16, 32, 64)]
+        with closing(_expert(1024, 512, 1, 1, numerics=options, dispatch_mode=dispatch)) as ordinary:
+            expected = [_train(ordinary, *batch) for batch in batches]
+        with closing(MegaMoeExperts(hidden_size=1024, intermediate_size=512, num_experts=4, top_k=1,
+                                    ep_group=dist.group.WORLD, numerics_options=options,
+                                    recompute_options=replay, routing_options=routing)) as op:
+            _train(op, *batches[0])
+            with _reject_route_readback():
+                results = [_train(op, *batch) for batch in batches]
+            for values, reference in zip(results, expected, strict=True):
+                _compare(values[:3], reference[:3])
+                _compare(values[3:], reference[3:], rtol=.02, atol=2e-3)
+        _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
+
+
 def test_device_replica_checkpoint():
     """Compare both layouts with exact training, including trusted counts and recomputation."""
     tokens, hidden, intermediate, home, top_k = 512, 512, 256, 4, 2

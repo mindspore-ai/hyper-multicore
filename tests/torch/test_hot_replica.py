@@ -82,7 +82,7 @@ def test_placement_edge_cases(monkeypatch, tmp_path, ranks):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="unessential")
 @pytest.mark.parametrize("dispatch", ["push", "pull"])
-@pytest.mark.parametrize("case,ranks", [("test_device_replica_training", 4),
+@pytest.mark.parametrize("case,ranks", [("test_device_replica_training", 4), ("test_bf16_variable_repair", 4),
                                          ("test_device_replica_checkpoint", 2), ("test_bf16_moon_roles", 4),
                                          ("test_bf16_replica_replay", 2), ("test_bf16_interleaved_replay", 4)])
 def test_bf16_device_placement(monkeypatch, tmp_path, dispatch, case, ranks):
