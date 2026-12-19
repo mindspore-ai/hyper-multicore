@@ -27,12 +27,14 @@ import torch_npu  # pylint: disable=unused-import
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.experimental import (
-    CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions,
-    VectorScheduleOptions,
+    CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
+    PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
+from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
+from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MXDeviceReplicaRoute
 from hyper_multicore.modules.mega_moe.route import (
     RouteMetadata,
     _INVALID_WEIGHT_MASK,
@@ -43,7 +45,6 @@ from hyper_multicore.modules.mega_moe.route import (
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _device_route_capacity
 from hyper_multicore.torch import ops
-from tests.torch._test_mega_moe_mxfp8_bitwise import _quantize, _weight_root
 from tests.common.multicore._mega_moe_utils import (
     mxfp8_test_device_supported, start_shmem_lifetime, write_evidence,
 )
@@ -51,6 +52,7 @@ from tests.common.multicore.owned_mega_moe import OwnedMegaMoeExperts
 from tests.torch._test_mega_moe_dynamic_tokens import (
     _assert_close, _check_gradients, _forward, _inputs, _rounded_oracle, _weights,
 )
+from tests.torch._test_mega_moe_mxfp8_bitwise import _outputs_and_grads, _quantize, _weight_root
 
 
 def _assert_metadata_equal(actual, expected, hidden_size):
@@ -510,6 +512,111 @@ def test_mxfp8_bounded_training():
             module.close()
     write_evidence({'mxfp8_device_route_training': evidence})
     dist.destroy_process_group()
+
+
+def _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bound, shared=()):
+    """Check active and empty device plans against ordinary Pull, including unequal sources."""
+    plans = []
+    prepare = MXDeviceReplicaRoute.prepare
+    bind = MXPlacementResources.bind_fused_route
+
+    def _bind(*args):
+        result = bind(*args)
+        plans.append(result.placement.copies)
+        return result
+
+    def _capture(*args):
+        result = prepare(*args)
+        plans.append(result[1])
+        return result
+
+    with torch.no_grad():
+        replica(x[:32], fixtures[0][:32], probs[:32], expert_weights=roots, shared_expert_weights=shared or None)
+    for ids in fixtures:
+        hidden, weights, grad = x[:len(ids)], probs[:len(ids)], dy[:len(ids)]
+        expected = (_outputs_and_grads(reference, hidden, ids, weights, grad, None, roots, shared) if len(ids)
+                    else tuple(torch.zeros_like(t) for t in (hidden, hidden, weights, *roots, *shared)))
+        audit = _reject_route_readback() if bound else nullcontext()
+        with (patch.object(MXDeviceReplicaRoute, 'prepare', _capture),
+              patch.object(MXPlacementResources, 'bind_fused_route', _bind), audit):
+            with torch.no_grad():
+                first = replica(hidden, ids, weights, expert_weights=roots, shared_expert_weights=shared or None)
+            actual = _outputs_and_grads(replica, hidden, ids, weights, grad, None, roots, shared)
+        if ids is fixtures[0] or ids is fixtures[1]:
+            assert plans and all(bool((plan >= 0).any()) == (ids is fixtures[1]) for plan in plans)
+        plans.clear()
+        torch.testing.assert_close(first, actual[0], atol=0, rtol=0)
+        for value, target in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, target, atol=0.003 if len(ids) else 0, rtol=0.03)
+
+
+def test_mxfp8_replica_training():
+    """Force capacity repair, then return to the balanced placement on the same plan."""
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    if not mxfp8_test_device_supported():
+        return
+    dist.init_process_group('hccl')
+    start_shmem_lifetime()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    device = torch.device('npu', torch.npu.current_device())
+    torch.manual_seed(61216 + rank)
+    h, width, local, topk, tokens = 512, 128, 6, 2, 2048
+    roots = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                  for shape in ((local, h, 2 * width), (local, width, h)))
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.randn(tokens, topk, device=device).softmax(-1).requires_grad_()
+    dy = torch.randn_like(x)
+    balanced = _balanced_ids(tokens, topk, world, local * world, rank).to(device)
+    local_ids = _balanced_ids(tokens, topk, 1, local).add(rank * local).to(device)
+    # Three ranks' worth of rows on one owner cannot fit a 200% receive bound.
+    hot = torch.where(balanced < 3 * local, balanced // local, balanced)
+    options = {"hidden_size": h, "intermediate_size": width, "num_experts": world * local, "top_k": topk,
+               "precision": "mxfp8", "ep_group": dist.group.WORLD, "numerics_options": MegaMoeNumericsOptions(
+                   apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")}
+    modes = []
+    reference = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))
+    uneven = hot[:tokens - rank * 13]
+    fixtures = (balanced, hot, local_ids, balanced[:0], uneven, balanced)
+    with closing(reference):
+        for dispatch in ("push", "pull"):
+            for mode in ("bounded_device", "exact"):
+                bound = tokens if mode == "bounded_device" else None
+                tuning = MegaMoeTuningOptions(dispatch_mode=dispatch, route_mode=mode, device_route_token_bound=bound,
+                                              device_route_receive_factor=2.0, expert_placement=HotReplicaPlanner())
+                for replay in ((False, True) if bound else (False,)):
+                    policy = MegaMoeRecomputeOptions(activation=replay, permute=replay)
+                    with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=policy)) as replica:
+                        _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bound)
+                    modes.append((dispatch, mode, replay))
+    shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                   for shape in ((2 * width, h), (h, width)))
+    options["shared_intermediate_size"] = width
+    tuning = MegaMoeTuningOptions(
+        dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=tokens,
+        scheduler=MegaMoeSchedulerOptions(
+            priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"})),
+        device_route_receive_factor=2.0, expert_placement=HotReplicaPlanner(),
+    )
+    with (closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))) as dense,
+          closing(MegaMoeExperts(**options, tuning_options=tuning,
+                                  recompute_options=MegaMoeRecomputeOptions(shared="full"))) as fused):
+        _check_replica_routes(dense, fused, (balanced, hot, uneven, balanced),
+                              x, probs, dy, roots, tokens, shared)
+        _check_indexed_placement(options, tuning, dense, fixtures, x, probs, dy, roots, shared)
+    write_evidence({"mxfp8_replica_training": modes, "shared_full": True, "indexed_replay": True})
+    dist.destroy_process_group()
+
+
+def _check_indexed_placement(options, tuning, reference, fixtures, x, probs, dy, roots, shared):
+    """Use both device routing paths and reverse the lifetime of two different placements."""
+    tuning = replace(tuning, forward_dispatch_dtype="mxfp8")
+    options = dict(options, recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full"))
+    with closing(MegaMoeExperts(**options, tuning_options=tuning)) as replica:
+        _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, len(x), shared)
+    batches = [(x, ids, probs, dy,
+                torch.bincount(ids.flatten().cpu(), minlength=options['num_experts']).to(ids.device))
+               for ids in fixtures[:2]]
+    _compare_fused_routes(options, tuning, batches, roots, shared)
 
 
 def test_repeated_metadata_launches():

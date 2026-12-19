@@ -375,7 +375,7 @@ __aicore__ inline uint32_t IndexedPushTileRows(bool forward, bool quantized, boo
   return forward && !quantized && !local ? 512 : kDispatchTileRows;
 }
 
-__aicore__ __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+__aicore__ static __attribute__((noinline)) bool RunIndexedPush(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
                                       GM_ADDR descriptor, GM_ADDR events,
                                       const __gm__ MxLaunchDescriptor *launch, uint32_t worker,
                                       WavePushCredit credit = {}) {

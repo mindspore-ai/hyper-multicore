@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner
+from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPPlanner
 
 
 @dataclass(frozen=True)
@@ -178,15 +179,25 @@ class MegaMoeTuningOptions:
         input_replay_dtype: Routed X transport during input recomputation, independent of dY.
             "mxfp8" requires MXFP8 forward Dispatch and permute=True. Requantizing received rows for dW1
             changes routed dW1 numerics. Defaults to "bf16".
-        device_route_token_bound: Common maximum input rows per EP rank for variable-length
-            routing. Requires bounded_device routing and indexed MXFP8 Dispatch. If omitted,
-            all EP ranks must have equal input lengths on each call.
-        device_route_receive_factor: Receive capacity multiplier for bounded indexed MXFP8
-            Dispatch. Defaults to 1.25. Set a larger finite value to
-            cover the peak incoming rows of skewed routes. Capacity is capped
-            by distinct Top-K placement and rounded up to 128 rows. Overflow fails the call.
-        expert_placement: BF16 HotReplica planner for a multi-rank EP group on ``ascend910_93``.
-            None keeps experts on their home ranks.
+        device_route_token_bound: Common maximum input rows per EP rank for bounded_device
+            routing. Required for MXFP8 HotReplica Push and Pull. Optional for indexed
+            MXFP8 Push if all EP ranks have equal input lengths on each call.
+        device_route_receive_factor: Finite destination multiplier of at least 1.0.
+            Ordinary bounded indexed MXFP8 Dispatch defaults to 1.25, caps capacity at the
+            distinct Top-K limit and rounds up to 128 rows. HotReplicaPlanner accepts
+            multiples of 0.01 in exact and bounded_device modes, relative to mean
+            routed rows. MXFP8 defaults to 1.25 when no slot count is given. BF16
+            defaults to automatic placement. For MoonEPPlanner this option overrides
+            only the automatic bounded_device reservation. Omit it in exact mode.
+        expert_placement: None keeps experts on their home ranks. Ascend910_93 BF16 uses
+            a host planner. Ascend950 MXFP8 Push and Pull require HotReplicaPlanner or MoonEPPlanner
+            and FP32 weight gradients. Exact routing reads back placed sizes for dynamic
+            allocation. Only bounded_device requires a source token ceiling.
+            For MXFP8 HotReplicaPlanner set device_route_receive_factor to infer the guest slots
+            per rank, or replica_slots_per_rank to infer the multiplier.
+            Setting both fixes both budgets. Bounded preweighted MXFP8 Push with
+            HotReplicaPlanner and permute replay supports indexed Dispatch, fused
+            restore and the ordinary routed schedule. Other modes use replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
         fuse_route_metadata: Build indexed Dispatch records and exchange counts over UDMA
@@ -203,7 +214,7 @@ class MegaMoeTuningOptions:
     dispatch_split: int | None = None
     combine_split: int | None = None
     scheduler: MegaMoeSchedulerOptions | None = None
-    expert_placement: BasePlanner | None = None
+    expert_placement: BasePlanner | MoonEPPlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
     compute_split: int | None = None
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] | None = None

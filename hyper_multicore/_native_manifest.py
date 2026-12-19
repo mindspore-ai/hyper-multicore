@@ -34,6 +34,7 @@ HOT_REPLICA_HOST_PLANNER = "host/_replica_host.so"
 NATIVE_PAYLOAD_DIRS = ("lib", "shmem/lib", "adapters", "host")
 HOT_REPLICA_BF16_TARGETS = {
     "arch22": ("ascend910_93", "hot_replica"),
+    "arch35": ("ascend950", "hot_replica_bf16_arch35"),
 }
 
 

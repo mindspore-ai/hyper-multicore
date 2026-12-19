@@ -18,6 +18,7 @@
 #ifdef HMC_MX_INDEXED_FORWARD
 #include "common/mega_moe/adapters/arch35/token_unpermute.h"
 #include "common/mega_moe/fused_route.h"
+#include "common/mega_moe/indexed_replica_route.h"
 #endif
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
 #include "common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h"
@@ -27,6 +28,8 @@
 
 #include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
 #include "common/mega_moe/mx_token_wave_state.h"
+
+#include "common/mega_moe/mx_replica_worker.h"
 
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
@@ -153,10 +156,34 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     }
   }
 
+  __aicore__ inline void CheckRouteEvents(bool overlap_ready) {
+    const auto launch = Launch();
+    if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
+    const uint32_t last = launch->replica_operands ? 6 : 3;
+    if (launch->route_event + last + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
+  }
+
+  __aicore__ inline void PrepareReplicaRoute(MulticoreMx::route::CountExchange &exchange,
+      MulticoreMx::route::LocalRoute &local, int lane, int lanes, int owner) {
+    const auto launch = Launch();
+    const auto event = launch->route_event;
+    MulticoreMx::route::IndexedReplicaRoute plan(launch, input_list, exchange);
+    plan.Reduce(lane, lanes);
+    JoinRoute(event + 3);
+    if (!lane) plan.Decide();
+    JoinRoute(event + 4);
+    plan.Render(lane, lanes);
+    JoinRoute(event + 5);
+    plan.OffsetsFor(local, lane, lanes);
+    JoinRoute(event + 6);
+    // Four independent QPs. No guest may read an unpublished weight.
+    if (plan.active) MulticoreMx::PrefetchMxReplicaWeights(input_list, launch, 2 * owner);
+  }
+
   __aicore__ __attribute__((noinline)) void PrepareRoute(bool overlap_ready, bool profile,
                                                         CycleTraceRecorder &recorder) {
     const auto launch = Launch();
-    if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
+    CheckRouteEvents(overlap_ready);
     const auto event = launch->route_event;
     const int lanes = core_num;
     // Reserve the last logical lane for the physical Ready leader (AIV 1).
@@ -178,6 +205,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     // Use the same rank-relative QP owner as transport_queues, even though
     // the histogram's logical lanes exclude the Ready leader.
     const int owner = worker_id_ / VECTOR_WORKER_STRIDE;
+    // The symmetric table keeps its physical pitch, but IDs and counts are logical.
+    exchange.experts = local.experts;
     exchange.Publish(local.args[MulticoreMx::ROUTE_HEADER], owner, lanes, generation, pull);
     local.Pack();
     if (pull) {
@@ -192,13 +221,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     JoinRoute(event + 2);
     if (profile) recorder.Record(0x10019, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     start = profile ? recorder.Now() : 0;
-    exchange.Build(local.args[MulticoreMx::ROUTE_OFFSETS], local.args[MulticoreMx::ROUTE_SIZES], launch,
-                   local.slots / local.topk, lane, lanes, local.ranges);
-    JoinRoute(event + 3);
-    if (pull) {
-      if (lane == 0)
-        hyper_multicore::moe_route::BuildIndexStaging(local.ranges, launch->ep, launch->route_receive_bound);
-      JoinRoute(event + 6);
+    if (launch->replica_operands) {
+      PrepareReplicaRoute(exchange, local, lane, lanes, owner);
+    } else {
+      exchange.Build(local.args[MulticoreMx::ROUTE_OFFSETS], local.args[MulticoreMx::ROUTE_SIZES], launch,
+                     local.slots / local.topk, lane, lanes, local.ranges);
+      JoinRoute(event + 3);
+      if (pull) {
+        if (lane == 0)
+          hyper_multicore::moe_route::BuildIndexStaging(local.ranges, launch->ep, launch->route_receive_bound);
+        JoinRoute(event + 6);
+      }
     }
     if (profile) recorder.Record(0x10018, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
   }
@@ -1405,6 +1438,33 @@ __aicore__ inline void ValidateMxMoeRoute(const __gm__ MulticoreMx::MxLaunchDesc
 }
 
 template <bool Backward>
+__aicore__ inline void ValidateMxReplicaLaunch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR runtime) {
+  const uint32_t routed = MulticoreMx::MxReplicaOperandCount(launch);
+  if (launch->replica_operands &&
+      (routed >= launch->buffer_count || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT))
+    AscendC::Trap();
+  const uint32_t port = Backward ? MulticoreMx::kMxBackwardReturnPort : MulticoreMx::kMxForwardWeightPort;
+  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC || launch->wave_buffer ||
+      (!MulticoreMx::HasMxReplicaTail(routed, port) &&
+       (launch->replica_operands || !MulticoreMx::HasMxReplicaTail(routed, Backward ? 32U : 26U))) ||
+      !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
+      !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+}
+
+template <bool Backward>
+__aicore__ inline void ValidateIndexedReplicaLaunch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+                                                  uint32_t operands, bool indexed) {
+  if (launch->replica_operands) {
+    constexpr uint32_t port = Backward ? MulticoreMx::kIndexedBackwardWeightPort :
+                                        MulticoreMx::kIndexedForwardWeightPort;
+    if (!indexed || !MulticoreMx::IsIndexedPush(launch->version) || launch->cube_count < 4 ||
+        launch->replica_operands >= launch->experts / launch->ep ||
+        operands < (Backward ? 47U : (launch->route_event ? 50U : 40U)) ||
+        launch->buffer_bytes[port] != sizeof(MulticoreMx::MxWeightReady)) AscendC::Trap();
+  }
+}
+
+template <bool Backward>
 __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR runtime) {
   const uint32_t operands = MulticoreMx::MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
   const uint32_t scale_tail = MulticoreMx::PackedPullScaleOperands(launch);
@@ -1419,7 +1479,12 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
 #else
   const bool indexed = false;
 #endif
+  if (launch->version == MulticoreMx::MX_REPLICA_VERSION) {
+    ValidateMxReplicaLaunch<Backward>(launch, runtime);
+    return;
+  }
   ValidateMxMoeLayout(launch, runtime, operands, indexed);
+  ValidateIndexedReplicaLaunch<Backward>(launch, operands, indexed);
   if (launch->replay_slot && (!Backward || !indexed || launch->replay_slot +
       (MulticoreMx::IsIndexedPush(launch->version) ? 5 : 7) > operands)) AscendC::Trap();
   ValidateMxMoeRoute<Backward>(launch, operands, forward_tail);
@@ -1454,10 +1519,28 @@ __aicore__ inline void RunMxMoeTokenWave(MulticoreRuntime::MxTaskWorker &worker,
   worker.ProcessTokenWave<Backward>(plan, inputs[slot + 1], bytes + sizeof(TokenWavePlan) / sizeof(uint32_t));
 }
 
-template <bool Backward = false>
+__aicore__ inline void LoadMxInputs(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+                                    GM_ADDR buffers, GM_ADDR *inputs) {
+  auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
+  const uint64_t offset = words[0];
+  if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();
+  auto pointers = words + offset / sizeof(uint64_t);
+  for (uint32_t i = 0; i < launch->buffer_count; ++i) {
+    if (!MulticoreMx::IsMxByteVectorShapeValid(words[1 + 2 * i], words[2 + 2 * i], launch->buffer_bytes[i]))
+      AscendC::Trap();
+    inputs[i] = reinterpret_cast<GM_ADDR>(pointers[i]);
+  }
+}
+
+template <bool Backward, bool Replica>
 __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR events,
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
+  if ((launch->version == MulticoreMx::MX_REPLICA_VERSION) != Replica) AscendC::Trap();
+  if constexpr (Replica) {
+    auto descriptor = reinterpret_cast<__gm__ MulticoreMx::MxReplicaLaunchDescriptor*>(launch_metadata);
+    if (descriptor->input_count != MulticoreRuntime::MxReplicaWorker::TILING_IDX + 1) AscendC::Trap();
+  }
   const bool wave = launch->wave_buffer != 0;
 #ifdef HMC_MX_INDEXED_FORWARD
   if (launch->version == MulticoreMx::MX_ROUTE_ABORT_VERSION) {
@@ -1468,25 +1551,37 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   }
 #endif
   ValidateMxMoeLaunch<Backward>(launch, runtime);
-  auto words = reinterpret_cast<__gm__ uint64_t*>(buffers);
-  const uint64_t offset = words[0];
-  if (!MulticoreMx::IsMxByteListHeaderValid(offset, launch->buffer_count)) AscendC::Trap();
-  auto pointers = words + offset / sizeof(uint64_t);
   GM_ADDR inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX + 1] = {};
-  for (uint32_t i = 0; i < launch->buffer_count; ++i) {
-    if (!MulticoreMx::IsMxByteVectorShapeValid(words[1 + 2 * i], words[2 + 2 * i], launch->buffer_bytes[i]))
-      AscendC::Trap();
-    inputs[i] = reinterpret_cast<GM_ADDR>(pointers[i]);
-  }
+  LoadMxInputs(launch, buffers, inputs);
   inputs[MulticoreMx::MX_BUFFER_LIMIT] = runtime;
   inputs[MulticoreRuntime::MxTaskWorker::EVENT_IDX] = events;
   inputs[MulticoreRuntime::MxTaskWorker::DIAGNOSTIC_IDX] = diagnostic;
   inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX] = launch_metadata;
+  if constexpr (Replica) {
+    MulticoreRuntime::MxReplicaWorker replica;
+    replica.Init(AscendC::GetBlockIdx(), runtime, inputs);
+    replica.PrefetchMxWeights();
+    replica.Process();
+    if constexpr (Backward) replica.ReturnMxGradients();
+    return;
+  }
   MulticoreRuntime::MxTaskWorker worker;
   worker.Init(AscendC::GetBlockIdx(), runtime, inputs);
+#ifndef __DAV_CUBE__
+  if (launch->replica_operands && !launch->route_event)
+    MulticoreMx::PrefetchMxReplicaWeights(inputs, launch, AscendC::GetBlockIdx(), Backward);
+#endif
   if (wave) {
     RunMxMoeTokenWave<Backward>(worker, launch, inputs);
   } else {
     worker.Process();
   }
+#if defined(HMC_MX_INDEXED_BACKWARD) && !defined(__DAV_CUBE__)
+  // The indexed worker has drained its token queues. The four replica queues stay disjoint.
+  if (launch->replica_operands) {
+    MulticoreRuntime::MxReplicaWorker reader;
+    reader.Init(AscendC::GetBlockIdx(), runtime, inputs);
+    reader.ReturnMxGradients();
+  }
+#endif
 }

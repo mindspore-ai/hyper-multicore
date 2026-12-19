@@ -12,8 +12,12 @@ const aclTensorList* HYPER_MX_OP(
     const aclTensorList* buffers, const aclTensor* runtime, const aclTensor* events,
     const aclTensor* diagnostic, const aclTensor* launch, const aclTensorList* outputs,
     int64_t count, aclOpExecutor* executor) {
+  if (launch == nullptr || launch->GetViewShape().GetDimNum() != 1) return nullptr;
+  const int64_t launch_bytes = launch->GetViewShape().GetDim(0);
+  if (launch_bytes != sizeof(MulticoreMx::MxLaunchDescriptor) &&
+      launch_bytes != sizeof(MulticoreMx::MxReplicaLaunchDescriptor)) return nullptr;
   auto status = HYPER_MX_EXPAND(ADD_TO_LAUNCHER_LIST_AICORE, HYPER_MX_OP,
-      OP_INPUT(buffers, runtime, events, diagnostic, launch), OP_OUTPUT(outputs), OP_ATTR(count));
+      OP_INPUT(buffers, runtime, events, diagnostic, launch), OP_OUTPUT(outputs), OP_ATTR(count, launch_bytes));
   return status == ACLNN_SUCCESS ? outputs : nullptr;
 }
 }

@@ -37,8 +37,8 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 @pytest.mark.parametrize(("precision", "mode", "planner", "ranks", "error", "message"), [
     ("bf16", "push", True, 2, TypeError, "expert_placement"),
     ("bf16", "push", HotReplicaPlanner(), 1, ValueError, "EP group"),
-    ("mxfp8", "push", HotReplicaPlanner(), 2, ValueError, "BF16"),
-    ("mxfp8", "pull", HotReplicaPlanner(), 2, ValueError, "BF16"),
+    ("mxfp8", "push", HotReplicaPlanner(), 2, ValueError, "float32"),
+    ("mxfp8", "pull", HotReplicaPlanner(), 2, ValueError, "float32"),
 ])
 def test_unsupported_configuration_fails_before_binding(precision, mode, planner, ranks, error, message):
     """Reject unsupported placement options before device resource binding."""
@@ -53,21 +53,38 @@ def test_unsupported_configuration_fails_before_binding(precision, mode, planner
 def test_bf16_transports_accept_the_same_placement_limits(mode):
     """Both transports bind explicit topology, receive and guest-slot settings."""
     with patch.object(module, "_resolve_ep_size", return_value=2):
-        planner = HotReplicaPlanner(replica_slots_per_rank=7, receive_capacity_percent=102, cross_node_cost=1.5)
+        planner = HotReplicaPlanner(replica_slots_per_rank=7, cross_node_cost=1.5)
         expert = MegaMoeExperts(
             hidden_size=128, intermediate_size=128, num_experts=16, top_k=2,
-            tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, expert_placement=planner),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, expert_placement=planner,
+                                                device_route_receive_factor=1.02),
         )
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access
         assert spec["dispatch_mode"] == (mode or "push") and spec["hot_replica"]
-        limits = spec["replica_slots_per_rank"], spec["receive_capacity_percent"], spec["cross_node_cost"]
+        limits = spec["replica_slots_per_rank"], spec["receive_percent"], spec["cross_node_cost"]
         owner = SimpleNamespace(spec=MegaMoeSpec(128, 128, 128, 16, 2, None, 256, 2, None, 0, 24))
         owner.placement = PlacementResources(owner, spec, False)
         assert resource_module._MegaMoeExecutionResources.lifecycle_signature(owner)[1] == (False, *limits)
         assert limits == (7, 102, 1.5)
     finally:
         expert.close()
+
+
+def test_host_auto_and_explicit_balance_require_separate_resources():
+    """An explicit factor of one imposes a hard limit even when the planner is shared."""
+    planner = HotReplicaPlanner()
+    shape = {"hidden_size": 128, "intermediate_size": 128, "num_experts": 16, "top_k": 2}
+    with patch.object(module, "_resolve_ep_size", return_value=2):
+        auto = MegaMoeExperts(**shape, tuning_options=MegaMoeTuningOptions(expert_placement=planner))
+        fixed = MegaMoeExperts(**shape, tuning_options=MegaMoeTuningOptions(
+            expert_placement=planner, device_route_receive_factor=1.0))
+    try:
+        with pytest.raises(ValueError, match="identical configuration"):
+            MegaMoeExperts.share_execution_resources([auto, fixed])
+    finally:
+        auto.close()
+        fixed.close()
 
 
 @pytest.mark.parametrize("runtime_rows", [False, True])
@@ -272,9 +289,9 @@ def test_a3_wide_receive_limit_uses_the_same_plan_as_auto(batch_experts):
     snapshot = route.PlacementWireCache().read(wire, spec, None)
 
     def _select(percent, checkpointing, mask):
-        planner = HotReplicaPlanner(receive_capacity_percent=percent)
+        planner = HotReplicaPlanner()
         options = {"planner_key": (type(planner).__module__, type(planner).__qualname__),
-                   "receive_capacity_percent": planner.receive_capacity_percent}
+                   "receive_percent": percent}
         resources = PlacementResources(parent, options, False, bf16_partials=True, rank_nodes=(0, 0))
         with (
             patch.object(resources, "bind", side_effect=lambda _, placement, **_kwargs: placement),
@@ -289,9 +306,9 @@ def test_a3_wide_receive_limit_uses_the_same_plan_as_auto(batch_experts):
             assert geometry is not None and resources.bounded.geometry is geometry
             torch.testing.assert_close(grown.virtual_ids, placed.virtual_ids)
             return placed
-    auto = _select("auto", False, 13)
+    auto = _select(None, False, 13)
     assert auto is not None
-    for percent, checkpointing, mask in (("auto", True, 0), (200, False, 13), (200, True, 0)):
+    for percent, checkpointing, mask in ((None, True, 0), (200, False, 13), (200, True, 0)):
         placed = _select(percent, checkpointing, mask)
         assert placed is not None
         assert (placed.receive_capacity, placed.borrowed_capacity) == (auto.receive_capacity, auto.borrowed_capacity)

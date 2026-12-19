@@ -22,6 +22,8 @@ namespace hyper_multicore::shmem::runtime {
 inline constexpr std::string_view kHeapSizeEnv = "HYPER_MULTICORE_SHMEM_HEAP_SIZE";
 inline constexpr std::string_view kTimeoutEnv = "HYPER_MULTICORE_SHMEM_TIMEOUT_SEC";
 inline constexpr std::string_view kDataEngineEnv = "HYPER_MULTICORE_SHMEM_DATA_ENGINE";
+inline constexpr std::string_view kUdmaLocalRouteEnv = "HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE";
+inline constexpr std::string_view kUdmaQpNumEnv = "HYPER_MULTICORE_SHMEM_UDMA_QP_NUM";
 inline constexpr std::string_view kBootstrapEndpointEnv = "HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT";
 
 inline constexpr uint64_t kDefaultHeapSizeBytes = 1073741824ULL;
@@ -35,7 +37,8 @@ enum class DataEngine : uint8_t {
   MteUdma,
 };
 
-inline bool IsValidUdmaQpCount(uint32_t count) { return count == 1 || count == 2 || count == 4; }
+inline bool IsValidUdmaQpCount(uint32_t count) { return count == 1 || count == 2 || count == 4 ||
+    count == 5 || count == 8 || count == 16 || count == 32; }
 
 /** @brief Validated, framework-independent Runtime configuration. */
 struct Config {
@@ -44,6 +47,7 @@ struct Config {
   DataEngine data_engine;
   std::string bootstrap_endpoint_base;
   uint32_t udma_qp_count{1U};
+  bool udma_local_mesh{false};
 };
 
 /**

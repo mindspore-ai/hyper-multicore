@@ -36,6 +36,7 @@ from ...spec import MegaMoeSpec, expert_event_layout
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
 from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
+from ...probability_abi import MX_REPLICA_POSITION_FORWARD, MX_REPLICA_POSITION_BACKWARD
 from ...probability import probability_stride
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert, reuse_source_rows
 from .token_wave import (TOKEN_WAVE_GMM_TILE, serialize_token_wave_plan, token_wave_dispatch_table,
@@ -71,7 +72,9 @@ class MXFP8Runtime:
     wave_descriptor: bytes = b""
     combine_event: int = 0
     source_quant_event: int = 0
+    gradient_ready_events: tuple[tuple[int, ...], ...] = ()
     row_plan: MxRowPlan = MxRowPlan()
+    replica_replay: bool = False
     save_x_columns: bool = False
 
 
@@ -131,14 +134,14 @@ def declare_received_scale(dispatch, scale, mode):
 
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
                  inputs: list[int], outputs: list[int], fill: Any, workers: int,
-                 op_type: OpType = OpType.GMM) -> None:
+                 op_type: OpType = OpType.GMM, *, diagnostic_parameter_position=None) -> None:
     graph.add_op(OperatorNode(
         name=name, op_type=op_type, inputs=[specs[index] for index in inputs],
         outputs=[specs[index] for index in outputs], param_positions=inputs + outputs,
         split_value=1, split_spec=SplitSpec(
             split_inputs=None, split_output_dims=[0] * len(outputs),
             task_num_fn=lambda tsv: tsv.single_rank_expert_num * workers,
-        ), tiling_position=-1, fill_config=fill,
+        ), tiling_position=-1, fill_config=fill, diagnostic_parameter_position=diagnostic_parameter_position,
     ))
 
 
@@ -164,7 +167,7 @@ def _add_transfer(graph, specs, name, inputs, output, split, kind):
     ))
 
 
-def _set_dynamic_mx_buffers(result, spec, forward):
+def _set_dynamic_mx_buffers(result, spec, forward, replica):
     """Bind transport buffer sizes and the payload roles that use dynamic rows."""
     # Only the transport worker uses dynamic tensor offsets. MX tasks
     # resolve token and packed-scale ranges directly from the live group list.
@@ -176,12 +179,27 @@ def _set_dynamic_mx_buffers(result, spec, forward):
         result[2].dtype_size = 1
     payload = 11 if forward else 12
     result[payload].is_dynamic, result[payload].tensor_type = True, 1
+    if spec.apply_probs_before_fc2 and not replica:
+        position, origin = probability_positions(forward)
+        result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
+        result[origin].shape, result[origin].dtype_size = [spec.routed_slots, spec.intermediate_size], 2
 
 
-def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
+def _routed_buffer_count(spec, forward, replica):
+    """Reserve the guest operands between routed and shared tasks."""
+    position, _ = probability_positions(forward)
+    if replica:
+        position = MX_REPLICA_POSITION_FORWARD if forward else MX_REPLICA_POSITION_BACKWARD
+    count = position + 2 * spec.apply_probs_before_fc2
+    if spec.indexed_home_experts:
+        count += (5 + 3 * spec.fuse_route_metadata) if forward else 8
+    return count
+
+
+def _buffer_specs(spec: MegaMoeSpec, forward: bool, *, replica: bool = False) -> dict[int, TensorSpec]:
     """Define logical buffer positions for the selected MX graph direction."""
     h, width, rows, experts = spec.hidden_size, spec.intermediate_size, spec.routed_slots, spec.local_experts
-    count = (27 if forward else 33) + (2 if spec.apply_probs_before_fc2 else 0)
+    count = _routed_buffer_count(spec, forward, replica)
     result = {index: TensorSpec(f'buffer_{index}', [rows, h], index, dtype_size=1) for index in range(count)}
     ordinary = ({0: h, 2: h, 7: 2 * width, 11: h, 12: h} if forward
                 else {0: h, 2: h, 6: h, 8: width, 9: 2 * width, 12: h, 13: h, 18: 2 * width})
@@ -197,11 +215,7 @@ def _buffer_specs(spec: MegaMoeSpec, forward: bool) -> dict[int, TensorSpec]:
         result[index].dtype_size = 4 if index in sizes else 8
     for index in ([6, 10] if forward else [19]):
         result[index].shape, result[index].dtype_size = [experts], 8
-    _set_dynamic_mx_buffers(result, spec, forward)
-    if spec.apply_probs_before_fc2:
-        position, origin = probability_positions(forward)
-        result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
-        result[origin].shape, result[origin].dtype_size = [rows, width], 2
+    _set_dynamic_mx_buffers(result, spec, forward, replica)
     return result
 
 
@@ -245,8 +259,12 @@ def _combine_path(predecessors: dict[str, str]) -> tuple[str, ...]:
     return tuple(reversed(path))
 
 
-def _fill_dx_join(cfg, values, count, dx_event_base):
-    """Publish one completion credit per routed dX expert."""
+def _fill_dx_join(cfg, values, count, event_bases):
+    """Keep per-expert fences live while joining all producers of the shared tail."""
+    experts = values.single_rank_expert_num
+    stages = ("dx", "dw2", "dw1") if count == 3 * experts else ("dx",)
+    if count != len(stages) * experts:
+        raise ValueError("Unexpected routed join width")
     # Terminate uses all_event_num + 1 and the ready handshake starts at +3.
     event = values.all_event_num + 2
     begin = values.pre_task_num
@@ -255,7 +273,9 @@ def _fill_dx_join(cfg, values, count, dx_event_base):
         task.task_type = TaskType.TASK_BEGIN_TASK_GRAPH
         task.task_aicore_type = TaskAiCoreType.TASK_AICORE_VECTOR
         task.task_index, task.task_split_num, task.task_split_value = expert, count, 1
-        task.dependent_event, task.trigger_event = dx_event_base + expert + 1, event
+        stage, slot = divmod(expert, experts)
+        task.dependent_event = event_bases[stages[stage]] + slot + 1
+        task.trigger_event = event
         cfg.all_tasks[begin + expert] = task
         cfg.vector_task_indices[values.pre_vector_task_num + expert] = begin + expert
     cfg.all_event_num_triggers[event] = count
@@ -339,7 +359,10 @@ def _connect_routed_backward(graph, spec, routed_names, forward, wave_rows,
         if spec.apply_probs_before_fc2:
             graph.add_edge('restore_activation', 'swiglu_grad_quant')
     if not forward and wave_rows is None:
-        split = SplitSpec(None, task_num_fn=lambda tsv: tsv.single_rank_expert_num)
+        # The indexed return worker needs one full-K fence per projection and
+        # expert. A vector credit joins each of them without replacing the fence.
+        width = 3 if overlap_weights and spec.indexed_home_experts else 1
+        split = SplitSpec(None, task_num_fn=lambda tsv: width * tsv.single_rank_expert_num)
         join_name = 'routed_cube_done' if overlap_weights else 'routed_dx_done'
         join = OperatorNode(join_name, OpType.BARRIER, [], [], [], 1, split, -1, None)
         graph.add_op(join).add_edge('dx', join)
@@ -347,6 +370,17 @@ def _connect_routed_backward(graph, spec, routed_names, forward, wave_rows,
             for stage in ('dw1', 'dw2'):
                 graph.add_edge(stage, join)
         routed_names.add(join.name)
+
+
+def _bind_indexed_guest(fill, home, forward, name):
+    """Keep the preweighted ports fixed. The guest bank precedes any shared or replay operands."""
+    if fill.layout == 'TN':
+        fill.guest_output = (home, 40 if name == 'dw2' else 41)
+        fill.prezeroed_output = True
+    else:
+        base = 29 if forward else 35
+        port = base if name in ('up', 'dx') else base + 2
+        fill.guest_weights = (home, port, port + 1, base + 4)
 
 
 def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
@@ -370,9 +404,13 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
                       MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind])
 
     def _gmm(name, layout, dims, inputs, output, scales, first=False):
-        _add_compute(graph, name, specs, inputs + [glist, gtable], [output],
-                     Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms,
-                                       tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first), cubes)
+        fill = Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms,
+                                   tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first)
+        if spec.indexed_home_experts:
+            _bind_indexed_guest(fill, spec.indexed_home_experts, forward, name)
+        _add_compute(graph, name, specs, inputs + [glist, gtable], [output], fill, cubes,
+                     diagnostic_parameter_position=(fill.diagnostic_parameter_position
+                                                    if spec.indexed_home_experts else None))
 
     if forward:
         predecessors = _declare_forward_experts(_quant, _gmm, h, width, capacity, quantize_source, save_x_columns)
@@ -404,7 +442,7 @@ def _fill_routed_graph(cfg, values, spec, routed_ops, independent_activation):
         if op.name == 'combine':
             combine_vector_begin = values.pre_vector_task_num
         if op.op_type == OpType.BARRIER:
-            dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, event_bases['dx'])
+            dx_join, dx_join_tasks = _fill_dx_join(cfg, values, op.task_num, event_bases)
             continue
         if op.predecessors:
             values.pre_pre_event_num = event_bases[op.predecessors[0].name]
@@ -425,7 +463,8 @@ def _fill_routed_graph(cfg, values, spec, routed_ops, independent_activation):
     return task_starts, event_bases, dx_join, dx_join_tasks, combine_vector_begin
 
 
-def _bind_routed_weight_credits(graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights):
+def _bind_routed_weight_credits(graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights,
+                                indexed):
     """Gate the shared tail after dX and any early routed weight gradients."""
     weight_candidates = set()
     if dx_join_tasks:
@@ -434,6 +473,8 @@ def _bind_routed_weight_credits(graph, cfg, task_starts, weight_stages, dx_join,
             tasks = range(start, start + graph.get_op(stage).task_num)
             if overlap_weights:
                 weight_candidates.update(tasks)
+                if indexed:
+                    continue
                 # Keep the shared tail behind all routed Cube work.
                 for task_id in tasks:
                     cfg.all_tasks[task_id].trigger_event = dx_join
@@ -516,7 +557,7 @@ def _set_wave_finish_credits(cfg, graph, spec, task_starts, weight_stages, forwa
     # Each vector worker drains its paired Cube's FIX ring before completing.
     if cfg.completion_event:
         cfg.all_event_num_triggers[cfg.completion_event] = 2 * cubes
-    if not forward and (not epilogue or spec.partial_weight_grad_dtype == "float32"):
+    if not spec.indexed_home_experts and not forward and (not epilogue or spec.partial_weight_grad_dtype == "float32"):
         for stage in weight_stages:
             begin = task_starts[stage]
             for tid in range(begin, begin + graph.get_op(stage).task_num):
@@ -704,7 +745,7 @@ def _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_
     plan = MxRowPlan(shared_event_start, tile_rows) if row_events else MxRowPlan()
     if forward and spec.fuse_route_metadata:
         # Remote Pull also joins record publication, scale packing and index staging.
-        joins = 7 if spec.dispatch_mode == 'pull' and spec.ep_size > 1 else 4
+        joins = 7 if spec.indexed_home_experts or spec.dispatch_mode == 'pull' and spec.ep_size > 1 else 4
         cfg.all_event_num_triggers[first:first + joins] = [spec.num_cube_cores] * joins
         return replace(plan, route_event=first, route_bound=spec.device_route_token_bound or 0)
     return plan
@@ -762,7 +803,7 @@ def build_mxfp8_runtime(
     )
     combine = graph.get_op('combine')
     weight_candidates = _bind_routed_weight_credits(
-        graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights,
+        graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights, spec.indexed_home_experts,
     )
     row_plan = _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_rows, row_events)
     shared_event_start += row_events

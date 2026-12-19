@@ -16,8 +16,11 @@
 from functools import lru_cache
 from importlib import import_module
 
-@lru_cache(maxsize=2)
-def get_backend(precision):
+@lru_cache(maxsize=3)
+def get_backend(precision, *, device_replica_planner=False):
+    """Load only the backend needed for this expert configuration."""
+    if precision == "mxfp8" and device_replica_planner:
+        return import_module(f"{__name__}.mxfp8.replica_backend")
     if precision not in ('bf16', 'mxfp8'):
         raise ValueError("MegaMoE precision must be bf16 or mxfp8")
     return import_module(f'{__name__}.{precision}.backend')

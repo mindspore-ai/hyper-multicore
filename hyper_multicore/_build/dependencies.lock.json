@@ -130,6 +130,14 @@
                 "architectures": [
                   "arch35"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_replica_tile_order.patch",
+                "sha256": "34568ed5eccc7d987c3a5fd930f04a8ff7da9a03c64edda5bc5a6aeef56178ab",
+                "purpose": "Keep indexed tile fences by default and specialize the full dual-axis replica workers",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",

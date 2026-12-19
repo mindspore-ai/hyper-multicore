@@ -51,7 +51,7 @@ __aicore__ inline void RunTokenUnpermute(GM_ADDR input, GM_ADDR mapping, GM_ADDR
 }
 
 // Stage all K rows together so H tiling never changes the FP32 addition order.
-__aicore__ __attribute__((noinline)) void UnpermuteTokensExpertOrder(
+__aicore__ inline __attribute__((noinline)) void UnpermuteTokensExpertOrder(
     GM_ADDR input, GM_ADDR mapping, GM_ADDR output, int64_t rows, int64_t hidden, int64_t top_k,
     int64_t ub_bytes, int64_t first, int64_t length, int64_t span) {
   using MoeInitRoutingV2Grad::ACTIVE_MODE;

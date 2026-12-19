@@ -29,6 +29,7 @@ from .route import (
 
 if TYPE_CHECKING:
     from .hot_replica.planner.api import BasePlanner
+    from .hot_replica.planner.moonep import MoonEPPlanner
     from .resources import _MegaMoeExecutionResources
 
 
@@ -81,7 +82,7 @@ def prepare_expert_invocation(
     hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
-    tiling_error: ValueError | None = None, planner: "BasePlanner | None" = None,
+    tiling_error: ValueError | None = None, planner: "BasePlanner | MoonEPPlanner | None" = None,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
@@ -122,6 +123,10 @@ def prepare_expert_invocation(
 
     record, replay = None, False
     try:
+        if placement is not None and getattr(resources.spec, "precision", "bf16") == "mxfp8":
+            yield _prepare_mx_route(placement, hidden, ids, probs, counts, mask,
+                                    prepare_workspace, planner, tensor_dump)
+            return
         if placement is not None:
             record, replay = route_record(resources)
             if record is not None or replay:
@@ -148,15 +153,7 @@ def prepare_expert_invocation(
                 resources.workspace.ensure(resources.spec, hidden.dtype, hidden.device)
             resources.workspace.claim()
             leased_workspace = resources.workspace
-        try:
-            # Routing may allocate or replace persistent SHMEM owners.
-            with torch.inference_mode(False), torch.no_grad():
-                route = prepare_topk_route(hidden, ids, probs, resources.spec, counts,
-                                           workspace=resources.workspace, **options)
-        except _SharedTilingError as error:
-            if tiling_error is not None:
-                raise _SharedTilingError(f"{error}: {tiling_error}") from tiling_error
-            raise
+        route = _prepare_route(hidden, ids, probs, resources, counts, options, tiling_error)
         if tensor_dump:
             _reject_active_replica_dump(route)
         if not pull and not resources.spec.auto_tokens:
@@ -166,6 +163,28 @@ def prepare_expert_invocation(
     finally:
         if leased_workspace is not None:
             leased_workspace.release()
+
+
+def _prepare_mx_route(placement, hidden, ids, probs, counts, mask, prepare_workspace, planner, tensor_dump):
+    """Prepare a non-fused MX route under the same lease as its execution."""
+    with torch.inference_mode(False), torch.no_grad():
+        route = placement.prepare_route(hidden, ids, probs, counts, mask, prepare_workspace, planner)
+    if tensor_dump:
+        _reject_active_replica_dump(route)
+    return route
+
+
+def _prepare_route(hidden, ids, probs, resources, counts, options, tiling_error):
+    """Attach the local tiling failure to a group-wide preflight rejection."""
+    try:
+        # Routing may allocate or replace persistent SHMEM owners.
+        with torch.inference_mode(False), torch.no_grad():
+            return prepare_topk_route(hidden, ids, probs, resources.spec, counts,
+                                       workspace=resources.workspace, **options)
+    except _SharedTilingError as error:
+        if tiling_error is not None:
+            raise _SharedTilingError(f"{error}: {tiling_error}") from tiling_error
+        raise
 
 
 def _reject_active_replica_dump(route: PreparedTopKRoute) -> None:

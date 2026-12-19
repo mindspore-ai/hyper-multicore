@@ -57,15 +57,20 @@ def _column_buffers(rows, columns, experts, device):
             torch.empty(((rows + 63) // 64 + experts, columns, 2), dtype=torch.uint8, device=device))
 
 
-def _quantized_buffers(rows: int, columns: int, experts: int, device: Any) -> tuple[torch.Tensor, ...]:
-    """Allocate both data axes and preserve grouped packed-column padding."""
-    return (*_row_buffers(rows, columns, device), *_column_buffers(rows, columns, experts, device))
+def _quantized_buffers(rows: int, columns: int, experts: int, device: Any,
+                       *, row_only: bool = False) -> tuple[torch.Tensor, ...]:
+    """Allocate packed axes, sharing a single placeholder for absent columns."""
+    row, scale = _row_buffers(rows, columns, device)
+    if row_only:
+        empty = torch.empty(0, dtype=torch.uint8, device=device)
+        return row, scale, empty, empty
+    return row, scale, *_column_buffers(rows, columns, experts, device)
 
 
 @dataclass(frozen=True)
 class _ForwardBuffers:
     """Invocation-owned buffers; never retained in the shared plan cache."""
-    dispatch: torch.Tensor
+    dispatch: torch.Tensor | None
     x: tuple[torch.Tensor, ...]
     activation: tuple[torch.Tensor, ...]
     up: torch.Tensor
@@ -158,6 +163,11 @@ def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor,
         dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
                     if spec.dispatch_mode == 'pull' else workspace.expert_buffer)
         x = _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+    return _expert_forward_buffers(dispatch, x, spec, capacity, device)
+
+
+def _expert_forward_buffers(dispatch, x, spec, capacity, device):
+    """Allocate the two activation axes and projections in execution order."""
     scratch = None
     if spec.dispatch_mode == 'push' and spec.fuse_token_permute:
         # BF16 remote PUT batches four tiles of probabilities without scales.
@@ -267,6 +277,16 @@ def _prepare_backward_buffers(workspace, spec, capacity, dy, x_columns, activati
         torch.empty((capacity, width), dtype=torch.bfloat16, device=dy.device),
         torch.empty((capacity, h), dtype=torch.bfloat16, device=dy.device),
     )
+
+
+def _gradient_destinations(weight1, weight2, device, dtype, direct, accumulate_mask):
+    """Both TN projections overwrite their destination, including empty expert slots."""
+    if direct:
+        if accumulate_mask:
+            raise ValueError("FP32 gradient destinations require overwrite mode")
+        return direct[0].view(weight1.logical_shape), direct[1].view(weight2.logical_shape)
+    return (torch.empty(weight1.logical_shape, dtype=dtype, device=device),
+            torch.empty(weight2.logical_shape, dtype=dtype, device=device))
 
 
 def _stage_backward_source(workspace, metadata, dy, source_bytes, expert_output, mapping, probs):
@@ -402,12 +422,47 @@ def _mx_replay_buffers(workspace, spec, hidden, shared_rows, mapping, dispatch, 
 class MXFP8Execution:
     """Own one autograd invocation's orchestration while borrowing serial resources."""
 
-    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings=None) -> None:
+    replica = False
+
+    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings: Any = None) -> None:
         """Bind the execution to the backend resources for this invocation."""
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
         self.shared_tilings = shared_tilings
         self._profile_scope = None
+
+    @staticmethod
+    def _bind_shared_backward(plan, dy, dtype, saved, weights, destinations, temporaries):
+        """Bind Dense gradients independently of the routed gradient bank."""
+        spec = plan.spec
+        shared = _shared_backward_buffers(
+            dy, spec.shared_intermediate_size, dtype, saved, *weights,
+            destinations=destinations, replay_activation=spec.recompute.shared != "none",
+            temporaries=temporaries,
+        )
+        shared['bmm'] = plan.backward.bmm
+        if plan.backward.host.shared_scratch_bytes:
+            shared['bmm_scratch'] = torch.empty(plan.backward.host.shared_scratch_bytes,
+                                                 dtype=torch.uint8, device=dy.device)
+        return shared
+
+    def _launch_preparer(self, buffers, runtime, direction, indexed_dispatch, unpermute_event,
+                         route_mask, route_receive_bound, reduction_span):
+        """Bind the operand layout before either the diagnostic or normal launch."""
+        prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache,
+                                 direction=direction, replica=self.replica)
+        if self.replica:
+            extra = len(runtime.host.shared_buffer_names) + 2 * runtime.host.replica_replay
+            if extra:
+                prepare_launch = partial(prepare_launch, replica_operands=len(buffers) - extra)
+        if indexed_dispatch or unpermute_event:
+            prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
+                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan,
+                                     route_mask=route_mask, route_receive_bound=route_receive_bound,
+                                     reduction_span=reduction_span)
+            if runtime.host.source_quant_event:
+                prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
+        return prepare_launch
 
     def _launch(self, buffers, runtime, events, direction="forward", *, capture_phase=None,
                 wave_scratch=None, indexed_dispatch=False, unpermute_event=0, route_mask=0,
@@ -416,14 +471,9 @@ class MXFP8Execution:
         if events.numel() < runtime.event_capacity * 4:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
-        prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache, direction=direction)
-        if indexed_dispatch or unpermute_event:
-            prepare_launch = partial(prepare_launch, indexed_dispatch=indexed_dispatch,
-                                     unpermute_event=unpermute_event, row_plan=runtime.host.row_plan,
-                                     route_mask=route_mask, route_receive_bound=route_receive_bound,
-                                     reduction_span=reduction_span)
-            if runtime.host.source_quant_event:
-                prepare_launch = partial(prepare_launch, source_quant_event=runtime.host.source_quant_event)
+        prepare_launch = self._launch_preparer(
+            buffers, runtime, direction, indexed_dispatch, unpermute_event, route_mask, route_receive_bound,
+            reduction_span)
         profile = mx_profile_capture_enabled()
         if runtime.wave is not None:
             if wave_scratch is None:
@@ -440,7 +490,9 @@ class MXFP8Execution:
             profile_mx_launch(buffers, runtime, events, direction,
                               prepare_launch, launch_graph, scope=scope)
             return
-        stream = self.resources.workspace.lease_stream if runtime.spec.dispatch_mode == 'push' else None
+        stream = None
+        if not self.replica and runtime.spec.dispatch_mode == 'push':
+            stream = self.resources.workspace.lease_stream
         launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec, stream=stream)
         # Disabled diagnostics never read this binding, matching the BF16 adapter.
         launch_graph(buffers, runtime.runtime, events, events, launch)
@@ -535,8 +587,16 @@ class MXFP8Execution:
             buffers.extend((workspace.probabilities(spec).planes, origin))
         return origin, probabilities
 
-    def _launch_forward(self, buffers, plan, events, route, indexed_dispatch, unpermute_event):
+    def _launch_replica(self, buffers, runtime, events, weights, route, unpermute_event, mapping=None):
+        """Only the placement adapter may supply guest banks."""
+        raise RuntimeError("Indexed replica execution requires a placement binding")
+
+    def _launch_forward(self, buffers, plan, events, route, unpermute_event, weight1, weight2):
         """Submit forward with the same indexed epilogue and Wave scratch options."""
+        if plan.spec.indexed_home_experts:
+            self._launch_replica(buffers, plan.forward, events, (weight1, weight2), route, unpermute_event)
+            return
+        indexed_dispatch = route.indexed_dispatch
         if indexed_dispatch or unpermute_event:
             # The physical workspace can be larger after growth or a previous invocation.
             bound = route.maximum_received_slots if route.route_operands else 0
@@ -573,13 +633,15 @@ class MXFP8Execution:
         _, _, a_col, a_col_scale = prepared.activation
         up = prepared.up
         if retain_backward and spec.recompute.permute:
-            x_col, x_col_scale = hidden, hidden.new_empty(0, dtype=torch.uint8)
+            x_col = hidden
+            if not self.replica:
+                x_col_scale = hidden.new_empty(0, dtype=torch.uint8)
         if retain_backward and spec.recompute.activation:
             a_col = hidden.new_empty(0, dtype=torch.float8_e4m3fn)
             a_col_scale = hidden.new_empty(0, dtype=torch.uint8)
         saved = ((x_col, x_col_scale, a_col, a_col_scale, up, expert_output, probabilities,
                   route.unpermute_mapping, metadata.group_list, kernel_metadata.dispatch_target_off,
-                  kernel_metadata.dispatch_src_off, kernel_metadata.dispatch_size,
+                  kernel_metadata.dispatch_src_off, kernel_metadata.dispatch_payload(),
                   kernel_metadata.combine_target_off,
                   kernel_metadata.combine_src_off, kernel_metadata.combine_size) if retain_backward else ())
         return saved
@@ -656,7 +718,7 @@ class MXFP8Execution:
                 prepared.scratch, retain_backward,
             )
             _bind_source_scales(buffers, spec, route, workspace, hidden, source_scale)
-            self._launch_forward(buffers, plan, events, route, indexed_dispatch, unpermute_event)
+            self._launch_forward(buffers, plan, events, route, unpermute_event, weight1, weight2)
             output, expert_output, probabilities = self._restore_routed_output(
                 workspace, source_rows, spec, route, hidden, probs, output, retain_backward, probabilities,
             )
@@ -773,15 +835,8 @@ class MXFP8Execution:
                         if pull else workspace.expert_buffer)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
             direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
-            # TN tasks overwrite every output tile, including empty experts.
-            if direct:
-                if accumulate_mask:
-                    raise ValueError("FP32 gradient destinations require overwrite mode")
-                dw1 = direct[0].view(weight1.logical_shape)
-                dw2 = direct[1].view(weight2.logical_shape)
-            else:
-                dw1 = torch.empty(weight1.logical_shape, dtype=partial_dtype, device=device)
-                dw2 = torch.empty(weight2.logical_shape, dtype=partial_dtype, device=device)
+            dw1, dw2 = _gradient_destinations(
+                weight1, weight2, device, partial_dtype, direct, accumulate_mask)
             source, source_scale, grad_probs = _stage_backward_source(
                 workspace, metadata, dy, prepared.source_bytes, expert_output, mapping, probs)
             buffers = [
@@ -811,15 +866,8 @@ class MXFP8Execution:
                 buffers.extend(replay_buffers)
             shared = None
             if shared_weights is not None:
-                shared = _shared_backward_buffers(
-                    dy, spec.shared_intermediate_size, partial_dtype, shared_saved, *shared_weights,
-                    destinations=direct[2:], replay_activation=spec.recompute.shared != "none",
-                    temporaries=prepared.shared,
-                )
-                shared['bmm'] = plan.backward.bmm
-                if plan.backward.host.shared_scratch_bytes:
-                    shared['bmm_scratch'] = torch.empty(plan.backward.host.shared_scratch_bytes,
-                                                       dtype=torch.uint8, device=device)
+                shared = self._bind_shared_backward(
+                    plan, dy, partial_dtype, shared_saved, shared_weights, direct[2:], prepared.shared)
                 buffers.extend(shared[name] for name in plan.backward.host.shared_buffer_names)
             if spec.fuse_backward_epilogue:
                 grad_hidden = torch.empty_like(dy)
@@ -848,8 +896,11 @@ class MXFP8Execution:
                         packed_dy = workspace.packed_dispatch_scales(spec)
                     buffers.extend((mapping, packed_dy))
                 buffers.extend((dy, source_scale))
-            self._launch(buffers, plan.backward, events, direction="backward",
-                         indexed_dispatch=indexed_dispatch, reduction_span=_reduction_span(spec, mapping))
+            if spec.indexed_home_experts:
+                self._launch_replica(buffers, plan.backward, events, (weight1, weight2), None, 0, mapping)
+            else:
+                self._launch(buffers, plan.backward, events, direction="backward",
+                             indexed_dispatch=indexed_dispatch, reduction_span=_reduction_span(spec, mapping))
             if not spec.fuse_backward_epilogue:
                 grad_hidden = multicore_ops.moe_token_permute_grad(
                     workspace.routed_buffer[:metadata.source_rows], mapping,

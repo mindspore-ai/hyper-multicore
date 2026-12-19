@@ -449,7 +449,8 @@ def build_shared_host_planner(
     python: Path, host_arch: str, args: argparse.Namespace, run: BuildContext, common: Path,
 ) -> None:
     """Build the Python ABI extension once for the entire wheel."""
-    if "ascend910_93" not in args.soc_list.split(","):
+    selected = set(args.soc_list.split(","))
+    if not any(soc in selected for soc, _ in MANIFEST.HOT_REPLICA_BF16_TARGETS.values()):
         return
     planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
     env = adapter_environment(python, isolated=run.isolated)

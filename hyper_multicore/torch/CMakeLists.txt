@@ -87,7 +87,8 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
     endif()
     add_custom_command(OUTPUT "${utility_object}"
         COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}" --cce-auto-sync=off
-            "-DHMC_UTILITY_SUFFIX=_arch${utility_arch}" -std=c++17 -O2 -fPIC -c "${UTILITY_SOURCE}"
+            "-DHMC_UTILITY_SUFFIX=_arch${utility_arch}" "-DHMC_UTILITY_ARCH=${utility_arch}"
+            -std=c++17 -O2 -fPIC -c "${UTILITY_SOURCE}"
             -o "${utility_object}"
             "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include"
             "-I${CANN_ROOT}/asc/include/interface" "-I${CANN_ROOT}/asc/include/utils"
@@ -95,6 +96,13 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
             ${route_sort_options}
         DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_validation.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/guest_bands.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_cuts.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/mx_top8.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_validation.h" VERBATIM)

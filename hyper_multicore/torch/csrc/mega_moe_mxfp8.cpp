@@ -36,7 +36,8 @@ void ValidateMoeBuffers(at::TensorList buffers, const at::Tensor& runtime, const
                 "MXFP8 MoE runtime resources must be contiguous UINT8 vectors");
     TORCH_CHECK(resource.device() == runtime.device(), "MXFP8 MoE resources must use one NPU device");
   }
-  TORCH_CHECK(launch.numel() == sizeof(MulticoreMx::MxLaunchDescriptor),
+  TORCH_CHECK(launch.numel() == sizeof(MulticoreMx::MxLaunchDescriptor) ||
+                  launch.numel() == sizeof(MulticoreMx::MxReplicaLaunchDescriptor),
               "MXFP8 MoE launch descriptor has the wrong byte length");
 }
 void MegaMoeMxfp8(at::TensorList buffers, const at::Tensor& runtime, const at::Tensor& events,
@@ -64,7 +65,17 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "Tensor(d!) diagnostic, Tensor launch_metadata) -> ()");
   m.def("mega_moe_mxfp8_grad(Tensor(a!)[] buffers, Tensor(b!) runtime_config, Tensor(c!) events, "
         "Tensor(d!) diagnostic, Tensor launch_metadata) -> ()");
-  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 33; });
+  m.def("mega_moe_mxfp8_device_edges() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_row_quant_input() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_replica_column_replay() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_source_packet() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_packet_row_offsets() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_packet_empty_credits() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_indexed_replica_dual_qp() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_indexed_replica() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_replica_shared() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_before_fc2() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 34; });
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("mega_moe_mxfp8", &MegaMoeMxfp8);

@@ -16,13 +16,12 @@
 from __future__ import annotations
 
 from sys import float_info
-from typing import Literal
 
 import numpy as np
 
 from .api import BasePlanner, ExpertPlacement, PlacementRequest
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig
-from .receive import ReplicaCost, bf16_cost, receive_limit, select_replica_plan
+from .receive import ReplicaCost, bf16_cost, receive_limit, receive_percent, select_replica_plan
 
 
 class HotReplicaPlanner(BasePlanner):
@@ -30,27 +29,25 @@ class HotReplicaPlanner(BasePlanner):
 
     def __init__(
         self, *, replica_slots_per_rank: int | None = None,
-        receive_capacity_percent: int | Literal["auto"] | None = "auto",
         cross_node_cost: float | None = None,
+        preserve_token_order: bool = False,
     ) -> None:
-        """Set optional guest and receive limits and a relative inter-node replica charge."""
+        """Set placement limits and optionally preserve source order within each MXFP8 slot."""
         # Placement settings use exact Python scalar types in their collective configuration key.
         # pylint: disable=unidiomatic-typecheck
         if replica_slots_per_rank is not None and (
             type(replica_slots_per_rank) is not int or replica_slots_per_rank <= 0
         ):
             raise ValueError("replica_slots_per_rank must be a positive integer")
-        if receive_capacity_percent is not None and receive_capacity_percent != "auto" and (
-            type(receive_capacity_percent) is not int or receive_capacity_percent < 100
-        ):
-            raise ValueError('receive_capacity_percent must be an integer at least 100 or "auto"')
         if cross_node_cost is not None:
             if type(cross_node_cost) not in (int, float) or not 0 < cross_node_cost <= float_info.max:
                 raise ValueError("cross_node_cost must be a finite positive multiplier")
             cross_node_cost = float(cross_node_cost)
+        if type(preserve_token_order) is not bool:
+            raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
+        self._preserve_token_order = preserve_token_order
         self._replica_slots_per_rank = replica_slots_per_rank
-        self._receive_capacity_percent = "auto" if receive_capacity_percent is None else receive_capacity_percent
         self._cross_node_cost = cross_node_cost
 
     @property
@@ -59,24 +56,24 @@ class HotReplicaPlanner(BasePlanner):
         return self._replica_slots_per_rank
 
     @property
-    def receive_capacity_percent(self) -> int | Literal["auto"]:
-        """Return the configured receive policy relative to the actual routed rows."""
-        return self._receive_capacity_percent
-
-    @property
     def cross_node_cost(self) -> float | None:
         """Return the optional cross-node replica transfer multiplier."""
         return self._cross_node_cost
+
+    @property
+    def preserve_token_order(self) -> bool:
+        """Keep each MXFP8 slot in source rank order, including across transfer waves."""
+        return self._preserve_token_order
 
     def configuration_key(self) -> str:
         """Include the explicit limits in the configuration agreed by EP ranks."""
         settings = []
         if self.replica_slots_per_rank is not None:
             settings.append(f"replica_slots_per_rank={self.replica_slots_per_rank}")
-        if self.receive_capacity_percent != "auto":
-            settings.append(f"receive_capacity_percent={self.receive_capacity_percent}")
         if self.cross_node_cost not in (None, 1.0):
             settings.append(f"cross_node_cost={self.cross_node_cost}")
+        if self.preserve_token_order:
+            settings.append("preserve_token_order=True")
         return ",".join(settings)
 
     def _resource_options(self, num_experts: int, ep_size: int) -> dict[str, int | float | None]:
@@ -89,8 +86,6 @@ class HotReplicaPlanner(BasePlanner):
         return {
             "replica_slots_per_rank": slots,
             "cross_node_cost": self.cross_node_cost if self.cross_node_cost != 1.0 else None,
-            "receive_capacity_percent": (None if self.receive_capacity_percent == "auto"
-                                         else self.receive_capacity_percent),
         }
 
     def _search(
@@ -101,14 +96,14 @@ class HotReplicaPlanner(BasePlanner):
         return select_replica_plan(counts, config, nodes=nodes, prices=prices, limit=limit,
                                    cross_node_cost=self.cross_node_cost)
 
-    def _policy(self, hidden_size, intermediate_size, cube_cores, training, transport_engine,
-                peak, total, ranks):
+    @staticmethod
+    def _policy(hidden_size, intermediate_size, cube_cores, training, transport_engine, peak, total, ranks, percent):
         """Use one cost, capacity and home-admission rule for both planner callers."""
         prices = bf16_cost(
             hidden_size, intermediate_size, cube_cores, training, transport_engine=transport_engine,
-            search_single_slot=self.receive_capacity_percent == "auto",
+            search_single_slot=percent is None,
         )
-        limit = receive_limit(self.receive_capacity_percent, total, ranks)
+        limit = receive_limit(percent, total, ranks)
         return prices, limit, prices.keep_home(peak, total, ranks, limit=limit)
 
     def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
@@ -131,7 +126,7 @@ class HotReplicaPlanner(BasePlanner):
         total = int(totals.sum(dtype=np.int64))
         prices, limit, keep_home = self._policy(
             request.hidden_size, request.intermediate_size, request.cube_cores, request.training,
-            request.transport_engine, peak, total, ranks,
+            request.transport_engine, peak, total, ranks, receive_percent(request.device_route_receive_factor),
         )
         if keep_home:
             return None

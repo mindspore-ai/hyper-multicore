@@ -372,10 +372,11 @@ def test_wide_placement_and_hard_receive_limit():
         with closing(_expert(hidden, intermediate, home, top_k, numerics=numerics)) as ordinary:
             home_reference = tuple(t.detach().cpu() for t in _train(ordinary, ids, inputs, upstream))
         for mode, (slots, dtype) in product(("push", "pull"), ((7, None), (8, None), (8, "float32"))):
-            planner = HotReplicaPlanner(replica_slots_per_rank=slots, receive_capacity_percent=100, cross_node_cost=1.5)
+            planner = HotReplicaPlanner(replica_slots_per_rank=slots, cross_node_cost=1.5)
             numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype=dtype)
             with closing(_expert(hidden, intermediate, home, top_k, planner, numerics=numerics,
-                                 dispatch_mode=mode, capacity_growth_factor=1.0, initial_capacity_factor=2.5)) as op:
+                                 device_route_receive_factor=1.0, dispatch_mode=mode,
+                                 capacity_growth_factor=1.0, initial_capacity_factor=2.5)) as op:
                 if slots == 7:
                     with pytest.raises(ValueError, match="receive limit"):
                         op(x, ids, probs, expert_weights=weights)
@@ -451,12 +452,12 @@ def test_multirank_weight_publication_and_gradient_return():
         assert dist.get_world_size() == 2
         ep_group = dist.new_group(ranks=(1, 0))
         rank, global_rank = dist.get_rank(ep_group), dist.get_rank()
-        planner = HotReplicaPlanner(replica_slots_per_rank=1, receive_capacity_percent=100, cross_node_cost=1.5)
+        planner = HotReplicaPlanner(replica_slots_per_rank=1, cross_node_cost=1.5)
         options = {"group": ep_group, "capacity_growth_factor": 1.0, "initial_capacity_factor": 2.5,
                    "numerics": MegaMoeNumericsOptions(apply_probs_before_fc2=True)}
         results = []
         with (closing(_expert(512, 256, 2, 1, **options)) as home,
-              closing(_expert(512, 256, 2, 1, planner, **options)) as replica):
+              closing(_expert(512, 256, 2, 1, planner, device_route_receive_factor=1.0, **options)) as replica):
             for round_index in range(3):
                 gen = torch.Generator(device="cpu").manual_seed(519 + rank)
                 x = (torch.randn((256, 512), generator=gen) * 0.02).to(device=device, dtype=torch.bfloat16)

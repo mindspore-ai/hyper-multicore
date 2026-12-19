@@ -27,6 +27,7 @@ constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 15;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16;
 constexpr uint32_t MX_INDEXED_PUSH_VERSION = 18;
 constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 2;
+constexpr uint32_t MX_REPLICA_VERSION = 19;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_OPERANDS = 2;
 constexpr uint32_t MX_INDEXED_DISPATCH_OPERANDS = 5;
 constexpr uint32_t MX_QUANT_X_ROW_OPERANDS = 2;
@@ -63,9 +64,21 @@ struct MxLaunchDescriptor {
   uint32_t shared_x_event, shared_tile_rows, replay_slot, replay_ready;
   uint32_t route_event, route_mask, route_bound, route_receive_bound;
   uint32_t reduction_span;  // Routes per deterministic FP32 segment for Y or dX, zero for slot order.
+  // Legacy replica operand boundary, or the logical home width for indexed Push.
+  // Zero is always the ordinary routed graph.
+  uint32_t replica_operands;
 };
+// The ACLNN host selects a separately compiled worker from the descriptor
+// length. Its input table includes the fixed runtime, event, diagnostic and
+// descriptor slots. Validate the table size on device before binding a worker.
+struct MxReplicaLaunchDescriptor {
+  MxLaunchDescriptor launch;
+  uint64_t input_count;
+};
+static_assert(sizeof(MxReplicaLaunchDescriptor) == 824, "Replica launch descriptor size mismatch");
+static_assert(offsetof(MxLaunchDescriptor, replica_operands) == 808, "Replica operand boundary mismatch");
 static_assert(offsetof(MxLaunchDescriptor, reduction_span) == 804, "Reduction span offset mismatch");
-static_assert(sizeof(MxLaunchDescriptor) == 808, "MX launch descriptor size mismatch");
+static_assert(sizeof(MxLaunchDescriptor) == 816, "MX launch descriptor size mismatch");
 static_assert(offsetof(MxLaunchDescriptor, runtime_bytes) == 48, "Runtime bounds mismatch");
 
 // The Wave plan and scratch are appended after the operator operands.
@@ -100,6 +113,10 @@ bool IsQuantizedBackward(uint32_t version) {
   return version == MX_INDEXED_MXFP8_BACKWARD_VERSION || version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
 }
 #ifdef __NPU_ARCH__
+__aicore__ inline uint32_t MxReplicaOperandCount(const __gm__ MxLaunchDescriptor *launch) {
+  return launch->replica_operands ? launch->replica_operands : launch->buffer_count;
+}
+
 __aicore__ inline uint32_t PackedPullScaleOperands(const __gm__ MxLaunchDescriptor *launch) {
   return launch->ep > 1 && (launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION ||
                                  launch->version == MX_INDEXED_MXFP8_BACKWARD_VERSION)

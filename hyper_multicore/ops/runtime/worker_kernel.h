@@ -75,7 +75,7 @@ struct LocalInvocationProtocol {
 
 template <typename Derived, VectorWorkerPolicy WorkerPolicy = VectorWorkerPolicy::LEGACY_ODD,
           RuntimeStorageBoundsPolicy StorageBoundsPolicy = RuntimeStorageBoundsPolicy::NATIVE_TILING,
-          typename InvocationProtocol = LocalInvocationProtocol>
+          typename InvocationProtocol = LocalInvocationProtocol, bool QueueReadyInterval = false>
 class KernelWorkerBase {
   friend InvocationProtocol;
 
@@ -262,12 +262,17 @@ class KernelWorkerBase {
     }
   };
 
-  __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+  __aicore__ inline uint32_t CurrentWorkerIndex() const {
 #ifdef HMC_RUNTIME_CUBE
     const uint32_t index = this->worker_id_;
 #else
     const uint32_t index = this->core_num + this->worker_id_;
 #endif
+    return index;
+  }
+
+  __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    const uint32_t index = CurrentWorkerIndex();
     const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
     ReadyExecution execution{*this, mode, recorder, view};
     const uint32_t layout = getQueueLayout(this->runtimeConfigPtr);
@@ -304,7 +309,7 @@ class KernelWorkerBase {
   }
   __aicore__ inline void WaitForDeviceReady(const ReadyHandshakeMeta &meta) {
 #ifdef HMC_RUNTIME_CUBE
-    WaitForDependency(meta.ready_event);
+    WaitForReadyEvent(meta.ready_event);
 #else
     if (!IsActiveVectorWorker()) {
       return;
@@ -312,8 +317,21 @@ class KernelWorkerBase {
     if (this->worker_id_ == ReadyLeader()) {
       InvocationProtocol::Publish(*static_cast<Derived *>(this), meta, false);
     }
-    WaitForDependency(meta.ready_event);
+    WaitForReadyEvent(meta.ready_event);
 #endif
+  }
+
+  __aicore__ inline void WaitForReadyEvent(uint32_t event) {
+    // Admission is the head dependency of a FIFO. The individual task
+    // dependencies and queues with a ready window keep their own waits.
+    uint32_t interval = 0;
+    if constexpr (QueueReadyInterval) {
+      if (explicit_queues_ && !pull_protocol_) {
+        const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, CurrentWorkerIndex());
+        if (!view.ready_depth && !view.wait_mode) interval = view.poll_interval_us;
+      }
+    }
+    WaitForDependency(event, interval);
   }
 
   __aicore__ inline TaskId GetTaskIndex(uint32_t task_id) {

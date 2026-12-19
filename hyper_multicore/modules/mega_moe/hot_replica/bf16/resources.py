@@ -40,6 +40,7 @@ from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
+from ..mx_gradient import MXGradientPool
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -147,7 +148,8 @@ class BoundedPlacement:
 _SHARED_BANKS = weakref.WeakKeyDictionary()
 
 
-def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False):
+def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False,
+                   mx_guest_slots=None):
     """Register a HotReplica allocation in the existing MegaMoE heap transaction."""
     parent = owner.parent
     spec = parent.spec
@@ -158,14 +160,19 @@ def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, p
     cube_cores = spec.num_cube_cores
     key = (spec.local_experts, spec.hidden_size, spec.intermediate_size, hidden.dtype, owner_id, extent,
            cube_cores)
+    if mx_guest_slots is not None:
+        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots)
     with manager.access():
         banks = _SHARED_BANKS.setdefault(manager, weakref.WeakValueDictionary())
         pool = banks.get(key)
         if pool is None or pool.closed:
-            pool = SharedExpertPool(
+            pool_type = SharedExpertPool if mx_guest_slots is None else MXGradientPool
+            options = ({"pipeline": pipeline and dedicated} if mx_guest_slots is None else
+                       {"guest_slots": mx_guest_slots})
+            pool = pool_type(
                 hidden, spec.ep_group, spec.local_experts, spec.intermediate_size,
                 spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
-                pipeline=pipeline and dedicated,
+                **options,
             )
             reservation = {
                 "kind": pool.pool_kind, "layout": spec.expert_weight_layout, "local_experts": spec.local_experts,
@@ -179,6 +186,8 @@ def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, p
                     pool.pipeline = ReplicaPipeline(pool, shared_layouts=True)
                 pool.bank_experts = extent
                 signature += (pool.bank_experts,)
+            if mx_guest_slots is not None:
+                signature += (mx_guest_slots,)
             layout = _WorkspaceLayout(pool.allocation_bytes, signature, spec.local_experts)
             added = manager.reserve(
                 ((reservation, layout),), allow_resize=True,
@@ -201,6 +210,18 @@ def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, p
         return pool
 
 
+def _release_mega_bank(owner):
+    """Close a bank when its last placement owner has been released."""
+    pool = owner.pool
+    if pool is not None:
+        manager = owner.parent.heap_manager
+        with manager.access():
+            if len(pool.owners) == 1 and owner in pool.owners and not pool.closed:
+                manager.close_workspace(pool)
+            pool.owners.discard(owner)
+            owner.pool = None
+
+
 class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
@@ -212,7 +233,7 @@ class PlacementResources:
         self.pool = None
         self.replica_slots_per_rank = specification.get("replica_slots_per_rank")
         self.cross_node_cost = specification.get("cross_node_cost")
-        self.receive_capacity_percent = specification.get("receive_capacity_percent")
+        self.receive_percent = specification.get("receive_percent")
         self.rank_nodes = rank_nodes
         planner_key = specification.get("planner_key") or ()
         built_in = planner_key[:2] == (HotReplicaPlanner.__module__, HotReplicaPlanner.__qualname__)
@@ -257,14 +278,14 @@ class PlacementResources:
         checkpointing = is_checkpointing()
         training = checkpointing or (bool(autograd_mask & 1) and bool(autograd_mask & 0b11110))
         if self.bounded is None:
-            limit = receive_limit(self.receive_capacity_percent, total, spec.ep_size)
+            limit = receive_limit(self.receive_percent, total, spec.ep_size)
             request = self.request(hidden, gathered, summary, total, training, checkpointing, host_rows)
             placement = self._select_custom(planner, request, hidden, ids, inverse, limit,
                                             mandatory=limit is not None and summary.maximum > limit)
         else:
             prices, limit, keep_home = planner._policy(  # pylint: disable=protected-access
                 spec.hidden_size, spec.intermediate_size, spec.num_cube_cores, training,
-                spec.transport_engine, summary.maximum, total, spec.ep_size,
+                spec.transport_engine, summary.maximum, total, spec.ep_size, self.receive_percent,
             )
             if keep_home:
                 return None
@@ -327,6 +348,7 @@ class PlacementResources:
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
             ordinary_receive_capacity=(workspace.capacity_floor or None) if workspace is not None else None,
             rank_nodes=self.rank_nodes, dispatch_mode=spec.dispatch_mode, transport_engine=spec.transport_engine,
+            device_route_receive_factor=None if self.receive_percent is None else self.receive_percent / 100,
         )
 
     def _ensure_bank(self, hidden: torch.Tensor, placement: _LoweredPlacement, tokens: int, mandatory: bool) -> bool:
@@ -339,7 +361,7 @@ class PlacementResources:
         if self.shared and spec.dispatch_mode == "push":
             source_rows = source * spec.top_k
             preferred = _resolve_receive_capacity(spec.initial_capacity_factor, source_rows, spec.ep_size)
-            limit = receive_limit(self.receive_capacity_percent, source_rows * spec.ep_size, spec.ep_size)
+            limit = receive_limit(self.receive_percent, source_rows * spec.ep_size, spec.ep_size)
             if limit is not None:
                 preferred = min(preferred, _align_capacity(limit))
         try:
@@ -427,10 +449,4 @@ class PlacementResources:
             self.bounded.clear()
         if self.wire_cache is not None:
             self.wire_cache.clear()
-        pool, self.pool = self.pool, None
-        if pool is not None:
-            manager = self.parent.heap_manager
-            with manager.access():
-                pool.owners.discard(self)
-                if not pool.owners and not pool.closed:
-                    manager.close_workspace(pool)
+        _release_mega_bank(self)

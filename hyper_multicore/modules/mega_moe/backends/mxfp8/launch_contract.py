@@ -20,6 +20,7 @@ from dataclasses import dataclass
 MAX_GRAPH_BUFFERS = 84
 RUNTIME_INPUT_COUNT = MAX_GRAPH_BUFFERS + 4
 # The indexed forward tail now also carries received probabilities for backward.
+REPLICA_VERSION = 19
 INDEXED_DISPATCH_VERSION = 9
 INDEXED_BACKWARD_VERSION = 11
 INDEXED_MXFP8_DISPATCH_VERSION = 12
@@ -66,6 +67,7 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('replay_slot', ctypes.c_uint32), ('replay_ready', ctypes.c_uint32),
         ('route_event', ctypes.c_uint32), ('route_mask', ctypes.c_uint32), ('route_bound', ctypes.c_uint32),
         ('route_receive_bound', ctypes.c_uint32), ('reduction_span', ctypes.c_uint32),
+        ('replica_operands', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
     ]
 
 
@@ -111,6 +113,7 @@ def serialize_mx_launch_metadata(
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
     route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
     shared_quant_ub_bytes: int = 0, row_plan: MxRowPlan = MxRowPlan(),
+    replica: bool = False, replica_operands: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -146,4 +149,23 @@ def serialize_mx_launch_metadata(
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size
+    if replica or replica_operands:
+        return _serialize_replica(
+            record, replica, replica_operands, indexed_dispatch, indexed_push, shared_quant_ub_bytes)
     return bytes(record)
+
+
+def _serialize_replica(record, replica, operands, indexed_dispatch, indexed_push, shared_quant_ub_bytes):
+    """Store the indexed home width or append the dedicated worker's runtime port."""
+    if operands and indexed_push and not replica:
+        if not indexed_dispatch or not 0 < operands < record.experts // record.ep:
+            raise ValueError("Invalid indexed replica home width")
+        record.replica_operands = operands
+        return bytes(record)
+    if not replica or (operands and not 0 < operands < record.buffer_count):
+        raise ValueError("Invalid shared operand boundary for an MXFP8 replica launch")
+    if record.wave_buffer or indexed_dispatch or indexed_push or (shared_quant_ub_bytes and not operands):
+        raise ValueError("Replica launches require the explicit replica worker queues")
+    record.replica_operands = operands
+    record.version = REPLICA_VERSION
+    return bytes(record) + RUNTIME_INPUT_COUNT.to_bytes(8, "little")

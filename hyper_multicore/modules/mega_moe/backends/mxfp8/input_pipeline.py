@@ -47,6 +47,52 @@ def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths):
             candidate_depths[cfg.num_workers // 2 + worker] = min(4, len(deferred))
 
 
+def copy_backward_graph(backward):
+    """Preserve the lowered order of all existing graph nodes before adding replay."""
+    graph = ComputeGraph(prefer_insertion_order=True)
+    nodes = backward.topological_sort()
+    for op in nodes:
+        node = copy(op)
+        node.predecessors, node.successors = [], []
+        graph.add_op(node)
+    for op in nodes:
+        for successor in op.successors:
+            graph.add_edge(op.name, successor.name)
+    return graph
+
+
+def extend_backward_config(old, spec, back_ranges, ranges):
+    """Remap the lowered tasks and retain the original termination and handshake events."""
+    main_ids = {before: after for name, ids in back_ranges.items() for before, after in zip(ids, ranges[name])}
+    end = sum(map(len, ranges.values()))
+    main_ids[old.task_num] = end
+    cfg = allocate_runtime_config(end + 1, old.event_capacity, spec.local_experts, old.num_workers)
+    for name in ('ready_event', 'completion_event', 'protocol_version'):
+        setattr(cfg, name, getattr(old, name))
+    cfg.task_num = end
+    cfg.dynamic_data = old.dynamic_data
+    cfg.all_event_num_triggers[:] = old.all_event_num_triggers[:]
+    cfg.all_events[:] = old.all_events[:]
+    cfg.atomic_add_values[:] = old.atomic_add_values[:]
+    for before, after in main_ids.items():
+        cfg.all_tasks[after] = old.all_tasks[before]
+
+    return cfg, main_ids
+
+
+def join_input_columns(cfg, spec, ranges, quant_base, workers):
+    """Only dW1 consumes both dU and the newly produced X columns."""
+    quant_events = range(quant_base, quant_base + spec.local_experts)
+    for expert, quant_event in enumerate(quant_events):
+        cfg.all_event_num_triggers[quant_event] = workers
+        start = ranges['dw1'].start + expert * spec.num_cube_cores
+        grad_ready = cfg.all_tasks[start].dependent_event
+        ready = event_pair(cfg, quant_event, grad_ready, quant_event)
+        for tid in range(start, start + spec.num_cube_cores):
+            cfg.all_tasks[tid].dependent_event = ready
+    return quant_events
+
+
 def _join_replay_graph(backward, replay, spec, ports, names, aliases_receive):
     """Rebind the replay stages to the backward operands and expose the dW1 dependency."""
     def _remap(operand):
@@ -55,14 +101,7 @@ def _join_replay_graph(backward, replay, spec, ports, names, aliases_receive):
         mapped.name = 'input_replay_' + operand.name
         return mapped
 
-    graph = ComputeGraph(prefer_insertion_order=True)
-    for op in backward.topological_sort():
-        node = copy(op)
-        node.predecessors, node.successors = [], []
-        graph.add_op(node)
-    for op in backward.topological_sort():
-        for successor in op.successors:
-            graph.add_edge(op.name, successor.name)
+    graph = copy_backward_graph(backward)
     for op in replay.topological_sort():
         node = copy(op)
         node.name = names[op.name]
@@ -84,6 +123,11 @@ def _join_replay_graph(backward, replay, spec, ports, names, aliases_receive):
     return graph
 
 
+def replay_event_base(spec):
+    """First slot past both handshake lines, including unused Push completion."""
+    return backward_replay_events(spec)[0]
+
+
 def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, overlap, push, replay_slot):
     """Reserve replay credits and connect dW1 and Combine dependencies."""
     # Counters after the main launch's ready/completion records were reserved by
@@ -101,15 +145,8 @@ def _bind_replay_dependencies(cfg, old, restore, spec, back_ranges, ranges, over
                  for expert in range(spec.local_experts)]
     quant_events = dx_events
     if overlap:
-        quant_base = dispatch_base + spec.num_experts
-        quant_events = range(quant_base, quant_base + spec.local_experts)
-        for expert, quant_event in enumerate(quant_events):
-            cfg.all_event_num_triggers[quant_event] = 2 * spec.num_cube_cores
-            start = ranges['dw1'].start + expert * spec.num_cube_cores
-            grad_ready = cfg.all_tasks[start].dependent_event
-            ready = event_pair(cfg, quant_event, grad_ready, quant_event)
-            for tid in range(start, start + spec.num_cube_cores):
-                cfg.all_tasks[tid].dependent_event = ready
+        quant_events = join_input_columns(cfg, spec, ranges, dispatch_base + spec.num_experts,
+                                          2 * spec.num_cube_cores)
         if not push:
             get_base = dispatch_base + spec.rank_id * spec.local_experts
             combine_events = {event: event_pair(cfg, event, event, get_base + expert)
@@ -154,6 +191,8 @@ def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, 
     """Insert replay transfers and column quantization at their first eligible queue positions."""
     tasks = []
     replay_quant = []
+    join = back_ranges.get("routed_cube_done", range(0))
+    weight_credits = join[spec.local_experts:]
     grad_left = Counter(old.all_tasks[tid].task_index // (2 * spec.num_cube_cores)
                         for tid in before if tid in back_ranges['swiglu_grad_quant'])
     input_transfers = [input_by_index[old.all_tasks[tid].task_index] for tid in before
@@ -166,6 +205,11 @@ def _interleave_worker_replay(spec, worker, before, old, back_ranges, main_ids, 
         if not replay_enqueued and tid not in back_ranges['dispatch']:
             tasks.extend(input_transfers)
             replay_enqueued = True
+        if tid in weight_credits:
+            # A dW1 credit must never sit ahead of the X-column quantization
+            # that produces it. Defer these joins in the same candidate queue.
+            replay_quant.append(main_ids[tid])
+            continue
         tasks.append(main_ids[tid])
         if tid in back_ranges['swiglu_grad_quant']:
             expert = current.task_index // (2 * spec.num_cube_cores)
@@ -225,18 +269,23 @@ def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges):
         (cubes if worker < spec.num_cube_cores else vectors).append(tasks)
     if spec.early_replay_quant_experts and spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'bf16':
         _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths)
+    vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates)
+    return install_replay_queues(cfg, old, spec, cubes, vectors, vector_depths,
+                                 candidates, candidate_depths, shared_candidates)
+
+
+def install_replay_queues(cfg, old, spec, cubes, vectors, vector_depths, candidates, candidate_depths, fifo):
+    """Validate peer ownership and partition replay and main tasks exactly once."""
     for kind, queues in enumerate((cubes, vectors)):
         flat = [tid for queue in queues for tid in queue]
         target = cfg.cube_task_indices if kind == 0 else cfg.vector_task_indices
         target[:len(flat)] = flat
         cfg.task_index_num[kind] = len(flat)
     validate_transport_owners(cfg, spec, vectors)
-    vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates)
-    cfg = install_worker_queues(cfg, cubes, vectors,
-        cube_ready_depth=old.worker_queues[0].ready_depth,
-        vector_ready_depths=vector_depths,
-        candidate_tasks=candidates, candidate_depths=candidate_depths, fifo_candidates=shared_candidates)
-    return cfg
+    return install_worker_queues(
+        cfg, cubes, vectors, cube_ready_depth=old.worker_queues[0].ready_depth,
+        vector_ready_depths=vector_depths, candidate_tasks=candidates,
+        candidate_depths=candidate_depths, fifo_candidates=fifo)
 
 
 def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
@@ -263,20 +312,8 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     graph = _join_replay_graph(backward.graph, replay.graph, spec, ports, names, aliases_receive)
     ranges = task_ranges(graph)
     back_ranges, input_ranges = task_ranges(backward.graph), task_ranges(replay.graph)
-    main_ids = {before: after for name, ids in back_ranges.items() for before, after in zip(ids, ranges[name])}
     input_ids = {before: after for name, ids in input_ranges.items() for before, after in zip(ids, ranges[names[name]])}
-    end = old.task_num + restore.task_num
-    main_ids[old.task_num] = end
-    cfg = allocate_runtime_config(end + 1, old.event_capacity, spec.local_experts, old.num_workers)
-    for name in ('ready_event', 'completion_event', 'protocol_version'):
-        setattr(cfg, name, getattr(old, name))
-    cfg.task_num = end
-    cfg.dynamic_data = old.dynamic_data
-    cfg.all_event_num_triggers[:] = old.all_event_num_triggers[:]
-    cfg.all_events[:] = old.all_events[:]
-    cfg.atomic_add_values[:] = old.atomic_add_values[:]
-    for before, after in main_ids.items():
-        cfg.all_tasks[after] = old.all_tasks[before]
+    cfg, main_ids = extend_backward_config(old, spec, back_ranges, ranges)
 
     dispatch_base, quant_events, source_quant_event, row_plan = _bind_replay_dependencies(
         cfg, old, restore, spec, back_ranges, ranges, overlap, push, dispatch_port if quantized else 0,

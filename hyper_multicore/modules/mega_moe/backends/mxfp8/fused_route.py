@@ -39,7 +39,7 @@ def _prepare_envelope(resources: Resources, tokens: int) -> tuple[int, int]:
     bound = spec.device_route_token_bound
     reserved = tokens if bound is None else bound
     plan_tokens = max(128, _align_capacity(reserved))
-    capacity = _device_route_capacity(spec, reserved)
+    capacity = spec.max_receive_rows if spec.device_replica_planner else _device_route_capacity(spec, reserved)
     resources.prepare_auto_workspace(plan_tokens, capacity)
     return plan_tokens, capacity
 
@@ -55,10 +55,17 @@ def reject_input(resources: Resources, hidden: torch.Tensor, error: Exception) -
     with torch.inference_mode(False), torch.no_grad():
         _prepare_envelope(resources, tokens)
         try:
-            abort_fused_route(spec, resources.workspace, resources.heap_manager.device)
+            abort_fused_route(_physical_spec(resources), resources.workspace, resources.heap_manager.device)
         except RuntimeError as device_error:
             # Preserve the caller's input diagnostic even when synchronization traps.
             raise error from device_error
+
+
+def _physical_spec(resources):
+    spec = resources.spec
+    if spec.device_replica_planner:
+        return resources.route_spec(spec.num_experts + spec.ep_size * resources.placement.replica_slots_per_rank)
+    return spec
 
 
 def allocate_route(
@@ -70,9 +77,10 @@ def allocate_route(
     tokens = hidden.shape[0]
     plan_tokens, capacity = _prepare_envelope(resources, tokens)
     flat_ids = ids.contiguous().view(-1)
+    physical = _physical_spec(resources)
     pull = spec.dispatch_mode == "pull"
     pull_slots = plan_tokens * spec.top_k if pull else 0
-    views, stores = mx_route_buffers(flat_ids, spec.num_experts, spec.ep_size, spec.num_cube_cores - 1, pull_slots)
+    views, stores = mx_route_buffers(flat_ids, physical.num_experts, spec.ep_size, spec.num_cube_cores - 1, pull_slots)
     layout, records, partials, header, offsets, sizes = stores
     mapping = layout[:flat_ids.numel()] if pull else layout
     if spec.forward_dispatch_dtype == "mxfp8":
@@ -80,8 +88,13 @@ def allocate_route(
     metadata = _metadata_from_views(views, capacity, tokens, plan_tokens, spec.hidden_size)
     supplied = counts.contiguous() if counts is not None else header[:0]
     operands = (flat_ids, probs.float().contiguous(), supplied, partials, header, offsets, sizes)
+    binding = None
+    if spec.device_replica_planner:
+        binding = resources.placement.bind_fused_route(hidden, metadata, plan_tokens, capacity)
     return PreparedTopKRoute(
-        routed_tokens=hidden if pull else None, unpermute_mapping=mapping, tokens_per_expert=header[3:],
+        routed_tokens=hidden if pull else None, unpermute_mapping=mapping,
+        tokens_per_expert=header[3:3 + spec.num_experts],
+        weight_binding=binding,
         maximum_received_slots=capacity, metadata=metadata,
         local_preparation=prepare_local() if prepare_local is not None else None,
         indexed_dispatch=True, dispatch_records=None if pull else records,

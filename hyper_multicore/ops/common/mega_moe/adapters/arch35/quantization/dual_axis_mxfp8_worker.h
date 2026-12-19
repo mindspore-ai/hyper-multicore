@@ -40,12 +40,10 @@ __aicore__ inline int64_t MxQuantCeil(int64_t value, int64_t block) {
 
 enum class MxQuantAxes : uint32_t { DUAL, ROW, COLUMN };
 
-template <bool Clamp, typename AxisPolicy = SwigluGroupQuantMx::DualAxisPolicy>
-__aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
-                                      GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
-                                      GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability, GM_ADDR origin) {
+template <typename Descriptor>
+__aicore__ inline void MxSwiGLUTiling(SwigluGroupQuantMxTilingData& tiling,
+                                           const Descriptor& r, int64_t count) {
   const int64_t width = r.columns;
-  SwigluGroupQuantMxTilingData tiling{};
   tiling.usedCoreNum = r.worker_count;
   tiling.activateLeft = 1;
   tiling.dimM = count;
@@ -53,6 +51,14 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
   tiling.numGroups = 1;
   tiling.dimNBlockNum = MxQuantCeil(width, SwigluGroupQuantMx::ONCE_ROW_LEN);
   tiling.dimNTail = (width - 1) % SwigluGroupQuantMx::ONCE_ROW_LEN + 1;
+}
+
+template <bool Clamp, typename AxisPolicy = SwigluGroupQuantMx::DualAxisPolicy>
+__aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+                                      GM_ADDR source, GM_ADDR row, GM_ADDR row_scale,
+                                      GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability, GM_ADDR origin) {
+  SwigluGroupQuantMxTilingData tiling{};
+  MxSwiGLUTiling(tiling, r, count);
   SwigluGroupQuantMx::SwigluGroupQuantMxKernel<
     bfloat16_t, fp8_e4m3fn_t, TPL_MODE_ROTATE, AscendC::RoundMode::CAST_RINT, 1,
     TPL_NO_GROUP_INDEX, true, Clamp, AxisPolicy>
@@ -85,12 +91,9 @@ __aicore__ inline void ExecuteMxSwiGLUAxes(const MxQuantDescriptor& r, AscendC::
   ExecuteMxSwiGLU<Clamp>(r, pipe, count, source, row, row_scale, column, column_scale, probability, origin);
 }
 
-template <bool Clamp, bool Weighted = false>
-__aicore__ inline __attribute__((noinline)) void ExecuteMxSwiGLUGrad(
-    const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count, GM_ADDR source, GM_ADDR gradient,
-    GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability = nullptr,
-    GM_ADDR origin = nullptr, GM_ADDR grad_probability = nullptr) {
-  SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
+template <typename Descriptor>
+__aicore__ inline void MxSwiGLUGradTiling(SwigluBackwardGroupQuantWithDualAxisMxTilingData& tiling,
+                                           const Descriptor& r, int64_t count) {
   tiling.usedCoreNum = r.worker_count;
   tiling.totalRows = count;
   tiling.dimBatch = 1;
@@ -103,6 +106,16 @@ __aicore__ inline __attribute__((noinline)) void ExecuteMxSwiGLUGrad(
   tiling.nTiles = MxQuantCeil(tiling.dimN, tiling.tileN);
   tiling.alpha = 1.0f;
   tiling.clampLimit = r.clamp_limit;
+}
+
+template <bool Clamp, bool Weighted = false>
+__aicore__ inline __attribute__((noinline)) void ExecuteMxSwiGLUGrad(
+    const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+    GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
+    GM_ADDR column, GM_ADDR column_scale, GM_ADDR probability = nullptr,
+    GM_ADDR origin = nullptr, GM_ADDR grad_probability = nullptr) {
+  SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
+  MxSwiGLUGradTiling(tiling, r, count);
   if constexpr (Weighted) {
     using SwigluBackwardGroupQuantWithDualAxisMx::DB_BUFFER;
     using SwigluBackwardGroupQuantWithDualAxisMx::UB_BLOCK_SIZE;
@@ -163,8 +176,9 @@ __aicore__ inline void ExecuteMxSwiGLUGradRange(const MxQuantDescriptor& r, Asce
   }
 }
 
+template <typename Descriptor>
 __aicore__ inline __attribute__((noinline)) void ExecuteMxDualAxisRange(
-    const MxQuantDescriptor& r, AscendC::TPipe& pipe, GM_ADDR source,
+    const Descriptor& r, AscendC::TPipe& pipe, GM_ADDR source,
     GM_ADDR row, GM_ADDR row_scale, GM_ADDR column, GM_ADDR column_scale, GM_ADDR input_scale,
     int64_t count, int64_t width, MxQuantAxes axes) {
       DynamicMxQuantWithDualAxisTilingData tiling{};

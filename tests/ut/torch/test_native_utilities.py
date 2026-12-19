@@ -65,6 +65,9 @@ struct OpCommand {
 #include <cstdint>
 #include "launch_test_state.h"
 constexpr int ACL_SUCCESS = 0;
+constexpr int ACL_MEMCPY_DEVICE_TO_DEVICE = 3;
+inline int aclrtMemcpyAsync(void*, std::size_t, const void*, std::size_t, int, void*) { return ACL_SUCCESS; }
+
 // Mirror an older PTA header: the attribute type exists, the arch enum name does not.
 enum aclrtDevAttr { ACL_DEV_ATTR_VECTOR_CORE_NUM = 1 };
 constexpr int ACL_RT_THREAD_LEVEL = 0;
@@ -124,7 +127,8 @@ class TestNativeUtilities(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hmc-native-utilities-") as directory:
             executable = _compile_native_utilities(Path(directory))
             routes = product(((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)),
-                             ("offsets", "prepare", "bounded"))
+                             ("route", "prepare", "bounded", "capacity", "capacity_ordered",
+                              "reduce", "ordered_sum", "expand", "packet"))
             for (arch, status), operation in [*routes, ((3510, 0), "indexed"), ((3510, 17), "indexed")]:
                 with self.subTest(arch=arch, status=status, operation=operation):
                     result = subprocess.run([str(executable), str(status), str(arch), operation],

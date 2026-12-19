@@ -68,6 +68,11 @@ class RouteMetadata:
     plan_tokens: int | None = None
     all_experts_active: bool = False
     _elements: tuple[int, RouteMetadata] | None = field(default=None, repr=False, compare=False)
+    _dispatch_wire: torch.Tensor | None = field(default=None, repr=False, compare=False)
+
+    def dispatch_payload(self) -> torch.Tensor:
+        """Include optional device-only split records without changing public sizes."""
+        return self.dispatch_size if self._dispatch_wire is None else self._dispatch_wire
 
     def for_kernel(self, hidden_size: int) -> RouteMetadata:
         """Convert row descriptors once; keep the public row-unit contract unchanged."""
@@ -75,11 +80,14 @@ class RouteMetadata:
             return self
         if self._elements is not None and self._elements[0] == hidden_size:
             return self._elements[1]
+        size = self.dispatch_size * hidden_size
+        wire = self._dispatch_wire
         return replace(
             self,
             dispatch_src_off=self.dispatch_src_off * hidden_size,
             dispatch_target_off=self.dispatch_target_off * hidden_size,
-            dispatch_size=self.dispatch_size * hidden_size,
+            dispatch_size=size,
+            _dispatch_wire=None if wire is None else torch.cat((size, wire[size.numel():])),
             combine_src_off=self.combine_src_off * hidden_size,
             combine_target_off=self.combine_target_off * hidden_size,
             combine_size=self.combine_size * hidden_size,
@@ -103,7 +111,6 @@ class RouteMetadata:
         native = self._elements
         return replace(self, **values,
                        _elements=(native[0], replace(native[1], **values)) if native else None)
-
 
 
 @dataclass(frozen=True)
@@ -130,10 +137,13 @@ class PreparedTopKRoute:
     route_mask: int = 0
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
     caller_stream: Any = field(default=None, repr=False, compare=False)
+    _band_counts: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
     @property
     def received_counts(self) -> torch.Tensor:
         """View row counts by source rank and local expert only when requested."""
+        if self._band_counts is not None:
+            return self._band_counts
         return self.metadata.combine_size.reshape(-1, self.metadata.group_list.numel())
 
 
@@ -394,23 +404,33 @@ def _packed_route_ub(wire: torch.Tensor, spec: MegaMoeSpec, *, header: int = 0) 
 
 def _unpack_route_offsets(
     off: torch.Tensor, sz: torch.Tensor, spec: MegaMoeSpec, expert_capacity: int,
+    *, guest_bands: bool = False, home_prefix: bool = False,
 ) -> RouteMetadata:
     """Describe row and element offsets as views of this invocation's native output."""
-    experts, local = spec.num_experts, spec.local_experts
+    experts, local = spec.num_experts + (spec.ep_size if guest_bands else 0), spec.local_experts
     stride = (experts + 31) // 32 * 32
     units = 1 if off.numel() == 4 * stride + local else 2
     offsets = off.split(((experts, stride - experts) * 4 + (local,)) * units)
-    sizes = sz.split((experts, stride - experts) * (2 * units))
+    if home_prefix:
+        if not guest_bands or spec.dispatch_mode != "push":
+            raise ValueError("Home prefixes require Push guest bands")
+        records = 2 * spec.ep_size * ((local + 7) // 8 * 8)
+        sizes = sz.split((stride + records, 0, experts, stride - experts) * units)
+    else:
+        sizes = sz.split((experts, stride - experts) * (2 * units))
     pull = spec.dispatch_mode == "pull"
 
     def describe(unit: int) -> RouteMetadata:
         """Read one offset plane and its shared size fields."""
         offset_index, size_index = 9 * unit, 4 * unit
         src, target, length = offsets[offset_index + 4], offsets[offset_index + 6], sizes[size_index + 2]
+        wire = sizes[size_index] if home_prefix else None
+        dispatch = wire[:experts] if home_prefix else sizes[size_index]
         return RouteMetadata(
             target if pull else offsets[offset_index], src if pull else offsets[offset_index + 2],
-            length if pull else sizes[size_index], src, target, length,
+            length if pull else dispatch, src, target, length,
             offsets[offset_index + 8], expert_capacity,
+            _dispatch_wire=wire,
         )
 
     rows = describe(0)
@@ -632,6 +652,20 @@ class PlacementWireCache:
             self.readback = None
 
 
+def _route_inputs(hidden_states, topk_ids, topk_weights, spec, tokens_per_expert, autograd_mask):
+    """Make invalid logical counts visible to every dynamic EP participant."""
+    _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
+    flat_ids = topk_ids.reshape(-1)
+    if tokens_per_expert is not None:
+        try:
+            _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
+        except (TypeError, ValueError):
+            if not spec.dynamic_tokens or spec.ep_size == 1:
+                raise
+            autograd_mask |= _INVALID_COUNTS_MASK
+    return flat_ids, autograd_mask
+
+
 def prepare_topk_route(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -666,15 +700,8 @@ def prepare_topk_route(
     Returns:
         Permuted tokens and exact native route metadata.
     """
-    _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
-    flat_ids = topk_ids.reshape(-1)
-    if tokens_per_expert is not None:
-        try:
-            _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
-        except (TypeError, ValueError):
-            if not spec.dynamic_tokens or spec.ep_size == 1:
-                raise
-            autograd_mask |= _INVALID_COUNTS_MASK
+    flat_ids, autograd_mask = _route_inputs(
+        hidden_states, topk_ids, topk_weights, spec, tokens_per_expert, autograd_mask)
     if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
@@ -1116,9 +1143,11 @@ def _dynamic_route_payload(
     """Pack one group-consistent wire format, including coordinated overflow flags."""
     tokens = hidden_states.shape[0]
     flexible = spec.auto_tokens
-    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible
+    bounded = spec.max_receive_rows is not None
+    overflow = (tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 if flexible and not bounded
                 else tokens > spec.max_local_num_tokens)
-    invalid = overflow or bool(autograd_mask & _INVALID_COUNTS_MASK)
+    invalid_mask = _INVALID_ROUTE_INPUT_MASK if bounded else _INVALID_COUNTS_MASK
+    invalid = overflow or bool(autograd_mask & invalid_mask)
     counts = (torch.zeros(spec.num_experts, dtype=torch.int32, device=hidden_states.device) if invalid
               else _resolve_counts(flat_ids, supplied_counts, spec))
     payload_dtype = torch.int32 if flexible else torch.int64
@@ -1565,7 +1594,6 @@ def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: t
         # storage while already-enqueued count work still consumes it.
         if not joined:
             caller.wait_stream(stream)
-
 
 
 def _stage_parallel_permutation(hidden, ids, spec, workspace, caller, invalid):

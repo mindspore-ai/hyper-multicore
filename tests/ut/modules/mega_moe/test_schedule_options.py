@@ -27,7 +27,7 @@ import pytest
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import (
-    CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
+    CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.modules.mega_moe import preset
@@ -199,6 +199,27 @@ def test_phase_schedule_separates_resources_and_lifecycle(monkeypatch):
     before = resources.lifecycle_signature()
     resources.spec = replace(resources.spec, backward_schedule=phase)
     assert resources.lifecycle_signature() != before
+
+
+@pytest.mark.parametrize("dispatch", ["push", "pull"])
+def test_mxfp8_replica_keeps_its_backward_queues(dispatch):
+    """Ordinary MX defaults must not become explicit overrides on the replica path."""
+    tuning = MegaMoeTuningOptions(dispatch_mode=dispatch, route_mode="bounded_device", device_route_token_bound=4096,
+                                  device_route_receive_factor=2.0, expert_placement=HotReplicaPlanner())
+    options = {
+        "hidden_size": 512, "intermediate_size": 128, "num_experts": 24, "top_k": 8, "precision": "mxfp8",
+        "numerics_options": MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"),
+        "recompute_options": MegaMoeRecomputeOptions(permute=True, activation=True),
+    }
+    with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=4):
+        with closing(MegaMoeExperts(**options, tuning_options=tuning)) as layer:
+            spec = layer._resource_group.specification
+            assert spec["backward_schedule"] is None and spec["early_replay_quant_experts"] == 0
+            assert spec["fuse_route_metadata"] is False and spec["max_receive_rows"] == 65536
+        phase = PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant"))
+        override = replace(tuning, scheduler=MegaMoeSchedulerOptions(backward=phase))
+        with pytest.raises(ValueError, match="without custom schedules"):
+            MegaMoeExperts(**options, tuning_options=override)
 
 
 def test_phase_schedule_requires_ep_agreement():

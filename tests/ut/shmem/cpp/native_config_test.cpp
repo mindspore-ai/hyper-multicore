@@ -65,15 +65,41 @@ void test_udma_qp_configuration() {
   check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "MTE default must use one QP");
 }
 
+void test_udma_local_route() {
+  constexpr auto route = "HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE";
+  setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma", 1);
+  check(!LoadConfigFromEnvironment().value().udma_local_mesh, "default must keep SDK routing");
+  setenv(route, "auto", 1);
+  check(!LoadConfigFromEnvironment().value().udma_local_mesh, "auto must keep SDK routing");
+  setenv(route, "unknown", 1);
+  check(!LoadConfigFromEnvironment().ok(), "invalid local route was accepted");
+  setenv(route, "mesh", 1);
+#ifdef HP_SHMEM_ASCEND950
+  setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8", 1);
+  const auto config = LoadConfigFromEnvironment();
+  check(config.ok() && config.value().udma_local_mesh && config.value().udma_qp_count == 8,
+        "mesh must preserve the configured QP count");
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+#else
+  check(!LoadConfigFromEnvironment().ok(), "mesh requires Ascend 950");
+#endif
+  setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte", 1);
+  check(!LoadConfigFromEnvironment().ok(), "MTE must reject the UDMA mesh policy");
+  unsetenv(route);
+}
+
 }  // namespace
 
 int main() {
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE");
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
   unsetenv("HYPER_MULTICORE_SHMEM_HEAP_SIZE");
   unsetenv("HYPER_MULTICORE_SHMEM_TIMEOUT_SEC");
   unsetenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT");
   try {
     test_data_engine_configuration();
     test_udma_qp_configuration();
+    test_udma_local_route();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

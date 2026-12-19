@@ -27,6 +27,8 @@ PROBABILITY_POSITION_FORWARD = 16
 PROBABILITY_POSITION_BACKWARD = 25
 MX_PROBABILITY_POSITION_FORWARD = 27
 MX_PROBABILITY_POSITION_BACKWARD = 33
+MX_REPLICA_POSITION_FORWARD = MX_PROBABILITY_POSITION_FORWARD + 5
+MX_REPLICA_POSITION_BACKWARD = MX_PROBABILITY_POSITION_BACKWARD + 8
 
 
 class ProbabilityPlane(IntEnum):
@@ -64,7 +66,8 @@ class ProbabilityLayout:
     def from_descriptor(cls, descriptor: TensorDescC) -> ProbabilityLayout:
         """Reject an incompatible probability descriptor before interpreting its units."""
         positions = (PROBABILITY_POSITION_FORWARD, PROBABILITY_POSITION_BACKWARD,
-                     MX_PROBABILITY_POSITION_FORWARD, MX_PROBABILITY_POSITION_BACKWARD)
+                     MX_PROBABILITY_POSITION_FORWARD, MX_PROBABILITY_POSITION_BACKWARD,
+                     MX_REPLICA_POSITION_FORWARD, MX_REPLICA_POSITION_BACKWARD)
         if (descriptor.tensor_type != 0 or descriptor.data_type != PROBABILITY_DTYPE_BYTES
                 or descriptor.dim[0] != PROBABILITY_PLANES or descriptor.dim[1] <= 0 or descriptor.base_ptr_offset != 0
                 or descriptor.input_position not in positions):

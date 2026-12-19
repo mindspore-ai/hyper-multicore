@@ -8,6 +8,7 @@
 #include <acl/acl.h>
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -15,9 +16,11 @@
 #include "ATen/ATen.h"
 #include "ATen/MemoryOverlap.h"
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
-                                  uint8_t* cumulative, int64_t first_bytes, int64_t second_bytes, int64_t experts);
+                                  uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
+                                  int64_t second_bytes, int64_t experts);
 extern "C" void HmcLaunchZeroCold_arch3510(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
-                                  uint8_t* cumulative, int64_t first_bytes, int64_t second_bytes, int64_t experts);
+                                  uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
+                                  int64_t second_bytes, int64_t experts);
 #if HMC_UTILITY_ARCH2201
 #define HMC_UTILITY_ARCH22(name) (&name##_arch2201)
 #else
@@ -63,10 +66,17 @@ template <typename Fn> Fn SelectUtility(int32_t device, Fn arch22, Fn arch35) {
 }
 using Outputs = std::tuple<at::Tensor&, at::Tensor&>;
 
-void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& groups) {
+void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& groups,
+           const std::optional<at::Tensor>& guest_experts) {
   TORCH_CHECK(first.dim() == 3 && second.dim() == 3 && groups.dim() == 1,
-              "expert gradients must be [E,*,*] and cumulative groups must be [E]");
-  TORCH_CHECK(first.size(0) == groups.numel() && second.size(0) == groups.numel(),
+              "expert gradients must be [E,*,*] and cumulative groups must be one-dimensional");
+  if (guest_experts) {
+    const auto& ids = *guest_experts;
+    TORCH_CHECK(ids.device() == first.device() && ids.scalar_type() == at::kInt &&
+                    ids.dim() == 1 && ids.numel() == first.size(0) && ids.is_contiguous(),
+                "guest expert IDs must be a contiguous local INT32 vector on the gradient device");
+  }
+  TORCH_CHECK(first.size(0) == second.size(0) && groups.numel() == first.size(0) + guest_experts.has_value(),
               "gradient expert count must match cumulative groups");
   TORCH_CHECK(first.scalar_type() == second.scalar_type() &&
                   (first.scalar_type() == at::kBFloat16 || first.scalar_type() == at::kFloat),
@@ -78,42 +88,55 @@ void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& 
               "expert gradient outputs and cumulative groups must be contiguous");
 }
 
-Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& groups) {
-  Check(first, second, groups);
+Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& groups,
+                     const std::optional<at::Tensor>& guest_experts) {
+  Check(first, second, groups, guest_experts);
   TORCH_CHECK(first.device().type() == c10::DeviceType::PrivateUse1, "expert gradients must be on NPU");
   at::assert_no_overlap(first, second);
   at::assert_no_overlap(first, groups);
   at::assert_no_overlap(second, groups);
-  if (groups.numel() == 0 || (first.numel() == 0 && second.numel() == 0)) {
+  if (guest_experts) {
+    at::assert_no_overlap(first, *guest_experts);
+    at::assert_no_overlap(second, *guest_experts);
+  }
+  if (first.size(0) == 0 || (first.numel() == 0 && second.numel() == 0)) {
     return {first, second};
   }
   const c10::DeviceGuard guard(first.device());
   const int32_t device = first.get_device();
   const auto cores = UtilityDeviceAttribute<ACL_DEV_ATTR_VECTOR_CORE_NUM>(device, "vector-core count");
-  const int64_t experts = groups.numel();
+  const int64_t experts = first.size(0);
   const int64_t first_bytes = first.numel() * first.element_size() / experts;
   const int64_t second_bytes = second.numel() * second.element_size() / experts;
   // RunOpApi submits this launch after the preceding Torch operations on the
   // same task queue. No host synchronization or group-list readback is needed.
   auto stream = c10_npu::getCurrentNPUStream(device).stream(false);
-  auto run = [=]() -> int {
+  // FSDP can resize the gradient storage after enqueueing its last reader.
+  // Capture addresses on the caller's stream before handing work to the queue.
+  auto* first_ptr = static_cast<uint8_t*>(first.data_ptr());
+  auto* second_ptr = static_cast<uint8_t*>(second.data_ptr());
+  auto* group_ptr = static_cast<uint8_t*>(groups.data_ptr());
+  auto* guest_ptr = guest_experts ? static_cast<uint8_t*>(guest_experts->data_ptr()) : nullptr;
+  auto run = [=, tensors = std::make_tuple(first, second, groups, guest_experts)]() -> int {
+    (void)tensors;  // Keep ordinary tensor owners alive through submission.
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
-    launch(cores, stream, static_cast<uint8_t*>(first.data_ptr()), static_cast<uint8_t*>(second.data_ptr()),
-           static_cast<uint8_t*>(groups.data_ptr()), first_bytes, second_bytes, experts);
+    launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcZeroEmptyExpertGrad", run);
   return {first, second};
 }
 
-Outputs ZeroEmptyMeta(at::Tensor& first, at::Tensor& second, const at::Tensor& groups) {
-  Check(first, second, groups);
+Outputs ZeroEmptyMeta(at::Tensor& first, at::Tensor& second, const at::Tensor& groups,
+                     const std::optional<at::Tensor>& guest_experts) {
+  Check(first, second, groups, guest_experts);
   return {first, second};
 }
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
-  m.def("zero_empty_expert_grad_(Tensor(a!) first, Tensor(b!) second, Tensor groups) -> (Tensor(a!), Tensor(b!))");
+  m.def("zero_empty_expert_grad_(Tensor(a!) first, Tensor(b!) second, Tensor groups, "
+        "Tensor? guest_experts=None) -> (Tensor(a!), Tensor(b!))");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyNpu); }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyMeta); }
@@ -603,3 +626,202 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingNpu);
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingMeta); }
+
+extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
+    uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t);
+extern "C" decltype(HmcLaunchCapacityReplicaPlan_arch2201) HmcLaunchCapacityReplicaPlan_arch3510;
+extern "C" void HmcLaunchTopEight_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+                                           uint32_t, uint32_t, bool, bool);
+namespace {
+at::Tensor TopEightMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+  const bool packet = expand && rows.scalar_type() == at::kChar;
+  TORCH_CHECK(rows.dim() == 2 && (rows.scalar_type() == at::kBFloat16 || packet) && rows.is_contiguous(),
+              "Top8 rows must be a contiguous BF16 matrix or, for expansion only, an INT8 packet matrix");
+  TORCH_CHECK(mapping.dim() == 1 && mapping.scalar_type() == at::kInt && mapping.is_contiguous() &&
+                  mapping.device() == rows.device(),
+              "Top8 mapping must be a contiguous int32 vector on the input device");
+  TORCH_CHECK(mapping.numel() % 8 == 0 && rows.size(0) == mapping.numel() / (expand ? 8 : 1),
+              "Top8 mapping length does not match row count");
+  // Expansion only uses DMA. Packet strides count opaque 16-bit words and
+  // need one 32-byte copy unit. BF16 arithmetic keeps its vector alignment.
+  const auto words = packet ? rows.size(1) / 2 : rows.size(1);
+  TORCH_CHECK(words > 0 && words <= 5120 && rows.size(1) % (packet ? 32 : 64) == 0 &&
+                  mapping.numel() <= UINT32_MAX / words,
+              "Top8 needs 32-byte aligned packets up to 10240 bytes or 64-aligned BF16 rows up to 5120, "
+              "and 32-bit word offsets");
+  return at::empty({mapping.numel() / (expand ? 1 : 8), rows.size(1)}, rows.options());
+}
+
+template <bool Ordered>
+at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+  const c10::DeviceGuard guard(rows.device());
+  auto output = TopEightMeta(rows, mapping, expand);
+  if (output.numel() == 0) return output;
+  auto launch = HMC_UTILITY_ARCH35(HmcLaunchTopEight);
+  TORCH_CHECK(launch && UtilityDeviceAttribute<kNpuArchAttribute>(rows.get_device(), "architecture") == 3510,
+              "Top8 rows require the A5 utility provider");
+  int64_t cores = 0;
+  const auto status = aclrtGetDeviceInfo(rows.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
+  TORCH_CHECK(status == ACL_SUCCESS && cores > 0, "cannot query NPU vector cores for Top8 rows");
+  auto stream = c10_npu::getCurrentNPUStream(rows.get_device()).stream(false);
+  auto run = [=]() -> int {
+    const auto tokens = mapping.numel() / 8;
+    launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
+           static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+           tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);
+  return output;
+}
+
+}  // namespace
+extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t, int32_t);
+extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
+namespace {
+// The planner owns this aligned wire. CapacityReplicaRoute checks its shape,
+// storage span, scalar bounds and active device before the first launch.
+std::pair<at::Tensor, at::Tensor> RouteMetadata(
+    const at::Tensor& counts, const at::Tensor& logical_map, int64_t rank, int64_t ub, int64_t hidden_size,
+    int64_t source_cap, int64_t cap, int64_t top_k, int64_t receive_percent, int32_t bands, int32_t slots) {
+  const int64_t p = counts.size(0), e = counts.size(1) - 3, row_stride = counts.stride(0);
+  const auto local = e / p, stride = (e + (bands ? p : 0) + 31) / 32 * 32;
+  auto aligned = [](int64_t x) { return (x + 7) / 8 * 8; };
+  const auto pitch = aligned(local);
+  const auto extra = aligned(e);
+  const auto stripe = std::max(8 + aligned(e + 3) + extra, p * pitch + (bands ? 8 * p : 0)) +
+                      3 * stride + 4 * pitch;
+  const auto bytes = std::max(stripe, 2 * p * pitch) * 4;
+  TORCH_CHECK(bytes <= ub / 4 * 3 && bytes <= INT32_MAX / 8, "route offset scratch exceeds device UB");
+  const int64_t copies = hidden_size == 1 ? 1 : 2;
+  int64_t group = 1;
+  while ((group * local) % 16 != 0) ++group;
+  int64_t cores = 0;
+  const auto status = aclrtGetDeviceInfo(counts.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
+  TORCH_CHECK(status == ACL_SUCCESS && cores >= 2, "cannot query current NPU vector-core count: ", status);
+  const auto limit = cores / 2;
+  group *= (p + group * limit - 1) / (group * limit);
+  const auto programs = (p + group - 1) / group;
+  int64_t blocks = 2 * programs;
+  auto offsets = at::empty({copies * (4 * stride + local)}, counts.options().dtype(at::kLong));
+  const auto home_words = bands ? 2 * p * pitch : 0;
+  auto sizes = at::empty({copies * (2 * stride + home_words)}, counts.options());
+  // The callback owns the aligned peer rows until both launches have been enqueued.
+  // Do not retain scratch in the route saved for backward.
+  auto aux = at::empty({2 * p * pitch + (bands ? 8 * p : 0)}, offsets.options());
+  const auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  auto run = [=]() -> int {
+    auto ordered = SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchLogicalRouteMetadata),
+                                 HMC_UTILITY_ARCH35(HmcLaunchLogicalRouteMetadata));
+    ordered(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+            static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
+            p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
+            source_cap, cap, top_k, receive_percent,
+            static_cast<uint8_t*>(logical_map.data_ptr()), bands, slots);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcParallelRouteOffsets", run);
+  return {offsets, sizes};
+}
+
+template <bool Moon>
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
+    const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
+    int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size,
+    int64_t receive_percent, int64_t slots, bool prefix, bool preserve_token_order) {
+  TORCH_CHECK(payload.dim() == 2 && payload.is_contiguous() && payload.scalar_type() == at::kInt,
+              "bounded replica planning needs a contiguous INT32 count wire");
+  const auto peers = payload.size(0), experts = payload.size(1) - 3;
+  TORCH_CHECK(peers > 1 && peers <= 4095 && experts >= peers && experts % peers == 0 && rank >= 0 && rank < peers &&
+                  cap > 0 && cap <= INT32_MAX && source_cap > 0 && source_cap <= INT32_MAX &&
+                  top_k > 0 && top_k <= experts,
+              "invalid bounded replica topology");
+  TORCH_CHECK(hidden_size > 0 && hidden_size <= INT32_MAX &&
+                  source_cap <= INT32_MAX / std::max(hidden_size, top_k),
+              "invalid bounded route geometry");
+  TORCH_CHECK(receive_percent >= 100 && receive_percent <= INT32_MAX &&
+                  source_cap <= INT32_MAX / top_k / peers,
+              "invalid replica receive percentage or group row bound");
+  TORCH_CHECK(nodes.dim() == 1 && nodes.size(0) == peers && edges.dim() == 2 &&
+                  edges.size(0) == peers && edges.size(1) == peers &&
+                  nodes.is_contiguous() && edges.is_contiguous() &&
+                  nodes.scalar_type() == at::kInt && edges.scalar_type() == at::kInt &&
+                  nodes.device() == payload.device() && edges.device() == payload.device(),
+              "replica node and MTE tables must be contiguous INT32 on the route device");
+  const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
+  TORCH_CHECK(slots > 0 && slots <= experts / peers,
+              "invalid device replica slot budget");
+  TORCH_CHECK(!Moon || (!prefix && peers * slots == experts && top_k == 8),
+              "MoonEP requires Top8, full guest slots and source order");
+  const auto columns = experts + peers * slots;
+  TORCH_CHECK(columns <= INT32_MAX / peers - 18, "replica table exceeds INT32");
+  const auto width = columns + 3;
+  const auto shared = aligned(experts) + aligned(edges.numel()) + 6 * aligned(peers);
+  const auto decision = shared + aligned(experts + 3) + aligned(3 * peers) + (Moon ? 4 : 3) * aligned(peers * slots);
+  const auto render = aligned(experts + 3) + aligned(experts) + 2 * aligned(peers) +
+                      2 * aligned(width) + aligned(5 * experts) + 8 * peers + aligned(columns);
+  // Only the source redistribution requires extra scratch. Both prefix layouts keep two transfer waves.
+  const bool redistribute = prefix && !preserve_token_order;
+  const int32_t bands = prefix ? (preserve_token_order ? 3 : 1) : 0;
+  const auto spread = redistribute ? 2 * aligned(peers) + 24 * peers : 0;
+  const auto words = std::max({decision, render, spread, (peers + 1) * 16});
+  TORCH_CHECK(ub > 0 && words * 4 <= ub / 4 * 3 && words * 4 <= INT32_MAX,
+              "bounded replica planner exceeds device UB or INT32 row capacity");
+  const c10::DeviceGuard guard(payload.device());
+  // Prefix stripes, source rows and the temporary keep table begin on
+  // independent cache lines. Return only the logical columns to the caller.
+  const auto pitch = (width + 15) / 16 * 16;
+  TORCH_CHECK(pitch <= INT32_MAX / 4 && peers * pitch <= INT32_MAX, "unsupported parallel route transfer geometry");
+  auto wire = at::empty({peers, pitch}, payload.options()).narrow(1, 0, width);
+  // Two private interval planes follow the public guest IDs.
+  auto copies = at::empty({3 * aligned(peers * slots)}, payload.options())
+                    .narrow(0, 0, peers * slots).view({peers, slots});
+  const auto scratch = 2 * ((peers + 15) / 16 * 16) + (redistribute ? 8 * peers * peers : 0);
+  const auto map_words = peers * ((columns + 15) / 16 * 16) + scratch;
+  auto mapping = at::empty({map_words}, payload.options());
+  const auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  auto run = [=]() -> int {
+    auto elastic = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchCapacityReplicaPlan),
+                                 HMC_UTILITY_ARCH35(HmcLaunchCapacityReplicaPlan));
+    elastic((experts + 15) / 16, stream, static_cast<uint8_t*>(payload.data_ptr()),
+            static_cast<uint8_t*>(nodes.data_ptr()), static_cast<uint8_t*>(edges.data_ptr()),
+            static_cast<uint8_t*>(wire.data_ptr()), static_cast<uint8_t*>(copies.data_ptr()),
+            static_cast<uint8_t*>(mapping.data_ptr()), peers, experts / peers, rank, cap, source_cap, top_k,
+            receive_percent, words * 4, slots, Moon ? 2 : bands);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcCapacityReplicaPlan", run);
+  auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
+                                         receive_percent, bands, slots);
+  return {wire, copies, offsets, sizes};
+}
+}  // namespace
+TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
+  m.def("capacity_replica_route_k64(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix, "
+        "bool preserve_token_order=False) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("moonep_replica_route(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix, "
+        "bool preserve_token_order=False) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("mx_top8_ordered_sum(Tensor rows, Tensor mapping) -> Tensor");
+  m.def("mx_top8_rows(Tensor rows, Tensor mapping, bool expand) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
+  m.impl("capacity_replica_route_k64", CapacityReplicaRoute<false>);
+  m.impl("moonep_replica_route", CapacityReplicaRoute<true>);
+  m.impl("mx_top8_rows", &TopEightNpu<false>);
+  m.impl("mx_top8_ordered_sum", [](const at::Tensor& rows, const at::Tensor& mapping) {
+    return TopEightNpu<true>(rows, mapping, false);
+  });
+}
+TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
+  m.impl("mx_top8_rows", &TopEightMeta);
+  m.impl("mx_top8_ordered_sum", [](const at::Tensor& rows, const at::Tensor& mapping) {
+    return TopEightMeta(rows, mapping, false);
+  });
+}

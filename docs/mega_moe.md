@@ -130,7 +130,7 @@ FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unsha
 
 ### 自适应专家放置
 
-在 Atlas A3系列产品的 BF16 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
+在支持专家放置的 BF16 和 MXFP8 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
 普通调用默认 Pull。配置专家放置后默认 Push，显式 `dispatch_mode="pull"` 需要与支持副本 Pull 的制品配合。
 模型仍提供逻辑专家参数和原始路由，放置策略负责本轮的副本分配。见 [HotReplica 指南](hot_replica.md)。
 
@@ -160,8 +160,8 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
-| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull 或索引 Push |
-| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | — |
+| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull、索引 Push 或 HotReplica Push / Pull |
+| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | UDMA，默认 Push，可选 Pull，FP32 partial dW |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
 | [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |
@@ -182,8 +182,10 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
 | 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 仅 MXFP8 前向通信 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
+| HotReplica Push / Pull | BF16 / BF16 | 精确或有界 | — |
+| HotReplica 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 有界 | UDMA 下可开启 |
 
-MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
+普通MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
 前向 BF16 的 Push 也遵循这一规则。普通 Push 用于不满足索引条件的配置。MXFP8 通信要求索引 Dispatch。
 整专家调度下，X 和 dY 的通信精度均不要求输入重算。Token Wave 使用 MXFP8 通信时，仍要求前向
 MXFP8 Dispatch 和 `permute=True`。设备路由的等长和容量约束见[设备路由](#设备路由)。
@@ -441,7 +443,11 @@ return self.experts.forward_fx(
 默认的 `route_mode="exact"` 使用本轮精确接收量，支持各 EP 成员输入长度不同。
 普通精确路由会在任一 EP 成员缺少索引所需的设备信息时使用常规重排与输出恢复。
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
-实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。该模式与 HotReplica 互斥。
+实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。
+
+[Ascend 950 MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 支持 Push 和 Pull，可选内置规划器或面向 PanGu 逐位对照的 [MoonEPPlanner](hot_replica.md#moonepplanner)。精确模式读回落位后的接收摘要，按需扩容。有界模式必须指定源 token 上界。内置 HotReplicaPlanner 在两种模式下均接受 `device_route_receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。MoonEPPlanner 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。内置 HotReplicaPlanner 支持[有界 MXFP8 索引 Push](hot_replica.md#有界-mxfp8-索引-push) 的核内路由融合。MoonEPPlanner 使用独立的路由规划。
+
+以下容量规则适用于未启用 HotReplica 的路径。
 
 `dispatch_mode` 选择 Pull 或 Push，`forward_dispatch_dtype` 单独选择前向 Dispatch 的载荷精度。
 有界路由支持 Pull 和索引 Push。`backward_dispatch_dtype` 独立控制 dY 的通信精度。
@@ -486,7 +492,7 @@ tuning = MegaMoeTuningOptions(
 
 传给 `MegaMoeExperts(tuning_options=tuning, ...)`。该路径要求 UDMA、整专家编排和有界索引 Dispatch。
 全局专家数须能被 EP 大小整除。支持 EP1 和非 2 次幂 EP，融合本身不再限制为 EP32 或 256 个专家。
-实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave、精确路由和 HotReplica 不支持此开关。
+实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave、精确路由和 MoonEPPlanner 不支持此开关。HotReplica 仅在有界 MXFP8 索引 Push 下支持此开关。
 反向 dY 和重算 X 的通信精度仍由各自选项控制。共享专家融合可独立启用。
 
 前向 `HyperMegaMoeMxfp8` 根据最终 Top-K ID 生成稳定的专家内顺序和反向映射。
@@ -519,8 +525,8 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
 | `fuse_route_metadata` | `None` | 仅 `aiv_bound` 在有界索引 Dispatch 上默认开启，见[前向路由准备融合](#前向路由准备融合) |
-| `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填 |
-| `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，默认值为 1.25，见[设备路由](#设备路由) |
+| `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填，MXFP8 有界 HotReplica 必填 |
+| `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，默认值为 1.25，HotReplica 的自动推算规则见[设备路由](#设备路由) |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |
 | `forward_dispatch_dtype` | `None` | 基础值 `"bf16"`，`aiv_bound` 取 `"mxfp8"`。后者要求 Ascend 950PR&950DT系列产品的 MXFP8 路径、UDMA、索引分发和 FC2 前加权 |
