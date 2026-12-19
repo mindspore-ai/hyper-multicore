@@ -509,9 +509,11 @@ class MegaMoeWorkspace:
                 dtype=torch.uint8,
                 device=device,
             )
+            # Only BF16 consumes global scratch for the pre-FC2 probability gradient.
+            needs_scratch = spec.apply_probs_before_fc2 and spec.precision == "bf16"
             self.swiglu_grad_workspace = torch.empty(
                 ((2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * dtype.itemsize)
-                 if spec.apply_probs_before_fc2 else _SWIGLU_GRAD_WORKSPACE_BYTES,),
+                 if needs_scratch else _SWIGLU_GRAD_WORKSPACE_BYTES,),
                 dtype=torch.uint8,
                 device=device,
             )

@@ -22,7 +22,9 @@ import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd, replica_backend
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
-from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import (
+    MXFP8ForwardState, _offload_activations, _restore_up, execute_mxfp8_experts,
+)
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
@@ -362,3 +364,40 @@ def test_replica_framework_callbacks_follow_return(monkeypatch, replica_call, fa
         assert all(torch.all(t == i + 1) for i, t in enumerate(targets))
     assert all(root.grad is None for root in roots)
     assert workspace.can_close()
+
+
+@pytest.mark.parametrize("rows", [None, 1, 3, 7])
+def test_exact_routed_up_preserves_local_rows_and_physical_stride(rows):
+    """Keep a standalone live prefix and restore a plan-sized activation."""
+    up = torch.arange(7 * 8, dtype=torch.bfloat16).reshape(7, 8).clone()
+    ctx = SimpleNamespace(routed_up_restore=None)
+    state = MXFP8ForwardState(up, (up,), None, routed_up=up, routed_up_rows=rows)
+    stored = []
+
+    def _offer(value):
+        stored.append(value)
+        return lambda: value
+
+    assert _offload_activations(ctx, state, _offer) == (None,)
+    value, = stored
+    assert (value is up) == (rows is None or rows == 7)
+    assert value.is_contiguous() and value.nbytes == value.untyped_storage().nbytes()
+    if value is not up:
+        assert value.data_ptr() != up.data_ptr()
+    _, restore, *layout = ctx.routed_up_restore
+    out = _restore_up(restore(), *layout)
+    assert out.shape == up.shape and torch.equal(out[:rows], up[:rows])
+    if rows is not None:
+        assert not torch.count_nonzero(out[rows:])
+    with pytest.raises(ValueError, match="contiguous"):
+        _restore_up(value[:-1], *layout)
+    assert _offload_activations(ctx, state, lambda _: None)[0] is up
+
+
+@pytest.mark.parametrize("rows", [0, 8])
+def test_reject_invalid_routed_up_rows(rows):
+    """Reject invalid local capacity before submitting any transfer."""
+    up = torch.empty((7, 8), dtype=torch.bfloat16)
+    state = MXFP8ForwardState(up, (up,), None, routed_up=up, routed_up_rows=rows)
+    with pytest.raises(ValueError, match="local rows"):
+        _offload_activations(None, state, None)

@@ -11,8 +11,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from .autograd import MXFP8ForwardState
 from .execution import (
     MXFP8Execution as RoutedExecution, _ExecutionMetadata, _column_buffers, _expert_forward_buffers,
-    _gradient_destinations, _prepare_backward_buffers, _quantized_buffers, _reduction_span, _replay_shared_up,
-    _stage_backward_source,
+    _gradient_destinations, _prepare_backward_buffers, _quantized_buffers, _replay_shared_up, _stage_backward_source,
 )
 from .launch import _require_mxfp8_capability
 from .weights import MXFP8PhysicalWeight
@@ -253,10 +252,11 @@ class MXFP8Execution(RoutedExecution):
                 auxiliary += tuple(shared[name] for name in plan.backward.host.shared_buffer_names)
             events = workspace.prepare_event_counters(forward=False, counter_bytes=plan.backward.event_capacity * 4)
             lease = self.binding.prefetch.lease((weight1, weight2), self.placement, backward=True)
-            with lease as (guests, ready), self.binding.gradients.native_return(
-                    self.placement, plan.backward, (dw1, dw2), device_groups=group_list) as returns:
-                self._launch([*buffers, *guests, ready, *returns, *auxiliary, *replay],
-                             plan.backward, events, "backward")
+            with lease as (guests, ready):
+                with self.binding.gradients.native_return(
+                        self.placement, plan.backward, (dw1, dw2), ready, device_groups=group_list) as returns:
+                    self._launch([*buffers, *guests, *returns, *auxiliary, *replay],
+                                 plan.backward, events, "backward")
             if spec.apply_probs_before_fc2:
                 grad_rows = planes.slice(metadata.source_rows, gradient=True)
                 grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)
@@ -270,31 +270,3 @@ class MXFP8Execution(RoutedExecution):
                     dw1, dw2, shared_grads)
         finally:
             workspace.release()
-
-
-class IndexedReplicaExecution(RoutedExecution):
-    """Share indexed Push and both restore stages with the ordinary routed graph."""
-
-    def __init__(self, resources: Any, binding: Any, nograd_no_clone: bool, shared_tilings: Any) -> None:
-        """Retain the invocation-specific guest bank through backward."""
-        super().__init__(resources, nograd_no_clone=nograd_no_clone, shared_tilings=shared_tilings)
-        self.binding = binding
-
-    def _launch_replica(self, buffers, runtime, events, weights, route, unpermute_event, mapping=None):
-        placement = self.binding.placement
-        backward = route is None
-        with self.binding.prefetch.lease(weights, placement, backward=backward) as (guests, ready):
-            if backward:
-                owners = buffers[18], buffers[6]
-                groups = buffers[19]
-                multicore_ops.zero_empty_expert_gradients(*owners, groups[:runtime.spec.indexed_home_experts])
-                with self.binding.gradients.native_return(placement, runtime, owners, device_groups=groups) as returns:
-                    buffers[35:35] = (*guests, ready, *returns)
-                    self._launch(buffers, runtime, events, "backward", indexed_dispatch=True,
-                                 reduction_span=_reduction_span(runtime.spec, mapping))
-            else:
-                buffers[29:29] = (*guests, ready, *self.binding.planner_inputs)
-                bound = route.maximum_received_slots if route.route_operands else 0
-                self._launch(buffers, runtime, events, wave_scratch=route.launch_scratch, indexed_dispatch=True,
-                             unpermute_event=unpermute_event, route_mask=route.route_mask, route_receive_bound=bound,
-                             reduction_span=_reduction_span(runtime.spec, route.unpermute_mapping))

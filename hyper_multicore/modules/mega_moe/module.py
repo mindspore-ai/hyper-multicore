@@ -444,8 +444,9 @@ class MegaMoeExperts(MulticoreModule):
     @property
     def _backend(self):
         """Choose the private precision provider behind the common public contract."""
-        planner = self._resource_group.specification["device_replica_planner"]
-        return get_backend(self.precision, device_replica_planner=planner)
+        spec = self._resource_group.specification
+        separate_layout = spec["device_replica_planner"] and not spec["fuse_token_permute"]
+        return get_backend(self.precision, separate_replica_layout=separate_layout)
 
     def _register_runtime_release(self, manager: Any, resources: Any) -> None:
         """Register the Heap Manager's sole Runtime reference for final cleanup."""

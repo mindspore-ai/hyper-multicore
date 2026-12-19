@@ -1040,3 +1040,79 @@ def _check_replica_push_replay(host, bands):
             assert x.num_outputs == 1 and x.outputs[0].input_position == host.buffer_count - 2
             assert x.inputs[1].input_position == host.buffer_count - 1
             assert not x.extra_value_0
+
+
+@pytest.mark.parametrize("home", [0, 8])
+@pytest.mark.parametrize("priority,replay", [(True, "bf16"), (False, "bf16"), (True, "mxfp8")])
+def test_shared_push_fc1_replay_events(home, priority, replay, dense_tiler):
+    """The same shared FC1 producers serve indexed Push with and without guests."""
+    del dense_tiler
+    spec = replace(_shared_replica_spec("push", 32 * (13 if home else 8), priority=priority, replay=True),
+                   receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype=replay,
+                   indexed_home_experts=home, device_replica_planner=bool(home), device_route_token_bound=4096,
+                   fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                   prioritize_routed=True, ready_depth=4)
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    fused = priority and replay == "bf16"
+    assert ("w1_restore" in host.shared_buffer_names) == fused
+    assert ("x" in host.shared_buffer_names) == fused
+    if not fused:
+        return
+    host = backend.fuse_input_replay(host, spec)
+    cfg, tasks = host.config, task_ranges(host.graph)
+    assert serialize_runtime_config(cfg)
+    expected = {
+        "up": ("quant_x",), "restore_activation": ("up",), "da": ("quant_dy",),
+        "dw2": ("restore_activation", "quant_dy"), "swiglu_grad_quant": ("da", "up"),
+    }
+    for stage, sources in expected.items():
+        events = tuple(cfg.all_tasks[tasks["shared_" + src].start].trigger_event for src in sources)
+        assert len(set(events)) == len(sources)
+        for index in tasks["shared_" + stage]:
+            dependency = cfg.all_tasks[index].dependent_event
+            if len(events) == 1:
+                assert dependency == events[0]
+            else:
+                assert dependency & EVENT_PAIR_FLAG
+                pair = cfg.all_events[dependency & ~EVENT_PAIR_FLAG]
+                assert (pair.first_event, pair.second_event) == events
+
+
+def test_shared_push_fc1_replay_storage():
+    """New temporaries share the forward weight and preserve the saved activation."""
+    x = torch.ones((2, 7, 128), dtype=torch.bfloat16)
+    weight = SimpleNamespace(row_data=torch.empty(128, 128), row_scale=torch.empty(128, 2, 2))
+    saved = [None, x, None, None, None, None]
+    spec = SimpleNamespace(hidden_size=128, shared_intermediate_size=64)
+    # pylint: disable-next=protected-access
+    extra, rows = execution._prepare_shared_replay(saved, weight, spec, ("w1_restore",))
+    assert rows is None
+    assert extra["w1_restore"] is weight.row_data and extra["w1_restore_scale"] is weight.row_scale
+    assert extra["x"].data_ptr() == x.data_ptr()
+    assert extra["x"].shape == (14, 128)
+    assert extra["x_row"].shape == saved[1].shape == (14, 128)
+    assert extra["x_row_scale"].shape == (14, 2, 2) and saved[2].shape == (2, 128, 2)
+    assert saved[5].shape == (14, 128) and saved[5].dtype == x.dtype
+
+
+def test_shared_push_replay_template_rebinds_fc1(dense_tiler):
+    """A token-count change must update the replayed UP tiling as well as the TN and dX tilings."""
+    del dense_tiler
+    spec = replace(_shared_replica_spec("push", 32 * 13, replay=True),
+                   receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype="bf16",
+                   indexed_home_experts=8, device_route_token_bound=4096, fuse_route_metadata=True,
+                   fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                   prioritize_routed=True, ready_depth=4)
+    first, second = (shared_expert.prepare_shared_tilings(spec, rows, "cpu", with_backward=True)
+                     for rows in (4096, 3776))
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=first)
+    # pylint: disable-next=protected-access
+    template = backend._device_runtime(backend.fuse_input_replay(host, spec), "cpu", spec)
+    # pylint: disable-next=protected-access
+    rebound = backend._bind_shared_tilings(template, second.matmuls_for(spec, False), second.rows)
+    fresh = build_mxfp8_runtime(spec, forward=False, shared_tilings=second)
+    assert rebound.runtime is template.runtime
+    assert rebound.host.bmm_descriptors != template.host.bmm_descriptors
+    assert rebound.host.bmm_descriptors == fresh.bmm_descriptors
+    assert "w1_restore" in rebound.host.shared_buffer_names

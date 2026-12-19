@@ -8,8 +8,8 @@ from .autograd import execute_mxfp8_experts
 from .backend import (_device_runtime, _MXFP8Plan, Resources as RoutedResources, prepare_shared_tilings,
                       prepare_shared_weights, prepare_weights)
 from .recompute import build_input_recompute_runtime
-from .replica_execution import IndexedReplicaExecution, MXFP8Execution
-from .replica_graph import _mx_gradient_ready_events, build_mxfp8_runtime
+from .replica_execution import MXFP8Execution
+from .replica_graph import build_mxfp8_runtime
 from .replica_input_pipeline import fuse_replica_input_replay
 
 
@@ -19,21 +19,9 @@ __all__ = ["Resources", "forward", "prepare_weights", "prepare_shared_weights", 
 class Resources(RoutedResources):
     """Cache the FIFO plans for the physical home and guest slots."""
 
-    def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay, *,
-                             retain_backward=True):
-        runtime = super()._build_phase_runtime(
-            spec, device, shared_tilings, is_forward, fuse_expert_replay, retain_backward=retain_backward)
-        if is_forward:
-            return runtime
-        events = _mx_gradient_ready_events(runtime.host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
-        return replace(runtime, host=replace(runtime.host, gradient_ready_events=events))
-
     def plan_for_capacity(self, capacity, device, *, tokens=None, shared_tilings=None, retain_backward=True,
                           route_experts=None, row_only_input=False, packed_input=False, guest_bands=False):
         """Select capacity and format without caching placement contents."""
-        if self.spec.fuse_token_permute:
-            return super().plan_for_capacity(capacity, device, tokens=tokens, shared_tilings=shared_tilings,
-                                             retain_backward=retain_backward)
         tokens = self.spec.local_num_tokens if tokens is None else tokens
         if tokens > self._token_capacity:
             raise ValueError("MX plan exceeds committed source capacity")
@@ -73,8 +61,7 @@ def forward(module, hidden_states, hidden_flat, topk_ids, topk_weights, weights,
             weight_grad_buffers: Callable | None = None, routed_up_offload: Callable | None = None):
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
-    executor = IndexedReplicaExecution if getattr(route, "indexed_dispatch", False) else MXFP8Execution
-    execution = executor(resources, route.weight_binding, module.nograd_no_clone, shared_tilings)
+    execution = MXFP8Execution(resources, route.weight_binding, module.nograd_no_clone, shared_tilings)
     return execute_mxfp8_experts(
         hidden_states, route, topk_weights, weights, execution, shared_weights=shared_weights,
         weight_grad_buffers=weight_grad_buffers, direct_weight_grad=True, routed_up_offload=routed_up_offload,

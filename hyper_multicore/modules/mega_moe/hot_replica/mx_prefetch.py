@@ -1,15 +1,30 @@
 # Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Lease phase-current MX guest weight buffers during projection prefetch."""
+from __future__ import annotations
+
 from contextlib import contextmanager
 import struct
+from typing import TYPE_CHECKING, Iterator
 
 import torch
 from hyper_multicore import shmem
-from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
+from hyper_multicore.torch import ops as multicore_ops
+
+if TYPE_CHECKING:
+    from ..backends.mxfp8.weights import MXFP8PhysicalWeight
+    from .placement import _LoweredPlacement
 
 
 MX_WEIGHT_HELPERS = 4
+
+
+def upload_mx_command(packet: bytes, device: torch.device) -> torch.Tensor:
+    """Fill a pinned allocation directly and let the copy stream own its lifetime."""
+    pinned = torch.device(device).type == "npu"
+    host = torch.empty(len(packet), device="cpu", dtype=torch.uint8, pin_memory=pinned)
+    memoryview(host.numpy())[:] = packet
+    return host.to(device, non_blocking=pinned)
 
 
 def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copies, *, backward):
@@ -27,6 +42,9 @@ class MXDeviceWeightPrefetch:
         self.generation = -1
         self.consumed = torch.npu.Event()
         self.used = False
+        self._last_stream = None
+        self._views = {}
+        self._packet = None
         self.leased = False
 
     @property
@@ -41,8 +59,69 @@ class MXDeviceWeightPrefetch:
         if self.used:
             self.consumed.synchronize()
 
+    def reset_views(self) -> None:
+        """Retire view references when the symmetric bank is replaced or freed."""
+        self._views.clear()
+        self._packet = None
+        self._last_stream = None
+
+    def _weight_views(self, originals, slots, backward):
+        """Cache only the current bank's physical axes for each phase."""
+        pool = self.pool
+        signature = slots, tuple((x.shape, x.dtype) for x in originals)
+        cached = self._views.get(backward)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        with torch.inference_mode(False), torch.no_grad():
+            storage = pool.weights[-1].view(torch.uint8)
+            guests = []
+            offset = self.flags_bytes
+            for original in originals:
+                size = original.numel() * original.element_size() // pool.local_experts * slots
+                view = storage.narrow(0, offset, size).view(original.dtype)
+                guests.append(view.view(slots, *original.shape[1:]))
+                offset += (size + 63) // 64 * 64
+        # Retain only bank aliases. Never retain FSDP parameter storage.
+        self._views[backward] = signature, tuple(guests)
+        return self._views[backward][1]
+
+    def _command(self, copies, slots, stream, *, backward, indexed):
+        """Retain forward storage only for indexed launches that patch both varying fields."""
+        pool = self.pool
+        if indexed and not backward and self._packet is not None and self._packet[0] == slots:
+            return self._stage_forward(self._packet[1], stream, copies)
+        if indexed and backward:
+            # The return bank requests the template only when the packet changes.
+            return None
+        descriptor = self.weight_template(copies, slots, backward=backward)
+        # Backward packs weight and gradient commands in one allocation.
+        if backward:
+            return descriptor
+        if not indexed:
+            return upload_mx_command(descriptor, pool.device)
+        with torch.inference_mode(False):
+            self._packet = slots, upload_mx_command(descriptor, pool.device)
+        return self._stage_forward(self._packet[1], stream, copies)
+
+    def weight_template(self, copies: torch.Tensor, slots: int, *, backward: bool) -> bytes:
+        """Build both projection addresses for the current bank generation."""
+        pool = self.pool
+        ready = pool.weights[-1].data_ptr()
+        projection_bytes = pool.guest_slots * MX_WEIGHT_HELPERS * 64
+        return _device_weight_descriptor(self.epoch, ready, projection_bytes, pool.local_experts,
+                                         slots, copies.data_ptr(), backward=backward)
+
+    def _stage_forward(self, metadata, stream, copies):
+        if self._last_stream != stream:
+            metadata.record_stream(stream)
+        multicore_ops.stage_mx_replica(metadata, copies, self.epoch, self.pool.rank)
+        return metadata
+
     @contextmanager
-    def lease(self, weights, placement, *, backward):
+    def lease(
+        self, weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight], placement: _LoweredPlacement, *,
+        backward: bool, indexed: bool = False,
+    ) -> Iterator[tuple[tuple[torch.Tensor, ...], torch.Tensor | bytes | None]]:
         """Reserve guest buffers for the weight axes used by this launch."""
         pool = self.pool
         if self.leased:
@@ -60,31 +139,23 @@ class MXDeviceWeightPrefetch:
         if self.epoch == (1 << 31) - 1:
             raise RuntimeError("MX device projection readiness exhausted its epoch range")
         stream = torch.npu.current_stream(pool.device)
-        if self.used:
+        if self.used and self._last_stream != stream:
             stream.wait_event(self.consumed)
-        storage = pool.weights[-1].view(torch.uint8)
         if self.generation != pool.generation:
+            self.reset_views()
+            storage = pool.weights[-1].view(torch.uint8)
             storage[:self.flags_bytes].zero_()
             shmem.host_barrier()
             self.generation = pool.generation
 
-        guests = []
-        offset = self.flags_bytes
-        for original in originals:
-            size = original.numel() * original.element_size() // pool.local_experts * slots
-            view = storage.narrow(0, offset, size).view(original.dtype)
-            guests.append(view.view(slots, *original.shape[1:]))
-            offset += (size + 63) // 64 * 64
+        guests = self._weight_views(originals, slots, backward)
         self.epoch += 1
-        ready = storage.data_ptr()
-        projection_bytes = pool.guest_slots * MX_WEIGHT_HELPERS * 64
-        descriptor = _device_weight_descriptor(self.epoch, ready, projection_bytes, pool.local_experts,
-                                               slots, copies.data_ptr(), backward=backward)
-        metadata = _upload_route_tensor(torch.frombuffer(bytearray(descriptor), dtype=torch.uint8), pool.device)
+        metadata = self._command(copies, slots, stream, backward=backward, indexed=indexed)
         copies.record_stream(stream)
         self.leased = True
         try:
             yield guests, metadata
         finally:
             self.consumed.record(stream)
+            self._last_stream = stream
             self.used, self.leased = True, False

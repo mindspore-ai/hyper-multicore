@@ -2,23 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Describe ordered FP32 replica return from complete MX TN producers."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import math
 from contextlib import contextmanager
 import struct
+from typing import TYPE_CHECKING, Iterator
 
 import torch
 
 from hyper_multicore import shmem
-from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.torch import ops as multicore_ops
 
 from .bf16.bank import SharedExpertPool
-from .mx_prefetch import MXDeviceWeightPrefetch, MX_WEIGHT_HELPERS
+from .mx_prefetch import MXDeviceWeightPrefetch, MX_WEIGHT_HELPERS, upload_mx_command
+
+if TYPE_CHECKING:
+    from ..backends.mxfp8.backend import _DeviceRuntime
+    from .placement import _LoweredPlacement
 
 
 GRADIENT_HELPERS = MX_WEIGHT_HELPERS
-_GRADIENT_TEAMS = 4
+GRADIENT_TEAMS = 4
 _GROUPED_RETURN = 17
 
 
@@ -37,7 +43,7 @@ class MXGradientStorage:
     def addresses_for(self, elements):
         """Validate the FP32 transfer geometry before packing its addresses."""
         if (elements <= 0 or elements % 8 or not 0 < self.chunk_elements <= (1 << 19)
-                or self.chunk_elements % (8 * _GRADIENT_TEAMS)):
+                or self.chunk_elements % (8 * GRADIENT_TEAMS)):
             raise ValueError("MX gradient return requires aligned FP32 chunks")
         addresses = (self.owner, self.guest, self.ready, self.ack, self.done, self.staging)
         if any(address <= 0 or address % 32 for address in addresses):
@@ -64,7 +70,7 @@ def pack_mx_gradient_return(placement, rank, home, events, elements, storage, ep
     if copies.dtype != torch.int32 or copies.shape != (ranks, slots) or not copies.is_contiguous():
         raise ValueError("MX device gradient return requires the dense INT32 copy table")
     values = [_GROUPED_RETURN, rank, slots, epoch, elements,
-              *addresses[:5], copies.data_ptr(), _GRADIENT_TEAMS,
+              *addresses[:5], copies.data_ptr(), GRADIENT_TEAMS,
               storage.staging, storage.chunk_elements, GRADIENT_HELPERS, 16 + len(events), *events, *qps]
     return struct.pack(f"<{len(values)}Q", *values)
 
@@ -79,7 +85,7 @@ class MXGradientPool(SharedExpertPool):
 
     pool_kind = "hot_replica_mx_gradients"
     chunk_elements = 1 << 19
-    _completion_words = GRADIENT_HELPERS * _GRADIENT_TEAMS * 16  # One cache line per reader.
+    _completion_words = GRADIENT_HELPERS * GRADIENT_TEAMS * 16  # One cache line per reader.
     cache_generation = None
 
     def __init__(self, hidden, group, local_experts, intermediate_size, blocks, layout, *, root, access, guest_slots):
@@ -87,6 +93,8 @@ class MXGradientPool(SharedExpertPool):
         self.guest_slots = guest_slots
         self.prefetch = None
         self.statistics['gradient_returns'] = 0
+        self._guests = None
+        self._packet = None
 
     def _allocate(self):
         super()._allocate()
@@ -97,7 +105,14 @@ class MXGradientPool(SharedExpertPool):
         if self.prefetch is not None:
             self.prefetch.wait_for_release()
 
+    def _reset_views(self):
+        self._guests = None
+        self._packet = None
+        if self.prefetch is not None:
+            self.prefetch.reset_views()
+
     def _free(self):
+        self._reset_views()
         super()._free()
         self.prefetch = None
 
@@ -109,6 +124,7 @@ class MXGradientPool(SharedExpertPool):
 
     def bind_restarted_allocations(self, spec, dtype, device, receive_capacity, tensors):
         """A restored heap must initialize its completion flags before use."""
+        self._reset_views()
         super().bind_restarted_allocations(spec, dtype, device, receive_capacity, tensors)
         self.cache_generation = None
 
@@ -128,8 +144,21 @@ class MXGradientPool(SharedExpertPool):
                                 for size in (rows * cols, scales))
         return *guests, (flags + scratch,), (weight_bytes // self.dtype.itemsize,)
 
+    def _gradient_views(self, owners, slots):
+        signature = slots, tuple(x.shape for x in owners)
+        if self._guests is None or self._guests[0] != signature:
+            with torch.inference_mode(False), torch.no_grad():
+                views = tuple(bank.view(torch.float32).view(self.guest_slots, *owner.shape[1:])[:slots]
+                              for bank, owner in zip(self.leased_banks, owners))
+            self._guests = signature, views
+            self._packet = None
+        return self._guests[1]
+
     @contextmanager
-    def native_return(self, placement, runtime, owners, *, device_groups):
+    def native_return(
+        self, placement: _LoweredPlacement, runtime: _DeviceRuntime, owners: tuple[torch.Tensor, torch.Tensor],
+        weight_command: bytes | None, *, device_groups: torch.Tensor,
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Lease FP32 destinations through the final per-projection peer ACKs."""
         host = runtime.host
         slots = placement.borrowed_capacity
@@ -138,7 +167,7 @@ class MXGradientPool(SharedExpertPool):
             raise ValueError("MX gradient graph does not fit the reserved symmetric inbox")
         self.claim(self.expert_weight_layout)
         try:
-            first, second, auxiliary = self.leased_banks[:3]
+            auxiliary = self.leased_banks[2]
             if self.cache_generation is None:
                 state = shmem.debug_state()['config']
                 if state['data_engine'] != 'mte_udma' or state['udma_qp_count'] not in (5, 8, 16, 32):
@@ -152,26 +181,47 @@ class MXGradientPool(SharedExpertPool):
             if epoch + 1 >= 1 << 31:
                 raise RuntimeError("MX gradient return epochs exhausted")
             self.cache_generation = epoch + 1
-            guests = tuple(bank.view(torch.float32).view(self.guest_slots, *owner.shape[1:])[:slots]
-                           for bank, owner in zip((first, second), owners))
-            multicore_ops.zero_empty_replica_gradients(
-                *guests, device_groups[home - 1:], placement.copies[self.rank])
-            auxiliary = auxiliary.view(torch.int32)
-            ready = auxiliary.data_ptr()
-            flag_bytes = self.flag_words * auxiliary.element_size()
-            ack = ready + 2 * flag_bytes
-            done = ack + flag_bytes
-            scratch = done + self._completion_words * auxiliary.element_size()
-            records = []
-            for index, projection in enumerate((1, 0)):
-                owner, guest = owners[projection], guests[projection]
-                storage = MXGradientStorage(owner.data_ptr(), guest.data_ptr(), ready + index * flag_bytes, ack, done,
-                                            scratch, self.chunk_elements)
-                records.append(pack_mx_gradient_return(
-                    placement, self.rank, home, host.gradient_ready_events[index], owner[0].numel(), storage,
-                    epoch + index, self._qp_count, indexed=bool(runtime.spec.indexed_home_experts)))
-            table = torch.frombuffer(bytearray(pack_mx_backward_returns(records[0], records[1])), dtype=torch.uint8)
-            yield guests[1], guests[0], _upload_route_tensor(table, self.device)
+            guests = self._gradient_views(owners, slots)
+            if runtime.spec.indexed_home_experts:
+                events = host.gradient_ready_events
+                if self._packet is None or self._packet[0] != events:
+                    self._packet = events, self._new_packet(placement, runtime, owners, guests, epoch, weight_command)
+                target, weights, returns = self._packet[1]
+                target.record_stream(torch.npu.current_stream(self.device))
+                multicore_ops.stage_mx_replica(target, placement.copies, self.prefetch.epoch, self.rank,
+                                               epoch, (*owners, *guests), device_groups)
+            else:
+                multicore_ops.zero_empty_replica_gradients(
+                    *guests, device_groups[home - 1:], placement.copies[self.rank])
+                _, weights, returns = self._new_packet(placement, runtime, owners, guests, epoch, weight_command)
+            yield weights, guests[1], guests[0], returns
             self.statistics['gradient_returns'] += 1
         finally:
             self.release()
+
+    def _new_packet(self, placement, runtime, owners, guests, epoch, weight_command):
+        """A bank generation fixes the guest buffers and signal locations."""
+        home = self.local_experts
+        host = runtime.host
+        auxiliary = self.leased_banks[2]
+        auxiliary = auxiliary.view(torch.int32)
+        ready = auxiliary.data_ptr()
+        flag_bytes = self.flag_words * auxiliary.element_size()
+        ack = ready + 2 * flag_bytes
+        done = ack + flag_bytes
+        scratch = done + self._completion_words * auxiliary.element_size()
+        records = []
+        for index, projection in enumerate((1, 0)):
+            owner, guest = owners[projection], guests[projection]
+            storage = MXGradientStorage(owner.data_ptr(), guest.data_ptr(), ready + index * flag_bytes, ack, done,
+                                        scratch, self.chunk_elements)
+            records.append(pack_mx_gradient_return(
+                placement, self.rank, home, host.gradient_ready_events[index], owner.numel() // home, storage,
+                epoch + index, self._qp_count, indexed=bool(runtime.spec.indexed_home_experts)))
+        if weight_command is None:
+            weight_command = self.prefetch.weight_template(placement.copies, placement.borrowed_capacity, backward=True)
+        packet = weight_command + pack_mx_backward_returns(records[0], records[1])
+        with torch.inference_mode(False):
+            target = upload_mx_command(packet, self.device)
+            split = len(weight_command)
+            return target, target[:split], target[split:]

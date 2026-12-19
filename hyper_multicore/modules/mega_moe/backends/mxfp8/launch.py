@@ -68,6 +68,8 @@ def _require_mxfp8_capability(name: str) -> None:
     capability = getattr(torch.ops.hyper_multicore, f"mega_moe_mxfp8_{name}", None)
     if capability is None or not capability():
         raise RuntimeError(f"The loaded MXFP8 provider lacks {_MX_CAPABILITIES[name]}")
+    if name == "indexed_replica" and not hasattr(torch.ops.hyper_multicore, "stage_mx_replica_"):
+        raise RuntimeError("Indexed HotReplica requires the MX command staging operator")
 
 
 def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,

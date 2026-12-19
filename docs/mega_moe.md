@@ -146,6 +146,8 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
   完成回调在反向提交流上调用。跨流消费梯度时，调用方须通过事件建立依赖。
 - **路由专家 FC1 激活换出（Swap）。** `routed_up_offload` 接收本次前向保存的 FC1 输出，由训练框架管理换出和恢复。
   返回 `None` 时保留张量，返回无参回调时由该回调在反向核启动前恢复同内容、同形状、同设备的连续 BF16 张量。
+  整专家调度下，精确路由的 MXFP8 索引 Push 按本卡实际接收行数分配私有计算张量，空卡保留一行。
+  对称通信区与缓存计划仍按全组上界分配。有界设备路由传入完整容量，回调须按收到的形状恢复。
   搬运流须等待前向消费完成。无须保存反向状态时，MegaMoE 不调用此回调。
 - 对每个回调，同一 EP 组的成员须在本次调用中一致选择启用或省略。回调异常在发生错误的进程抛出，由训练框架负责终止或恢复分布式作业。
 
@@ -370,6 +372,9 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 | `shared` | `"none"` | `"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
 
 使用 `shared="full"` 时，框架需在反向提供共享 FC1 重放所需的前向权重。
+融合共享专家时，普通 MXFP8 索引 Push 和 HotReplica 索引 Push 均可显式设置
+`MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")`，同时重放路由输入、路由激活和共享 FC1。
+启用 HotReplica 不会自动更改重算选项。
 整模块 checkpoint 由外部框架控制。依据训练显存和耗时选择覆盖范围。
 
 ### 动态 token 与通信容量

@@ -168,73 +168,70 @@ __aicore__ inline int MetadataGroup(int ep, int experts, int stride, int pitch) 
   return group;
 }
 
-// Beyond the smallest UB group, one thread owns a source row and the
-// corresponding destination. Preserve the exact source and expert order.
+// All lanes cooperatively scan one source row and the transposed destination
+// columns. Keep the two prefixes in row units until the final indexed stores.
 using Offsets = __gm__ int64_t *;
-__simt_callee__ inline bool SourceOffsets(Global table, Offsets offsets, Global sizes, int peer, int rank,
-    int experts, int local, int pitch, int stride, int hidden, int bound, int topk, int tokens,
-    Global starts, Global ranges) {
-  const auto row = table + static_cast<int64_t>(peer) * pitch;
-  const int count = row[1];
-  const int unit = 4 * stride + local;
-  bool valid = !row[0] && row[2] == table[2] && !(row[2] & ~metadata::BoundedRouteValidation::kRouteMask) &&
-               (bound ? count >= 0 && count <= bound : count == tokens);
-  int64_t prefix = 0, first = 0;
-  for (int e = 0; e < experts; ++e) {
-    const int n = row[kHeader + e];
-    valid &= n >= 0 && n <= count;
-    // Indexed records stay in logical expert order, even after a K64 split.
-    const int64_t start = starts ? starts[static_cast<int64_t>(peer) * ((experts + 15) / 16 * 16) + e] : prefix;
-    valid &= start >= 0 && start + n <= static_cast<int64_t>(count) * topk;
-    if (peer == rank) {
-      offsets[e] = start;
-      offsets[unit + e] = start * hidden;
-      sizes[e] = n;
-      sizes[2 * stride + e] = static_cast<int64_t>(n) * hidden;
-    }
-    const int j = e - rank * local;
-    if (j >= 0 && j < local) {
-      if (j == 0) first = prefix;
-      if (ranges != nullptr && j == local - 1) {
-        ranges[2 * peer] = peer == rank ? 0 : first;
-        ranges[2 * peer + 1] = peer == rank ? 0 : prefix + n - first;
-      }
-      const int index = 3 * stride + peer * local + j;
-      offsets[index] = start;
-      offsets[unit + index] = start * hidden;
-    }
-    prefix += n;
-  }
-  return valid && prefix == static_cast<int64_t>(count) * topk;
+using OffsetScan = __ubuf__ int64_t *;
+constexpr int kPrefixWords = 4 * (kScanWords + 1);
+static_assert(kPrefixWords <= kScratchWords);
+
+__simt_callee__ inline int64_t TileOffset(OffsetScan partial, int n, int tile) {
+  const int t = threadIdx.x;
+  const int64_t carry = tile ? partial[kScanWords] : 0;
+  partial[t] = n;
+  Simt::ThreadBarrier();
+  int64_t before = 0;
+  for (int i = 0; i < (t & 15); ++i) before += partial[(t & ~15) + i];
+  if ((t & 15) == 15) partial[kThreads + (t >> 4)] = before + n;
+  Simt::ThreadBarrier();
+  for (int i = 0; i < (t >> 4); ++i) before += partial[kThreads + i];
+  if (t == kThreads - 1) partial[kScanWords] = carry + before + n;
+  return carry + before;
 }
 
-__simt_callee__ inline int64_t DestinationOffsets(Global table, Offsets offsets, Global sizes, int peer,
-    int rank, int ep, int local, int pitch, int stride, int hidden) {
+__simt_callee__ inline void StoreTransfer(Offsets offsets, int index, int unit, int64_t start, int scale) {
+  offsets[index] = start;
+  offsets[unit + index] = start * scale;
+}
+
+__simt_callee__ inline void StoreReceive(Global sizes, int index, int stride, int n, int hidden) {
+  sizes[index] = n;
+  sizes[2 * stride + index] = static_cast<int64_t>(n) * hidden;
+}
+
+__simt_callee__ inline bool SourceSpan(Offsets offsets, Global sizes, Global starts, int e, int n,
+    int peer, int rank, int experts, int local, int stride, int hidden, int64_t prefix, int64_t total) {
+  // An interval may begin in the middle of a logical expert after a K64 cut.
+  const int64_t start = starts ? starts[static_cast<int64_t>(peer) * ((experts + 15) / 16 * 16) + e] : prefix;
   const int unit = 4 * stride + local;
-  int64_t prefix = 0;
-  for (int j = 0; j < local; ++j) {
-    const int e = peer * local + j;
-    for (int source = 0; source < ep; ++source) {
-      const int n = table[static_cast<int64_t>(source) * pitch + kHeader + e];
-      if (source == rank) {
-        offsets[stride + e] = prefix;
-        offsets[unit + stride + e] = prefix * hidden;
-      }
-      if (peer == rank) {
-        const int index = source * local + j;
-        offsets[2 * stride + index] = prefix;
-        offsets[unit + 2 * stride + index] = prefix * hidden;
-        sizes[stride + index] = n;
-        sizes[3 * stride + index] = static_cast<int64_t>(n) * hidden;
-      }
-      prefix += n;
-    }
-    if (peer == rank) {
-      offsets[4 * stride + j] = prefix;
-      offsets[unit + 4 * stride + j] = prefix;
-    }
+  if (peer == rank) {
+    StoreTransfer(offsets, e, unit, start, hidden);
+    StoreReceive(sizes, e, stride, n, hidden);
   }
-  return prefix;
+  const int j = e - rank * local;
+  if (j >= 0 && j < local) StoreTransfer(offsets, 3 * stride + peer * local + j, unit, start, hidden);
+  return start >= 0 && start + n <= total;
+}
+
+__simt_callee__ inline void DestinationSpan(Offsets offsets, Global sizes, int j, int source, int n, int peer,
+    int rank, int ep, int local, int stride, int hidden, int64_t prefix) {
+  const int unit = 4 * stride + local;
+  if (source == rank) StoreTransfer(offsets, stride + peer * local + j, unit, prefix, hidden);
+  if (peer == rank) {
+    const int index = source * local + j;
+    StoreTransfer(offsets, 2 * stride + index, unit, prefix, hidden);
+    StoreReceive(sizes, stride + index, stride, n, hidden);
+    if (source == ep - 1) StoreTransfer(offsets, 4 * stride + j, unit, prefix + n, 1);
+  }
+}
+
+__simt_callee__ inline void PullSpan(Global ranges, Global row, int peer, int rank, int local) {
+  const int at = rank * local;
+  int64_t before = 0, size = 0;
+  for (int j = 0; j < at; ++j) before += row[kHeader + j];
+  for (int j = 0; j < local; ++j) size += row[kHeader + at + j];
+  ranges[2 * peer] = peer == rank ? 0 : before;
+  ranges[2 * peer + 1] = peer == rank ? 0 : size;
 }
 
 __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
@@ -242,13 +239,36 @@ __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
     int stride, int lane, int lanes, int bound, int topk, int tokens, int capacity,
     Local errors, Global starts, Global ranges) {
   const int local = experts / ep;
+  const int t = threadIdx.x;
+  const auto src = reinterpret_cast<OffsetScan>(errors);
+  const auto dst = src + kScanWords + 1;
   bool valid = true;
-  for (int peer = lane + threadIdx.x * lanes; peer < ep; peer += kThreads * lanes) {
-    valid &= SourceOffsets(table, offsets, sizes, peer, rank, experts, local, pitch, stride, hidden, bound,
-                           topk, tokens, starts, ranges);
-    valid &= DestinationOffsets(table, offsets, sizes, peer, rank, ep, local, pitch, stride, hidden) <= capacity;
+  for (int peer = lane; peer < ep; peer += lanes) {
+    const auto row = table + static_cast<int64_t>(peer) * pitch;
+    const int count = row[1];
+    const int64_t total = static_cast<int64_t>(count) * topk;
+    valid &= !row[0] && row[2] == table[2] && !(row[2] & ~metadata::BoundedRouteValidation::kRouteMask);
+    valid &= bound ? count >= 0 && count <= bound : count == tokens;
+    for (int tile = 0; tile < experts; tile += kThreads) {
+      const int e = tile + t;
+      const int j = e / ep;
+      const int source = e % ep;
+      const int n = e < experts ? row[kHeader + e] : 0;
+      const int m = e < experts ? table[static_cast<int64_t>(source) * pitch + kHeader + peer * local + j] : 0;
+      const int64_t send = TileOffset(src, n, tile);
+      const int64_t receive = TileOffset(dst, m, tile);
+      if (e < experts) {
+        valid &= n >= 0 && n <= count;
+        valid &= SourceSpan(offsets, sizes, starts, e, n, peer, rank, experts, local, stride, hidden, send, total);
+        DestinationSpan(offsets, sizes, j, source, m, peer, rank, ep, local, stride, hidden, receive);
+        if (e == experts - 1) valid &= send + n == total && receive + m <= capacity;
+      }
+      // Publish both carries before the next tile reuses the scratch.
+      Simt::ThreadBarrier();
+    }
+    if (ranges && t == 0) PullSpan(ranges, row, peer, rank, local);
   }
-  errors[threadIdx.x] = !valid;
+  errors[t] = !valid;
 }
 
 // The forward event allocation ends in one signal line and one padded row per
@@ -324,7 +344,7 @@ struct CountExchange {
     const int bound = launch->route_bound;
     const int capacity = launch->route_receive_bound;
     if (!group) {
-      AscendC::LocalTensor<int32_t> errors(AscendC::TPosition::VECCALC, 0, kThreads);
+      AscendC::LocalTensor<int32_t> errors(AscendC::TPosition::VECCALC, 0, kPrefixWords);
       asc_vf_call<ParallelMetadata>(dim3(kThreads), table, reinterpret_cast<Offsets>(offsets),
           reinterpret_cast<Global>(sizes), ep, experts, rank, static_cast<int>(launch->hidden), pitch, stride,
           lane, lanes, bound, topk, tokens, capacity, reinterpret_cast<Local>(errors.GetPhyAddr()), nullptr,

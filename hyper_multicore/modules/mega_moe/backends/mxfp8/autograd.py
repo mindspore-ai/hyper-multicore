@@ -33,6 +33,7 @@ class MXFP8ForwardState:
     metadata: Any
     workspace: Any = None
     routed_up: torch.Tensor | None = None
+    routed_up_rows: int | None = None
 
 
 def _weight_gradient_destinations(provider, bindings, physical_weights, direct_weight_grad):
@@ -90,14 +91,32 @@ def _offload_activations(ctx, state, callback):
     tensor = state.routed_up
     if tensor is None:
         return saved
-    restore = callback(tensor)
+    rows = state.routed_up_rows
+    if rows is not None and not 0 < rows <= tensor.shape[0]:
+        raise ValueError("MXFP8 GMM1 local rows exceed the physical buffer")
+    # Offload engines can release the entire allocation. Never pass them a view.
+    value = tensor if rows is None or rows == tensor.shape[0] else tensor[:rows].clone()
+    restore = callback(value)
     if restore is None:
         return saved
     if not callable(restore):
         raise TypeError("MXFP8 GMM1 offload must return a callable restore or None")
     slot = next(index for index, value in enumerate(saved) if value is tensor)
-    ctx.routed_up_restore = (slot, restore, tensor.shape, tensor.dtype, tensor.device)
+    ctx.routed_up_restore = (slot, restore, value.shape, tensor.dtype, tensor.device, tensor.shape[0])
     return (*saved[:slot], None, *saved[slot + 1:])
+
+
+def _restore_up(value, shape, dtype, device, capacity):
+    """Restore the original execution stride after checking the callback's logical result."""
+    if (not isinstance(value, torch.Tensor) or value.shape != shape or value.dtype != dtype
+            or value.device != device or not value.is_contiguous()):
+        raise ValueError("MXFP8 GMM1 restore must return a contiguous tensor matching the saved activation")
+    if shape[0] == capacity:
+        return value
+    physical = value.new_empty((capacity, *shape[1:]))
+    physical[:shape[0]].copy_(value)
+    physical[shape[0]:].zero_()
+    return physical
 
 
 def _resolve_backward_weights(ctx):
@@ -128,16 +147,15 @@ def _prepare_backward(ctx):
             destinations, accumulate_mask, _ = external
             replay.update(weight_grad_destinations=destinations, accumulate_mask=accumulate_mask)
     if ctx.routed_up_restore is not None:
-        slot, restore, shape, dtype, device = ctx.routed_up_restore
-        routed_up = restore()
-        if (not isinstance(routed_up, torch.Tensor) or routed_up.shape != shape
-                or routed_up.dtype != dtype or routed_up.device != device or not routed_up.is_contiguous()):
-            raise ValueError("MXFP8 GMM1 restore must return a contiguous tensor matching the saved activation")
+        slot, restore, shape, dtype, device, capacity = ctx.routed_up_restore
+        routed_up = _restore_up(restore(), shape, dtype, device, capacity)
         saved = (*saved[:slot], routed_up, *saved[slot + 1:])
         # The original restore handle may be consumed by this call.
         # pylint: disable-next=protected-access,c-extension-no-member
         retain = torch._C._autograd._get_current_graph_task_keep_graph()
-        ctx.routed_up_restore = (slot, lambda: routed_up, shape, dtype, device) if retain else None
+        ctx.routed_up_restore = (
+            (slot, lambda: routed_up, routed_up.shape, dtype, device, capacity) if retain else None
+        )
     return weight1, weight2, shared_weights, replay, external, saved
 
 

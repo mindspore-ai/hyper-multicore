@@ -384,13 +384,62 @@ def test_indexed_replica_restore_span(cores, span):
     binding = MagicMock()
     binding.prefetch.lease.return_value.__enter__.return_value = ((), object())
     binding.gradients.native_return.return_value.__enter__.return_value = ()
-    runner = replica_execution.IndexedReplicaExecution(None, binding, True, None)
+    runner = execution.MXFP8Execution(None)
+    runner.binding = binding
     mapping = torch.empty(130, dtype=torch.int32)
     route = SimpleNamespace(unpermute_mapping=mapping, route_operands=(), route_mask=0, launch_scratch=None)
-    with patch.object(runner, "_launch") as submit, patch('hyper_multicore.torch.ops.zero_empty_expert_gradients'):
+    with patch.object(runner, "_launch") as submit:
         # pylint: disable=protected-access
         runner._launch_replica([None] * 29, runtime, None, (), route, 1)
         buffers = [None] * 35
         buffers[19] = torch.tensor([1, 2, 2])
         runner._launch_replica(buffers, runtime, None, (), None, 0, mapping)
     assert [call.kwargs['reduction_span'] for call in submit.call_args_list] == [span, span]
+
+
+def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch):
+    """An older provider can implement indexed dispatch without the staging command."""
+    require = _require_mxfp8_capability
+    require.cache_clear()
+    provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
+    monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    try:
+        with pytest.raises(RuntimeError, match="command staging"):
+            require("indexed_replica")
+        provider.stage_mx_replica_ = Mock()
+        require("indexed_replica")
+        provider.stage_mx_replica_.assert_not_called()
+    finally:
+        require.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("mode", "dispatch", "indexed", "split", "local_rows", "expected"),
+    [
+        ("exact", "push", True, None, 1, 1),
+        ("exact", "push", True, None, 511, 511),
+        ("exact", "push", True, None, 8192, 8192),
+        ("exact", "push", False, None, 511, 8192),
+        ("exact", "push", True, 256, 511, 8192),
+        ("bounded_device", "push", True, None, 511, 8192),
+        ("exact", "pull", True, None, 511, 8192),
+    ],
+)
+def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, indexed, split, local_rows, expected):
+    """Keep cached transport bounds even on a rank with a single local placeholder row."""
+    route = SimpleNamespace(forward_preparation=None, indexed_dispatch=indexed,
+                            metadata=SimpleNamespace(expert_capacity=local_rows, plan_tokens=256))
+    spec = SimpleNamespace(route_mode=mode, dispatch_mode=dispatch, compute_split=split, fuse_token_unpermute=False)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
+    resources = SimpleNamespace(plan_for_capacity=Mock(return_value=plan), workspace=object())
+    executor = execution.MXFP8Execution(resources)
+    rows = torch.empty((256, 64))
+    with patch.object(execution, "_prepare_forward_buffers") as prepare:
+        # Test the boundary between symmetric transport and private buffers before launch.
+        # pylint: disable-next=protected-access
+        result = executor._prepare_forward_plan(route, resources, spec, 8192, rows, True)
+    resources.plan_for_capacity.assert_called_once_with(8192, rows.device, tokens=256, shared_tilings=None,
+                                                       retain_backward=True)
+    prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
+    assert result == (plan, prepare.return_value, None, 0)

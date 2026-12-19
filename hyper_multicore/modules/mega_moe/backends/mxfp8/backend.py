@@ -32,13 +32,14 @@ from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
 from .autograd import execute_mxfp8_experts
-from .graph import MXFP8Runtime, build_mxfp8_runtime
+from .graph import MXFP8Runtime, _mx_gradient_ready_events, build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
 from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_bytes, uses_wave_input_replay,
                          validate_token_wave_device)
 from .input_pipeline import fuse_input_replay
 from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
+from .indexed_queues import with_home_queues
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
@@ -174,13 +175,13 @@ class _MXResources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
-        if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
-            raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
         if self.spec.device_replica_planner:
             self._check_replica_backend()
             return
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
+        if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
+            raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
@@ -230,8 +231,8 @@ class Resources(_MXResources):
                              retain_backward=True):
         """Create a phase runtime or bind its shared tilings to a cached template."""
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
-            matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
-            topology = tuple(tiling.native_cubes for tiling in matmuls.values())
+            matmuls = shared_tilings.matmuls_for(spec, is_forward)
+            topology = tuple((stage, tiling.native_cubes) for stage, tiling in matmuls.items())
             retain_columns = ((spec.shared_single_axis or spec.forward_dispatch_dtype == "mxfp8")
                               and shared_tilings.backward is not None)
             template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
@@ -247,6 +248,9 @@ class Resources(_MXResources):
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             host = finalize_backward_vector_schedule(host, spec)
+            if spec.indexed_home_experts:
+                events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
+                host = replace(with_home_queues(host, spec), gradient_ready_events=events)
         runtime = _device_runtime(host, device, spec)
         if template_key is not None:
             self._shared_templates[template_key] = runtime

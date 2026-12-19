@@ -26,7 +26,7 @@ from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, 
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType, ShmemTransferEngine, ShmemTransferOptions
-from hyper_multicore.tasks.gmm_mxfp8 import Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
+from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
@@ -53,6 +53,29 @@ class _MXTaskValues(TaskSplitValue):
     def all_event_num(self) -> int:
         """Count the dispatch and per-expert compute events."""
         return 1 + self.all_expert_num + self.compute_stages * self.single_rank_expert_num + self.replay_events
+
+
+def _has_tn_fence(cfg, group, cubes):
+    """Each TN completion comes only from this expert and projection."""
+    if len(group) != cubes or len(set(group)) != 1 or not 0 < group[0] < len(cfg.all_event_num_triggers):
+        return False
+    return cfg.all_event_num_triggers[group[0]] == cubes
+
+
+def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int, *, indexed=False) -> tuple:
+    """Read the full-K producer fences from the actual FP32 TN tasks."""
+    guest = 40 if indexed else 38
+    projections = {6: 0, guest: 0, 18: 1, guest + 1: 1}
+    events = [[[] for _ in range(experts)] for _ in range(2)]
+    for task in cfg.all_tasks[:cfg.task_num]:
+        if task.task_type != MX_GMM_TASK_TYPE:
+            continue
+        position = task.outputs[0].input_position
+        if position in projections:
+            events[projections[position]][task.task_index // cubes].append(task.trigger_event)
+    if any(not _has_tn_fence(cfg, group, cubes) for projection in events for group in projection):
+        raise ValueError("FP32 return must wait for every TN Cube producer")
+    return tuple(tuple(group[0] for group in projection) for projection in events)
 
 
 @dataclass(frozen=True)

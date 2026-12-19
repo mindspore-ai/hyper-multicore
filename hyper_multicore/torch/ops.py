@@ -1070,6 +1070,13 @@ def zero_empty_expert_gradients(
     torch.ops.hyper_multicore.zero_empty_expert_grad_(first, second, cumulative_groups)
 
 
+def stage_mx_replica(packet: torch.Tensor, copies: torch.Tensor, weight: int, rank: int,
+                     epoch: int = 0, gradients: tuple = (), groups: torch.Tensor | None = None) -> None:
+    """Bind stream-current addresses and clear assigned cold expert rows on the device."""
+    _load_native()
+    torch.ops.hyper_multicore.stage_mx_replica_(packet, copies, weight, rank, epoch, gradients, groups)
+
+
 def zero_empty_replica_gradients(
     first: torch.Tensor, second: torch.Tensor, groups_with_prefix: torch.Tensor, guest_experts: torch.Tensor,
 ) -> None:

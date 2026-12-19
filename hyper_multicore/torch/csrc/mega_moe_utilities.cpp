@@ -825,3 +825,77 @@ TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
     return TopEightMeta(rows, mapping, false);
   });
 }
+#if HMC_UTILITY_ARCH3510
+extern "C" void HmcStageMxReplica_arch3510(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+namespace {
+void CheckMxCommand(const at::Tensor& packet, const at::Tensor& copies, int64_t weight, int64_t rank) {
+  TORCH_CHECK(packet.scalar_type() == at::kByte && packet.is_contiguous() && packet.dim() == 1 &&
+              packet.device().type() == c10::DeviceType::PrivateUse1 && packet.data_ptr() &&
+              reinterpret_cast<uintptr_t>(packet.data_ptr()) % 8 == 0, "expected contiguous MX command on NPU");
+  TORCH_CHECK(copies.device() == packet.device() && copies.dim() == 2 && copies.is_contiguous() &&
+              copies.scalar_type() == at::kInt && copies.size(1) > 0 && rank >= 0 && rank < copies.size(0),
+              "invalid copy table for MX command");
+  TORCH_CHECK(weight > 0 && weight <= INT32_MAX, "invalid projection weight epoch");
+  at::assert_no_overlap(packet, copies);
+}
+
+void CheckMxDestinations(at::TensorList values, const at::Tensor& groups, const at::Tensor& copies) {
+  TORCH_CHECK(groups.device() == copies.device() && groups.dim() == 1 && groups.is_contiguous() &&
+              groups.scalar_type() == at::kLong, "expected consecutive MX group offsets");
+  TORCH_CHECK(values.size() == 4 && values[0].dim() == 3 && values[0].size(0) > 0, "expected four MX gradients");
+  const auto home = values[0].size(0);
+  TORCH_CHECK(groups.numel() == home + copies.size(1), "inconsistent MX gradient groups");
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto& v = values[i];
+    TORCH_CHECK(v.dim() == 3 && v.scalar_type() == at::kFloat && v.device() == copies.device() &&
+                v.is_contiguous() && v.size(0) == (i < 2 ? home : copies.size(1)) && v.numel() > 0,
+                "invalid MX gradient destination");
+    TORCH_CHECK(v.sizes().slice(1) == values[i % 2].sizes().slice(1) &&
+                reinterpret_cast<uintptr_t>(v.data_ptr()) % 32 == 0, "MX guest and owner records must match");
+  }
+}
+
+void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight, int64_t rank, int64_t epoch,
+                    at::TensorList values, const std::optional<at::Tensor>& groups) {
+  CheckMxCommand(packet, copies, weight, rank);
+  TORCH_CHECK(epoch >= 0 && epoch < INT32_MAX && (epoch > 0) == groups.has_value(), "invalid return epoch");
+  if (groups) CheckMxDestinations(values, *groups, copies);
+  else TORCH_CHECK(values.empty(), "unexpected gradient storage in MX forward");
+  const int64_t home = groups ? values[0].size(0) : 0;
+  const int64_t slots = copies.size(1);
+  const int64_t words = 16 + home + slots + 4 * copies.size(0);
+  TORCH_CHECK(packet.numel() == 64 + (groups ? 24 + 16 * words : 0), "MX command size mismatch");
+  std::vector<at::Tensor> inputs{packet, copies};
+  inputs.insert(inputs.end(), values.begin(), values.end());
+  if (groups) inputs.push_back(*groups);
+  std::vector<uint8_t*> data(7, nullptr);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    data[i] = static_cast<uint8_t*>(inputs[i].data_ptr());
+    for (size_t j = 0; j < i; ++j) at::assert_no_overlap(inputs[i], inputs[j]);
+  }
+  const int64_t bytes1 = groups ? values[0].nbytes() / home : 0;
+  const int64_t bytes2 = groups ? values[1].nbytes() / home : 0;
+  const c10::DeviceGuard guard(packet.device());
+  const auto device = packet.get_device();
+  TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(device, "architecture") == 3510, "MX requires A5");
+  const auto cores = groups ? UtilityDeviceAttribute<ACL_DEV_ATTR_VECTOR_CORE_NUM>(device, "vector-core count") : 1;
+  auto stream = c10_npu::getCurrentNPUStream(device).stream(false);
+  auto run = [=]() -> int {
+    (void)inputs;
+    HmcStageMxReplica_arch3510(cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
+                               weight, epoch, home, slots, rank, words, bytes1, bytes2);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  };
+  at_npu::native::OpCommand::RunOpApi("HmcStageMxReplica", run);
+}
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
+  m.def("stage_mx_replica_(Tensor(a!) packet, Tensor copies, int weight, int rank, int epoch, "
+        "Tensor(b!)[] gradients, Tensor? groups) -> ()");
+}
+TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("stage_mx_replica_", &StageMxCommand); }
+#endif

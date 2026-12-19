@@ -241,4 +241,16 @@ def serialize_runtime_config(cfg: RuntimeConfigC) -> bytes:
         data += serialize_worker_queues(cfg)
     elif cfg.queue_layout != 0:
         raise ValueError(f"Unknown worker queue layout: {cfg.queue_layout}")
-    return data
+    extension = getattr(cfg, "runtime_extension", None)
+    if extension is None:
+        return data
+    # Device and diagnostic copies share immutable graph storage. Keep the
+    # extension opaque here, just like the descriptor payloads.
+    version, payload = extension
+    offset = (len(data) + 63) // 64 * 64
+    if not (0 < version < 1 << 32 and payload and offset + len(payload) < 1 << 32):
+        raise ValueError("Invalid runtime extension version or size")
+    result = bytearray(data.ljust(offset, b'\0'))
+    struct.pack_into("<II", result, RuntimeConfigC.extension_offset.offset, offset, version)
+    result.extend(payload)
+    return bytes(result)

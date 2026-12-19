@@ -370,3 +370,9 @@ int main(int argc, char** argv) {
   if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
   return 0;
 }
+
+extern "C" void HmcStageMxReplica_arch3510(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  throw std::logic_error("unexpected MX command launch");
+}

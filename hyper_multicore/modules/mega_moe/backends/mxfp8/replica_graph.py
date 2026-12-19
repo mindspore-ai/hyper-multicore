@@ -14,14 +14,13 @@
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
 from dataclasses import replace
-from typing import Any
 from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import init_task_split_value, configure_ready_handshake, validate_runtime_config
 from hyper_multicore.scheduler.graph import ComputeGraph, OpType
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.scheduler.worker_queues import WAIT_HEAD
-from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS, MX_GMM_TASK_TYPE,
+from hyper_multicore.tasks.gmm_mxfp8 import (MX_GMM_LAYOUTS,
                                             Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors)
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
                                                       MxQuantAxes,
@@ -29,7 +28,7 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
                                                       serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
-from .graph import (MXFP8Runtime, _add_compute, _add_transport, _buffer_specs, _MXTaskValues,
+from .graph import (MXFP8Runtime, _mx_gradient_ready_events, _add_compute, _add_transport, _buffer_specs, _MXTaskValues,
                     _declare_forward_experts, _declare_backward_experts)
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
 from .row_waves import (add_dispatch_tails, bind_guest_bands, expand_row_waves, group_combine_credits,
@@ -43,29 +42,6 @@ _PACKED_DISPATCH_ROW_OFFSETS = 1 << 5
 _PACKED_DISPATCH_EMPTY_CREDITS = 1 << 6
 _STRIPED_PUT = 1 << 7
 _RESERVE_REPLICA_QPS = 1 << 9
-
-
-def _has_tn_fence(cfg, group, cubes):
-    """Each TN completion comes only from this expert and projection."""
-    if len(group) != cubes or len(set(group)) != 1 or not 0 < group[0] < len(cfg.all_event_num_triggers):
-        return False
-    return cfg.all_event_num_triggers[group[0]] == cubes
-
-
-def _mx_gradient_ready_events(cfg: Any, experts: int, cubes: int, *, indexed=False) -> tuple:
-    """Read the full-K producer fences from the actual FP32 TN tasks."""
-    guest = 40 if indexed else 38
-    projections = {6: 0, guest: 0, 18: 1, guest + 1: 1}
-    events = [[[] for _ in range(experts)] for _ in range(2)]
-    for task in cfg.all_tasks[:cfg.task_num]:
-        if task.task_type != MX_GMM_TASK_TYPE:
-            continue
-        position = task.outputs[0].input_position
-        if position in projections:
-            events[projections[position]][task.task_index // cubes].append(task.trigger_event)
-    if any(not _has_tn_fence(cfg, group, cubes) for projection in events for group in projection):
-        raise ValueError("FP32 return must wait for every TN Cube producer")
-    return tuple(tuple(group[0] for group in projection) for projection in events)
 
 
 def _validate_transport(spec, guest_bands, packed_input):

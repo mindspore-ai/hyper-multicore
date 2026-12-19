@@ -30,6 +30,7 @@
 #include "common/mega_moe/mx_token_wave_state.h"
 
 #include "common/mega_moe/mx_replica_worker.h"
+#include "common/mega_moe/indexed_queue_view.h"
 
 namespace MulticoreRuntime {
 class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::ALL,
@@ -39,6 +40,30 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t EVENT_IDX = MulticoreMx::MX_BUFFER_LIMIT + 1;
   static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
+
+#ifdef HMC_MX_INDEXED_BACKWARD
+  // Only the backward phase has a complete plan at launch. Forward starts
+  // shared work while the route is still being computed.
+  __aicore__ inline bool SelectReplicaQueues() {
+    const auto launch = Launch();
+    const auto header = reinterpret_cast<__gm__ RuntimeHeader *>(runtimeConfigPtr);
+    const auto version = header->extension_version;
+    if (!launch->replica_operands || (version != kIndexedHomeQueues && version != kIndexedSingleGuest)) return false;
+    const auto usage = InspectGuests(launch, input_list);
+    if (usage == GuestUsage::Full || (usage == GuestUsage::Last && version == kIndexedHomeQueues)) return false;
+    if (!explicit_queues_) AscendC::Trap();
+    uint64_t bytes = launch->runtime_bytes;
+    queue_config_ = SelectGuestView(runtimeConfigPtr, header, bytes, usage);
+    ValidateHomeQueues(queue_config_, bytes, runtime_task_capacity, runtime_event_capacity, vector_num,
+                       CurrentWorkerIndex());
+    auto triggers = reinterpret_cast<__gm__ int32_t *>(queue_config_ + sizeof(RuntimeHeader));
+    all_event_num_triggers.SetGlobalBuffer(triggers, runtime_event_capacity);
+    auto cube = triggers + runtime_event_capacity;
+    cube_task_indexs.SetGlobalBuffer(cube, runtime_task_capacity);
+    vector_task_indexs.SetGlobalBuffer(cube + runtime_task_capacity, runtime_task_capacity);
+    return usage == GuestUsage::Empty;
+  }
+#endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
   // Keep this mixed entry inline. Only the vector implementation prepares source rows.
@@ -1532,15 +1557,20 @@ __aicore__ inline void LoadMxInputs(const __gm__ MulticoreMx::MxLaunchDescriptor
   }
 }
 
+template <bool Replica>
+__aicore__ inline void CheckMxPlacementDescriptor(const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+  if ((launch->version == MulticoreMx::MX_REPLICA_VERSION) != Replica) AscendC::Trap();
+  if constexpr (Replica) {
+    auto descriptor = reinterpret_cast<const __gm__ MulticoreMx::MxReplicaLaunchDescriptor *>(launch);
+    if (descriptor->input_count != MulticoreRuntime::MxReplicaWorker::TILING_IDX + 1) AscendC::Trap();
+  }
+}
+
 template <bool Backward, bool Replica>
 __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR events,
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
-  if ((launch->version == MulticoreMx::MX_REPLICA_VERSION) != Replica) AscendC::Trap();
-  if constexpr (Replica) {
-    auto descriptor = reinterpret_cast<__gm__ MulticoreMx::MxReplicaLaunchDescriptor*>(launch_metadata);
-    if (descriptor->input_count != MulticoreRuntime::MxReplicaWorker::TILING_IDX + 1) AscendC::Trap();
-  }
+  CheckMxPlacementDescriptor<Replica>(launch);
   const bool wave = launch->wave_buffer != 0;
 #ifdef HMC_MX_INDEXED_FORWARD
   if (launch->version == MulticoreMx::MX_ROUTE_ABORT_VERSION) {
@@ -1567,8 +1597,13 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   }
   MulticoreRuntime::MxTaskWorker worker;
   worker.Init(AscendC::GetBlockIdx(), runtime, inputs);
+#ifdef HMC_MX_INDEXED_BACKWARD
+  const bool home_only = worker.SelectReplicaQueues();
+#else
+  constexpr bool home_only = false;
+#endif
 #ifndef __DAV_CUBE__
-  if (launch->replica_operands && !launch->route_event)
+  if (!home_only && launch->replica_operands && !launch->route_event)
     MulticoreMx::PrefetchMxReplicaWeights(inputs, launch, AscendC::GetBlockIdx(), Backward);
 #endif
   if (wave) {
@@ -1578,7 +1613,7 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   }
 #if defined(HMC_MX_INDEXED_BACKWARD) && !defined(__DAV_CUBE__)
   // The indexed worker has drained its token queues. The four replica queues stay disjoint.
-  if (launch->replica_operands) {
+  if (!home_only && launch->replica_operands) {
     MulticoreRuntime::MxReplicaWorker reader;
     reader.Init(AscendC::GetBlockIdx(), runtime, inputs);
     reader.ReturnMxGradients();

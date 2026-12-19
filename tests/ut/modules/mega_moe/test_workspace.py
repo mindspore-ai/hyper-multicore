@@ -251,6 +251,29 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_pre_fc2_swiglu_scratch_matches_backend(self) -> None:
+        """Feature: Pre-FC2 probability gradients.
+        Description: Allocate the workspace for each backend using CPU substitutes for SHMEM.
+        Expectation: Only the BF16 backward operator needs the full global scratch area.
+        """
+        for precision in ("bf16", "mxfp8"):
+            spec = MegaMoeSpec(local_num_tokens=128, hidden_size=128, intermediate_size=256, num_experts=16,
+                               top_k=2, initial_capacity_factor=None, receive_capacity=256, ep_size=8,
+                               ep_group=None, rank_id=0, num_cube_cores=32, architecture=3510,
+                               precision=precision, apply_probs_before_fc2=True)
+            workspace = MegaMoeWorkspace(shared=True)
+            with (
+                patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw: torch.empty(
+                    shape, dtype=kw["dtype"],
+                )),
+                patch.object(workspace_module.torch, "npu", create=True),
+            ):
+                workspace.ensure(spec, torch.bfloat16, torch.device("cpu"))
+            size = 2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * 2
+            self.assertEqual(workspace.swiglu_grad_workspace.numel(), size if precision == "bf16" else 512)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_reuse_waits_with_event_without_host_synchronize(self) -> None:
         """Feature: Cross-stream workspace reuse.
         Description: Claim and release a workspace with a pending completion event.

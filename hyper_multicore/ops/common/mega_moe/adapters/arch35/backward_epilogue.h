@@ -15,6 +15,7 @@ struct MoeTokenPermuteGradTilingData {
 #include "moe_token_permute_grad.h"
 #ifdef HMC_MX_INDEXED_BACKWARD
 #include "token_unpermute.h"
+#include "token_gradient.h"
 #endif
 
 namespace MulticoreMx {
@@ -141,6 +142,19 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
     AscendC::Trap();
 #endif
   } else {
+#ifdef HMC_MX_INDEXED_BACKWARD
+  if (IsIndexedPush(launch->version) && Restore::Supports(hidden, top_k, routes)) {
+    const Restore::TokenRange span{static_cast<uint32_t>(hidden), static_cast<uint32_t>(top_k),
+        static_cast<uint32_t>(routes), static_cast<uint32_t>(first), static_cast<uint32_t>(length)};
+    if (task.num_inputs == 3) {
+      Restore::Gather<true>(input, buffers[mapping], buffers[task.inputs[2].input_position], buffers[output], span);
+    } else {
+      Restore::Gather<false>(input, buffers[mapping], nullptr, buffers[output], span);
+    }
+    return;
+  }
+#endif
+
     RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
   }
   if (task.num_inputs == 3) {

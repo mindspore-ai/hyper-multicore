@@ -118,8 +118,8 @@ def _fused_stores(hidden, experts, peers, slots):
     prefix = 3 * _line(peers * slots) + 2 * _line(peers) + _line(experts)
     words = prefix + peers * (pitch + _line(columns))
     storage = hidden.new_empty(words, dtype=torch.int32)
-    copies = storage[:peers * slots].view(peers, slots)
-    counts = storage.narrow(0, prefix, peers * pitch).view(peers, pitch)[:, 3:3 + columns]
+    copies = storage.as_strided((peers, slots), (slots, 1))
+    counts = storage.as_strided((peers, columns), (pitch, 1), prefix + 3)
     return storage, counts, copies
 
 

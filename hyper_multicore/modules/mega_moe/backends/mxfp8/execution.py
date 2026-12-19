@@ -387,6 +387,21 @@ def _replay_shared_up(hidden, weight, width, keep_rows):
     return column, column_scale.view(torch.uint8), gate_up, rows
 
 
+def _prepare_shared_replay(saved, weight, spec, names):
+    """Keep the current weight view and the local FC1 temporaries through this launch."""
+    width = spec.shared_intermediate_size
+    if 'w1_restore' not in names:
+        saved[1], saved[2], saved[5], rows = _replay_shared_up(
+            saved[1], weight, width, spec.input_replay_dtype == 'mxfp8')
+        return {}, rows
+    hidden = saved[1].reshape(-1, spec.hidden_size).contiguous()
+    rows, h = hidden.shape
+    row, scale, saved[1], saved[2] = _quantized_buffers(rows, h, 1, hidden.device)
+    saved[5] = hidden.new_empty((rows, 2 * width))
+    return {"x": hidden, "x_row": row, "x_row_scale": scale,
+            "w1_restore": weight.row_data, "w1_restore_scale": weight.row_scale}, None
+
+
 def _mx_replay_buffers(workspace, spec, hidden, shared_rows, mapping, dispatch, capacity):
     """Bind ReplayOperand slots. Push sends from local storage. Pull exposes symmetric sources."""
     h = spec.hidden_size
@@ -429,6 +444,7 @@ class MXFP8Execution:
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
         self.shared_tilings = shared_tilings
+        self.binding = None
         self._profile_scope = None
 
     @staticmethod
@@ -472,8 +488,8 @@ class MXFP8Execution:
             raise ValueError("MX event storage is smaller than the graph")
         launch_graph = partial(launch_mxfp8_experts, direction=direction)
         prepare_launch = self._launch_preparer(
-            buffers, runtime, direction, indexed_dispatch, unpermute_event, route_mask, route_receive_bound,
-            reduction_span)
+            buffers, runtime, direction, indexed_dispatch, unpermute_event, route_mask,
+            route_receive_bound, reduction_span)
         profile = mx_profile_capture_enabled()
         if runtime.wave is not None:
             if wave_scratch is None:
@@ -588,12 +604,31 @@ class MXFP8Execution:
         return origin, probabilities
 
     def _launch_replica(self, buffers, runtime, events, weights, route, unpermute_event, mapping=None):
-        """Only the placement adapter may supply guest banks."""
-        raise RuntimeError("Indexed replica execution requires a placement binding")
+        """Bind guest operands only while the indexed Push worker owns the shared banks."""
+        if self.binding is None:
+            raise RuntimeError("Indexed replica execution requires a placement binding")
+        placement = self.binding.placement
+        backward = route is None
+        with self.binding.prefetch.lease(weights, placement, backward=backward, indexed=True) as (guests, ready):
+            if backward:
+                owners = buffers[18], buffers[6]
+                groups = buffers[19]
+                with self.binding.gradients.native_return(
+                        placement, runtime, owners, ready, device_groups=groups) as returns:
+                    buffers[35:35] = (*guests, *returns)
+                    self._launch(buffers, runtime, events, "backward", indexed_dispatch=True,
+                                 reduction_span=_reduction_span(runtime.spec, mapping))
+            else:
+                buffers[29:29] = (*guests, ready, *self.binding.planner_inputs)
+                bound = route.maximum_received_slots if route.route_operands else 0
+                self._launch(buffers, runtime, events, wave_scratch=route.launch_scratch, indexed_dispatch=True,
+                             unpermute_event=unpermute_event, route_mask=route.route_mask, route_receive_bound=bound,
+                             reduction_span=_reduction_span(runtime.spec, route.unpermute_mapping))
 
     def _launch_forward(self, buffers, plan, events, route, unpermute_event, weight1, weight2):
         """Submit forward with the same indexed epilogue and Wave scratch options."""
         if plan.spec.indexed_home_experts:
+            self.binding = route.weight_binding
             self._launch_replica(buffers, plan.forward, events, (weight1, weight2), route, unpermute_event)
             return
         indexed_dispatch = route.indexed_dispatch
@@ -614,6 +649,11 @@ class MXFP8Execution:
         if route.forward_preparation is None:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings, retain_backward=retain_backward)
+            # Exact indexed Push already knows this rank's live rows. Only the transport views and
+            # the cached plan need the symmetric high-water mark. Backward follows the saved up shape.
+            if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
+                    and spec.compute_split is None):
+                capacity = route.metadata.expert_capacity
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,
                                                 save_x_columns=plan.forward.host.save_x_columns)
             events = None
@@ -736,6 +776,9 @@ class MXFP8Execution:
                 _ExecutionMetadata(plan, tuple(hidden.shape), source_rows, probs.dtype,
                                    indexed_dispatch and retain_backward),
                 workspace, routed_up=up if retain_backward else None,
+                # Exact routing has already read the live local extent. The communication
+                # workspace and the backward plan still use the EP-wide high-water mark.
+                routed_up_rows=metadata.expert_capacity if indexed_push and spec.route_mode == "exact" else None,
             )
         finally:
             if claim:
@@ -819,11 +862,10 @@ class MXFP8Execution:
                     multicore_ops.moe_token_permute_from_mapping_out(
                         original_hidden.reshape(-1, spec.hidden_size).contiguous(), mapping, probs,
                         workspace.routed_buffer[:probs.numel()], probs.new_empty(probs.numel()))
-            shared_rows = None
+            replay_shared, shared_rows = {}, None
             if shared_weights is not None and spec.recompute.shared == "full":
-                sx, scale, gate_up, shared_rows = _replay_shared_up(
-                    shared_saved[1], shared_forward_weight1, spec.shared_intermediate_size, quantize_x)
-                shared_saved[1], shared_saved[2], shared_saved[5] = sx, scale, gate_up
+                replay_shared, shared_rows = _prepare_shared_replay(
+                    shared_saved, shared_forward_weight1, spec, plan.backward.host.shared_buffer_names)
             dy = gradient.reshape(-1, spec.hidden_size).contiguous()
             prepared = _prepare_backward_buffers(
                 workspace, spec, capacity, dy, x_columns, (a_col, a_col_scale, origin))
@@ -868,6 +910,7 @@ class MXFP8Execution:
             if shared_weights is not None:
                 shared = self._bind_shared_backward(
                     plan, dy, partial_dtype, shared_saved, shared_weights, direct[2:], prepared.shared)
+                shared.update(replay_shared)
                 buffers.extend(shared[name] for name in plan.backward.host.shared_buffer_names)
             if spec.fuse_backward_epilogue:
                 grad_hidden = torch.empty_like(dy)
