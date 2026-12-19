@@ -54,7 +54,7 @@ def test_selective_options_validate_before_resource_allocation():
         MegaMoeRecomputeOptions(activation=1)
     with pytest.raises(ValueError, match='requires MXFP8'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
-                       recompute_options=MegaMoeRecomputeOptions(activation=True))
+                       recompute_options=MegaMoeRecomputeOptions(shared="activation"))
     with pytest.raises(ValueError, match='requires a fused shared'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
                        recompute_options=MegaMoeRecomputeOptions(shared="full"))

@@ -15,7 +15,7 @@ import torch
 from hyper_multicore import shmem
 from hyper_multicore.torch import ops as multicore_ops
 
-from .bf16.bank import SharedExpertPool
+from .pool import ReplicaPool
 from .mx_prefetch import MXDeviceWeightPrefetch, MX_WEIGHT_HELPERS, upload_mx_command
 
 if TYPE_CHECKING:
@@ -80,7 +80,7 @@ def pack_mx_backward_returns(down: bytes, up: bytes) -> bytes:
     return struct.pack("<3Q", 3, 3, 3 + len(down) // 8) + down + up
 
 
-class MXGradientPool(SharedExpertPool):
+class MXGradientPool(ReplicaPool):
     """Own the MX weight prefetch and the symmetric FP32 return storage."""
 
     pool_kind = "hot_replica_mx_gradients"

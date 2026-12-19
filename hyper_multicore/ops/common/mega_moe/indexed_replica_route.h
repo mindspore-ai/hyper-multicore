@@ -64,7 +64,7 @@ struct IndexedReplicaRoute {
     const auto config = reinterpret_cast<Global>(nodes);
     percent = config[ep];
     if (percent < 100 || (moon && (config[ep + 1] != metadata::kMoonEP ||
-                                  slots != home || topk != 8 || percent != 200))) AscendC::Trap();
+                                  slots != home || topk > 512 || percent != 200))) AscendC::Trap();
   }
 
   __aicore__ inline void CheckScratch() const {

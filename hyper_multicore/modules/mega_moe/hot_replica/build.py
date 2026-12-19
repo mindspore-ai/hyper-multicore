@@ -68,6 +68,7 @@ def build_kernels(output: Path, sdk: Path, npu_arch: int) -> None:
         "-std=c++17",
         "-Wl,-z,relro,-z,now,-z,noexecstack",
         str(source / "hot_replica_expert_prefetch.cpp"),
+        str(source / "bf16_device.cpp"),
         "-o",
         str(output / "libhmc_hot_replica_kernels.so"),
         "-Wl,-soname,libhmc_hot_replica_kernels.so",

@@ -66,6 +66,7 @@ from ...schedule_policy import (
 from ...spec import MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity
 from ...task_dump import attach_view_resolver
 from .activation import prepare_activation_tiling
+from .replay import replay_images
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class MegaMoePlan:
     w1_grad_tiling: Any
     w2_grad_tiling: Any
     swiglu_grad_tiling: Any
+    replay: dict[str, torch.Tensor] = field(default_factory=dict, repr=False, compare=False)
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
@@ -241,7 +243,7 @@ def _build_runtime_artifacts(
         forward_data = configure_expert_queues(
             forward_data, forward_graph, spec, forward=True)
         backward_data = configure_expert_queues(
-            backward_data, backward_graph, spec, forward=False)
+            backward_data, backward_graph, spec, forward=False, bf16_replica_helpers=replica_pipeline)
     else:
         _schedule_arch22(
             spec, task_values, forward_graph, forward_data, backward_graph, backward_data,
@@ -339,10 +341,12 @@ def build_mega_moe_plan(
     """
     if weight_grad_dtype not in (None, torch.float32):
         raise ValueError("Partial expert gradients support only the native dtype or FP32")
-    if replica_pipeline and (spec.architecture != 2201 or spec.batch_experts):
+    if replica_pipeline and (spec.architecture not in (2201, 3510) or spec.batch_experts):
         raise ValueError("BF16 replica pipeline requires per-expert GMMs")
+    if replica_pipeline and spec.architecture == 3510 and weight_grad_dtype != torch.float32:
+        raise ValueError("Ascend950 BF16 replica TN requires FP32 weight gradients")
     if reserve_merge_workers and not replica_pipeline:
-        raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
+        raise ValueError("Replica merge workers require a split-weight plan")
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
         spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(
@@ -359,6 +363,8 @@ def build_mega_moe_plan(
     return MegaMoePlan(
         spec=spec,
         event_counter_bytes=forward_config.event_capacity * 4,
+        replay={name: _tensor_from_bytes(image, device) for name, image in replay_images(
+            spec, forward_graph, forward_config, _build_task_values(spec))},
         weight_grad_dtype=weight_grad_dtype,
         reuse_backward_dispatch=can_reuse_backward_dispatch(
             backward_config, spec.local_experts, spec.num_cube_cores,

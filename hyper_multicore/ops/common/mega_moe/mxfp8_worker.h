@@ -170,21 +170,25 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const auto event = launch->route_event;
     const int lanes = core_num;
     const int lane = local.lane;
-    JoinRoute(event + 4);
+    // Pull publishes logical records before the physical plan is known.
+    // Replica planning owns offsets 3..6 and must see fresh join counters.
+    const int published = event + (launch->replica_operands ? 7 : 4);
+    JoinRoute(published);
     if (launch->source_quant_event) {
       WaitForSourceRows(profile, recorder);
       const uint32_t rows = local.slots / local.topk;
       const uint32_t step = (rows + lanes - 1) / lanes;
       MulticoreMx::PackSourceScales(input_list, launch, MulticoreMx::PackedPullScaleSlot(launch),
                                      input_list[launch->buffer_count - 1], rows, lane * step, step);
-      JoinRoute(event + 5);
+      JoinRoute(published + 1);
     }
   }
 
   __aicore__ inline void CheckRouteEvents(bool overlap_ready) {
     const auto launch = Launch();
     if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
-    const uint32_t last = launch->replica_operands ? 6 : 3;
+    const bool pull = !MulticoreMx::IsIndexedPush(launch->version) && launch->ep > 1;
+    const uint32_t last = launch->replica_operands ? (pull ? 8 : 6) : (pull ? 6 : 3);
     if (launch->route_event + last + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
   }
 
@@ -217,7 +221,6 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     exchange.CheckStorage(launch->event_bytes, runtime_event_capacity);
     MulticoreMx::route::LocalRoute local(input_list, launch, lane, lanes);
     const bool pull = local.ranges != nullptr;
-    if (event + (pull ? 6 : 3) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
     auto ready = reinterpret_cast<MulticoreMx::route::Global>(input_list[EVENT_IDX]) + runtime_event_capacity;
     uint64_t start = profile ? recorder.Now() : 0;
     local.Count();
@@ -1482,9 +1485,16 @@ __aicore__ inline void ValidateIndexedReplicaLaunch(const __gm__ MulticoreMx::Mx
   if (launch->replica_operands) {
     constexpr uint32_t port = Backward ? MulticoreMx::kIndexedBackwardWeightPort :
                                         MulticoreMx::kIndexedForwardWeightPort;
-    if (!indexed || !MulticoreMx::IsIndexedPush(launch->version) || launch->cube_count < 4 ||
+    // The guest ports precede the direction-specific indexed tail. Pull saves
+    // token ids and probabilities, Push retains the original route records.
+    const uint32_t end = Backward ? MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + 8 :
+        MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 5 + 2 +
+        (launch->route_event ? 3 + MulticoreMx::ROUTE_OPERANDS : 0);
+    const uint32_t tail = Backward ? MulticoreMx::BackwardIndexedOperands(launch->version) :
+                                     MulticoreMx::ForwardIndexedOperands(launch->version);
+    if (!indexed || launch->cube_count < 4 ||
         launch->replica_operands >= launch->experts / launch->ep ||
-        operands < (Backward ? 47U : (launch->route_event ? 50U : 40U)) ||
+        operands < end + tail + MulticoreMx::PackedPullScaleOperands(launch) ||
         launch->buffer_bytes[port] != sizeof(MulticoreMx::MxWeightReady)) AscendC::Trap();
   }
 }

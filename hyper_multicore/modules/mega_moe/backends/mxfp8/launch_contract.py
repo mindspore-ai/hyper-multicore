@@ -157,8 +157,8 @@ def serialize_mx_launch_metadata(
 
 def _serialize_replica(record, replica, operands, indexed_dispatch, indexed_push, shared_quant_ub_bytes):
     """Store the indexed home width or append the dedicated worker's runtime port."""
-    if operands and indexed_push and not replica:
-        if not indexed_dispatch or not 0 < operands < record.experts // record.ep:
+    if operands and indexed_dispatch and not replica:
+        if not 0 < operands < record.experts // record.ep:
             raise ValueError("Invalid indexed replica home width")
         record.replica_operands = operands
         return bytes(record)

@@ -123,8 +123,8 @@ def prepare_expert_invocation(
 
     record, replay = None, False
     try:
-        if placement is not None and getattr(resources.spec, "precision", "bf16") == "mxfp8":
-            yield _prepare_mx_route(placement, hidden, ids, probs, counts, mask,
+        if placement is not None and getattr(resources.spec, "device_replica_planner", False):
+            yield _prepare_device_placement(placement, hidden, ids, probs, counts, mask,
                                     prepare_workspace, planner, tensor_dump)
             return
         if placement is not None:
@@ -165,8 +165,8 @@ def prepare_expert_invocation(
             leased_workspace.release()
 
 
-def _prepare_mx_route(placement, hidden, ids, probs, counts, mask, prepare_workspace, planner, tensor_dump):
-    """Prepare a non-fused MX route under the same lease as its execution."""
+def _prepare_device_placement(placement, hidden, ids, probs, counts, mask, prepare_workspace, planner, tensor_dump):
+    """Prepare a standalone device route under the same lease as its execution."""
     with torch.inference_mode(False), torch.no_grad():
         route = placement.prepare_route(hidden, ids, probs, counts, mask, prepare_workspace, planner)
     if tensor_dump:

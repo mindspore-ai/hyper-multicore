@@ -83,6 +83,9 @@ def _replica_plan_options(binding, num_experts):
 
 def _save_replay_activations(record, spec, route, hidden: torch.Tensor, probs: torch.Tensor):
     """Reserve optional copies within the same per-device checkpoint budget."""
+    if spec.recompute.activation or spec.recompute.permute:
+        # Keep route/weight replay, but do not keep the stages explicitly dropped by the caller.
+        return None
     rows, hidden_size = hidden.shape
     required = (
         (route.metadata.expert_capacity * (hidden_size + 3 * spec.intermediate_size) + 2 * rows * hidden_size)

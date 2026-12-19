@@ -180,26 +180,25 @@ class MegaMoeTuningOptions:
             "mxfp8" requires MXFP8 forward Dispatch and permute=True. Requantizing received rows for dW1
             changes routed dW1 numerics. Defaults to "bf16".
         device_route_token_bound: Common maximum input rows per EP rank for bounded_device
-            routing. Required for MXFP8 HotReplica Push and Pull. Optional for indexed
-            MXFP8 Push if all EP ranks have equal input lengths on each call.
+            routing. Required for bounded BF16 and MXFP8 replicas in either direction.
+            Optional for ordinary indexed MXFP8 Push with equal input lengths on all ranks.
         device_route_receive_factor: Finite destination multiplier of at least 1.0.
             Ordinary bounded indexed MXFP8 Dispatch defaults to 1.25, caps capacity at the
             distinct Top-K limit and rounds up to 128 rows. HotReplicaPlanner accepts
             multiples of 0.01 in exact and bounded_device modes, relative to mean
-            routed rows. MXFP8 defaults to 1.25 when no slot count is given. BF16
-            defaults to automatic placement. For MoonEPPlanner this option overrides
-            only the automatic bounded_device reservation. Omit it in exact mode.
-        expert_placement: None keeps experts on their home ranks. Ascend910_93 BF16 uses
-            a host planner. Ascend950 MXFP8 Push and Pull require HotReplicaPlanner or MoonEPPlanner
-            and FP32 weight gradients. Exact routing reads back placed sizes for dynamic
-            allocation. Only bounded_device requires a source token ceiling.
-            For MXFP8 HotReplicaPlanner set device_route_receive_factor to infer the guest slots
-            per rank, or replica_slots_per_rank to infer the multiplier.
-            Setting both fixes both budgets. With HotReplicaPlanner, UDMA and FC2
-            pre-weighting, bounded whole-expert MXFP8 inherits indexed Push from
-            aiv_bound. MoonEPPlanner retains BF16 by default. Request "mxfp8"
-            forward Dispatch to use bounded indexed Push with ordered Top8 reduction.
-            Explicit Pull or BF16 forward payloads keep the replica queues.
+            routed rows. The device planner defaults to 1.25 when no slot count is
+            given. The legacy BF16 host planner defaults to automatic placement.
+            For MoonEPPlanner this option overrides only the automatic bounded
+            reservation. Omit it in exact mode.
+        expert_placement: Legacy planner selection. Prefer MegaMoeRoutingOptions
+            for built-in device placement. Under this legacy option, exact BF16
+            uses the Ascend910_93 host planner unless a built-in device policy
+            is requested. Custom host planners remain specific to Ascend910_93.
+            Device placement supports BF16 on Ascend910_93 and Ascend950, and
+            MXFP8 on Ascend950. Both built-ins support Push and Pull. MXFP8
+            requires FP32 partials. An explicit MXFP8 payload selects indexed
+            execution with UDMA and FC2 pre-weighting. The legacy MoonEPPlanner
+            preset keeps BF16 communication and Top-K slot reduction by default.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
         fuse_route_metadata: Build indexed Dispatch records and exchange counts over UDMA

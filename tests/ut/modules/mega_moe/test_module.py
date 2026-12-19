@@ -47,7 +47,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_f
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import (
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
-from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _exact_geometry, HOME_PREFIX
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import _exact_geometry, HOME_PREFIX
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
 from hyper_multicore.scheduler.config import TaskSplitValue

@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 import sys
 from types import ModuleType
+from typing import Any
 from weakref import WeakKeyDictionary
 
 import torch
@@ -35,9 +36,15 @@ from ..planner.receive import load_replica_planner
 _MTE_EDGES = WeakKeyDictionary()
 
 
+@lru_cache(maxsize=1)
+def load_bridge() -> ModuleType:
+    """Resolve the private bridge once for the loaded device variant."""
+    return load_native_extension("_hot_replica_shared_bridge")
+
+
 def _local_mte_peers(tensor, rank, ranks):
-    """Query the same runtime state that the A5 device prefetch uses."""
-    bridge = load_native_extension("_hot_replica_shared_bridge")
+    """Read the active SHMEM mapping once when binding the heap."""
+    bridge = load_bridge()
     probe = getattr(bridge, "mte_peers", None)
     if probe is None:
         return (False,) * ranks
@@ -46,7 +53,7 @@ def _local_mte_peers(tensor, rank, ranks):
     return tuple(value == 1 for value in peers.tolist())
 
 
-def a5_mte_edges(tensor, manager):
+def replica_mte_edges(tensor: torch.Tensor, manager: Any) -> tuple[tuple[bool, ...], ...]:
     """Agree on bidirectional replica edges once per attached heap epoch."""
     epoch = manager.epoch
     cached = _MTE_EDGES.get(manager)
@@ -60,13 +67,13 @@ def a5_mte_edges(tensor, manager):
     except Exception as error:  # pylint: disable=broad-exception-caught
         failure = error
     report = None if failure is None else _collective.failure_report(failure)
-    results = _collective.exchange((peers, report), group=group, failure_prefix="A5 HotReplica MTE probe")
+    results = _collective.exchange((peers, report), group=group, failure_prefix="HotReplica MTE probe")
     rows, failures = zip(*results)
     if any(failures):
         details = _collective.format_collective_failures(failures)
-        raise RuntimeError(f"A5 HotReplica MTE probe failed on {details}") from failure
+        raise RuntimeError(f"HotReplica MTE probe failed on {details}") from failure
     if len(rows) != ranks or any(len(row) != ranks for row in rows):
-        raise RuntimeError("A5 HotReplica MTE probe does not match its SHMEM Root")
+        raise RuntimeError("HotReplica MTE probe does not match its SHMEM Root")
     edges = tuple(tuple(a == b or rows[a][b] and rows[b][a] for b in range(ranks)) for a in range(ranks))
     # The unrestricted planner can keep using its native search.
     edges = () if all(map(all, edges)) else edges
@@ -94,10 +101,10 @@ def _selection(npu_arch: int) -> tuple[Path, str, dict, dict]:
     return selected["root"], sdk["shmem_root"], artifacts, capabilities
 
 
-def load_replica_capabilities(npu_arch: int) -> dict[str, bool]:
+def load_replica_capabilities(npu_arch: int, *, host_planner: bool = True) -> dict[str, bool]:
     """Validate and load the optional host planner before device execution."""
     root, _, artifacts, capabilities = _selection(npu_arch)
-    if "planner" in artifacts:
+    if host_planner and "planner" in artifacts:
         load_replica_planner(root / artifacts["planner"])
     return capabilities
 

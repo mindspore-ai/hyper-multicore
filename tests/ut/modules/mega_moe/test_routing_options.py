@@ -1,0 +1,170 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Verify the stable device routing API and legacy configuration boundaries."""
+
+from contextlib import closing
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from hyper_multicore import (
+    HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions,
+    MegaMoeRoutingOptions, MoonEPPlanner,
+)
+from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.modules.mega_moe import module
+
+
+def _spec(layer):
+    """Compare the immutable configuration passed to the resource manager."""
+    return layer._resource_group.specification  # pylint: disable=protected-access
+
+
+@pytest.fixture(name="topology")
+def _ep_group(monkeypatch):
+    """Four EP ranks sharing one group object for resource comparisons."""
+    monkeypatch.setattr(module, "_resolve_ep_size", lambda _: 4)
+    return {"hidden_size": 512, "intermediate_size": 256, "num_experts": 32, "top_k": 8, "ep_group": object()}
+
+
+def test_routing_immutable():
+    """Reject ambiguous planner types and invalid bounds before loading a backend."""
+    routing = MegaMoeRoutingOptions(planner=HotReplicaPlanner())
+    with pytest.raises(FrozenInstanceError):
+        routing.token_bound = 256
+    with pytest.raises(TypeError, match="planner"):
+        MegaMoeRoutingOptions(planner=object())
+    for bound in (True, -1, 0, 16.5):
+        with pytest.raises(ValueError, match="token_bound"):
+            MegaMoeRoutingOptions(token_bound=bound)
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+def test_route_normalization(topology, planner, precision, mode):
+    """Both entrances produce identical capacities, task flags and resource keys."""
+    topology.update(
+        precision=precision,
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+        recompute_options=MegaMoeRecomputeOptions(activation=True, permute=True),
+    )
+    transport = {"dispatch_mode": mode, "forward_dispatch_dtype": precision,
+                 "backward_dispatch_dtype": "bf16", "input_replay_dtype": "bf16"}
+    legacy = MegaMoeTuningOptions(
+        expert_placement=planner, route_mode="bounded_device", device_route_token_bound=911,
+        device_route_receive_factor=1.25, **transport,
+    )
+    stable = MegaMoeRoutingOptions(planner=planner, token_bound=911, receive_factor=1.25, **transport)
+    with closing(MegaMoeExperts(**topology, routing_options=stable)) as new, \
+            closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old:
+        actual = _spec(new)
+        assert actual == _spec(old)
+        assert actual["ordered_replica"] == isinstance(planner, MoonEPPlanner)
+        assert actual["device_replica_planner"]
+        assert actual["max_local_num_tokens"] == 911
+        assert actual["max_receive_rows"] == 911 * 10
+
+
+def test_route_exact_device(topology):
+    """An explicit new BF16 route always uses the device, even with exact capacity."""
+    routing = MegaMoeRoutingOptions(planner=HotReplicaPlanner())
+    tuning = MegaMoeTuningOptions(replica_bank="dedicated")
+    with closing(MegaMoeExperts(**topology, routing_options=routing, tuning_options=tuning)) as new:
+        spec = _spec(new)
+        assert spec["route_mode"] == "exact"
+        assert spec["device_replica_planner"]
+        assert spec["replica_bank"] == "dedicated"
+    legacy = MegaMoeTuningOptions(expert_placement=routing.planner)
+    with closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old:
+        assert not _spec(old)["device_replica_planner"]
+
+
+def test_ordinary_routing_keeps_defaults(topology):
+    """No planner and no bounds preserve the original BF16 route."""
+    with closing(MegaMoeExperts(**topology)) as old, \
+            closing(MegaMoeExperts(**topology, routing_options=MegaMoeRoutingOptions())) as new:
+        assert _spec(new) == _spec(old)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("expert_placement", HotReplicaPlanner()), ("route_mode", "bounded_device"),
+    ("dispatch_mode", "pull"), ("device_route_token_bound", 256), ("device_route_receive_factor", 1.25),
+    ("forward_dispatch_dtype", "bf16"), ("backward_dispatch_dtype", "bf16"), ("input_replay_dtype", "bf16"),
+])
+def test_reject_duplicate_routing(topology, key, value):
+    """A preset must never silently override either caller-owned configuration."""
+    with pytest.raises(ValueError, match=key):
+        MegaMoeExperts(**topology, routing_options=MegaMoeRoutingOptions(),
+                       tuning_options=MegaMoeTuningOptions(**{key: value}))
+    with pytest.raises(TypeError, match="routing_options"):
+        MegaMoeExperts(**topology, routing_options=MoonEPPlanner())
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("bound", [None, 512])
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+@pytest.mark.parametrize("wire", [None, "bf16"])
+def test_route_uses_transport_preset(monkeypatch, topology, mode, bound, planner, wire):
+    """Stable built-ins use the selected preset in both directions without changing BF16 legacy calls."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    topology.update(
+        precision="mxfp8",
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+        routing_options=MegaMoeRoutingOptions(planner=planner, token_bound=bound, dispatch_mode=mode,
+                                             forward_dispatch_dtype=wire),
+    )
+    with closing(MegaMoeExperts(**topology)) as presets, closing(MegaMoeExperts(**topology, preset=None)) as base:
+        spec = _spec(presets)
+        assert spec["forward_dispatch_dtype"] == (wire or "mxfp8")
+        assert spec["backward_dispatch_dtype"] == "bf16"
+        assert spec["fuse_token_permute"] and spec["dispatch_mode"] == mode
+        assert spec["fuse_route_metadata"] is (bound is not None)
+        assert _spec(base)["forward_dispatch_dtype"] == "bf16" and not _spec(base)["fuse_token_permute"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("receive_factor", True), ("receive_factor", 0.99), ("receive_factor", float("inf")),
+    ("dispatch_mode", "auto"), ("input_replay_dtype", "fp16"),
+    ("forward_dispatch_dtype", "int8"), ("backward_dispatch_dtype", "fp32"),
+])
+def test_routing_rejects_invalid_fields(key, value):
+    """Report the caller's field name even before a module is constructed."""
+    with pytest.raises(ValueError, match=key):
+        MegaMoeRoutingOptions(planner=HotReplicaPlanner(), **{key: value})
+
+
+def test_fx_rejects_selective_replay(topology):
+    """FX carries a fixed list of saved states, regardless of the eager replay policy."""
+    with closing(MegaMoeExperts(**topology, recompute_options=MegaMoeRecomputeOptions(permute=True))) as layer:
+        with pytest.raises(ValueError, match="selective recomputation"):
+            layer.forward_fx(None, None, None, expert_weights=(None, None))
+
+
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+def test_mxfp8_route_resolves_fp32_without_overriding_an_explicit_request(topology, planner):
+    """Only the stable replica route infers the required partial precision for MXFP8."""
+    topology.update(precision="mxfp8")
+    numeric = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
+    route = MegaMoeRoutingOptions(planner=planner, token_bound=512)
+    with closing(MegaMoeExperts(**topology, routing_options=route, numerics_options=numeric)) as layer:
+        assert _spec(layer)["partial_weight_grad_dtype"] == "float32"
+    assert numeric.partial_weight_grad_dtype is None
+    with pytest.raises(ValueError, match="float32 partial"):
+        MegaMoeExperts(**topology, routing_options=route, numerics_options=MegaMoeNumericsOptions(
+            apply_probs_before_fc2=True, partial_weight_grad_dtype="native"))
+    with pytest.raises(ValueError, match="float32 partial"):
+        MegaMoeExperts(**topology, tuning_options=MegaMoeTuningOptions(expert_placement=planner),
+                       numerics_options=numeric)

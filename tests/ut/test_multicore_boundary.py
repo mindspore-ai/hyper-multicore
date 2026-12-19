@@ -44,6 +44,13 @@ from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
 )
 import hyper_multicore.experimental as experimental
+from hyper_multicore import MegaMoeRoutingOptions, MoonEPPlanner
+assert hyper_multicore.HotReplicaPlanner is HotReplicaPlanner
+assert MoonEPPlanner is experimental.MoonEPPlanner
+assert {"HotReplicaPlanner", "MoonEPPlanner", "MegaMoeRoutingOptions"}.isdisjoint(experimental.__all__)
+assert {"BasePlanner", "PlacementRequest", "ExpertPlacement"}.issubset(experimental.__all__)
+assert MegaMoeRoutingOptions(planner=MoonEPPlanner()).token_bound is None
+assert not hasattr(hyper_multicore, 'BasePlanner')
 assert isinstance(HotReplicaPlanner(), BasePlanner)
 assert ExpertPlacement and PlacementRequest
 assert not hasattr(experimental, 'ReplayCheckpoint')
@@ -78,11 +85,13 @@ assert 'torch_npu' not in sys.modules
         """
         self.assertCountEqual(multicore.__all__, [
             "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+            "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
         for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+                     "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
                      "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))
         for name in ("MhcState", "MegaMhcOutput", "GateOutput", "GateBackend"):

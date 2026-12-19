@@ -101,7 +101,8 @@ __aicore__ inline uint32_t CheckedRow(LocalTensor<int32_t> ids, uint32_t i, uint
 // two data banks are independent of the index tile. Each map covers all
 // rows of its token, so no partial pair or cross-worker accumulation occurs.
 template <bool expand, bool ordered = false>
-__global__ __aicore__ void TokenRows(GM_ADDR result, GM_ADDR rows, GM_ADDR map, uint32_t tokens, uint32_t width) {
+__global__ __aicore__ void TokenRows(GM_ADDR result, GM_ADDR rows, GM_ADDR map, uint32_t tokens,
+                                       uint32_t width, uint32_t stride) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   TPipe pipe;
   TBuf<TPosition::VECCALC> work;
@@ -148,7 +149,7 @@ __global__ __aicore__ void TokenRows(GM_ADDR result, GM_ADDR rows, GM_ADDR map, 
 #pragma unroll
         for (uint32_t j = 0; j < kChoices; ++j) {
           const uint32_t row = CheckedRow(ids, i * kChoices + j, tokens);
-          DataCopy(data[j * width], src[row * width], width);
+          DataCopy(data[j * width], src[row * stride], width);
         }
         SetFlag<HardEvent::MTE2_V>(bank);
         if (i >= 2) WaitFlag<HardEvent::MTE3_V>(bank);
@@ -158,7 +159,7 @@ __global__ __aicore__ void TokenRows(GM_ADDR result, GM_ADDR rows, GM_ADDR map, 
         if (i + 2 < count) SetFlag<HardEvent::V_MTE2>(bank);
         SetFlag<HardEvent::V_MTE3>(bank);
         WaitFlag<HardEvent::V_MTE3>(bank);
-        DataCopy(dst[(base + i) * width], acc, width);
+        DataCopy(dst[(base + i) * stride], acc, width);
         if (i + 2 < count) SetFlag<HardEvent::MTE3_V>(bank);
       }
     }

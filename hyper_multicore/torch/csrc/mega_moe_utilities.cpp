@@ -88,6 +88,7 @@ void Check(const at::Tensor& first, const at::Tensor& second, const at::Tensor& 
               "expert gradient outputs and cumulative groups must be contiguous");
 }
 
+template <bool FreshOutputs>
 Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& groups,
                      const std::optional<at::Tensor>& guest_experts) {
   Check(first, second, groups, guest_experts);
@@ -117,8 +118,11 @@ Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& gr
   auto* second_ptr = static_cast<uint8_t*>(second.data_ptr());
   auto* group_ptr = static_cast<uint8_t*>(groups.data_ptr());
   auto* guest_ptr = guest_experts ? static_cast<uint8_t*>(guest_experts->data_ptr()) : nullptr;
-  auto run = [=, tensors = std::make_tuple(first, second, groups, guest_experts)]() -> int {
-    (void)tensors;  // Keep ordinary tensor owners alive through submission.
+  // New backward outputs are allocated on this stream. Reuse is FIFO-ordered
+  // with this launch. Keep external operands alive until submission.
+  auto run = [=, tensors = std::make_tuple(FreshOutputs ? at::Tensor() : first,
+                                           FreshOutputs ? at::Tensor() : second, groups, guest_experts)]() -> int {
+    (void)tensors;
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
     launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
@@ -138,7 +142,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("zero_empty_expert_grad_(Tensor(a!) first, Tensor(b!) second, Tensor groups, "
         "Tensor? guest_experts=None) -> (Tensor(a!), Tensor(b!))");
 }
-TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyNpu); }
+TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyNpu<false>); }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyMeta); }
 
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
@@ -482,7 +486,8 @@ std::vector<at::Tensor> Bf16ForwardBuffers(const at::Tensor& like, int64_t rows,
 }
 std::vector<at::Tensor> Bf16BackwardBuffers(const at::Tensor& like, const at::Tensor& weight1,
     const at::Tensor& weight2, int64_t rows, int64_t intermediate, bool include_dx,
-    bool zero_weights, const std::optional<at::ScalarType> weight_grad_dtype) {
+    bool zero_weights, const std::optional<at::ScalarType> weight_grad_dtype,
+    const std::optional<at::Tensor>& groups) {
   TORCH_CHECK(like.dim() == 2 && rows >= 0 && intermediate > 0 && intermediate <= INT64_MAX / 2,
               "invalid BF16 backward buffer dimensions");
   TORCH_CHECK(like.scalar_type() == at::kBFloat16 && weight1.device() == like.device() &&
@@ -493,6 +498,14 @@ std::vector<at::Tensor> Bf16BackwardBuffers(const at::Tensor& like, const at::Te
                            : at::empty_like(weight1, weight1.options().dtype(dtype), at::MemoryFormat::Contiguous);
   auto second = zero_weights ? at::zeros_like(weight2, weight2.options().dtype(dtype))
                             : at::empty_like(weight2, weight2.options().dtype(dtype), at::MemoryFormat::Contiguous);
+  if (groups) {
+    TORCH_CHECK(!zero_weights, "BF16 gradient initialization cannot combine full and selective zeroing");
+    if (like.is_meta()) {
+      Check(first, second, *groups, std::nullopt);
+    } else {
+      ZeroEmptyNpu<true>(first, second, *groups, std::nullopt);
+    }
+  }
   std::vector<at::Tensor> result{first, second, at::empty({rows, intermediate}, options),
                                 at::empty({rows, 2 * intermediate}, options)};
   if (include_dx) result.push_back(at::empty({rows, like.size(1)}, options));
@@ -515,7 +528,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "bool replay_x=True) -> (Tensor[], Tensor[])");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
-        "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None) -> Tensor[]");
+        "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None, Tensor? groups=None) -> Tensor[]");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);
@@ -631,48 +644,57 @@ extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned, void *, uint8_t 
     uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
     int32_t, int32_t);
 extern "C" decltype(HmcLaunchCapacityReplicaPlan_arch2201) HmcLaunchCapacityReplicaPlan_arch3510;
-extern "C" void HmcLaunchTopEight_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
-                                           uint32_t, uint32_t, bool, bool);
+extern "C" void HmcLaunchTokenRows_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+                                            uint32_t, uint32_t, bool, bool, uint32_t);
+extern "C" decltype(HmcLaunchTokenRows_arch3510) HmcLaunchTokenRows_arch2201;
 namespace {
-at::Tensor TopEightMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+template <bool Ordered>
+at::Tensor TokenRowsMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand, int64_t choices) {
   const bool packet = expand && rows.scalar_type() == at::kChar;
   TORCH_CHECK(rows.dim() == 2 && (rows.scalar_type() == at::kBFloat16 || packet) && rows.is_contiguous(),
-              "Top8 rows must be a contiguous BF16 matrix or, for expansion only, an INT8 packet matrix");
+              "Token rows must be a contiguous BF16 matrix or, for expansion only, an INT8 packet matrix");
   TORCH_CHECK(mapping.dim() == 1 && mapping.scalar_type() == at::kInt && mapping.is_contiguous() &&
                   mapping.device() == rows.device(),
-              "Top8 mapping must be a contiguous int32 vector on the input device");
-  TORCH_CHECK(mapping.numel() % 8 == 0 && rows.size(0) == mapping.numel() / (expand ? 8 : 1),
-              "Top8 mapping length does not match row count");
+              "Token mapping must be a contiguous int32 vector on the input device");
+  TORCH_CHECK(choices > 0 && choices <= 512 && (Ordered || choices == 8),
+              "Ordered reduction requires Top-K in [1, 512], Top8 for expansion and pairwise reduction");
+  TORCH_CHECK(mapping.numel() % choices == 0 && rows.size(0) == mapping.numel() / (expand ? choices : 1),
+              "Token mapping length does not match row count");
   // Expansion only uses DMA. Packet strides count opaque 16-bit words and
   // need one 32-byte copy unit. BF16 arithmetic keeps its vector alignment.
   const auto words = packet ? rows.size(1) / 2 : rows.size(1);
-  TORCH_CHECK(words > 0 && words <= 5120 && rows.size(1) % (packet ? 32 : 64) == 0 &&
+  TORCH_CHECK(words > 0 && (words <= 5120 || (Ordered && words <= UINT32_MAX)) &&
+                  rows.size(1) % (packet ? 32 : 64) == 0 &&
                   mapping.numel() <= UINT32_MAX / words,
-              "Top8 needs 32-byte aligned packets up to 10240 bytes or 64-aligned BF16 rows up to 5120, "
-              "and 32-bit word offsets");
-  return at::empty({mapping.numel() / (expand ? 1 : 8), rows.size(1)}, rows.options());
+              "Token reduction needs 32-byte aligned packets up to 10240 bytes or 64-aligned BF16 rows "
+              "(up to 5120 for expansion or pairwise reduction), and 32-bit word offsets");
+  return at::empty({mapping.numel() / (expand ? 1 : choices), rows.size(1)}, rows.options());
 }
 
 template <bool Ordered>
-at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+at::Tensor TokenRowsNpu(const at::Tensor& rows, const at::Tensor& mapping, bool expand, int64_t choices) {
   const c10::DeviceGuard guard(rows.device());
-  auto output = TopEightMeta(rows, mapping, expand);
+  auto output = TokenRowsMeta<Ordered>(rows, mapping, expand, choices);
   if (output.numel() == 0) return output;
-  auto launch = HMC_UTILITY_ARCH35(HmcLaunchTopEight);
-  TORCH_CHECK(launch && UtilityDeviceAttribute<kNpuArchAttribute>(rows.get_device(), "architecture") == 3510,
-              "Top8 rows require the A5 utility provider");
+  auto launch = HMC_UTILITY_ARCH35(HmcLaunchTokenRows);
+  if constexpr (Ordered) {
+    launch = SelectUtility(rows.get_device(), HMC_UTILITY_ARCH22(HmcLaunchTokenRows), launch);
+  } else {
+    TORCH_CHECK(launch && UtilityDeviceAttribute<kNpuArchAttribute>(rows.get_device(), "architecture") == 3510,
+                "Top8 rows require the A5 utility provider");
+  }
   int64_t cores = 0;
   const auto status = aclrtGetDeviceInfo(rows.get_device(), ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
-  TORCH_CHECK(status == ACL_SUCCESS && cores > 0, "cannot query NPU vector cores for Top8 rows");
+  TORCH_CHECK(status == ACL_SUCCESS && cores > 0, "cannot query NPU vector cores for token rows");
   auto stream = c10_npu::getCurrentNPUStream(rows.get_device()).stream(false);
   auto run = [=]() -> int {
-    const auto tokens = mapping.numel() / 8;
+    const auto tokens = mapping.numel() / choices;
     launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
            static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
-           tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered);
+           tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered, choices);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
-  at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);
+  at_npu::native::OpCommand::RunOpApi("HmcTokenRows", run);
   return output;
 }
 
@@ -754,8 +776,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
   const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
   TORCH_CHECK(slots > 0 && slots <= experts / peers,
               "invalid device replica slot budget");
-  TORCH_CHECK(!Moon || (!prefix && peers * slots == experts && top_k == 8),
-              "MoonEP requires Top8, full guest slots and source order");
+  TORCH_CHECK(!Moon || (!prefix && peers * slots == experts && top_k <= 512),
+              "MoonEP requires Top-K <= 512, full guest slots and source order");
   const auto columns = experts + peers * slots;
   TORCH_CHECK(columns <= INT32_MAX / peers - 18, "replica table exceeds INT32");
   const auto width = columns + 3;
@@ -809,20 +831,31 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "bool preserve_token_order=False) "
         "-> (Tensor, Tensor, Tensor, Tensor)");
   m.def("mx_top8_ordered_sum(Tensor rows, Tensor mapping) -> Tensor");
+  m.def("ordered_route_sum(Tensor rows, Tensor mapping, int top_k) -> Tensor");
   m.def("mx_top8_rows(Tensor rows, Tensor mapping, bool expand) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("capacity_replica_route_k64", CapacityReplicaRoute<false>);
   m.impl("moonep_replica_route", CapacityReplicaRoute<true>);
-  m.impl("mx_top8_rows", &TopEightNpu<false>);
+  m.impl("mx_top8_rows", [](const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+    return TokenRowsNpu<false>(rows, mapping, expand, 8);
+  });
+  m.impl("ordered_route_sum", [](const at::Tensor& rows, const at::Tensor& mapping, int64_t choices) {
+    return TokenRowsNpu<true>(rows, mapping, false, choices);
+  });
   m.impl("mx_top8_ordered_sum", [](const at::Tensor& rows, const at::Tensor& mapping) {
-    return TopEightNpu<true>(rows, mapping, false);
+    return TokenRowsNpu<true>(rows, mapping, false, 8);
   });
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
-  m.impl("mx_top8_rows", &TopEightMeta);
+  m.impl("mx_top8_rows", [](const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
+    return TokenRowsMeta<false>(rows, mapping, expand, 8);
+  });
+  m.impl("ordered_route_sum", [](const at::Tensor& rows, const at::Tensor& mapping, int64_t choices) {
+    return TokenRowsMeta<true>(rows, mapping, false, choices);
+  });
   m.impl("mx_top8_ordered_sum", [](const at::Tensor& rows, const at::Tensor& mapping) {
-    return TopEightMeta(rows, mapping, false);
+    return TokenRowsMeta<true>(rows, mapping, false, 8);
   });
 }
 #if HMC_UTILITY_ARCH3510

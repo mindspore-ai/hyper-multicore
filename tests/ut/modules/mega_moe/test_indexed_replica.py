@@ -39,7 +39,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import MXGradientStorage, pack_mx_gradient_return
 from hyper_multicore.modules.mega_moe.transport import bind_runtime_transport
-from hyper_multicore.modules.mega_moe.module import _check_indexed_scratch
+from hyper_multicore.modules.mega_moe.hot_replica.config import check_indexed_scratch
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
@@ -138,11 +138,34 @@ def test_moon_indexed_push(monkeypatch, fusion, dy, replay):
         assert _reduction_span(spec, torch.empty(129 * 8)) == 129 * 8
 
 
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("quant_x,quant_dy", [(True, False), (True, True), (False, True)])
+@pytest.mark.parametrize("fusion", [None, True, False])
+def test_replica_dispatch_precision(monkeypatch, planner, mode, quant_x, quant_dy, fusion):
+    """Resolve exact, standalone and fused routes without coupling X and dY formats."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    bounded = fusion is not None
+    tuning = _replica_options(
+        expert_placement=planner, route_mode="bounded_device" if bounded else "exact",
+        dispatch_mode=mode, device_route_token_bound=8192 if bounded else None,
+        forward_dispatch_dtype="mxfp8" if quant_x else "bf16",
+        backward_dispatch_dtype="mxfp8" if quant_dy else "bf16", fuse_route_metadata=fusion)
+    with closing(_replica_layer(tuning, recompute_options=MegaMoeRecomputeOptions(permute=True))) as layer:
+        config = layer.specification
+        assert config["fuse_route_metadata"] is bool(fusion)
+        assert config["fuse_token_permute"] and config["fuse_token_unpermute"]
+        assert config["indexed_moonep"] == isinstance(planner, MoonEPPlanner)
+        assert config["forward_dispatch_dtype"] == tuning.forward_dispatch_dtype
+        assert config["backward_dispatch_dtype"] == tuning.backward_dispatch_dtype
+        assert config["dispatch_mode"] == mode
+
+
 def test_moon_rejects_expert_order(monkeypatch):
     """An explicit request cannot silently reorder MoonEP's Top8 choices."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     tuning = _replica_options(expert_placement=MoonEPPlanner(), forward_dispatch_dtype="mxfp8")
-    with pytest.raises(ValueError, match="Top8 slot order"):
+    with pytest.raises(ValueError, match="Top-K slot order"):
         _replica_layer(tuning, reduction="expert_order_fp32")
 
 
@@ -236,37 +259,42 @@ def test_indexed_route_scratch_limit():
     """Large planner tables retain device routing outside the fused prologue."""
     spec = {"ep_size": 128, "num_experts": 1024, "replica_slots_per_rank": 4, "fuse_route_metadata": True}
     with pytest.raises(ValueError, match='UB budget'):
-        _check_indexed_scratch(spec, True)
-    _check_indexed_scratch(spec, None)
+        check_indexed_scratch(spec, True)
+    check_indexed_scratch(spec, None)
     assert not spec['fuse_route_metadata']
     # At EP88 the three interval planes fit, but MoonEP's additional cursor exceeds 48 KiB.
     spec.update(ep_size=88, num_experts=704, replica_slots_per_rank=8, fuse_route_metadata=True)
-    _check_indexed_scratch(spec, None)
+    check_indexed_scratch(spec, None)
     assert spec["fuse_route_metadata"]
     spec.update(indexed_moonep=True)
     with pytest.raises(ValueError, match="UB budget"):
-        _check_indexed_scratch(spec, True)
-    _check_indexed_scratch(spec, None)
+        check_indexed_scratch(spec, True)
+    check_indexed_scratch(spec, None)
     assert not spec["fuse_route_metadata"]
 
 
 @pytest.mark.parametrize("cores,moon", [(0, False), (64, False), (1, True)])
-def test_indexed_route_uses_sorted_records_without_mutating_the_wire(cores, moon):
+@pytest.mark.parametrize("tokens,capacity", [(32, 8192), (0, 0)])
+def test_indexed_route_uses_sorted_records_without_mutating_the_wire(cores, moon, tokens, capacity):
     """Only the private sort payload clears the replica participation bits."""
-    spec = SimpleNamespace(compute_split=None, ep_size=8, rank_id=3, hidden_size=512, max_receive_rows=8192,
+    spec = SimpleNamespace(compute_split=None, ep_size=8, rank_id=3, hidden_size=512, max_receive_rows=capacity,
                            top_k=8, num_cube_cores=32, max_local_num_tokens=2048, reduction_cores=cores,
-                           indexed_moonep=moon)
+                           indexed_moonep=moon, fuse_token_permute=True,
+                           dispatch_mode="push", device_route_token_bound=None)
     planner = SimpleNamespace(native_inputs=(None, None, 256 * 1024))
     wire = torch.full((8, 67), 42, dtype=torch.int32)
-    ids = torch.zeros(256, dtype=torch.int32)
+    ids = torch.zeros(tokens * spec.top_k, dtype=torch.int32)
     with patch('hyper_multicore.torch.ops.bounded_indexed_route') as launch:
         launch.return_value = (ids,)
-        mapping, records, order = _indexed_records(ids, torch.ones(32, 8), spec, planner, wire)
+        mapping, records, order, layout = _indexed_records(
+            ids, torch.ones(tokens, 8), spec, planner, wire, None, tokens, capacity)
+    assert launch.call_args.args[4:6] == (max(1, capacity), tokens)
     assert launch.call_args.kwargs["expert_order"] is (bool(cores) and not moon)
     assert order is (mapping if moon else ids if cores else None)
     payload = launch.call_args.args[0]
     assert not payload[:, 2].any()
     assert (wire == 42).all()
+    assert layout is None
     assert mapping.shape == ids.shape and records.numel() == 2 * ids.numel()
 
 

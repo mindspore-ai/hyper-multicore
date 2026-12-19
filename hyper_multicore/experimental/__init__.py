@@ -17,20 +17,23 @@
 These APIs support the documented behavior in the current release, but do not
 carry the compatibility guarantees of the stable model-facing interfaces.
 Importing tuning options does not load the MegaMoe executor or initialize an
-NPU runtime.
+NPU runtime. The built-in planners now live at the package root. Explicit
+legacy imports resolve to the same classes for compatibility.
 """
 
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
-from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
-from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPPlanner
+from hyper_multicore.modules.mega_moe import routing as _routing
 
 from ._mega_moe import (
     CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     PhaseScheduleOptions, VectorScheduleOptions,
 )
 
+HotReplicaPlanner = _routing.HotReplicaPlanner
+MoonEPPlanner = _routing.MoonEPPlanner
+
 __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
-    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "MoonEPPlanner",
+    "BasePlanner", "ExpertPlacement", "PlacementRequest",
 ]

@@ -32,7 +32,7 @@ class HotReplicaPlanner(BasePlanner):
         cross_node_cost: float | None = None,
         preserve_token_order: bool = False,
     ) -> None:
-        """Set placement limits and optionally preserve source order within each MXFP8 slot."""
+        """Set placement limits and optionally retain source order within each physical slot."""
         # Placement settings use exact Python scalar types in their collective configuration key.
         # pylint: disable=unidiomatic-typecheck
         if replica_slots_per_rank is not None and (
@@ -62,7 +62,7 @@ class HotReplicaPlanner(BasePlanner):
 
     @property
     def preserve_token_order(self) -> bool:
-        """Keep each MXFP8 slot in source rank order, including across transfer waves."""
+        """Keep each physical slot in source rank order, including across transfer waves."""
         return self._preserve_token_order
 
     def configuration_key(self) -> str:

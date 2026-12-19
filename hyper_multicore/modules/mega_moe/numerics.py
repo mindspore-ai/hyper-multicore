@@ -99,9 +99,11 @@ class MegaMoeNumericsOptions:
     again. Activation-specific parameters belong to the activation object.
     For A3 BF16 HotReplica, None or "native" always uses BF16 split-expert
     partials; "float32" always uses FP32 partials. Both merge in FP32 and
-    preserve the final parameter gradient dtype.
+    preserve the final parameter gradient dtype. With MegaMoeRoutingOptions,
+    Ascend950 replicas default to FP32 partials for both compute precisions.
+    MXFP8 replicas require FP32 parameter roots and return FP32 dW.
 
-    None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
+    For token_reduction, None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
     for whole-expert indexed MXFP8. Other paths keep "default".
     "expert_order_fp32" reduces routed outputs and input gradients in stable
     expert ID order using segmented FP32 sums. For wide rows with fewer than

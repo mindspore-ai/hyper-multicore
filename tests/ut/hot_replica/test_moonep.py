@@ -26,6 +26,7 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions, MoonEPPlanner
 from hyper_multicore.modules.mega_moe import module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
+from hyper_multicore.modules.mega_moe.hot_replica.config import _placement_options
 from tests.common.native_sources import native_source
 
 
@@ -52,8 +53,16 @@ def test_moon_policy_identity_and_full_slot_budget(monkeypatch):
         _module(monkeypatch, MoonEPPlanner(), before=False)
     with pytest.raises(ValueError, match="device_route_receive_factor"):
         _module(monkeypatch, MoonEPPlanner(), factor=1.0, bound=None)
-    with pytest.raises(ValueError, match="Top8"):
-        _module(monkeypatch, MoonEPPlanner(), top_k=6)
+    with pytest.raises(ValueError, match="Top-K"):
+        _module(monkeypatch, MoonEPPlanner(), top_k=513, home=80)
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 3, 6, 7, 9, 16])
+def test_ordered_choices(monkeypatch, top_k):
+    """Keep slot order when the router arity changes."""
+    layer = _module(monkeypatch, MoonEPPlanner(), top_k=top_k)
+    assert layer.top_k == top_k
+    layer.close()
 
 
 @pytest.mark.parametrize("dispatch", ["push", "pull"])
@@ -92,8 +101,30 @@ def test_hot_order_preserves_limits_and_changes_collective_key(monkeypatch):
     assert a["max_receive_rows"] == b["max_receive_rows"]
     with pytest.raises(TypeError, match="preserve_token_order"):
         HotReplicaPlanner(preserve_token_order=1)
-    with pytest.raises(ValueError, match="MXFP8"):
-        module._placement_options(stable, None, "bf16", 8, 48)
+    bf16 = _placement_options(stable, "shared", "bf16", 8, 48)
+    assert bf16["planner_key"] == b["planner_key"]
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("bound", [None, 512])
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(preserve_token_order=True), MoonEPPlanner()])
+def test_bf16_device_planners(monkeypatch, mode, bound, planner):
+    """Both policies preserve the same physical order for exact and bounded BF16 routing."""
+    monkeypatch.setattr(module, "_resolve_ep_size", lambda _: 4)
+    tuning = MegaMoeTuningOptions(expert_placement=planner, dispatch_mode=mode,
+                                 device_route_token_bound=bound,
+                                 route_mode="exact" if bound is None else "bounded_device")
+    expert = MegaMoeExperts(
+        hidden_size=512, intermediate_size=256, num_experts=32, top_k=8, tuning_options=tuning,
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+    )
+    try:
+        spec = expert._resource_group.specification
+        assert spec["device_replica_planner"] and spec["dispatch_mode"] == mode
+        assert not spec["indexed_moonep"]
+        assert spec["replica_slots_per_rank"] == (8 if isinstance(planner, MoonEPPlanner) else 5)
+    finally:
+        expert.close()
 
 
 def test_device_policy_on_host(tmp_path):
@@ -126,8 +157,12 @@ def test_ordered_reduction_never_falls_back_to_pairwise(monkeypatch):
     spec.top_k = 6
     assert replica_execution._reduce_topk(spec, rows[:6], mapping[:6]) is fallback.return_value
     ordered.assert_called_once()
+    strict = Mock()
+    monkeypatch.setattr(ops, "ordered_route_sum", strict)
+    assert replica_execution._reduce_topk(spec, rows, mapping, ordered_reduction=True) is strict.return_value
+    strict.assert_called_once_with(rows, mapping, 6)
     spec.top_k = 8
-    ordered.side_effect = RuntimeError("invalid mapping")
+    strict.side_effect = RuntimeError("invalid mapping")
     with pytest.raises(RuntimeError, match="invalid mapping"):
-        replica_execution._reduce_topk(spec, rows, mapping.long(), strict_top8=True)
+        replica_execution._reduce_topk(spec, rows, mapping.long(), ordered_reduction=True)
     fallback.assert_called_once()

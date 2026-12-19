@@ -25,15 +25,17 @@ import pytest
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
-from hyper_multicore import MegaMoeExperts
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
+from hyper_multicore import HotReplicaPlanner, MegaMoeExperts, MegaMoeRoutingOptions
+from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import invocation, module, route, resources as resource_module
-from hyper_multicore.modules.mega_moe.hot_replica import checkpoint as replay
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, native
+from hyper_multicore.modules.mega_moe.hot_replica import checkpoint as replay, device_route
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, native, pipeline
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import resources as placement_module
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ReplicaExecutionMode
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import ExpertWeightBinding, PlacementResources
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+
+
 @pytest.mark.parametrize(("precision", "mode", "planner", "ranks", "error", "message"), [
     ("bf16", "push", True, 2, TypeError, "expert_placement"),
     ("bf16", "push", HotReplicaPlanner(), 1, ValueError, "EP group"),
@@ -69,6 +71,130 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
         assert limits == (7, 102, 1.5)
     finally:
         expert.close()
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("factor,slots,capacity", [(None, 5, 5120), (1.6, 3, 6554), (2.0, 2, 8192)])
+def test_device_bf16_budget_matches_common_planner(mode, factor, slots, capacity):
+    """Use the same capacity and slot calculation for BF16 and MXFP8."""
+    tuning = MegaMoeTuningOptions(
+        dispatch_mode=mode, expert_placement=HotReplicaPlanner(), route_mode="bounded_device",
+        device_route_token_bound=512, device_route_receive_factor=factor,
+    )
+    with patch.object(module, "_resolve_ep_size", return_value=4):
+        expert = MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=32, top_k=8, tuning_options=tuning)
+    try:
+        spec = expert._resource_group.specification
+        assert spec["device_replica_planner"] and not spec["fuse_token_permute"]
+        assert spec["dispatch_mode"] == mode
+        assert (spec["replica_slots_per_rank"], spec["max_receive_rows"]) == (slots, capacity)
+    finally:
+        expert.close()
+
+
+def test_single_rank_error_joins_only_the_current_device_protocol():
+    """Use the first binding vote before construction and the count wire afterwards."""
+    options = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), token_bound=64)
+    with patch.object(module, "_resolve_ep_size", return_value=2):
+        layer = MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=16, top_k=8,
+                               routing_options=options)
+    try:
+        hidden = torch.empty(65, 512)
+        ids = torch.empty(65, 8, dtype=torch.int32)
+        with patch.object(layer, "_reject_execution_binding") as reject:
+            with pytest.raises(ValueError, match="token_bound"):
+                layer._prepare_forward_inputs(hidden, ids, ids.float(), ())
+            reject.assert_called_once()
+            reject.reset_mock()
+            with pytest.raises(ValueError, match="offload requires MXFP8"):
+                layer.forward(hidden, ids, ids.float(), expert_weights=(), routed_up_offload=lambda _: None)
+            reject.assert_called_once()
+            reject.reset_mock()
+            placement = Mock()
+            with patch.object(layer._resource_group, "resources", SimpleNamespace(placement=placement)):
+                with pytest.raises(ValueError, match="topk_ids"):
+                    layer._prepare_forward_inputs(hidden, ids[:-1], ids.float(), ())
+            placement.reject_input.assert_called_once()
+            reject.assert_not_called()
+    finally:
+        layer.close()
+
+
+def test_malformed_replica_shape_still_exchanges_a_failed_header():
+    """After first binding, notify every peer without copying device counts to Host."""
+    spec = SimpleNamespace(num_experts=16)
+    manager = SimpleNamespace(device=torch.device("cpu"))
+    placement = SimpleNamespace(route_spec=spec, parent=SimpleNamespace(heap_manager=manager))
+    stream, work = Mock(), Mock()
+    error = ValueError("bad shape")
+    with (
+        patch.object(torch, "npu", create=True, current_stream=Mock(return_value=stream)),
+        patch.object(device_route, "_start_dynamic_gather", return_value=(torch.empty(2, 19), work)) as gather,
+    ):
+        device_route.DevicePlacement.reject_input(placement, error)
+        gather.assert_called_once()
+        payload, got = gather.call_args.args
+        assert got is spec and payload.dtype == torch.int32 and payload.tolist() == [1] + [0] * 18
+        work.wait.assert_called_once()
+        stream.synchronize.assert_called_once()
+        work.wait.side_effect = RuntimeError("device fault")
+        with pytest.raises(ValueError, match="bad shape") as exc:
+            device_route.DevicePlacement.reject_input(placement, error)
+        assert exc.value.__cause__ is work.wait.side_effect
+
+
+def test_ordered_replica_requires_a_compatible_provider():
+    """An old Top8-only build must reject Top6 before the first fused launch."""
+    namespace = SimpleNamespace(capacity_replica_route_k64=Mock(), mx_top8_ordered_sum=Mock())
+    with (
+        patch.object(resource_module.multicore_ops, "_load_native"),
+        patch.object(torch, "ops", SimpleNamespace(hyper_multicore=namespace)),
+    ):
+        resource_module._require_device_route_ops(False, 6)
+        resource_module._require_device_route_ops(True, 8)
+        with pytest.raises(RuntimeError, match="ordered Top-6"):
+            resource_module._require_device_route_ops(True, 6)
+        namespace.ordered_route_sum = Mock()
+        resource_module._require_device_route_ops(True, 6)
+        del namespace.capacity_replica_route_k64
+        with pytest.raises(RuntimeError, match="K64"):
+            resource_module._require_device_route_ops(True, 8)
+
+
+def test_device_bands_probe_rejects_old_boolean_bridge():
+    """Fail before publication on ranks without owner scratch as well as on owners."""
+    spec = SimpleNamespace(precision="bf16", architecture=2201, transport_engine="mte", hidden_size=2560,
+                           intermediate_size=768, local_experts=64, partial_weight_grad_dtype="float32", ep_size=8)
+    bridge = SimpleNamespace(replica_role_words=Mock(), replica_bands=Mock())
+    with patch.object(resource_module, "load_bridge", return_value=bridge):
+        with pytest.raises(RuntimeError, match="device BF16 replica execution"):
+            resource_module._require_device_replica(spec, False, 4)
+        bridge.replica_role_words.assert_not_called()
+        bridge.replica_gradient_bands = Mock()
+        resource_module._require_device_replica(spec, False, 4)
+        bridge.replica_role_words.assert_called_once_with(8, 64, 4)
+
+
+@pytest.mark.parametrize("arch,name", [(2201, "Ascend910_9391"), (3510, "Ascend950")])
+def test_device_bf16_requires_current_backend(arch, name):
+    """An older bridge might exist without device planning or the FP32 return protocol."""
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), dtype=torch.bfloat16)
+    capabilities = {"bf16_pull_runtime_rows": True, "bf16_replica_partials": True}
+    with (
+        patch.object(resource_module, "load_torch_npu"),
+        patch.object(resource_module, "query_npu_arch", return_value=arch),
+        patch.object(torch, "npu", SimpleNamespace(get_device_name=lambda _: name), create=True),
+        patch.object(resource_module, "load_replica_capabilities", return_value=capabilities) as load,
+    ):
+        with pytest.raises(RuntimeError, match="device placement"):
+            resource_module._require_bf16(tensor, dispatch_mode="pull", device=True)
+        load.assert_called_once_with(arch, host_planner=False)
+        capabilities["bf16_device_placement"] = True
+        if arch == 3510:
+            with pytest.raises(RuntimeError, match="gradient return"):
+                resource_module._require_bf16(tensor, device=True)
+            capabilities["bf16_replica_fp32_return"] = True
+        assert resource_module._require_bf16(tensor, dispatch_mode="pull", device=True) == (arch == 2201)
 
 
 def test_host_auto_and_explicit_balance_require_separate_resources():
@@ -108,7 +234,7 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
     with (
         patch.object(resource_module, "load_torch_npu"),
         patch.object(resource_module, "query_npu_arch", return_value=2201),
-        patch.object(torch.npu, "get_device_name", return_value="Ascend910_9391"),
+        patch.object(torch, "npu", SimpleNamespace(get_device_name=lambda _: "Ascend910_9391"), create=True),
         patch.object(native, "validate_native_compatibility", return_value=selected),
         patch.object(resource_module._collective, "exchange", side_effect=lambda value, **_: [value, value]),
     ):
@@ -131,14 +257,14 @@ def test_placement_requires_a3_and_the_optional_native_artifacts(name, arch, mes
     with (
         patch.object(resource_module, "load_torch_npu"),
         patch.object(resource_module, "query_npu_arch", return_value=arch),
-        patch.object(torch.npu, "get_device_name", return_value=name) as device_name,
+        patch.object(torch, "npu", SimpleNamespace(get_device_name=Mock(return_value=name)), create=True) as npu,
         patch.object(native, "validate_native_compatibility", return_value={
             "variant": {}, "manifest": {"architectures": {"arch22": {"npu_arch": 2201}}},
         }) as manifest,
         pytest.raises((RuntimeError, ValueError), match=message),
     ):
-        resource_module._require_a3(tensor)
-    device_name.assert_called_once_with(5)
+        resource_module._require_bf16(tensor)
+    npu.get_device_name.assert_called_once_with(5)
     assert manifest.called == name.startswith("Ascend910_93")
 
 
@@ -217,7 +343,7 @@ def test_configuration_mismatch_fails_before_optional_capability_collective():
 ])
 def test_checkpoint_vote(monkeypatch, case, error, message):
     """Agree on reuse, or converge rank-local failures without preparing a new layout."""
-    monkeypatch.setattr(torch.npu, "current_stream", lambda _device: "stream")
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _device: "stream"), raising=False)
     hidden, probs, ids = torch.ones(1, 4), torch.ones(1, 2), torch.tensor([[0, 1]], dtype=torch.int32)
     counts = torch.ones(2, dtype=torch.int32)
     spec = SimpleNamespace(ep_size=2, ep_group=object(), num_experts=2)
@@ -314,3 +440,22 @@ def test_a3_wide_receive_limit_uses_the_same_plan_as_auto(batch_experts):
         assert (placed.receive_capacity, placed.borrowed_capacity) == (auto.receive_capacity, auto.borrowed_capacity)
         for field in ("virtual_ids", "counts_by_source", "copies"):
             torch.testing.assert_close(getattr(placed, field), getattr(auto, field))
+
+
+@pytest.mark.parametrize("dtype,partial,protocol", [
+    (torch.bfloat16, False, 2), (torch.bfloat16, True, 3), (torch.float32, False, 4),
+])
+def test_gradient_protocol_preserves_root_stride(dtype, partial, protocol):
+    """A rank with no owner scratch still needs the actual width of the destination."""
+    outputs = (torch.empty(0, dtype=dtype), torch.empty(0, dtype=dtype))
+    assert pipeline._gradient_protocol(outputs, partial) == protocol
+
+
+def test_reject_inconsistent_projections():
+    """A shared table cannot safely express two different destination types."""
+    bf16 = torch.empty(0, dtype=torch.bfloat16)
+    fp32 = torch.empty(0, dtype=torch.float32)
+    with pytest.raises(ValueError, match="same BF16 or FP32"):
+        pipeline._gradient_protocol((bf16, fp32), False)
+    with pytest.raises(ValueError, match="BF16 owner output"):
+        pipeline._gradient_protocol((fp32, fp32), True)

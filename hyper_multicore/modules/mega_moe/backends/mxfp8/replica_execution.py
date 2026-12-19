@@ -26,11 +26,11 @@ def _can_use_top8(spec, rows: torch.Tensor, mapping: torch.Tensor) -> bool:
             and mapping.numel() * spec.hidden_size < 1 << 32)
 
 
-def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor, *, strict_top8=False) -> torch.Tensor:
+def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor, *, ordered_reduction=False) -> torch.Tensor:
     """Sum Y and dX in TopK order independently of the replica placement policy."""
     # MoonEP must surface native layout and offset errors instead of changing the reduction order.
-    if strict_top8 or _can_use_top8(spec, rows, mapping):
-        return multicore_ops.mx_top8_ordered_sum(rows, mapping)
+    if ordered_reduction or _can_use_top8(spec, rows, mapping):
+        return multicore_ops.ordered_route_sum(rows, mapping, spec.top_k)
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // spec.top_k, spec.top_k)
 
 
@@ -51,7 +51,7 @@ class MXFP8Execution(RoutedExecution):
         expert_output = routed_buffer[:route.routed_tokens.shape[0]]
         if spec.apply_probs_before_fc2:
             output = _reduce_topk(spec, expert_output, route.unpermute_mapping,
-                                  strict_top8=self.binding.strict_top8)
+                                  ordered_reduction=self.binding.ordered_reduction)
             probability_input = origin
         else:
             if (retain_backward and not pull and source_buffer.numel()
@@ -261,7 +261,7 @@ class MXFP8Execution(RoutedExecution):
                 grad_rows = planes.slice(metadata.source_rows, gradient=True)
                 grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)
             grad_hidden = _reduce_topk(spec, routed_buffer[:metadata.source_rows], mapping,
-                                       strict_top8=self.binding.strict_top8)
+                                       ordered_reduction=self.binding.ordered_reduction)
             shared_grads = None
             if shared is not None:
                 grad_hidden = grad_hidden + shared['dx']

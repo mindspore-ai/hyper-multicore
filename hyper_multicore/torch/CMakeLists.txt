@@ -102,6 +102,7 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/ordered_route_sum.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/mx_top8.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"

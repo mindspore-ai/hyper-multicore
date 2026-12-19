@@ -142,7 +142,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
-    reduction_cores: int = 0  # FP32 reduction segments. One preserves serial Top8, zero uses the default kernel.
+    reduction_cores: int = 0  # FP32 reduction segments. One preserves serial Top-K, zero uses the default kernel.
     prioritize_routed: bool = False
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
@@ -320,10 +320,21 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
 
 
 def _reduction_segments(specification, core_spec):
-    """Use one FP32 segment across all routes for ordered Top8, regardless of token count."""
+    """Use one FP32 segment across all routes for ordered Top-K, regardless of token count."""
     if specification.get("indexed_moonep"):
         return 1
     return core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32" else 0
+
+
+def _bind_partial_gradient_dtype(specification, architecture, max_receive_rows):
+    """Check platform support before selecting the physical gradient accumulator."""
+    bf16_device = specification.get("precision") == "bf16" and specification.get("device_replica_planner")
+    if max_receive_rows is not None and architecture != 3510 and not (bf16_device and architecture == 2201):
+        raise ValueError("Bounded device routing requires Ascend950")
+    partial_dtype = specification.get("partial_weight_grad_dtype")
+    if bf16_device and architecture == 3510 and partial_dtype is None:
+        partial_dtype = "float32"
+    return partial_dtype
 
 
 def bind_mega_moe_spec(
@@ -364,8 +375,7 @@ def bind_mega_moe_spec(
     top_k = specification["top_k"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     max_receive_rows = specification.get("max_receive_rows")
-    if max_receive_rows is not None and architecture != 3510:
-        raise ValueError("Bounded device routing requires Ascend950")
+    partial_dtype = _bind_partial_gradient_dtype(specification, architecture, max_receive_rows)
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,
         hidden_size=specification["hidden_size"],
@@ -381,7 +391,7 @@ def bind_mega_moe_spec(
         indexed_moonep=specification.get("indexed_moonep", False),
         reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
-        partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
+        partial_weight_grad_dtype=partial_dtype,
         dispatch_mode=dispatch_mode,
         expert_weight_layout=specification.get("expert_weight_layout", "EIO"),
         capacity_growth_factor=specification.get("capacity_growth_factor", _DEFAULT_CAPACITY_FACTOR),

@@ -28,6 +28,9 @@ from hyper_multicore.modules.mega_moe.route import _upload_route_tensor
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.shmem._api import _put_sdma
 
+from ..pool import projection_shapes
+from .native import load_bridge
+
 _LINE_WORDS = 16
 _LAUNCH_MAGIC = 0x4D4F4F4E45505752
 _LAUNCH_EXTENSION_VERSION = 1
@@ -42,11 +45,16 @@ def supports_bounded_placement(spec: Any) -> bool:
     return spec.architecture == 2201 and spec.transport_engine == "mte"
 
 
-def projection_shapes(hidden: int, intermediate: int, layout: str) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Return the physical matrix shapes of W13 and W2."""
-    if layout == "EOI":
-        return (2 * intermediate, hidden), (hidden, intermediate)
-    return (hidden, 2 * intermediate), (intermediate, hidden)
+def _gradient_protocol(gradients, bf16_partials):
+    """Encode the TN and owner storage types even for ranks with no outgoing edges."""
+    dtype = gradients[0].dtype
+    if dtype != gradients[1].dtype or dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("Replica gradient projections must use the same BF16 or FP32 output type")
+    if bf16_partials:
+        if dtype != torch.bfloat16:
+            raise ValueError("BF16 partial gradients require a BF16 owner output")
+        return 3
+    return 4 if dtype == torch.float32 else 2
 
 
 def _target_band_rows(columns):
@@ -124,6 +132,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams = []
+        self.peer_bases = None
 
     @property
     def signal_words(self) -> int:
@@ -147,6 +156,7 @@ class ReplicaPipeline:
     def bind(self, storage: torch.Tensor) -> None:
         """Start a fresh epoch sequence on the current symmetric allocation."""
         self.storage = storage
+        self.peer_bases = None
         self.epoch = 0
         self.resident = None
         self.storage.zero_()
@@ -160,6 +170,7 @@ class ReplicaPipeline:
         self.epoch = 0
         self.resident = None
         self.streams.clear()
+        self.peer_bases = None
 
     def plan(
         self, placement: Any, slots: int | None = None,
@@ -175,7 +186,9 @@ class ReplicaPipeline:
                       for slot, source in enumerate(row[:slots]) if source >= 0 and source // home == pool.rank)
         return slots, received, owned
 
-    def begin(self, weights: tuple[torch.Tensor, ...], binding: Any, backward: bool) -> tuple[torch.Tensor, ...]:
+    def begin(
+        self, weights: tuple[torch.Tensor, ...], binding: Any, backward: bool, *, fresh_cast: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """Publish projection epochs directly to their current guest consumers."""
         pool = self.pool
         self.epoch += 1
@@ -190,7 +203,9 @@ class ReplicaPipeline:
         if not backward or self.resident is not binding.token:
             self.resident = None
             snapshot = binding.snapshot
-            if snapshot is None:
+            if snapshot is None and binding.device_role is not None:
+                self._publish_device_weights(weights, binding, record_weights=not fresh_cast)
+            elif snapshot is None:
                 self._publish_weights(weights, binding, ready, rank_lines, backward)
             else:
                 pool.restore_snapshot(snapshot)
@@ -220,6 +235,26 @@ class ReplicaPipeline:
             if len(copies) <= self.pool.local_experts:
                 copies[peer].wait_event(credit_ready)
         return copies[peer]
+
+    def _publish_device_weights(self, weights, binding, *, record_weights):
+        """Use direct peer mappings for this heap and the current materialized weights."""
+        pool = self.pool
+        bridge = load_bridge()
+        if self.peer_bases is None:
+            bases = bridge.replica_bases(self.storage, *pool.leased_banks, pool.rank)
+            self.peer_bases = _words_tensor(bases, pool.device).view(torch.int64)
+        stream = torch.npu.current_stream(pool.device)
+        self.peer_bases.record_stream(stream)
+        binding.device_role.record_stream(stream)
+        # External and unpacked weights can come from a different stream.
+        # A new FP32-to-BF16 cast is already ordered on this launch stream.
+        if record_weights:
+            for weight in weights:
+                weight.record_stream(stream)
+        bridge.publish_weights(binding.device_role, self.peer_bases, *weights, pool.rank, self.epoch,
+                               2 * pool.blocks)
+        stats = pool.statistics
+        stats["device_publications"] = stats.get("device_publications", 0) + 1
 
     def _publish_weights(self, weights, binding, ready, rank_lines, backward):
         """Transfer live owner projections after the guest credits arrive."""
@@ -303,7 +338,6 @@ class ReplicaPipeline:
         self, matrix: int, grad: torch.Tensor, binding: Any, layout: tuple[int, int],
         offsets: tuple[int, int], flags: tuple[int, int], rank_lines: int,
         local_flags: torch.Tensor | None, touched: dict[int, int],
-        edges: list[int], mapping: tuple[int, ...], received: tuple[int, ...],
         *, bf16_partials: bool, retained: list[torch.Tensor],
     ) -> tuple[int, ...]:
         """Build one projection's gradient-band descriptor record."""
@@ -320,22 +354,26 @@ class ReplicaPipeline:
             done_words = pool.blocks * _LINE_WORDS
             local_address = local_flags[matrix * flags[0]:].data_ptr()
             done_address = local_flags[sum(flags) + matrix * done_words:].data_ptr()
-            if not bf16_partials:
+            if binding.device_role is not None:
+                # Only disjoint roles can reuse the guest inbox as owner scratch.
+                if not bf16_partials and grad.dtype == torch.bfloat16:
+                    if binding.ordered_reduction:
+                        raise RuntimeError("MoonEP requires a separate FP32 owner accumulator")
+                    scratch_address = bank[matrix][pool.local_experts:].data_ptr()
+            elif not bf16_partials and grad.dtype == torch.bfloat16:
                 scratch = _gradient_owner_scratch(grad, touched, binding.placement.owner_rows)
                 scratch_address = scratch.data_ptr()
                 retained.append(scratch)
         ack = self.storage[(1 + matrix) * rank_lines:]
-        header = (pool.local_experts, slots, binding.gradient_epoch, rows, columns, per_band, bands,
-                  grad.data_ptr(), guest_address, local_address,
-                  self.storage[offsets[matrix]:].data_ptr(), len(owned), scratch_address,
-                  pool.rank, ack.data_ptr(), done_address)
-        return (*header, *edges, *mapping, *received)
+        return (pool.local_experts, slots, binding.gradient_epoch, rows, columns, per_band, bands,
+                grad.data_ptr(), guest_address, local_address,
+                self.storage[offsets[matrix]:].data_ptr(), len(owned), scratch_address,
+                pool.rank, ack.data_ptr(), done_address)
 
-    def _gradient_table(self, binding, gradients, *, bf16_partials=False):
-        """Bind both projections to the current lease's gradient bands and flags."""
-        pool = self.pool
-        home, cubes = pool.local_experts, pool.blocks
-        _, received, owned = binding.edges
+    @staticmethod
+    def _host_gradient_suffix(plan, home, bf16_partials):
+        """Only legacy host plans append the edge records in Python."""
+        _, received, owned = plan
         if bf16_partials:
             # Group owners while keeping their contributions in peer/slot order.
             owned = sorted(owned, key=lambda edge: edge[2])
@@ -344,26 +382,45 @@ class ReplicaPipeline:
         last = {edge[2]: index for index, edge in enumerate(owned)}
         edges = [value for i, edge in enumerate(owned) for value in (*edge, int(i == last[edge[2]]))]
         mapping = tuple(touched.get(expert, 0) for expert in range(home))
+        return touched, (*edges, *mapping, *received)
+
+    def _gradient_table(self, binding, gradients, *, bf16_partials=False):
+        """Bind both projections to the current lease's gradient bands and flags."""
+        pool = self.pool
+        home, cubes = pool.local_experts, pool.blocks
+        if binding.device_role is None:
+            touched, suffix = self._host_gradient_suffix(binding.edges, home, bf16_partials)
+        else:
+            touched, suffix = {}, ()
         rank_lines = pool.ranks * home * _LINE_WORDS
         bands_start = 3 * rank_lines + 2 * home * _LINE_WORDS
-        band_layouts = tuple(_band_layout(grad.shape[1:]) for grad in gradients)
+        band_layouts = tuple((grad.shape[1], 1) if binding.full_projection else _band_layout(grad.shape[1:])
+                             for grad in gradients)
         flags = tuple(home * bands * cubes * _LINE_WORDS for _, bands in band_layouts)
         offsets = (bands_start, bands_start + flags[0])
         done_words = cubes * _LINE_WORDS
         retained: list[torch.Tensor] = []
         local_flags = (torch.zeros(sum(flags) + 2 * done_words, dtype=torch.int32, device=pool.device)
-                       if owned else None)
+                       if touched or binding.device_role is not None else None)
         if local_flags is not None:
             retained.append(local_flags)
         records = [
             self._projection_gradient_record(
                 matrix, gradients[matrix], binding, band_layouts[matrix], offsets, flags, rank_lines,
-                local_flags, touched, edges, mapping, received, bf16_partials=bf16_partials, retained=retained,
+                local_flags, touched, bf16_partials=bf16_partials, retained=retained,
             )
             for matrix in (1, 0)
         ]
-        protocol = 3 if bf16_partials else 2
-        metadata = _words_tensor((protocol, 3, 3 + len(records[0]), *records[0], *records[1]), pool.device)
+        protocol = _gradient_protocol(gradients, bf16_partials)
+        if binding.device_role is None:
+            second = 3 + len(records[0]) + len(suffix)
+            metadata = _words_tensor((protocol, 3, second, *records[0], *suffix, *records[1], *suffix), pool.device)
+        else:
+            headers = _words_tensor((*records[0], *records[1]), pool.device)
+            binding.device_role.record_stream(torch.npu.current_stream(pool.device))
+            metadata = load_bridge().replica_gradient_bands(binding.device_role, headers, home, protocol)
+            stats = pool.statistics
+            stats["device_gradient_tables"] = stats.get("device_gradient_tables", 0) + 1
         stream = torch.npu.current_stream(pool.device)
         for tensor in (*retained, metadata):
             tensor.record_stream(stream)

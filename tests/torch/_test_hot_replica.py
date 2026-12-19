@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Ascend 910_93 HotReplica placement and checkpoint regression."""
+"""HotReplica placement and checkpoint regression."""
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import timedelta
@@ -26,16 +26,22 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
+from hyper_multicore import (
+    HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions,
+    MegaMoeRoutingOptions, MoonEPPlanner, SiTUGLUParameters, SwiGLUParameters,
+)
+from hyper_multicore.torch import ops as multicore_ops
+from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
+    BasePlanner, ExpertPlacement, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
 )
-from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import as_placement
 from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import select_replica_plan
+from tests.torch._test_mega_moe_device_route import _reject_route_readback
 from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 
 
@@ -66,12 +72,13 @@ def _ep():
         dist.destroy_process_group()
 
 
-def _expert(hidden, intermediate, home, top_k, planner=None, *, group=None, numerics=None, activation=None, **tuning):
+def _expert(hidden, intermediate, home, top_k, planner=None, *, group=None, numerics=None, activation=None,
+            recompute=None, **tuning):
     group = dist.group.WORLD if group is None else group
     return MegaMoeExperts(
         hidden_size=hidden, intermediate_size=intermediate, num_experts=home * dist.get_world_size(group),
         top_k=top_k, ep_group=group, activation=activation, numerics_options=numerics,
-        tuning_options=MegaMoeTuningOptions(expert_placement=planner, **tuning),
+        tuning_options=MegaMoeTuningOptions(expert_placement=planner, **tuning), recompute_options=recompute,
     )
 
 
@@ -89,6 +96,322 @@ def _compare(observed, reference, *, rtol=0, atol=0):
 def _receipt(rank, **fields):
     if result_dir := os.environ.get("HOT_REPLICA_TEST_RESULTS"):
         (Path(result_dir) / f"rank{rank}.json").write_text(json.dumps({"rank": rank, **fields}))
+
+
+def _check_empty_partials(device):
+    """The upper 32 local experts need a separate zero mask, including bit 63."""
+    bridge = load_bridge()
+    ids = torch.arange(64, dtype=torch.int32, device=device)
+    copies = torch.stack((torch.full_like(ids, -1), ids))
+    rows = torch.ones(128, dtype=torch.int64)
+    rows[[0, 31, 34, 63]] = 0
+    role = bridge.replica_role(copies, rows.cumsum(0).to(device), 0, False)
+    scratch = torch.ones((2, 64, 64), dtype=torch.float32, device=device)
+    headers = torch.zeros((2, 16), dtype=torch.int64)
+    headers[:, :5] = torch.tensor([64, 64, 1, 8, 8])
+    for i, projection in enumerate(scratch):
+        headers[i, 12] = projection.data_ptr()
+    packed = headers.view(torch.uint8).flatten().to(device)
+    with pytest.raises(RuntimeError, match="gradient protocol"):
+        bridge.replica_gradient_bands(role, packed, 64, False)
+    # Protocol 2 converts FP32 partials to BF16 owners and requires zeroed owner scratch.
+    table = bridge.replica_gradient_bands(role, packed, 64, 2)
+    assert table.view(torch.int64)[0].item() == 2
+    expected = rows[:64].float().view(1, 64, 1)
+    torch.testing.assert_close(scratch.cpu(), expected.expand_as(scratch), atol=0, rtol=0)
+
+
+def _device_replica_batches(rank, device, hidden, intermediate, home, top_k):
+    """Include empty sources that must still serve as guests and an all-empty step."""
+    def _sample(*shape):
+        return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
+
+    for owner, length in ((rank, 512), (0, (511, 0, 65, 127)[rank]), (2, 1),
+                          (3, (0, 191, 512, 0)[rank]), (0, 0), (rank, 512)):
+        ids = torch.arange(owner * home, owner * home + top_k, dtype=torch.int32, device=device)
+        x = _sample(length, hidden)
+        probs = torch.rand(length, top_k, device=device).softmax(-1).requires_grad_()
+        inputs = x, probs, _sample(home, hidden, 2 * intermediate), _sample(home, intermediate, hidden)
+        yield ids.expand(length, top_k).contiguous(), inputs, torch.randn_like(x) * .2
+
+
+def _reject_first_invalid_source(op, sample, rank):
+    """An invalid peer joins the binding vote and can retry without a device trap."""
+    ids, (hidden, probs, *weights), _ = sample
+    with pytest.raises(ValueError, match="destinations require MXFP8"):
+        op(hidden, ids, probs, expert_weights=weights, weight_grad_buffers=(lambda _: None) if rank == 0 else None)
+    if rank == 0:
+        hidden, ids, probs = (torch.cat((value, value[:1])) for value in (hidden, ids, probs))
+    with pytest.raises(ValueError, match="device_route_token_bound"):
+        op(hidden, ids, probs, expert_weights=weights)
+    assert op._resource_group.resources is None  # pylint: disable=protected-access
+
+
+def test_device_replica_training():
+    """Each backward must retain its own plan when later forwards reverse the placement."""
+    shape = 512, 256, 8, 8
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    with _ep() as (rank, device):
+        torch.manual_seed(1847 + rank)
+        _check_empty_partials(device)
+        for dtype in (None, "float32"):
+            batches = list(_device_replica_batches(rank, device, *shape))
+            options = MegaMoeNumericsOptions(partial_weight_grad_dtype=dtype, apply_probs_before_fc2=dtype is None)
+            with closing(_expert(*shape, numerics=options, dispatch_mode=dispatch)) as ordinary:
+                expected = [_train(ordinary, *batch) for batch in batches]
+            planner = HotReplicaPlanner()
+            with closing(_expert(*shape, planner, numerics=options, dispatch_mode=dispatch,
+                                 route_mode="bounded_device", device_route_token_bound=512,
+                                 device_route_receive_factor=1.60)) as op:
+                _reject_first_invalid_source(op, batches[0], rank)
+                _train(op, *batches[0])
+                with _reject_route_readback():
+                    outputs = [op(x, ids, p, expert_weights=(w1, w2)) for ids, (x, p, w1, w2), _ in batches]
+                    calls = zip(outputs, batches, strict=True)
+                    results = [(out, *torch.autograd.grad(out, inputs, dy))
+                               for out, (_, inputs, dy) in reversed(list(calls))]
+                for actual, reference in zip(reversed(results), expected, strict=True):
+                    _compare(actual, reference, rtol=.02, atol=.002)
+                owner = op._resource_group.resources.placement  # pylint: disable=protected-access
+                assert owner.replica_slots_per_rank == 3
+                assert owner.pool.statistics["device_gradient_tables"] == len(batches) + 1
+                assert owner.pool.statistics["device_publications"] >= len(batches)
+        _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
+
+
+def test_device_replica_checkpoint():
+    """Compare both layouts with exact training, including trusted counts and recomputation."""
+    tokens, hidden, intermediate, home, top_k = 512, 512, 256, 4, 2
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    with _ep() as (rank, device):
+        torch.manual_seed(437 + rank)
+        hidden_states = torch.randn((tokens, hidden), device=device, dtype=torch.bfloat16).requires_grad_()
+        upstream = torch.randn_like(hidden_states) * .02
+        ids = torch.arange(top_k, device=device, dtype=torch.int32).expand(tokens, -1).contiguous()
+        counts = torch.bincount(ids.cpu().flatten().long(), minlength=home * dist.get_world_size()).int().to(device)
+        probs = torch.rand(tokens, top_k, device=device).softmax(-1).requires_grad_()
+        geometry = hidden, intermediate, home, top_k
+        opts = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")
+        for transpose in (False, True):
+            def _weight(rows, columns, eoi=transpose):
+                shape = (home, columns, rows) if eoi else (home, rows, columns)
+                return (torch.randn(shape, device=device, dtype=torch.float32) * .02).requires_grad_()
+
+            inputs = hidden_states, probs, _weight(hidden, 2 * intermediate), _weight(intermediate, hidden)
+            with closing(_expert(*geometry, numerics=opts, dispatch_mode=dispatch)) as reference:
+                expected = _train(reference, ids, inputs, upstream, counts=counts)
+            with closing(_expert(*geometry, HotReplicaPlanner(),
+                                 numerics=opts, dispatch_mode=dispatch, route_mode="bounded_device",
+                                 device_route_token_bound=tokens, device_route_receive_factor=1.60)) as op:
+                def _call(x, p, first, second, executor=op):
+                    return executor(x, ids, p, expert_weights=(first, second), tokens_per_expert=counts)
+
+                output = checkpoint(_call, *inputs, use_reentrant=False)
+                actual = (output, *torch.autograd.grad(output, inputs, upstream))
+                _compare(actual, expected, rtol=.02, atol=.002)
+                for grad, ref in zip(actual[-2:], expected[-2:], strict=True):
+                    # Casting BF16 back to FP32 would pass the dtype check alone.
+                    assert grad.dtype == ref.dtype == torch.float32
+                    assert (grad - ref).norm() <= 1e-5 * ref.norm()
+                pool = op._resource_group.resources.placement.pool  # pylint: disable=protected-access
+                assert pool.statistics["device_publications"] >= 2
+            assert pool.closed
+        _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
+
+
+def _check_ordered_sum(device):
+    """Preserve cancellation-sensitive FP32 addition and round once on both architectures."""
+    for tokens, width, choices in ((0, 64, 8), (1, 64, 8), (131, 5120, 8), (65, 5184, 8), (129, 7168, 8),
+                                   (15, 10304, 8), (301, 64, 1), (133, 5184, 3), (257, 7168, 6), (37, 128, 9),
+                                   (3, 64, 512)):
+        data = torch.randn((tokens * choices, width), dtype=torch.bfloat16)
+        mapping = torch.randperm(tokens * choices, dtype=torch.int32)
+        ordered = data[mapping.long()].view(tokens, choices, width).float()
+        if tokens and choices >= 3:
+            ordered[0, :3, 0] = torch.tensor([2.**25, 1., -2.**25])
+            data[mapping[:3].long(), 0] = ordered[0, :3, 0].bfloat16()
+        expected = ordered[:, 0]
+        for index in range(1, choices):
+            expected = expected + ordered[:, index]
+        result = multicore_ops.ordered_route_sum(data.to(device), mapping.to(device), choices)
+        assert torch.equal(result.cpu().view(torch.int16), (expected + 0.).bfloat16().view(torch.int16))
+
+
+def test_bf16_moon_roles():
+    """Verify a rank that publishes its home weights and receives a guest during the same call."""
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    tokens, hidden, intermediate, home, choices = 256, (7168 if dispatch == "pull" else 512), 256, 8, 8
+    with _ep() as (rank, device):
+        torch.manual_seed(9181 + rank)
+        _check_ordered_sum(device)
+        # Per-expert loads 320/320/320/64 make rank 0 send to 3, then borrow from 1.
+        owner = (rank * tokens + torch.arange(tokens)) // 320
+        ids = (owner[:, None] * home + torch.arange(choices)).int().to(device)
+
+        def _weight(*shape):
+            return (torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
+
+        x = _weight(tokens, hidden)
+        p = torch.rand((tokens, choices), device=device).softmax(-1).requires_grad_()
+        inputs = x, p, _weight(home, hidden, 2 * intermediate), _weight(home, intermediate, hidden)
+        upstream = torch.randn_like(x) * .03
+        opts = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")
+        fields = {"numerics": opts, "dispatch_mode": dispatch}
+        shape = hidden, intermediate, home, choices
+        with closing(_expert(*shape, **fields)) as reference:
+            expected = _train(reference, ids, inputs, upstream)
+        for bound in (None, tokens):
+            routing = MegaMoeRoutingOptions(planner=MoonEPPlanner(), token_bound=bound, dispatch_mode=dispatch)
+            with closing(MegaMoeExperts(
+                    hidden_size=hidden, intermediate_size=intermediate, num_experts=4 * home, top_k=choices,
+                    ep_group=dist.group.WORLD, numerics_options=opts, routing_options=routing)) as op:
+                output = op(x, ids, p, expert_weights=inputs[2:])
+                # Read back the completed diagnostic sample outside the bounded hot path.
+                binding = output.grad_fn.next_functions[0][0].weight_binding
+                assert binding.ordered_reduction
+                copies = binding.placement.copies.cpu()
+                assert (copies[0] // home == 1).any() and (copies[3] // home == 0).any()
+                actual = (output, *torch.autograd.grad(output, inputs, upstream))
+                _compare(actual, expected, rtol=.02, atol=.002)
+                with torch.no_grad():
+                    restored = op(x, ids, p, expert_weights=inputs[2:])
+                _compare((restored,), (output.detach(),))
+        _receipt(rank, dispatch=dispatch, hidden=hidden, arch=query_npu_arch(device.index), dual_role=0)
+
+
+def _check_bf16_replay_batches(op, batches, expected):
+    """Replay older saved inputs after a second forward reused the workspace."""
+    # Construction agrees the process-group manifest on Host once. Audit steady-state calls.
+    _train(op, *batches[0])
+    pending = []
+    with _reject_route_readback():
+        for ids, inputs, upstream in batches:
+            x, probs, *weights = inputs
+            pending.append(op(x, ids, probs, expert_weights=weights))
+    for index in reversed(range(len(batches))):
+        _, inputs, upstream = batches[index]
+        output = pending.pop()
+        actual = (output, *torch.autograd.grad(output, inputs, upstream))
+        for found, want in zip(actual, expected[index], strict=True):
+            assert torch.equal(found.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+def test_bf16_replica_replay():
+    """Preserve all four gradients across independent Dispatch and activation replay."""
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    with _ep() as (rank, device):
+        torch.manual_seed(1920 + rank)
+
+        def _weight(*shape):
+            return (torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
+
+        # Pull also covers a contiguous EOI checkpoint, including K=6.
+        roots = _weight(8, 512, 512), _weight(8, 512, 256) if dispatch == "pull" else _weight(8, 256, 512)
+        batches = []
+        for tokens, spread in ((192 + rank, 8), (129 * rank, 16)):
+            ids = ((torch.arange(tokens)[:, None] + torch.arange(8)) % spread).int().to(device)
+            probs = torch.rand((tokens, 8), device=device).softmax(-1).requires_grad_()
+            inputs = _weight(tokens, 512), probs, *roots
+            batches.append((ids, inputs, torch.randn_like(inputs[0]) * .03))
+        modes = []
+        for planner, pre, choices, parameters in (
+            (HotReplicaPlanner(), False, 8, SwiGLUParameters(clamp_limit=.01, clamp_after_silu=True)),
+            (HotReplicaPlanner(), True, 8, SiTUGLUParameters(beta=.1, linear_beta=.25)),
+            (MoonEPPlanner(), True, 8, None),
+            (MoonEPPlanner(), True, 6, SiTUGLUParameters(beta=.1, linear_beta=0)),
+        ):
+            samples = [(ids[:, :choices].contiguous(), (x, p[:, :choices].contiguous(), *weights), grad)
+                       for ids, (x, p, *weights), grad in batches]
+            numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=pre, partial_weight_grad_dtype="float32")
+            options = {
+                "hidden_size": 512, "intermediate_size": 256, "num_experts": 8 * dist.get_world_size(),
+                "ep_group": dist.group.WORLD, "top_k": choices, "activation": parameters,
+                "numerics_options": numerics,
+                "routing_options": MegaMoeRoutingOptions(planner=planner, dispatch_mode=dispatch, token_bound=224),
+            }
+            with closing(MegaMoeExperts(**options)) as reference:
+                expected = [_train(reference, *batch) for batch in samples]
+            for permute, activation in ((False, True), (True, False), (True, True)):
+                mode = (type(planner).__name__, choices, pre, permute, activation, repr(parameters))
+                print("BF16 selective replay", mode, flush=True)
+                config = MegaMoeRecomputeOptions(permute=permute, activation=activation)
+                with closing(MegaMoeExperts(**options, recompute_options=config)) as op:
+                    _check_bf16_replay_batches(op, samples, expected)
+                modes.append(mode)
+        _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index), replay=modes)
+
+
+def _interleaved_samples(rank, device):
+    """Reverse skew and grow the workspace while an older graph still needs its saved route."""
+    def _weight(*shape):
+        return (torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
+
+    for i, tokens in enumerate((65 + 3 * rank, 4096 - 2 * rank, 256 if rank else 0)):
+        owner = torch.arange(tokens) % 3 + 1 if i == 0 else torch.full((tokens,), i - 1)
+        ids = (owner[:, None] * 8 + torch.arange(8)).int().to(device)
+        p = torch.rand((tokens, 8), device=device).softmax(-1).requires_grad_()
+        x = _weight(tokens, 512).requires_grad_(i != 1)
+        yield ids, (x, p, _weight(8, 512, 512), _weight(8, 256, 512)), torch.randn_like(x) * .03
+
+
+def _differentiable(output, batch, *, retain=False):
+    _, inputs, grad = batch
+    targets = tuple(t for t in inputs if t.requires_grad)
+    return (output, *torch.autograd.grad(output, targets, grad, retain_graph=retain))
+
+
+def _interleave_backward(layers, samples, streams):
+    """Re-enter the first graph after both a newer forward and a newer backward."""
+    pending, results = [], []
+    for index, (ids, inputs, _) in enumerate(samples):
+        with torch.npu.stream(streams[index % 2]):
+            op = layers[index % 2]
+            x, probs, *roots = inputs
+            pending.append(op(x, ids, probs, expert_weights=roots))
+    for step in (0, 2, 1, 0):
+        with torch.npu.stream(streams[step % 2]):
+            results.append(_differentiable(pending[step], samples[step], retain=not results))
+    for stream in streams:
+        stream.synchronize()
+    return results
+
+
+def test_bf16_interleaved_replay():
+    """Share a workspace while changing capacities and streams on delayed backward graphs."""
+    dispatch = os.environ["HOT_REPLICA_DISPATCH_MODE"]
+    with _ep() as (rank, device):
+        torch.manual_seed(3001 + rank)
+        samples = list(_interleaved_samples(rank, device))
+        streams = torch.npu.current_stream(), torch.npu.Stream()
+        streams[1].wait_stream(streams[0])
+        targets = []
+        for planner in (HotReplicaPlanner(), MoonEPPlanner()):
+            route = MegaMoeRoutingOptions(planner=planner, dispatch_mode=dispatch)
+            args = {
+                "hidden_size": 512, "intermediate_size": 256, "top_k": 8, "num_experts": 32,
+                "ep_group": dist.group.WORLD, "routing_options": route,
+                "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+                "tuning_options": MegaMoeTuningOptions(dispatch_split=128, combine_split=128),
+            }
+            with closing(MegaMoeExperts(**args)) as baseline:
+                reference = []
+                for ids, inputs, dy in samples:
+                    output = baseline(inputs[0], ids, inputs[1], expert_weights=inputs[2:])
+                    reference.append(_differentiable(output, (ids, inputs, dy)))
+            for activation in (False, True):
+                print("interleaved", type(planner).__name__, dispatch, activation, flush=True)
+                cfg = MegaMoeRecomputeOptions(permute=True, activation=activation)
+                with closing(MegaMoeExperts(**args, recompute_options=cfg)) as first, \
+                        closing(MegaMoeExperts(**args, recompute_options=cfg)) as second:
+                    layers = first, second
+                    MegaMoeExperts.share_execution_resources(layers)
+                    actual = _interleave_backward(layers, samples, streams)
+                    for observed, index in zip(actual, (0, 2, 1, 0), strict=True):
+                        for value, want in zip(observed, reference[index], strict=True):
+                            assert torch.equal(value.contiguous().view(torch.uint8),
+                                               want.contiguous().view(torch.uint8))
+                targets.append((type(planner).__name__, activation))
+        _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index), interleaved=targets)
 
 
 def _check_guest_weight_waits(events, projection, gmm, home):
@@ -187,10 +510,11 @@ def test_placement_diagnostics():
         _receipt(rank)
 
 
-def _check_checkpoint_placement(op, dispatch_mode, layout):
+def _check_checkpoint_placement(op, dispatch_mode, layout, expected_skips):
     """Check the active protocol and keep the bank for the close assertion."""
     owner = op._resource_group.resources.placement  # pylint: disable=protected-access
-    assert owner.statistics["route_replays"] == owner.statistics["skipped_recomputes"] == 1
+    assert owner.statistics["route_replays"] == 1
+    assert owner.statistics["skipped_recomputes"] == expected_skips
     assert owner.pool is not None, "The hot route must admit a replica"
     assert owner.pool.statistics["fused_gradient_returns"] == 1
     spec = owner.parent.spec
@@ -221,7 +545,9 @@ def test_placement_checkpoint_and_close():
         numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
         with closing(_expert(hidden, intermediate, 4, 2, numerics=numerics)) as ordinary:
             reference = tuple(t.detach().cpu() for t in _train(ordinary, ids, leaves, upstream))
-        with closing(_expert(hidden, intermediate, 4, 2, HotReplicaPlanner(),
+        selective = os.environ.get("HOT_REPLICA_SELECTIVE") == "1"
+        recompute = MegaMoeRecomputeOptions(activation=selective, permute=selective)
+        with closing(_expert(hidden, intermediate, 4, 2, HotReplicaPlanner(), recompute=recompute,
                              numerics=numerics, dispatch_mode=dispatch_mode)) as op:
             def _run(h, p, w13, w2):
                 return op(h, ids, p, expert_weights=(w13, w2))
@@ -231,10 +557,11 @@ def test_placement_checkpoint_and_close():
             out.backward(upstream)
             observed = tuple(t.detach().cpu() for t in (out, *(value.grad for value in leaves)))
             _compare(observed, reference, rtol=.02, atol=.002)
-            pool = _check_checkpoint_placement(op, dispatch_mode, layout)
+            pool = _check_checkpoint_placement(op, dispatch_mode, layout, int(not selective))
             del out
         assert pool.closed
-        _receipt(rank, dispatch_mode=dispatch_mode, layout=layout, route_replays=1, skipped_recomputes=1)
+        _receipt(rank, dispatch_mode=dispatch_mode, layout=layout,
+                 route_replays=1, skipped_recomputes=int(not selective))
 
 
 def test_nonreentrant_checkpoint_replay():
@@ -434,6 +761,7 @@ def test_compact_replica_backward():
             with closing(_expert(*shape, numerics=numerics, dispatch_mode="push", scheduler=dense)) as reference:
                 expected = _train(reference, ids, inputs, upstream)
                 _compare((output, *gradients), expected, rtol=.02, atol=.002)
+        _receipt(rank, compact=True, partial="float32", root="bfloat16")
 
 
 def test_multirank_weight_publication_and_gradient_return():

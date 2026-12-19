@@ -28,10 +28,12 @@ if TYPE_CHECKING:
     from hyper_multicore.modules.mega_gate.module import MegaGate
     from hyper_multicore.modules.mega_mhc.module import MegaMhc
     from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
+    from hyper_multicore.modules.mega_moe.routing import HotReplicaPlanner, MegaMoeRoutingOptions, MoonEPPlanner
 
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+    "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
     "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
@@ -51,6 +53,9 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules.mega_moe.module import (  # pylint: disable=import-outside-toplevel
             MegaMoeExperts as value,
         )
+    elif name in ("MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner"):
+        from hyper_multicore.modules.mega_moe import routing  # pylint: disable=import-outside-toplevel
+        value = getattr(routing, name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value

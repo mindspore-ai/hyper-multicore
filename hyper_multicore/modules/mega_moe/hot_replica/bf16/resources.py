@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
-import weakref
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
@@ -26,7 +25,7 @@ import torch
 
 from hyper_multicore import _collective
 
-from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
+from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
 from hyper_multicore.modules.mega_moe.route import (
     PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
 )
@@ -40,7 +39,9 @@ from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
-from ..mx_gradient import MXGradientPool
+from ..device_route import DevicePlacement
+from ..pool import acquire_bank, release_bank
+from .native import load_bridge
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -145,81 +146,27 @@ class BoundedPlacement:
         return None if self.geometry is None else self.geometry.lower(hidden, ids, inverse)
 
 
-_SHARED_BANKS = weakref.WeakKeyDictionary()
+def _bf16_pool(parent, tensor, extent, dedicated):
+    """Size and instantiate the same BF16 layout for heap planning and execution."""
+    spec, manager = parent.spec, parent.heap_manager
+    pool = SharedExpertPool(
+        tensor, spec.ep_group, spec.local_experts, spec.intermediate_size,
+        spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
+    )
+    if extent is not None:
+        pool.bank_experts = extent
+        pool.pipeline = ReplicaPipeline(pool, shared_layouts=not dedicated)
+    return pool
 
 
-def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False,
-                   mx_guest_slots=None):
-    """Register a HotReplica allocation in the existing MegaMoE heap transaction."""
-    parent = owner.parent
-    spec = parent.spec
-    manager = parent.heap_manager
-    dedicated = owner.dedicated_bank
-    owner_id = id(owner) if dedicated else None
+def _get_mega_bank(hidden, owner, *, tokens, received, preferred_receive=None, pipeline=False):
+    """Both physical layouts use the same contiguous BF16 banks on serial streams."""
     extent = owner.bank_extent if pipeline else None
-    cube_cores = spec.num_cube_cores
-    key = (spec.local_experts, spec.hidden_size, spec.intermediate_size, hidden.dtype, owner_id, extent,
-           cube_cores)
-    if mx_guest_slots is not None:
-        key += (spec.ep_group, spec.expert_weight_layout, spec.transport_engine, mx_guest_slots)
-    with manager.access():
-        banks = _SHARED_BANKS.setdefault(manager, weakref.WeakValueDictionary())
-        pool = banks.get(key)
-        if pool is None or pool.closed:
-            pool_type = SharedExpertPool if mx_guest_slots is None else MXGradientPool
-            options = ({"pipeline": pipeline and dedicated} if mx_guest_slots is None else
-                       {"guest_slots": mx_guest_slots})
-            pool = pool_type(
-                hidden, spec.ep_group, spec.local_experts, spec.intermediate_size,
-                spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
-                **options,
-            )
-            reservation = {
-                "kind": pool.pool_kind, "layout": spec.expert_weight_layout, "local_experts": spec.local_experts,
-            }
-            signature = (
-                pool.pool_kind, spec.local_experts, spec.hidden_size, spec.intermediate_size,
-                str(hidden.dtype), spec.expert_weight_layout, cube_cores,
-            )
-            if pipeline:
-                if not dedicated:
-                    pool.pipeline = ReplicaPipeline(pool, shared_layouts=True)
-                pool.bank_experts = extent
-                signature += (pool.bank_experts,)
-            if mx_guest_slots is not None:
-                signature += (mx_guest_slots,)
-            layout = _WorkspaceLayout(pool.allocation_bytes, signature, spec.local_experts)
-            added = manager.reserve(
-                ((reservation, layout),), allow_resize=True,
-                workspace_growth=(parent.workspace, tokens, received), preferred_receive=preferred_receive,
-            )
-            try:
-                manager.bind(pool, spec, reservation)
-            except Exception:
-                manager.rollback_reservations(added, None)
-                raise
-            try:
-                pool.allocate()
-            except Exception:
-                manager.close_workspace(pool)
-                manager.rollback_reservations(added, None)
-                raise
-            banks[key] = pool
-            pool.owners = set()
-        pool.owners.add(owner)
-        return pool
-
-
-def _release_mega_bank(owner):
-    """Close a bank when its last placement owner has been released."""
-    pool = owner.pool
-    if pool is not None:
-        manager = owner.parent.heap_manager
-        with manager.access():
-            if len(pool.owners) == 1 and owner in pool.owners and not pool.closed:
-                manager.close_workspace(pool)
-            pool.owners.discard(owner)
-            owner.pool = None
+    return acquire_bank(
+        hidden, owner, tokens=tokens, received=received, preferred_receive=preferred_receive,
+        create=lambda: _bf16_pool(owner.parent, hidden, extent, owner.dedicated_bank),
+        key_tail=(SharedExpertPool, extent), signature_tail=(extent,) if pipeline else (),
+    )
 
 
 class PlacementResources:
@@ -449,4 +396,49 @@ class PlacementResources:
             self.bounded.clear()
         if self.wire_cache is not None:
             self.wire_cache.clear()
-        _release_mega_bank(self)
+        release_bank(self)
+
+
+class DeviceBF16Placement(DevicePlacement):
+    """Use the shared device route and the platform BF16 gradient protocol."""
+
+    @staticmethod
+    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, specification) -> int:
+        """Include the mandatory bank in the first adaptive heap reservation."""
+        dedicated = specification.get("replica_bank") == "dedicated"
+        return _bf16_pool(parent, tensor, _bank_extent(parent.spec), dedicated).allocation_bytes
+
+    @property
+    def bank_extent(self):
+        """Match the size reserved before the first symmetric allocation."""
+        return _bank_extent(self.parent.spec)
+
+    def _ensure_pool(self, hidden, plan_tokens, cap):
+        if self.pool is None:
+            self.pool = _get_mega_bank(hidden, self, tokens=plan_tokens, received=cap, pipeline=True)
+
+    def bind_device(self, placement, bands, moon):
+        """The same role tensor drives both weight publication and gradient return."""
+        if bands:
+            raise ValueError("BF16 device placement requires contiguous physical expert rows")
+        spec = self.parent.spec
+        bf16 = spec.partial_weight_grad_dtype != "float32"
+        role = load_bridge().replica_role(
+            placement.copies, placement.route_metadata.group_list, spec.rank_id, bf16,
+        )
+        mode = ReplicaExecutionMode.BF16_BAND if bf16 else ReplicaExecutionMode.FP32_BAND
+        return ExpertWeightBinding(
+            self.pool, placement, spec.expert_weight_layout, mandatory=True, device_role=role, ordered_reduction=moon,
+            execution_mode=mode, fused_slots=placement.borrowed_capacity, full_projection=spec.architecture == 3510,
+        )
+
+    def record_submission(self, mode: ReplicaExecutionMode) -> None:
+        """Count a submitted forward using the final execution protocol."""
+        self.statistics["placements"] += 1
+        mode_key = mode.value + "_bindings"
+        self.statistics[mode_key] = self.statistics.get(mode_key, 0) + 1
+
+
+def _bank_extent(spec):
+    """Owners need one BF16 weight span and one partial dW span per projection."""
+    return (3 if spec.partial_weight_grad_dtype == "float32" else 2) * spec.local_experts

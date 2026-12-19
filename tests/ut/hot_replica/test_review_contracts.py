@@ -31,7 +31,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ExpertWeightB
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import PlacementResources
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
 from hyper_multicore.modules.mega_moe import invocation, resources as resource_module, route
-from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
+from hyper_multicore.modules.mega_moe.hot_replica import device_route, mx_adapter
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
@@ -43,7 +43,7 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 def test_retry_free_skips_an_already_released_symmetric_allocation(monkeypatch):
     pool = SimpleNamespace(weights=("first", "second"), pipeline=None)
     free = Mock(side_effect=[None, RuntimeError("busy"), None])
-    monkeypatch.setattr(bank.shmem, "free", free)
+    monkeypatch.setattr("hyper_multicore.shmem.free", free)
     with pytest.raises(RuntimeError, match="busy"):
         bank.SharedExpertPool._free(pool)  # pylint: disable=protected-access
     assert pool.weights == ("second",)
@@ -262,18 +262,18 @@ def test_mx_bounded_route_keeps_logical_counts_and_workspace_contract(monkeypatc
     ids = torch.arange(4, dtype=torch.int32).reshape(2, 2).repeat(16, 1)
     counts = torch.full((4,), 16, dtype=torch.int32)
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
-    monkeypatch.setattr(mx_adapter, "use_home_prefix", lambda spec: bands)
-    monkeypatch.setattr(mx_adapter, "_permute_bounded_input", Mock(return_value=(hidden, ids)))
-    monkeypatch.setattr(mx_adapter, "_start_dynamic_gather", Mock(return_value=(wire, None)))
-    monkeypatch.setattr(mx_adapter, "_unpack_route_offsets", Mock(return_value=meta))
+    monkeypatch.setattr(adapter, "_home_prefix", lambda spec: bands)
+    monkeypatch.setattr(adapter, "_permute_input", Mock(return_value=(hidden, ids)))
+    monkeypatch.setattr(device_route, "_start_dynamic_gather", Mock(return_value=(wire, None)))
+    monkeypatch.setattr(device_route, "_unpack_route_offsets", Mock(return_value=meta))
 
-    payload = Mock(wraps=mx_adapter._dynamic_route_payload)
-    monkeypatch.setattr(mx_adapter, "_dynamic_route_payload", payload)
+    payload = Mock(wraps=device_route._dynamic_route_payload)
+    monkeypatch.setattr(device_route, "_dynamic_route_payload", payload)
     callbacks = 3 << 17
     mask = (shared_votes << 12) | callbacks
     prepared = adapter.prepare_route(hidden, ids, ids.float(), counts if supply_counts else None, mask,
                                      parent.prepare_auto_workspace)
-    expected_mask = callbacks | (shared_votes << 19) | (1 << 8) | (mx_adapter.HOME_PREFIX if bands else 0)
+    expected_mask = callbacks | (shared_votes << 19) | (1 << 8) | (device_route.HOME_PREFIX if bands else 0)
     assert payload.call_args.args[4] == expected_mask
     assert torch.equal(prepared.tokens_per_expert, counts)
     parent.prepare_auto_workspace.assert_called_once_with(64, 512)

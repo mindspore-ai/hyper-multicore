@@ -24,32 +24,86 @@ import torch.distributed as dist
 from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
+from hyper_multicore.torch import ops as multicore_ops
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
-from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
-from .hot_replica.bf16.resources import PlacementResources
+from .hot_replica.bf16.native import replica_mte_edges, load_bridge, load_replica_capabilities
+from .hot_replica.bf16.resources import DeviceBF16Placement, PlacementResources
 from .hot_replica.mx_adapter import MXPlacementResources
 from .schedule import MX_GRADIENT_CUBE_CORES
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
-def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
-    """Require ascend910_93 within NPU_ARCH=2201 for HotReplica."""
+def _require_bf16(tensor, *, dispatch_mode: str = "push", device: bool = False) -> bool:
+    """Host planning is specific to 910C. Device placement also supports Ascend950."""
     if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
-        raise ValueError("HotReplica requires BF16 input on ascend910_93 (NPU_ARCH=2201)")
+        raise ValueError("BF16 HotReplica requires a BF16 NPU input")
     load_torch_npu()
     index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
     name, arch = torch.npu.get_device_name(index).lower(), query_npu_arch(index)
-    if arch != 2201 or not any(part in name for part in ("910_93", "910c")):
-        raise ValueError(
-            f"HotReplica requires ascend910_93 (NPU_ARCH=2201); "
-            f"device {index} reports {name} and NPU_ARCH={arch}"
-        )
-    capabilities = load_replica_capabilities(arch)
+    is_a3 = arch == 2201 and any(part in name for part in ("910_93", "910c"))
+    if not is_a3 and not (device and arch == 3510):
+        supported = "ascend910_93 or Ascend950" if device else "ascend910_93 (NPU_ARCH=2201)"
+        raise ValueError(f"BF16 HotReplica requires {supported}, device {index} reports {name} and NPU_ARCH={arch}")
+    capabilities = load_replica_capabilities(arch, host_planner=not device)
+    if device and not capabilities.get("bf16_device_placement"):
+        raise RuntimeError("The loaded artifact lacks BF16 device placement")
+    if arch == 3510:
+        if not capabilities.get("bf16_replica_fp32_return"):
+            raise RuntimeError("The loaded Ascend950 artifact lacks BF16 device gradient return")
+        return False
     if dispatch_mode == "pull" and not capabilities.get("bf16_pull_runtime_rows", False):
         raise RuntimeError("BF16 HotReplica Pull on ascend910_93 requires a wheel with runtime-row GET support")
     return bool(capabilities.get("bf16_replica_partials", False))
+
+
+def _without_route_ub(spec):
+    """Only standalone permutations can be lowered without the device UB size."""
+    if (spec.device_replica_planner or spec.route_mode == "bounded_device"
+            or "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype)
+            or spec.shared_single_axis or spec.reduction_cores):
+        raise ValueError(
+            "The selected MegaMoE configuration requires a packaged UB size for every EP device "
+            "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
+        )
+    return replace(spec, fuse_token_permute=False, fuse_token_unpermute=False)
+
+
+def _require_device_route_ops(ordered, top_k):
+    """Check the public placement and reduction contract before entering a kernel."""
+    # A first-use HotReplica call can precede every ordinary Torch operator.
+    multicore_ops._load_native()  # pylint: disable=protected-access
+    if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
+        raise RuntimeError("The loaded artifact lacks K64 replica capacity repair")
+    # Older fused MXFP8 kernels accept MoonEP Top8 only, even for indexed
+    # Push. The general ordered reduction was added with the extended ABI.
+    reduction = "mx_top8_ordered_sum" if top_k == 8 else "ordered_route_sum"
+    if ordered and not hasattr(torch.ops.hyper_multicore, reduction):
+        raise RuntimeError(f"The loaded artifact lacks ordered Top-{top_k} replica reduction")
+
+
+def _require_device_replica(spec, bf16_partials, slots):
+    """Check the selected executor before asymmetric publication."""
+    if spec.precision == "mxfp8":
+        edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
+        if edges_op is None or not edges_op():
+            raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+        return
+    if spec.architecture == 3510 and spec.partial_weight_grad_dtype != "float32":
+        raise ValueError("Ascend950 BF16 HotReplica requires float32 partial weight gradients")
+    if (spec.architecture == 2201 and spec.transport_engine != "mte") or spec.hidden_size * spec.intermediate_size % 16:
+        raise ValueError("Device BF16 HotReplica requires MTE and aligned BF16 projections")
+    if spec.partial_weight_grad_dtype != "float32" and not bf16_partials:
+        raise RuntimeError("The loaded artifact lacks BF16 partial-gradient bands")
+    if 2 * spec.hidden_size * spec.intermediate_size * spec.local_experts > 2**31 - 1:
+        raise ValueError("Device BF16 HotReplica projection offsets must fit INT32")
+    bridge = load_bridge()
+    # Older prototypes accepted a boolean partial dtype and inferred the
+    # destination dtype from a per-rank scratch pointer. Never bind that ABI.
+    if not all(hasattr(bridge, name) for name in ("replica_role_words", "replica_gradient_bands")):
+        raise RuntimeError("The loaded artifact lacks device BF16 replica execution")
+    bridge.replica_role_words(spec.ep_size, spec.local_experts, slots)
 
 
 def _require_mx(tensor, cube_cores):
@@ -66,7 +120,7 @@ def _require_mx(tensor, cube_cores):
 
 def require_capability(
     tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
-    dispatch_mode: str = "push", mx_cube_cores: int | None = None,
+    dispatch_mode: str = "push", mx_cube_cores: int | None = None, device_planner: bool = False,
 ) -> tuple[bool, tuple[int, ...]]:
     """Agree on the device artifacts and node labels before planning any route."""
     local_error, bf16_partials = None, False
@@ -74,7 +128,7 @@ def require_capability(
         if mx_cube_cores is not None:
             _require_mx(tensor, mx_cube_cores)
         else:
-            bf16_partials = _require_a3(tensor, dispatch_mode=dispatch_mode)
+            bf16_partials = _require_bf16(tensor, dispatch_mode=dispatch_mode, device=device_planner)
     except Exception as error:  # pylint: disable=broad-exception-caught
         local_error = error
     try:
@@ -114,28 +168,25 @@ class _MegaMoeExecutionResources:
         self._plans = {}
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
         if not has_route_ub:
-            if (self.spec.device_replica_planner or self.spec.route_mode == "bounded_device"
-                    or "mxfp8" in (self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype)
-                    or self.spec.shared_single_axis or self.spec.reduction_cores):
-                raise ValueError(
-                    "The selected MegaMoE configuration requires a packaged UB size for every EP device "
-                    "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
-                )
-            self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
+            self.spec = _without_route_ub(self.spec)
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
-        mx_placement = self.spec.device_replica_planner
+        device_placement = self.spec.device_replica_planner
+        mx_placement = device_placement and self.spec.precision == "mxfp8"
         replica_bf16_partials = False
         rank_nodes = ()
         if placement:
             replica_bf16_partials, rank_nodes = require_capability(
                 tensor, specification["ep_group"],
                 dispatch_mode=self.spec.dispatch_mode,
-                mx_cube_cores=self.spec.num_cube_cores if mx_placement else None,
+                mx_cube_cores=self.spec.num_cube_cores if mx_placement else None, device_planner=device_placement,
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
-        added_specifications = self._reserve_workspace(tensor, specification, active_specifications, has_route_ub)
+        self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+        device_class = MXPlacementResources if mx_placement else DeviceBF16Placement
+        bank_bytes = device_class.initial_bank_bytes(self, tensor, specification) if device_placement else 0
+        added_specifications = self._reserve_workspace(tensor, active_specifications, has_route_ub, bank_bytes)
         attached = False
         self.plan = None
         self.workspace = None
@@ -153,11 +204,9 @@ class _MegaMoeExecutionResources:
                     config = shmem.debug_state()["config"]
                     if self.spec.transport_engine != "udma" or config["udma_qp_count"] not in (5, 8, 16, 32):
                         raise ValueError("MXFP8 HotReplica requires mte_udma and 5, 8, 16 or 32 UDMA QPs")
-                    edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
-                    if edges_op is None or not edges_op():
-                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
-                    if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
-                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks K64 replica capacity repair")
+                if device_placement:
+                    _require_device_route_ops(specification["ordered_replica"], self.spec.top_k)
+                    _require_device_replica(self.spec, replica_bf16_partials, specification["replica_slots_per_rank"])
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -171,8 +220,10 @@ class _MegaMoeExecutionResources:
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
-            if mx_placement:
-                mte_edges = a5_mte_edges(tensor, self.heap_manager)
+            if device_placement:
+                mte_edges = replica_mte_edges(tensor, self.heap_manager)
+                if not mx_placement and mte_edges:
+                    raise RuntimeError("Device BF16 HotReplica requires direct MTE access between all ranks")
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -181,8 +232,8 @@ class _MegaMoeExecutionResources:
         self._closed = False
         self._workspace_closed = False
         self.placement = None
-        if mx_placement:
-            self.placement = MXPlacementResources(
+        if device_placement:
+            self.placement = device_class(
                 self, replica_slots_per_rank=specification.get("replica_slots_per_rank"),
                 dedicated_bank=specification.get("replica_bank") == "dedicated",
                 receive_percent=specification.get("receive_percent"), rank_nodes=rank_nodes,
@@ -194,7 +245,7 @@ class _MegaMoeExecutionResources:
                 bf16_partials=replica_bf16_partials,
             )
 
-    def _reserve_workspace(self, tensor, specification, active_specifications, has_route_ub):
+    def _reserve_workspace(self, tensor, active_specifications, has_route_ub, bank_bytes):
         """Reserve compatible workspace layouts and the initial replica bank before attaching a runtime."""
         has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
         allow_indexed_dispatch = not has_indexed_dispatch or (
@@ -204,14 +255,6 @@ class _MegaMoeExecutionResources:
             (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
             for item in active_specifications
         )
-        self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
-        bank_bytes = 0
-        if self.spec.device_replica_planner:
-            # Even an empty device plan publishes the guest slot, so the very
-            # first valid invocation always binds a symmetric MX gradient bank.
-            bank_bytes = MXPlacementResources.initial_bank_bytes(
-                self, tensor, specification.get("replica_slots_per_rank"),
-            )
         return self.heap_manager.reserve(
             reservations,
             initial_bank_bytes=bank_bytes,

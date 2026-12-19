@@ -69,11 +69,15 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     offsetof(TCubeTiling, singleCoreK) + sizeof(int32_t) - offsetof(TCubeTiling, Ka);
 
   __aicore__ inline void RunBackward() {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)
     CycleTraceRecorder recorder;
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       replica_launch_ = MulticoreMoE::GetReplicaLaunch(this->runtimeConfigPtr, input_list[TILING_IDX]);
-      replica_bf16_partials_ = MulticoreMoE::UsesBf16ReplicaPartials(replica_launch_);
+#if __NPU_ARCH__ == 2201
+      const auto protocol = MulticoreMoE::ReplicaGradientProtocol(replica_launch_);
+      replica_bf16_partials_ = protocol == MulticoreMoE::kBf16ReplicaGradientTable;
+      replica_fp32_owner_ = protocol == MulticoreMoE::kFp32ReplicaGradientTable;
+#endif
       gradient_bands_[0] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 0);
       gradient_bands_[1] = MulticoreMoE::GetReplicaGradientBands(replica_launch_, 1);
       if (replica_launch_ != nullptr &&
@@ -83,10 +87,17 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     }
     // Reserved merge lanes still participate in the ordinary entry handshake.
     this->Process(recorder);
+#if !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+    ReturnReplicaGradients();
+#endif
 #else
     this->Process();
 #endif
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+  }
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && \
+    !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+  __aicore__ inline void ReturnReplicaGradients() {
     const auto first = gradient_bands_[0];
     if (first == nullptr || worker_id_ % VECTOR_WORKER_STRIDE != 0) return;
     const uint32_t worker = worker_id_ / VECTOR_WORKER_STRIDE;
@@ -102,13 +113,15 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #pragma unroll 1
       for (uint32_t projection = 0; projection < 2; ++projection) {
         MulticoreMoE::ReplicaGradientTrace trace{replica_trace_, 1 - projection, physical_base};
+#if __NPU_ARCH__ == 2201
         if (replica_bf16_partials_) {
           MulticoreMoE::ReturnBf16ReplicaGradientBands(
               gradient_bands_[projection], input_list[19], worker, core_num, ep, trace);
-        } else {
-          MulticoreMoE::ReturnReplicaGradientBands(
-              gradient_bands_[projection], input_list[19], worker, core_num, ep, trace);
+          continue;
         }
+#endif
+        MulticoreMoE::ReturnReplicaGradientBands(
+            gradient_bands_[projection], input_list[19], worker, core_num, ep, trace);
       }
     }
     if (worker_id_ == 0) {
@@ -118,8 +131,8 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
         MulticoreMoE::WaitReplicaGradientAcks(gradient_bands_[projection], ep, trace);
       }
     }
-#endif
   }
+#endif
 
   __aicore__ inline void ExecuteComputeKernel(TaskDesc task_desc) {
     if (!IsMoeTaskOptionsValid(task_desc, WORKSPACE_IDX)) AscendC::Trap();
@@ -164,6 +177,7 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
   CycleTraceRecorder *replica_trace_ = nullptr;
   const __gm__ MulticoreMoE::ReplicaGradientBandRecord *gradient_bands_[2] = {nullptr, nullptr};
   bool replica_bf16_partials_ = false;
+  bool replica_fp32_owner_ = false;
 
   __aicore__ inline bool getTransposeData(uint32_t data) { return data == 1; }
 
@@ -311,13 +325,15 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
       band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));
     } else {
       const uint64_t scratch = MulticoreMoE::GradientBandOwnerScratch(bands, index);
-      if (replica_bf16_partials_) {
-        offset = index * elements * sizeof(bfloat16_t);
+      // Ranks with no outgoing edges have no scratch, even for FP32 partials
+      // targeting BF16 roots. Only the explicit protocol determines the stride.
+      if (replica_bf16_partials_ || replica_fp32_owner_) {
+        // When the public tensor matches the TN output, even a split owner writes it directly.
+        offset = index * elements * (replica_bf16_partials_ ? sizeof(bfloat16_t) : sizeof(float));
         if (scratch != 0) {
           band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));
         }
       } else if (scratch != 0) {
-        if (bands->scratch == 0) AscendC::Trap();
         base = reinterpret_cast<GM_ADDR>(bands->scratch);
         offset = (scratch - 1) * elements * sizeof(float);
         band.flags = reinterpret_cast<GM_ADDR>(MulticoreMoE::GradientBandExpertFlags(bands, index, core_num));
@@ -356,7 +372,11 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && defined(__DAV_CUBE__)
     if constexpr (AscendC::IsSameType<DTYPE_DISPATCH_TARGET, bfloat16_t>::value) {
       GET_TILING_DATA_MEMBER(GMMTilingData, mmTilingData, task_tiling, input_list[task_desc.tiling_data_position]);
-      MulticoreBf16::ExecuteGmmTask<DTYPE_HIDDEN_DW>(task_desc, input_list, this->core_num, task_tiling);
+      const auto output = task_desc.outputs[0].input_position;
+      const auto gradient = output == 6 ? gradient_bands_[0] : (output == 18 ? gradient_bands_[1] : nullptr);
+      const uint32_t projection = task_desc.inputs[1].input_position == 11 ? 0 : 1;
+      MulticoreBf16::ExecuteGmmTask<DTYPE_HIDDEN_DW>(
+          task_desc, input_list, this->core_num, task_tiling, replica_launch_, projection, gradient, replica_trace_);
       return;
     }
 #endif

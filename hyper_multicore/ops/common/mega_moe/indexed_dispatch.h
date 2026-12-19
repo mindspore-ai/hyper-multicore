@@ -526,6 +526,21 @@ __aicore__ inline void ValidateIndexedPullBounds(const MulticoreRuntime::TaskDes
                     static_cast<uint64_t>(launch->local_tokens) * scale_bytes >
                         launch->buffer_bytes[source_scale_slot])) AscendC::Trap();
   if (scale_tail && source_end * scale_bytes > launch->buffer_bytes[packed_scale_slot]) AscendC::Trap();
+  const uint64_t end_bytes = target_end * sizeof(uint32_t);
+  if (launch->buffer_bytes[base + 3] != 0 &&
+       (end_bytes > launch->buffer_bytes[base + 3] || end_bytes > launch->buffer_bytes[base + 4]))
+    AscendC::Trap();
+}
+
+// Relocating experts breaks the one-interval-per-peer invariant of the
+// logical records. Each physical slice owns a disjoint receive range.
+__aicore__ inline GM_ADDR FetchReplicaRecords(GM_ADDR storage, GM_ADDR remote, uint64_t bytes,
+                                               uint64_t target, uint32_t count, uint32_t peer) {
+  constexpr uint32_t kRecordBytes = kIndexedRecordWords * sizeof(uint32_t);
+  if ((target + count) * kRecordBytes > bytes) AscendC::Trap();
+  auto staging = storage + target * kRecordBytes;
+  plane::get_udma<uint8_t>(staging, remote, static_cast<uint64_t>(count) * kRecordBytes, peer, 0);
+  return staging;
 }
 
 __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
@@ -569,7 +584,10 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
   const bool local = slice.peer == plane::my_pe();
   const bool dual_qp = MulticoreRuntime::UsesDualQp(task);
   auto fetch = record_base + source_row * kRecordBytes;
-  if (!local) {
+  if (!local && launch->replica_operands) {
+    fetch = FetchReplicaRecords(inputs[base + 2], fetch, launch->buffer_bytes[base + 2],
+                                target_row, total_rows, slice.peer);
+  } else if (!local) {
     const auto directory = reinterpret_cast<__gm__ const uint32_t *>(inputs[base + 1] + directory_bytes);
     if (!prefetched) {
       PrefetchDispatchRecords(inputs[base + 2], record_base, directory, total_routes,
@@ -582,9 +600,6 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
     fetch = inputs[base + 2] + (directory[2 * ep + slice.peer] + source_row - begin) * kRecordBytes;
   }
   const bool save_route = launch->buffer_bytes[base + 3] != 0;
-  const uint64_t end_bytes = (target_row + total_rows) * sizeof(uint32_t);
-  if (save_route && (end_bytes > launch->buffer_bytes[base + 3] || end_bytes > launch->buffer_bytes[base + 4]))
-    AscendC::Trap();
   const auto probability_plane = IndexedReceivedProbabilities(task, inputs, launch, target_row, total_rows);
   const auto output_base = inputs[task.outputs[0].input_position] + target_row * row_bytes;
   const auto input = inputs[task.inputs[1].input_position];

@@ -8,6 +8,15 @@
 #include "runtime/cycle_trace_recorder.h"
 #include "runtime/runtime_config.hpp"
 
+// MX shares the mapped FP32 adder, but has its own launch record and return protocol.
+// Keep BF16-only code out of both MX translation units.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && \
+    !defined(HMC_MX_INDEXED_FORWARD) && !defined(HMC_MX_INDEXED_BACKWARD)
+#define HMC_BF16_REPLICA_ENABLED 1
+#else
+#define HMC_BF16_REPLICA_ENABLED 0
+#endif
+
 namespace MulticoreMoE {
 
 using MulticoreRuntime::kReplicaFlagLineBytes;
@@ -75,7 +84,7 @@ constexpr uint32_t kReplicaLaunchVersion = 1;
 static_assert(sizeof(ReplicaLaunch) == 80);
 
 __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if HMC_BF16_REPLICA_ENABLED
   using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
   using MulticoreRuntime::RuntimeHeader;
   using MulticoreRuntime::WorkerQueue;

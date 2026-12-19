@@ -767,8 +767,10 @@ def _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_
         return replay_row_plan(spec, cfg, replay_slot, first)
     plan = MxRowPlan(shared_event_start, tile_rows) if row_events else MxRowPlan()
     if forward and spec.fuse_route_metadata:
-        # Remote Pull also joins record publication, scale packing and index staging.
-        joins = 7 if spec.indexed_home_experts or spec.dispatch_mode == 'pull' and spec.ep_size > 1 else 4
+        # Pull publishes source records and packed scales before the remote reads.
+        # Replica planning joins four times and fetches non-contiguous spans directly.
+        remote_pull = spec.dispatch_mode == 'pull' and spec.ep_size > 1
+        joins = (9 if remote_pull else 7) if spec.indexed_home_experts else (7 if remote_pull else 4)
         cfg.all_event_num_triggers[first:first + joins] = [spec.num_cube_cores] * joins
         return replace(plan, route_event=first, route_bound=spec.device_route_token_bound or 0)
     return plan

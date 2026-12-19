@@ -604,7 +604,7 @@ class MXFP8Execution:
         return origin, probabilities
 
     def _launch_replica(self, buffers, runtime, events, weights, route, unpermute_event, mapping=None):
-        """Bind guest operands only while the indexed Push worker owns the shared banks."""
+        """Bind guest operands only while the indexed worker owns the shared banks."""
         if self.binding is None:
             raise RuntimeError("Indexed replica execution requires a placement binding")
         placement = self.binding.placement

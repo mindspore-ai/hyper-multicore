@@ -52,7 +52,7 @@ output = experts(
 
 ## 接口说明
 
-`MegaMoeExperts`、激活和数值配置及 `MegaMoeRecomputeOptions` 从 `hyper_multicore` 导入。
+`MegaMoeExperts`、激活和数值配置、`MegaMoeRecomputeOptions`、`MegaMoeRoutingOptions` 及两种内置规划器均从 `hyper_multicore` 导入。
 实验性执行选项从 `hyper_multicore.experimental` 导入。
 
 | 构造参数 | 默认值 | 用途 |
@@ -66,7 +66,8 @@ output = experts(
 | `preset` | `"aiv_bound"` | [执行预设](#执行预设)。显式传入 `None` 时使用基础配置 |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
 | `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
-| `recompute_options` | `None` | 默认保存前向状态。MXFP8 可配置[选择性重算](#选择性重算) |
+| `recompute_options` | `None` | 默认保存前向状态。BF16 和 MXFP8 Eager 可配置[选择性重算](#选择性重算) |
+| `routing_options` | `None` | 通过 `MegaMoeRoutingOptions` 选择[专家放置](#自适应专家放置)、源上界、通信方向与精度 |
 | `tuning_options` | `None` | 选择[公开实验性配置](#公开实验性调优配置) |
 | `shared_intermediate_size` | `None` | 设为共享专家的激活后宽度 (I_s) 时启用 MXFP8 共享专家，须为 64 的正整数倍 |
 
@@ -99,10 +100,9 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
-使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 BF16 前向通信时使用基础配置。
+通过 `MegaMoeRoutingOptions` 启用 [HotReplica](hot_replica.md) 后，两种内置规划器均可使用索引 Push 或 Pull。整专家模式在满足索引条件时默认传输 MXFP8 前向输入，反向 dY 和重放 X 使用 BF16。`MoonEPPlanner` 固定按原始 Top-K 顺序归约输出与 dX。指定 `preset=None` 可保留基础通信配置。
 
-使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，默认保留 BF16 训练通信。显式指定 `forward_dispatch_dtype="mxfp8"` 可在有界 Push 下使用索引执行器，输出和 dX 始终按 Top8 选择顺序归约。
-`priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
+旧 `MegaMoeTuningOptions(expert_placement=...)` 保持原有预设选择。迁移时请显式指定需要对齐的通信精度、输入重放精度和归并顺序。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
 需要保留 BF16 通信与原归并时可使用 `preset=None` 再按需指定优化。
@@ -133,9 +133,9 @@ FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unsha
 
 ### 自适应专家放置
 
-在支持专家放置的 BF16 和 MXFP8 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
-普通调用默认 Pull。配置专家放置后默认 Push，显式 `dispatch_mode="pull"` 需要与支持副本 Pull 的制品配合。
-模型仍提供逻辑专家参数和原始路由，放置策略负责本轮的副本分配。见 [HotReplica 指南](hot_replica.md)。
+在多 rank EP 组中，可通过 `routing_options=MegaMoeRoutingOptions(planner=HotReplicaPlanner())` 启用内置设备规划。传入 `token_bound` 后按每卡最大输入 token 数预留空间。需要按 MoonEP 均衡策略放置时，选择 `MoonEPPlanner()` 并在 `MegaMoeNumericsOptions` 中指定 `apply_probs_before_fc2=True`。
+
+模型仍提供逻辑专家参数和原始路由。内置规划器支持 A3 和 Ascend 950 的 BF16，以及 Ascend 950 的 MXFP8。自定义 Host 策略与迁移示例见 [HotReplica 指南](hot_replica.md)。
 
 ### 训练框架回调
 
@@ -165,10 +165,10 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
-| [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull、索引 Push 或 HotReplica Push / Pull |
-| HotReplica 专家放置 | — | MTE，默认 Push，可选 Pull¹ | — | UDMA，默认 Push，可选 Pull，FP32 partial dW |
+| [有界设备路由](#设备路由) | Pull | Pull、HotReplica Push | Pull、HotReplica Push | Pull、索引 Push 或 HotReplica Push / Pull |
+| HotReplica 专家放置 | — | MTE，Push / Pull¹ | 直接 MTE 可达，Push / Pull，FP32 partial dW | UDMA，Push / Pull，FP32 partial dW |
 | [共享专家融合](#mxfp8-共享专家) | — | — | — | 支持 |
-| [选择性重算](#选择性重算) | — | — | — | 支持路由输入重放、路由激活重算和共享专家重算 |
+| [选择性重算](#选择性重算) | — | Eager 输入与激活 | Eager 输入与激活 | 路由输入、路由激活和共享专家 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |
 | [路由专家 FC1 激活换出](#训练框架回调) | — | — | — | 支持 |
 | 索引 Dispatch | — | — | — | UDMA、FC2 前加权，支持 Pull 和 Push |
@@ -187,8 +187,8 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
 | 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 仅 MXFP8 前向通信 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
-| HotReplica Push / Pull | BF16 / BF16 | 精确或有界 | — |
-| HotReplica 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 有界 | UDMA 下可开启 |
+| HotReplica 非索引 Push / Pull | BF16 / BF16 | 精确或有界 | — |
+| HotReplica 索引 Push / Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 需满足 Token Wave 通信约束 |
 
 普通MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
 前向 BF16 的 Push 也遵循这一规则。普通 Push 用于不满足索引条件的配置。MXFP8 通信要求索引 Dispatch。
@@ -366,7 +366,7 @@ MXFP8 前加权时，概率乘法在激活量化前执行，dW2 使用 FC2 实�
 
 ### 选择性重算
 
-MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向计算换取前向激活显存。
+BF16 和 MXFP8 的 Eager 路径可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 在反向重放所需任务。路由输入和激活可独立选择，两者都沿用本次前向的映射。BF16 不支持共享专家重算，FX 路径不支持选择性重算。
 
 | 字段 | 默认值 | 效果 |
 | --- | --- | --- |
@@ -375,7 +375,7 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 | `shared` | `"none"` | `"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
 
 使用 `shared="full"` 时，框架需在反向提供共享 FC1 重放所需的前向权重。
-融合共享专家时，普通 MXFP8 索引 Push 和 HotReplica 索引 Push 均可显式设置
+融合共享专家时，普通 MXFP8 和 HotReplica 的索引 Push、Pull 均可显式设置
 `MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")`，同时重放路由输入、路由激活和共享 FC1。
 启用 HotReplica 不会自动更改重算选项。
 整模块 checkpoint 由外部框架控制。依据训练显存和耗时选择覆盖范围。
@@ -453,7 +453,7 @@ return self.experts.forward_fx(
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
 实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。
 
-[Ascend 950 MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 支持 Push 和 Pull，可选内置规划器或面向 PanGu 逐位对照的 [MoonEPPlanner](hot_replica.md#moonepplanner)。精确模式读回落位后的接收摘要，按需扩容。有界模式必须指定源 token 上界。内置 HotReplicaPlanner 在两种模式下均接受 `device_route_receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。MoonEPPlanner 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。两者都支持[有界 MXFP8 索引 Push](hot_replica.md#有界-mxfp8-索引-push) 的核内路由融合。
+[HotReplica](hot_replica.md) 的两种内置规划器均支持精确和有界模式。精确模式读回落位后的接收摘要并按需扩容。有界模式须指定源 token 上界 `token_bound`。`HotReplicaPlanner` 在两种模式下均接受 `receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。`MoonEPPlanner` 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。两者都支持有界 MXFP8 索引 Push 和 Pull 的核内路由融合。
 
 以下容量规则适用于未启用 HotReplica 的路径。
 
@@ -500,7 +500,7 @@ tuning = MegaMoeTuningOptions(
 
 传给 `MegaMoeExperts(tuning_options=tuning, ...)`。该路径要求 UDMA、整专家编排和有界索引 Dispatch。
 全局专家数须能被 EP 大小整除。支持 EP1 和非 2 次幂 EP，融合本身不再限制为 EP32 或 256 个专家。
-实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave 和精确路由不支持此开关。两种 HotReplica 规划器仅在有界 MXFP8 索引 Push 下支持此开关。
+实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave 和精确路由不支持此开关。两种 HotReplica 规划器均可在有界 MXFP8 索引 Push 或 Pull 下使用此开关。
 反向 dY 和重算 X 的通信精度仍由各自选项控制。共享专家融合可独立启用。
 
 前向 `HyperMegaMoeMxfp8` 根据最终 Top-K ID 生成稳定的专家内顺序和反向映射。
@@ -533,7 +533,7 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
 | `route_mode` | `"exact"` | 路由计数策略。可选 `"bounded_device"`，适用范围见[设备路由](#设备路由) |
 | `fuse_route_metadata` | `None` | 仅 `aiv_bound` 在有界索引 Dispatch 上默认开启，见[前向路由准备融合](#前向路由准备融合) |
-| `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填，MXFP8 有界 HotReplica 必填 |
+| `device_route_token_bound` | `None` | 有界索引 Dispatch 每个来源的 token 上界，不等长时必填，所有有界 HotReplica 必填 |
 | `device_route_receive_factor` | `None` | 有界索引 Dispatch 接收容量系数，默认值为 1.25，HotReplica 的自动推算规则见[设备路由](#设备路由) |
 | `expert_placement` | `None` | 传入 [HotReplica Planner](hot_replica.md) 启用自适应专家放置 |
 | `replica_bank` | `"shared"` | HotReplica 缓冲区共享策略，可选 `"dedicated"` |

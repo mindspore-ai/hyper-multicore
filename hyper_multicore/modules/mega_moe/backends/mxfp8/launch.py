@@ -51,7 +51,8 @@ def require_mxfp8_backend() -> None:
 _MX_CAPABILITIES = {
     "indexed_moonep": "fused MoonEP indexed Push",
     "indexed_replica_dual_qp": "dual-QP indexed HotReplica Push",
-    "indexed_replica": "indexed HotReplica Push",
+    "indexed_replica": "indexed HotReplica",
+    "replica_dispatch_v2": "indexed HotReplica Pull or BF16 dispatch",
     "replica_shared": "fused shared experts on the replica worker",
     "before_fc2": "before-FC2 probability weighting",
     "replica_column_replay": "column-only HotReplica replay",
