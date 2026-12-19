@@ -81,6 +81,19 @@ def _framework_callback_mask(precision, gradients, offload):
     return int(gradients is not None) | (int(offload is not None) << 1)
 
 
+def _shared_route_callbacks(resources, hidden, tilings):
+    """Prepare ordinary shared work early. Replicas need the slot count from placement first."""
+    if tilings is None or resources.spec.device_replica_planner:
+        return None, None
+    spec = resources.spec
+    bounded = spec.route_mode == "bounded_device"
+    if not bounded and not (spec.fuse_token_permute and spec.dispatch_mode == "pull"):
+        return None, None
+    prepare = partial(resources.prepare_forward, shared_tilings=tilings)
+    local = partial(resources.prepare_bounded_shared, hidden, tilings) if bounded else None
+    return prepare, local
+
+
 class MegaMoeExperts(MulticoreModule):
     """Execute Router-selected local experts with the Torch MegaMoe kernel.
 
@@ -361,11 +374,11 @@ class MegaMoeExperts(MulticoreModule):
             if group.specification["fuse_route_metadata"] or group.specification["device_replica_planner"]:
                 self._reject_device_input(hidden_states, error)
                 raise
+            self._reset_unbound_layout()
             if self.ep_size == 1 or not isinstance(error, (_InvalidExpertWeights, _InvalidExpertWeightType)):
                 raise
             # Every rank must reach the existing binding/route collective before
             # rejecting a rank-local weight error; otherwise peers may hang.
-            self._reset_unbound_layout()
             return hidden_states.reshape(-1, self.hidden_size), None, None
 
     def forward(
@@ -475,9 +488,9 @@ class MegaMoeExperts(MulticoreModule):
             tokens_per_expert=tokens_per_expert,
         )
         weight_error = weights is None
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("MegaMoe push heap growth and dynamic tokens do not support graph capture")
         try:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("MegaMoe push heap growth and dynamic tokens do not support graph capture")
             resources = self._get_execution_resources(hidden_flat)
         except Exception:
             self._reset_unbound_layout()
@@ -497,20 +510,11 @@ class MegaMoeExperts(MulticoreModule):
             except ValueError as error:
                 if self.ep_size == 1:
                     raise
-                if resources.spec.fuse_route_metadata:
+                if resources.spec.fuse_route_metadata or resources.spec.device_replica_planner:
                     self._reject_device_input(hidden_flat, error)
                     raise
                 tiling_error = error
-        prepare_execution = None
-        prepare_local = None
-        # A replica graph needs the physical slot count selected by prepare_route.
-        if shared_tilings is not None and not resources.spec.device_replica_planner:
-            bounded = resources.spec.route_mode == "bounded_device"
-            indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
-            if bounded or indexed_pull:
-                prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
-            if bounded:
-                prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+        prepare_execution, prepare_local = _shared_route_callbacks(resources, hidden_flat, shared_tilings)
         if framework_callbacks:
             shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(

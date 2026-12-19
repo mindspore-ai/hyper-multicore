@@ -25,7 +25,9 @@ import pytest
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
-from hyper_multicore import HotReplicaPlanner, MegaMoeExperts, MegaMoeRoutingOptions
+from hyper_multicore import (
+    HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRoutingOptions, MoonEPPlanner,
+)
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import invocation, module, route, resources as resource_module
 from hyper_multicore.modules.mega_moe.hot_replica import checkpoint as replay, device_route
@@ -120,6 +122,93 @@ def test_single_rank_error_joins_only_the_current_device_protocol():
                     layer._prepare_forward_inputs(hidden, ids[:-1], ids.float(), ())
             placement.reject_input.assert_called_once()
             reject.assert_not_called()
+    finally:
+        layer.close()
+
+
+def test_rejected_shared_weights_on_one_rank_release_the_first_layout():
+    """Ordinary single-rank execution has no binding vote to undo tentative storage."""
+    with patch.object(module, "_resolve_ep_size", return_value=1):
+        layer = MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=8, top_k=8)
+    hidden = torch.ones(64, 512)
+    layer._pending_layout = "EIO"
+    layer._resource_group.compatibility_key = (layer._base_compatibility_key, "EIO")
+    try:
+        with (
+            patch.object(layer, "_validate_forward_inputs", return_value=(hidden, (hidden, hidden))),
+            pytest.raises(ValueError, match="shared_intermediate_size"),
+        ):
+            layer._prepare_forward_inputs(hidden, None, None, (), (hidden, hidden))
+        assert layer._pending_layout is None
+        assert layer._resource_group.compatibility_key == (layer._base_compatibility_key, None)
+    finally:
+        layer.close()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_capture_rejection_preserves_only_a_bound_layout(bound):
+    """Allow a cold retry to choose its first layout without undoing a warm binding."""
+    options = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), token_bound=64)
+    with patch.object(module, "_resolve_ep_size", return_value=2):
+        layers = [MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=16, top_k=8,
+                                 routing_options=options) for _ in range(2)]
+    layer = layers[0]
+    group = layer._resource_group
+    hidden = torch.ones(64, 512)
+    weights = (hidden, hidden)
+    layer._pending_layout = "EIO"
+    group.compatibility_key = (layer._base_compatibility_key, "EIO")
+    try:
+        with (
+            patch.object(group, "resources", Mock() if bound else None),
+            patch.object(layer, "_prepare_forward_inputs", return_value=(hidden, weights, None)),
+            patch.object(layer, "_get_execution_resources") as bind,
+            patch.object(torch, "npu", create=True, is_current_stream_capturing=Mock(return_value=True)),
+            pytest.raises(RuntimeError, match="graph capture"),
+            layer._prepare_invocation(hidden, None, None, None, weights),
+        ):
+            pytest.fail("graph capture reached the executor")
+        bind.assert_not_called()
+        layout = "EIO" if bound else None
+        assert layer._pending_layout == layout
+        assert group.compatibility_key == (layer._base_compatibility_key, layout)
+        if not bound:
+            MegaMoeExperts.share_execution_resources(layers)
+    finally:
+        for item in layers:
+            item.close()
+
+
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_shared_tiling_error_preserves_device_replica_local_cause(planner, mode):
+    """Reject a bad shared tiling on the active count wire before claiming any workspace."""
+    routing = MegaMoeRoutingOptions(planner=planner, dispatch_mode=mode)
+    with patch.object(module, "_resolve_ep_size", return_value=2):
+        layer = MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=16, top_k=8,
+                               precision="mxfp8", shared_intermediate_size=128, routing_options=routing,
+                               numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
+    hidden = torch.ones(64, 512)
+    weights = (hidden, hidden)
+    error = ValueError("bad shared tiling")
+    resources = SimpleNamespace(spec=SimpleNamespace(fuse_route_metadata=False, device_replica_planner=True),
+                                placement=Mock())
+    try:
+        assert not layer._resource_group.specification["fuse_route_metadata"]
+        with (
+            patch.object(layer._resource_group, "resources", resources),
+            patch.object(layer, "_prepare_forward_inputs", return_value=(hidden, weights, weights)),
+            patch.object(layer, "_get_execution_resources", return_value=resources),
+            patch.object(torch, "npu", create=True, is_current_stream_capturing=Mock(return_value=False)),
+            patch.object(module, "get_backend", return_value=Mock(prepare_shared_tilings=Mock(side_effect=error))),
+            patch.object(module, "prepare_expert_invocation") as prepare,
+            pytest.raises(ValueError, match="bad shared tiling") as exc,
+            layer._prepare_invocation(hidden, hidden, hidden, None, weights, weights),
+        ):
+            pytest.fail("bad tiling reached the executor")
+        assert exc.value is error
+        resources.placement.reject_input.assert_called_once_with(error)
+        prepare.assert_not_called()
     finally:
         layer.close()
 
