@@ -204,4 +204,5 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 - 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#a3-bf16-host-资源重算与诊断)。
 - 性能验证应在代表性负载预热后对比无 planner、planner 选原属、活跃副本三路径的完整前反向与 Host 规划开销。
+- 使用旧 `MegaMoeTuningOptions(expert_placement=...)` 时，两种内置规划器在 MXFP8、UDMA、FC2 前加权下均可指定 Token Wave，即使 X 和 dY 都传 BF16。旧入口的 Wave 默认传 BF16，权重梯度部分和仍需显式指定 FP32。迁移到 `MegaMoeRoutingOptions` 时，若要沿用这些通信和归并设置，可同时选择 `preset=None`，或显式填写各方向精度和 `token_reduction`。
 - 旧独立 Native EP `HotReplica`、`plan_native()`、`source_token_bound`、顶层 `MegaMoePlacementOptions` 及 `MegaMoeExperts(expert_placement=...)` 已退役，内置规划器改用 `routing_options=MegaMoeRoutingOptions(planner=...)`。旧 `device_route_token_bound` 和 `device_route_receive_factor` 分别对应 `token_bound` 和 `receive_factor`。

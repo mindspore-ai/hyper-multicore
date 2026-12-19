@@ -172,6 +172,33 @@ def test_mxfp8_route_resolves_fp32_without_overriding_an_explicit_request(topolo
 
 @pytest.mark.parametrize("mode", ["push", "pull"])
 @pytest.mark.parametrize("bound", [None, 512])
+@pytest.mark.parametrize("planner,order", [
+    (HotReplicaPlanner(), None), (MoonEPPlanner(), None), (HotReplicaPlanner(), "expert_order_fp32"),
+])
+def test_indexed_request_with_bf16_transfers_matches_both_apis(topology, monkeypatch, mode, bound, planner, order):
+    """A wave schedule or an explicit ordered reduction needs indexing even on a BF16 wire."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    topology.update(precision="mxfp8", preset=None, shared_intermediate_size=128,
+                    recompute_options=MegaMoeRecomputeOptions(activation=True, permute=True, shared="full"),
+                    numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True,
+                                                           partial_weight_grad_dtype="float32",
+                                                           token_reduction=order))
+    schedule = {} if order else {"scheduler": MegaMoeSchedulerOptions(policy="token_wave")}
+    options = MegaMoeRoutingOptions(planner=planner, token_bound=bound, dispatch_mode=mode)
+    legacy = MegaMoeTuningOptions(expert_placement=planner, device_route_token_bound=bound, dispatch_mode=mode,
+                                  route_mode="bounded_device" if bound else "exact", **schedule)
+    with closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old, \
+            closing(MegaMoeExperts(**topology, routing_options=options,
+                                   tuning_options=MegaMoeTuningOptions(**schedule))) as new:
+        spec = _spec(old)
+        assert spec == _spec(new)
+        assert spec["fuse_token_permute"] and not spec["fuse_route_metadata"]
+        assert spec["forward_dispatch_dtype"] == spec["backward_dispatch_dtype"] == "bf16"
+        assert spec["input_replay_dtype"] == "bf16" and spec["token_reduction"] == (order or "default")
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("bound", [None, 512])
 def test_explicit_order_enables_indexing_without_changing_wire_precision(topology, mode, bound, monkeypatch):
     """An explicit indexed reduction is sufficient even when no performance preset is selected."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
