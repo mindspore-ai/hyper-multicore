@@ -195,7 +195,7 @@ __aicore__ inline void RunFsGatedRmsNormBwdAiv(
 
     // RMSNorm backward for d_o_attn:
     //   u = d_norm_o * w_norm
-    //   c = (1/D) * sum_d(u * o) * rstd^2
+    //   c = (1/D) * sum_d(u * o) * rstd^3
     //   d_o_attn = rstd * u - c * o
     Mul(tmp1, dyFp, wNormFp, 64, static_cast<uint8_t>(curR), wMul);
     Mul(tmp1[64], dyFp[64], wNormFp[64], 64, static_cast<uint8_t>(curR), wMul);
@@ -207,8 +207,10 @@ __aicore__ inline void RunFsGatedRmsNormBwdAiv(
     PipeBarrier<PIPE_V>();
     WholeReduceSum(dotVec, tmp2, 64, static_cast<int32_t>(curR), 1, 1, 16);
     PipeBarrier<PIPE_V>();
-    // dotVec = mean(u * o) * rstd^2
+    // dotVec = mean(u * o) * rstd^3
     Muls(dotVec, dotVec, invD, curR);
+    PipeBarrier<PIPE_V>();
+    Mul(dotVec, dotVec, rstdVec, curR);
     PipeBarrier<PIPE_V>();
     Mul(dotVec, dotVec, rstdVec, curR);
     PipeBarrier<PIPE_V>();
@@ -217,6 +219,7 @@ __aicore__ inline void RunFsGatedRmsNormBwdAiv(
     // tmp1 = u * rstd (brcbBuf already holds rstdVec!)
     Mul(tmp1, tmp1, brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
     Mul(tmp1[64], tmp1[64], brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
+    PipeBarrier<PIPE_V>();
     // brcbBuf = c
     Brcb(brcbBuf, dotVec, static_cast<uint8_t>((curR + 7U) / 8U), {1, 8});
     PipeBarrier<PIPE_V>();

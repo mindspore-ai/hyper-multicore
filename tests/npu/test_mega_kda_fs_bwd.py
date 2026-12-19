@@ -197,7 +197,7 @@ def test_vs_fp32_oracle():
                 c = _cos(ga, gb)
                 r = _rel_l2(ga, gb)
                 print(f"    {gname:10s}: cos={c:.6f}  rel_l2={r:.5f}")
-                assert c >= 0.998, f"{name}/{mode} {gname} cos={c:.6f} < 0.998"
+                assert c >= 0.999 and r < 0.01, f"{name}/{mode} {gname} cos={c:.6f}, rel_l2={r:.5f} (>= 1%)"
             mode_grads[mode] = grads
 
         # Compare save vs recompute directly
