@@ -6,7 +6,7 @@ HyperMulticore 是面向 Ascend NPU 的 megakernel 编程框架，用于将多�
 kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel 启动，并为计算与通信重叠提供更细粒度的调度。
 
 开发者可以通过计算图或任务组装描述执行过程，也可以通过 PyTorch 接口将已有组件接入模型。
-当前提供 MegaMoE、MegaGate、MegaMHC，以及任务时间线和张量快照诊断工具。
+当前提供 MegaMoE、MegaGate、MegaMHC、MegaKDA，以及任务时间线和张量快照诊断工具。
 
 [Python 接口](hyper_multicore/README.md) · [构建与安装](docs/build.md) ·
 [系统架构](docs/architecture.md) · [模型接入](examples/README.md) · [开发入口](AGENTS.md)
@@ -16,6 +16,7 @@ kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel �
 - **[MegaMoE](docs/mega_moe.md)**：专家并行的分发、专家计算和结果汇合，支持前向与反向。
 - **[MegaGate](docs/mega_gate.md)**：文本与视觉 token 的专家路由。
 - **[MegaMHC](docs/mega_mhc.md)**：四路残差流的混合与归一化。
+- **[MegaKDA](docs/mega_kda.md)**：端到端融合的 Kimi Delta Attention 前反向与 CP 上下文并行。
 - **[诊断工具](docs/diagnostics.md)**：内部任务时间线与张量快照。
 
 ## 快速开始
@@ -63,6 +64,7 @@ source "$(command -v hyper_multicore_set_env.bash)"
 | 准备环境、构建和安装 | [构建指南](docs/build.md) |
 | 接入已有模型与保留参数 | [模型接入与示例](examples/README.md) |
 | 启用 MegaMoE 热点专家副本 | [HotReplica 指南](docs/hot_replica.md)、[设计](docs/design/hot_replica_design.md) |
+| 使用 MegaKDA 与查阅开发记录 | [MegaKDA 指南](docs/mega_kda.md)、[设计与开发记录](docs/design/mega_kda_design.md) |
 | 理解框架的职责与执行方式 | [系统架构](docs/architecture.md) |
 | 了解多核并行与通算融合 | [HyperMulticore 技术博客](docs/blog/hyper_multicore.md) |
 | 采集时间线与检查张量值 | [诊断指南](docs/diagnostics.md) |
