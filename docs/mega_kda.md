@@ -27,7 +27,7 @@
 
 ## 基本用法
 
-先按[构建与安装](build.md)准备 CANN 环境与对应平台的 native payload，并激活 `hyper_multicore_set_env.bash`。
+先按[构建与安装](build.md)准备 CANN 环境与对应平台的 native payload，并激活 `hyper_multicore_set_env.bash`。以下示例均使用通用示意维度。
 
 ### 单卡前反向调用
 
@@ -39,7 +39,7 @@ from hyper_multicore import MegaKda
 device = torch.device("npu:0")
 torch.npu.set_device(device)
 
-S, H, D = 1024, 32, 128
+S, H, D = 256, 4, 128
 mod = MegaKda(
     num_heads=H,
     head_dim=D,
@@ -67,7 +67,7 @@ out.backward(torch.randn_like(out))
 当调用方将 `g_out` 设为 `None` 并传入 `hidden_states` 与 `g_proj_weight` 时，模块自动将 `g_proj` 前向与反向投影调度至 AIC，与短卷积波次并发执行；传入 `o_proj_weight` 时，反向输出投影权重梯度 `dW_o` 与 `GatedRMSNorm` 反向波次并发执行。对非 BF16 或不满足 16 对齐约束的形状，路径自动回退至标准 PyTorch 线性算子。
 
 ```python
-hidden = 4096
+hidden = 512
 x = torch.randn(1, S, hidden, device=device, dtype=torch.bfloat16, requires_grad=True)
 g_proj_w = torch.randn(H * D, hidden, device=device, dtype=torch.bfloat16, requires_grad=True)
 o_proj_w = torch.randn(hidden, H * D, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -81,13 +81,13 @@ out = mod(
 out.backward(torch.randn_like(out))
 ```
 
-### CP=16 分布式与变长调用
+### 多卡 CP 与变长调用
 
 在多卡分布式训练中，通过 `cp_size`、`cp_rank` 与 `cp_group` 启用 SHMEM PrefixSum/SuffixSum；变长场景通过 `cu_seqlens`（或 `cu_seqlens_cpu`）传入全局累计序列长度：
 
 ```python
 mod = MegaKda(
-    num_heads=32,
+    num_heads=H,
     head_dim=128,
     save_mode="save",
     cp_size=world_size,
