@@ -21,7 +21,7 @@ from .planner.moonep import MoonEPPlanner, moon_receive_rows
 from .planner.receive import receive_limit, receive_percent
 
 
-def supports_indexed_replica(tuning, *, stable, preset, wave):
+def supports_indexed_replica(tuning, *, stable, preset, wave, reduction):
     """Separate the transfer dtype from route indexing and preserve legacy defaults."""
     if type(tuning.expert_placement) not in (HotReplicaPlanner, MoonEPPlanner):
         return False
@@ -30,7 +30,7 @@ def supports_indexed_replica(tuning, *, stable, preset, wave):
     if stable:
         # Token Wave uses indexed tasks even with BF16 rows. The whole-expert
         # base preset keeps the packed BF16 path when no indexed option is set.
-        return wave or preset is not None
+        return wave or preset is not None or reduction == "expert_order_fp32"
     return (preset is not None and not wave and isinstance(tuning.expert_placement, HotReplicaPlanner)
             and tuning.route_mode == "bounded_device" and tuning.dispatch_mode in (None, "push")
             and tuning.forward_dispatch_dtype is None)

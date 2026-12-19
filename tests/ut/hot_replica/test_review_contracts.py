@@ -243,12 +243,12 @@ def test_root_serializes_copy_lanes_before_another_bank_submits(monkeypatch):
 def test_mx_bounded_route_keeps_logical_counts_and_workspace_contract(monkeypatch, bands, supply_counts, shared_votes):
     """Exercise real resource signatures and result construction, with a padded token bound."""
     parent = create_autospec(resource_module._MegaMoeExecutionResources, instance=True)
-    parent.spec = SimpleNamespace(ep_size=2, rank_id=1, local_num_tokens=64, max_local_num_tokens=64,
+    parent.spec = SimpleNamespace(ep_size=2, rank_id=1, local_num_tokens=128, max_local_num_tokens=64,
                                   hidden_size=64, fuse_token_permute=False, max_receive_rows=512,
-                                  route_mode="bounded_device",
+                                  route_mode="bounded_device", device_route_token_bound=64,
                                   dispatch_mode="push", num_experts=4, auto_tokens=True, dynamic_tokens=True)
     parent.workspace = Mock()
-    parent.route_spec.return_value = SimpleNamespace(receive_capacity=512, local_num_tokens=64)
+    parent.route_spec.return_value = SimpleNamespace(receive_capacity=512, local_num_tokens=128)
     adapter = mx_adapter.MXPlacementResources(parent, replica_slots_per_rank=1, dedicated_bank=False,
                                               receive_percent=200, rank_nodes=None, mte_edges=None)
     adapter.pool = Mock()
@@ -276,7 +276,7 @@ def test_mx_bounded_route_keeps_logical_counts_and_workspace_contract(monkeypatc
     expected_mask = callbacks | (shared_votes << 19) | (1 << 8) | (device_route.HOME_PREFIX if bands else 0)
     assert payload.call_args.args[4] == expected_mask
     assert torch.equal(prepared.tokens_per_expert, counts)
-    parent.prepare_auto_workspace.assert_called_once_with(64, 512)
+    parent.prepare_auto_workspace.assert_called_once_with(128, 512)
     assert prepared.metadata is meta and prepared.maximum_received_slots == 512
     assert prepared.weight_binding.placement.copies is copies
     expected = wire[:, 6:] if bands else meta.combine_size.view(2, 3)

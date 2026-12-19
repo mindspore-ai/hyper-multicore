@@ -33,7 +33,7 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
 from .heap_manager import _HeapCapacityError
-from .spec import MegaMoeSpec, _align_capacity, _device_route_capacity
+from .spec import MegaMoeSpec, _align_capacity, _device_route_capacity, _route_plan_tokens
 from .workspace import indexed_route_words
 
 if TYPE_CHECKING:
@@ -846,7 +846,7 @@ def _summarize_dynamic_rows(
         raise RuntimeError(
             f"MegaMoe receive capacity overflow: configured_capacity={maximum_capacity}, actual_maximum={maximum}"
         )
-    plan_tokens = max(128, _align_capacity(max(row[1] for row in rows)))
+    plan_tokens = _route_plan_tokens(max(row[1] for row in rows))
     if plan_tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1 or maximum > 2**31 - 1:
         raise RuntimeError("MegaMoe dynamic route exceeds native INT32 size limits")
     return _RouteSummary(max(1, rows[spec.rank_id][6]), plan_tokens, maximum, all_experts_active)
@@ -1465,7 +1465,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
     exact = spec.route_mode == "exact"
     token_bound = spec.device_route_token_bound
     reserved_tokens = tokens if token_bound is None else token_bound
-    plan_tokens = max(128, _align_capacity(reserved_tokens))
+    plan_tokens = _route_plan_tokens(reserved_tokens)
     capacity = 0 if exact else _device_route_capacity(spec, reserved_tokens)
     maximum = capacity
     indexed_dispatch = spec.fuse_token_permute

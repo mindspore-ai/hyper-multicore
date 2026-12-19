@@ -83,9 +83,11 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 - 索引 Dispatch 需要 MXFP8 计算、UDMA 和 FC2 前加权。`forward_dispatch_dtype` 与 `backward_dispatch_dtype` 分开设置。切换 dY 精度可能改变 dW2 的量化输入。
 - `input_replay_dtype="mxfp8"` 要求 `permute=True` 且前向使用 MXFP8 Dispatch。用原始 BF16 X 重放会重新生成列表示，dW1 可能不同。对比 Push 和 Pull 时应固定三项精度。
-- `preset=None` 可保留基础执行配置。关闭梯度记录时，非索引 Push 可在源端将 X 及其 scale 打包为 MXFP8，此优化与上表的训练通信选项独立。
+- `preset=None` 下，`HotReplicaPlanner` 可通过 `token_reduction="expert_order_fp32"` 选择索引执行并传输 BF16 行。`MoonEPPlanner` 保留原始 Top-K 顺序。关闭梯度记录时，非索引 Push 可在源端将 X 及其 scale 打包为 MXFP8，此优化与上表的训练通信选项独立。
 
 Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(policy="token_wave")` 选择调度，方向与三项精度仍由 `routing_options` 指定。两种内置规划器在索引路径上均支持分块，默认通信精度为 BF16。若显式选择前向 MXFP8 并关闭输入重算，前向会保留反向 dW1 需要的列表示。
+
+比较整专家与 Token Wave 时请同时固定三项通信精度和 `MegaMoeNumericsOptions.token_reduction`。`HotReplicaPlanner` 在 `aiv_bound` 整专家索引执行时默认按专家号归约，Token Wave 默认按 Top-K 顺序归约。两种顺序都可确定性执行，浮点加法顺序不同仍可能产生舍入差异。选用 `"default"` 可以与 `MoonEPPlanner` 保持相同的归约顺序。
 
 ### 融合本地共享专家
 
@@ -108,6 +110,8 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 | `forward_dispatch_dtype` | 按执行预设 | 前向 X 的通信精度 |
 | `backward_dispatch_dtype` | 按执行预设 | 反向 dY 的通信精度 |
 | `input_replay_dtype` | 按执行预设 | 选择性重算时的 X 通信精度 |
+
+`token_bound` 限制每卡实际输入行数。调度按计算块对齐输入行数，接收硬限仍用未对齐的 `token_bound` 计算。Pull 可以通过 `MegaMoeTuningOptions(initial_capacity_factor=...)` 多预留工作区。额外空间不增加可接收行数，也不改变调度分块。
 
 同一个模块使用一套路由配置。`routing_options` 可以与 `tuning_options` 的调度、诊断和副本缓冲区选项组合。若后者同时指定规划器、路由模式、容量、方向或通信精度，构造时会报冲突。
 

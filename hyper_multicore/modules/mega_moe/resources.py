@@ -192,6 +192,11 @@ class _MegaMoeExecutionResources:
         self.workspace = None
         try:
             attached = self.heap_manager.attach_runtime()
+            # This probe is itself collective. Never put it after a rank-local
+            # construction step inside the error agreement below.
+            edges = replica_mte_edges(tensor, self.heap_manager) if device_placement else ()
+            if edges and not mx_placement:
+                raise RuntimeError("Device BF16 HotReplica requires direct MTE access between all ranks")
 
             def construct() -> None:
                 """Build and bind local resources before converging construction results."""
@@ -216,14 +221,21 @@ class _MegaMoeExecutionResources:
                 self.workspace.heap_manager = self.heap_manager
                 self.spec = self.heap_manager.workspace_spec(self.workspace)
                 self._token_capacity = self.spec.local_num_tokens
+                self.placement = None
+                if device_placement:
+                    self.placement = device_class(
+                        self, replica_slots_per_rank=specification["replica_slots_per_rank"],
+                        dedicated_bank=specification.get("replica_bank") == "dedicated",
+                        receive_percent=specification["receive_percent"], rank_nodes=rank_nodes, mte_edges=edges,
+                    )
+                elif placement:
+                    self.placement = PlacementResources(
+                        self, specification, shared, rank_nodes=rank_nodes, bf16_partials=replica_bf16_partials,
+                    )
 
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
-            if device_placement:
-                mte_edges = replica_mte_edges(tensor, self.heap_manager)
-                if not mx_placement and mte_edges:
-                    raise RuntimeError("Device BF16 HotReplica requires direct MTE access between all ranks")
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -231,19 +243,6 @@ class _MegaMoeExecutionResources:
             raise
         self._closed = False
         self._workspace_closed = False
-        self.placement = None
-        if device_placement:
-            self.placement = device_class(
-                self, replica_slots_per_rank=specification.get("replica_slots_per_rank"),
-                dedicated_bank=specification.get("replica_bank") == "dedicated",
-                receive_percent=specification.get("receive_percent"), rank_nodes=rank_nodes,
-                mte_edges=mte_edges,
-            )
-        elif placement:
-            self.placement = PlacementResources(
-                self, specification, shared, rank_nodes=rank_nodes,
-                bf16_partials=replica_bf16_partials,
-            )
 
     def _reserve_workspace(self, tensor, active_specifications, has_route_ub, bank_bytes):
         """Reserve compatible workspace layouts and the initial replica bank before attaching a runtime."""

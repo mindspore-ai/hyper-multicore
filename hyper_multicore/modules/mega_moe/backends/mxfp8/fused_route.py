@@ -26,7 +26,7 @@ from hyper_multicore.torch.ops import mx_route_buffers
 from hyper_multicore.modules.mega_moe.route import (
     _INDEXED_SOURCE_MASK, _MXFP8_SOURCE_MASK, _metadata_from_views, PreparedTopKRoute,
 )
-from hyper_multicore.modules.mega_moe.spec import _align_capacity, _device_route_capacity
+from hyper_multicore.modules.mega_moe.spec import _device_route_capacity, _route_plan_tokens
 from .launch import abort_fused_route
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ def _prepare_envelope(resources: Resources, tokens: int) -> tuple[int, int]:
     spec = resources.spec
     bound = spec.device_route_token_bound
     reserved = tokens if bound is None else bound
-    plan_tokens = max(128, _align_capacity(reserved))
+    plan_tokens = _route_plan_tokens(reserved)
     capacity = spec.max_receive_rows if spec.device_replica_planner else _device_route_capacity(spec, reserved)
     resources.prepare_auto_workspace(plan_tokens, capacity)
     return plan_tokens, capacity

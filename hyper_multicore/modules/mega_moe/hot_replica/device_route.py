@@ -14,7 +14,7 @@ from ..route import (
     _dynamic_route_payload, _dynamic_summary, _permute_and_count, _permute_dynamic_pull,
     _permute_topk_input, _start_dynamic_gather, _unpack_route_offsets,
 )
-from ..spec import MegaMoeSpec
+from ..spec import MegaMoeSpec, _route_plan_tokens
 from .pool import release_bank
 from .placement import _LoweredPlacement
 from .planner.hot_replica import HotReplicaPlanner
@@ -208,7 +208,8 @@ class DevicePlacement(ABC):
         if spec.route_mode == "exact":
             outputs, bands, sizes = _exact_geometry(planner, gathered, outputs, active, bands)
         else:
-            sizes = _RouteSummary(active.receive_capacity, spec.local_num_tokens, spec.max_receive_rows)
+            tokens = _route_plan_tokens(spec.device_route_token_bound)
+            sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
 
     def prepare_route(self, hidden, ids, probs, supplied_counts, mask, prepare_workspace, policy=None):

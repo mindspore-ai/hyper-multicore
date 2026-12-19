@@ -101,9 +101,13 @@ def test_single_rank_error_joins_only_the_current_device_protocol():
     try:
         hidden = torch.empty(65, 512)
         ids = torch.empty(65, 8, dtype=torch.int32)
+        layer._pending_layout = "EIO"
+        layer._resource_group.compatibility_key = (layer._base_compatibility_key, "EIO")
         with patch.object(layer, "_reject_execution_binding") as reject:
             with pytest.raises(ValueError, match="token_bound"):
                 layer._prepare_forward_inputs(hidden, ids, ids.float(), ())
+            assert layer._pending_layout is None
+            assert layer._resource_group.compatibility_key == (layer._base_compatibility_key, None)
             reject.assert_called_once()
             reject.reset_mock()
             with pytest.raises(ValueError, match="offload requires MXFP8"):
@@ -459,3 +463,16 @@ def test_reject_inconsistent_projections():
         pipeline._gradient_protocol((bf16, fp32), False)
     with pytest.raises(ValueError, match="BF16 owner output"):
         pipeline._gradient_protocol((fp32, fp32), True)
+
+
+@pytest.mark.parametrize("bound,expected", [(1, 128), (128, 128), (129, 256), (383, 384)])
+def test_replica_plan_ignores_heap_headroom(bound, expected):
+    """Increasing Pull source capacity must not increase the number of scheduled transfer tiles."""
+    spec = SimpleNamespace(route_mode="bounded_device", ep_size=4, rank_id=1, hidden_size=512,
+                           device_route_token_bound=bound, local_num_tokens=2 * expected, max_receive_rows=2048)
+    owner = SimpleNamespace(parent=Mock(), route_spec=spec)
+    owner.parent.route_spec.return_value = SimpleNamespace(receive_capacity=2048)
+    planner = Mock(width=12)
+    _, _, _, summary = device_route.DevicePlacement._plan_geometry(owner, planner, Mock(), False, False, Mock())
+    assert summary.plan_tokens == expected
+    assert summary.maximum == 2048

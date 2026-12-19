@@ -138,7 +138,9 @@ def _resolve_expert_options(precision, activation, numerics, tuning, preset, rec
     replica = tuning.expert_placement is not None
     wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
     if replica and indexed:
-        indexed = supports_indexed_replica(tuning, stable=routing is not None, preset=preset, wave=wave)
+        indexed = supports_indexed_replica(
+            tuning, stable=routing is not None, preset=preset, wave=wave, reduction=numerics.token_reduction,
+        )
     defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica:
@@ -706,9 +708,7 @@ class MegaMoeExperts(MulticoreModule):
                 raise
             # Every rank must reach the existing binding/route collective before
             # rejecting a rank-local weight error; otherwise peers may hang.
-            if group.resources is None:
-                self._pending_layout = None
-                group.compatibility_key = (self._base_compatibility_key, None)
+            self._reset_unbound_layout()
             return hidden_states.reshape(-1, self.hidden_size), None, None
 
     def forward(
@@ -788,6 +788,13 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("MegaMoE FX does not support selective recomputation")
         return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
 
+    def _reset_unbound_layout(self) -> None:
+        """Discard tentative compatibility state on both sides of a failed first binding."""
+        group = self._resource_group
+        if group.resources is None:
+            self._pending_layout = None
+            group.compatibility_key = (self._base_compatibility_key, None)
+
     def _reject_device_input(self, hidden: torch.Tensor, error: Exception) -> None:
         """Join exactly one protocol for a rank-local validation failure."""
         group = self._resource_group
@@ -795,6 +802,7 @@ class MegaMoeExperts(MulticoreModule):
         if self.ep_size == 1 or not (spec["fuse_route_metadata"] or spec["device_replica_planner"]):
             return
         if group.resources is None:
+            self._reset_unbound_layout()
             self._reject_execution_binding(error)
         elif spec["fuse_route_metadata"]:
             group.resources.reject_fused_route(hidden, error)
@@ -812,7 +820,11 @@ class MegaMoeExperts(MulticoreModule):
         weight_error = weights is None
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("MegaMoe push heap growth and dynamic tokens do not support graph capture")
-        resources = self._get_execution_resources(hidden_flat)
+        try:
+            resources = self._get_execution_resources(hidden_flat)
+        except Exception:
+            self._reset_unbound_layout()
+            raise
         shared = {} if shared_expert_weights is None else {"shared_expert_weights": shared_expert_weights}
         shared_tilings = None
         tiling_error = None

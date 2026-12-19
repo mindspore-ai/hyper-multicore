@@ -168,3 +168,22 @@ def test_mxfp8_route_resolves_fp32_without_overriding_an_explicit_request(topolo
     with pytest.raises(ValueError, match="float32 partial"):
         MegaMoeExperts(**topology, tuning_options=MegaMoeTuningOptions(expert_placement=planner),
                        numerics_options=numeric)
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("bound", [None, 512])
+def test_explicit_order_enables_indexing_without_changing_wire_precision(topology, mode, bound, monkeypatch):
+    """An explicit indexed reduction is sufficient even when no performance preset is selected."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    options = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), token_bound=bound, dispatch_mode=mode)
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="expert_order_fp32")
+    with closing(MegaMoeExperts(**topology, preset=None, routing_options=options, precision="mxfp8",
+                                numerics_options=numerics)) as layer:
+        spec = _spec(layer)
+        assert spec["token_reduction"] == "expert_order_fp32"
+        assert spec["fuse_token_permute"] and not spec["fuse_route_metadata"]
+        assert spec["forward_dispatch_dtype"] == spec["backward_dispatch_dtype"] == "bf16"
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    with pytest.raises(ValueError, match="expert_order_fp32"):
+        MegaMoeExperts(**topology, preset=None, routing_options=options, precision="mxfp8",
+                       numerics_options=numerics)

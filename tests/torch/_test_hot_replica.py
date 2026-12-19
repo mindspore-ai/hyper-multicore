@@ -20,6 +20,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
 from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import as_placement
@@ -147,6 +149,26 @@ def _reject_first_invalid_source(op, sample, rank):
     assert op._resource_group.resources is None  # pylint: disable=protected-access
 
 
+def _reject_partial_placement(op, sample, rank):
+    """All peers unwind a late, local placement failure before the next first use."""
+    constructor = DeviceBF16Placement.__init__
+    parents = []
+
+    def fail_one(placement, parent, *args, **kwargs):
+        parents.append(parent)
+        constructor(placement, parent, *args, **kwargs)
+        if rank == 0:
+            raise RuntimeError("injected placement failure")
+
+    with patch.object(DeviceBF16Placement, "__init__", fail_one):
+        with pytest.raises(RuntimeError, match="injected placement failure|resource construction"):
+            _train(op, *sample)
+    parent, = parents
+    assert parent.workspace not in parent.heap_manager.workspaces
+    assert op._resource_group.resources is None  # pylint: disable=protected-access
+    assert op._pending_layout is None  # pylint: disable=protected-access
+
+
 def test_device_replica_training():
     """Each backward must retain its own plan when later forwards reverse the placement."""
     shape = 512, 256, 8, 8
@@ -164,6 +186,8 @@ def test_device_replica_training():
                                  route_mode="bounded_device", device_route_token_bound=512,
                                  device_route_receive_factor=1.60)) as op:
                 _reject_first_invalid_source(op, batches[0], rank)
+                if dispatch == "pull" and dtype is None:
+                    _reject_partial_placement(op, batches[0], rank)
                 _train(op, *batches[0])
                 with _reject_route_readback():
                     outputs = [op(x, ids, p, expert_weights=(w1, w2)) for ids, (x, p, w1, w2), _ in batches]

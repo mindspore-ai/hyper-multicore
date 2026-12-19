@@ -192,6 +192,11 @@ def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
     return rows
 
 
+def _route_plan_tokens(tokens: int) -> int:
+    """Compile a nonempty tile for the logical source envelope, independent of heap headroom."""
+    return max(_COMMUNICATION_SPLIT, _align_capacity(tokens))
+
+
 def _align_capacity(capacity: int) -> int:
     """Align receive capacity to the baseline compute tile, independent of communication tiles."""
     return (
