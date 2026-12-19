@@ -602,93 +602,106 @@ __aicore__ inline void RunFsCpZeroTransitionMix(
 }
 
 // Helper: execute one summary job (head h, columns [colOff .. colOff+N-1], N in {64, 128})
-// computing BOTH B_r[:, colOff..colOff+N-1] and M_r[:, colOff..colOff+N-1] with UB-resident B & M
+// computing BOTH B_r[:, colOff..colOff+N-1] and M_r[:, colOff..colOff+N-1] using BF16 Cube Mmad
+// (FP32 accumulation, FP32 UB-resident B & M, direct GM BF16 reads of w/kg on full 64-row chunks)
 // and C/V overlapped (wB || (wM + dM)).
 __aicore__ inline void RunSummaryJobAic(
     MulticoreKda::KdaRawCubePipe &cube,
-    GM_ADDR myScratch, uint32_t totalChunks, uint32_t N) {
+    __gm__ bfloat16_t *wBase, __gm__ bfloat16_t *kgBase,
+    GM_ADDR myScratch, uint32_t S, uint32_t totalChunks, uint32_t h, uint32_t N) {
   if ASCEND_IS_AIC {
     using namespace AscendC;
     constexpr uint32_t D = 128U;
     constexpr uint32_t CHUNK = 64U;
-    __gm__ float *sW   = reinterpret_cast<__gm__ float *>(myScratch + 0ULL);
-    __gm__ float *sKg  = reinterpret_cast<__gm__ float *>(myScratch + 32768ULL);
-    __gm__ float *sWB  = reinterpret_cast<__gm__ float *>(myScratch + 65536ULL);
-    __gm__ float *sWM  = reinterpret_cast<__gm__ float *>(myScratch + 98304ULL);
-    __gm__ float *sVB  = reinterpret_cast<__gm__ float *>(myScratch + 131072ULL);
-    __gm__ float *sDB  = reinterpret_cast<__gm__ float *>(myScratch + 163840ULL);
-    __gm__ float *sDM  = reinterpret_cast<__gm__ float *>(myScratch + 229376ULL);
-    __gm__ float *sBFp = reinterpret_cast<__gm__ float *>(myScratch + 294912ULL);
-    __gm__ float *sMFp = reinterpret_cast<__gm__ float *>(myScratch + 360448ULL);
+    __gm__ bfloat16_t *sW   = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 0ULL);
+    __gm__ bfloat16_t *sKg  = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 16384ULL);
+    __gm__ float      *sWB  = reinterpret_cast<__gm__ float      *>(myScratch + 32768ULL);
+    __gm__ bfloat16_t *sWM  = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 65536ULL);
+    __gm__ bfloat16_t *sVB  = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 81920ULL);
+    __gm__ float      *sDB  = reinterpret_cast<__gm__ float      *>(myScratch + 98304ULL);
+    __gm__ float      *sDM  = reinterpret_cast<__gm__ float      *>(myScratch + 163840ULL);
+    __gm__ bfloat16_t *sBBf = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 229376ULL);
+    __gm__ bfloat16_t *sMBf = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 262144ULL);
 
-    auto l1W = cube.L1AtFp32(0U);
-    auto l1B = cube.L1AtFp32(32U * 1024U);
-    auto l1M = cube.L1AtFp32(96U * 1024U);
-    auto A = cube.L0AFp32();
-    auto B = cube.L0BFp32();
+    auto l1W  = cube.L1AtBf16(0U);
+    auto l1B  = cube.L1AtBf16(16U * 1024U);
+    auto l1M  = cube.L1AtBf16(48U * 1024U);
+    auto l1Kg = cube.L1AtBf16(80U * 1024U);
+    auto A = cube.L0ABf16();
+    auto B = cube.L0BBf16();
     auto C0 = cube.L0C();
 
-    GlobalTensor<float> wGm, kgGm, wBGm, wMGm, vBGm, dBGm, dMGm, bFpGm, mFpGm;
-    wGm.SetGlobalBuffer(sW, CHUNK * D);
-    kgGm.SetGlobalBuffer(sKg, CHUNK * D);
+    GlobalTensor<float> wBGm, dBGm, dMGm;
+    GlobalTensor<bfloat16_t> wMGm, vBGm, bBfGm, mBfGm;
     wBGm.SetGlobalBuffer(sWB, CHUNK * N);
     wMGm.SetGlobalBuffer(sWM, CHUNK * N);
     vBGm.SetGlobalBuffer(sVB, CHUNK * N);
     dBGm.SetGlobalBuffer(sDB, D * N);
     dMGm.SetGlobalBuffer(sDM, D * N);
-    bFpGm.SetGlobalBuffer(sBFp, D * N);
-    mFpGm.SetGlobalBuffer(sMFp, D * N);
+    bBfGm.SetGlobalBuffer(sBBf, D * N);
+    mBfGm.SetGlobalBuffer(sMBf, D * N);
 
     for (uint32_t c = 0U; c < totalChunks; ++c) {
+      const uint32_t tokStart = c * CHUNK;
+      const bool isFullChunk = (S - tokStart) >= CHUNK;
+      GlobalTensor<bfloat16_t> wSrcGm, kgSrcGm;
+      if (isFullChunk) {
+        wSrcGm.SetGlobalBuffer(wBase + (static_cast<uint64_t>(h) * S + tokStart) * D, CHUNK * D);
+        kgSrcGm.SetGlobalBuffer(kgBase + (static_cast<uint64_t>(h) * S + tokStart) * D, CHUNK * D);
+      } else {
+        wSrcGm.SetGlobalBuffer(sW, CHUNK * D);
+        kgSrcGm.SetGlobalBuffer(sKg, CHUNK * D);
+      }
+
       CrossCoreWaitFlag<0x2, PIPE_MTE2>(0);
-      cube.CopyGmToL1NzFp32(l1W, wGm, CHUNK, D, D, CHUNK);
-      cube.CopyGmToL1NzFp32(l1B, bFpGm, D, N, N, D);
-      cube.CopyGmToL1NzFp32(l1M, mFpGm, D, N, N, D);
+      cube.CopyGmToL1NzBf16(l1W, wSrcGm, CHUNK, D, D, CHUNK);
+      cube.CopyGmToL1NzBf16(l1B, bBfGm, D, N, N, D);
+      cube.CopyGmToL1NzBf16(l1M, mBfGm, D, N, N, D);
+      cube.CopyGmToL1NzBf16(l1Kg, kgSrcGm, CHUNK, D, D, CHUNK);
       cube.WaitMte2ToMte1();
 
-      // 1) wB = w @ B -> signal AIV immediately so vB = u - wB overlaps with wM + dM!
-      cube.LoadL0A_NoT_Fp32(A, l1W, CHUNK, D, CHUNK);
-      cube.LoadL0B_NoT_Fp32(B, l1B, D, N, D, N);
+      // 1) wB = w @ B (BF16 -> FP32 GM) -> signal AIV immediately so vB = u - wB overlaps with wM + dM!
+      cube.LoadL0A_NoT_Bf16(A, l1W, CHUNK, D, CHUNK);
+      cube.LoadL0B_NoT_Bf16(B, l1B, D, N, D);
       cube.WaitMte1ToM();
-      cube.RunMmadFp32(C0, A, B, CHUNK, N, D, true);
+      cube.RunMmadBf16(C0, A, B, CHUNK, N, D, true);
       cube.WaitMToMte1();
       cube.WaitMToFix();
       cube.StoreFp32Gm(wBGm, C0, CHUNK, N, N);
       cube.WaitFixToM();
       CrossCoreSetFlag<0x2, PIPE_FIX>(1);
 
-      // 2) wM = w @ M (A = w still in L0A!)
-      cube.LoadL0B_NoT_Fp32(B, l1M, D, N, D, N);
+      // 2) wM = w @ M (BF16 -> BF16 GM; A = w still in L0A!)
+      cube.LoadL0B_NoT_Bf16(B, l1M, D, N, D);
       cube.WaitMte1ToMte2();
       cube.WaitMte1ToM();
-      cube.RunMmadFp32(C0, A, B, CHUNK, N, D, true);
+      cube.RunMmadBf16(C0, A, B, CHUNK, N, D, true);
       cube.WaitMToMte1();
       cube.WaitMToFix();
-      cube.StoreFp32Gm(wMGm, C0, CHUNK, N, N);
+      cube.StoreBf16Gm(wMGm, C0, CHUNK, N, N);
       cube.WaitFixToM();
       PipeBarrier<PIPE_ALL>();
 
-      // 3) dM = kg^T @ wM (still overlapped with AIV vB = u - wB!)
-      cube.CopyGmToL1NzFp32(l1W, kgGm, CHUNK, D, D, CHUNK);
-      cube.CopyGmToL1NzFp32(l1M, wMGm, CHUNK, N, N, CHUNK);
+      // 3) dM = kg^T @ wM (BF16 -> FP32 GM; l1Kg already prefetched in L1!)
+      cube.CopyGmToL1NzBf16(l1M, wMGm, CHUNK, N, N, CHUNK);
       cube.WaitMte2ToMte1();
-      cube.LoadL0A_Trans_Fp32(A, l1W, D, CHUNK, CHUNK, D);
-      cube.LoadL0B_NoT_Fp32(B, l1M, CHUNK, N, CHUNK, N);
+      cube.LoadL0A_Trans_Bf16(A, l1Kg, D, CHUNK, CHUNK);
+      cube.LoadL0B_NoT_Bf16(B, l1M, CHUNK, N, CHUNK);
       cube.WaitMte1ToM();
-      cube.RunMmadFp32(C0, A, B, D, N, CHUNK, true);
+      cube.RunMmadBf16(C0, A, B, D, N, CHUNK, true);
       cube.WaitMToMte1();
       cube.WaitMToFix();
       cube.StoreFp32Gm(dMGm, C0, D, N, N);
       cube.WaitFixToM();
 
-      // 4) dB = kg^T @ vB (A = kg^T still resident in L0A!)
+      // 4) dB = kg^T @ vB (BF16 -> FP32 GM; A = kg^T still resident in L0A!)
       CrossCoreWaitFlag<0x2, PIPE_MTE2>(2);
-      cube.CopyGmToL1NzFp32(l1B, vBGm, CHUNK, N, N, CHUNK);
+      cube.CopyGmToL1NzBf16(l1B, vBGm, CHUNK, N, N, CHUNK);
       cube.WaitMte2ToMte1();
-      cube.LoadL0B_NoT_Fp32(B, l1B, CHUNK, N, CHUNK, N);
+      cube.LoadL0B_NoT_Bf16(B, l1B, CHUNK, N, CHUNK);
       cube.WaitMte1ToMte2();
       cube.WaitMte1ToM();
-      cube.RunMmadFp32(C0, A, B, D, N, CHUNK, true);
+      cube.RunMmadBf16(C0, A, B, D, N, CHUNK, true);
       cube.WaitMToMte1();
       cube.WaitMToFix();
       cube.StoreFp32Gm(dBGm, C0, D, N, N);
@@ -712,25 +725,25 @@ __aicore__ inline void RunSummaryJobAiv(
   constexpr uint32_t MAT = D * D;
   const uint32_t halfElems = 64U * N;
 
-  __gm__ float *sW    = reinterpret_cast<__gm__ float *>(myScratch + 0ULL);
-  __gm__ float *sKg   = reinterpret_cast<__gm__ float *>(myScratch + 32768ULL);
-  __gm__ float *sWB   = reinterpret_cast<__gm__ float *>(myScratch + 65536ULL);
-  __gm__ float *sVB   = reinterpret_cast<__gm__ float *>(myScratch + 131072ULL);
-  __gm__ float *sDB   = reinterpret_cast<__gm__ float *>(myScratch + 163840ULL);
-  __gm__ float *sDM   = reinterpret_cast<__gm__ float *>(myScratch + 229376ULL);
-  __gm__ float *sBFp  = reinterpret_cast<__gm__ float *>(myScratch + 294912ULL);
-  __gm__ float *sMFp  = reinterpret_cast<__gm__ float *>(myScratch + 360448ULL);
-  __gm__ float *sExpG = reinterpret_cast<__gm__ float *>(myScratch + 425984ULL);
+  __gm__ bfloat16_t *sW    = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 0ULL);
+  __gm__ bfloat16_t *sKg   = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 16384ULL);
+  __gm__ float      *sWB   = reinterpret_cast<__gm__ float      *>(myScratch + 32768ULL);
+  __gm__ bfloat16_t *sVB   = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 81920ULL);
+  __gm__ float      *sDB   = reinterpret_cast<__gm__ float      *>(myScratch + 98304ULL);
+  __gm__ float      *sDM   = reinterpret_cast<__gm__ float      *>(myScratch + 163840ULL);
+  __gm__ bfloat16_t *sBBf  = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 229376ULL);
+  __gm__ bfloat16_t *sMBf  = reinterpret_cast<__gm__ bfloat16_t *>(myScratch + 262144ULL);
+  __gm__ float      *sExpG = reinterpret_cast<__gm__ float      *>(myScratch + 294912ULL);
 
   auto uB    = buf.GetWithOffset<float>(64U * D, 0U);
   auto uM    = buf.GetWithOffset<float>(64U * D, 32768U);
   auto uT1   = buf.GetWithOffset<float>(64U * D, 65536U);
   auto uT2   = buf.GetWithOffset<float>(32U * D, 98304U);
-  auto uBf   = buf.GetWithOffset<bfloat16_t>(32U * D, 114688U);
-  auto uExpG = buf.GetWithOffset<float>(D, 122880U);
-  auto uBrcb = buf.GetWithOffset<float>(64U * 8U, 123392U);
+  auto uBf   = buf.GetWithOffset<bfloat16_t>(64U * D, 114688U);
+  auto uExpG = buf.GetWithOffset<float>(D, 131072U);
+  auto uBrcb = buf.GetWithOffset<float>(64U * 8U, 131584U);
 
-  // Init UB-resident B = 0 and M = I[:, colOff..colOff+N-1]
+  // Init UB-resident FP32 B = 0 and M = I[:, colOff..colOff+N-1] and publish BF16 copies to sBBf/sMBf
   Duplicate(uB, 0.0f, halfElems);
   Duplicate(uM, 0.0f, halfElems);
   PipeBarrier<PIPE_ALL>();
@@ -742,11 +755,16 @@ __aicore__ inline void RunSummaryJobAiv(
   }
   PipeBarrier<PIPE_ALL>();
   {
-    GlobalTensor<float> bfGm, mfGm;
-    bfGm.SetGlobalBuffer(sBFp + sub * halfElems, halfElems);
-    mfGm.SetGlobalBuffer(sMFp + sub * halfElems, halfElems);
-    DataCopy(bfGm, uB, halfElems);
-    DataCopy(mfGm, uM, halfElems);
+    GlobalTensor<bfloat16_t> bBfGm, mBfGm;
+    bBfGm.SetGlobalBuffer(sBBf + sub * halfElems, halfElems);
+    mBfGm.SetGlobalBuffer(sMBf + sub * halfElems, halfElems);
+    Cast(uBf, uB, RoundMode::CAST_RINT, halfElems);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(bBfGm, uBf, halfElems);
+    PipeBarrier<PIPE_ALL>();
+    Cast(uBf, uM, RoundMode::CAST_RINT, halfElems);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(mBfGm, uBf, halfElems);
     PipeBarrier<PIPE_ALL>();
   }
 
@@ -758,32 +776,41 @@ __aicore__ inline void RunSummaryJobAiv(
         ? ((validRows - myRowStart < 32U) ? (validRows - myRowStart) : 32U)
         : 0U;
 
-    // 1) Cast chunk w, kg (BF16 -> FP32) and compute expG
-    if (myValid > 0U) {
-      GlobalTensor<bfloat16_t> wg, kgg;
-      wg.SetGlobalBuffer(wBase + (static_cast<uint64_t>(h) * S + tokStart + myRowStart) * D, myValid * D);
-      kgg.SetGlobalBuffer(kgBase + (static_cast<uint64_t>(h) * S + tokStart + myRowStart) * D, myValid * D);
-      DataCopy(uBf, wg, myValid * D);
-      PipeBarrier<PIPE_ALL>();
-      Cast(uT1, uBf, RoundMode::CAST_NONE, myValid * D);
-      DataCopy(uBf, kgg, myValid * D);
-      PipeBarrier<PIPE_ALL>();
-      Cast(uT2, uBf, RoundMode::CAST_NONE, myValid * D);
-      PipeBarrier<PIPE_V>();
-    }
-    if (myValid < 32U) {
-      Duplicate(uT1[myValid * D], 0.0f, (32U - myValid) * D);
-      Duplicate(uT2[myValid * D], 0.0f, (32U - myValid) * D);
-      PipeBarrier<PIPE_V>();
-    }
-    {
-      GlobalTensor<float> swGm, skgGm;
+    // 1) Zero-pad w, kg in BF16 ONLY on partial tail chunks; full 64-row chunks are read directly by AIC!
+    if (validRows < CHUNK) {
+      GlobalTensor<bfloat16_t> swGm, skgGm;
       swGm.SetGlobalBuffer(sW + myRowStart * D, 32U * D);
       skgGm.SetGlobalBuffer(sKg + myRowStart * D, 32U * D);
+      if (myValid > 0U) {
+        GlobalTensor<bfloat16_t> wg;
+        wg.SetGlobalBuffer(wBase + (static_cast<uint64_t>(h) * S + tokStart + myRowStart) * D, myValid * D);
+        DataCopy(uBf, wg, myValid * D);
+        PipeBarrier<PIPE_ALL>();
+      }
+      if (myValid < 32U) {
+        auto uBfU16 = uBf.ReinterpretCast<uint16_t>();
+        Duplicate(uBfU16[myValid * D], static_cast<uint16_t>(0U), (32U - myValid) * D);
+        PipeBarrier<PIPE_ALL>();
+      }
+      DataCopy(swGm, uBf, 32U * D);
       PipeBarrier<PIPE_ALL>();
-      DataCopy(swGm, uT1, 32U * D);
-      DataCopy(skgGm, uT2, 32U * D);
+      if (myValid > 0U) {
+        GlobalTensor<bfloat16_t> kgg;
+        kgg.SetGlobalBuffer(kgBase + (static_cast<uint64_t>(h) * S + tokStart + myRowStart) * D, myValid * D);
+        DataCopy(uBf, kgg, myValid * D);
+        PipeBarrier<PIPE_ALL>();
+      }
+      if (myValid < 32U) {
+        auto uBfU16 = uBf.ReinterpretCast<uint16_t>();
+        Duplicate(uBfU16[myValid * D], static_cast<uint16_t>(0U), (32U - myValid) * D);
+        PipeBarrier<PIPE_ALL>();
+      }
+      DataCopy(skgGm, uBf, 32U * D);
+      PipeBarrier<PIPE_ALL>();
     }
+    CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
+
+    // Overlap expG computation with AIC CopyGmToL1 + wB = w @ B!
     if (sub == 0U) {
       GlobalTensor<float> gkGm, egGm;
       gkGm.SetGlobalBuffer(gkBase + (static_cast<uint64_t>(h) * S + tokStart + validRows - 1U) * D, D);
@@ -795,11 +822,10 @@ __aicore__ inline void RunSummaryJobAiv(
       Exp(uExpG, uExpG, D);
       PipeBarrier<PIPE_ALL>();
       DataCopy(egGm, uExpG, D);
+      PipeBarrier<PIPE_ALL>();
     }
-    PipeBarrier<PIPE_ALL>();
-    CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
 
-    // 2) Wait for wB = w @ B, compute vB = u - wB (overlapped with AIC wM + dM!)
+    // 2) Wait for wB = w @ B, compute vB = bf16(u - wB) (overlapped with AIC wM + dM!)
     CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
     if (myValid > 0U) {
       GlobalTensor<bfloat16_t> ug;
@@ -823,7 +849,8 @@ __aicore__ inline void RunSummaryJobAiv(
       PipeBarrier<PIPE_V>();
     }
     {
-      GlobalTensor<float> wbGm, vbGm;
+      GlobalTensor<float> wbGm;
+      GlobalTensor<bfloat16_t> vbGm;
       wbGm.SetGlobalBuffer(sWB + myRowStart * N, 32U * N);
       vbGm.SetGlobalBuffer(sVB + myRowStart * N, 32U * N);
       DataCopy(uT2, wbGm, 32U * N);
@@ -833,13 +860,15 @@ __aicore__ inline void RunSummaryJobAiv(
         PipeBarrier<PIPE_V>();
         Duplicate(uT1[myValid * N], 0.0f, (32U - myValid) * N);
       }
+      PipeBarrier<PIPE_V>();
+      Cast(uBf, uT1, RoundMode::CAST_RINT, 32U * N);
       PipeBarrier<PIPE_ALL>();
-      DataCopy(vbGm, uT1, 32U * N);
+      DataCopy(vbGm, uBf, 32U * N);
       PipeBarrier<PIPE_ALL>();
     }
     CrossCoreSetFlag<0x2, PIPE_MTE3>(2);
 
-    // 3) Wait for dM and dB, update UB-resident uB & uM in-place!
+    // 3) Wait for dM and dB, update UB-resident FP32 uB & uM in-place, and write BF16 sBBf/sMBf!
     CrossCoreWaitFlag<0x2, PIPE_MTE2>(3);
     {
       GlobalTensor<float> egGm, dbGm, dmGm;
@@ -880,17 +909,22 @@ __aicore__ inline void RunSummaryJobAiv(
       PipeBarrier<PIPE_ALL>();
 
       if (c + 1U < totalChunks) {
-        GlobalTensor<float> bfGm, mfGm;
-        bfGm.SetGlobalBuffer(sBFp + sub * halfElems, halfElems);
-        mfGm.SetGlobalBuffer(sMFp + sub * halfElems, halfElems);
-        DataCopy(bfGm, uB, halfElems);
-        DataCopy(mfGm, uM, halfElems);
+        GlobalTensor<bfloat16_t> bBfGm, mBfGm;
+        bBfGm.SetGlobalBuffer(sBBf + sub * halfElems, halfElems);
+        mBfGm.SetGlobalBuffer(sMBf + sub * halfElems, halfElems);
+        Cast(uBf, uB, RoundMode::CAST_RINT, halfElems);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(bBfGm, uBf, halfElems);
+        PipeBarrier<PIPE_ALL>();
+        Cast(uBf, uM, RoundMode::CAST_RINT, halfElems);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(mBfGm, uBf, halfElems);
         PipeBarrier<PIPE_ALL>();
       }
     }
   }
 
-  // Write final B -> sendB[h] and M -> sendM[h] (and saveM[h]) ONCE!
+  // Write final FP32 B -> sendB[h] and M -> sendM[h] (and saveM[h]) ONCE!
   const uint64_t hOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(sub * 64U) * D + colOff;
   if (N == D) {
     GlobalTensor<float> sbGm, smGm;
@@ -938,16 +972,20 @@ __aicore__ inline void RunFsCpSummaryMix(
   const uint32_t splitBase = useSplitTail ? (logicalCount - 2U * excess) : 0U;
 
   if ASCEND_IS_AIC {
+    __gm__ bfloat16_t *wBase  = reinterpret_cast<__gm__ bfloat16_t *>(wAddr);
+    __gm__ bfloat16_t *kgBase = reinterpret_cast<__gm__ bfloat16_t *>(kgAddr);
     MulticoreKda::KdaRawCubePipe cube;
-    cube.Init(160U * 1024U, 64U * 1024U, 64U * 1024U, 64U * 1024U);
+    cube.Init(128U * 1024U, 64U * 1024U, 64U * 1024U, 64U * 1024U);
     if (useSplitTail) {
-      RunSummaryJobAic(cube, myScratch, totalChunks, 128U);
+      RunSummaryJobAic(cube, wBase, kgBase, myScratch, S, totalChunks, logicalCore, 128U);
       if (logicalCore >= splitBase) {
-        RunSummaryJobAic(cube, myScratch, totalChunks, 64U);
+        const uint32_t idx = logicalCore - splitBase;
+        const uint32_t tailH = logicalCount + (idx >> 1U);
+        RunSummaryJobAic(cube, wBase, kgBase, myScratch, S, totalChunks, tailH, 64U);
       }
     } else {
       for (uint32_t h = logicalCore; h < H; h += logicalCount) {
-        RunSummaryJobAic(cube, myScratch, totalChunks, 128U);
+        RunSummaryJobAic(cube, wBase, kgBase, myScratch, S, totalChunks, h, 128U);
       }
     }
     cube.Destroy();
@@ -967,7 +1005,7 @@ __aicore__ inline void RunFsCpSummaryMix(
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> buf;
-    pipe.InitBuffer(buf, 128U * 1024U + 4096U);
+    pipe.InitBuffer(buf, 136U * 1024U);
     if (useSplitTail) {
       RunSummaryJobAiv(buf, wBase, kgBase, uBase, gkBase, sendM, sendB, saveM,
                        myScratch, S, totalChunks, logicalCore, 0U, 128U, sub);

@@ -11,7 +11,7 @@ namespace {
 
 at::Tensor &MegaKdaNpu(
     const at::Tensor &q_in, const at::Tensor &k_in, const at::Tensor &v_in,
-    const at::Tensor &g_in, const at::Tensor &beta_in, const at::Tensor &g_out,
+    const at::Tensor &g_in, const at::Tensor &beta_in, at::Tensor &g_out,
     const at::Tensor &w_conv_q, const at::Tensor &w_conv_k, const at::Tensor &w_conv_v,
     const at::Tensor &a_log, const at::Tensor &dt_bias, const at::Tensor &o_norm_weight,
     const at::Tensor &cu_seqlens, const at::Tensor &chunk_indices,
@@ -21,6 +21,7 @@ at::Tensor &MegaKdaNpu(
     const at::Tensor &initial_state, const at::Tensor &conv_state,
     at::Tensor &final_state_out, at::Tensor &final_conv_out,
     at::Tensor &comm_send_buf, at::Tensor &comm_recv_buf,
+    const at::Tensor &hidden_states, const at::Tensor &w_g_proj,
     at::Tensor &out,
     int64_t num_cube_cores, int64_t num_heads, int64_t seq_len,
     int64_t total_chunks, int64_t save_mode,
@@ -36,6 +37,7 @@ at::Tensor &MegaKdaNpu(
       all_event_counters, diagnostic_buffer, bwd_cache,
       initial_state, conv_state, final_state_out, final_conv_out,
       comm_send_buf, comm_recv_buf,
+      hidden_states, w_g_proj,
       num_cube_cores, num_heads, seq_len, total_chunks, save_mode,
       seq_num, cp_size, cp_rank,
       out);
@@ -47,7 +49,7 @@ at::Tensor &MegaKdaNpu(
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def(
       "mega_kda("
-      "  Tensor q_in, Tensor k_in, Tensor v_in, Tensor g_in, Tensor beta_in, Tensor g_out,"
+      "  Tensor q_in, Tensor k_in, Tensor v_in, Tensor g_in, Tensor beta_in, Tensor(g!) g_out,"
       "  Tensor w_conv_q, Tensor w_conv_k, Tensor w_conv_v,"
       "  Tensor a_log, Tensor dt_bias, Tensor o_norm_weight,"
       "  Tensor cu_seqlens, Tensor chunk_indices,"
@@ -56,6 +58,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
       "  Tensor initial_state, Tensor conv_state,"
       "  Tensor(f!) final_state_out, Tensor(v!) final_conv_out,"
       "  Tensor(s!) comm_send_buf, Tensor(r!) comm_recv_buf,"
+      "  Tensor hidden_states, Tensor w_g_proj,"
       "  Tensor(o!) out,"
       "  int num_cube_cores, int num_heads, int seq_len, int total_chunks, int save_mode,"
       "  int seq_num, int cp_size, int cp_rank"

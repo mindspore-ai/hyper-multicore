@@ -14,18 +14,42 @@
 # ============================================================================
 """Call the registered CANN Dense MXFP8 tiler from the eager task builder."""
 
+from contextlib import contextmanager
 import ctypes
 from functools import lru_cache
 from hashlib import sha1
 from importlib import import_module
 import json
 import os
+from threading import RLock
 
 
 _OP = "QuantBatchMatmulV3"
 _COMPILE_INFO = b"{}"
 _COMPILE_INFO_HASH = sha1(_COMPILE_INFO).hexdigest().encode()
 _RUN_INFO_BYTES = 64 * 1024
+
+
+_PLATFORM_LOCK = RLock()
+
+
+@contextmanager
+def compile_platform(device, cubes):
+    """Read platform attributes lazily from the active NPU."""
+    import torch  # pylint: disable=import-outside-toplevel
+    from tbe.common import platform  # pylint: disable=import-outside-toplevel
+
+    with _PLATFORM_LOCK, torch.npu.device(device):
+        current = tuple(platform.get_soc_spec(name) for name in ("SOC_VERSION", "AICORE_TYPE", "CORE_NUM"))
+        target = (torch.npu.get_device_name(device), "AiCore", cubes)
+        if target == current:
+            yield
+            return
+        try:
+            platform.set_current_compile_soc_info(*target)
+            yield
+        finally:
+            platform.set_current_compile_soc_info(*current)
 
 
 class _CompileTiler:

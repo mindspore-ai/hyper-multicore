@@ -120,6 +120,7 @@ def build_fwd_schedule(
     device: torch.device,
     cp_size: int = 1,
     cp_rank: int = 0,
+    mm_g_tiling: bytes | None = None,
 ) -> FwdScheduleArtifact:
     """Build or fetch cached forward AIMIX schedule (CP=1 and CP>1 PrefixSum SHMEM v1.8.0)."""
     eff_groups = 2 if (head_groups >= 2 and num_heads >= 4 and num_heads % 2 == 0) else 1
@@ -127,7 +128,7 @@ def build_fwd_schedule(
         num_cube_cores, num_heads, seq_len, seq_num, total_chunks,
         int(is_varlen), save_mode, flags,
         round(lower_bound, 6), round(scale, 8), round(qk_eps, 9), round(norm_eps, 9),
-        eff_groups, cp_size, cp_rank, str(device),
+        eff_groups, cp_size, cp_rank, str(device), mm_g_tiling,
     )
     cached = _PLAN_CACHE.get(key)
     if cached is not None:
@@ -148,15 +149,35 @@ def build_fwd_schedule(
         cp_size=cp_size, cp_rank=cp_rank,
     )
 
-    records: list[bytes] = []
+    tiling_buf = bytearray()
     b = MixGroupScheduleBuilder(num_cube_cores)
 
     def add_rec(op_kind: int, **overrides) -> int:
-        idx = len(records)
+        off = len(tiling_buf)
         kw = dict(common)
         kw.update(overrides)
-        records.append(pack_fs_subtask_record(op_kind=op_kind, **kw))
-        return idx * SUBTASK_STRIDE_BYTES
+        tiling_buf.extend(pack_fs_subtask_record(op_kind=op_kind, **kw))
+        return off
+
+    def add_mm_rec(mm_kind: int, mm_bytes: bytes) -> int:
+        off = len(tiling_buf)
+        tiling_buf.extend(struct.pack("<Q", mm_kind))
+        tiling_buf.extend(mm_bytes)
+        rem = len(tiling_buf) & 31
+        if rem:
+            tiling_buf.extend(b"\x00" * (32 - rem))
+        return off
+
+    if mm_g_tiling is not None:
+        # Run g_proj MatMulV3 (NT) on 24 AIC concurrently with Wave 0 (CP halo) + Wave 1 (Conv) on 48 AIV.
+        # Queued on all 24 AICs ahead of P1 (MIX), so AIC FIFO + P1's ev_p1 barrier guarantee g_out is
+        # globally visible in GM well before TASK_KDA_NORM reads it.
+        b.add_cube_task_group(
+            all_cores, TaskType.TASK_MATMUL,
+            dependent_event=EVENT_INVALID_ID,
+            trigger_event=EVENT_INVALID_ID,
+            tiling_data_offset=add_mm_rec(1, mm_g_tiling),
+        )
 
     ev_prev = EVENT_INVALID_ID
     if cp_size > 1:
@@ -301,10 +322,9 @@ def build_fwd_schedule(
 
     cfg = b.finalize()
     _set_fast_poll_interval(cfg)
-    tiling_bytes = b"".join(records)
     cfg_bytes = serialize_runtime_config(cfg)
     artifact = FwdScheduleArtifact(
-        tiling_table=torch.frombuffer(bytearray(tiling_bytes), dtype=torch.uint8).to(device),
+        tiling_table=torch.frombuffer(tiling_buf, dtype=torch.uint8).to(device),
         runtime_config=torch.frombuffer(bytearray(cfg_bytes), dtype=torch.uint8).to(device),
         event_capacity=int(cfg.event_capacity),
         num_cube_cores=num_cube_cores,
@@ -333,13 +353,15 @@ def build_bwd_schedule(
     device: torch.device,
     cp_size: int = 1,
     cp_rank: int = 0,
+    mm_dxg_tiling: bytes | None = None,
+    mm_dwg_tiling: bytes | None = None,
 ) -> FwdScheduleArtifact:
     """Build or fetch cached backward AIMIX schedule (CP=1 and CP>1 SuffixSum SHMEM v1.8.0)."""
     key = (
         num_cube_cores, num_heads, seq_len, seq_num, total_chunks,
         int(is_varlen), save_mode, flags,
         round(lower_bound, 6), round(scale, 8), round(qk_eps, 9), round(norm_eps, 9),
-        cp_size, cp_rank, str(device),
+        cp_size, cp_rank, str(device), mm_dxg_tiling, mm_dwg_tiling,
     )
     cached = _BWD_PLAN_CACHE.get(key)
     if cached is not None:
@@ -362,15 +384,24 @@ def build_bwd_schedule(
         cp_size=cp_size, cp_rank=cp_rank,
     )
 
-    records: list[bytes] = []
+    tiling_buf = bytearray()
     b = MixGroupScheduleBuilder(num_cube_cores)
 
     def add_rec(op_kind: int, **overrides) -> int:
-        idx = len(records)
+        off = len(tiling_buf)
         kw = dict(common)
         kw.update(overrides)
-        records.append(pack_fs_subtask_record(op_kind=op_kind, **kw))
-        return idx * SUBTASK_STRIDE_BYTES
+        tiling_buf.extend(pack_fs_subtask_record(op_kind=op_kind, **kw))
+        return off
+
+    def add_mm_rec(mm_kind: int, mm_bytes: bytes) -> int:
+        off = len(tiling_buf)
+        tiling_buf.extend(struct.pack("<Q", mm_kind))
+        tiling_buf.extend(mm_bytes)
+        rem = len(tiling_buf) & 31
+        if rem:
+            tiling_buf.extend(b"\x00" * (32 - rem))
+        return off
 
     # Wave 1: GatedRMSNormBwd (48 AIV)
     ev_prev = b.alloc_event()
@@ -472,12 +503,29 @@ def build_bwd_schedule(
             tiling_data_offset=add_rec(35),
         )
 
+    if mm_dxg_tiling is not None or mm_dwg_tiling is not None:
+        # Run g_proj backward dX (NN) and dW (TN) on 24 AIC concurrently with Wave 7 (ConvGrad+Stage12)
+        # + Wave 8 (CP ConvHalo Bwd + Param AllReduce) on 48 AIV.
+        first_dep = ev_p6
+        if mm_dxg_tiling is not None:
+            b.add_cube_task_group(
+                all_cores, TaskType.TASK_MATMUL,
+                dependent_event=first_dep,
+                tiling_data_offset=add_mm_rec(1, mm_dxg_tiling),
+            )
+            first_dep = EVENT_INVALID_ID
+        if mm_dwg_tiling is not None:
+            b.add_cube_task_group(
+                all_cores, TaskType.TASK_MATMUL,
+                dependent_event=first_dep,
+                tiling_data_offset=add_mm_rec(2, mm_dwg_tiling),
+            )
+
     cfg = b.finalize()
     _set_fast_poll_interval(cfg)
-    tiling_bytes = b"".join(records)
     cfg_bytes = serialize_runtime_config(cfg)
     art = FwdScheduleArtifact(
-        tiling_table=torch.frombuffer(bytearray(tiling_bytes), dtype=torch.uint8).to(device),
+        tiling_table=torch.frombuffer(tiling_buf, dtype=torch.uint8).to(device),
         runtime_config=torch.frombuffer(bytearray(cfg_bytes), dtype=torch.uint8).to(device),
         event_capacity=int(cfg.event_capacity),
         num_cube_cores=num_cube_cores,

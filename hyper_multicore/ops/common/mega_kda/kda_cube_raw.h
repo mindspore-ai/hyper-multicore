@@ -189,6 +189,74 @@ struct KdaRawCubePipe {
     mm.cmatrixInitVal = initZero;
     Mmad(c, a, b, mm);
   }
+  // --- BF16 Cube primitives (dav-c220 Mmad<float, bfloat16_t, bfloat16_t>, C0 = 16) ---
+  __aicore__ inline LocalTensor<bfloat16_t> L1AtBf16(uint32_t byteOff = 0) {
+    return l1.Get<uint8_t>()[byteOff].ReinterpretCast<bfloat16_t>();
+  }
+  __aicore__ inline LocalTensor<bfloat16_t> L0ABf16() { return l0a.Get<bfloat16_t>(); }
+  __aicore__ inline LocalTensor<bfloat16_t> L0BBf16() { return l0b.Get<bfloat16_t>(); }
+
+  __aicore__ inline void CopyGmToL1NzBf16(LocalTensor<bfloat16_t> dstL1, GlobalTensor<bfloat16_t> srcGm,
+                                          uint32_t M, uint32_t N, uint32_t srcD, uint32_t dstC0Stride = 0) {
+    Nd2NzParams p{};
+    p.ndNum = 1;
+    p.nValue = static_cast<uint16_t>(M);
+    p.dValue = static_cast<uint16_t>(N);
+    p.srcDValue = static_cast<uint16_t>(srcD);
+    p.dstNzNStride = 1;
+    p.dstNzC0Stride = static_cast<uint16_t>(dstC0Stride == 0 ? M : dstC0Stride);
+    DataCopy(dstL1, srcGm, p);
+  }
+
+  // L1 NZ BF16 (M x K, pitch l1Pitch, non-transposed) -> L0A (ZZ, fractal 16x16 = 256 bf16)
+  __aicore__ inline void LoadL0A_NoT_Bf16(LocalTensor<bfloat16_t> dst, LocalTensor<bfloat16_t> src,
+                                          uint32_t M, uint32_t K, uint32_t l1Pitch,
+                                          uint32_t rowOff = 0, uint32_t colOff = 0) {
+    LoadData2DParams p{};
+    p.repeatTimes = static_cast<uint8_t>(K / 16U);
+    p.srcStride = static_cast<uint16_t>(l1Pitch / 16U);
+    p.ifTranspose = false;
+    for (uint32_t r = 0; r < M / 16U; ++r) {
+      const uint32_t srcIdx = (colOff / 16U) * (l1Pitch * 16U) + (rowOff + r * 16U) * 16U;
+      LoadData(dst[r * K * 16U], src[srcIdx], p);
+    }
+  }
+
+  // L1 NZ BF16 (K x M, pitch = l1K) transposed -> L0A (M x K in ZZ)
+  __aicore__ inline void LoadL0A_Trans_Bf16(LocalTensor<bfloat16_t> dst, LocalTensor<bfloat16_t> src,
+                                            uint32_t M, uint32_t K, uint32_t l1K) {
+    LoadData2DParams p{};
+    p.repeatTimes = static_cast<uint8_t>(K / 16U);
+    p.srcStride = 1;
+    p.ifTranspose = true;
+    for (uint32_t r = 0; r < M / 16U; ++r) {
+      LoadData(dst[r * K * 16U], src[r * l1K * 16U], p);
+    }
+  }
+
+  // L1 NZ BF16 (K x N, pitch = l1K, non-transposed) -> L0B (ZN, each 16x16 fractal transposed)
+  __aicore__ inline void LoadL0B_NoT_Bf16(LocalTensor<bfloat16_t> dst, LocalTensor<bfloat16_t> src,
+                                          uint32_t K, uint32_t N, uint32_t l1K) {
+    LoadData2DParams p{};
+    p.repeatTimes = static_cast<uint8_t>(N / 16U);
+    p.srcStride = static_cast<uint16_t>(l1K / 16U);
+    p.ifTranspose = true;
+    for (uint32_t k = 0; k < K / 16U; ++k) {
+      LoadData(dst[k * N * 16U], src[k * 256U], p);
+    }
+  }
+
+  // Single Mmad (BF16 x BF16 -> FP32 L0C)
+  __aicore__ inline void RunMmadBf16(LocalTensor<float> c, LocalTensor<bfloat16_t> a,
+                                     LocalTensor<bfloat16_t> b, uint32_t M, uint32_t N, uint32_t K,
+                                     bool initZero = true) {
+    MmadParams mm{};
+    mm.m = static_cast<uint16_t>(M);
+    mm.n = static_cast<uint16_t>(N);
+    mm.k = static_cast<uint16_t>(K);
+    mm.cmatrixInitVal = initZero;
+    Mmad(c, a, b, mm);
+  }
 };
 
 }  // namespace MulticoreKda

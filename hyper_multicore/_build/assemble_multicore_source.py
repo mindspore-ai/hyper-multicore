@@ -35,7 +35,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LOCK_PATH = Path(__file__).with_name("dependencies.lock.json")
 _MULTICORE_OPS = _REPO_ROOT / "hyper_multicore" / "ops"
 _SHMEM_CCSRC = _REPO_ROOT / "hyper_multicore" / "shmem" / "ccsrc"
+_MATMUL_V3 = "matmul/mat_mul_v3/op_kernel"
+_MATMUL_HEADERS = ("mat_mul_base_kernel.h", "mat_mul_base_block.h", "mat_mul_v3_common.h", "mat_mul_v3_tiling_data.h")
 _OPS_NN_PATHS = (
+    *(f"{_MATMUL_V3}/{name}" for name in _MATMUL_HEADERS),
     "activation/swi_glu/op_kernel",
     "activation/swi_glu_grad/op_kernel",
     "norm/rms_norm/op_kernel",
@@ -408,6 +411,8 @@ def _compose_hyper_multicore_ops(
     shutil.copytree(_MULTICORE_OPS / "common", source_root / "common")
     shutil.copy2(transformer_copy / _PERMUTE_GRAD,
                  source_root / "common" / "mega_moe" / "adapters" / "arch35" / "moe_token_permute_grad.h")
+    if (ops_nn_copy / _MATMUL_V3).exists():
+        shutil.copytree(ops_nn_copy / _MATMUL_V3, source_root / _MATMUL_V3)
     shmem_root = source_root / "shmem"
     shmem_root.mkdir(parents=True)
     (shmem_root / "cann").mkdir()

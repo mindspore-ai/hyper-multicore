@@ -21,10 +21,12 @@ at::Tensor &MegaKdaGradNpu(
     const at::Tensor &bwd_cache,
     const at::Tensor &dht, at::Tensor &dh0_out,
     at::Tensor &comm_send_buf, at::Tensor &comm_recv_buf,
+    const at::Tensor &hidden_states, const at::Tensor &w_g_proj,
     at::Tensor &d_q_in, at::Tensor &d_k_in, at::Tensor &d_v_in,
     at::Tensor &d_g_in, at::Tensor &d_beta_in, at::Tensor &d_g_out,
     at::Tensor &d_w_conv_q, at::Tensor &d_w_conv_k, at::Tensor &d_w_conv_v,
     at::Tensor &d_a_log, at::Tensor &d_dt_bias, at::Tensor &d_o_norm_weight,
+    at::Tensor &d_x_g, at::Tensor &d_w_g,
     int64_t num_cube_cores, int64_t num_heads, int64_t seq_len,
     int64_t total_chunks, int64_t save_mode,
     int64_t seq_num, int64_t cp_size, int64_t cp_rank) {
@@ -38,10 +40,12 @@ at::Tensor &MegaKdaGradNpu(
       kda_tiling_table, runtime_config,
       all_event_counters, diagnostic_buffer, bwd_cache,
       dht, dh0_out, comm_send_buf, comm_recv_buf,
+      hidden_states, w_g_proj,
       num_cube_cores, num_heads, seq_len, total_chunks, save_mode,
       seq_num, cp_size, cp_rank,
       d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out,
-      d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight);
+      d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight,
+      d_x_g, d_w_g);
   return d_q_in;
 }
 
@@ -59,10 +63,12 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
       "  Tensor(e!) all_event_counters, Tensor(d!) diagnostic_buffer, Tensor bwd_cache,"
       "  Tensor dht, Tensor(z!) dh0_out,"
       "  Tensor(s!) comm_send_buf, Tensor(r!) comm_recv_buf,"
+      "  Tensor hidden_states, Tensor w_g_proj,"
       "  Tensor(q!) d_q_in, Tensor(k!) d_k_in, Tensor(v!) d_v_in,"
       "  Tensor(g!) d_g_in, Tensor(b!) d_beta_in, Tensor(o!) d_g_out,"
       "  Tensor(w0!) d_w_conv_q, Tensor(w1!) d_w_conv_k, Tensor(w2!) d_w_conv_v,"
       "  Tensor(a!) d_a_log, Tensor(t!) d_dt_bias, Tensor(n!) d_o_norm_weight,"
+      "  Tensor(xg!) d_x_g, Tensor(wg!) d_w_g,"
       "  int num_cube_cores, int num_heads, int seq_len, int total_chunks, int save_mode,"
       "  int seq_num, int cp_size, int cp_rank"
       ") -> Tensor(q!)");

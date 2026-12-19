@@ -12,6 +12,7 @@
 #include "arch22/flashserve_kda/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h"
 #include "common/mega_kda/fs_bwd_cache_layout.h"
 #include "common/mega_kda/fs_cp_shmem.h"
+#include "common/matmul_task.h"
 #include "common/mega_kda/kda_fs_tiling.h"
 #include "kda_fs_outer_fwd.h"
 #include "runtime/worker_kernel.h"
@@ -45,10 +46,12 @@ constexpr uint32_t IDX_CONV_STATE   = 20U;
 constexpr uint32_t IDX_FINAL_STATE  = 21U;
 constexpr uint32_t IDX_FINAL_CONV   = 22U;
 constexpr uint32_t IDX_COMM_SEND    = 23U;
-constexpr uint32_t IDX_COMM_RECV    = 24U;
-constexpr uint32_t IDX_OUT          = 25U;
-constexpr uint32_t IDX_WORKSPACE    = 26U;
-constexpr uint32_t IDX_TILING       = 27U;
+constexpr uint32_t IDX_COMM_RECV     = 24U;
+constexpr uint32_t IDX_HIDDEN_STATES = 25U;
+constexpr uint32_t IDX_W_G_PROJ      = 26U;
+constexpr uint32_t IDX_OUT           = 27U;
+constexpr uint32_t IDX_WORKSPACE     = 28U;
+constexpr uint32_t IDX_TILING        = 29U;
 
 __aicore__ inline void LoadSubtaskRecord(GM_ADDR tableBase, uint32_t byteOffset, KdaFsSubtaskRecord &rec) {
   auto base = reinterpret_cast<__gm__ uint32_t *>(tableBase + byteOffset);
@@ -178,6 +181,14 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
 
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     GM_ADDR *io = this->input_list;
+    if (task.task_type == TaskType::TASK_MATMUL) {
+      if ASCEND_IS_AIC {
+        MulticoreMatmul::ExecuteNT<MM_CFG_NO_PRELOAD>(
+            io[IDX_HIDDEN_STATES], io[IDX_W_G_PROJ], io[IDX_G_OUT],
+            io[IDX_KDA_TILING] + task.tiling_data_offset + 8U);
+      }
+      return;
+    }
     KdaFsSubtaskRecord rec{};
     LoadSubtaskRecord(io[IDX_KDA_TILING], task.tiling_data_offset, rec);
     const uint32_t logicalCore = task.extra_value_0;
@@ -453,6 +464,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
     GM_ADDR all_event_counters, GM_ADDR diagnostic_buffer, GM_ADDR bwd_cache,
     GM_ADDR initial_state, GM_ADDR conv_state, GM_ADDR final_state_out, GM_ADDR final_conv_out,
     GM_ADDR comm_send_buf, GM_ADDR comm_recv_buf,
+    GM_ADDR hidden_states, GM_ADDR w_g_proj,
     GM_ADDR out, GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(tilingData, tiling);
@@ -460,7 +472,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
   if (userWorkspace == nullptr || runtime_config == nullptr || all_event_counters == nullptr) {
     return;
   }
-  GM_ADDR io[28] = {
+  GM_ADDR io[30] = {
       q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v,
       a_log, dt_bias, o_norm_weight,
@@ -469,6 +481,7 @@ extern "C" __global__ __aicore__ void hyper_mega_kda(
       all_event_counters, diagnostic_buffer, bwd_cache,
       initial_state, conv_state, final_state_out, final_conv_out,
       comm_send_buf, comm_recv_buf,
+      hidden_states, w_g_proj,
       out, userWorkspace, tiling};
   HyperMegaKdaWorker worker;
   worker.numCubeCores_ = tilingData.numCubeCores;

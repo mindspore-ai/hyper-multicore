@@ -34,8 +34,10 @@ class HyperMegaKdaGrad : public OpDef {
     AddReq("dh0_out", {ge::DT_BF16});             // 21
     AddReq("comm_send_buf", {ge::DT_UINT8});      // 22
     AddReq("comm_recv_buf", {ge::DT_UINT8});      // 23
+    AddReq("hidden_states", {ge::DT_BF16});       // 24
+    AddReq("w_g_proj", {ge::DT_BF16});            // 25
 
-    AddOut("d_q_in", {ge::DT_BF16});              // 24 (out 0)
+    AddOut("d_q_in", {ge::DT_BF16});              // 26 (out 0)
     AddOut("d_k_in", {ge::DT_BF16});              // 25 (out 1)
     AddOut("d_v_in", {ge::DT_BF16});              // 26 (out 2)
     AddOut("d_g_in", {ge::DT_BF16});              // 27 (out 3)
@@ -46,7 +48,9 @@ class HyperMegaKdaGrad : public OpDef {
     AddOut("d_w_conv_v", {ge::DT_FLOAT});         // 32 (out 8)
     AddOut("d_a_log", {ge::DT_FLOAT});            // 33 (out 9)
     AddOut("d_dt_bias", {ge::DT_FLOAT});          // 34 (out 10)
-    AddOut("d_o_norm_weight", {ge::DT_FLOAT});    // 35 (out 11)
+    AddOut("d_o_norm_weight", {ge::DT_FLOAT});    // 37 (out 11)
+    AddOut("d_x_g", {ge::DT_BF16});               // 38 (out 12)
+    AddOut("d_w_g", {ge::DT_BF16});               // 39 (out 13)
 
     this->Attr("num_cube_cores").AttrType(REQUIRED).Int();
     this->Attr("num_heads").AttrType(REQUIRED).Int();
@@ -92,8 +96,8 @@ OP_ADD(HyperMegaKdaGrad);
 
 static ge::graphStatus InferShapeHyperMegaKdaGrad(gert::InferShapeContext *context) {
   if (context == nullptr) return ge::GRAPH_FAILED;
-  const int inIdx[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-  for (int i = 0; i < 12; ++i) {
+  const int inIdx[14] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 24, 25};
+  for (int i = 0; i < 14; ++i) {
     const auto *src = context->GetInputShape(inIdx[i]);
     auto *dst = context->GetOutputShape(i);
     if (src == nullptr || dst == nullptr) return ge::GRAPH_FAILED;
@@ -106,6 +110,8 @@ static ge::graphStatus InferDataTypeHyperMegaKdaGrad(gert::InferDataTypeContext 
   if (context == nullptr) return ge::GRAPH_FAILED;
   for (int i = 0; i < 6; ++i) context->SetOutputDataType(i, ge::DT_BF16);
   for (int i = 6; i < 12; ++i) context->SetOutputDataType(i, ge::DT_FLOAT);
+  context->SetOutputDataType(12, ge::DT_BF16);
+  context->SetOutputDataType(13, ge::DT_BF16);
   return ge::GRAPH_SUCCESS;
 }
 

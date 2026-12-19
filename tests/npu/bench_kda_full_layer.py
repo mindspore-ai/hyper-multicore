@@ -59,10 +59,12 @@ class FullKdaLayer(nn.Module):
         cp_rank: int = 0,
         cp_group=None,
         ref_cp_mode: str = "prefix_sum",
-        device: torch.device,
+        fuse_g_proj: bool = False,
+        device: torch.device = torch.device("npu:0"),
     ):
         super().__init__()
         self.backend = backend
+        self.fuse_g_proj = bool(fuse_g_proj)
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -237,15 +239,22 @@ class FullKdaLayer(nn.Module):
         v_p = self.v_proj(hidden_states)
         g_p = self.f_b_proj(self.f_a_proj(hidden_states))
         b_p = self.b_proj(hidden_states)
-        if self.use_full_rank_gate:
-            go_p = self.g_proj(hidden_states)
+        if self.fuse_g_proj and self.use_full_rank_gate and self.backend in ("ours_save", "ours_recompute"):
+            o_core = self.core(
+                q_p, k_p, v_p, g_p, b_p,
+                cu_seqlens=cu_seqlens,
+                hidden_states=hidden_states,
+                g_proj_weight=self.g_proj.weight,
+            )
         else:
-            go_p = self.g_b_proj(self.g_a_proj(hidden_states))
-
-        if self.backend == "fla_allgather":
-            o_core = self._run_fla_allgather_core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens)
-        else:
-            o_core = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens)
+            if self.use_full_rank_gate:
+                go_p = self.g_proj(hidden_states)
+            else:
+                go_p = self.g_b_proj(self.g_a_proj(hidden_states))
+            if self.backend == "fla_allgather":
+                o_core = self._run_fla_allgather_core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens)
+            else:
+                o_core = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens)
         return self.o_proj(o_core)
 
     def forward_core_only(
@@ -291,6 +300,7 @@ def run_benchmark(args):
         cp_rank=rank,
         cp_group=group,
         ref_cp_mode=args.ref_cp_mode,
+        fuse_g_proj=args.fuse_g_proj,
         device=device,
     )
 
@@ -315,7 +325,7 @@ def run_benchmark(args):
             ]
 
     if rank == 0:
-        tag = f"{args.backend}" + (f"({args.ref_cp_mode})" if args.backend == "ref_megakda" else "")
+        tag = f"{args.backend}" + ("+fuse_g_proj" if args.fuse_g_proj else "") + (f"({args.ref_cp_mode})" if args.backend == "ref_megakda" else "")
         print(f"\n=== [Full KDA Layer + Core] backend={tag}  CP={world}  H={H}  hidden={hidden} ===", flush=True)
 
     if args.dump_parity or args.check_parity:
@@ -333,6 +343,7 @@ def run_benchmark(args):
             "dq_proj": layer.q_proj.weight.grad.detach().cpu(),
             "dk_proj": layer.k_proj.weight.grad.detach().cpu(),
             "dv_proj": layer.v_proj.weight.grad.detach().cpu(),
+            "dg_proj": layer.g_proj.weight.grad.detach().cpu(),
             "do_proj": layer.o_proj.weight.grad.detach().cpu(),
         }
         if args.dump_parity:
@@ -343,7 +354,9 @@ def run_benchmark(args):
             if rank == 0:
                 ref = torch.load(args.check_parity, map_location="cpu", weights_only=True)
                 parts = []
-                for k_name in ("out", "dx", "dq_proj", "dk_proj", "dv_proj", "do_proj"):
+                for k_name in ("out", "dx", "dq_proj", "dk_proj", "dv_proj", "dg_proj", "do_proj"):
+                    if k_name not in ref:
+                        continue
                     c = _cos(snap[k_name], ref[k_name])
                     parts.append(f"{k_name}={c:.6f}")
                 print(f"[parity] {args.backend} vs ref (CP={world} H={H} S=1024): " + "  ".join(parts), flush=True)
@@ -458,6 +471,7 @@ def main():
     p.add_argument("--heads", type=int, default=32)
     p.add_argument("--hidden-size", type=int, default=4096)
     p.add_argument("--ref-cp-mode", type=str, default="prefix_sum")
+    p.add_argument("--fuse-g-proj", action="store_true")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--dump-parity", type=str, default="")

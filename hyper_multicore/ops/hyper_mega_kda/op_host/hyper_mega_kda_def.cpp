@@ -35,8 +35,10 @@ class HyperMegaKda : public OpDef {
     AddReq("final_conv_out", {ge::DT_BF16});    // 22
     AddReq("comm_send_buf", {ge::DT_UINT8});    // 23
     AddReq("comm_recv_buf", {ge::DT_UINT8});    // 24
+    AddReq("hidden_states", {ge::DT_BF16});     // 25
+    AddReq("w_g_proj", {ge::DT_BF16});          // 26
 
-    this->Output("out")                         // 25
+    this->Output("out")                         // 27
         .ParamType(REQUIRED)
         .DataType({ge::DT_BF16})
         .Format({ge::FORMAT_ND})

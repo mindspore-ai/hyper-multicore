@@ -1170,6 +1170,8 @@ def mega_kda(
     final_conv_out: torch.Tensor,
     comm_send_buf: torch.Tensor,
     comm_recv_buf: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w_g_proj: torch.Tensor,
     out: torch.Tensor,
     num_cube_cores: int,
     num_heads: int,
@@ -1180,7 +1182,7 @@ def mega_kda(
     cp_size: int = 1,
     cp_rank: int = 0,
 ) -> torch.Tensor:
-    """Invoke the fused HyperMegaKda (flashserve P1-P3 + AIV outer + SHMEM v1.8.0 CP) forward operator."""
+    """Invoke the fused HyperMegaKda (flashserve P1-P3 + AIV outer + MatMulV3 g_proj + SHMEM v1.8.0 CP) forward operator."""
     _load_native()
     return torch.ops.hyper_multicore.mega_kda(
         q_in, k_in, v_in, g_in, beta_in, g_out,
@@ -1190,6 +1192,7 @@ def mega_kda(
         all_event_counters, diagnostic_buffer, bwd_cache,
         initial_state, conv_state, final_state_out, final_conv_out,
         comm_send_buf, comm_recv_buf,
+        hidden_states, w_g_proj,
         out,
         int(num_cube_cores), int(num_heads), int(seq_len), int(total_chunks), int(save_mode),
         int(seq_num), int(cp_size), int(cp_rank),
@@ -1221,6 +1224,8 @@ def mega_kda_grad(
     dh0_out: torch.Tensor,
     comm_send_buf: torch.Tensor,
     comm_recv_buf: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w_g_proj: torch.Tensor,
     d_q_in: torch.Tensor,
     d_k_in: torch.Tensor,
     d_v_in: torch.Tensor,
@@ -1233,6 +1238,8 @@ def mega_kda_grad(
     d_a_log: torch.Tensor,
     d_dt_bias: torch.Tensor,
     d_o_norm_weight: torch.Tensor,
+    d_x_g: torch.Tensor,
+    d_w_g: torch.Tensor,
     num_cube_cores: int,
     num_heads: int,
     seq_len: int,
@@ -1242,7 +1249,7 @@ def mega_kda_grad(
     cp_size: int = 1,
     cp_rank: int = 0,
 ) -> torch.Tensor:
-    """Invoke the fused HyperMegaKdaGrad (flashserve P4-P7 + AIV outer + SHMEM v1.8.0 CP) backward operator."""
+    """Invoke the fused HyperMegaKdaGrad (flashserve P4-P7 + AIV outer + MatMulV3 g_proj bwd + SHMEM v1.8.0 CP) backward operator."""
     _load_native()
     return torch.ops.hyper_multicore.mega_kda_grad(
         d_out,
@@ -1252,8 +1259,10 @@ def mega_kda_grad(
         kda_tiling_table, runtime_config,
         all_event_counters, diagnostic_buffer, bwd_cache,
         dht, dh0_out, comm_send_buf, comm_recv_buf,
+        hidden_states, w_g_proj,
         d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out,
         d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight,
+        d_x_g, d_w_g,
         int(num_cube_cores), int(num_heads), int(seq_len), int(total_chunks), int(save_mode),
         int(seq_num), int(cp_size), int(cp_rank),
     )

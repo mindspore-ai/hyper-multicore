@@ -23,6 +23,7 @@
 
 #include "common/mega_kda/fs_bwd_cache_layout.h"
 #include "common/mega_kda/fs_cp_shmem.h"
+#include "common/matmul_task.h"
 #include "common/mega_kda/kda_fs_tiling.h"
 #include "kda_fs_outer_bwd.h"
 #include "runtime/worker_kernel.h"
@@ -56,20 +57,24 @@ constexpr uint32_t IDX_DHT           = 20U;
 constexpr uint32_t IDX_DH0_OUT       = 21U;
 constexpr uint32_t IDX_COMM_SEND     = 22U;
 constexpr uint32_t IDX_COMM_RECV     = 23U;
-constexpr uint32_t IDX_D_Q_IN        = 24U;
-constexpr uint32_t IDX_D_K_IN        = 25U;
-constexpr uint32_t IDX_D_V_IN        = 26U;
-constexpr uint32_t IDX_D_G_IN        = 27U;
-constexpr uint32_t IDX_D_BETA_IN     = 28U;
-constexpr uint32_t IDX_D_G_OUT       = 29U;
-constexpr uint32_t IDX_D_W_CONV_Q    = 30U;
-constexpr uint32_t IDX_D_W_CONV_K    = 31U;
-constexpr uint32_t IDX_D_W_CONV_V    = 32U;
-constexpr uint32_t IDX_D_A_LOG       = 33U;
-constexpr uint32_t IDX_D_DT_BIAS     = 34U;
-constexpr uint32_t IDX_D_O_NORM_W    = 35U;
-constexpr uint32_t IDX_WORKSPACE     = 36U;
-constexpr uint32_t IDX_TILING        = 37U;
+constexpr uint32_t IDX_HIDDEN_STATES = 24U;
+constexpr uint32_t IDX_W_G_PROJ      = 25U;
+constexpr uint32_t IDX_D_Q_IN        = 26U;
+constexpr uint32_t IDX_D_K_IN        = 27U;
+constexpr uint32_t IDX_D_V_IN        = 28U;
+constexpr uint32_t IDX_D_G_IN        = 29U;
+constexpr uint32_t IDX_D_BETA_IN     = 30U;
+constexpr uint32_t IDX_D_G_OUT       = 31U;
+constexpr uint32_t IDX_D_W_CONV_Q    = 32U;
+constexpr uint32_t IDX_D_W_CONV_K    = 33U;
+constexpr uint32_t IDX_D_W_CONV_V    = 34U;
+constexpr uint32_t IDX_D_A_LOG       = 35U;
+constexpr uint32_t IDX_D_DT_BIAS     = 36U;
+constexpr uint32_t IDX_D_O_NORM_W    = 37U;
+constexpr uint32_t IDX_D_X_G         = 38U;
+constexpr uint32_t IDX_D_W_G         = 39U;
+constexpr uint32_t IDX_WORKSPACE     = 40U;
+constexpr uint32_t IDX_TILING        = 41U;
 
 __aicore__ inline void LoadSubtaskRecord(GM_ADDR tableBase, uint32_t byteOffset, KdaFsSubtaskRecord &rec) {
   const __gm__ uint32_t *src = reinterpret_cast<const __gm__ uint32_t *>(tableBase + byteOffset);
@@ -199,6 +204,20 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
 
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     GM_ADDR *io = this->input_list;
+    if (task.task_type == TaskType::TASK_MATMUL) {
+      if ASCEND_IS_AIC {
+        GM_ADDR recBase = io[IDX_KDA_TILING] + task.tiling_data_offset;
+        const uint64_t mmKind = *reinterpret_cast<const __gm__ uint64_t *>(recBase);
+        if (mmKind == 1ULL) {
+          MulticoreMatmul::ExecuteNN<MM_CFG_NO_PRELOAD>(
+              io[IDX_D_G_OUT], io[IDX_W_G_PROJ], io[IDX_D_X_G], recBase + 8U);
+        } else if (mmKind == 2ULL) {
+          MulticoreMatmul::ExecuteTN<MM_CFG_NO_PRELOAD>(
+              io[IDX_D_G_OUT], io[IDX_HIDDEN_STATES], io[IDX_D_W_G], recBase + 8U);
+        }
+      }
+      return;
+    }
     KdaFsSubtaskRecord rec{};
     LoadSubtaskRecord(io[IDX_KDA_TILING], task.tiling_data_offset, rec);
     const uint32_t logicalCore = task.extra_value_0;
@@ -630,10 +649,12 @@ extern "C" __global__ __aicore__ void hyper_mega_kda_grad(
     GM_ADDR all_event_counters, GM_ADDR diagnostic_buffer,
     GM_ADDR bwd_cache, GM_ADDR dht, GM_ADDR dh0_out,
     GM_ADDR comm_send_buf, GM_ADDR comm_recv_buf,
+    GM_ADDR hidden_states, GM_ADDR w_g_proj,
     GM_ADDR d_q_in, GM_ADDR d_k_in, GM_ADDR d_v_in,
     GM_ADDR d_g_in, GM_ADDR d_beta_in, GM_ADDR d_g_out,
     GM_ADDR d_w_conv_q, GM_ADDR d_w_conv_k, GM_ADDR d_w_conv_v,
     GM_ADDR d_a_log, GM_ADDR d_dt_bias, GM_ADDR d_o_norm_weight,
+    GM_ADDR d_x_g, GM_ADDR d_w_g,
     GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   AscendC::AscendCUtils::SetOverflow(1);
@@ -644,14 +665,16 @@ extern "C" __global__ __aicore__ void hyper_mega_kda_grad(
   }
 
   GET_TILING_DATA(tilingData, tiling);
-  GM_ADDR inputList[38] = {
+  GM_ADDR inputList[42] = {
       d_out, q_in, k_in, v_in, g_in, beta_in, g_out,
       w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
       cu_seqlens, chunk_indices, kda_tiling_table, runtime_config,
       all_event_counters, diagnostic_buffer, bwd_cache, dht, dh0_out,
       comm_send_buf, comm_recv_buf,
+      hidden_states, w_g_proj,
       d_q_in, d_k_in, d_v_in, d_g_in, d_beta_in, d_g_out,
       d_w_conv_q, d_w_conv_k, d_w_conv_v, d_a_log, d_dt_bias, d_o_norm_weight,
+      d_x_g, d_w_g,
       userWorkspace, tiling};
 
   HyperMegaKdaGradWorker worker;
