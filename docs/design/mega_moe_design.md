@@ -103,7 +103,7 @@ SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入�
 路由专家和共享专家在路由校验前解析本次前向所需的物理权重视图。自动微分将原始权重根作为显式输入，
 仅保留根绑定，反向和共享 FC1 重算从当前根重新解析对应的物理轴，允许 FSDP 在两阶段之间重建存储。
 
-普通 MXFP8 索引 Push 和 HotReplica 索引 Push 共用执行器。副本路径按调用绑定落位表，
+普通 MXFP8 与 HotReplica 的索引 Push、Pull 共用执行器。副本路径按调用绑定落位表，
 在预取和梯度回传期间借用工作区，不在共享缓存中保留本次的参数存储。
 反向可在同一份任务图中附带[精简队列](../../hyper_multicore/modules/mega_moe/backends/mxfp8/indexed_queues.py)。
 设备按全组落位表判断是否全部未借槽，或仅用到每卡最后一个借槽。存在对应队列时，所有核一同切换任务列表和事件触发次数。
@@ -186,7 +186,7 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
+副本 Pull 的实际行数处理与融合任务约束见 [BF16 权重与重放](hot_replica_design.md#bf16-权重与重放) 和 [MXFP8 执行](hot_replica_design.md#mxfp8-执行)。
 
 `NPU_ARCH=3510` 的 BF16 与 MXFP8 共用队列编排策略，各自生成数学任务。UDMA 传输为每个远端 peer 固定一个
 通信 worker，并按 FIFO 提交。MTE Pull 可以让多个 worker 并行读取同一远端的不同分片。
