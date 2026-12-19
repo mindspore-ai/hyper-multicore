@@ -32,6 +32,8 @@ KDA_FS_CP_ROUND_SHIFT   = 0xFF
 KDA_FS_CP_ROUND_BARRIER = 0xFE
 KDA_FS_CP_ROUND_BWD_BIT = 0x10000
 
+FAST_DEPENDENCY_POLL_INTERVAL_US = 1
+
 
 def pack_fs_subtask_record(
     *,
@@ -94,6 +96,12 @@ def _cp_scan_rounds(cp_size: int) -> int:
     return int(math.log2(cp_size))
 
 
+def _set_fast_poll_interval(cfg) -> None:
+    """Use 1 us event polling instead of the 50/150 us runtime default."""
+    for tid in range(int(cfg.task_num)):
+        cfg.all_tasks[tid].dependency_poll_interval_us = FAST_DEPENDENCY_POLL_INTERVAL_US
+
+
 def build_fwd_schedule(
     *,
     num_cube_cores: int,
@@ -152,10 +160,12 @@ def build_fwd_schedule(
 
     ev_prev = EVENT_INVALID_ID
     if cp_size > 1:
-        # Wave 0: SHMEM 3-token conv halo (AIV 0)
+        # Wave 0: Parallel 48-AIV SHMEM 3-token conv halo
         ev_halo = b.alloc_event()
-        b.add_vector_task_group([0], TaskType.TASK_KDA_FS_CP_CONV_HALO,
-                                trigger_event=ev_halo, tiling_data_offset=add_rec(20))
+        b.add_vector_task_group(
+            all_vecs, TaskType.TASK_KDA_FS_CP_CONV_HALO,
+            trigger_event=ev_halo, tiling_data_offset=add_rec(20),
+        )
         ev_prev = ev_halo
 
     # Wave 1: ShortConv + SiLU + L2Norm + Repack (48 AIV)
@@ -175,7 +185,7 @@ def build_fwd_schedule(
         tiling_data_offset=add_rec(0),
     )
 
-    # Wave 3: P2 FwdH
+    # Wave 3: P2 FwdH / CP Summary + Fused PrefixSum Scan
     if cp_size == 1:
         ev_p2 = b.alloc_event()
         b.add_mix_task_group(
@@ -184,83 +194,59 @@ def build_fwd_schedule(
             tiling_data_offset=add_rec(1),
         )
     else:
-        # CP > 1 Pass 1: P2(0) storing final_state -> arena.cpFinalState (B_r)
-        p2_p1_flags = (flags & ~KDA_FS_FLAG_USE_INIT_STATE) | KDA_FS_FLAG_STORE_FINAL_ST
-        ev_p2_1 = b.alloc_event()
+        _cp_scan_rounds(cp_size)  # validate power-of-2
+        has_in_prefix = bool(flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX)
+        zero_trans = bool(flags & KDA_FS_FLAG_CP_ZERO_TRANS)
+        # Last rank with incoming prefix never sends in Fwd Scan and always replays via Pass 2.
+        is_last_skip = ((cp_rank + 1) == cp_size) and has_in_prefix
+
+        if is_last_skip:
+            ev_scan_in = ev_p1
+        elif not zero_trans:
+            # Interior spanning rank (seq_num == 1): fused (B_r, M_r) summary replaces Pass 1 + Transition!
+            ev_tr = b.alloc_event()
+            b.add_mix_task_group(
+                all_cores, TaskType.TASK_KDA_FS_CP_TRANSITION,
+                dependent_event=ev_p1, trigger_event=ev_tr,
+                tiling_data_offset=add_rec(27),
+            )
+            ev_scan_in = ev_tr
+        else:
+            # Rank 0 or varlen reset rank: Pass 1 computes final_state (and arena.h/vNew on rank 0),
+            # then fast AIV-only zero-transition packs (M_r=0, B_r=final_state).
+            p2_p1_flags = (flags & ~KDA_FS_FLAG_USE_INIT_STATE) | KDA_FS_FLAG_STORE_FINAL_ST
+            ev_p2_1 = b.alloc_event()
+            b.add_mix_task_group(
+                all_cores, TaskType.TASK_KDA_FS_FWD_H,
+                dependent_event=ev_p1, trigger_event=ev_p2_1,
+                tiling_data_offset=add_rec(1, flags=p2_p1_flags),
+            )
+            ev_tr = b.alloc_event()
+            b.add_mix_task_group(
+                all_cores, TaskType.TASK_KDA_FS_CP_TRANSITION,
+                dependent_event=ev_p2_1, trigger_event=ev_tr,
+                tiling_data_offset=add_rec(21),
+            )
+            ev_scan_in = ev_tr
+
+        # Wave 4: Single-wave fused SHMEM PrefixSum + Exclusive Shift (24 MIX)
+        ev_scan = b.alloc_event()
         b.add_mix_task_group(
-            all_cores, TaskType.TASK_KDA_FS_FWD_H,
-            dependent_event=ev_p1, trigger_event=ev_p2_1,
-            tiling_data_offset=add_rec(1, flags=p2_p1_flags),
+            all_cores, TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
+            dependent_event=ev_scan_in, trigger_event=ev_scan,
+            tiling_data_offset=add_rec(28),
         )
+        ev_p2 = ev_scan
 
-        # Wave 4: Transition matrix M_r + pack (M_r, B_r) into comm_send_buf
-        ev_tr = b.alloc_event()
-        b.add_mix_task_group(
-            all_cores, TaskType.TASK_KDA_FS_CP_TRANSITION,
-            dependent_event=ev_p2_1, trigger_event=ev_tr,
-            tiling_data_offset=add_rec(21),
-        )
-        ev_cur = ev_tr
-
-        # Waves 5..: log2(cp_size) SHMEM PrefixSum rounds (Put -> Sync -> Cube -> Update)
-        num_rounds = _cp_scan_rounds(cp_size)
-        for r in range(num_rounds):
-            ev_put = b.alloc_event()
-            b.add_vector_task_group(
-                all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                dependent_event=ev_cur, trigger_event=ev_put,
-                tiling_data_offset=add_rec(22, cp_round=r),
-            )
-            ev_sync = b.alloc_event()
-            b.add_vector_task_group(
-                [0], TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                dependent_event=ev_put, trigger_event=ev_sync,
-                tiling_data_offset=add_rec(23, cp_round=r),
-            )
-            ev_cube = b.alloc_event()
-            b.add_cube_task_group(
-                all_cores, TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                dependent_event=ev_sync, trigger_event=ev_cube,
-                tiling_data_offset=add_rec(24, cp_round=r),
-            )
-            ev_upd = b.alloc_event()
-            b.add_vector_task_group(
-                all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                dependent_event=ev_cube, trigger_event=ev_upd,
-                tiling_data_offset=add_rec(25, cp_round=r),
-            )
-            ev_cur = ev_upd
-
-        # Final exclusive shift (round = 0xFF): curB(r-1) -> cpInitState[0]
-        ev_sput = b.alloc_event()
-        b.add_vector_task_group(
-            all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-            dependent_event=ev_cur, trigger_event=ev_sput,
-            tiling_data_offset=add_rec(22, cp_round=KDA_FS_CP_ROUND_SHIFT),
-        )
-        ev_ssync = b.alloc_event()
-        b.add_vector_task_group(
-            [0], TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-            dependent_event=ev_sput, trigger_event=ev_ssync,
-            tiling_data_offset=add_rec(23, cp_round=KDA_FS_CP_ROUND_SHIFT),
-        )
-        ev_supd = b.alloc_event()
-        b.add_vector_task_group(
-            all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-            dependent_event=ev_ssync, trigger_event=ev_supd,
-            tiling_data_offset=add_rec(25, cp_round=KDA_FS_CP_ROUND_SHIFT),
-        )
-        ev_p2 = ev_supd
-
-        # Pass 2: P2(initial_state = cpInitState) on ranks with incoming prefix!
-        if cp_rank > 0 and (flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX):
+        # Wave 5: Pass 2 P2(initial_state = cpInitState) on ranks with incoming prefix
+        if cp_rank > 0 and has_in_prefix:
             p2_p2_flags = (flags & ~KDA_FS_FLAG_STORE_FINAL_ST) | KDA_FS_FLAG_USE_INIT_STATE
             if flags & KDA_FS_FLAG_STORE_FINAL_ST:
                 p2_p2_flags |= KDA_FS_FLAG_STORE_FINAL_ST
             ev_p2_2 = b.alloc_event()
             b.add_mix_task_group(
                 all_cores, TaskType.TASK_KDA_FS_FWD_H,
-                dependent_event=ev_supd, trigger_event=ev_p2_2,
+                dependent_event=ev_scan, trigger_event=ev_p2_2,
                 tiling_data_offset=add_rec(19, flags=p2_p2_flags),
             )
             ev_p2 = ev_p2_2
@@ -314,6 +300,7 @@ def build_fwd_schedule(
         )
 
     cfg = b.finalize()
+    _set_fast_poll_interval(cfg)
     tiling_bytes = b"".join(records)
     cfg_bytes = serialize_runtime_config(cfg)
     artifact = FwdScheduleArtifact(
@@ -363,7 +350,7 @@ def build_bwd_schedule(
     all_vecs = list(range(2 * num_cube_cores))
     num_vecs = len(all_vecs)
     is_recompute = (save_mode == 1)
-    store_dh0 = bool(flags & KDA_FS_FLAG_STORE_DH0) or (cp_size > 1)
+    explicit_store_dh0 = bool(flags & KDA_FS_FLAG_STORE_DH0)
 
     common = dict(
         head_offset=0, head_count=num_heads, total_heads=num_heads,
@@ -387,131 +374,128 @@ def build_bwd_schedule(
 
     # Wave 1: GatedRMSNormBwd (48 AIV)
     ev_prev = b.alloc_event()
-    b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_NORM_GRAD,
-                            trigger_event=ev_prev, tiling_data_offset=add_rec(10))
+    b.add_vector_task_group(
+        all_vecs, TaskType.TASK_KDA_NORM_GRAD,
+        trigger_event=ev_prev, tiling_data_offset=add_rec(10),
+    )
 
     # Wave 2 (recompute only): P7 BwdRecompute (24 MIX)
     if is_recompute:
         ev_p7 = b.alloc_event()
-        b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_RECOMPUTE,
-                             dependent_event=ev_prev, trigger_event=ev_p7,
-                             tiling_data_offset=add_rec(11))
+        b.add_mix_task_group(
+            all_cores, TaskType.TASK_KDA_FS_BWD_RECOMPUTE,
+            dependent_event=ev_prev, trigger_event=ev_p7,
+            tiling_data_offset=add_rec(11),
+        )
         ev_prev = ev_p7
 
     # Wave 3: P4 BwdPrepare (24 MIX)
     ev_p4 = b.alloc_event()
-    b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_PREPARE,
-                         dependent_event=ev_prev, trigger_event=ev_p4,
-                         tiling_data_offset=add_rec(12))
+    b.add_mix_task_group(
+        all_cores, TaskType.TASK_KDA_FS_BWD_PREPARE,
+        dependent_event=ev_prev, trigger_event=ev_p4,
+        tiling_data_offset=add_rec(12),
+    )
     ev_prev = ev_p4
 
-    # Wave 4: Dh0 zero (48 AIV) when storing dh0 (always true for CP > 1)
-    if store_dh0:
-        ev_dh0 = b.alloc_event()
-        b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_DH0_ZERO,
-                                dependent_event=ev_prev, trigger_event=ev_dh0,
-                                tiling_data_offset=add_rec(13))
-        ev_prev = ev_dh0
-
-    # Wave 5: P5 BwdDhu
+    # Wave 4 & 5: P5 BwdDhu + CP Fused SuffixSum Scan
     if cp_size == 1:
+        if explicit_store_dh0:
+            ev_dh0 = b.alloc_event()
+            b.add_vector_task_group(
+                all_vecs, TaskType.TASK_KDA_FS_DH0_ZERO,
+                dependent_event=ev_prev, trigger_event=ev_dh0,
+                tiling_data_offset=add_rec(13),
+            )
+            ev_prev = ev_dh0
         ev_p5 = b.alloc_event()
-        b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
-                             dependent_event=ev_prev, trigger_event=ev_p5,
-                             tiling_data_offset=add_rec(14))
+        b.add_mix_task_group(
+            all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
+            dependent_event=ev_prev, trigger_event=ev_p5,
+            tiling_data_offset=add_rec(14),
+        )
         ev_prev = ev_p5
     else:
-        # CP > 1 Pass 1: P5(dht=0, store_dh0=True) -> cpDh0[0] = dB_r
-        p5_p1_flags = (flags & ~KDA_FS_FLAG_HAS_DHT) | KDA_FS_FLAG_STORE_DH0
-        ev_p5_1 = b.alloc_event()
-        b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
-                             dependent_event=ev_prev, trigger_event=ev_p5_1,
-                             tiling_data_offset=add_rec(14, flags=p5_p1_flags))
+        _cp_scan_rounds(cp_size)  # validate power-of-2
+        has_out_suffix = bool(flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF)
+        # Rank 0 with outgoing suffix never sends in Bwd Scan and always replays via Pass 2.
+        is_first_skip = (cp_rank == 0) and has_out_suffix and (not explicit_store_dh0)
 
-        # Wave 6: CP Bwd Init (gen++, cast dh0[0] -> sendB, transpose M_r -> sendM)
-        ev_bi = b.alloc_event()
-        b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_CP_BWD_INIT,
-                                dependent_event=ev_p5_1, trigger_event=ev_bi,
-                                tiling_data_offset=add_rec(30))
-        ev_cur = ev_bi
+        if is_first_skip:
+            ev_scan_in = ev_prev
+        else:
+            need_dh0 = (cp_rank > 0) or explicit_store_dh0
+            if need_dh0:
+                ev_dh0 = b.alloc_event()
+                b.add_vector_task_group(
+                    all_vecs, TaskType.TASK_KDA_FS_DH0_ZERO,
+                    dependent_event=ev_prev, trigger_event=ev_dh0,
+                    tiling_data_offset=add_rec(13),
+                )
+                ev_prev = ev_dh0
+            p5_p1_flags = (flags & ~KDA_FS_FLAG_HAS_DHT) | (KDA_FS_FLAG_STORE_DH0 if need_dh0 else 0)
+            ev_p5_1 = b.alloc_event()
+            b.add_mix_task_group(
+                all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
+                dependent_event=ev_prev, trigger_event=ev_p5_1,
+                tiling_data_offset=add_rec(14, flags=p5_p1_flags),
+            )
+            ev_scan_in = ev_p5_1
 
-        # Waves 7..: Reverse log2(cp_size) SHMEM SuffixSum rounds
-        num_rounds = _cp_scan_rounds(cp_size)
-        for r in range(num_rounds):
-            rw = r | KDA_FS_CP_ROUND_BWD_BIT
-            ev_put = b.alloc_event()
-            b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                                    dependent_event=ev_cur, trigger_event=ev_put,
-                                    tiling_data_offset=add_rec(31, cp_round=rw))
-            ev_sync = b.alloc_event()
-            b.add_vector_task_group([0], TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                                    dependent_event=ev_put, trigger_event=ev_sync,
-                                    tiling_data_offset=add_rec(32, cp_round=rw))
-            ev_cube = b.alloc_event()
-            b.add_cube_task_group(all_cores, TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                                  dependent_event=ev_sync, trigger_event=ev_cube,
-                                  tiling_data_offset=add_rec(33, cp_round=rw))
-            ev_upd = b.alloc_event()
-            b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                                    dependent_event=ev_cube, trigger_event=ev_upd,
-                                    tiling_data_offset=add_rec(34, cp_round=rw))
-            ev_cur = ev_upd
+        # Single-wave fused Bwd Init + SHMEM SuffixSum + Exclusive Shift (24 MIX, no scalar transpose!)
+        ev_scan = b.alloc_event()
+        b.add_mix_task_group(
+            all_cores, TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
+            dependent_event=ev_scan_in, trigger_event=ev_scan,
+            tiling_data_offset=add_rec(38),
+        )
+        ev_prev = ev_scan
 
-        # Final exclusive reverse shift (0xFF | BWD_BIT): curB(r+1) -> cpDht[seqNum - 1]
-        rw_shift = KDA_FS_CP_ROUND_SHIFT | KDA_FS_CP_ROUND_BWD_BIT
-        ev_sput = b.alloc_event()
-        b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                                dependent_event=ev_cur, trigger_event=ev_sput,
-                                tiling_data_offset=add_rec(31, cp_round=rw_shift))
-        ev_ssync = b.alloc_event()
-        b.add_vector_task_group([0], TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                                dependent_event=ev_sput, trigger_event=ev_ssync,
-                                tiling_data_offset=add_rec(32, cp_round=rw_shift))
-        ev_supd = b.alloc_event()
-        b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                                dependent_event=ev_ssync, trigger_event=ev_supd,
-                                tiling_data_offset=add_rec(34, cp_round=rw_shift))
-        ev_prev = ev_supd
-
-        # Pass 2: P5(dht = cpDht) on ranks with outgoing suffix!
-        if (cp_rank + 1) < cp_size and (flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF):
+        # Pass 2: P5(dht = cpDht) on ranks with outgoing suffix
+        if (cp_rank + 1) < cp_size and has_out_suffix:
             p5_p2_flags = (flags & ~KDA_FS_FLAG_STORE_DH0) | KDA_FS_FLAG_HAS_DHT
             ev_p5_2 = b.alloc_event()
-            b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
-                                 dependent_event=ev_supd, trigger_event=ev_p5_2,
-                                 tiling_data_offset=add_rec(14, flags=p5_p2_flags))
+            b.add_mix_task_group(
+                all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
+                dependent_event=ev_scan, trigger_event=ev_p5_2,
+                tiling_data_offset=add_rec(14, flags=p5_p2_flags),
+            )
             ev_prev = ev_p5_2
 
     # Wave 6: P6 BwdFinalize Stages 0..11 (24 MIX, skipStage12=true)
     ev_p6 = b.alloc_event()
-    b.add_mix_task_group(all_cores, TaskType.TASK_KDA_FS_BWD_FINALIZE,
-                         dependent_event=ev_prev, trigger_event=ev_p6,
-                         tiling_data_offset=add_rec(15))
+    b.add_mix_task_group(
+        all_cores, TaskType.TASK_KDA_FS_BWD_FINALIZE,
+        dependent_event=ev_prev, trigger_event=ev_p6,
+        tiling_data_offset=add_rec(15),
+    )
 
     # Wave 7: Stage 12 ParamReduce (48 AIV)
     ev_param = b.alloc_event()
-    b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_FS_PARAM_REDUCE,
-                            dependent_event=ev_p6, trigger_event=ev_param,
-                            tiling_data_offset=add_rec(16))
+    b.add_vector_task_group(
+        all_vecs, TaskType.TASK_KDA_FS_PARAM_REDUCE,
+        dependent_event=ev_p6, trigger_event=ev_param,
+        tiling_data_offset=add_rec(16),
+    )
 
     # Wave 8: ShortConv + SiLU + Q/K L2Norm Bwd (48 AIV)
     ev_conv_bwd = b.alloc_event() if cp_size > 1 else EVENT_INVALID_ID
-    b.add_vector_task_group(all_vecs, TaskType.TASK_KDA_CONV_GRAD,
-                            dependent_event=ev_param, trigger_event=ev_conv_bwd,
-                            tiling_data_offset=add_rec(17))
+    b.add_vector_task_group(
+        all_vecs, TaskType.TASK_KDA_CONV_GRAD,
+        dependent_event=ev_param, trigger_event=ev_conv_bwd,
+        tiling_data_offset=add_rec(17),
+    )
 
     if cp_size > 1:
-        # Wave 9: Reverse 3-token dz halo (AIV 0)
-        ev_hbwd = b.alloc_event()
-        b.add_vector_task_group([0], TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,
-                                dependent_event=ev_conv_bwd, trigger_event=ev_hbwd,
-                                tiling_data_offset=add_rec(35))
-        # Wave 10: Final SHMEM completion barrier (AIV 0)
-        b.add_vector_task_group([0], TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                                dependent_event=ev_hbwd,
-                                tiling_data_offset=add_rec(36, cp_round=KDA_FS_CP_ROUND_BARRIER | KDA_FS_CP_ROUND_BWD_BIT))
+        # Wave 9: Parallel 48-AIV reverse 3-token dz halo + SHMEM param AllReduce + final barrier
+        b.add_vector_task_group(
+            all_vecs, TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,
+            dependent_event=ev_conv_bwd,
+            tiling_data_offset=add_rec(35),
+        )
 
     cfg = b.finalize()
+    _set_fast_poll_interval(cfg)
     tiling_bytes = b"".join(records)
     cfg_bytes = serialize_runtime_config(cfg)
     art = FwdScheduleArtifact(

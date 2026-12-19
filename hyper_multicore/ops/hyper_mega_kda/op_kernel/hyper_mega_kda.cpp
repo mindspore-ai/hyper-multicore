@@ -210,7 +210,7 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
             io[IDX_COMM_SEND], io[IDX_COMM_RECV],
             rec.totalHeads, rec.seqLen, rec.seqNum, rec.isVarLen != 0U,
             (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
-            cpSize_, cpRank_, logicalCore);
+            cpSize_, cpRank_, logicalCore, logicalCount);
 #endif
         break;
       }
@@ -346,24 +346,19 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
       }
 
       case TaskType::TASK_KDA_FS_CP_TRANSITION: {
-        RunFsCpTransitionMix(
-            arena.kg, arena.w, arena.gk,
-            arena.cpFinalState, arena.cpTransMSave,
-            io[IDX_COMM_SEND], arena.coreScratch,
-            rec.totalHeads, rec.seqLen, rec.seqNum, rec.totalChunks,
-            (rec.flags & KDA_FS_FLAG_CP_ZERO_TRANS) != 0U,
-            (rec.flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF) != 0U,
-            logicalCore, logicalCount);
-        break;
-      }
-
-      case TaskType::TASK_KDA_FS_CP_SCAN_PUT: {
-#ifndef HMC_RUNTIME_CUBE
-        RunFsCpScanPutAiv(
-            io[IDX_COMM_SEND], io[IDX_COMM_RECV],
-            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
-            logicalCore, logicalCount);
-#endif
+        if (rec.opKind == 27U) {
+          RunFsCpSummaryMix(
+              arena.kg, arena.w, arena.u, arena.gk,
+              arena.cpTransMSave, io[IDX_COMM_SEND], arena.coreScratch,
+              rec.totalHeads, rec.seqLen, rec.totalChunks,
+              logicalCore, logicalCount);
+        } else {
+          RunFsCpZeroTransitionMix(
+              arena.cpFinalState, arena.cpTransMSave, io[IDX_COMM_SEND],
+              rec.totalHeads, rec.seqNum,
+              (rec.flags & KDA_FS_FLAG_CP_HAS_OUT_SUFF) != 0U,
+              logicalCore, logicalCount);
+        }
         break;
       }
 
@@ -378,25 +373,22 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
       }
 
       case TaskType::TASK_KDA_FS_CP_SCAN_CUBE: {
-        RunFsCpScanCubeAic(
-            io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
-            rec.totalHeads, cpSize_, cpRank_, rec.cpRound,
-            logicalCore, logicalCount);
-        break;
-      }
-
-      case TaskType::TASK_KDA_FS_CP_SCAN_UPDATE: {
-#ifndef HMC_RUNTIME_CUBE
-        RunFsCpScanUpdateAiv(
+        RunFsCpScanFusedMix(
+            nullptr, nullptr,
             io[IDX_COMM_SEND], io[IDX_COMM_RECV], arena.cpScanTmp,
             arena.cpInitState,
             rec.totalHeads, rec.seqNum,
+            /*isBwd=*/false,
             (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
-            cpSize_, cpRank_, rec.cpRound,
-            logicalCore, logicalCount);
-#endif
+            (rec.flags & KDA_FS_FLAG_CP_HAS_IN_PREFIX) != 0U,
+            (rec.flags & KDA_FS_FLAG_CP_ZERO_TRANS) != 0U,
+            cpSize_, cpRank_, logicalCore, logicalCount);
         break;
       }
+
+      case TaskType::TASK_KDA_FS_CP_SCAN_PUT:
+      case TaskType::TASK_KDA_FS_CP_SCAN_UPDATE:
+        break;
 
       case TaskType::TASK_KDA_FS_FWD_FINALIZE: {
         KdaFinalize::FinalizeArgs args{};

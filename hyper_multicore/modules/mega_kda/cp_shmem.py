@@ -32,8 +32,10 @@ class FsCpShmemPool:
 
         send_bytes, recv_bytes = compute_cp_comm_bytes(num_heads)
         if gid not in cls._acquired_groups:
-            # Allocate generous 128 MiB symmetric heap (holds multiple head counts + safety margin)
-            heap_bytes = max(128 * 1024 * 1024, (send_bytes + recv_bytes) * 4)
+            # Align symmetric heap to 64 MiB granularity (required by HYBM VMM large-page segments)
+            align = 64 * 1024 * 1024
+            req = (send_bytes + recv_bytes) * 2 + 32 * 1024 * 1024
+            heap_bytes = max(512 * 1024 * 1024, ((req + align - 1) // align) * align)
             shmem.acquire(root_group=cp_group, heap_size_bytes=heap_bytes)
             cls._acquired_groups.add(gid)
 

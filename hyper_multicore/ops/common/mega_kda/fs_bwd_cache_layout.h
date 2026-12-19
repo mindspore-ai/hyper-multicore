@@ -71,34 +71,46 @@ struct FsCpCommLayout {
   uint64_t sendMOff;        // [H, 128, 128] FP32
   uint64_t sendBOff;        // [H, 128, 128] FP32
   uint64_t sendHaloOff;     // max([H,3,3,128] BF16, [3,H,3,128] FP32)
+  uint64_t sendParamOff;    // packed FP32 param grads (aligned to 384 floats)
   uint64_t sendTotalBytes;
   // Inside comm_recv_buf (uint8):
   uint64_t recvRoundStride; // 2 * [H, 128, 128] FP32 (aligned)
   uint64_t recvRoundsOff;   // FS_CP_MAX_SCAN_ROUNDS * recvRoundStride
   uint64_t recvShiftBOff;   // [H, 128, 128] FP32 (final exclusive shift)
   uint64_t recvHaloOff;     // max([H,3,3,128] BF16, [3,H,3,128] FP32)
-  uint64_t recvSigOff;      // FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4B (cache-line signals)
+  uint64_t recvParamOff;    // FS_CP_MAX_SCAN_ROUNDS * paramBufBytes
+  uint64_t recvSigOff;      // per-head/per-worker cache-line signals
   uint64_t recvTotalBytes;
   uint64_t stateMatBytes;   // H * 128 * 128 * 4B
+  uint64_t paramFloats;     // padded float count for 6 param grads
+  uint64_t paramBufBytes;   // FsAlignUp(paramFloats * 4)
 };
 
 HMC_FS_HD FsCpCommLayout ComputeFsCpCommLayout(uint32_t H) {
   const uint64_t matBytes = FsAlignUp(static_cast<uint64_t>(H) * 128ULL * 128ULL * 4ULL);
   const uint64_t haloBytes = FsAlignUp(3ULL * static_cast<uint64_t>(H) * 3ULL * 128ULL * 4ULL);
-  const uint64_t sigBytes = FsAlignUp(FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4ULL);
+  const uint64_t rawParamFloats = 3ULL * static_cast<uint64_t>(H) * 128ULL * 4ULL + static_cast<uint64_t>(H) + static_cast<uint64_t>(H) * 128ULL + 128ULL;
+  const uint64_t paramFloats = ((rawParamFloats + 383ULL) / 384ULL) * 384ULL;
+  const uint64_t paramBufBytes = FsAlignUp(paramFloats * 4ULL);
+  const uint64_t sigCount = 64ULL + static_cast<uint64_t>(FS_CP_MAX_SCAN_ROUNDS + 1U) * 2ULL * static_cast<uint64_t>(H) + static_cast<uint64_t>(FS_CP_MAX_SCAN_ROUNDS) * FS_MAX_AIV_WORKERS;
+  const uint64_t sigBytes = FsAlignUp(sigCount * FS_CP_SIG_STRIDE_INTS * 4ULL);
 
   FsCpCommLayout l{};
   l.stateMatBytes = matBytes;
+  l.paramFloats = paramFloats;
+  l.paramBufBytes = paramBufBytes;
   l.sendMOff = 0ULL;
   l.sendBOff = matBytes;
   l.sendHaloOff = 2ULL * matBytes;
-  l.sendTotalBytes = l.sendHaloOff + haloBytes;
+  l.sendParamOff = l.sendHaloOff + haloBytes;
+  l.sendTotalBytes = l.sendParamOff + paramBufBytes;
 
   l.recvRoundStride = 2ULL * matBytes;
   l.recvRoundsOff = 0ULL;
   l.recvShiftBOff = static_cast<uint64_t>(FS_CP_MAX_SCAN_ROUNDS) * l.recvRoundStride;
   l.recvHaloOff = l.recvShiftBOff + matBytes;
-  l.recvSigOff = l.recvHaloOff + haloBytes;
+  l.recvParamOff = l.recvHaloOff + haloBytes;
+  l.recvSigOff = l.recvParamOff + static_cast<uint64_t>(FS_CP_MAX_SCAN_ROUNDS) * paramBufBytes;
   l.recvTotalBytes = l.recvSigOff + sigBytes;
   return l;
 }
@@ -261,7 +273,7 @@ HMC_FS_HD FsFwdWorkspaceLayout ComputeFsFwdWorkspaceLayout(
   const uint64_t p1Bytes = FsAlignUp(static_cast<uint64_t>(numCores) * P1_CORE_WORKSPACE_BYTES);
   const uint64_t p2Bytes = FsAlignUp(ComputeP2Workspace(numCores).totalBytes);
   // CP transition scratch per core: wFp[64,128] + kgFp[64,128] + uFp[64,128] + dMFp[128,128] + expG[128] = 160.5 KiB -> align 256 KiB
-  const uint64_t transBytes = FsAlignUp(static_cast<uint64_t>(numCores) * 262144ULL);
+  const uint64_t transBytes = FsAlignUp(static_cast<uint64_t>(numCores) * 524288ULL);
   uint64_t maxScratch = (p1Bytes > p2Bytes) ? p1Bytes : p2Bytes;
   if (cpSize > 1U && transBytes > maxScratch) maxScratch = transBytes;
 

@@ -176,16 +176,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             seq_num, cp_size, cp_rank,
         )
 
-        if cp_size > 1 and dist.is_initialized():
-            # Reduce parameter grads across CP ranks in a single packed all_reduce (tiny ~98 KB)
-            param_grads = (d_wcq, d_wck, d_wcv, d_a_log, d_dt_bias, d_o_norm_w)
-            flat = torch.cat([g.reshape(-1) for g in param_grads], dim=0)
-            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=module.cp_group)
-            off = 0
-            for g in param_grads:
-                n = g.numel()
-                g.copy_(flat[off:off + n].view_as(g))
-                off += n
+        # CP > 1 parameter gradients are reduced in-kernel via SHMEM butterfly AllReduce.
 
         wq_dt, wk_dt, wv_dt, on_dt = ctx.w_dtypes
         return (

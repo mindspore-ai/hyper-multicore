@@ -37,9 +37,12 @@ def compute_cp_comm_bytes(num_heads: int) -> tuple[int, int]:
     """Return (send_bytes, recv_bytes) matching ComputeFsCpCommLayout in C++."""
     mat_bytes = align_up(num_heads * 128 * 128 * 4)
     halo_bytes = align_up(3 * num_heads * 3 * 128 * 4)
-    sig_bytes = align_up(FS_CP_SIG_COUNT * FS_CP_SIG_STRIDE_INTS * 4)
-    send_total = 2 * mat_bytes + halo_bytes
-    recv_total = FS_CP_MAX_SCAN_ROUNDS * (2 * mat_bytes) + mat_bytes + halo_bytes + sig_bytes
+    param_floats = ((3 * num_heads * 128 * 4 + num_heads + num_heads * 128 + 128 + 383) // 384) * 384
+    param_bytes = align_up(param_floats * 4)
+    sig_count = 64 + (FS_CP_MAX_SCAN_ROUNDS + 1) * 2 * num_heads + FS_CP_MAX_SCAN_ROUNDS * 64
+    sig_bytes = align_up(sig_count * FS_CP_SIG_STRIDE_INTS * 4)
+    send_total = 2 * mat_bytes + halo_bytes + param_bytes
+    recv_total = FS_CP_MAX_SCAN_ROUNDS * (2 * mat_bytes) + mat_bytes + halo_bytes + FS_CP_MAX_SCAN_ROUNDS * param_bytes + sig_bytes
     return send_total, recv_total
 
 
