@@ -272,10 +272,48 @@ __aicore__ inline void RunFsNormWeightReduceAiv(
   pipe.Destroy();
 }
 
-// Pure-AIV ShortConv1d (4-tap causal) + SiLU + Q/K L2Norm backward.
-// Assigns independent (which in {Q,K,V}, h in [headOffset, headOffset+headCount)) chains to workers,
-// walking each chain in reverse BT=32 blocks with a 3-row dzCarry so every token is computed ONCE
-// and dw_conv_{q,k,v} [H*128, 4] FP32 is accumulated in UB with ZERO atomics (0-ULP deterministic).
+__aicore__ inline void IssueConvBwdXLoad(
+    AscendC::LocalTensor<bfloat16_t> dstBuf,
+    __gm__ bfloat16_t *xBase, GM_ADDR convStateInAddr,
+    uint32_t rb, uint32_t which, uint32_t hBase,
+    uint32_t totalHeads, uint32_t S, uint32_t HT,
+    bool hasConvState, uint16_t rowBlocks32B, uint16_t htBlocks32B, uint16_t htTokStride32B,
+    TEventID evM2V) {
+  using namespace AscendC;
+  constexpr uint32_t D = 128U;
+  constexpr uint32_t BT = 32U;
+  const uint32_t rAbs = rb * BT;
+  const uint32_t curR = (S - rAbs < BT) ? (S - rAbs) : BT;
+  const uint32_t validHist = (rAbs >= 3U) ? 3U : rAbs;
+  const uint32_t zeroHist = 3U - validHist;
+  const uint32_t loadStart = rAbs - validHist;
+  const uint32_t loadRows = validHist + curR;
+
+  if (zeroHist > 0U && hasConvState && convStateInAddr != nullptr && rAbs == 0U) {
+    DataCopyParams cLoadP{static_cast<uint16_t>(3U), rowBlocks32B, static_cast<uint16_t>(0U),
+                          static_cast<uint16_t>((HT - 1U) * rowBlocks32B)};
+    for (uint32_t hi = 0U; hi < HT; ++hi) {
+      GlobalTensor<bfloat16_t> cGm;
+      cGm.SetGlobalBuffer(
+          reinterpret_cast<__gm__ bfloat16_t *>(convStateInAddr) +
+          ((static_cast<uint64_t>(hBase + hi) * 3ULL + which) * 3ULL) * D,
+          3U * D);
+      DataCopy(dstBuf[hi * D], cGm, cLoadP);
+    }
+  }
+  GlobalTensor<bfloat16_t> xGm;
+  xGm.SetGlobalBuffer(xBase + static_cast<uint64_t>(loadStart) * totalHeads * D,
+                      static_cast<uint64_t>(loadRows) * totalHeads * D);
+  DataCopyParams xLoadP{static_cast<uint16_t>(loadRows), htBlocks32B, htTokStride32B, static_cast<uint16_t>(0U)};
+  DataCopy(dstBuf[zeroHist * HT * D], xGm, xLoadP);
+  SetFlag<HardEvent::MTE2_V>(evM2V);
+}
+
+// Pure-AIV ShortConv + SiLU + Q/K L2Norm backward + deterministic zero-atomic d_w_conv reduction.
+// Optimizations:
+// - 5-step vectorized tree reduction for d_w_conv (replaces 128 serial PIPE_V row barriers -> 24)
+// - MulAddDst for both z recompute and dx accumulation
+// - HT=2 coalesced 512B bursts for strided x loads and strided dx stores + Ping-Pong MTE2 || V || MTE3
 __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
     GM_ADDR dqHmAddr, GM_ADDR dkHmAddr, GM_ADDR dvHmAddr,
     GM_ADDR qInAddr, GM_ADDR kInAddr, GM_ADDR vInAddr,
@@ -288,7 +326,8 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
     uint32_t headOffset, uint32_t headCount, uint32_t totalHeads,
     uint32_t S, uint32_t seqNum, bool isVarLen,
     uint32_t logicalWorker, uint32_t logicalWorkers,
-    GM_ADDR convStateInAddr = nullptr, bool hasConvState = false,
+    GM_ADDR convStateInAddr = nullptr,
+    bool hasConvState = false,
     GM_ADDR dzHaloOutAddr = nullptr) {
   using namespace AscendC;
   if (logicalWorkers == 0U || logicalWorker >= logicalWorkers || headCount == 0U || S == 0U) {
@@ -298,50 +337,60 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
   constexpr uint32_t D = 128U;
   constexpr uint32_t BT = 32U;
   constexpr uint32_t WIN = BT + 3U;  // 35 rows
+  constexpr uint32_t MAX_HT = 2U;
+  // HT=2 keeps 100% load balance for both H=32 (48 groups / 48 AIV) and H=96 (144 groups / 48 AIV),
+  // while doubling contiguous HBM burst size (512B) on strided x loads and strided dx stores.
+  const uint32_t HT = ((headCount & 1U) == 0U && (totalHeads & 1U) == 0U &&
+                       (3U * headCount / 2U) >= logicalWorkers) ? 2U : 1U;
   const uint16_t rowBlocks32B = static_cast<uint16_t>((D * sizeof(bfloat16_t)) / 32U);  // 8
-  const uint16_t tokStride32B = static_cast<uint16_t>(((totalHeads - 1U) * D * sizeof(bfloat16_t)) / 32U);
+  const uint16_t htBlocks32B = static_cast<uint16_t>(HT * rowBlocks32B);
+  const uint16_t htTokStride32B = static_cast<uint16_t>((totalHeads - HT) * rowBlocks32B);
 
   TPipe pipe;
   TBuf<TPosition::VECCALC> buf;
-  // UB layout (~138 KiB, safely within 192 KiB):
-  const uint32_t uWrawBf   = 0U;                    // 512 * 2B = 1024B
-  const uint32_t uWrawFp   = uWrawBf   + 1024U;     // 512 * 4B = 2048B
-  const uint32_t uWTapFp   = uWrawFp   + 2048U;     // 4 * 128 * 4B = 2048B
-  const uint32_t uDwTapFp  = uWTapFp   + 2048U;     // 4 * 128 * 4B = 2048B
-  const uint32_t uDwOutFp  = uDwTapFp  + 2048U;     // 128 * 4 * 4B = 2048B
-  const uint32_t uGatherO  = uDwOutFp  + 2048U;     // 128 * 4B = 512B
-  const uint32_t uXWinBf   = uGatherO  + 512U;      // 35 * 128 * 2B = 8960B -> 9216B
-  const uint32_t uXWinFp   = uXWinBf   + 9216U;     // 35 * 128 * 4B = 17920B -> 18432B
-  const uint32_t uDyBf     = uXWinFp   + 18432U;    // 32 * 128 * 2B = 8192B
+  // UB layout (~181 KiB, safely within 192 KiB):
+  const uint32_t uWTapFp   = 0U;                    // 2 * 4 * 128 * 4B = 4096B
+  const uint32_t uDwTapFp  = uWTapFp   + 4096U;     // 2 * 4 * 128 * 4B = 4096B
+  const uint32_t uDzCarry  = uDwTapFp  + 4096U;     // 2 * 3 * 128 * 4B = 3072B
+  const uint32_t uGatherO  = uDzCarry  + 3072U;     // 128 * 4B = 512B
+  const uint32_t uXWinBf0  = uGatherO  + 512U;      // 35 * 2 * 128 * 2B = 17920B -> 18432B
+  const uint32_t uXWinBf1  = uXWinBf0  + 18432U;    // 18432B
+  const uint32_t uOutBf0   = uXWinBf1  + 18432U;    // 32 * 2 * 128 * 2B = 16384B
+  const uint32_t uOutBf1   = uOutBf0   + 16384U;    // 16384B
+  const uint32_t uDyBf     = uOutBf1   + 16384U;    // 32 * 128 * 2B = 8192B
   const uint32_t uYBf      = uDyBf     + 8192U;     // 32 * 128 * 2B = 8192B
-  const uint32_t uDzWinFp  = uYBf      + 8192U;     // 35 * 128 * 4B = 17920B -> 18432B (rows 0..curR-1 + 3 carry rows)
+  const uint32_t uXWinFp   = uYBf      + 8192U;     // 35 * 128 * 4B = 17920B -> 18432B
+  const uint32_t uDzWinFp  = uXWinFp   + 18432U;    // 35 * 128 * 4B = 17920B -> 18432B
   const uint32_t uZSiluFp  = uDzWinFp  + 18432U;    // 32 * 128 * 4B = 16384B
-  const uint32_t uTmp1     = uZSiluFp  + 16384U;    // 32 * 128 * 4B = 16384B
+  const uint32_t uTmp1     = uZSiluFp  + 16384U;    // 32 * 128 * 4B = 16384B (reused for wRaw/dwOut)
   const uint32_t uTmp2     = uTmp1     + 16384U;    // 32 * 128 * 4B = 16384B
-  const uint32_t uOutBf    = uTmp2     + 16384U;    // 32 * 128 * 2B = 8192B
-  const uint32_t uRstdVec  = uOutBf    + 8192U;     // 32 * 4B = 128B
+  const uint32_t uRstdVec  = uTmp2     + 16384U;    // 32 * 4B = 128B
   const uint32_t uDotVec   = uRstdVec  + 128U;      // 32 * 4B = 128B
   const uint32_t uBrcb     = uDotVec   + 128U;      // 32 * 8 * 4B = 1024B
-  pipe.InitBuffer(buf, uBrcb + 1024U + 512U);
+  pipe.InitBuffer(buf, uBrcb + 1024U + 512U);       // 185600B (~181.25 KiB)
 
-  auto wRawBf   = buf.GetWithOffset<bfloat16_t>(512U, uWrawBf);
-  auto wRawFp   = buf.GetWithOffset<float>(512U, uWrawFp);
-  auto wTapFp   = buf.GetWithOffset<float>(512U, uWTapFp);
-  auto dwTapFp  = buf.GetWithOffset<float>(512U, uDwTapFp);
-  auto dwOutFp  = buf.GetWithOffset<float>(512U, uDwOutFp);
+  auto wTapAll  = buf.GetWithOffset<float>(MAX_HT * 512U, uWTapFp);
+  auto dwTapAll = buf.GetWithOffset<float>(MAX_HT * 512U, uDwTapFp);
+  auto dzCarry  = buf.GetWithOffset<float>(MAX_HT * 3U * D, uDzCarry);
   auto gatherOf = buf.GetWithOffset<uint32_t>(128U, uGatherO);
-  auto xWinBf   = buf.GetWithOffset<bfloat16_t>(WIN * D, uXWinBf);
-  auto xWinFp   = buf.GetWithOffset<float>(WIN * D, uXWinFp);
+  auto xWinBf0  = buf.GetWithOffset<bfloat16_t>(WIN * MAX_HT * D, uXWinBf0);
+  auto xWinBf1  = buf.GetWithOffset<bfloat16_t>(WIN * MAX_HT * D, uXWinBf1);
+  auto outBf0   = buf.GetWithOffset<bfloat16_t>(BT * MAX_HT * D, uOutBf0);
+  auto outBf1   = buf.GetWithOffset<bfloat16_t>(BT * MAX_HT * D, uOutBf1);
   auto dyBf     = buf.GetWithOffset<bfloat16_t>(BT * D, uDyBf);
   auto yBf      = buf.GetWithOffset<bfloat16_t>(BT * D, uYBf);
+  auto xWinFp   = buf.GetWithOffset<float>(WIN * D, uXWinFp);
   auto dzWinFp  = buf.GetWithOffset<float>(WIN * D, uDzWinFp);
   auto zSiluFp  = buf.GetWithOffset<float>(BT * D, uZSiluFp);
   auto tmp1     = buf.GetWithOffset<float>(BT * D, uTmp1);
   auto tmp2     = buf.GetWithOffset<float>(BT * D, uTmp2);
-  auto outBf    = buf.GetWithOffset<bfloat16_t>(BT * D, uOutBf);
   auto rstdVec  = buf.GetWithOffset<float>(BT, uRstdVec);
   auto dotVec   = buf.GetWithOffset<float>(BT, uDotVec);
   auto brcbBuf  = buf.GetWithOffset<float>(BT * 8U, uBrcb);
+
+  auto wRawBf   = buf.GetWithOffset<bfloat16_t>(MAX_HT * 512U, uTmp1);
+  auto wRawFp   = buf.GetWithOffset<float>(512U, uTmp2);
+  auto dwOutFp  = buf.GetWithOffset<float>(512U, uTmp1);
 
   for (uint32_t i = 0U; i < D; ++i) {
     gatherOf.SetValue(i, i * 4U * sizeof(float));
@@ -357,134 +406,84 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
   GM_ADDR dxAddrs[3]   = {dqInOutAddr, dkInOutAddr, dvInOutAddr};
   GM_ADDR dwAddrs[3]   = {dwConvQOutAddr, dwConvKOutAddr, dwConvVOutAddr};
 
-  const uint32_t totalChains = 3U * headCount;
+  const uint32_t numHeadGroups = headCount / HT;
+  const uint32_t totalGroups = 3U * numHeadGroups;
   const uint32_t numBlocks = (S + BT - 1U) / BT;
 
-  for (uint32_t chain = logicalWorker; chain < totalChains; chain += logicalWorkers) {
-    const uint32_t which = chain / headCount;
-    const uint32_t h = headOffset + (chain % headCount);
+  TEventID evXM2V[2]   = {pipe.AllocEventID<HardEvent::MTE2_V>(), pipe.AllocEventID<HardEvent::MTE2_V>()};
+  TEventID evXVM2[2]   = {pipe.AllocEventID<HardEvent::V_MTE2>(), pipe.AllocEventID<HardEvent::V_MTE2>()};
+  TEventID evOutVM3[2] = {pipe.AllocEventID<HardEvent::V_MTE3>(), pipe.AllocEventID<HardEvent::V_MTE3>()};
+  TEventID evOutM3V[2] = {pipe.AllocEventID<HardEvent::MTE3_V>(), pipe.AllocEventID<HardEvent::MTE3_V>()};
+  TEventID evDyM2V     = pipe.AllocEventID<HardEvent::MTE2_V>();
+  TEventID evDyVM2     = pipe.AllocEventID<HardEvent::V_MTE2>();
 
-    // Load conv weights [128, 4] BF16 -> transpose to wTapFp[4, 128] FP32
+  const UnaryRepeatParams extractP{1, 1, 16, static_cast<uint8_t>(HT * 8U)};
+  const UnaryRepeatParams scatterP{1, 1, static_cast<uint8_t>(HT * 8U), 16};
+  const BinaryRepeatParams foldP{1, 1, 1, 16, 16, 16};
+  const BinaryRepeatParams scaleP{1, 1, 0, 16, 16, 1};
+  const BinaryRepeatParams wMul{1, 1, 1, 16, 16, 0};
+
+  for (uint32_t grp = logicalWorker; grp < totalGroups; grp += logicalWorkers) {
+    const uint32_t which = grp / numHeadGroups;
+    const uint32_t hBase = headOffset + (grp % numHeadGroups) * HT;
+
     GlobalTensor<bfloat16_t> wGm;
-    wGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(wAddrs[which]) + static_cast<uint64_t>(h) * 512ULL, 512U);
-    DataCopy(wRawBf, wGm, 512U);
-    Duplicate(dwTapFp, 0.0f, 512U);
-    // Initialize 3 carry rows at top of dzWinFp (rows 32, 33, 34) to 0
-    Duplicate(dzWinFp[BT * D], 0.0f, 3U * D);
+    wGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(wAddrs[which]) + static_cast<uint64_t>(hBase) * 512ULL,
+                        HT * 512U);
+    DataCopy(wRawBf, wGm, HT * 512U);
+    Duplicate(dwTapAll, 0.0f, HT * 512U);
+    Duplicate(dzCarry, 0.0f, HT * 3U * D);
     PipeBarrier<PIPE_ALL>();
-    Cast(wRawFp, wRawBf, RoundMode::CAST_NONE, 512U);
-    PipeBarrier<PIPE_V>();
-    for (uint32_t tap = 0U; tap < 4U; ++tap) {
-      Gather(wTapFp[tap * D], wRawFp, gatherOf, static_cast<uint32_t>(tap * sizeof(float)), D);
+    for (uint32_t hi = 0U; hi < HT; ++hi) {
+      Cast(wRawFp, wRawBf[hi * 512U], RoundMode::CAST_NONE, 512U);
+      PipeBarrier<PIPE_V>();
+      for (uint32_t tap = 0U; tap < 4U; ++tap) {
+        Gather(wTapAll[hi * 512U + tap * D], wRawFp, gatherOf, static_cast<uint32_t>(tap * sizeof(float)), D);
+      }
+      PipeBarrier<PIPE_V>();
     }
-    PipeBarrier<PIPE_V>();
 
-    __gm__ bfloat16_t *dyBase = reinterpret_cast<__gm__ bfloat16_t *>(dyAddrs[which]) + static_cast<uint64_t>(h) * S * D;
-    __gm__ bfloat16_t *xBase  = reinterpret_cast<__gm__ bfloat16_t *>(xAddrs[which])  + static_cast<uint64_t>(h) * D;
-    __gm__ bfloat16_t *dxBase = reinterpret_cast<__gm__ bfloat16_t *>(dxAddrs[which]) + static_cast<uint64_t>(h) * D;
-    __gm__ bfloat16_t *yBase  = (yAddrs[which] != nullptr)
-        ? (reinterpret_cast<__gm__ bfloat16_t *>(yAddrs[which]) + static_cast<uint64_t>(h) * S * D)
-        : nullptr;
-    __gm__ float *rstdBase = (rstdAddrs[which] != nullptr)
-        ? (reinterpret_cast<__gm__ float *>(rstdAddrs[which]) + static_cast<uint64_t>(h) * S)
-        : nullptr;
+    __gm__ bfloat16_t *xBase  = reinterpret_cast<__gm__ bfloat16_t *>(xAddrs[which])  + static_cast<uint64_t>(hBase) * D;
+    __gm__ bfloat16_t *dxBase = reinterpret_cast<__gm__ bfloat16_t *>(dxAddrs[which]) + static_cast<uint64_t>(hBase) * D;
 
-    // Walk blocks in reverse order so dz[t+1..t+3] is available in dzWinFp[curR..curR+2].
-    for (int32_t bi = static_cast<int32_t>(numBlocks) - 1; bi >= 0; --bi) {
-      const uint32_t rb = static_cast<uint32_t>(bi);
+
+
+    SetFlag<HardEvent::V_MTE2>(evXVM2[0]);
+    SetFlag<HardEvent::V_MTE2>(evXVM2[1]);
+    SetFlag<HardEvent::MTE3_V>(evOutM3V[0]);
+    SetFlag<HardEvent::MTE3_V>(evOutM3V[1]);
+    SetFlag<HardEvent::V_MTE2>(evDyVM2);
+
+    // Pre-issue x load for the highest block (numBlocks - 1)
+    WaitFlag<HardEvent::V_MTE2>(evXVM2[0]);
+    IssueConvBwdXLoad(xWinBf0, xBase, convStateInAddr, numBlocks - 1U, which, hBase,
+                      totalHeads, S, HT, hasConvState, rowBlocks32B, htBlocks32B,
+                      htTokStride32B, evXM2V[0]);
+
+    // Walk blocks in reverse order so dz[t+1..t+3] is available in dzCarry[hi].
+    for (uint32_t step = 0U; step < numBlocks; ++step) {
+      const uint32_t rb = numBlocks - 1U - step;
+      const uint32_t curSlot = step & 1U;
+      const uint32_t nextSlot = curSlot ^ 1U;
       const uint32_t rAbs = rb * BT;
       const uint32_t curR = (S - rAbs < BT) ? (S - rAbs) : BT;
       const uint32_t elems = curR * D;
-
-      // Preserve carry from previous (higher-index) block into dzWinFp[curR..curR+2].
-      // Note: for the very last block (rb == numBlocks - 1), curR may be < BT, so explicitly zero [curR..curR+2].
-      if (bi == static_cast<int32_t>(numBlocks) - 1) {
-        Duplicate(dzWinFp[curR * D], 0.0f, 3U * D);
-      } else {
-        // Carry rows are currently at dzWinFp[0..2] from block (bi+1)! Copy them to dzWinFp[curR..curR+2]
-        // BEFORE overwriting dzWinFp[0..curR-1]. Notice curR == BT == 32 for all bi < numBlocks - 1!
-        Adds(dzWinFp[curR * D], dzWinFp, 0.0f, 3U * D);
-      }
-      PipeBarrier<PIPE_V>();
-
-      // Load x window [rAbs - 3 .. rAbs + curR - 1] into xWinFp[0 .. curR + 2]
       const uint32_t validHist = (rAbs >= 3U) ? 3U : rAbs;
       const uint32_t zeroHist = 3U - validHist;
-      const uint32_t loadStart = rAbs - validHist;
       const uint32_t loadRows = validHist + curR;
 
-      GlobalTensor<bfloat16_t> xGm, dyGm, yGm, dxGm;
-      xGm.SetGlobalBuffer(xBase + static_cast<uint64_t>(loadStart) * totalHeads * D,
-                          static_cast<uint64_t>(loadRows) * totalHeads * D);
-      dyGm.SetGlobalBuffer(dyBase + static_cast<uint64_t>(rAbs) * D, elems);
-      dxGm.SetGlobalBuffer(dxBase + static_cast<uint64_t>(rAbs) * totalHeads * D,
-                           static_cast<uint64_t>(curR) * totalHeads * D);
-
-      DataCopyParams xLoadP{static_cast<uint16_t>(loadRows), rowBlocks32B, tokStride32B, 0};
-      DataCopy(xWinBf[zeroHist * D], xGm, xLoadP);
-      DataCopy(dyBf, dyGm, elems);
-      if (which < 2U) {
-        yGm.SetGlobalBuffer(yBase + static_cast<uint64_t>(rAbs) * D, elems);
-        DataCopy(yBf, yGm, elems);
-        GlobalTensor<float> rGm;
-        rGm.SetGlobalBuffer(rstdBase + rAbs, curR);
-        DataCopyExtParams rExt{1, static_cast<uint32_t>(curR * sizeof(float)), 0, 0, 0};
-        DataCopyPadExtParams<float> rPad{false, 0, 0, 0.0f};
-        DataCopyPad(rstdVec, rGm, rExt, rPad);
-      }
-      PipeBarrier<PIPE_ALL>();
-
-      if (zeroHist > 0U) {
-        if (hasConvState && convStateInAddr != nullptr && rAbs == 0U) {
-          GlobalTensor<bfloat16_t> cGm;
-          cGm.SetGlobalBuffer(
-              reinterpret_cast<__gm__ bfloat16_t *>(convStateInAddr) +
-              ((static_cast<uint64_t>(h) * 3ULL + which) * 3ULL) * D,
-              3U * D);
-          DataCopy(xWinBf, cGm, 3U * D);
-          PipeBarrier<PIPE_ALL>();
-          Cast(xWinFp, xWinBf, RoundMode::CAST_NONE, 3U * D);
-        } else {
-          Duplicate(xWinFp, 0.0f, zeroHist * D);
-        }
-      }
-      Cast(xWinFp[zeroHist * D], xWinBf[zeroHist * D], RoundMode::CAST_NONE, loadRows * D);
-      Cast(tmp1, dyBf, RoundMode::CAST_NONE, elems);  // tmp1 = dy
-      PipeBarrier<PIPE_V>();
-
-      // Step 1: L2Norm backward (Q/K only) -> tmp1 = ds
-      if (which < 2U) {
-        Cast(tmp2, yBf, RoundMode::CAST_NONE, elems);  // tmp2 = y = qNorm/kNorm
-        PipeBarrier<PIPE_V>();
-        Mul(zSiluFp, tmp2, tmp1, elems);  // zSiluFp = y * dy
-        PipeBarrier<PIPE_V>();
-        BinaryRepeatParams foldP{1, 1, 1, 16, 16, 16};
-        Add(zSiluFp, zSiluFp, zSiluFp[64], 64, static_cast<uint8_t>(curR), foldP);
-        PipeBarrier<PIPE_V>();
-        WholeReduceSum(dotVec, zSiluFp, 64, static_cast<int32_t>(curR), 1, 1, 16);
-        PipeBarrier<PIPE_V>();
-        Brcb(brcbBuf, dotVec, static_cast<uint8_t>((curR + 7U) / 8U), {1, 8});
-        PipeBarrier<PIPE_V>();
-        BinaryRepeatParams scaleP{1, 1, 0, 16, 16, 1};
-        Mul(tmp2, tmp2, brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
-        Mul(tmp2[64], tmp2[64], brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
-        PipeBarrier<PIPE_V>();
-        Sub(tmp1, tmp1, tmp2, elems);  // dy - y * dot
-        Brcb(brcbBuf, rstdVec, static_cast<uint8_t>((curR + 7U) / 8U), {1, 8});
-        PipeBarrier<PIPE_V>();
-        Mul(tmp1, tmp1, brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
-        Mul(tmp1[64], tmp1[64], brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
-        PipeBarrier<PIPE_V>();
+      if (rb > 0U) {
+        WaitFlag<HardEvent::V_MTE2>(evXVM2[nextSlot]);
+        IssueConvBwdXLoad((nextSlot == 0U) ? xWinBf0 : xWinBf1, xBase, convStateInAddr, rb - 1U,
+                          which, hBase, totalHeads, S, HT, hasConvState, rowBlocks32B,
+                          htBlocks32B, htTokStride32B, evXM2V[nextSlot]);
       }
 
-      // Check whether this block touches any varlen segment boundary in [rAbs - 3 .. rAbs + curR + 2].
       bool hasSegBoundary = false;
-      uint32_t blockSegStart = 0U;
-      uint32_t blockSegEnd = S;
       if (isVarLen && seqNum > 1U) {
         const uint32_t sIdx = FindSegmentIndexBwd(cuGm, seqNum, rAbs);
-        blockSegStart = static_cast<uint32_t>(cuGm[sIdx]);
-        blockSegEnd = static_cast<uint32_t>(cuGm[sIdx + 1U]);
+        const uint32_t blockSegStart = static_cast<uint32_t>(cuGm[sIdx]);
+        const uint32_t blockSegEnd = static_cast<uint32_t>(cuGm[sIdx + 1U]);
         const uint32_t winLo = (rAbs >= 3U) ? (rAbs - 3U) : 0U;
         const uint32_t winHi = rAbs + curR + 3U;
         if (winLo < blockSegStart || winHi > blockSegEnd) {
@@ -492,174 +491,271 @@ __aicore__ inline void RunFsShortConvL2NormBwdAndReduceAiv(
         }
       }
 
-      // Step 2: Recompute z[r] = sum_{tap=0..3} w[tap] * x_masked[r + tap] into zSiluFp
-      if (!hasSegBoundary) {
-        // Fast vectorized path: no segment boundary inside [rAbs-3 .. rAbs+curR+2].
-        BinaryRepeatParams wMul{1, 1, 1, 16, 16, 0};
-        Mul(zSiluFp, xWinFp[3U * D], wTapFp[3U * D], 64, static_cast<uint8_t>(curR), wMul);
-        Mul(zSiluFp[64], xWinFp[3U * D + 64U], wTapFp[3U * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
+      WaitFlag<HardEvent::MTE2_V>(evXM2V[curSlot]);
+      auto xBfCur = (curSlot == 0U) ? xWinBf0 : xWinBf1;
+      auto outBfCur = (curSlot == 0U) ? outBf0 : outBf1;
+      WaitFlag<HardEvent::MTE3_V>(evOutM3V[curSlot]);
+
+      for (uint32_t hi = 0U; hi < HT; ++hi) {
+        const uint32_t h = hBase + hi;
+        auto wTapFp = wTapAll[hi * 512U];
+        auto dwTapFp = dwTapAll[hi * 512U];
+        auto carryHi = dzCarry[hi * 3U * D];
+
+        // Load contiguous head-major dy, and (for Q/K) y & rstd (protected by evDyVM2 against prev hi)
+        WaitFlag<HardEvent::V_MTE2>(evDyVM2);
+        __gm__ bfloat16_t *dyBase = reinterpret_cast<__gm__ bfloat16_t *>(dyAddrs[which]) + static_cast<uint64_t>(h) * S * D;
+        GlobalTensor<bfloat16_t> dyGm;
+        dyGm.SetGlobalBuffer(dyBase + static_cast<uint64_t>(rAbs) * D, elems);
+        DataCopy(dyBf, dyGm, elems);
+        if (which < 2U) {
+          __gm__ bfloat16_t *yBase = reinterpret_cast<__gm__ bfloat16_t *>(yAddrs[which]) + static_cast<uint64_t>(h) * S * D;
+          __gm__ float *rstdBase = reinterpret_cast<__gm__ float *>(rstdAddrs[which]) + static_cast<uint64_t>(h) * S;
+          GlobalTensor<bfloat16_t> yGm;
+          yGm.SetGlobalBuffer(yBase + static_cast<uint64_t>(rAbs) * D, elems);
+          DataCopy(yBf, yGm, elems);
+          GlobalTensor<float> rGm;
+          rGm.SetGlobalBuffer(rstdBase + rAbs, curR);
+          DataCopyExtParams rExt{1, static_cast<uint32_t>(curR * sizeof(float)), 0, 0, 0};
+          DataCopyPadExtParams<float> rPad{false, 0, 0, 0.0f};
+          DataCopyPad(rstdVec, rGm, rExt, rPad);
+        }
+        SetFlag<HardEvent::MTE2_V>(evDyM2V);
+
+        // Extract head hi x window while dy/y/rstd load completes
+        if (zeroHist == 0U || (hasConvState && convStateInAddr != nullptr && rAbs == 0U)) {
+          Cast(xWinFp,     xBfCur[hi * D],       RoundMode::CAST_NONE, 64ULL, static_cast<uint8_t>(curR + 3U), extractP);
+          Cast(xWinFp[64], xBfCur[hi * D + 64U], RoundMode::CAST_NONE, 64ULL, static_cast<uint8_t>(curR + 3U), extractP);
+        } else {
+          Duplicate(xWinFp, 0.0f, zeroHist * D);
+          Cast(xWinFp[zeroHist * D],      xBfCur[zeroHist * HT * D + hi * D],       RoundMode::CAST_NONE, 64ULL, static_cast<uint8_t>(loadRows), extractP);
+          Cast(xWinFp[zeroHist * D + 64], xBfCur[zeroHist * HT * D + hi * D + 64U], RoundMode::CAST_NONE, 64ULL, static_cast<uint8_t>(loadRows), extractP);
+        }
+        if (hi + 1U == HT) {
+          SetFlag<HardEvent::V_MTE2>(evXVM2[curSlot]);
+        }
+        if (step == 0U) {
+          Duplicate(dzWinFp[curR * D], 0.0f, 3U * D);
+        } else {
+          Adds(dzWinFp[curR * D], carryHi, 0.0f, 3U * D);
+        }
+
+        WaitFlag<HardEvent::MTE2_V>(evDyM2V);
+        Cast(tmp1, dyBf, RoundMode::CAST_NONE, elems);  // tmp1 = dy
         PipeBarrier<PIPE_V>();
-        for (uint32_t tap = 0U; tap < 3U; ++tap) {
-          Mul(tmp2, xWinFp[tap * D], wTapFp[tap * D], 64, static_cast<uint8_t>(curR), wMul);
-          Mul(tmp2[64], xWinFp[tap * D + 64U], wTapFp[tap * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
+
+        // Step 1: L2Norm backward (Q/K only) -> tmp1 = ds
+        if (which < 2U) {
+          Cast(tmp2, yBf, RoundMode::CAST_NONE, elems);
           PipeBarrier<PIPE_V>();
-          Add(zSiluFp, zSiluFp, tmp2, elems);
+          Mul(zSiluFp, tmp2, tmp1, elems);
+          PipeBarrier<PIPE_V>();
+          Add(zSiluFp, zSiluFp, zSiluFp[64], 64, static_cast<uint8_t>(curR), foldP);
+          PipeBarrier<PIPE_V>();
+          WholeReduceSum(dotVec, zSiluFp, 64, static_cast<int32_t>(curR), 1, 1, 16);
+          PipeBarrier<PIPE_V>();
+          Brcb(brcbBuf, dotVec, static_cast<uint8_t>((curR + 7U) / 8U), {1, 8});
+          PipeBarrier<PIPE_V>();
+          Mul(tmp2, tmp2, brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
+          Mul(tmp2[64], tmp2[64], brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
+          PipeBarrier<PIPE_V>();
+          Sub(tmp1, tmp1, tmp2, elems);
+          Brcb(brcbBuf, rstdVec, static_cast<uint8_t>((curR + 7U) / 8U), {1, 8});
+          PipeBarrier<PIPE_V>();
+          Mul(tmp1, tmp1, brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
+          Mul(tmp1[64], tmp1[64], brcbBuf, 64, static_cast<uint8_t>(curR), scaleP);
           PipeBarrier<PIPE_V>();
         }
-      } else {
-        // Exact per-row varlen causal masking for z[r]
-        Duplicate(zSiluFp, 0.0f, elems);
-        PipeBarrier<PIPE_V>();
-        for (uint32_t r = 0U; r < curR; ++r) {
-          const uint32_t tok = rAbs + r;
-          const uint32_t sIdx = FindSegmentIndexBwd(cuGm, seqNum, tok);
-          const uint32_t segStart = static_cast<uint32_t>(cuGm[sIdx]);
-          for (uint32_t tap = 0U; tap < 4U; ++tap) {
-            const uint32_t lag = 3U - tap;
-            if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
-              Mul(tmp2, xWinFp[(r + tap) * D], wTapFp[tap * D], D);
-              PipeBarrier<PIPE_V>();
-              Add(zSiluFp[r * D], zSiluFp[r * D], tmp2, D);
-              PipeBarrier<PIPE_V>();
-            }
-          }
-        }
-      }
 
-      // Match forward BF16 rounding of z before SiLU!
-      Cast(outBf, zSiluFp, RoundMode::CAST_RINT, elems);
-      PipeBarrier<PIPE_V>();
-      Cast(zSiluFp, outBf, RoundMode::CAST_NONE, elems);
-      PipeBarrier<PIPE_V>();
-
-      // Step 3: SiLU backward: dz = ds * sig * (1 + z * (1 - sig)) -> store in dzWinFp[0..curR-1]
-      // Compute sig in tmp2
-      Muls(tmp2, zSiluFp, -1.0f, elems);
-      PipeBarrier<PIPE_V>();
-      Mins(tmp2, tmp2, 80.0f, elems);
-      PipeBarrier<PIPE_V>();
-      Maxs(tmp2, tmp2, -80.0f, elems);
-      PipeBarrier<PIPE_V>();
-      Exp(tmp2, tmp2, elems);
-      PipeBarrier<PIPE_V>();
-      Adds(tmp2, tmp2, 1.0f, elems);
-      Duplicate(dzWinFp, 1.0f, elems);
-      PipeBarrier<PIPE_V>();
-      Div(tmp2, dzWinFp, tmp2, elems);  // tmp2 = sig
-      PipeBarrier<PIPE_V>();
-      // dzWinFp = 1 - sig
-      Duplicate(dzWinFp, 1.0f, elems);
-      PipeBarrier<PIPE_V>();
-      Sub(dzWinFp, dzWinFp, tmp2, elems);
-      PipeBarrier<PIPE_V>();
-      // dzWinFp = 1 + z * (1 - sig)
-      Mul(dzWinFp, dzWinFp, zSiluFp, elems);
-      PipeBarrier<PIPE_V>();
-      Adds(dzWinFp, dzWinFp, 1.0f, elems);
-      PipeBarrier<PIPE_V>();
-      // dzWinFp = ds * sig * (1 + z * (1 - sig))
-      Mul(dzWinFp, dzWinFp, tmp2, elems);
-      PipeBarrier<PIPE_V>();
-      Mul(dzWinFp, dzWinFp, tmp1, elems);
-      PipeBarrier<PIPE_V>();
-
-      // Step 4: Accumulate dwTapFp[tap, d] += sum_{r=0..curR-1} dz[r, d] * x_masked[r + tap, d]
-      // AND compute dx[r, d] = sum_{tap=0..3} w[tap, d] * dz_masked[r + (3 - tap), d] -> zSiluFp
-      if (!hasSegBoundary) {
-        // Fast vectorized dw accumulation & dx calculation
-        for (uint32_t tap = 0U; tap < 4U; ++tap) {
-          Mul(tmp2, dzWinFp, xWinFp[tap * D], elems);
+        // Step 2: Recompute z[r] = sum_{tap=0..3} w[tap] * x[r + tap] using MulAddDst
+        if (!hasSegBoundary) {
+          Mul(zSiluFp, xWinFp[3U * D], wTapFp[3U * D], 64, static_cast<uint8_t>(curR), wMul);
+          Mul(zSiluFp[64], xWinFp[3U * D + 64U], wTapFp[3U * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
           PipeBarrier<PIPE_V>();
-          for (uint32_t r = 0U; r < curR; ++r) {
-            Add(dwTapFp[tap * D], dwTapFp[tap * D], tmp2[r * D], D);
+          for (uint32_t tap = 0U; tap < 3U; ++tap) {
+            MulAddDst(zSiluFp, xWinFp[tap * D], wTapFp[tap * D], 64, static_cast<uint8_t>(curR), wMul);
+            MulAddDst(zSiluFp[64], xWinFp[tap * D + 64U], wTapFp[tap * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
             PipeBarrier<PIPE_V>();
           }
+        } else {
+          Duplicate(zSiluFp, 0.0f, elems);
           PipeBarrier<PIPE_V>();
-        }
-
-        BinaryRepeatParams wMul{1, 1, 1, 16, 16, 0};
-        // tap = 3 (offset 0)
-        Mul(zSiluFp, dzWinFp, wTapFp[3U * D], 64, static_cast<uint8_t>(curR), wMul);
-        Mul(zSiluFp[64], dzWinFp[64], wTapFp[3U * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
-        PipeBarrier<PIPE_V>();
-        // tap = 2 (offset 1), tap = 1 (offset 2), tap = 0 (offset 3)
-        for (uint32_t off = 1U; off <= 3U; ++off) {
-          const uint32_t tap = 3U - off;
-          Mul(tmp2, dzWinFp[off * D], wTapFp[tap * D], 64, static_cast<uint8_t>(curR), wMul);
-          Mul(tmp2[64], dzWinFp[off * D + 64U], wTapFp[tap * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
-          PipeBarrier<PIPE_V>();
-          Add(zSiluFp, zSiluFp, tmp2, elems);
-          PipeBarrier<PIPE_V>();
-        }
-      } else {
-        // Exact per-row varlen masking for both dw and dx
-        Duplicate(zSiluFp, 0.0f, elems);
-        PipeBarrier<PIPE_V>();
-        for (uint32_t r = 0U; r < curR; ++r) {
-          const uint32_t tok = rAbs + r;
-          const uint32_t sIdx = FindSegmentIndexBwd(cuGm, seqNum, tok);
-          const uint32_t segStart = static_cast<uint32_t>(cuGm[sIdx]);
-          const uint32_t segEnd = static_cast<uint32_t>(cuGm[sIdx + 1U]);
-          for (uint32_t tap = 0U; tap < 4U; ++tap) {
-            const uint32_t lag = 3U - tap;
-            if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
-              Mul(tmp2, dzWinFp[r * D], xWinFp[(r + tap) * D], D);
-              PipeBarrier<PIPE_V>();
-              Add(dwTapFp[tap * D], dwTapFp[tap * D], tmp2, D);
-              PipeBarrier<PIPE_V>();
-            }
-            if (tok + lag < segEnd) {
-              Mul(tmp2, dzWinFp[(r + lag) * D], wTapFp[tap * D], D);
-              PipeBarrier<PIPE_V>();
-              Add(zSiluFp[r * D], zSiluFp[r * D], tmp2, D);
-              PipeBarrier<PIPE_V>();
+          for (uint32_t r = 0U; r < curR; ++r) {
+            const uint32_t tok = rAbs + r;
+            const uint32_t sIdx = FindSegmentIndexBwd(cuGm, seqNum, tok);
+            const uint32_t segStart = static_cast<uint32_t>(cuGm[sIdx]);
+            for (uint32_t tap = 0U; tap < 4U; ++tap) {
+              const uint32_t lag = 3U - tap;
+              if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
+                MulAddDst(zSiluFp[r * D], xWinFp[(r + tap) * D], wTapFp[tap * D], D);
+                PipeBarrier<PIPE_V>();
+              }
             }
           }
         }
+
+        // Match forward BF16 rounding of z before SiLU (last use of dyBf/yBf/rstdVec!)
+        Cast(dyBf, zSiluFp, RoundMode::CAST_RINT, elems);
+        PipeBarrier<PIPE_V>();
+        Cast(zSiluFp, dyBf, RoundMode::CAST_NONE, elems);
+        SetFlag<HardEvent::V_MTE2>(evDyVM2);
+        PipeBarrier<PIPE_V>();
+
+        // Step 3: SiLU backward -> dzWinFp[0..curR-1]
+        Muls(tmp2, zSiluFp, -1.0f, elems);
+        PipeBarrier<PIPE_V>();
+        Mins(tmp2, tmp2, 80.0f, elems);
+        PipeBarrier<PIPE_V>();
+        Maxs(tmp2, tmp2, -80.0f, elems);
+        PipeBarrier<PIPE_V>();
+        Exp(tmp2, tmp2, elems);
+        PipeBarrier<PIPE_V>();
+        Adds(tmp2, tmp2, 1.0f, elems);
+        Duplicate(dzWinFp, 1.0f, elems);
+        PipeBarrier<PIPE_V>();
+        Div(tmp2, dzWinFp, tmp2, elems);  // tmp2 = sig
+        PipeBarrier<PIPE_V>();
+        Sub(dzWinFp, dzWinFp, tmp2, elems);  // dzWinFp = 1 - sig (dzWinFp still holds 1.0f!)
+        PipeBarrier<PIPE_V>();
+        Mul(dzWinFp, dzWinFp, zSiluFp, elems);
+        PipeBarrier<PIPE_V>();
+        Adds(dzWinFp, dzWinFp, 1.0f, elems);
+        PipeBarrier<PIPE_V>();
+        Mul(dzWinFp, dzWinFp, tmp2, elems);
+        PipeBarrier<PIPE_V>();
+        Mul(dzWinFp, dzWinFp, tmp1, elems);
+        PipeBarrier<PIPE_V>();
+
+        if (rb > 0U) {
+          Adds(carryHi, dzWinFp, 0.0f, 3U * D);
+        }
+
+        // Step 4: Vectorized tree-reduced dw accumulation + MulAddDst dx calculation
+        if (!hasSegBoundary) {
+          for (uint32_t tap = 0U; tap < 4U; ++tap) {
+            Mul(tmp2, dzWinFp, xWinFp[tap * D], elems);
+            PipeBarrier<PIPE_V>();
+            if (curR == 32U) {
+              Add(tmp2, tmp2, tmp2[16U * D], 16U * D); PipeBarrier<PIPE_V>();
+              Add(tmp2, tmp2, tmp2[8U * D],   8U * D); PipeBarrier<PIPE_V>();
+              Add(tmp2, tmp2, tmp2[4U * D],   4U * D); PipeBarrier<PIPE_V>();
+              Add(tmp2, tmp2, tmp2[2U * D],   2U * D); PipeBarrier<PIPE_V>();
+              Add(tmp2, tmp2, tmp2[1U * D],   1U * D); PipeBarrier<PIPE_V>();
+              Add(dwTapFp[tap * D], dwTapFp[tap * D], tmp2, D);
+              PipeBarrier<PIPE_V>();
+            } else {
+              for (uint32_t r = 0U; r < curR; ++r) {
+                Add(dwTapFp[tap * D], dwTapFp[tap * D], tmp2[r * D], D);
+                PipeBarrier<PIPE_V>();
+              }
+            }
+          }
+
+          Mul(zSiluFp, dzWinFp, wTapFp[3U * D], 64, static_cast<uint8_t>(curR), wMul);
+          Mul(zSiluFp[64], dzWinFp[64], wTapFp[3U * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
+          PipeBarrier<PIPE_V>();
+          for (uint32_t off = 1U; off <= 3U; ++off) {
+            const uint32_t tap = 3U - off;
+            MulAddDst(zSiluFp, dzWinFp[off * D], wTapFp[tap * D], 64, static_cast<uint8_t>(curR), wMul);
+            MulAddDst(zSiluFp[64], dzWinFp[off * D + 64U], wTapFp[tap * D + 64U], 64, static_cast<uint8_t>(curR), wMul);
+            PipeBarrier<PIPE_V>();
+          }
+        } else {
+          Duplicate(zSiluFp, 0.0f, elems);
+          PipeBarrier<PIPE_V>();
+          for (uint32_t r = 0U; r < curR; ++r) {
+            const uint32_t tok = rAbs + r;
+            const uint32_t sIdx = FindSegmentIndexBwd(cuGm, seqNum, tok);
+            const uint32_t segStart = static_cast<uint32_t>(cuGm[sIdx]);
+            const uint32_t segEnd = static_cast<uint32_t>(cuGm[sIdx + 1U]);
+            for (uint32_t tap = 0U; tap < 4U; ++tap) {
+              const uint32_t lag = 3U - tap;
+              if (tok >= segStart + lag || (hasConvState && segStart == 0U)) {
+                MulAddDst(dwTapFp[tap * D], dzWinFp[r * D], xWinFp[(r + tap) * D], D);
+                PipeBarrier<PIPE_V>();
+              }
+              if (tok + lag < segEnd) {
+                MulAddDst(zSiluFp[r * D], dzWinFp[(r + lag) * D], wTapFp[tap * D], D);
+                PipeBarrier<PIPE_V>();
+              }
+            }
+          }
+        }
+
+        if (dzHaloOutAddr != nullptr && rAbs == 0U) {
+          const uint32_t seg0End = (isVarLen && cuGm != nullptr) ? static_cast<uint32_t>(cuGm[1]) : S;
+          const uint32_t keepRows = (seg0End < 3U) ? seg0End : ((curR < 3U) ? curR : 3U);
+          __gm__ float *dzOutBase = reinterpret_cast<__gm__ float *>(dzHaloOutAddr) +
+                                    (static_cast<uint64_t>(which) * totalHeads + h) * 3ULL * D;
+          PipeBarrier<PIPE_ALL>();
+          if (keepRows > 0U) {
+            GlobalTensor<float> dzOutGm;
+            dzOutGm.SetGlobalBuffer(dzOutBase, keepRows * D);
+            DataCopy(dzOutGm, dzWinFp, keepRows * D);
+          }
+          if (keepRows < 3U) {
+            Duplicate(tmp2, 0.0f, (3U - keepRows) * D);
+            PipeBarrier<PIPE_ALL>();
+            GlobalTensor<float> dzZ;
+            dzZ.SetGlobalBuffer(dzOutBase + static_cast<uint64_t>(keepRows) * D, (3U - keepRows) * D);
+            DataCopy(dzZ, tmp2, (3U - keepRows) * D);
+          }
+          PipeBarrier<PIPE_ALL>();
+        }
+
+        // Scatter head hi FP32 dx -> outBfCur[curR, HT, 128] BF16
+        Cast(outBfCur[hi * D],       zSiluFp,     RoundMode::CAST_RINT, 64ULL, static_cast<uint8_t>(curR), scatterP);
+        Cast(outBfCur[hi * D + 64U], zSiluFp[64], RoundMode::CAST_RINT, 64ULL, static_cast<uint8_t>(curR), scatterP);
+        PipeBarrier<PIPE_V>();
       }
 
-      if (dzHaloOutAddr != nullptr && rAbs == 0U) {
-        const uint32_t seg0End = (isVarLen && cuGm != nullptr) ? static_cast<uint32_t>(cuGm[1]) : S;
-        const uint32_t keepRows = (seg0End < 3U) ? seg0End : ((curR < 3U) ? curR : 3U);
-        __gm__ float *dzOutBase = reinterpret_cast<__gm__ float *>(dzHaloOutAddr) +
-                                  (static_cast<uint64_t>(which) * totalHeads + h) * 3ULL * D;
-        if (keepRows > 0U) {
-          GlobalTensor<float> dzOutGm;
-          dzOutGm.SetGlobalBuffer(dzOutBase, keepRows * D);
-          PipeBarrier<PIPE_ALL>();
-          DataCopy(dzOutGm, dzWinFp, keepRows * D);
-        }
-        if (keepRows < 3U) {
-          Duplicate(tmp2, 0.0f, (3U - keepRows) * D);
-          PipeBarrier<PIPE_ALL>();
-          GlobalTensor<float> dzZ;
-          dzZ.SetGlobalBuffer(dzOutBase + static_cast<uint64_t>(keepRows) * D, (3U - keepRows) * D);
-          DataCopy(dzZ, tmp2, (3U - keepRows) * D);
-        }
-        PipeBarrier<PIPE_ALL>();
+      // Single coalesced HT-head MTE3 store of dx[rAbs..rAbs+curR-1, hBase..hBase+HT-1, :]
+      SetFlag<HardEvent::V_MTE3>(evOutVM3[curSlot]);
+      WaitFlag<HardEvent::V_MTE3>(evOutVM3[curSlot]);
+      GlobalTensor<bfloat16_t> dxGm;
+      dxGm.SetGlobalBuffer(dxBase + static_cast<uint64_t>(rAbs) * totalHeads * D,
+                           static_cast<uint64_t>(curR) * totalHeads * D);
+      DataCopyParams dxOutP{static_cast<uint16_t>(curR), htBlocks32B, 0, htTokStride32B};
+      DataCopy(dxGm, outBfCur, dxOutP);
+      SetFlag<HardEvent::MTE3_V>(evOutM3V[curSlot]);
+    }
+
+    // Drain Ping-Pong flags before writing dw for this group
+    WaitFlag<HardEvent::V_MTE2>(evXVM2[0]);
+    WaitFlag<HardEvent::V_MTE2>(evXVM2[1]);
+    WaitFlag<HardEvent::MTE3_V>(evOutM3V[0]);
+    WaitFlag<HardEvent::MTE3_V>(evOutM3V[1]);
+    WaitFlag<HardEvent::V_MTE2>(evDyVM2);
+    PipeBarrier<PIPE_ALL>();
+
+    // Transpose dwTapAll[hi] [4, 128] -> dwOutFp [128, 4] and store FP32 to GM
+    for (uint32_t hi = 0U; hi < HT; ++hi) {
+      auto dwTapFp = dwTapAll[hi * 512U];
+      for (uint32_t d = 0U; d < D; ++d) {
+        dwOutFp.SetValue(d * 4U + 0U, dwTapFp.GetValue(0U * D + d));
+        dwOutFp.SetValue(d * 4U + 1U, dwTapFp.GetValue(1U * D + d));
+        dwOutFp.SetValue(d * 4U + 2U, dwTapFp.GetValue(2U * D + d));
+        dwOutFp.SetValue(d * 4U + 3U, dwTapFp.GetValue(3U * D + d));
       }
-
-      Cast(outBf, zSiluFp, RoundMode::CAST_RINT, elems);
       PipeBarrier<PIPE_ALL>();
-      DataCopyParams dxOutP{static_cast<uint16_t>(curR), rowBlocks32B, 0, tokStride32B};
-      DataCopy(dxGm, outBf, dxOutP);
+      GlobalTensor<float> dwGm;
+      dwGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dwAddrs[which]) +
+                           static_cast<uint64_t>(hBase + hi) * 512ULL, 512U);
+      DataCopy(dwGm, dwOutFp, 512U);
       PipeBarrier<PIPE_ALL>();
     }
-
-    // Transpose dwTapFp [4, 128] -> dwOutFp [128, 4] and store FP32 to GM
-    for (uint32_t d = 0U; d < D; ++d) {
-      dwOutFp.SetValue(d * 4U + 0U, dwTapFp.GetValue(0U * D + d));
-      dwOutFp.SetValue(d * 4U + 1U, dwTapFp.GetValue(1U * D + d));
-      dwOutFp.SetValue(d * 4U + 2U, dwTapFp.GetValue(2U * D + d));
-      dwOutFp.SetValue(d * 4U + 3U, dwTapFp.GetValue(3U * D + d));
-    }
-    PipeBarrier<PIPE_ALL>();
-    GlobalTensor<float> dwGm;
-    dwGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dwAddrs[which]) + static_cast<uint64_t>(h) * 512ULL, 512U);
-    DataCopy(dwGm, dwOutFp, 512U);
-    PipeBarrier<PIPE_ALL>();
   }
 
+  pipe.ReleaseEventID<HardEvent::MTE2_V>(evXM2V[0]);
+  pipe.ReleaseEventID<HardEvent::MTE2_V>(evXM2V[1]);
+  pipe.ReleaseEventID<HardEvent::V_MTE2>(evXVM2[0]);
+  pipe.ReleaseEventID<HardEvent::V_MTE2>(evXVM2[1]);
+  pipe.ReleaseEventID<HardEvent::V_MTE3>(evOutVM3[0]);
+  pipe.ReleaseEventID<HardEvent::V_MTE3>(evOutVM3[1]);
+  pipe.ReleaseEventID<HardEvent::MTE3_V>(evOutM3V[0]);
+  pipe.ReleaseEventID<HardEvent::MTE3_V>(evOutM3V[1]);
+  pipe.ReleaseEventID<HardEvent::MTE2_V>(evDyM2V);
+  pipe.ReleaseEventID<HardEvent::V_MTE2>(evDyVM2);
   PipeBarrier<PIPE_ALL>();
   pipe.Destroy();
 }

@@ -60,11 +60,13 @@ class FullKdaLayer(nn.Module):
         cp_group=None,
         ref_cp_mode: str = "prefix_sum",
         fuse_g_proj: bool = False,
+        fuse_o_proj: bool = False,
         device: torch.device = torch.device("npu:0"),
     ):
         super().__init__()
         self.backend = backend
         self.fuse_g_proj = bool(fuse_g_proj)
+        self.fuse_o_proj = bool(fuse_o_proj)
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -239,23 +241,25 @@ class FullKdaLayer(nn.Module):
         v_p = self.v_proj(hidden_states)
         g_p = self.f_b_proj(self.f_a_proj(hidden_states))
         b_p = self.b_proj(hidden_states)
+        o_w = self.o_proj.weight if (self.fuse_o_proj and self.backend in ("ours_save", "ours_recompute")) else None
         if self.fuse_g_proj and self.use_full_rank_gate and self.backend in ("ours_save", "ours_recompute"):
-            o_core = self.core(
+            out = self.core(
                 q_p, k_p, v_p, g_p, b_p,
                 cu_seqlens=cu_seqlens,
                 hidden_states=hidden_states,
                 g_proj_weight=self.g_proj.weight,
+                o_proj_weight=o_w,
             )
+            return out if o_w is not None else self.o_proj(out)
+        if self.use_full_rank_gate:
+            go_p = self.g_proj(hidden_states)
         else:
-            if self.use_full_rank_gate:
-                go_p = self.g_proj(hidden_states)
-            else:
-                go_p = self.g_b_proj(self.g_a_proj(hidden_states))
-            if self.backend == "fla_allgather":
-                o_core = self._run_fla_allgather_core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens)
-            else:
-                o_core = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens)
-        return self.o_proj(o_core)
+            go_p = self.g_b_proj(self.g_a_proj(hidden_states))
+        if self.backend == "fla_allgather":
+            o_core = self._run_fla_allgather_core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens)
+            return self.o_proj(o_core)
+        out = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens, o_proj_weight=o_w)
+        return out if o_w is not None else self.o_proj(out)
 
     def forward_core_only(
         self,
@@ -301,6 +305,7 @@ def run_benchmark(args):
         cp_group=group,
         ref_cp_mode=args.ref_cp_mode,
         fuse_g_proj=args.fuse_g_proj,
+        fuse_o_proj=args.fuse_o_proj,
         device=device,
     )
 
@@ -325,7 +330,7 @@ def run_benchmark(args):
             ]
 
     if rank == 0:
-        tag = f"{args.backend}" + ("+fuse_g_proj" if args.fuse_g_proj else "") + (f"({args.ref_cp_mode})" if args.backend == "ref_megakda" else "")
+        tag = f"{args.backend}" + ("+fuse_g" if args.fuse_g_proj else "") + ("+fuse_dwo" if args.fuse_o_proj else "") + (f"({args.ref_cp_mode})" if args.backend == "ref_megakda" else "")
         print(f"\n=== [Full KDA Layer + Core] backend={tag}  CP={world}  H={H}  hidden={hidden} ===", flush=True)
 
     if args.dump_parity or args.check_parity:
@@ -472,6 +477,7 @@ def main():
     p.add_argument("--hidden-size", type=int, default=4096)
     p.add_argument("--ref-cp-mode", type=str, default="prefix_sum")
     p.add_argument("--fuse-g-proj", action="store_true")
+    p.add_argument("--fuse-o-proj", action="store_true")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--dump-parity", type=str, default="")

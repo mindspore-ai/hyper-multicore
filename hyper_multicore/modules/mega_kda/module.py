@@ -90,13 +90,16 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
         o_norm_weight: torch.Tensor,
         hidden_states2d: torch.Tensor | None,
         g_proj_weight: torch.Tensor | None,
+        o_proj_weight: torch.Tensor | None,
         module: "MegaKda",
         cu_seqlens_list: tuple[int, ...] | None,
         save_mode_int: int,
         mm_tilings: tuple[bytes, bytes | None, bytes | None] | None,
+        mm_dwo_tiling: bytes | None,
     ) -> torch.Tensor:
         fused_g_proj = mm_tilings is not None
-        out, _fh, _fc, bwd_cache, meta = module._launch_fwd_single(
+        fused_o_proj = o_proj_weight is not None
+        o_core, _fh, _fc, bwd_cache, meta = module._launch_fwd_single(
             q2d, k2d, v2d, g2d, beta2d, g_out2d,
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             cu_seqlens_list=cu_seqlens_list,
@@ -108,19 +111,24 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             g_proj_weight=g_proj_weight if fused_g_proj else None,
             mm_g_tiling=mm_tilings[0] if fused_g_proj else None,
         )
+        out = F.linear(o_core, o_proj_weight) if fused_o_proj else o_core
         cu_t, ci_t, seq_len, seq_num, total_chunks, is_varlen, num_cores, cp_flags, g_out_used = meta
         ctx.module = module
         ctx.meta = (seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int, cp_flags)
         ctx.w_dtypes = (w_conv_q.dtype, w_conv_k.dtype, w_conv_v.dtype, o_norm_weight.dtype)
         ctx.fused_g_proj = fused_g_proj
+        ctx.fused_o_proj = fused_o_proj
         ctx.mm_dxg_tiling = mm_tilings[1] if fused_g_proj else None
         ctx.mm_dwg_tiling = mm_tilings[2] if fused_g_proj else None
+        ctx.mm_dwo_tiling = mm_dwo_tiling if fused_o_proj else None
         ctx.save_for_backward(
             q2d, k2d, v2d, g2d, beta2d, g_out_used,
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             cu_t, ci_t, bwd_cache,
             hidden_states2d if fused_g_proj else None,
             g_proj_weight if fused_g_proj else None,
+            o_core if fused_o_proj else None,
+            o_proj_weight if fused_o_proj else None,
         )
         return out
 
@@ -131,6 +139,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             cu_t, ci_t, bwd_cache,
             hidden_states2d, g_proj_weight,
+            o_core_saved, o_proj_weight,
         ) = ctx.saved_tensors
         module: MegaKda = ctx.module
         seq_len, seq_num, total_chunks, is_varlen, num_cores, save_mode_int, cp_flags = ctx.meta
@@ -159,6 +168,32 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             d_x_g = dummies["bf16_dx"]
             d_w_g = dummies["bf16_dw"]
 
+        fused_o_proj = bool(ctx.fused_o_proj)
+        d_w_o_ret = None
+        if fused_o_proj:
+            d_y_cont = _ensure_zero_offset_contiguous(d_out2d)
+            d_core_in = torch.matmul(d_y_cont, o_proj_weight)
+            need_dwo = bool(ctx.needs_input_grad[14])
+            if need_dwo and ctx.mm_dwo_tiling is not None:
+                mm_dwo_tiling = ctx.mm_dwo_tiling
+                dy_o_in = d_y_cont
+                oc_in = _ensure_zero_offset_contiguous(o_core_saved)
+                d_w_o = torch.empty_like(o_proj_weight)
+                d_w_o_ret = d_w_o
+            else:
+                mm_dwo_tiling = None
+                dy_o_in = dummies["bf16_x"]
+                oc_in = dummies["bf16_w"]
+                d_w_o = dummies["bf16_dwo"]
+                if need_dwo:
+                    d_w_o_ret = torch.matmul(d_y_cont.t(), o_core_saved)
+        else:
+            d_core_in = d_out2d
+            mm_dwo_tiling = None
+            dy_o_in = dummies["bf16_x"]
+            oc_in = dummies["bf16_w"]
+            d_w_o = dummies["bf16_dwo"]
+
         bwd_sched = build_bwd_schedule(
             num_cube_cores=num_cores,
             num_heads=module.num_heads,
@@ -177,6 +212,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             cp_rank=cp_rank,
             mm_dxg_tiling=mm_dxg_tiling,
             mm_dwg_tiling=mm_dwg_tiling,
+            mm_dwo_tiling=mm_dwo_tiling,
         )
 
         events = module._get_events(device, bwd_sched.event_capacity)
@@ -194,7 +230,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
         d_o_norm_w = torch.empty((module.head_dim,), dtype=torch.float32, device=device)
 
         mega_kda_grad_op(
-            _ensure_zero_offset_contiguous(d_out2d),
+            _ensure_zero_offset_contiguous(d_core_in),
             _ensure_zero_offset_contiguous(q2d),
             _ensure_zero_offset_contiguous(k2d),
             _ensure_zero_offset_contiguous(v2d),
@@ -212,10 +248,10 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             events, dummies["diag"], bwd_cache,
             dummies["dht"], dummies["dh0"],
             comm_send, comm_recv,
-            hs_in, wg_in,
+            hs_in, wg_in, dy_o_in, oc_in,
             d_q, d_k, d_v, d_g, d_beta, d_g_out,
             d_wcq, d_wck, d_wcv, d_a_log, d_dt_bias, d_o_norm_w,
-            d_x_g, d_w_g,
+            d_x_g, d_w_g, d_w_o,
             bwd_sched.num_cube_cores, module.num_heads, seq_len, total_chunks, save_mode_int,
             seq_num, cp_size, cp_rank,
         )
@@ -230,7 +266,8 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             d_a_log.to(a_log.dtype), d_dt_bias.to(dt_bias.dtype), d_o_norm_w.to(on_dt),
             (d_x_g if ctx.needs_input_grad[12] else None) if fused_g_proj else None,
             (d_w_g if ctx.needs_input_grad[13] else None) if fused_g_proj else None,
-            None, None, None, None,
+            d_w_o_ret if fused_o_proj else None,
+            None, None, None, None, None,
         )
 
 
@@ -333,6 +370,7 @@ class MegaKda(nn.Module):
                 "bf16_w": torch.zeros((1,), dtype=torch.bfloat16, device=device),
                 "bf16_dx": torch.zeros((1,), dtype=torch.bfloat16, device=device),
                 "bf16_dw": torch.zeros((1,), dtype=torch.bfloat16, device=device),
+                "bf16_dwo": torch.zeros((1,), dtype=torch.bfloat16, device=device),
             }
             self._dummy_cache[key] = d
         return d
@@ -407,6 +445,21 @@ class MegaKda(nn.Module):
         if mm_dxg is None or mm_dwg is None:
             return None
         return mm_fwd, mm_dxg, mm_dwg
+
+    def _try_o_proj_dwo_tiling(
+        self,
+        seq_len: int,
+        o_proj_weight: torch.Tensor,
+        num_cores: int,
+    ) -> bytes | None:
+        if o_proj_weight.dtype != torch.bfloat16 or o_proj_weight.dim() != 2:
+            return None
+        hidden_dim, n_dim = int(o_proj_weight.shape[0]), int(o_proj_weight.shape[1])
+        if n_dim != self.num_heads * self.head_dim:
+            return None
+        return MatmulTask(
+            m=hidden_dim, n=n_dim, k=seq_len, cubes=num_cores, trans_a=True, trans_b=False
+        ).try_tiling(o_proj_weight.device)
 
     def _launch_fwd_single(
         self,
@@ -594,21 +647,25 @@ class MegaKda(nn.Module):
         return_final_state: bool,
         hidden_states2d: torch.Tensor | None = None,
         g_proj_weight: torch.Tensor | None = None,
+        o_proj_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         cu_list = self._normalize_cu_seqlens(cu_seqlens, int(q2d.shape[0]))
+        num_cores = self._num_cube_cores_override or _detect_num_cube_cores(q2d.device)
         mm_tilings = None
         if g_out2d is None:
             assert hidden_states2d is not None and g_proj_weight is not None
-            num_cores = self._num_cube_cores_override or _detect_num_cube_cores(q2d.device)
             mm_tilings = self._try_g_proj_tilings(
                 hidden_states2d, g_proj_weight, num_cores,
                 need_bwd=(save_mode_int != FS_SAVE_MODE_INFER),
             )
             if mm_tilings is None:
-                # Transparent fallback for unaligned shapes / non-BF16 / Split-K cases
                 g_out2d = F.linear(hidden_states2d, g_proj_weight)
                 hidden_states2d = None
                 g_proj_weight = None
+
+        mm_dwo_tiling = None
+        if o_proj_weight is not None and save_mode_int != FS_SAVE_MODE_INFER:
+            mm_dwo_tiling = self._try_o_proj_dwo_tiling(int(q2d.shape[0]), o_proj_weight, num_cores)
 
         if save_mode_int != FS_SAVE_MODE_INFER:
             if initial_state is not None or conv_state is not None or return_final_state:
@@ -617,8 +674,8 @@ class MegaKda(nn.Module):
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
                 self.A_log, self.dt_bias, self.o_norm_weight,
-                hidden_states2d, g_proj_weight,
-                self, cu_list, save_mode_int, mm_tilings,
+                hidden_states2d, g_proj_weight, o_proj_weight,
+                self, cu_list, save_mode_int, mm_tilings, mm_dwo_tiling,
             )
             return out, None, None
 
@@ -635,6 +692,8 @@ class MegaKda(nn.Module):
             g_proj_weight=g_proj_weight if mm_tilings is not None else None,
             mm_g_tiling=mm_tilings[0] if mm_tilings is not None else None,
         )
+        if o_proj_weight is not None:
+            out = F.linear(out, o_proj_weight)
         return out, fh, fc
 
     def forward(
@@ -656,6 +715,7 @@ class MegaKda(nn.Module):
         save_mode: str | None = None,
         hidden_states: torch.Tensor | None = None,
         g_proj_weight: torch.Tensor | None = None,
+        o_proj_weight: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         del cp_mode, ckpt_chunk_idx
         if g_out is None:
@@ -672,6 +732,8 @@ class MegaKda(nn.Module):
             grad_inputs.append(hidden_states)
         if g_proj_weight is not None:
             grad_inputs.append(g_proj_weight)
+        if o_proj_weight is not None:
+            grad_inputs.append(o_proj_weight)
         need_grad = torch.is_grad_enabled() and any(t.requires_grad for t in grad_inputs)
         eff_save_mode = resolve_save_mode(save_mode or self.save_mode, need_grad)
 
@@ -688,6 +750,7 @@ class MegaKda(nn.Module):
                     return_final_state=return_final_state,
                     hidden_states2d=None if hidden_states is None else hidden_states.squeeze(0),
                     g_proj_weight=g_proj_weight,
+                    o_proj_weight=o_proj_weight,
                 )
                 out = out.unsqueeze(0)
                 return (out, fh, fc) if return_final_state else out
@@ -705,6 +768,7 @@ class MegaKda(nn.Module):
                     return_final_state=return_final_state,
                     hidden_states2d=None if hidden_states is None else hidden_states[b_idx],
                     g_proj_weight=g_proj_weight,
+                    o_proj_weight=o_proj_weight,
                 )
                 outs.append(o_b)
                 if return_final_state:
@@ -722,5 +786,6 @@ class MegaKda(nn.Module):
             return_final_state=return_final_state,
             hidden_states2d=hidden_states,
             g_proj_weight=g_proj_weight,
+            o_proj_weight=o_proj_weight,
         )
         return (out, fh, fc) if return_final_state else out

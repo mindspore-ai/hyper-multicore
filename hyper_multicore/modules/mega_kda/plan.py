@@ -355,13 +355,14 @@ def build_bwd_schedule(
     cp_rank: int = 0,
     mm_dxg_tiling: bytes | None = None,
     mm_dwg_tiling: bytes | None = None,
+    mm_dwo_tiling: bytes | None = None,
 ) -> FwdScheduleArtifact:
     """Build or fetch cached backward AIMIX schedule (CP=1 and CP>1 SuffixSum SHMEM v1.8.0)."""
     key = (
         num_cube_cores, num_heads, seq_len, seq_num, total_chunks,
         int(is_varlen), save_mode, flags,
         round(lower_bound, 6), round(scale, 8), round(qk_eps, 9), round(norm_eps, 9),
-        cp_size, cp_rank, str(device), mm_dxg_tiling, mm_dwg_tiling,
+        cp_size, cp_rank, str(device), mm_dxg_tiling, mm_dwg_tiling, mm_dwo_tiling,
     )
     cached = _BWD_PLAN_CACHE.get(key)
     if cached is not None:
@@ -403,12 +404,19 @@ def build_bwd_schedule(
             tiling_buf.extend(b"\x00" * (32 - rem))
         return off
 
-    # Wave 1: GatedRMSNormBwd (48 AIV)
+    # Wave 1: GatedRMSNormBwd (48 AIV) || optional dW_o = dY^T @ o_core (24 AIC MatMulV3 TN)
     ev_prev = b.alloc_event()
     b.add_vector_task_group(
         all_vecs, TaskType.TASK_KDA_NORM_GRAD,
         trigger_event=ev_prev, tiling_data_offset=add_rec(10),
     )
+    if mm_dwo_tiling is not None:
+        b.add_cube_task_group(
+            all_cores, TaskType.TASK_MATMUL,
+            dependent_event=EVENT_INVALID_ID,
+            trigger_event=EVENT_INVALID_ID,
+            tiling_data_offset=add_mm_rec(3, mm_dwo_tiling),
+        )
 
     # Wave 2 (recompute only): P7 BwdRecompute (24 MIX)
     if is_recompute:
