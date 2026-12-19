@@ -81,7 +81,7 @@ def test_restore_experimental_planner_state():
     planner = HotReplicaPlanner.__new__(HotReplicaPlanner)
     planner.__setstate__(state)
     assert planner == HotReplicaPlanner(replica_slots_per_rank=2, cross_node_cost=1.5, preserve_token_order=True)
-    assert planner.__getstate__() == state
+    assert planner.__reduce_ex__(4)[2] == state
 
 
 def test_copy_host_planner_extension():
@@ -94,11 +94,30 @@ def test_copy_host_planner_extension():
             super().__init__(replica_slots_per_rank=1)
             self.policy = policy
 
-    planner = HostPlanner(["local"])
+    class SlottedPlanner(HostPlanner):
+        """Exercise the standard pair of instance attributes and slots."""
+
+        __slots__ = ("policy",)
+
+    assert deepcopy(HostPlanner(["plain"])).policy == ["plain"]
+    planner = SlottedPlanner(["local"])
+    other = SlottedPlanner(["remote"])
+    assert len({planner, other}) == 2
     restored = deepcopy(planner)
     assert restored.policy == planner.policy
     assert restored.policy is not planner.policy
     assert restored.replica_slots_per_rank == 1
+    legacy = object.__new__(SlottedPlanner)
+    legacy.__setstate__(({"_replica_slots_per_rank": 2}, {"policy": ["legacy"]}))
+    assert legacy.replica_slots_per_rank == 2
+    assert legacy.policy == ["legacy"]
+
+
+def test_receive_factor_is_normalized():
+    """Keep a consistent floating-point resource multiplier at the public boundary."""
+    route = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), receive_factor=2)
+    assert isinstance(route.receive_factor, float)
+    assert route.receive_factor == 2.0
 
 
 def test_routing_immutable():

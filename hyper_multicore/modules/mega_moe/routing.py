@@ -60,7 +60,7 @@ class MegaMoeRoutingOptions:
             if getattr(self, name) not in (None, "bf16", "mxfp8"):
                 raise ValueError(f"{name} must be bf16 or mxfp8")
         if self.receive_factor is not None:
-            _capacity_factor("receive_factor", self.receive_factor)
+            object.__setattr__(self, "receive_factor", _capacity_factor("receive_factor", self.receive_factor))
             if self.token_bound is None and not isinstance(self.planner, HotReplicaPlanner):
                 raise ValueError("receive_factor requires token_bound or HotReplicaPlanner")
         if isinstance(self.planner, HotReplicaPlanner) and self.planner.cross_node_cost not in (None, 1.0):

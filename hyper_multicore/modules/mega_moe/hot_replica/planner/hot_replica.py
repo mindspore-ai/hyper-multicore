@@ -51,16 +51,29 @@ class HotReplicaPlanner(BasePlanner):
             raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
 
-    def __getstate__(self):
-        """Keep serialized settings readable by the original experimental planner."""
-        names = {item.name: "_" + item.name for item in fields(HotReplicaPlanner)}
-        return {names.get(key, key): value for key, value in vars(self).items()}
+    def __eq__(self, other):
+        # Host extensions may have additional policy state. They retain identity equality by default.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(self) is not HotReplicaPlanner or type(other) is not HotReplicaPlanner:
+            return NotImplemented
+        return vars(self) == vars(other)
+
+    def __reduce_ex__(self, protocol):
+        """Keep legacy setting names and the standard slot state of host extensions."""
+        factory, args, state, *tail = super().__reduce_ex__(protocol)
+        attributes, slots = state if isinstance(state, tuple) else (state, None)
+        aliases = {item.name: "_" + item.name for item in fields(HotReplicaPlanner)}
+        legacy = {aliases.get(key, key): value for key, value in attributes.items()}
+        return factory, args, (legacy, slots) if slots else legacy, *tail
 
     def __setstate__(self, state):
-        """Restore the private field names used by saved experimental configurations."""
+        """Restore experimental configurations including subclass slots."""
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
         names = {"_" + item.name: item.name for item in fields(HotReplicaPlanner)}
-        for key, value in state.items():
+        for key, value in attributes.items():
             object.__setattr__(self, names.get(key, key), value)
+        for key, value in slots.items():
+            object.__setattr__(self, key, value)
         self.__post_init__()
 
     def configuration_key(self) -> str:
