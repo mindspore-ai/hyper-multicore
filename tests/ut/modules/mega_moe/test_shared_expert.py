@@ -17,6 +17,7 @@
 import json
 import struct
 import sys
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -28,10 +29,13 @@ import torch
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe import invocation, workspace
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, shared_expert
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import (
+    backend, execution, replica_backend, replica_execution, replica_graph, shared_expert,
+)
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
@@ -40,6 +44,7 @@ from hyper_multicore.scheduler.config import (
     TaskAiCoreType, TaskType,
 )
 from hyper_multicore.scheduler.graph import OpType
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.tasks import _cann_tiling, bmm_mxfp8
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, clear_mx_bmm_tiling_cache, make_mx_bmm_tiling
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
@@ -897,3 +902,217 @@ def test_shared_expert_public_configuration_and_weight_shapes():
             backend.prepare_shared_weights(layer, (_root((64, 512)), _root((64, 256))), hidden)
     finally:
         layer.close()
+
+
+def _shared_replica_spec(dispatch, experts, *, priority=True, replay=False):
+    return MegaMoeSpec(4096, 3584, 1792, experts, 8, None, 65536, 32, None, 0, 32,
+                       dispatch_mode=dispatch, dispatch_split=4096, combine_split=4096,
+                       partial_weight_grad_dtype='float32', device_replica_planner=True, max_receive_rows=65536,
+                       precision='mxfp8', architecture=3510, transport_engine='udma', ready_depth=0,
+                       apply_probs_before_fc2=True, shared_intermediate_size=1792, shared_single_axis=True,
+                       shared_stage_endpoints=('down', 'dx') if priority else (None, None),
+                       recompute=MegaMoeRecomputeOptions(permute=replay, activation=replay, shared='full'))
+
+
+@pytest.mark.parametrize("phase", ("F", "R", "B"))
+@pytest.mark.parametrize("bands,priority", [(True, True), (True, False), (False, True)])
+def test_replica_shared_lanes_and_gradient_events(phase, bands, priority, dense_tiler):
+    """The local expert neither consumes replica helpers nor publishes a return fence."""
+    del dense_tiler
+    spec = _shared_replica_spec('push' if bands else 'pull', 320, priority=priority)
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, 'cpu', with_backward=phase != 'F')
+    runtime = replica_graph.build_mxfp8_runtime(
+        spec, forward=phase != 'B', home_experts=8, guest_bands=bands, stripe=True,
+        shared_tilings=tilings, packed_input=phase == 'F' and bands, row_only_input=phase == 'F')
+    cfg = runtime.config
+    boundary = 43 if phase == 'B' else 34
+    assert runtime.buffer_count == boundary + len(runtime.shared_buffer_names)
+    assert runtime.bmm_descriptors and serialize_runtime_config(cfg)
+    assert len(runtime.gradient_ready_events) == (2 if phase == 'B' else 0)
+    fences = {event for projection in runtime.gradient_ready_events for event in projection}
+    assert all(cfg.all_event_num_triggers[event] == 32 for event in fences)
+    _check_local_lanes(cfg, boundary, fences)
+
+
+def _check_local_lanes(cfg, boundary, fences):
+    """Check exact task ownership and keep transport and replica helpers free."""
+    shared = set()
+    for tid, task in enumerate(cfg.all_tasks[:cfg.task_num]):
+        if task.num_inputs and task.inputs[0].input_position >= boundary:
+            shared.add(tid)
+            assert task.trigger_event not in fences
+    assert len(shared) >= 4 * 32
+    for lane, q in enumerate(cfg.worker_queues[32:]):
+        if lane % 2 or lane < 8:
+            assert shared.isdisjoint(cfg.vector_task_indices[q.begin:q.end])
+    queues = explain_schedule(cfg)['queues']
+    assert sorted(tid for queue in queues for tid in queue["tasks"]) == list(range(cfg.task_num + 1))
+
+
+@pytest.mark.parametrize("dispatch,bands,routed", [
+    ("push", True, False), ("push", False, False), ("pull", False, False), ("pull", False, True),
+])
+def test_replica_shared_input_replay(dispatch, bands, routed, dense_tiler):
+    """Push restores X in the backward graph. Pull retains a routed-only replay launch."""
+    del dense_tiler
+    resources = replica_backend.Resources.__new__(replica_backend.Resources)
+    spec = _shared_replica_spec(dispatch, 256, replay=True)
+    if routed:
+        spec = replace(spec, prioritize_routed=True, shared_stage_endpoints=(None, None))
+    resources.spec = spec
+    resources.workspace = SimpleNamespace(event_experts=320)
+    resources._token_capacity = 4096  # pylint: disable=protected-access
+    resources._plans = OrderedDict()  # pylint: disable=protected-access
+    resources.launch_cache = OrderedDict()
+    device = torch.device('cpu')
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, device, with_backward=True)
+    with patch.object(replica_backend.shmem, 'debug_state', return_value={'config': {'udma_qp_count': 8}}):
+        plan = resources.plan_for_capacity(65536, device, tokens=4096, route_experts=320, row_only_input=True,
+                                           packed_input=False, guest_bands=bands, shared_tilings=tilings)
+    replay = plan.input_recompute
+    host = plan.backward.host
+    assert plan.forward.event_capacity == plan.backward.event_capacity
+    assert plan.forward.host.shared_buffer_names and host.shared_buffer_names
+    if dispatch == 'push':
+        assert replay is None and host.replica_replay
+        _check_replica_push_replay(host, bands)
+        return
+    assert not host.replica_replay
+    if routed:
+        assert host.graph.get_op('shared_ready').predecessors == [host.graph.get_op('dx')]
+    assert replay.event_capacity == plan.backward.event_capacity
+    assert not replay.host.shared_buffer_names and replay.bmm is None
+    assert [op.name for op in replay.host.graph.topological_sort()] == ['dispatch', 'quant_x']
+    assert plan.backward.host.graph.get_op('restore_activation').task_num > 0
+    runner = replica_execution.MXFP8Execution(resources, SimpleNamespace(placement=None), False, tilings)
+    buffers = [torch.empty(0)] * replay.host.buffer_count
+    events = torch.zeros(replay.event_capacity * 4, dtype=torch.int32)
+    with patch.object(execution, 'launch_mxfp8_experts') as launch:
+        runner._launch(buffers, replay, events, capture_phase='backward')  # pylint: disable=protected-access
+    assert len(buffers) == 27
+    launch.assert_called_once()
+
+
+def _check_replica_push_replay(host, bands):
+    """Verify the task counts and queue order of replica input replay."""
+    cfg, ranges = host.config, task_ranges(host.graph)
+    assert host.buffer_count == 43 + len(host.shared_buffer_names) + 2
+    assert host.buffer_count <= RUNTIME_INPUT_COUNT - 4
+    local = 10
+    workers = 56 if bands else 64
+    dispatch = ranges['restore_input_dispatch']
+    quant = ranges['restore_input_quant']
+    assert len(dispatch) == len(ranges['dispatch']) == 32 * (local + bands)
+    assert len(quant) == local * workers
+    if bands:
+        for lane, q in enumerate(cfg.worker_queues[:32]):
+            queue = cfg.cube_task_indices[q.begin:q.end]
+            for slot in range(local):
+                weight = ranges['dw1'].start + 32 * slot + lane
+                first = ranges['dx'].start + 64 * slot + lane
+                i = queue.index(weight)
+                if slot < 8:
+                    assert queue[i - 2:i] == [first, first + 32]
+                else:
+                    assert queue[i + 1:i + 3] == [first, first + 32]
+    for slot in range(local):
+        x = cfg.all_tasks[quant.start + workers * slot]
+        assert x.inputs[0].input_position == host.buffer_count - 2
+        assert x.extra_value_1 == MxQuantAxes.COLUMN
+        assert [o.input_position for o in x.outputs[:x.num_outputs]] == [17, 30]
+        assert cfg.all_event_num_triggers[x.dependent_event] == (64 if bands and slot == local - 1 else 32)
+        assert cfg.all_event_num_triggers[x.trigger_event] == workers
+        dw1 = cfg.all_tasks[ranges['dw1'].start + 32 * slot]
+        assert dw1.dependent_event & EVENT_PAIR_FLAG
+        pair = cfg.all_events[dw1.dependent_event & ~EVENT_PAIR_FLAG]
+        assert pair.first_event == cfg.all_tasks[ranges['dx'].start + (2 if bands else 1) * 32 * slot].dependent_event
+        assert pair.second_event == x.trigger_event
+        assert dw1.trigger_event == host.gradient_ready_events[1][slot]
+    for lane, q in enumerate(cfg.worker_queues[32:]):
+        queue = cfg.vector_task_indices[q.begin:q.end]
+        if bands and lane in (3, 5, 7, 9):
+            assert not queue
+        puts = [i for i in queue if i in dispatch]
+        assert [i - dispatch.start for i in puts] == [
+            i - ranges['dispatch'].start for i in queue if i in ranges['dispatch']]
+        for i in puts:
+            x = cfg.all_tasks[i]
+            assert x.num_outputs == 1 and x.outputs[0].input_position == host.buffer_count - 2
+            assert x.inputs[1].input_position == host.buffer_count - 1
+            assert not x.extra_value_0
+
+
+@pytest.mark.parametrize("home", [0, 8])
+@pytest.mark.parametrize("priority,replay", [(True, "bf16"), (False, "bf16"), (True, "mxfp8")])
+def test_shared_push_fc1_replay_events(home, priority, replay, dense_tiler):
+    """The same shared FC1 producers serve indexed Push with and without guests."""
+    del dense_tiler
+    spec = replace(_shared_replica_spec("push", 32 * (13 if home else 8), priority=priority, replay=True),
+                   receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype=replay,
+                   indexed_home_experts=home, device_replica_planner=bool(home), device_route_token_bound=4096,
+                   fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                   prioritize_routed=True, ready_depth=4)
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    fused = priority and replay == "bf16"
+    assert ("w1_restore" in host.shared_buffer_names) == fused
+    assert ("x" in host.shared_buffer_names) == fused
+    if not fused:
+        return
+    host = backend.fuse_input_replay(host, spec)
+    cfg, tasks = host.config, task_ranges(host.graph)
+    assert serialize_runtime_config(cfg)
+    expected = {
+        "up": ("quant_x",), "restore_activation": ("up",), "da": ("quant_dy",),
+        "dw2": ("restore_activation", "quant_dy"), "swiglu_grad_quant": ("da", "up"),
+    }
+    for stage, sources in expected.items():
+        events = tuple(cfg.all_tasks[tasks["shared_" + src].start].trigger_event for src in sources)
+        assert len(set(events)) == len(sources)
+        for index in tasks["shared_" + stage]:
+            dependency = cfg.all_tasks[index].dependent_event
+            if len(events) == 1:
+                assert dependency == events[0]
+            else:
+                assert dependency & EVENT_PAIR_FLAG
+                pair = cfg.all_events[dependency & ~EVENT_PAIR_FLAG]
+                assert (pair.first_event, pair.second_event) == events
+
+
+def test_shared_push_fc1_replay_storage():
+    """New temporaries share the forward weight and preserve the saved activation."""
+    x = torch.ones((2, 7, 128), dtype=torch.bfloat16)
+    weight = SimpleNamespace(row_data=torch.empty(128, 128), row_scale=torch.empty(128, 2, 2))
+    saved = [None, x, None, None, None, None]
+    spec = SimpleNamespace(hidden_size=128, shared_intermediate_size=64)
+    # pylint: disable-next=protected-access
+    extra, rows = execution._prepare_shared_replay(saved, weight, spec, ("w1_restore",))
+    assert rows is None
+    assert extra["w1_restore"] is weight.row_data and extra["w1_restore_scale"] is weight.row_scale
+    assert extra["x"].data_ptr() == x.data_ptr()
+    assert extra["x"].shape == (14, 128)
+    assert extra["x_row"].shape == saved[1].shape == (14, 128)
+    assert extra["x_row_scale"].shape == (14, 2, 2) and saved[2].shape == (2, 128, 2)
+    assert saved[5].shape == (14, 128) and saved[5].dtype == x.dtype
+
+
+def test_shared_push_replay_template_rebinds_fc1(dense_tiler):
+    """A token-count change must update the replayed UP tiling as well as the TN and dX tilings."""
+    del dense_tiler
+    spec = replace(_shared_replica_spec("push", 32 * 13, replay=True),
+                   receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype="bf16",
+                   indexed_home_experts=8, device_route_token_bound=4096, fuse_route_metadata=True,
+                   fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+                   prioritize_routed=True, ready_depth=4)
+    first, second = (shared_expert.prepare_shared_tilings(spec, rows, "cpu", with_backward=True)
+                     for rows in (4096, 3776))
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=first)
+    # pylint: disable-next=protected-access
+    template = backend._device_runtime(backend.fuse_input_replay(host, spec), "cpu", spec)
+    # pylint: disable-next=protected-access
+    rebound = backend._bind_shared_tilings(template, second.matmuls_for(spec, False), second.rows)
+    fresh = build_mxfp8_runtime(spec, forward=False, shared_tilings=second)
+    assert rebound.runtime is template.runtime
+    assert rebound.host.bmm_descriptors != template.host.bmm_descriptors
+    assert rebound.host.bmm_descriptors == fresh.bmm_descriptors
+    assert "w1_restore" in rebound.host.shared_buffer_names

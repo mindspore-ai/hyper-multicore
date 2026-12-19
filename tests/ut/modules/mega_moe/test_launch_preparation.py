@@ -16,16 +16,18 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
+from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _require_mxfp8_capability, prepare_mxfp8_launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor, MxRowPlan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
@@ -92,23 +94,30 @@ def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
     assert MxLaunchDescriptor.from_buffer_copy(retained.numpy().tobytes()).buffer_bytes[0]==4
 
 
-def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds():
+@pytest.mark.parametrize("replica", [False, True])
+def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds(replica):
     """Serialize again when the launch bounds change."""
     cache = OrderedDict()
     runtime, events = torch.empty(128, dtype=torch.uint8), torch.empty(256, dtype=torch.uint8)
     spec = specification()
+    buffers = [torch.empty(64)] * 32
+    prepare = partial(prepare_mxfp8_launch, replica=replica)
     with patch.object(launch, "serialize_mx_launch_metadata", wraps=launch.serialize_mx_launch_metadata) as serialize:
-        first = launch.prepare_mxfp8_launch([torch.empty(64)], runtime, events, spec, cache=cache)
-        same = launch.prepare_mxfp8_launch([torch.ones(64)], runtime, events, spec, cache=cache)
+        first = prepare(buffers, runtime, events, spec, cache=cache)
+        same = prepare([torch.ones(64)] * 32, runtime.clone(), events.clone(), spec, cache=cache)
         assert same is first and serialize.call_count == 1
-        other = launch.prepare_mxfp8_launch([torch.ones(64)], runtime, events[:128], spec, cache=cache)
+        other = prepare(buffers, runtime, events[:128], spec, cache=cache)
         assert other is not first and serialize.call_count == 2
         record = MxLaunchDescriptor.from_buffer_copy(other.numpy().tobytes())
         assert record.event_bytes == 128
-        changed = launch.prepare_mxfp8_launch(
-            [torch.ones(64)], runtime, events, replace(spec, local_num_tokens=8192), cache=cache,
-        )
+        changed = prepare(buffers, runtime, events, replace(spec, local_num_tokens=8192), cache=cache)
         assert changed is not first and serialize.call_count == 3
+    if replica:
+        assert first is not prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
+        for size in range(1, 10):
+            assert first is not prepare([torch.empty(size), *buffers[1:]], runtime, events, spec, cache=cache)
+        assert len(cache) == 8
+        assert first is not prepare(buffers, runtime, events, spec, cache=cache)
 
 
 def test_launch_cache_distinguishes_wave_metadata():
@@ -221,7 +230,8 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
-                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan()),
+                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan(),
+                                                   shared_buffer_names=(), replica_replay=False),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)
@@ -253,6 +263,20 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         record = MxLaunchDescriptor.from_buffer_copy(calls[2][3].numpy().tobytes())
         assert record.buffer_bytes[0] == larger.numel() * larger.element_size()
         assert record.source_quant_event == expected_ready
+    if dispatch_mode == "push" and not indexed:
+        assert calls[0][3].numel() == 816 and MxLaunchDescriptor.from_buffer_copy(bytes(calls[0][3])).version == 1
+        # Uncached replica profiling must upload the V19 bounds for each call.
+        resources.launch_cache = None
+        replica = replica_execution.MXFP8Execution(resources, SimpleNamespace(placement=None), True)
+        for _ in range(2):
+            # pylint: disable-next=protected-access
+            replica._launch([fresh] * 32, runtime, events, direction)
+            raw = bytes(calls[-1][3])
+            assert calls[-1][:3] == (fresh, profiled, diagnostic)
+            assert len(raw) == 824 and MxLaunchDescriptor.from_buffer_copy(raw).version == 19
+            assert int.from_bytes(raw[816:], "little") == 88
+        assert calls[-2][3].data_ptr() != calls[-1][3].data_ptr()
+
 
 @pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
 def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
@@ -284,6 +308,30 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
     assert record.source_quant_ub_bytes == 253952
 
 
+@pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
+                                  "packet_empty_credits"])
+def test_capability_rechecks_only_failures(monkeypatch, name):
+    """A missing feature must not cache a failure or eagerly probe other ops."""
+    require = _require_mxfp8_capability
+    require.cache_clear()
+    provider, capability = SimpleNamespace(), Mock(side_effect=[False, True])
+    monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[25, 34, 34, 34]))
+    with pytest.raises(RuntimeError, match="expected 34, found 25"):
+        require(name)
+    with pytest.raises(RuntimeError, match="provider lacks"):
+        require(name)
+    setattr(provider, "mega_moe_mxfp8_" + name, capability)
+    with pytest.raises(RuntimeError, match="provider lacks"):
+        require(name)
+    try:
+        require(name)
+        require(name)
+        assert capability.call_count == 2
+    finally:
+        require.cache_clear()
+
+
 def test_fused_route_launch_cache_tracks_participation_and_token_bound(monkeypatch):
     """Equal buffer sizes can share a launch only within the same count protocol."""
     monkeypatch.setattr(launch, "device_ub_bytes", lambda _: 192 * 1024)
@@ -305,4 +353,93 @@ def test_fused_route_launch_cache_tracks_participation_and_token_bound(monkeypat
     assert _descriptor(spec, 3).route_mask == 3
     assert _descriptor(replace(spec, device_route_token_bound=4095), 3).route_bound == 4095
     assert _descriptor(spec, 3, 32767).route_receive_bound == 32767
-    assert len(cache) == 4
+    # Equal physical widths may represent different logical home and guest layouts.
+    for home in (6, 5, 6, 0):
+        assert _descriptor(replace(spec, indexed_home_experts=home), 3).replica_operands == home
+    assert len(cache) == 6
+
+
+@pytest.mark.parametrize("boundary", (32, 34, 41, 43))
+def test_replica_operand_boundary_preserves_weight_and_return_ports(boundary):
+    """Dense operands extend the byte list without moving the replica protocol."""
+    meta = partial(launch.serialize_mx_launch_metadata, [64] * (boundary + 18),
+                   rank=1, ep=8, experts=80, hidden=3584, local_tokens=4096,
+                   cube_count=32, runtime_bytes=1024, event_bytes=4096)
+    raw = meta(replica=True, replica_operands=boundary, shared_quant_ub_bytes=128 * 1024)
+    desc = MxLaunchDescriptor.from_buffer_copy(raw)
+    assert len(raw) == 824 and MxLaunchDescriptor.replica_operands.offset == 808
+    assert desc.version == 19 and int.from_bytes(raw[816:], 'little') == 88
+    assert desc.replica_operands == boundary and desc.buffer_count == boundary + 18
+    assert desc.source_quant_ub_bytes == 128 * 1024
+    with pytest.raises(ValueError, match="operand boundary"):
+        meta(replica=True, replica_operands=boundary + 18)
+    with pytest.raises(ValueError, match="operand boundary"):
+        meta(replica_operands=boundary)
+
+
+@pytest.mark.parametrize("cores,span", [(0, 0), (64, 3)])
+def test_indexed_replica_restore_span(cores, span):
+    """Forward and backward use the actual route count for ordered reduction, even with guest operands."""
+    runtime = SimpleNamespace(spec=SimpleNamespace(reduction_cores=cores, indexed_home_experts=2))
+    binding = MagicMock()
+    binding.prefetch.lease.return_value.__enter__.return_value = ((), object())
+    binding.gradients.native_return.return_value.__enter__.return_value = ()
+    runner = execution.MXFP8Execution(None)
+    runner.binding = binding
+    mapping = torch.empty(130, dtype=torch.int32)
+    route = SimpleNamespace(unpermute_mapping=mapping, route_operands=(), route_mask=0, launch_scratch=None)
+    with patch.object(runner, "_launch") as submit:
+        # pylint: disable=protected-access
+        runner._launch_replica([None] * 29, runtime, None, (), route, 1)
+        buffers = [None] * 35
+        buffers[19] = torch.tensor([1, 2, 2])
+        runner._launch_replica(buffers, runtime, None, (), None, 0, mapping)
+    assert [call.kwargs['reduction_span'] for call in submit.call_args_list] == [span, span]
+
+
+def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch):
+    """An older provider can implement indexed dispatch without the staging command."""
+    require = _require_mxfp8_capability
+    require.cache_clear()
+    provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
+    monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    try:
+        with pytest.raises(RuntimeError, match="command staging"):
+            require("indexed_replica")
+        provider.stage_mx_replica_ = Mock()
+        require("indexed_replica")
+        provider.stage_mx_replica_.assert_not_called()
+    finally:
+        require.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("mode", "dispatch", "indexed", "split", "local_rows", "expected"),
+    [
+        ("exact", "push", True, None, 1, 1),
+        ("exact", "push", True, None, 511, 511),
+        ("exact", "push", True, None, 8192, 8192),
+        ("exact", "push", False, None, 511, 8192),
+        ("exact", "push", True, 256, 511, 8192),
+        ("bounded_device", "push", True, None, 511, 8192),
+        ("exact", "pull", True, None, 511, 8192),
+    ],
+)
+def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, indexed, split, local_rows, expected):
+    """Keep cached transport bounds even on a rank with a single local placeholder row."""
+    route = SimpleNamespace(forward_preparation=None, indexed_dispatch=indexed,
+                            metadata=SimpleNamespace(expert_capacity=local_rows, plan_tokens=256))
+    spec = SimpleNamespace(route_mode=mode, dispatch_mode=dispatch, compute_split=split, fuse_token_unpermute=False)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
+    resources = SimpleNamespace(plan_for_capacity=Mock(return_value=plan), workspace=object())
+    executor = execution.MXFP8Execution(resources)
+    rows = torch.empty((256, 64))
+    with patch.object(execution, "_prepare_forward_buffers") as prepare:
+        # Test the boundary between symmetric transport and private buffers before launch.
+        # pylint: disable-next=protected-access
+        result = executor._prepare_forward_plan(route, resources, spec, 8192, rows, True)
+    resources.plan_for_capacity.assert_called_once_with(8192, rows.device, tokens=256, shared_tilings=None,
+                                                       retain_backward=True)
+    prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
+    assert result == (plan, prepare.return_value, None, 0)

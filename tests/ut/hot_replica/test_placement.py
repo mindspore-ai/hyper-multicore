@@ -37,7 +37,7 @@ class TestHotReplicaPlacement(unittest.TestCase):
     """Reject invalid metadata before any optional device kernel is called."""
 
     def test_receive_limit_is_exact_and_auto_has_no_limit(self) -> None:
-        self.assertIsNone(receive_limit("auto", 525, 4))
+        self.assertIsNone(receive_limit(None, 525, 4))
         self.assertEqual(receive_limit(102, 525, 4), 134)
         self.assertEqual(receive_limit(100, 525, 4), 132)
 

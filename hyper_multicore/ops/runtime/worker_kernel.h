@@ -75,7 +75,7 @@ struct LocalInvocationProtocol {
 
 template <typename Derived, VectorWorkerPolicy WorkerPolicy = VectorWorkerPolicy::LEGACY_ODD,
           RuntimeStorageBoundsPolicy StorageBoundsPolicy = RuntimeStorageBoundsPolicy::NATIVE_TILING,
-          typename InvocationProtocol = LocalInvocationProtocol>
+          typename InvocationProtocol = LocalInvocationProtocol, bool QueueReadyInterval = false>
 class KernelWorkerBase {
   friend InvocationProtocol;
 
@@ -89,6 +89,7 @@ class KernelWorkerBase {
   __aicore__ inline void Init(uint32_t worker_id, __gm__ uint8_t *runtimeConfigPtr, GM_ADDR *input_list) {
     this->worker_id_ = worker_id;
     this->runtimeConfigPtr = runtimeConfigPtr;
+    this->queue_config_ = runtimeConfigPtr;
 
     uint64_t runtime_bytes = 0;
     uint64_t event_bytes = 0;
@@ -262,22 +263,27 @@ class KernelWorkerBase {
     }
   };
 
-  __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+  __aicore__ inline uint32_t CurrentWorkerIndex() const {
 #ifdef HMC_RUNTIME_CUBE
     const uint32_t index = this->worker_id_;
 #else
     const uint32_t index = this->core_num + this->worker_id_;
 #endif
-    const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, index);
+    return index;
+  }
+
+  __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    const uint32_t index = CurrentWorkerIndex();
+    const WorkerQueue view = getWorkerQueue(queue_config_, index);
     ReadyExecution execution{*this, mode, recorder, view};
-    const uint32_t layout = getQueueLayout(this->runtimeConfigPtr);
+    const uint32_t layout = getQueueLayout(queue_config_);
     const uint32_t split = layout >= SPLIT_WORKER_QUEUES
-        ? getWorkerQueueField(this->runtimeConfigPtr, index, 0)
+        ? getWorkerQueueField(queue_config_, index, 0)
         : view.end;
     const uint32_t candidate_depth = layout >= PRIORITY_WORKER_QUEUES
-        ? getWorkerQueueField(this->runtimeConfigPtr, index, 1) : 1;
+        ? getWorkerQueueField(queue_config_, index, 1) : 1;
     const uint32_t fifo_count = layout == FIFO_CANDIDATE_WORKER_QUEUES
-        ? view.end - getWorkerQueueField(this->runtimeConfigPtr, index, 2) : 0;
+        ? view.end - getWorkerQueueField(queue_config_, index, 2) : 0;
     RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split, candidate_depth, fifo_count);
   }
 
@@ -304,7 +310,7 @@ class KernelWorkerBase {
   }
   __aicore__ inline void WaitForDeviceReady(const ReadyHandshakeMeta &meta) {
 #ifdef HMC_RUNTIME_CUBE
-    WaitForDependency(meta.ready_event);
+    WaitForReadyEvent(meta.ready_event);
 #else
     if (!IsActiveVectorWorker()) {
       return;
@@ -312,8 +318,21 @@ class KernelWorkerBase {
     if (this->worker_id_ == ReadyLeader()) {
       InvocationProtocol::Publish(*static_cast<Derived *>(this), meta, false);
     }
-    WaitForDependency(meta.ready_event);
+    WaitForReadyEvent(meta.ready_event);
 #endif
+  }
+
+  __aicore__ inline void WaitForReadyEvent(uint32_t event) {
+    // Admission is the head dependency of a FIFO. The individual task
+    // dependencies and queues with a ready window keep their own waits.
+    uint32_t interval = 0;
+    if constexpr (QueueReadyInterval) {
+      if (explicit_queues_ && !pull_protocol_) {
+        const WorkerQueue view = getWorkerQueue(this->runtimeConfigPtr, CurrentWorkerIndex());
+        if (!view.ready_depth && !view.wait_mode) interval = view.poll_interval_us;
+      }
+    }
+    WaitForDependency(event, interval);
   }
 
   __aicore__ inline TaskId GetTaskIndex(uint32_t task_id) {
@@ -525,6 +544,7 @@ class KernelWorkerBase {
   GlobalTensor<int32_t> cube_task_indexs;
 
   __gm__ uint8_t *runtimeConfigPtr;
+  __gm__ uint8_t *queue_config_;
   GM_ADDR *input_list = nullptr;
   int64_t core_num = 0;
   int64_t vector_num = 0;

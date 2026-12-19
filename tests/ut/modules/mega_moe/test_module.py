@@ -19,7 +19,7 @@ import struct
 import unittest
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import product
@@ -30,7 +30,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import torch
 
 from hyper_multicore import MegaMoeNumericsOptions, _automatic, _collective, SwiGLUParameters
-from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module as mega_moe_module
 from hyper_multicore.modules.mega_moe import resources as common_resources
 from hyper_multicore.modules.mega_moe import invocation as common_invocation
@@ -47,8 +47,9 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_f
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import (
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
+from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _exact_geometry, HOME_PREFIX
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
 from hyper_multicore.scheduler.config import TaskSplitValue
 from tests.common.mark_utils import arg_mark
 
@@ -277,12 +278,16 @@ class TestMegaMoeExperts(unittest.TestCase):
         """
         resources = mega_moe_module._MegaMoeExecutionResources.__new__(mega_moe_module._MegaMoeExecutionResources)
         resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EOI", architecture=2201)
-        for mismatch in ("configuration", "wire", "layout"):
+        for mismatch in ("configuration", "wire", "layout", "local_route"):
+            resources.spec.architecture = 3510 if mismatch == "local_route" else 2201
             def gather(output: list, value: Any, kind: str = mismatch, **kwargs: Any) -> None:
                 """Change one peer agreement field while preserving all unrelated metadata."""
                 self.assertIs(kwargs["group"], resources.spec.ep_group)
                 manifest, has_ub, failure = value
-                if kind == "layout":
+                if kind == "local_route":
+                    self.assertEqual(manifest[-2], "mesh")
+                    peer = (*manifest[:-2], "auto", manifest[-1])
+                elif kind == "layout":
                     self.assertEqual(manifest[2], "EOI")
                     peer = (*manifest[:2], "EIO", *manifest[3:])
                 else:
@@ -290,10 +295,74 @@ class TestMegaMoeExperts(unittest.TestCase):
                 output[:] = [value, (peer, has_ub, failure)]
 
             with (self.subTest(mismatch=mismatch),
+                  patch.dict("os.environ", HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE="mesh"),
                   patch.object(mega_moe_module.dist, "all_gather_object", side_effect=gather),
                   self.assertRaisesRegex(ValueError, "configurations differ")):
                 resources._validate_distributed_configuration(
                     ({"local_num_tokens": 128, "auto_tokens": True, "expert_weight_layout": "EOI"},))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_mx_replica_budget(self) -> None:
+        """Size the live receive limit independently of the alignment padding."""
+        def _create(bound, slots, factor, mode="bounded_device", **options):
+            tuning = MegaMoeTuningOptions(route_mode=mode, device_route_token_bound=bound, **options,
+                                          device_route_receive_factor=factor,
+                                          expert_placement=HotReplicaPlanner(replica_slots_per_rank=slots))
+            with patch.object(mega_moe_module, "_resolve_ep_size", return_value=4):
+                return MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=24, top_k=8,
+                                      precision="mxfp8", tuning_options=tuning,
+                                      numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"))
+
+        with self.assertRaisesRegex(ValueError, "own route metadata"):
+            _create(4096, None, 2.0, fuse_route_metadata=True)
+        for mode, bound, factor, error in [
+            ("exact", 512, 2.0, "token_bound"),
+            ("bounded_device", None, 2.0, "token_bound"), ("bounded_device", 0, 2.0, "positive integer"),
+            ("bounded_device", 2**22, 2.0, "INT32"),
+            ("exact", None, 1.005, "0.01"), ("bounded_device", 4096, 1e308, "INT32"),
+        ]:
+            with self.assertRaisesRegex(ValueError, error):
+                _create(bound, None, factor, mode)
+        for bound, slots, factor, count, resolved in [
+            (None, None, None, 5, 125), (4096, None, None, 5, 125),
+            (None, None, 2.0, 2, 200), (None, 2, None, 2, 169),
+            (4096, None, 2.0, 2, 200), (4096, 1, None, 1, 267), (4096, 2, None, 2, 169),
+            (4096, 1, 2.0, 1, 200), (127, None, 1.33, 4, 133), (4096, None, 1.0, 6, 100),
+            (4096, None, 1.15, 6, 115),
+        ]:
+            mode = "exact" if bound is None else "bounded_device"
+            case = self.subTest(mode=mode, slots=slots, factor=factor)
+            with case, closing(_create(bound, slots, factor, mode)) as layer:
+                spec = layer._resource_group.specification
+                self.assertEqual(spec["device_route_receive_factor"], resolved / 100)
+                self.assertTrue(spec["device_replica_planner"])
+                self.assertFalse(spec["ready_depth"] or spec["udma_dual_qp"] or spec["pair_peer_puts"])
+                self.assertEqual((spec["replica_slots_per_rank"], spec["receive_percent"]),
+                                 (count, resolved))
+                self.assertEqual(spec["max_local_num_tokens"], bound)
+                rows = None if bound is None else (bound * 8 * resolved + 99) // 100
+                self.assertEqual(spec["max_receive_rows"], rows)
+                if bound == 127:
+                    self.assertEqual(_initial_receive_capacity(spec), 1408)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_replica_physical_peak(self) -> None:
+        """Use the placed global peak and the aligned longest source, including split and zero rows."""
+        for rank in (0, 1):
+            spec = SimpleNamespace(ep_size=2, rank_id=rank, top_k=1, local_experts=2, hidden_size=512,
+                                   auto_tokens=True, dispatch_split=128)
+            for n, expected, peak in ((0, 128, 0), (128, 128, 64), (256, 256, 192)):
+                gathered = torch.tensor([[0, n, HOME_PREFIX, n, 0], [0, 0, HOME_PREFIX, 0, 0]], dtype=torch.int32)
+                placed = torch.tensor([[0, n, HOME_PREFIX, n//2, 0, 0, n//2], [0, 0, HOME_PREFIX, 0, 0, 0, 0]])
+                split = torch.tensor([[0, n, 0, 3*n//4, 0, 0, n//4], [0, 0, 0, 0, 0, 0, 0]])
+                planner = Mock()
+                planner.prepare.return_value = (split,)
+                outputs, bands, summary = _exact_geometry(planner, gathered, (placed,), spec, True)
+                self.assertEqual((bands, summary.plan_tokens, summary.maximum), (n <= 128, expected, peak))
+                self.assertIs(outputs[0], placed if bands else split)
+                self.assertEqual(gathered[0, 2].item(), HOME_PREFIX if bands else 0)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

@@ -18,7 +18,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
@@ -30,7 +30,8 @@ from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, resources as
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ExpertWeightBinding, ReplicaExecutionMode
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import PlacementResources
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
-from hyper_multicore.modules.mega_moe import invocation, route
+from hyper_multicore.modules.mega_moe import invocation, resources as resource_module, route
+from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
@@ -234,3 +235,49 @@ def test_root_serializes_copy_lanes_before_another_bank_submits(monkeypatch):
         pass
     with bank._ordered_transfers(second):
         assert [call.args[0] for call in current.wait_event.call_args_list] == [root_done, copy_done]
+
+
+@pytest.mark.parametrize("bands", [False, True])
+@pytest.mark.parametrize("supply_counts", (False, True))
+@pytest.mark.parametrize("shared_votes", range(4))
+def test_mx_bounded_route_keeps_logical_counts_and_workspace_contract(monkeypatch, bands, supply_counts, shared_votes):
+    """Exercise real resource signatures and result construction, with a padded token bound."""
+    parent = create_autospec(resource_module._MegaMoeExecutionResources, instance=True)
+    parent.spec = SimpleNamespace(ep_size=2, rank_id=1, local_num_tokens=64, max_local_num_tokens=64,
+                                  hidden_size=64, fuse_token_permute=False, max_receive_rows=512,
+                                  route_mode="bounded_device",
+                                  dispatch_mode="push", num_experts=4, auto_tokens=True, dynamic_tokens=True)
+    parent.workspace = Mock()
+    parent.route_spec.return_value = SimpleNamespace(receive_capacity=512, local_num_tokens=64)
+    adapter = mx_adapter.MXPlacementResources(parent, replica_slots_per_rank=1, dedicated_bank=False,
+                                              receive_percent=200, rank_nodes=None, mte_edges=None)
+    adapter.pool = Mock()
+    wire = torch.arange(18, dtype=torch.int32).view(2, 9)
+    copies = torch.tensor([[-1], [1]], dtype=torch.int32)
+    planner = adapter._device_route = Mock(width=3)
+    planner.prepare.return_value = (wire, copies, None, None)
+    meta = Mock(group_list=torch.zeros(3), combine_size=torch.arange(8 if bands else 6))
+    meta.with_active_experts.return_value = meta
+    hidden = torch.empty(32, 64)
+    ids = torch.arange(4, dtype=torch.int32).reshape(2, 2).repeat(16, 1)
+    counts = torch.full((4,), 16, dtype=torch.int32)
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    monkeypatch.setattr(mx_adapter, "use_home_prefix", lambda spec: bands)
+    monkeypatch.setattr(mx_adapter, "_permute_bounded_input", Mock(return_value=(hidden, ids)))
+    monkeypatch.setattr(mx_adapter, "_start_dynamic_gather", Mock(return_value=(wire, None)))
+    monkeypatch.setattr(mx_adapter, "_unpack_route_offsets", Mock(return_value=meta))
+
+    payload = Mock(wraps=mx_adapter._dynamic_route_payload)
+    monkeypatch.setattr(mx_adapter, "_dynamic_route_payload", payload)
+    callbacks = 3 << 17
+    mask = (shared_votes << 12) | callbacks
+    prepared = adapter.prepare_route(hidden, ids, ids.float(), counts if supply_counts else None, mask,
+                                     parent.prepare_auto_workspace)
+    expected_mask = callbacks | (shared_votes << 19) | (1 << 8) | (mx_adapter.HOME_PREFIX if bands else 0)
+    assert payload.call_args.args[4] == expected_mask
+    assert torch.equal(prepared.tokens_per_expert, counts)
+    parent.prepare_auto_workspace.assert_called_once_with(64, 512)
+    assert prepared.metadata is meta and prepared.maximum_received_slots == 512
+    assert prepared.weight_binding.placement.copies is copies
+    expected = wire[:, 6:] if bands else meta.combine_size.view(2, 3)
+    assert torch.equal(prepared.received_counts, expected)

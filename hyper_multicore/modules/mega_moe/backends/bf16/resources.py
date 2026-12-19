@@ -64,7 +64,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             key = (key, replica_pipeline, reserve_merge_workers)
         plan = self._plans.get(key)
         if plan is None or plan.spec.plan_tokens < tokens:
-            spec = self._route_spec(route_experts)
+            spec = self.route_spec(route_experts)
             schedule_tokens = min(bucket, self._token_capacity)
             options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
             if replica_pipeline:

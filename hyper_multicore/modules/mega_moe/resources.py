@@ -15,18 +15,21 @@
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from pathlib import Path
 import socket
 from typing import Any
 import torch
 import torch.distributed as dist
-from hyper_multicore import _collective
+from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .heap_manager import _get_heap_manager, _workspace_layout
-from .hot_replica.bf16.native import load_replica_capabilities
+from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
+from .hot_replica.mx_adapter import MXPlacementResources
+from .schedule import MX_GRADIENT_CUBE_CORES
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
@@ -49,13 +52,29 @@ def _require_a3(tensor, *, dispatch_mode: str = "push") -> bool:
     return bool(capabilities.get("bf16_replica_partials", False))
 
 
+def _require_mx(tensor, cube_cores):
+    """Check the device and helper budget before SHMEM initialization."""
+    if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
+        raise ValueError("MXFP8 HotReplica requires BF16 input on Ascend950")
+    load_torch_npu()
+    index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
+    if query_npu_arch(index) != 3510:
+        raise ValueError("MXFP8 HotReplica requires Ascend950")
+    if cube_cores != MX_GRADIENT_CUBE_CORES:
+        raise ValueError(f"MXFP8 HotReplica requires {MX_GRADIENT_CUBE_CORES} Cube cores, got {cube_cores}")
+
+
 def require_capability(
-    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *, dispatch_mode: str = "push",
+    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
+    dispatch_mode: str = "push", mx_cube_cores: int | None = None,
 ) -> tuple[bool, tuple[int, ...]]:
     """Agree on the device artifacts and node labels before planning any route."""
     local_error, bf16_partials = None, False
     try:
-        bf16_partials = _require_a3(tensor, dispatch_mode=dispatch_mode)
+        if mx_cube_cores is not None:
+            _require_mx(tensor, mx_cube_cores)
+        else:
+            bf16_partials = _require_a3(tensor, dispatch_mode=dispatch_mode)
     except Exception as error:  # pylint: disable=broad-exception-caught
         local_error = error
     try:
@@ -95,7 +114,7 @@ class _MegaMoeExecutionResources:
         self._plans = {}
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
         if not has_route_ub:
-            if (self.spec.route_mode == "bounded_device"
+            if (self.spec.device_replica_planner or self.spec.route_mode == "bounded_device"
                     or "mxfp8" in (self.spec.forward_dispatch_dtype, self.spec.backward_dispatch_dtype)
                     or self.spec.shared_single_axis or self.spec.reduction_cores):
                 raise ValueError(
@@ -105,29 +124,18 @@ class _MegaMoeExecutionResources:
             self.spec = replace(self.spec, fuse_token_permute=False, fuse_token_unpermute=False)
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
+        mx_placement = self.spec.device_replica_planner
         replica_bf16_partials = False
         rank_nodes = ()
         if placement:
             replica_bf16_partials, rank_nodes = require_capability(
                 tensor, specification["ep_group"],
                 dispatch_mode=self.spec.dispatch_mode,
+                mx_cube_cores=self.spec.num_cube_cores if mx_placement else None,
             )
             if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
                 self.spec = replace(self.spec, compact_pull=True)
-        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
-        allow_indexed_dispatch = not has_indexed_dispatch or (
-            has_route_ub and moe_transport.can_reserve_indexed_dispatch()
-        )
-        reservations = tuple(
-            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
-            for item in active_specifications
-        )
-        self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
-        added_specifications = self.heap_manager.reserve(
-            reservations,
-            allow_resize=any(item.get("dispatch_mode", "push") == "push" or item.get("auto_tokens", False)
-                             for item in active_specifications),
-        )
+        added_specifications = self._reserve_workspace(tensor, specification, active_specifications, has_route_ub)
         attached = False
         self.plan = None
         self.workspace = None
@@ -141,6 +149,15 @@ class _MegaMoeExecutionResources:
                     dual_qp=specification.get("udma_dual_qp", False),
                     paired_put=specification.get("pair_peer_puts", False),
                 )
+                if mx_placement:
+                    config = shmem.debug_state()["config"]
+                    if self.spec.transport_engine != "udma" or config["udma_qp_count"] not in (5, 8, 16, 32):
+                        raise ValueError("MXFP8 HotReplica requires mte_udma and 5, 8, 16 or 32 UDMA QPs")
+                    edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
+                    if edges_op is None or not edges_op():
+                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+                    if not hasattr(torch.ops.hyper_multicore, "capacity_replica_route_k64"):
+                        raise RuntimeError("The loaded A5 MXFP8 artifact lacks K64 replica capacity repair")
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -154,6 +171,8 @@ class _MegaMoeExecutionResources:
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
+            if mx_placement:
+                mte_edges = a5_mte_edges(tensor, self.heap_manager)
         except Exception:
             self.heap_manager.rollback_reservations(added_specifications, self.workspace)
             if attached and not self.heap_manager.workspaces:
@@ -162,12 +181,45 @@ class _MegaMoeExecutionResources:
         self._closed = False
         self._workspace_closed = False
         self.placement = None
-        if placement:
+        if mx_placement:
+            self.placement = MXPlacementResources(
+                self, replica_slots_per_rank=specification.get("replica_slots_per_rank"),
+                dedicated_bank=specification.get("replica_bank") == "dedicated",
+                receive_percent=specification.get("receive_percent"), rank_nodes=rank_nodes,
+                mte_edges=mte_edges,
+            )
+        elif placement:
             self.placement = PlacementResources(
-                self, specification, shared, bf16_partials=replica_bf16_partials, rank_nodes=rank_nodes,
+                self, specification, shared, rank_nodes=rank_nodes,
+                bf16_partials=replica_bf16_partials,
             )
 
-    def _route_spec(self, experts: int | None) -> MegaMoeSpec:
+    def _reserve_workspace(self, tensor, specification, active_specifications, has_route_ub):
+        """Reserve compatible workspace layouts and the initial replica bank before attaching a runtime."""
+        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
+        allow_indexed_dispatch = not has_indexed_dispatch or (
+            has_route_ub and moe_transport.can_reserve_indexed_dispatch()
+        )
+        reservations = tuple(
+            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
+            for item in active_specifications
+        )
+        self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+        bank_bytes = 0
+        if self.spec.device_replica_planner:
+            # Even an empty device plan publishes the guest slot, so the very
+            # first valid invocation always binds a symmetric MX gradient bank.
+            bank_bytes = MXPlacementResources.initial_bank_bytes(
+                self, tensor, specification.get("replica_slots_per_rank"),
+            )
+        return self.heap_manager.reserve(
+            reservations,
+            initial_bank_bytes=bank_bytes,
+            allow_resize=any(item.get("dispatch_mode", "push") == "push" or item.get("auto_tokens", False)
+                             for item in active_specifications),
+        )
+
+    def route_spec(self, experts: int | None) -> MegaMoeSpec:
         """Change the graph's logical width within the same physical workspace."""
         spec = self.spec
         if experts is None or experts == spec.num_experts:
@@ -191,8 +243,8 @@ class _MegaMoeExecutionResources:
             None if self.placement is None else (
                 self.placement.dedicated_bank,
                 self.placement.replica_slots_per_rank,
-                self.placement.receive_capacity_percent,
-                self.placement.cross_node_cost,
+                self.placement.receive_percent,
+                None if self.spec.device_replica_planner else self.placement.cross_node_cost,
             )
         )
         return (
@@ -201,6 +253,7 @@ class _MegaMoeExecutionResources:
             self.spec.receive_capacity, self.spec.ep_size, self.spec.dispatch_mode,
             self.spec.expert_weight_layout, self.spec.apply_probs_before_fc2, self.spec.partial_weight_grad_dtype,
             self.spec.activation_parameters,
+            self.spec.max_receive_rows, self.spec.device_replica_planner,
             self.spec.precision, self.spec.transport_engine, self.spec.ready_depth, self.spec.prioritize_routed,
             self.spec.udma_dual_qp, self.spec.pair_peer_puts,
             self.spec.schedule_policy, self.spec.lowering,
@@ -243,7 +296,7 @@ class _MegaMoeExecutionResources:
     ) -> bool:
         """Agree on allocation manifests and UB-dependent routing before reserving memory."""
         needs_ub = any(
-            spec.get("route_mode") == "bounded_device"
+            spec.get("device_replica_planner") or spec.get("route_mode") == "bounded_device"
             or "mxfp8" in (spec.get("forward_dispatch_dtype"), spec.get("backward_dispatch_dtype"))
             or spec.get("shared_single_axis") or spec.get("fuse_token_permute")
             for spec in specifications
@@ -281,10 +334,14 @@ class _MegaMoeExecutionResources:
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
+                  "max_receive_rows", "device_replica_planner", "receive_percent",
                   "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
+        if self.spec.architecture == 3510:
+            manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"),
+                        os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE", "auto"), manifest[-1])
         failure = None if local_error is None else _collective.failure_report(local_error)
         reports = [None] * self.spec.ep_size
         dist.all_gather_object(reports, (manifest, has_ub, failure), group=self.spec.ep_group)

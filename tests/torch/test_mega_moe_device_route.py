@@ -82,6 +82,15 @@ def test_mxfp8_bounded_training(monkeypatch, tmp_path):
     _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_bounded_training', cards=2, timeout=600)
 
 
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+def test_mxfp8_replica_training(monkeypatch, tmp_path):
+    """Exercise real replicas with the ordinary MXFP8 worker as a reference."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_replica_training', cards=8, timeout=600)
+
+
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
 def test_repeated_metadata_launches():

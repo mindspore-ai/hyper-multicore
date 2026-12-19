@@ -13,6 +13,8 @@
 #include "ATen/core/dispatch/Dispatcher.h"
 
 namespace launch_test {
+static bool ordered_sum = false;
+static int band_layout = 1;
 int injected_status = 0;
 int last_status = 0;
 int npu_arch = 2201;
@@ -23,6 +25,62 @@ int status_reads = 0;
 int forwarded_compute_rows = 0;
 int forwarded_source_token_bound = 0;
 }  // namespace launch_test
+
+static void RecordLaunch(int arch) {
+  launch_test::selected_arch = arch;
+  ++launch_test::launch_calls;
+  launch_test::last_status = launch_test::injected_status;
+}
+
+extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
+                                           uint8_t* mapping, uint32_t tokens, uint32_t words,
+                                           bool expand, bool ordered) {
+  if (ordered != launch_test::ordered_sum) throw std::logic_error("incorrect Top8 reduction order");
+  if (!output || !rows || !mapping || tokens != (expand ? 41U : 3U) || blocks != (expand ? 40U : 3U) ||
+      (expand ? (words != 128 && words != 2640) : words != 64)) {
+    throw std::logic_error("unexpected Top8 launch");
+  }
+  RecordLaunch(3510);
+}
+
+static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride,
+                         uint8_t* map, int bands, int slots) {
+  if (!map || !rows || ep != 64) throw std::logic_error("missing logical stripes");
+  if (e != 512 || stride != 528 || slots != 2 || bands != launch_test::band_layout ||
+      bytes != (8 + 520 + 512 + 3 * 576 + 4 * 8) * 4)
+    throw std::logic_error("wrong multi-slot stripe geometry");
+  RecordLaunch(arch);
+}
+
+extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
+  if (percent != 200) throw std::logic_error("wrong logical receive percentage");
+  CheckLogical(2201, rows, ep, e, bytes, stride, map, bands, slots);
+}
+
+extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+    int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
+    int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
+  if (percent != 200) throw std::logic_error("wrong logical receive percentage");
+  CheckLogical(3510, rows, ep, e, bytes, stride, map, bands, slots);
+}
+
+extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
+    int32_t, int32_t slots, int32_t layout) {
+  if (blocks != 24 || percent != 200 || slots != 2 || layout != launch_test::band_layout)
+    throw std::logic_error("wrong capacity plan");
+  RecordLaunch(2201);
+}
+
+extern "C" void HmcLaunchCapacityReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+    uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
+    int32_t, int32_t slots, int32_t layout) {
+  if (blocks != 24 || percent != 200 || slots != 2 || layout != launch_test::band_layout)
+    throw std::logic_error("wrong capacity plan");
+  RecordLaunch(3510);
+}
 
 extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
@@ -231,11 +289,6 @@ void CheckRouteLaunch(const std::string& mode) {
   }
 }
 
-bool IsExpectedUnsupported(const c10::Error& error) {
-  return std::string(error.what()).find("unsupported NPU architecture for MoE utility") != std::string::npos &&
-         launch_test::launch_calls == 0 && launch_test::status_reads == 0;
-}
-
 int main(int argc, char** argv) {
   if (argc != 4) {
     return 2;
@@ -246,12 +299,56 @@ int main(int argc, char** argv) {
   CheckMxPushForwardAllocations();
   CheckMxPushBackwardAllocations();
   CheckBackwardAllocations();
-  const bool supported = launch_test::npu_arch == 2201 || launch_test::npu_arch == 3510;
+  const std::string operation(argv[3]);
+  const bool stable = operation == "capacity_ordered";
+  launch_test::band_layout = stable ? 3 : 1;
+  const bool ordered_top8 = operation == "ordered_sum";
+  launch_test::ordered_sum = ordered_top8;
+  const bool top8 = ordered_top8 || operation == "reduce" || operation == "expand" || operation == "packet";
+  const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
   bool raised = false;
   try {
-    CheckRouteLaunch(argv[3]);
+    const auto options = at::TensorOptions().dtype(at::kInt);
+    const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+    if (top8) {
+      using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
+                    .typed<Transform>();
+      const bool expand = operation == "expand" || operation == "packet";
+      const bool packet = operation == "packet";
+      const int tokens = expand ? 41 : 3;
+      const int width = packet ? 5280 : (expand ? 128 : 64);
+      auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
+      auto mapping = at::zeros({tokens * 8}, options);
+      at::Tensor result;
+      if (ordered_top8) {
+        using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
+        auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
+                       .typed<Sum>();
+        result = sum.redispatch(key, rows, mapping);
+      } else {
+        result = op.redispatch(key, rows, mapping, expand);
+      }
+      if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
+          result.scalar_type() != rows.scalar_type()) return 12;
+    } else if (operation == "capacity" || stable) {
+      using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+          int64_t, int64_t, int64_t, bool, bool);
+      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "")
+                    .typed<Capacity>();
+      auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
+          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200, 2, true, stable);
+      if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 ||
+          off.numel() != 2 * (4 * 576 + 8) || sz.numel() != 4 * (576 + 64 * 8)) return 13;
+    } else {
+      CheckRouteLaunch(operation);
+    }
   } catch (const c10::Error& error) {
-    if (!supported && IsExpectedUnsupported(error)) {
+    const auto message = top8 ? "Top8 rows require the A5 utility provider"
+                              : "unsupported NPU architecture for MoE utility";
+    if (!supported && std::string(error.what()).find(message) != std::string::npos &&
+        launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
       return 0;
     }
     std::cerr << error.what() << '\n';
@@ -263,11 +360,19 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  if (launch_test::launch_calls != 1 || launch_test::status_reads != 1 ||
+  const bool ordered = operation == "capacity" || stable;
+  const auto expected = ordered && !raised ? 2 : 1;
+  if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
       launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
     std::cerr << "launch status was not propagated to RunOpApi\n";
     return 1;
   }
   if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
   return 0;
+}
+
+extern "C" void HmcStageMxReplica_arch3510(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  throw std::logic_error("unexpected MX command launch");
 }

@@ -1,0 +1,45 @@
+--- a/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
++++ b/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
+@@ -89,2 +89,3 @@
+                                 GM_ADDR mxScale2);
++    template <bool fenceTiles = true>
+     __aicore__ inline void Process();
+@@ -300,2 +301,3 @@
+           bool hasClampLimit>
++template <bool fenceTiles>
+ __aicore__ inline void SwigluBackwardGroupQuantWithDualAxisMxBase<xDtype, y1Dtype, weightDtype, mode, hasGroupIndex,
+@@ -395,3 +397,3 @@
+ #ifdef HMC_MX_INDEXED_BACKWARD
+-            PipeBarrier<PIPE_ALL>();
++            if constexpr (fenceTiles) { PipeBarrier<PIPE_ALL>(); }
+ #endif
+@@ -415,3 +417,3 @@
+ #ifdef HMC_MX_INDEXED_BACKWARD
+-            PipeBarrier<PIPE_ALL>();
++            if constexpr (fenceTiles) { PipeBarrier<PIPE_ALL>(); }
+ #endif
+@@ -434,3 +436,3 @@
+ #ifdef HMC_MX_INDEXED_BACKWARD
+-            PipeBarrier<PIPE_ALL>();
++            if constexpr (fenceTiles) { PipeBarrier<PIPE_ALL>(); }
+ #endif
+--- a/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
++++ b/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
+@@ -206,2 +206,3 @@
+                                 GM_ADDR mxScale2, GM_ADDR yOrigin);
++    template <bool fenceTiles = true>
+     __aicore__ inline void Process();
+@@ -450,2 +451,3 @@
+           uint64_t isGroupIdx, bool hasAttrs, bool hasClamp, typename SecondAxisPolicy>
++template <bool fenceTiles>
+ __aicore__ inline void SwigluGroupQuantMxKernel<xDtype, y1Dtype, mode, roundMode, scaleAlg, isGroupIdx, hasAttrs,
+@@ -626,3 +628,3 @@
+ #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+-            PipeBarrier<PIPE_ALL>();
++            if constexpr (fenceTiles) { PipeBarrier<PIPE_ALL>(); }
+ #endif
+@@ -681,3 +683,3 @@
+ #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+-            PipeBarrier<PIPE_ALL>();
++            if constexpr (fenceTiles) { PipeBarrier<PIPE_ALL>(); }
+ #endif

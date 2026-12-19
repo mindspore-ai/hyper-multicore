@@ -14,10 +14,17 @@
 # ============================================================================
 """Malformed task rejection and graph-declared probability effects."""
 from dataclasses import replace
+from types import SimpleNamespace
 import struct
 import unittest
 from unittest.mock import patch
 
+import torch
+
+from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
+    MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
+)
+from hyper_multicore.modules.mega_moe.hot_replica.mx_prefetch import _device_weight_descriptor
 from hyper_multicore.modules.mega_moe.backends.bf16.activation import build_activation_node
 from hyper_multicore.modules.mega_moe.backends.bf16.backward import graph as backward_graph
 from hyper_multicore.modules.mega_moe.backends.bf16.forward import graph as forward_graph
@@ -34,6 +41,21 @@ from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_run
 
 class TestTaskContracts(unittest.TestCase):
     """Exercise the production lowering and serialization boundaries."""
+
+    def test_mx_replica_records(self):
+        """Reserve QP0 for tokens and keep each projection's producer events."""
+        for backward in (False, True):
+            packet = _device_weight_descriptor(1, 64, 512, 8, 2, 4096, backward=backward)
+            self.assertEqual(struct.unpack("<8Q", packet), (1, 64, 576, 8, 2, 4096, 1088, 3 if backward else 2))
+        placement = SimpleNamespace(borrowed_capacity=1, copies=torch.full((8, 1), -1, dtype=torch.int32))
+        storage = MXGradientStorage(256, 512, 768, 1024, 1280, 1536, 1 << 19)
+        args = placement, 2, 6, tuple(range(60, 67)), 5120 * 3584, storage, 21
+        record = pack_mx_gradient_return(*args, 5)
+        self.assertEqual(record, pack_mx_gradient_return(*args, 8))
+        self.assertEqual(struct.unpack("<55Q", record)[16:], args[3] + (1, 2, 3, 4) * 8)
+        self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 58))
+        with self.assertRaisesRegex(ValueError, "four unowned"):
+            pack_mx_gradient_return(*args, 4)
 
     @staticmethod
     def spec(mode: str = "push", weighted: bool = True) -> MegaMoeSpec:

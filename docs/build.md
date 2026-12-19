@@ -474,6 +474,8 @@ python -c 'from hyper_multicore import MegaMoeExperts; print(MegaMoeExperts.__na
 SHMEM 堆预算和日志均沿用
 [SHMEM 配置](shmem.md#6-配置与日志)，默认设置足以运行常规示例。
 
+启用 MXFP8 专家副本时，按[自适应专家放置](mega_moe.md#自适应专家放置)配置设备和 SHMEM。
+
 ### 独立回放与队列诊断
 
 ```bash

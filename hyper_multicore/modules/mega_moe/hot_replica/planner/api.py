@@ -40,6 +40,7 @@ class PlacementRequest:
     rank_nodes: tuple[int, ...] = ()
     dispatch_mode: str = "push"
     transport_engine: str | None = "mte"
+    device_route_receive_factor: float | None = None
 
 
 @dataclass(frozen=True)

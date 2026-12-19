@@ -24,13 +24,14 @@ import torch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
+from ...route import _upload_route_tensor
 from ...spec import MegaMoeSpec
 from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan, serialize_mx_launch_metadata
 
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 33
+_MXFP8_ABI_VERSION = 34
 
 
 @lru_cache(maxsize=1)
@@ -47,15 +48,39 @@ def require_mxfp8_backend() -> None:
                        'Rebuild the local multicore component.')
 
 
+_MX_CAPABILITIES = {
+    "indexed_replica_dual_qp": "dual-QP indexed HotReplica Push",
+    "indexed_replica": "indexed HotReplica Push",
+    "replica_shared": "fused shared experts on the replica worker",
+    "before_fc2": "before-FC2 probability weighting",
+    "replica_column_replay": "column-only HotReplica replay",
+    "row_quant_input": "row-only input quantization",
+    "source_packet": "packed source dispatch",
+    "packet_row_offsets": "packed Dispatch row offsets",
+    "packet_empty_credits": "packed Dispatch credit folding",
+}
+
+
+@lru_cache(maxsize=len(_MX_CAPABILITIES))
+def _require_mxfp8_capability(name: str) -> None:
+    """Probe only the selected wire extension and cache successful checks."""
+    require_mxfp8_backend()
+    capability = getattr(torch.ops.hyper_multicore, f"mega_moe_mxfp8_{name}", None)
+    if capability is None or not capability():
+        raise RuntimeError(f"The loaded MXFP8 provider lacks {_MX_CAPABILITIES[name]}")
+    if name == "indexed_replica" and not hasattr(torch.ops.hyper_multicore, "stage_mx_replica_"):
+        raise RuntimeError("Indexed HotReplica requires the MX command staging operator")
+
+
 def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
-                         events: torch.Tensor, spec: MegaMoeSpec) -> bytes:
+                         events: torch.Tensor, spec: MegaMoeSpec, *, replica: bool = False) -> bytes:
     """Serialize exact current byte bounds without reading device tensor contents."""
     return serialize_mx_launch_metadata(
         [tensor.numel() * tensor.element_size() for tensor in buffers],
         rank=spec.rank_id, ep=spec.ep_size, experts=spec.num_experts, hidden=spec.hidden_size,
         local_tokens=spec.local_num_tokens, cube_count=spec.num_cube_cores,
         runtime_bytes=runtime.numel(), event_bytes=events.numel(),
-        wave_buffer=len(buffers) - 2 if spec.compute_split is not None else 0,
+        wave_buffer=len(buffers) - 2 if not replica and spec.compute_split is not None else 0, replica=replica,
     )
 
 
@@ -71,38 +96,46 @@ def _cache_launch_bounds(cache, key, tensor, stream):
             cache.popitem(last=False)
 
 
+def _reuse_launch_bounds(cache, key, cached, stream):
+    """Wait for an upload on another stream before using the cached descriptor."""
+    tensor, producer, ready = cached
+    if stream is not None:
+        if producer != stream:
+            stream.wait_event(ready)
+        tensor.record_stream(stream)
+    cache.move_to_end(key)
+    return tensor
+
+
 def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          events: torch.Tensor, spec: MegaMoeSpec, *,
                          cache: OrderedDict | None = None, direction: str = 'forward',
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
                          source_quant_event: int = 0, row_plan: MxRowPlan = MxRowPlan(),
                          route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
-                         stream=None) -> torch.Tensor:
+                         stream=None,
+                         replica: bool = False, replica_operands: int = 0) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
     sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
     geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
                 spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
-                len(buffers) - 2 if spec.compute_split is not None else 0)
+                len(buffers) - 2 if not replica and spec.compute_split is not None else 0)
     unpermute_top_k = spec.top_k if unpermute_event else 0
     transport_dtype = spec.forward_dispatch_dtype if direction == 'forward' else spec.backward_dispatch_dtype
     quantize_source = indexed_dispatch and transport_dtype == "mxfp8"
     quantize_shared = direction == 'forward' and spec.shared_single_axis
     indexed_push = indexed_dispatch and spec.dispatch_mode == 'push'
+    # Match the layout encoded in the descriptor, even when the physical expert count is unchanged.
+    replica_operands = spec.indexed_home_experts or replica_operands
     key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
-           indexed_push, row_plan, reduction_span)
+           indexed_push, row_plan, reduction_span, replica, replica_operands)
     cached = None if cache is None else cache.get(key)
     if stream is None and runtime.device.type == 'npu':
         stream = torch.npu.current_stream(runtime.device)
     if cached is not None:
-        tensor, producer, ready = cached
-        if stream is not None:
-            if producer != stream:
-                stream.wait_event(ready)
-            tensor.record_stream(stream)
-        cache.move_to_end(key)
-        return tensor
+        return _reuse_launch_bounds(cache, key, cached, stream)
     need_quant_ub = quantize_source or quantize_shared or row_plan.replay_slot
     quant_ub_bytes = device_ub_bytes(runtime.device.index) if need_quant_ub else 0
     metadata = serialize_mx_launch_metadata(
@@ -115,8 +148,10 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         source_quant_ub_bytes=quant_ub_bytes if quantize_source else 0,
         shared_quant_ub_bytes=quant_ub_bytes, row_plan=row_plan, route_mask=route_mask,
         route_receive_bound=route_receive_bound,
-        source_quant_event=source_quant_event, indexed_push=indexed_push)
-    tensor = torch.frombuffer(bytearray(metadata), dtype=torch.uint8).to(device=runtime.device)
+        source_quant_event=source_quant_event, indexed_push=indexed_push, replica=replica,
+        replica_operands=replica_operands)
+    host = torch.frombuffer(bytearray(metadata), dtype=torch.uint8)
+    tensor = _upload_route_tensor(host, runtime.device) if replica else host.to(device=runtime.device)
     _cache_launch_bounds(cache, key, tensor, stream)
     return tensor
 

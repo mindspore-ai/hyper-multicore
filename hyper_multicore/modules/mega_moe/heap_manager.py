@@ -36,7 +36,7 @@ from .spec import (
     _align_capacity,
     _grow_receive_capacity,
     _grow_source_capacity,
-    _resolve_receive_capacity,
+    _initial_receive_capacity,
 )
 from .workspace import MegaMoeWorkspace, _spec_workspace_bytes
 
@@ -147,11 +147,7 @@ def _workspace_layout(
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:
-        capacity = _resolve_receive_capacity(
-            specification["initial_capacity_factor"] if specification.get("dispatch_mode", "push") == "push" else None,
-            physical["local_num_tokens"] * specification["top_k"],
-            specification["ep_size"],
-        )
+        capacity = _initial_receive_capacity(physical)
     signature = tuple(sorted((key, value) for key, value in specification.items() if key != "ep_group"))
     return _WorkspaceLayout(
         required_bytes=_spec_workspace_bytes(physical, dtype, receive_capacity=capacity),
@@ -212,6 +208,7 @@ class _HeapManager:
         allow_resize: bool,
         workspace_growth: tuple[MegaMoeWorkspace, int, int] | None = None,
         preferred_receive: int | None = None,
+        initial_bank_bytes: int = 0,
     ) -> tuple[Mapping[str, Any], ...]:
         """Add lazy reservations and resize an attached Runtime when required."""
         with self.access():
@@ -232,10 +229,13 @@ class _HeapManager:
                         _, layouts = growth
                 if not self._configured:
                     configured = os.getenv(_HEAP_SIZE_ENV)
+                    initial = (configured, str(self.dtype), tuple(layouts))
+                    if initial_bank_bytes:
+                        initial += (initial_bank_bytes,)
                     self._run_and_check_consistency(
-                        lambda: self._configure(configured),
+                        lambda: self._configure(configured, initial_bank_bytes),
                         stage="Configuration",
-                        value=(configured, str(self.dtype), tuple(layouts)),
+                        value=initial,
                     )
                     self._configured = True
                 else:
@@ -476,7 +476,7 @@ class _HeapManager:
                                      f"required={required} bytes, limit={self.heap_limit} bytes")
         return self.heap_limit
 
-    def _configure(self, configured: str | None) -> None:
+    def _configure(self, configured: str | None, initial_bank_bytes: int = 0) -> None:
         """Freeze the configured limit before the first runtime attach."""
         if configured is not None:
             try:
@@ -488,7 +488,15 @@ class _HeapManager:
             if limit % _HEAP_GRANULARITY_BYTES:
                 raise ValueError(f"{_HEAP_SIZE_ENV} must be a multiple of the 2 MiB physical page size")
             self.heap_limit = limit
-        self.heap_bytes = self._budget(self._required_bytes([entry.layout for entry in self.entries]))
+        if initial_bank_bytes < 0:
+            raise ValueError("Initial bank size must not be negative")
+        # Account for the first bounded device bank only once, before attach.
+        # It is still registered and bound lazily. A fixed limit keeps its
+        # existing admission checks when the bank is actually requested.
+        total = sum(entry.layout.required_bytes for entry in self.entries)
+        if self.heap_limit is None:
+            total += initial_bank_bytes
+        self.heap_bytes = self._budget(_round_heap_bytes(total))
 
     def _reserve(
         self,

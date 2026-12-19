@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from ...spec import _capacity_factor
 from ._dispatch import ReplicaCapacityError, _materialize
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 
@@ -78,11 +79,22 @@ def _validate_rank_nodes(nodes: Sequence[int], size: int) -> tuple[int, ...]:
     return frozen
 
 
-def receive_limit(percent: Any, total: int, ranks: int) -> int | None:
+def receive_percent(factor: float | None) -> int | None:
+    """Encode a HotReplica multiplier exactly for the integer device and host policies."""
+    if factor is None:
+        return None
+    value = _capacity_factor("device_route_receive_factor", factor)
+    if value > (2**31 - 1) / 100:
+        raise ValueError("HotReplica device_route_receive_factor exceeds the INT32 percentage limit")
+    percent = round(value * 100)
+    if percent / 100 != value:
+        raise ValueError("HotReplica device_route_receive_factor must be a multiple of 0.01")
+    return percent
+
+
+def receive_limit(percent: int | None, total: int, ranks: int) -> int | None:
     """Return the exact limit in routed rows. Automatic capacity has no ceiling."""
-    # Only the built-in integer policy supplies a hard ceiling.
-    # pylint: disable-next=unidiomatic-typecheck
-    return (total * percent + 100 * ranks - 1) // (100 * ranks) if type(percent) is int else None
+    return None if percent is None else (total * percent + 100 * ranks - 1) // (100 * ranks)
 
 
 @dataclass(frozen=True)
@@ -396,18 +408,6 @@ def _repair_mandatory_capacity(totals, config, limit, nodes, multiplier, best_se
     return selected
 
 
-def _resolve_plan_limit(
-    receive_capacity_percent: int | str | None, limit: int | None, total: int, ranks: int,
-) -> int | None:
-    """Resolve explicit percentage receive limits into exact row ceilings."""
-    if receive_capacity_percent in ("auto", None):
-        return limit
-    # pylint: disable-next=unidiomatic-typecheck
-    if type(receive_capacity_percent) is not int or receive_capacity_percent < 100:
-        raise ValueError('receive_capacity_percent must be an integer at least 100 or "auto"')
-    return receive_limit(receive_capacity_percent, total, ranks)
-
-
 def _normalize_counts(matrix: Any) -> tuple[tuple[int, ...], ...]:
     """Convert dense or nested count rows to immutable integer tuples."""
     if isinstance(matrix, tuple) and isinstance(matrix[0], tuple):
@@ -446,14 +446,13 @@ def _search_levels(loads, mean, mandatory_limit, soft_target, prices, nodes, mul
 
 
 def select_replica_plan(
-    matrix: Any, config: ExpertReplicaConfig, *, receive_capacity_percent: int | str | None = "auto",
+    matrix: Any, config: ExpertReplicaConfig, *,
     limit: int | None = None, nodes: tuple[int, ...] = (), cross_node_cost: float | None = None,
     prices: ReplicaCost = ReplicaCost(), totals: Any = None, soft_target: int | None = None,
 ) -> ExpertExecutionPlan | None:
     """Minimize exposed rank work subject to physical slots, legal cuts and the receive limit.
 
-    The optional absolute limit is for callers that already own a row budget. All built-in
-    planners use the percentage of this invocation's actual rows. An empty result is B0.
+    The optional limit is an absolute row budget for this invocation. An empty result is B0.
     """
     ranks, home = config.ep_size, config.home_experts
     nodes = _validate_rank_nodes(nodes, ranks)
@@ -463,7 +462,6 @@ def select_replica_plan(
     loads = [sum(totals[r * home:(r + 1) * home]) for r in range(ranks)]
     total, peak = sum(loads), max(loads)
     mean = (total + ranks - 1) // ranks
-    limit = _resolve_plan_limit(receive_capacity_percent, limit, total, ranks)
     mandatory = limit is not None and peak > limit
     multiplier = 1. if cross_node_cost is None else cross_node_cost
     if not mandatory and (not config.replica_slots_per_rank or prices.keep_home(peak, total, ranks)):

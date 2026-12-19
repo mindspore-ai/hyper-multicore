@@ -110,6 +110,31 @@ class MxQuantDescriptor:
                             self.probability_position | (self.origin_position << 32), self.probability_stride)
 
 
+@dataclass(frozen=True)
+class MxReplicaQuantDescriptor(MxQuantDescriptor):
+    """Replica versions store a single port, stride and row wave in the final 20 bytes."""
+    row_wave: int = 0
+
+    def _validate_probability_operands(self) -> None:
+        for value in (self.row_wave, self.probability_stride):
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError("MX replica wave and stride must be uint32 integers")
+        if self.row_wave > 2:
+            raise ValueError("MX row wave requires a valid range")
+        if (self.dense_swiglu_grad or self.origin_position or self.probability_position >= 63
+                or self.probability_stride and not self.probability_position
+                or self.probability_position and self.task_type == MX_QUANT_TASK):
+            raise ValueError("MX replica probability operands require a SwiGLU task and implicit origin")
+
+    def serialize(self) -> bytes:
+        """Use the paired-wave versions only when a row wave is selected."""
+        version = (3 if self.probability_position else 2) + (2 if self.row_wave else 0)
+        return _RECORD.pack(MX_QUANT_MAGIC, version, 2, self.columns, self.expert_index,
+                            self.worker_index, self.worker_count, self.block_rows, self.block_columns,
+                            self.task_type, _RECORD.size, self.clamp_limit_bits,
+                            self.probability_position, self.probability_stride, self.row_wave)
+
+
 def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor]) -> bytes:
     """Concatenate records for a contiguous uint8 side-table buffer."""
     return b''.join(record.serialize() for record in records)
@@ -130,6 +155,7 @@ class Mxfp8QuantFillConfig:
     origin_position: int = 0
     probability_stride: int = 0
     axes: MxQuantAxes = MxQuantAxes.DUAL
+    descriptor: type[MxQuantDescriptor] = MxQuantDescriptor
 
     def fill(self, cfg: Any, op: OperatorNode, tsv: TaskSplitValue) -> None:
         """Populate the runtime task table and MX quantization records."""
@@ -137,7 +163,7 @@ class Mxfp8QuantFillConfig:
         for expert in range(tsv.single_rank_expert_num):
             for worker in range(self.workers):
                 indices.append(len(self.records))
-                self.records.append(MxQuantDescriptor(
+                self.records.append(self.descriptor(
                     columns=self.columns, expert_index=expert, worker_index=worker,
                     worker_count=self.workers, task_type=self.kind, clamp_limit_bits=self.clamp_limit_bits,
                     dense_swiglu_grad=self.dense_swiglu_grad,

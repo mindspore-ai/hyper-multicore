@@ -22,6 +22,7 @@ from types import MappingProxyType
 import torch
 
 from hyper_multicore.modules.mega_moe.spec import (
+    MegaMoeSpec,
     SharedBackwardStage as Backward,
     SharedForwardStage as Forward,
     expert_event_layout,
@@ -45,6 +46,22 @@ class SharedMatmulTilings:
     backward: Mapping[str, MxBmmTiling] | None
     forward_tiles: Mapping[int, Mapping[Forward, MxBmmTiling]] | None = None
     backward_tiles: Mapping[int, Mapping[Backward, MxBmmTiling]] | None = None
+
+    def matmuls_for(self, spec: MegaMoeSpec, forward: bool) -> Mapping[str, MxBmmTiling]:
+        """Bind shared FC1 to backward only when the indexed replay graph owns its inputs."""
+        if forward:
+            return self.forward
+        if self.backward is None:
+            raise ValueError("Shared backward requires training tilings")
+        # MX replay already needs X rows before task queues start. Split stages
+        # and Stream-K retain their own joins and scratch lifetime.
+        if (spec.dispatch_mode == 'push' and spec.forward_dispatch_dtype == 'mxfp8'
+                and spec.input_replay_dtype == 'bf16' and spec.recompute.shared == 'full'
+                and spec.shared_stage_endpoints[1] == Backward.DX and spec.compute_split is None
+                and not self.backward_tiles and not self.forward[Forward.UP].native_cubes
+                and not any(tiling.native_cubes for tiling in self.backward.values())):
+            return {**self.backward, Forward.UP: self.forward[Forward.UP]}
+        return self.backward
 
     def plan_key(self) -> tuple:
         """Identify the exact immutable descriptors bound into a shared plan."""
@@ -210,7 +227,7 @@ def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, tile
               axes=MxQuantAxes.COLUMN, suffix='_col', tail=not prioritize_x_col)
 
 
-def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles):
+def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles, *, replay_up):
     """Add shared expert backward dependencies to the graph."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
@@ -226,20 +243,38 @@ def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tile
     dx = buffer('dx', (rows, h))
     dw1 = buffer('dw1', (2 * width, h), grad_bytes)
     dw2 = buffer('dw2', (h, width), grad_bytes)
+    up = None
+    if replay_up:
+        # Rebuild the shared FC1 while routed inputs are arriving. The input
+        # column for dW1 and the row for FC1 are produced by the same task.
+        x = _quantized(buffer, 'x', rows, h)
+        restore_weight = _weight(buffer, 'w1_restore', 2 * width, h, forward=True)
+        quant_x = quant(Forward.QUANT_X, MX_QUANT_TASK, h, (buffer('x', (rows, h)),), x)
+        up = matmul(Forward.UP, x[:2], restore_weight, gate_up, quant_x)
     quant_dy = quant(Backward.QUANT_DY, MX_QUANT_TASK, h, (source,), dy)
     if spec.recompute.shared != "none":
         axes = MxQuantAxes.COLUMN if spec.shared_single_axis else MxQuantAxes.DUAL
-        quant_dy = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col, quant_dy, axes=axes)
+        ready = quant(Backward.RESTORE_ACTIVATION, MX_SWIGLU_TASK, width, (gate_up,), a_col,
+                      up if replay_up else quant_dy, axes=axes)
+    else:
+        ready = quant_dy
     if not tiles:
-        da_done = gradients((Backward.DW2, dy[2:], a_col, dw2), (Backward.DA, dy[:2], w2, da), quant_dy)
+        if replay_up:
+            # dA is independent of the activation. Only dW2 needs both
+            # quantized dY and the restored column, and dU needs dA and FC1.
+            da_done = matmul(Backward.DA, dy[:2], w2, da, quant_dy)
+            matmul(Backward.DW2, dy[2:], a_col, dw2, (ready, quant_dy))
+            da_done = (da_done, up)
+        else:
+            da_done = gradients((Backward.DW2, dy[2:], a_col, dw2), (Backward.DA, dy[:2], w2, da), ready)
         swiglu = quant(Backward.SWIGLU_GRAD_QUANT, MX_SWIGLU_GRAD_TASK, 2 * width, (gate_up, da), du, da_done)
         gradients((Backward.DW1, du[2:], x_col, dw1), (Backward.DX, du[:2], w1, dx), swiglu)
         return
 
-    matmul(Backward.DW2, dy[2:], a_col, dw2, quant_dy)
+    matmul(Backward.DW2, dy[2:], a_col, dw2, ready)
     grad_tiles, dx_tiles = [], []
     for tile in tiles:
-        da_done = matmul(Backward.DA, dy[:2], w2, da, quant_dy, tile=tile)
+        da_done = matmul(Backward.DA, dy[:2], w2, da, ready, tile=tile)
         grad = quant(Backward.SWIGLU_GRAD_QUANT, MX_SWIGLU_GRAD_TASK, 2 * width, (gate_up, da), du, da_done, tile=tile)
         grad_tiles.append(grad)
         dx_tiles.append(matmul(Backward.DX, du[:2], w1, dx, grad, tile=tile))
@@ -343,13 +378,30 @@ def _join_shared_tiles(graph, ops, candidate_ops, name, stages):
     return op
 
 
+def _shared_rows(rows, split):
+    """Give the last tile its actual length when the split does not divide the input."""
+    return tuple(SharedRows(index, start, min(split, rows - start))
+                 for index, start in enumerate(range(0, rows, split)))
+
+
+def _link_stage(graph, op, after):
+    """FC1 replay and the shared gradient may independently feed a stage."""
+    if after is None:
+        return
+    for source in after if isinstance(after, tuple) else (after,):
+        graph.add_edge(source, op)
+
+
 def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, clamp_bits, tilings, *, head_only):
     """Build local Dense BMM and quantization stages with the selected tail dependency."""
     cubes = spec.num_cube_cores
-    matmuls = tilings.forward if forward else tilings.backward
+    matmuls = tilings.matmuls_for(spec, forward)
     endpoint = spec.shared_stage_endpoints[0 if forward else 1]
     stages = tuple(Forward if forward else Backward)
     candidates = set(stages[:stages.index(endpoint) + 1]) if endpoint is not None else set()
+    replay_up = not forward and Forward.UP in matmuls
+    if replay_up:
+        candidates.update((Forward.QUANT_X, Forward.UP))
     protect_routed_weights = (not forward and spec.compute_split is not None and endpoint == Backward.DX
                               and not any(tiling.native_cubes for tiling in matmuls.values()))
     buffers = {}
@@ -365,11 +417,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
     cube_ops = []
     candidate_ops = set()
     row_tilings = tilings.forward_tiles if forward else tilings.backward_tiles
-    tiles = ()
-    if row_tilings:
-        split = spec.shared_compute_split
-        tiles = tuple(SharedRows(index, start, min(split, tilings.rows - start))
-                      for index, start in enumerate(range(0, tilings.rows, split)))
+    tiles = _shared_rows(tilings.rows, spec.shared_compute_split) if row_tilings else ()
     group = buffer('group', (1,), 8)
     bmm = buffer('bmm', (1,), 1)
     scratch_bytes = max(tiling.scratch_bytes for tiling in matmuls.values())
@@ -390,8 +438,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         if name in candidates and not tail and (
                 not protect_routed_weights or kind != OpType.BMM or name in {Backward.DA, Backward.DX}):
             candidate_ops.add(op.name)
-        if after is not None:
-            graph.add_edge(after, op)
+        _link_stage(graph, op, after)
         return op
 
     def quant(name, kind, columns, inputs, outputs, after=None, *, axes=MxQuantAxes.DUAL, suffix='', tail=False,
@@ -435,7 +482,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         gradients = functools.partial(_shared_gradient_stages, matmuls, candidates, spec.compute_split,
                             cube_matmul, reduce_matmul, matmul)
         join_tiles = functools.partial(_join_shared_tiles, graph, ops, candidate_ops)
-        _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles)
+        _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles, replay_up=replay_up)
     _add_shared_ready_gate(graph, spec, forward, head_only, cubes, ops, cube_ops, candidate_ops)
     for op in ops:
         graph.add_op(op)
@@ -476,6 +523,18 @@ def _shared_task_cursor(values, ready_count, head_only, event_start):
     )
 
 
+def _stage_dependency(cfg, op, ready, stage_events):
+    """Tile joins encode each producer separately. Other stages accept at most two."""
+    events = [stage_events[node.name] for node in op.predecessors if node is not ready]
+    if not events:
+        return EVENT_INVALID_ID
+    if isinstance(op.fill_config, _SharedTileJoin) or len(events) == 1:
+        return events[0]
+    if len(events) != 2:
+        raise ValueError(f"Unsupported shared dependency count for {op.name}")
+    return event_pair(cfg, events[0], *events)
+
+
 def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_only, candidate_ops, shared_x_event=0):
     """Lower shared compute dependencies and the routed completion join."""
     start = values.pre_task_num
@@ -490,8 +549,7 @@ def fill_shared_expert(cfg, values, ops, routed_events, event_start, *, head_onl
     stage_events = {}
     candidates: set[int] = set()
     for op in stages:
-        predecessor = next((node for node in op.predecessors if node is not ready), None)
-        dependency = stage_events[predecessor.name] if predecessor is not None else EVENT_INVALID_ID
+        dependency = _stage_dependency(cfg, op, ready, stage_events)
         if op is join:
             # Share the dependency counter between the local producer and the route join.
             join_event = event_start if dependency == EVENT_INVALID_ID else dependency

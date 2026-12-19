@@ -20,8 +20,11 @@ import weakref
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd
-from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd, replica_backend
+from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
+from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import (
+    MXFP8ForwardState, _offload_activations, _restore_up, execute_mxfp8_experts,
+)
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
@@ -241,3 +244,160 @@ def test_framework_preparation_releases_graph_on_shared_replay_or_saved_tensor_e
     context.weight_grad_buffers.assert_not_called()
     context.execution.backward.assert_not_called()
     context.workspace.release_graph.assert_called_once_with(context)
+
+
+@pytest.fixture(name="replica_call")
+def _replica_call():
+    """Execute with fresh physical weights on every call, retaining the same logical roots."""
+    shapes = ((2, 64, 128), (2, 64, 64))
+    roots = [torch.nn.Parameter(torch.empty(e * m, n)) for e, m, n in shapes]
+    x = torch.ones(3, 64, dtype=torch.bfloat16, requires_grad=True)
+    p = torch.ones(3, 1, requires_grad=True)
+    workspace = MegaMoeWorkspace(shared=True)
+
+    def _invoke(index, **callbacks):
+        for root, shape in zip(roots, shapes):
+            physical(root, shape)
+        binding = SimpleNamespace(placement=index, prefetch=None, gradients=None)
+        module = SimpleNamespace(local_experts=2, hidden_size=64, intermediate_size=64, nograd_no_clone=True)
+        return replica_backend.forward(module, x, x, None, p, prepare_weights(module, roots, x), None,
+                                       SimpleNamespace(weight_binding=binding), **callbacks)
+
+    return shapes, roots, x, p, workspace, _invoke
+
+
+@pytest.mark.parametrize("failure", [None, "row_axis", "launch"])
+def test_replica_graph_lease_and_backward_retry(monkeypatch, replica_call, failure):
+    """Retain only live calls, including when backward fails before launching."""
+    shapes, roots, x, p, workspace, invoke = replica_call
+    track, release = Mock(wraps=workspace.track_graph), Mock(wraps=workspace.release_graph)
+    monkeypatch.setattr(workspace, "track_graph", track)
+    monkeypatch.setattr(workspace, "release_graph", release)
+    seen = []
+
+    def _forward(self, hidden, route, probs, w1, w2, retain, shared):
+        assert shared is None and self.placement == route.weight_binding.placement
+        for w, root in zip((w1, w2), roots):
+            assert w.col_data.data_ptr() == root.col_data.data_ptr()
+        saved = tuple(probs.new_tensor(i) for i in range(15)) if retain else ()
+        return MXFP8ForwardState(hidden.clone(), saved, self.placement, workspace)
+
+    def _backward(self, grad, saved, metadata, w1, w2, shared):
+        assert shared is None and self.placement == metadata
+        assert [t.item() for t in saved] == list(range(15))
+        for w, root in zip((w1, w2), roots):
+            assert w.row_data.data_ptr() == root.row_data.data_ptr()
+        seen.append(metadata)
+        if failure == "launch" and metadata == 2:
+            raise RuntimeError("injected launch failure")
+        return grad, torch.full_like(p, 2), torch.full(shapes[0], 3.), torch.full(shapes[1], 4.), None
+
+    monkeypatch.setattr(replica_backend.MXFP8Execution, "forward", _forward)
+    monkeypatch.setattr(replica_backend.MXFP8Execution, "backward", _backward)
+    with torch.no_grad():
+        assert not invoke(0).requires_grad and workspace.can_close()
+    first, second = invoke(1), invoke(2)
+    assert track.call_count == 2 and not workspace.can_close()
+    for root, shape in zip(roots, shapes):
+        physical(root, shape)
+        root.col_data = root.col_scale = None
+    if failure:
+        if failure == "row_axis":
+            del roots[0].row_data
+        with pytest.raises((ValueError, RuntimeError), match="row data|injected launch"):
+            second.sum().backward(retain_graph=True)
+        with pytest.raises(RuntimeError, match="already failed"):
+            second.sum().backward()
+        physical(roots[0], shapes[0])
+    else:
+        second.sum().backward(retain_graph=True)
+        assert release.call_count == 0
+        second.sum().backward()
+        assert seen == [2, 2]
+    assert release.call_count == 1 and not workspace.can_close()
+    grads = torch.autograd.grad(first.sum(), (x, p, *roots))
+    for value, actual, original in zip((1, 2, 3, 4), grads, (x, p, *roots)):
+        assert actual.dtype == original.dtype and actual.shape == original.shape
+        assert torch.equal(actual, torch.full_like(original, value))
+    assert seen[-1] == 1 and release.call_count == 2 and workspace.can_close()
+
+
+@pytest.mark.parametrize("failure", [None, "accumulate", "return"])
+def test_replica_framework_callbacks_follow_return(monkeypatch, replica_call, failure):
+    """Only publish FP32 outputs after the replica backward, never on a failed return."""
+    _, roots, x, p, workspace, invoke = replica_call
+    targets = tuple(torch.empty_like(root) for root in roots)
+    commit, restore = Mock(), Mock(return_value=x.detach().clone())
+
+    def provide(current):
+        assert all(a is b for a, b in zip(current, roots))
+        return targets, int(failure == "accumulate"), commit
+
+    def forward(unused_execution, hidden, *_args):
+        del unused_execution
+        up = hidden.clone()
+        return MXFP8ForwardState(hidden.clone(), (up,), None, workspace, routed_up=up)
+
+    def backward(unused_execution, grad, saved, *_args, weight_grad_destinations, accumulate_mask):
+        del unused_execution
+        assert saved[0] is restore.return_value
+        assert not accumulate_mask and weight_grad_destinations is targets
+        commit.assert_not_called()
+        if failure:
+            raise RuntimeError("injected replica return failure")
+        for i, tensor in enumerate(targets):
+            tensor.fill_(i + 1)
+        return grad, torch.ones_like(p), *targets, None
+
+    monkeypatch.setattr(replica_backend.MXFP8Execution, 'forward', forward)
+    monkeypatch.setattr(replica_backend.MXFP8Execution, 'backward', backward)
+    y = invoke(0, weight_grad_buffers=provide, routed_up_offload=lambda _: restore)
+    if failure:
+        with pytest.raises((ValueError, RuntimeError), match="zero accumulation|injected replica"):
+            y.sum().backward()
+        commit.assert_not_called()
+    else:
+        y.sum().backward()
+        restore.assert_called_once_with()
+        commit.assert_called_once_with()
+        assert x.grad is not None and p.grad is not None
+        assert all(torch.all(t == i + 1) for i, t in enumerate(targets))
+    assert all(root.grad is None for root in roots)
+    assert workspace.can_close()
+
+
+@pytest.mark.parametrize("rows", [None, 1, 3, 7])
+def test_exact_routed_up_preserves_local_rows_and_physical_stride(rows):
+    """Keep a standalone live prefix and restore a plan-sized activation."""
+    up = torch.arange(7 * 8, dtype=torch.bfloat16).reshape(7, 8).clone()
+    ctx = SimpleNamespace(routed_up_restore=None)
+    state = MXFP8ForwardState(up, (up,), None, routed_up=up, routed_up_rows=rows)
+    stored = []
+
+    def _offer(value):
+        stored.append(value)
+        return lambda: value
+
+    assert _offload_activations(ctx, state, _offer) == (None,)
+    value, = stored
+    assert (value is up) == (rows is None or rows == 7)
+    assert value.is_contiguous() and value.nbytes == value.untyped_storage().nbytes()
+    if value is not up:
+        assert value.data_ptr() != up.data_ptr()
+    _, restore, *layout = ctx.routed_up_restore
+    out = _restore_up(restore(), *layout)
+    assert out.shape == up.shape and torch.equal(out[:rows], up[:rows])
+    if rows is not None:
+        assert not torch.count_nonzero(out[rows:])
+    with pytest.raises(ValueError, match="contiguous"):
+        _restore_up(value[:-1], *layout)
+    assert _offload_activations(ctx, state, lambda _: None)[0] is up
+
+
+@pytest.mark.parametrize("rows", [0, 8])
+def test_reject_invalid_routed_up_rows(rows):
+    """Reject invalid local capacity before submitting any transfer."""
+    up = torch.empty((7, 8), dtype=torch.bfloat16)
+    state = MXFP8ForwardState(up, (up,), None, routed_up=up, routed_up_rows=rows)
+    with pytest.raises(ValueError, match="local rows"):
+        _offload_activations(None, state, None)

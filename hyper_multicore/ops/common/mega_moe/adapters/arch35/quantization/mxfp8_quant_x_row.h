@@ -96,7 +96,7 @@ __aicore__ inline void PackSourceScales(GM_ADDR *inputs, const __gm__ MxLaunchDe
 }
 
 #ifdef HMC_MX_INDEXED_BACKWARD
-__aicore__ __attribute__((noinline)) void PrepareReplayRows(
+__aicore__ static __attribute__((noinline)) void PrepareReplayRows(
     GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch, uint32_t lane, uint32_t workers) {
   const uint32_t base = launch->replay_slot;
   const uint64_t width = launch->hidden;

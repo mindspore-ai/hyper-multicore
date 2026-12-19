@@ -25,6 +25,7 @@ class MegaMoeMxfp8Schema : public OpDef {
     }
     Output("buffers_ref").ParamType(DYNAMIC).DataType({ge::DT_UINT8}).Format({ge::FORMAT_ND});
     Attr("buffer_count").AttrType(REQUIRED).Int();
+    Attr("launch_bytes").AttrType(REQUIRED).Int();
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true).DynamicRankSupportFlag(true)
       .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false).PrecisionReduceFlag(false)

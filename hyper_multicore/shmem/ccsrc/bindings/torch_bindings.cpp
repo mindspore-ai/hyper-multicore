@@ -733,6 +733,7 @@ py::object ConfigObject(const std::optional<Config> &config) {
   result["timeout_seconds"] = config->timeout_seconds;
   result["data_engine"] = ToString(config->data_engine);
   result["udma_qp_count"] = config->udma_qp_count;
+  result["udma_local_route"] = config->udma_local_mesh ? "mesh" : "auto";
   result["bootstrap_endpoint_base"] = config->bootstrap_endpoint_base;
   return std::move(result);
 }

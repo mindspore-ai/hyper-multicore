@@ -35,6 +35,8 @@ from .preset import BASE_PRESET
 from .spec import SharedBackwardStage, SharedForwardStage
 from .transport import TRANSPORT_TASKS, transport_queues
 
+REPLICA_HELPERS = 4
+MX_GRADIENT_CUBE_CORES = 32
 TWO_EXPERT_PIPELINE = 'two_expert_pipeline'
 BUILDER_ORDER = 'builder_order'
 TOKEN_WAVE = 'token_wave'
@@ -229,10 +231,11 @@ def _expert_stage_aliases(graph, spec, forward):
     return aliases
 
 
-def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
+def _expert_stages(graph, spec, forward, cfg, cube_path=(), deferred_cubes=(), *,
+                   backward_cubes=('dw_down', 'da', 'dx', 'dw_up')):
     """Identify which expert and math stage own each scheduled task."""
     aliases = _expert_stage_aliases(graph, spec, forward)
-    cubes = ('up', 'down') if forward else ('dw_down', 'da', 'dx', 'dw_up')
+    cubes = ('up', 'down') if forward else backward_cubes
     front = 1 if forward else 2
     tail = len(cubes)
     if cube_path:
@@ -267,6 +270,11 @@ def _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes):
 def _two_expert_cube_queues(stages, precision, forward):
     """Order routed Cube work and release the penultimate Combine early when applicable."""
     advance_tail = forward and precision == 'mxfp8' and stages.experts > 2
+    return _interleave_cube_queues(stages, advance_tail=advance_tail)
+
+
+def _interleave_cube_queues(stages, *, advance_tail):
+    """Alternate the current expert's front with its predecessor's tail."""
     cubes = [[] for _ in range(stages.cores)]
     cube_order = []
     for expert in range(stages.experts + 1):
@@ -377,7 +385,7 @@ def _defer_input_columns(stages, vectors, fifo):
 
 def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
                           shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
-                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1):
+                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1, bf16_replica_helpers=False):
     """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
     if spec.schedule_policy == 'auto':
         spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
@@ -411,6 +419,8 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if tid not in wave_transfers
                      and cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+    if bf16_replica_helpers:
+        _reserve_replica_workers(math, mx=False)
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
@@ -451,6 +461,126 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
             cube_order=cube_order, vector_order=vector_order,
             comm_aiv_work_sharing=phase.vector.comm_aiv_work_sharing, vector_tasks_moved=0,
         )
+    return result
+
+
+def _paired_waves(stages, roles, lane):
+    """Issue the next producer before consuming the preceding half-expert."""
+    producers, consumers = [], []
+    for expert in range(stages.experts):
+        starts, ends = (stages.tasks(role, expert, lane) for role in roles)
+        if len(starts) != 2 or len(ends) != 2:
+            raise ValueError("Each MX row wave requires a complete producer and consumer pair")
+        producers.extend(starts)
+        consumers.extend(ends)
+    middle = [task for pair in zip(producers[1:], consumers[:-1]) for task in pair]
+    return [producers[0], *middle, consumers[-1]]
+
+
+def _reserve_replica_workers(vectors, *, mx):
+    """Redistribute work after freeing even AIVs, keeping the MX producer windows in order."""
+    lanes = vectors[::2]
+    active = len(lanes) - REPLICA_HELPERS
+    if active <= 0:
+        raise ValueError("Replica helpers require additional math workers")
+    if mx:
+        if len(lanes) != MX_GRADIENT_CUBE_CORES or len({len(queue) for queue in lanes}) != 1:
+            raise ValueError(f"MX gradient helpers require {MX_GRADIENT_CUBE_CORES} equal logical math queues")
+        work = list(chain.from_iterable(zip(*lanes)))
+    else:
+        work = sorted(chain.from_iterable(lanes))
+    for lane in range(len(lanes)):
+        vectors[2 * lane] = [] if lane < REPLICA_HELPERS else work[lane - REPLICA_HELPERS::active]
+
+
+def _replica_math_queues(stages, policy, forward, guest_bands):
+    """Keep the replica's front-first order and reserve its vector helpers."""
+    if guest_bands:
+        roles = stages.front_cubes + stages.tail_cubes
+        cubes = ([_paired_waves(stages, roles, lane) for lane in range(stages.cores)]
+                 if forward else _interleave_cube_queues(stages, advance_tail=False))
+        # Only the even AIVs after the weight helpers execute paired waves.
+        math = replace(stages, cores=stages.cores - REPLICA_HELPERS)
+        vectors = [[] for _ in range(2 * stages.cores)]
+        if 'restore_activation' in math.vectors:
+            # Both dY waves publish their probabilities before whole-expert replay.
+            # Replay also writes the unweighted activation consumed by both grad waves.
+            vectors[2 * REPLICA_HELPERS::2] = _two_expert_vector_queues(math)[::2]
+        else:
+            vectors[2 * REPLICA_HELPERS::2] = [_paired_waves(math, math.vectors, i) for i in range(math.cores)]
+        return cubes, vectors
+    if policy == BUILDER_ORDER:
+        cubes = [list(queue) for queue in stages.builder_cubes]
+        math = _builder_vector_queues(stages)
+    else:
+        cubes = _interleave_cube_queues(stages, advance_tail=False)
+        math = _two_expert_vector_queues(stages)
+    _reserve_replica_workers(math, mx=True)
+    return cubes, math
+
+
+def _replica_transport_tasks(cfg, local_stripes):
+    """Keep extra local stripes adjacent to the first piece on each peer FIFO."""
+    communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
+                     if cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
+    if local_stripes:
+        pieces = {}
+        for tid in communication:
+            task = cfg.all_tasks[tid]
+            sizes = task.inputs[3]
+            pieces.setdefault((task.task_type, sizes.input_position, sizes.base_ptr_offset), []).append(tid)
+        communication = [tid for parts in pieces.values() for tid in parts]
+    return communication
+
+
+def _place_replica_shared_tasks(cfg, shared_tasks, cubes, math):
+    """Place each logical Dense task on a math queue of the same core type."""
+    for tid in shared_tasks:
+        task = cfg.all_tasks[tid]
+        if task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE:
+            cubes[task.task_index % len(cubes)].append(tid)
+        else:
+            lane = REPLICA_HELPERS + task.task_index % (len(cubes) - REPLICA_HELPERS)
+            math[2 * lane].append(tid)
+
+
+def _configure_mx_replica_queues(cfg, graph, spec, *, forward, activation_first, guest_bands, local_stripes,
+                                 shared_tasks=(), shared_candidates=()):
+    """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
+    # Bits 5..7 carry packed offsets, empty credits and stripes on this wire.
+    if spec.udma_dual_qp or spec.pair_peer_puts:
+        raise ValueError("Replica transport cannot use ordinary dual or paired puts")
+    if spec.schedule_policy == 'auto':
+        spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
+    # Keep both weight gradients ahead of dX, regardless of which producer starts first.
+    order = ('da', 'dw_down', 'dw_up', 'dx') if activation_first else ('dw_down', 'da', 'dw_up', 'dx')
+    stages = _expert_stages(graph, spec, forward, cfg, backward_cubes=order)
+    if stages.cores != MX_GRADIENT_CUBE_CORES or spec.schedule_policy not in (TWO_EXPERT_PIPELINE, BUILDER_ORDER):
+        raise ValueError("Unsupported MX replica scheduler geometry")
+    cubes, math = _replica_math_queues(stages, spec.schedule_policy, forward, guest_bands)
+    communication = _replica_transport_tasks(cfg, local_stripes)
+    # MxGradientWorker assigns team 1 to odd workers 3,5,7,9. Leaving
+    # those queues empty lets them enter the return protocol immediately.
+    # Worker 1 must remain eligible for the terminate task.
+    reserved = tuple(range(3, 3 + 2 * REPLICA_HELPERS, 2)) if guest_bands and not forward else ()
+    vectors = transport_queues(cfg, spec, communication, local_stripes=local_stripes, reserved=reserved)
+    _place_replica_shared_tasks(cfg, shared_tasks, cubes, math)
+    # The A5 MX replica graph uses UDMA. Transport keeps its QP0 polling interval.
+    for tid in chain.from_iterable((*cubes, *math)):
+        cfg.all_tasks[tid].dependency_poll_interval_us = 5
+    for queue, compute in zip(vectors, math):
+        queue.extend(compute)
+    depth = spec.ready_depth or 0
+    result = install_worker_queues(cfg, cubes, vectors, cube_ready_depth=depth,
+                                   vector_ready_depths=[depth, 0] * stages.cores, fifo_candidates=shared_candidates)
+    result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
+                            'phase': 'forward' if forward else 'backward',
+                            'ep_size': spec.ep_size, 'ep_rank': spec.rank_id,
+                            'stages': dict(stages.ranges)}
+    if guest_bands:
+        result.schedule_info.update(mx_direct_workers=stages.cores - REPLICA_HELPERS, mx_vector_waves=True)
+    if reserved:
+        result.schedule_info['mx_return_workers'] = reserved
     return result
 
 

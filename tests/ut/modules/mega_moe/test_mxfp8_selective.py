@@ -373,10 +373,11 @@ def test_replay_retires_before_backward_gradient_allocations(shared, monkeypatch
         seen.append('_allocate_gradients')
         raise StopAfterReplay
     monkeypatch.setattr(execution, '_prepare_backward_buffers', _allocate_gradients)
+    # This plan replays FC1 before launch. The fused variant binds w1_restore in the backward graph.
+    backward = SimpleNamespace(host=SimpleNamespace(shared_buffer_names=()))
+    plan = SimpleNamespace(spec=spec, input_recompute=object(), backward=backward)
     # pylint: disable-next=protected-access
-    meta = execution._ExecutionMetadata(
-        SimpleNamespace(spec=spec, input_recompute=object()), tuple(hidden.shape), 4, torch.float32,
-    )
+    meta = execution._ExecutionMetadata(plan, tuple(hidden.shape), 4, torch.float32)
     with pytest.raises(StopAfterReplay):
         adapter.backward(hidden, saved, meta, None, None, (None, None) if shared else None)
     assert seen == ['input_replay'] + (['shared_fc1_replay'] if shared else []) + ['_allocate_gradients']

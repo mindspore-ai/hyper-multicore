@@ -39,10 +39,15 @@ static_assert(offsetof(MxQuantDescriptor, columns) == 8, "MX quant column offset
 static_assert(offsetof(MxQuantDescriptor, clamp_limit) == 40, "MX quant clamp offset mismatch");
 static_assert(offsetof(MxQuantDescriptor, dense_swiglu_grad) == 44, "MX SwiGLU variant offset mismatch");
 
+static_assert(offsetof(MxQuantDescriptor, probability_position) == 48);
+static_assert(offsetof(MxQuantDescriptor, origin_position) == 52);
+static_assert(offsetof(MxQuantDescriptor, probability_stride) == 56);
+
+template <typename Record>
 #ifdef __NPU_ARCH__
 __aicore__
 #endif
-inline bool IsMxQuantTaskShapeValid(const MxQuantDescriptor& r) {
+inline bool IsMxQuantTaskShapeValid(const Record& r) {
   switch (r.task_type) {
     case MX_QUANT_TASK:
       return r.columns % 64 == 0 && r.block_columns == 256 && r.clamp_limit == 0.0f;

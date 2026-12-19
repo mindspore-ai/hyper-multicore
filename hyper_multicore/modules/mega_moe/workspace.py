@@ -35,7 +35,7 @@ from hyper_multicore.shmem import _lifecycle
 from hyper_multicore.shmem._lifecycle import _AllocationSpec
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _resolve_receive_capacity, expert_event_layout, token_wave_tile_capacity
+from .spec import MegaMoeSpec, _initial_receive_capacity, expert_event_layout, token_wave_tile_capacity
 
 
 def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
@@ -54,7 +54,13 @@ _WORKSPACE_ALIGNMENT = 512
 
 def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     """Reserve counter space for the widest route that can use this workspace."""
-    return specification["num_experts"] * (2 if specification.get("hot_replica") else 1)
+    experts = specification["num_experts"]
+    if not specification.get("hot_replica"):
+        return experts
+    slots = specification.get("replica_slots_per_rank")
+    if specification.get("precision") == "mxfp8" and slots is not None:
+        return experts + specification["ep_size"] * slots
+    return 2 * experts
 
 
 def indexed_route_words(routes: int, ep_size: int, *, wave_experts: int = 0) -> tuple[int, int]:
@@ -101,6 +107,7 @@ def _workspace_allocation_specs(
     precision: str = 'bf16',
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
+    replica_replay: bool = False,
     fuse_route_metadata: bool = False,
     top_k: int = 1,
     dispatch_dtypes: tuple[str, str] = ("bf16", "bf16"),
@@ -132,7 +139,7 @@ def _workspace_allocation_specs(
         ("forward_event_counters", _AllocationSpec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", _AllocationSpec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
-    if fuse_token_permute:
+    if fuse_token_permute or (replica_replay and dispatch_mode == "push"):
         if dispatch_mode == "pull":
             _, index_words = indexed_route_words(routed_slots, ep_size)
             allocations += (("dispatch_indices", _AllocationSpec((index_words,), torch.int32, _WORKSPACE_ALIGNMENT)),)
@@ -143,6 +150,9 @@ def _workspace_allocation_specs(
         # Cover every lossless destination before expert placement changes rows.
         allocations += (("probability_workspace", _AllocationSpec(
             (PROBABILITY_PLANES, ep_size * routed_slots), torch.float32, _WORKSPACE_ALIGNMENT)),)
+    if precision == "mxfp8" and dispatch_mode == "push" and not apply_probs_before_fc2:
+        # Initial allocation and heap restart must bind the growing receive area last.
+        return (*allocations[1:], allocations[0])
     return allocations
 
 
@@ -152,13 +162,7 @@ def _spec_workspace_bytes(
     """Return planned symmetric bytes for one execution-resource group."""
     local_tokens = specification["local_num_tokens"]
     routed_slots = local_tokens * specification["top_k"]
-    capacity = _resolve_receive_capacity(
-        specification["initial_capacity_factor"],
-        routed_slots,
-        specification["ep_size"],
-    )
-    if receive_capacity is not None:
-        capacity = receive_capacity
+    capacity = _initial_receive_capacity(specification) if receive_capacity is None else receive_capacity
     if specification.get("dispatch_mode", "push") == "pull":
         capacity = routed_slots
     recompute = specification.get("recompute")
@@ -174,6 +178,7 @@ def _spec_workspace_bytes(
         precision=specification.get("precision", "bf16"),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
+        replica_replay=specification.get("device_replica_planner", False) and specification["recompute"].permute,
         fuse_route_metadata=specification.get("fuse_route_metadata", False),
         top_k=specification["top_k"],
         dispatch_dtypes=(specification.get("forward_dispatch_dtype", "bf16"),
@@ -203,6 +208,7 @@ def _bound_workspace_allocations(
         precision=spec.precision,
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
+        replica_replay=spec.device_replica_planner and spec.recompute.permute,
         fuse_route_metadata=spec.fuse_route_metadata,
         top_k=spec.top_k,
         dispatch_dtypes=(spec.forward_dispatch_dtype, spec.backward_dispatch_dtype),
@@ -503,9 +509,11 @@ class MegaMoeWorkspace:
                 dtype=torch.uint8,
                 device=device,
             )
+            # Only BF16 consumes global scratch for the pre-FC2 probability gradient.
+            needs_scratch = spec.apply_probs_before_fc2 and spec.precision == "bf16"
             self.swiglu_grad_workspace = torch.empty(
                 ((2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * dtype.itemsize)
-                 if spec.apply_probs_before_fc2 else _SWIGLU_GRAD_WORKSPACE_BYTES,),
+                 if needs_scratch else _SWIGLU_GRAD_WORKSPACE_BYTES,),
                 dtype=torch.uint8,
                 device=device,
             )

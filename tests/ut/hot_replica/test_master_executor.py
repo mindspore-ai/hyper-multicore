@@ -202,7 +202,7 @@ def test_first_shared_push_bank_respects_the_preferred_receive_limit(
     planner = mega_moe_adapter.HotReplicaPlanner
     options = {
         "planner_key": (planner.__module__, planner.__qualname__),
-        "receive_capacity_percent": receive_percent,
+        "receive_percent": receive_percent,
     }
     parent = SimpleNamespace(spec=spec, workspace=object(), heap_manager=object())
     owner = mega_moe_adapter.PlacementResources(parent, options, shared=True, bf16_partials=True)

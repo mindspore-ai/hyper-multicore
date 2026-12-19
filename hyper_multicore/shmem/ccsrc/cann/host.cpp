@@ -257,6 +257,18 @@ runtime::Status initialize(const InitOptions &options) {
     if (actual_qps != options.udma_qp_count) {
       return InvalidArgument("UDMA QP count does not match the requested configuration");
     }
+#ifdef HP_SHMEM_ASCEND950
+    // Apply on every initialization, including adaptive heap restarts. The
+    // SDK keeps CLOS routing for peers outside the local layer-0 domain.
+    if (options.udma_local_mesh) {
+      for (uint32_t qp = 0; qp < actual_qps; ++qp) {
+        const auto status = aclshmemx_set_qp_net_layer(ACLSHMEM_DATA_OP_UDMA, qp, ACLSHMEM_NET_LAYER_0);
+        if (status != ACLSHMEM_SUCCESS) {
+          return CannFailure("aclshmemx_set_qp_net_layer", status);
+        }
+      }
+    }
+#endif
   }
 
   aclshmemx_init_attr_t attributes{};

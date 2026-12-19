@@ -41,6 +41,7 @@ __all__ = [
     "mega_moe",
     "mega_moe_grad",
     "moe_token_permute_grad",
+    "mx_top8_rows",
     "moe_token_permute_out",
     "zero_empty_expert_gradients",
 ]
@@ -506,6 +507,18 @@ def moe_token_permute_out(
     """
     _load_native()
     torch.ops.hyper_multicore.moe_token_permute_out(tokens, indices, output, mapping)
+
+
+def mx_top8_ordered_sum(rows: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
+    """Accumulate eight BF16 contributions in router order in FP32 on Ascend 950."""
+    _load_native()
+    return torch.ops.hyper_multicore.mx_top8_ordered_sum(rows, mapping)
+
+
+def mx_top8_rows(rows: torch.Tensor, mapping: torch.Tensor, *, expand: bool) -> torch.Tensor:
+    """Use the bijective INT32 Top8 route on A5 to expand packets or expand/sum BF16 rows."""
+    _load_native()
+    return torch.ops.hyper_multicore.mx_top8_rows(rows, mapping, expand)
 
 
 def moe_token_permute_from_mapping_out(
@@ -1057,6 +1070,21 @@ def zero_empty_expert_gradients(
     torch.ops.hyper_multicore.zero_empty_expert_grad_(first, second, cumulative_groups)
 
 
+def stage_mx_replica(packet: torch.Tensor, copies: torch.Tensor, weight: int, rank: int,
+                     epoch: int = 0, gradients: tuple = (), groups: torch.Tensor | None = None) -> None:
+    """Bind stream-current addresses and clear assigned cold expert rows on the device."""
+    _load_native()
+    torch.ops.hyper_multicore.stage_mx_replica_(packet, copies, weight, rank, epoch, gradients, groups)
+
+
+def zero_empty_replica_gradients(
+    first: torch.Tensor, second: torch.Tensor, groups_with_prefix: torch.Tensor, guest_experts: torch.Tensor,
+) -> None:
+    """Clear assigned zero-row slots using the last home endpoint and all guest endpoints."""
+    _load_native()
+    torch.ops.hyper_multicore.zero_empty_expert_grad_(first, second, groups_with_prefix, guest_experts)
+
+
 def route_offsets(counts: torch.Tensor, rank: int, ub_bytes: int,
                   hidden_size: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
     """Build row and element descriptors through the normal framework adapter."""
@@ -1142,3 +1170,18 @@ def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: to
     _load_native()
     return torch.ops.hyper_multicore.bf16_backward_buffers(
         like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype)
+
+
+def capacity_replica_route(
+    payload: torch.Tensor, nodes: torch.Tensor, edges: torch.Tensor, rank: int, ub_bytes: int,
+    max_receive_rows: int, max_source_tokens: int, top_k: int, hidden_size: int,
+    receive_percent: int, slots: int, prefix: bool, *, moon: bool = False, preserve_token_order: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Render a logical-order placement with bounded, multi-slot K64 repair."""
+    _load_native()
+    op = (torch.ops.hyper_multicore.moonep_replica_route if moon
+          else torch.ops.hyper_multicore.capacity_replica_route_k64)
+    return op(
+        payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
+        receive_percent, slots, prefix, preserve_token_order,
+    )

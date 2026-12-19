@@ -32,13 +32,14 @@ from ...transport import require_queue_backend
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
 from .autograd import execute_mxfp8_experts
-from .graph import MXFP8Runtime, build_mxfp8_runtime
+from .graph import MXFP8Runtime, _mx_gradient_ready_events, build_mxfp8_runtime
 from .recompute import build_input_recompute_runtime
 from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_bytes, uses_wave_input_replay,
                          validate_token_wave_device)
 from .input_pipeline import fuse_input_replay
-from .launch import require_mxfp8_backend
+from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
+from .indexed_queues import with_home_queues
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
@@ -117,7 +118,7 @@ class _MXFP8Plan:
     input_recompute: _DeviceRuntime | None = None
 
 
-class Resources(_MegaMoeExecutionResources):
+class _MXResources(_MegaMoeExecutionResources):
     """Own MX execution plans for the bound workspace."""
 
     def __init__(
@@ -151,10 +152,32 @@ class Resources(_MegaMoeExecutionResources):
         self._plans.clear()
         self._shared_templates.clear()
 
+    def _check_replica_backend(self):
+        """Reject incompatible native builds before exchanging route counts."""
+        if self.spec.fuse_token_permute:
+            _require_mxfp8_capability("indexed_replica")
+            if self.spec.udma_dual_qp:
+                _require_mxfp8_capability("indexed_replica_dual_qp")
+            if self.spec.compute_split is not None:
+                validate_token_wave_device(self.spec)
+        shared = self.spec.shared_intermediate_size is not None
+        if shared or (self.spec.recompute.permute and self.spec.dispatch_mode == "push"):
+            # The same operand boundary selects auxiliary MX quantization records.
+            _require_mxfp8_capability("replica_shared")
+        if shared and any(self.spec.shared_stage_endpoints):
+            require_queue_backend(SPLIT_QUEUE_LAYOUT)
+        if self.spec.recompute.activation or self.spec.recompute.permute:
+            _require_mxfp8_capability("replica_column_replay")
+        if self.spec.apply_probs_before_fc2:
+            _require_mxfp8_capability("before_fc2")
+
     def _initial_plan(self, tensor):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
+        if self.spec.device_replica_planner:
+            self._check_replica_backend()
+            return
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
         if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
@@ -162,6 +185,10 @@ class Resources(_MegaMoeExecutionResources):
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
+
+
+class Resources(_MXResources):
+    """Build ordinary routed and shared plans."""
 
     def prepare_forward(
         self, tokens: int, capacity: int, rows: torch.Tensor, *, shared_tilings: SharedMatmulTilings | None = None,
@@ -204,8 +231,8 @@ class Resources(_MegaMoeExecutionResources):
                              retain_backward=True):
         """Create a phase runtime or bind its shared tilings to a cached template."""
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
-            matmuls = shared_tilings.forward if is_forward else shared_tilings.backward
-            topology = tuple(tiling.native_cubes for tiling in matmuls.values())
+            matmuls = shared_tilings.matmuls_for(spec, is_forward)
+            topology = tuple((stage, tiling.native_cubes) for stage, tiling in matmuls.items())
             retain_columns = ((spec.shared_single_axis or spec.forward_dispatch_dtype == "mxfp8")
                               and shared_tilings.backward is not None)
             template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
@@ -221,6 +248,9 @@ class Resources(_MegaMoeExecutionResources):
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             host = finalize_backward_vector_schedule(host, spec)
+            if spec.indexed_home_experts:
+                events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
+                host = replace(with_home_queues(host, spec), gradient_ready_events=events)
         runtime = _device_runtime(host, device, spec)
         if template_key is not None:
             self._shared_templates[template_key] = runtime
@@ -237,6 +267,15 @@ class Resources(_MegaMoeExecutionResources):
             replay = _device_runtime(build_input_recompute_runtime(replay_spec), device, replay_spec)
             plan = replace(plan, input_recompute=replay)
         return plan
+
+    def _plan_spec(self, coverage, capacity):
+        """Expand logical experts into home and guest slots only for the graph."""
+        spec = self.spec
+        if spec.device_replica_planner:
+            guests = self.placement.replica_slots_per_rank * spec.ep_size
+            return replace(spec, local_num_tokens=coverage, receive_capacity=capacity,
+                           indexed_home_experts=spec.local_experts, num_experts=spec.num_experts + guests)
+        return replace(spec, local_num_tokens=coverage, receive_capacity=capacity)
 
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
@@ -258,7 +297,7 @@ class Resources(_MegaMoeExecutionResources):
         if plan is not None:
             self._plans.move_to_end(key)
             return plan
-        spec = replace(self.spec, local_num_tokens=coverage, receive_capacity=capacity)
+        spec = self._plan_spec(coverage, capacity) if plan is None else plan.spec
         fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)

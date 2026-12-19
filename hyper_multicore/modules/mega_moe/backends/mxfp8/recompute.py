@@ -19,11 +19,13 @@ from dataclasses import replace
 from hyper_multicore.scheduler.graph import ComputeGraph, TensorSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
-from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK
+from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MxQuantAxes
 from hyper_multicore.tasks.utils import make_tensor_desc
+from ...probability_abi import MX_PROBABILITY_POSITION_FORWARD
 from ...transport import transport_queues
 from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime, build_mxfp8_runtime
+from .vector_schedule import _worker_layout
 
 
 def _restore_columns(task, completion, scale):
@@ -59,7 +61,29 @@ def _replay_graph(forward, scale):
     return graph
 
 
-def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
+def _replay_queues(cfg, spec, full, end, communication, quantization, replica):
+    """Retain replica peer order or reconstruct the ordinary unpaired transfer queues."""
+    if replica:
+        # Dispatch and quant_x are the forward prefix. Preserve both guest
+        # pieces, home split markers and the owner of each peer FIFO.
+        _, queues, _, _ = _worker_layout(full.config, spec.num_cube_cores)
+        for index in quantization:
+            cfg.all_tasks[index].extra_value_1 = MxQuantAxes.COLUMN
+        return [[end if tid == full.config.task_num else tid for tid in queue
+                 if tid < end or tid == full.config.task_num] for queue in queues]
+    # Reconfigure transport from unpaired source descriptors. The full forward
+    # lowering may have paired task indices that are no longer valid after pruning.
+    for index in communication:
+        cfg.all_tasks[index].extra_value_1 &= ~(32 | 64 | 128)
+        cfg.all_tasks[index].extra_value_0 = 0
+    vectors = transport_queues(cfg, spec, [*communication, end])
+    for index in quantization:
+        lane = 2 * (cfg.all_tasks[index].task_index % spec.num_cube_cores)
+        vectors[lane].append(index)
+    return vectors
+
+
+def build_input_recompute_runtime(spec: MegaMoeSpec, *, replica_forward: MXFP8Runtime | None = None) -> MXFP8Runtime:
     """Preserve peer FIFO, event credits and read-completion handshake from forward.
 
     Route counts/offsets are immutable invocation inputs. No Router or GMM runs.
@@ -70,8 +94,8 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
     # Input column quantization does not consume routing probabilities. The main
     # backward Dispatch supplies them before activation replay/weighted gradients.
     # Keep the same workspace/event layout while avoiding a redundant scalar GET/PUT.
-    full = build_mxfp8_runtime(replace(spec, apply_probs_before_fc2=False, forward_dispatch_dtype="bf16"),
-                              forward=True, include_shared=False)
+    full = replica_forward or build_mxfp8_runtime(
+        replace(spec, apply_probs_before_fc2=False, forward_dispatch_dtype="bf16"), forward=True, include_shared=False)
     cfg = copy_runtime_config(full.config)
     scale = None
     if spec.input_replay_dtype == 'mxfp8':
@@ -105,16 +129,9 @@ def build_input_recompute_runtime(spec: MegaMoeSpec) -> MXFP8Runtime:
     cfg.task_index_num[0], cfg.task_index_num[1] = 0, end + 1
     for index in range(end + 1):
         cfg.vector_task_indices[index] = index
-    # Reconfigure transport from unpaired source descriptors. The full forward
-    # lowering may have paired task indices that are no longer valid after pruning.
-    for index in communication:
-        cfg.all_tasks[index].extra_value_1 &= ~(32 | 64 | 128)
-        cfg.all_tasks[index].extra_value_0 = 0
-    vectors = transport_queues(cfg, spec, [*communication, end])
-    for index in quantization:
-        lane = 2 * (cfg.all_tasks[index].task_index % spec.num_cube_cores)
-        vectors[lane].append(index)
+    vectors = _replay_queues(cfg, spec, full, end, communication, quantization, replica_forward is not None)
     cfg = install_worker_queues(cfg, [[] for _ in range(spec.num_cube_cores)], vectors,
                                 vector_ready_depths=[spec.ready_depth or 0] * (2 * spec.num_cube_cores))
     graph = _replay_graph(full.graph, scale)
-    return replace(full, graph=graph, config=cfg)
+    count = MX_PROBABILITY_POSITION_FORWARD if replica_forward is not None else full.buffer_count
+    return replace(full, graph=graph, config=cfg, buffer_count=count)
