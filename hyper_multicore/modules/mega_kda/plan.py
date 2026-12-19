@@ -399,15 +399,9 @@ def build_bwd_schedule(
     ev_prev = ev_p4
 
     # Wave 4 & 5: P5 BwdDhu + CP Fused SuffixSum Scan
+    # Opt #2: P5 directly overwrites every element of dh0[seq, h] for all non-empty sequences,
+    # so the separate TASK_KDA_FS_DH0_ZERO wave + barrier is eliminated.
     if cp_size == 1:
-        if explicit_store_dh0:
-            ev_dh0 = b.alloc_event()
-            b.add_vector_task_group(
-                all_vecs, TaskType.TASK_KDA_FS_DH0_ZERO,
-                dependent_event=ev_prev, trigger_event=ev_dh0,
-                tiling_data_offset=add_rec(13),
-            )
-            ev_prev = ev_dh0
         ev_p5 = b.alloc_event()
         b.add_mix_task_group(
             all_cores, TaskType.TASK_KDA_FS_BWD_DHU,
@@ -425,14 +419,6 @@ def build_bwd_schedule(
             ev_scan_in = ev_prev
         else:
             need_dh0 = (cp_rank > 0) or explicit_store_dh0
-            if need_dh0:
-                ev_dh0 = b.alloc_event()
-                b.add_vector_task_group(
-                    all_vecs, TaskType.TASK_KDA_FS_DH0_ZERO,
-                    dependent_event=ev_prev, trigger_event=ev_dh0,
-                    tiling_data_offset=add_rec(13),
-                )
-                ev_prev = ev_dh0
             p5_p1_flags = (flags & ~KDA_FS_FLAG_HAS_DHT) | (KDA_FS_FLAG_STORE_DH0 if need_dh0 else 0)
             ev_p5_1 = b.alloc_event()
             b.add_mix_task_group(
@@ -470,20 +456,12 @@ def build_bwd_schedule(
         tiling_data_offset=add_rec(15),
     )
 
-    # Wave 7: Stage 12 ParamReduce (48 AIV)
-    ev_param = b.alloc_event()
-    b.add_vector_task_group(
-        all_vecs, TaskType.TASK_KDA_FS_PARAM_REDUCE,
-        dependent_event=ev_p6, trigger_event=ev_param,
-        tiling_data_offset=add_rec(16),
-    )
-
-    # Wave 8: ShortConv + SiLU + Q/K L2Norm Bwd (48 AIV)
+    # Wave 7 (merged): ShortConv + SiLU + Q/K L2Norm Bwd + fused Stage 12 ParamReduce + NormWReduce (48 AIV)
     ev_conv_bwd = b.alloc_event() if cp_size > 1 else EVENT_INVALID_ID
     b.add_vector_task_group(
         all_vecs, TaskType.TASK_KDA_CONV_GRAD,
-        dependent_event=ev_param, trigger_event=ev_conv_bwd,
-        tiling_data_offset=add_rec(17),
+        dependent_event=ev_p6, trigger_event=ev_conv_bwd,
+        tiling_data_offset=add_rec(18),
     )
 
     if cp_size > 1:

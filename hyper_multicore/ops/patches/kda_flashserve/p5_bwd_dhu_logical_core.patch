@@ -1,5 +1,5 @@
 diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_cube.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_cube.h
-index d5bf04a3..292956ed 100644
+index d5bf04a..154a6e2 100644
 --- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_cube.h
 +++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_cube.h
 @@ -82,7 +82,7 @@ public:
@@ -7,11 +7,11 @@ index d5bf04a3..292956ed 100644
      }
  
 -    __aicore__ inline void Process()
-+    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0)
++    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0, int64_t onlySeqIdx = -1)
      {
          Catlass::Arch::Resource<ArchTag> resource;
          AscendC::LocalTensor<DT> kResident[K_RESIDENT_BUFFER_COUNT] = {
-@@ -111,8 +111,8 @@ public:
+@@ -111,12 +111,13 @@ public:
  
          InitPipeFlags();
  
@@ -20,10 +20,18 @@ index d5bf04a3..292956ed 100644
 +        const int64_t blockIdx = (logicalCore >= 0) ? logicalCore : static_cast<int64_t>(AscendC::GetBlockIdx());
 +        const int64_t blockNum = (logicalCores > 0) ? logicalCores : static_cast<int64_t>(AscendC::GetBlockNum());
  
-         for (int64_t taskIdx = blockIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-             const int64_t seqIdx = taskIdx / headWindowNum_;
+-        for (int64_t taskIdx = blockIdx; taskIdx < taskNum_; taskIdx += blockNum) {
+-            const int64_t seqIdx = taskIdx / headWindowNum_;
+-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
++        const int64_t effTaskNum = (onlySeqIdx >= 0) ? headWindowNum_ : taskNum_;
++        for (int64_t taskIdx = blockIdx; taskIdx < effTaskNum; taskIdx += blockNum) {
++            const int64_t seqIdx = (onlySeqIdx >= 0) ? onlySeqIdx : (taskIdx / headWindowNum_);
++            const int64_t headWindowIdx = (onlySeqIdx >= 0) ? taskIdx : (taskIdx - seqIdx * headWindowNum_);
+             const int64_t hvBase = headWindowIdx * headsPerTask_;
+             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
+             const int64_t taskRound = (taskIdx - blockIdx) / blockNum;
 diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h
-index 867a2334..557d14d6 100644
+index 867a233..557d14d 100644
 --- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h
 +++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h
 @@ -17,7 +17,7 @@
@@ -45,7 +53,7 @@ index 867a2334..557d14d6 100644
      ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16,
          TPL_FP16),
 diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_vector.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_vector.h
-index 3859ab3d..ed0ac101 100644
+index 3859ab3..099c7f4 100644
 --- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_vector.h
 +++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_vector.h
 @@ -136,9 +136,9 @@ public:
@@ -53,14 +61,14 @@ index 3859ab3d..ed0ac101 100644
      }
  
 -    __aicore__ inline void Process()
-+    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0, bool skipDh0Clear = false)
++    __aicore__ inline void Process(int64_t logicalCore = -1, int64_t logicalCores = 0, bool skipDh0Clear = false, int64_t onlySeqIdx = -1)
      {
 -        if (hasDh0_) {
 +        if (hasDh0_ && !skipDh0Clear) {
              const int64_t vecBlockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
              if (vecBlockIdx >= 0 && vecBlockIdx < dh0ClearCoreNum_) {
                  int64_t clearOffset = vecBlockIdx * dh0ClearElemsPerCore_;
-@@ -166,8 +166,9 @@ public:
+@@ -166,12 +166,14 @@ public:
              AscendC::SyncAll<true>();
          }
  
@@ -70,5 +78,13 @@ index 3859ab3d..ed0ac101 100644
 +            : static_cast<int64_t>(AscendC::GetBlockIdx() / subBlockNum_);
 +        const int64_t blockNum = (logicalCores > 0) ? logicalCores : static_cast<int64_t>(AscendC::GetBlockNum());
  
-         for (int64_t taskIdx = coreIdx; taskIdx < taskNum_; taskIdx += blockNum) {
-             const int64_t seqIdx = taskIdx / headWindowNum_;
+-        for (int64_t taskIdx = coreIdx; taskIdx < taskNum_; taskIdx += blockNum) {
+-            const int64_t seqIdx = taskIdx / headWindowNum_;
+-            const int64_t headWindowIdx = taskIdx - seqIdx * headWindowNum_;
++        const int64_t effTaskNum = (onlySeqIdx >= 0) ? headWindowNum_ : taskNum_;
++        for (int64_t taskIdx = coreIdx; taskIdx < effTaskNum; taskIdx += blockNum) {
++            const int64_t seqIdx = (onlySeqIdx >= 0) ? onlySeqIdx : (taskIdx / headWindowNum_);
++            const int64_t headWindowIdx = (onlySeqIdx >= 0) ? taskIdx : (taskIdx - seqIdx * headWindowNum_);
+             const int64_t hvBase = headWindowIdx * headsPerTask_;
+             const int64_t headCnt = Min(headsPerTask_, HV_ - hvBase);
+             const int64_t taskRound = (taskIdx - coreIdx) / blockNum;

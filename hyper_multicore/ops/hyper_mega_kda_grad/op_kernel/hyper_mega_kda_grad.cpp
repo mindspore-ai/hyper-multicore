@@ -347,12 +347,20 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         t.totalChunkNum = static_cast<int64_t>(rec.totalChunks);
         t.chunkTaskNum = static_cast<int64_t>(rec.totalChunks);
         t.seqNum = static_cast<int64_t>(rec.seqNum);
+        const bool storeDh0 = (rec.flags & KDA_FS_FLAG_STORE_DH0) != 0U;
+        const bool hasDht = (rec.flags & KDA_FS_FLAG_HAS_DHT) != 0U;
+        // Opt #1: on CP>1 varlen reset ranks (seqNum > 1), Pass 1 already computed docs 0..seqNum-2
+        // with zero terminal dht; Pass 2 only needs to replay the last doc (seqNum - 1) with cpDht.
+        const bool replayLastDocOnly = (cpSize_ > 1U) && (cpRank_ > 0U) && hasDht && (!storeDh0)
+                                       && (rec.isVarLen != 0U) && (rec.seqNum > 1U);
+        const int64_t onlySeqIdx = replayLastDocOnly ? (t.seqNum - 1) : -1;
+        const int64_t effSeqCount = replayLastDocOnly ? 1 : t.seqNum;
         const int64_t maxHeads = (t.HV < 4) ? t.HV : 4;
         int64_t bestHeads = maxHeads;
         int64_t bestCost = 0x7FFFFFFFFFFFFFFFLL;
         for (int64_t hpt = 1; hpt <= maxHeads; ++hpt) {
           const int64_t hwn = (t.HV + hpt - 1) / hpt;
-          const int64_t tn = t.seqNum * hwn;
+          const int64_t tn = effSeqCount * hwn;
           const int64_t effCores = (static_cast<int64_t>(logicalCount) < tn) ? static_cast<int64_t>(logicalCount) : tn;
           const int64_t rounds = (tn + effCores - 1) / effCores;
           const int64_t aivChains = (hpt + 1) / 2;
@@ -367,14 +375,13 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
         t.headsPerTask = bestHeads;
         t.headWindowNum = (t.HV + t.headsPerTask - 1) / t.headsPerTask;
         t.taskNum = t.seqNum * t.headWindowNum;
-        const uint32_t p5Cores = (static_cast<int64_t>(logicalCount) < t.taskNum)
-            ? logicalCount : static_cast<uint32_t>(t.taskNum);
+        const int64_t effTasks = effSeqCount * t.headWindowNum;
+        const uint32_t p5Cores = (static_cast<int64_t>(logicalCount) < effTasks)
+            ? logicalCount : static_cast<uint32_t>(effTasks);
         if (logicalCore >= p5Cores) {
           break;
         }
         t.isVariable = static_cast<int64_t>(rec.isVarLen);
-        const bool storeDh0 = (rec.flags & KDA_FS_FLAG_STORE_DH0) != 0U;
-        const bool hasDht = (rec.flags & KDA_FS_FLAG_HAS_DHT) != 0U;
         t.hasDh0 = storeDh0 ? 1 : 0;
         t.dh0ClearCoreNum = 0;
         t.dh0ClearElemsPerCore = 0;
@@ -408,7 +415,7 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
           GDN::ChunkGatedDeltaRuleBwdDhuCube<bfloat16_t, 128> cube;
           cube.Init(arena.qg, arena.kg, arena.w, arena.dOAttn, arena.dh, arena.dvScan,
                     cu, ci, arena.coreScratch, &t, false);
-          cube.Process(static_cast<int64_t>(logicalCore), static_cast<int64_t>(p5Cores));
+          cube.Process(static_cast<int64_t>(logicalCore), static_cast<int64_t>(p5Cores), onlySeqIdx);
         }
         if ASCEND_IS_AIV {
           AscendC::TPipe pipe;
@@ -416,7 +423,7 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
           vec.Init(arena.qg, arena.gk, arena.dvLocal, dhtPtr,
                    cu, ci, arena.dh, dh0Ptr, arena.dvScan,
                    arena.coreScratch, &t, &pipe);
-          vec.Process(static_cast<int64_t>(logicalCore), static_cast<int64_t>(p5Cores), /*skipDh0Clear=*/true);
+          vec.Process(static_cast<int64_t>(logicalCore), static_cast<int64_t>(p5Cores), /*skipDh0Clear=*/true, onlySeqIdx);
           pipe.Destroy();
         }
         break;
@@ -552,6 +559,38 @@ class HyperMegaKdaGradWorker : public KernelWorkerBase<HyperMegaKdaGradWorker, V
             (cpSize_ > 1U) ? arena.cpConvState : nullptr,
             hasConvState,
             (cpSize_ > 1U) ? arena.cpDzHaloOut : nullptr);
+        // Opt #2: Fused Stage 12 ParamReduce (d_a_log, d_dt_bias) + NormWeightReduce (d_o_norm_w).
+        // Zero dependency on ConvGrad outputs; eliminates an entire 48-AIV launch + event barrier.
+        if (rec.opKind == 18U) {
+          KDA::Arch22::FinalizeTilingData t{};
+          t.batch = static_cast<int64_t>(rec.batch);
+          t.heads = static_cast<int64_t>(rec.totalHeads);
+          t.tokens = static_cast<int64_t>(rec.seqLen);
+          t.chunks = static_cast<int64_t>(rec.totalChunks);
+          const int64_t p6Work = ((t.heads + 1) / 2) * t.chunks;
+          t.usedCoreNum = (static_cast<int64_t>(numCubeCores_) < p6Work)
+              ? numCubeCores_ : static_cast<uint32_t>(p6Work);
+          t.isVariable = rec.isVarLen;
+          t.partialOffset = arena.p6PartialRelOff;
+
+          KDA::Arch22::FinalizeTailArgs tail{};
+          tail.partial = reinterpret_cast<uint64_t>(arena.coreScratch + arena.p6PartialRelOff);
+          tail.dALog = reinterpret_cast<uint64_t>(io[IDX_D_A_LOG]);
+          tail.dDtBias = reinterpret_cast<uint64_t>(io[IDX_D_DT_BIAS]);
+          {
+            AscendC::TPipe pipe;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> ubBuf;
+            pipe.InitBuffer(ubBuf, KDA::Arch22::UB_BYTES);
+            auto ub = ubBuf.Get<float>();
+            KDA::Arch22::FinalizeStage12(tail, t, pipe, ub, logicalCore, logicalCount);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            pipe.Destroy();
+          }
+          if (logicalCore == 0U) {
+            const uint32_t normWorkers = (rec.aivElems > 0U) ? rec.aivElems : logicalCount;
+            RunFsNormWeightReduceAiv(arena.dNormWPartial, io[IDX_D_O_NORM_W], normWorkers);
+          }
+        }
 #endif
         break;
       }

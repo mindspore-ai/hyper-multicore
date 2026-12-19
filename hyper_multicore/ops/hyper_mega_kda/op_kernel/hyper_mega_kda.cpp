@@ -313,7 +313,12 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         args.finalState = finalPtr;
         args.workspace = arena.coreScratch + rec.workspaceByteOffset;
 
-        args.tiling.batch = rec.isVarLen ? rec.seqNum : rec.batch;
+        // Opt #1: on CP>1 varlen reset ranks (seqNum > 1), Pass 1 already computed docs 1..seqNum-1
+        // from zero initial state; Pass 2 (opKind==19) only needs to replay doc 0 with cpInitState[0].
+        const bool replayDoc0Only = (cpSize_ > 1U) && ((cpRank_ + 1U) < cpSize_) && (rec.opKind == 19U)
+                                    && (rec.isVarLen != 0U) && (rec.seqNum > 1U) && (!storeFinal);
+        const uint32_t effSeqNum = replayDoc0Only ? 1U : rec.seqNum;
+        args.tiling.batch = rec.isVarLen ? effSeqNum : rec.batch;
         args.tiling.seqlen = rec.seqLen;
         args.tiling.kNumHead = rec.headCount;
         args.tiling.vNumHead = rec.headCount;
@@ -321,7 +326,7 @@ class HyperMegaKdaWorker : public KernelWorkerBase<HyperMegaKdaWorker, VectorWor
         args.tiling.vHeadDim = 128U;
         args.tiling.chunkSize = 64U;
         args.tiling.shapeBatch = rec.isVarLen ? 1U : rec.batch;
-        args.tiling.tokenBatch = rec.isVarLen ? rec.seqNum : 1U;
+        args.tiling.tokenBatch = rec.isVarLen ? effSeqNum : 1U;
         args.tiling.vWorkspaceOffset = p2ws.vOffset;
         args.tiling.vUpdateWorkspaceOffset = p2ws.vUpdateOffset;
         args.tiling.kDecayWorkspaceOffset = p2ws.kDecayOffset;

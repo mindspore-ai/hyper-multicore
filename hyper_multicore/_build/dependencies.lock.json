@@ -363,7 +363,7 @@
           },
           {
             "path": "hyper_multicore/ops/patches/kda_flashserve/p5_bwd_dhu_logical_core.patch",
-            "sha256": "05f953dc47a250f3a03ebeca01d3fedfd072b56d143c5de5e3113e6f878be4a9",
+            "sha256": "74b65d7357b72c7ee941f9abb7923da3bcf5d34ef06666a25faf9defb7f6f1ba",
             "purpose": "add logicalCore/logicalCores, skipDh0Clear, and embedded guard to chunk_gated_delta_rule_bwd_dhu",
             "architectures": [
               "arch22"

@@ -3,6 +3,7 @@
 """Flashserve-native HyperMegaKda PyTorch nn.Module (CP=1 & CP=16 PrefixSum SHMEM v1.8.0)."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 from typing import Any, Sequence
 import torch
@@ -39,15 +40,24 @@ def _ensure_zero_offset_contiguous(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous().clone()
 
 
+_CUBE_CORE_CACHE: dict[str, int] = {}
+
+
 def _detect_num_cube_cores(device: torch.device) -> int:
+    key = str(device)
+    cached = _CUBE_CORE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = 24
     try:
         import torch_npu
         props = torch_npu.npu.get_device_properties(device)
         if hasattr(props, "cube_core_num") and int(props.cube_core_num) > 0:
-            return int(props.cube_core_num)
+            val = int(props.cube_core_num)
     except Exception:
         pass
-    return 24
+    _CUBE_CORE_CACHE[key] = val
+    return val
 
 
 def build_chunk_indices(cu_seqlens: Sequence[int], chunk_size: int = 64) -> list[int]:
@@ -137,7 +147,7 @@ class _MegaKdaAutogradFn(torch.autograd.Function):
             cp_rank=cp_rank,
         )
 
-        events = torch.zeros((bwd_sched.event_capacity,), dtype=torch.int32, device=device)
+        events = module._get_events(device, bwd_sched.event_capacity)
         d_q = torch.empty_like(q2d)
         d_k = torch.empty_like(k2d)
         d_v = torch.empty_like(v2d)
@@ -255,6 +265,9 @@ class MegaKda(nn.Module):
 
         self.reset_parameters()
         self._dummy_cache: dict[str, dict[str, torch.Tensor]] = {}
+        self._event_cache: dict[tuple[str, int], torch.Tensor] = {}
+        self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], str], tuple[torch.Tensor, torch.Tensor, int, int]] = OrderedDict()
+        self._slice_cache: OrderedDict[tuple[tuple[int, ...] | None, int, int, int], tuple[tuple[int, ...] | None, bool, bool, bool]] = OrderedDict()
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -282,6 +295,35 @@ class MegaKda(nn.Module):
             }
             self._dummy_cache[key] = d
         return d
+
+    def _get_events(self, device: torch.device, capacity: int) -> torch.Tensor:
+        key = (str(device), int(capacity))
+        buf = self._event_cache.get(key)
+        if buf is None:
+            buf = torch.zeros((int(capacity),), dtype=torch.int32, device=device)
+            self._event_cache[key] = buf
+        else:
+            buf.zero_()
+        return buf
+
+    def _get_cu_ci_tensors(
+        self, local_cu: tuple[int, ...], device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        key = (local_cu, str(device))
+        cached = self._cu_ci_cache.get(key)
+        if cached is not None:
+            self._cu_ci_cache.move_to_end(key)
+            return cached
+        seq_num = len(local_cu) - 1
+        ci_list = build_chunk_indices(local_cu, self.chunk_size)
+        total_chunks = len(ci_list) // 2
+        cu_t = torch.tensor(local_cu, dtype=torch.int64, device=device)
+        ci_t = torch.tensor(ci_list, dtype=torch.int64, device=device)
+        val = (cu_t, ci_t, seq_num, total_chunks)
+        self._cu_ci_cache[key] = val
+        while len(self._cu_ci_cache) > 64:
+            self._cu_ci_cache.popitem(last=False)
+        return val
 
     def _normalize_cu_seqlens(
         self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int
@@ -322,18 +364,23 @@ class MegaKda(nn.Module):
         cp_size = self.cp_size
         cp_rank = self.cp_rank
 
-        local_cu, has_in, has_out, zero_trans = slice_global_cu_seqlens(
-            cu_seqlens_list, seq_local=seq_len, cp_size=cp_size, cp_rank=cp_rank
-        )
+        slice_key = (cu_seqlens_list, seq_len, cp_size, cp_rank)
+        sliced = self._slice_cache.get(slice_key)
+        if sliced is None:
+            sliced = slice_global_cu_seqlens(
+                cu_seqlens_list, seq_local=seq_len, cp_size=cp_size, cp_rank=cp_rank
+            )
+            self._slice_cache[slice_key] = sliced
+            while len(self._slice_cache) > 128:
+                self._slice_cache.popitem(last=False)
+        else:
+            self._slice_cache.move_to_end(slice_key)
+        local_cu, has_in, has_out, zero_trans = sliced
 
         is_varlen = local_cu is not None and len(local_cu) > 2
         if is_varlen:
             assert local_cu is not None
-            seq_num = len(local_cu) - 1
-            ci_list = build_chunk_indices(local_cu, self.chunk_size)
-            total_chunks = len(ci_list) // 2
-            cu_t = torch.tensor(local_cu, dtype=torch.int64, device=device)
-            ci_t = torch.tensor(ci_list, dtype=torch.int64, device=device)
+            cu_t, ci_t, seq_num, total_chunks = self._get_cu_ci_tensors(local_cu, device)
         else:
             seq_num = 1
             total_chunks = (seq_len + self.chunk_size - 1) // self.chunk_size
@@ -400,7 +447,7 @@ class MegaKda(nn.Module):
             cp_rank=cp_rank,
         )
 
-        events = torch.zeros((sched.event_capacity,), dtype=torch.int32, device=device)
+        events = self._get_events(device, sched.event_capacity)
         if save_mode_int != FS_SAVE_MODE_INFER:
             cache_bytes = compute_bwd_cache_bytes(
                 seq_len, self.num_heads, total_chunks, save_mode_int, cp_size=cp_size

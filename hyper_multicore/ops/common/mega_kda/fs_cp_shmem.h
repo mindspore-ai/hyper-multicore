@@ -1012,6 +1012,37 @@ __aicore__ inline void RunFsCpScanFusedMix(
   uint32_t numRounds = 0U;
   for (uint32_t d = 1U; d < cpSize; d <<= 1U) ++numRounds;
 
+  // Opt #3: 24-core load balancing via 64-row split-tail when logicalCount < H <= 1.5*logicalCount (e.g. H=32 on 24 cores),
+  // combined with round-outer SHMEM put_signal burst pipelining across all heads owned by each core.
+  constexpr uint32_t kMaxJobs = 32U;
+  uint32_t jobH[kMaxJobs];
+  uint8_t jobIsHalf[kMaxJobs];
+  uint8_t jobHalfIdx[kMaxJobs];
+  uint32_t numJobs = 0U;
+  const bool useSplitTail = (H > logicalCount) && (2U * (H - logicalCount) <= logicalCount);
+  if (useSplitTail) {
+    const uint32_t excess = H - logicalCount;
+    const uint32_t splitBase = logicalCount - 2U * excess;
+    jobH[numJobs] = logicalCore;
+    jobIsHalf[numJobs] = 0U;
+    jobHalfIdx[numJobs] = 0U;
+    ++numJobs;
+    if (logicalCore >= splitBase) {
+      const uint32_t idx = logicalCore - splitBase;
+      jobH[numJobs] = logicalCount + (idx >> 1U);
+      jobIsHalf[numJobs] = 1U;
+      jobHalfIdx[numJobs] = static_cast<uint8_t>(idx & 1U);
+      ++numJobs;
+    }
+  } else {
+    for (uint32_t h = logicalCore; h < H && numJobs < kMaxJobs; h += logicalCount) {
+      jobH[numJobs] = h;
+      jobIsHalf[numJobs] = 0U;
+      jobHalfIdx[numJobs] = 0U;
+      ++numJobs;
+    }
+  }
+
   __gm__ float *curM = reinterpret_cast<__gm__ float *>(commSend + cl.sendMOff);
   __gm__ float *curB = reinterpret_cast<__gm__ float *>(commSend + cl.sendBOff);
   __gm__ float *tmpB = reinterpret_cast<__gm__ float *>(cpScanTmp);
@@ -1026,65 +1057,89 @@ __aicore__ inline void RunFsCpScanFusedMix(
     auto B = cube.L0BFp32();
     auto C0 = cube.L0C();
 
-    for (uint32_t h = logicalCore; h < H; h += logicalCount) {
-      const uint64_t off = static_cast<uint64_t>(h) * MAT;
-      for (uint32_t r = 0U; r < numRounds; ++r) {
-        const uint32_t dist = 1U << r;
-        const bool canRecv = isBwd
-            ? (cpRank > 0U && cpRank + dist < cpSize)
-            : (cpRank >= dist && cpRank + 1U < cpSize);
-        if (!canRecv) continue;
-        const bool needM = (dist << 1U) < cpSize;
+    for (uint32_t r = 0U; r < numRounds; ++r) {
+      const uint32_t dist = 1U << r;
+      const bool canRecv = isBwd
+          ? (cpRank > 0U && cpRank + dist < cpSize)
+          : (cpRank >= dist && cpRank + 1U < cpSize);
+      if (!canRecv) continue;
+      const bool needM = (dist << 1U) < cpSize;
+      const uint64_t rOff = cl.recvRoundsOff + static_cast<uint64_t>(r) * cl.recvRoundStride;
+      __gm__ float *recvM = reinterpret_cast<__gm__ float *>(commRecv + rOff);
+      __gm__ float *recvB = reinterpret_cast<__gm__ float *>(commRecv + rOff + cl.stateMatBytes);
+
+      for (uint32_t j = 0U; j < numJobs; ++j) {
+        const uint32_t h = jobH[j];
+        const bool isHalf = (jobIsHalf[j] != 0U);
+        const uint32_t halfIdx = static_cast<uint32_t>(jobHalfIdx[j]);
+        const uint32_t M = isHalf ? 64U : D;
+        const uint64_t headOff = static_cast<uint64_t>(h) * MAT;
+        const uint64_t rowOff = isHalf ? (static_cast<uint64_t>(halfIdx) * HALF_MAT) : 0ULL;
+        const uint64_t colOff = isHalf ? (static_cast<uint64_t>(halfIdx) * 64ULL) : 0ULL;
 
         CrossCoreWaitFlag<0x2, PIPE_MTE2>(0);
 
-        const uint64_t rOff = cl.recvRoundsOff + static_cast<uint64_t>(r) * cl.recvRoundStride;
-        __gm__ float *recvM = reinterpret_cast<__gm__ float *>(commRecv + rOff);
-        __gm__ float *recvB = reinterpret_cast<__gm__ float *>(commRecv + rOff + cl.stateMatBytes);
-
         GlobalTensor<float> mGm, rbGm, tbGm;
-        mGm.SetGlobalBuffer(curM + off, MAT);
-        rbGm.SetGlobalBuffer(recvB + off, MAT);
-        tbGm.SetGlobalBuffer(tmpB + off, MAT);
+        rbGm.SetGlobalBuffer(recvB + headOff, MAT);
+        tbGm.SetGlobalBuffer(tmpB + headOff + rowOff, static_cast<uint64_t>(M) * D);
 
-        // 1) tmpB = (isBwd ? curM^T : curM) @ recvB
-        cube.CopyGmToL1NzFp32(l1A, mGm, D, D, D, D);
-        cube.CopyGmToL1NzFp32(l1B, rbGm, D, D, D, D);
-        cube.WaitMte2ToMte1();
+        // 1) tmpB[rowOff..] = (isBwd ? curM[:, colOff..]^T : curM[rowOff..]) @ recvB
         if (isBwd) {
-          cube.LoadL0A_Trans_Fp32(A, l1A, D, D, D, D);
+          mGm.SetGlobalBuffer(curM + headOff + colOff, MAT);
+          cube.CopyGmToL1NzFp32(l1A, mGm, D, M, D, D);
+          cube.CopyGmToL1NzFp32(l1B, rbGm, D, D, D, D);
+          cube.WaitMte2ToMte1();
+          cube.LoadL0A_Trans_Fp32(A, l1A, M, D, D, M);
         } else {
-          cube.LoadL0A_NoT_Fp32(A, l1A, D, D, D);
+          mGm.SetGlobalBuffer(curM + headOff + rowOff, static_cast<uint64_t>(M) * D);
+          cube.CopyGmToL1NzFp32(l1A, mGm, M, D, D, M);
+          cube.CopyGmToL1NzFp32(l1B, rbGm, D, D, D, D);
+          cube.WaitMte2ToMte1();
+          cube.LoadL0A_NoT_Fp32(A, l1A, M, D, M);
         }
         cube.LoadL0B_NoT_Fp32(B, l1B, D, D, D, D);
         cube.WaitMte1ToMte2();
         cube.WaitMte1ToM();
-        cube.RunMmadFp32(C0, A, B, D, D, D, true);
+        cube.RunMmadFp32(C0, A, B, M, D, D, true);
         cube.WaitMToMte1();
         cube.WaitMToFix();
-        cube.StoreFp32Gm(tbGm, C0, D, D, D);
+        cube.StoreFp32Gm(tbGm, C0, M, D, D);
         cube.WaitFixToM();
 
-        // 2) tmpM = isBwd ? (recvM @ curM) : (curM @ recvM)
+        // 2) tmpM[rowOff..] = isBwd ? (recvM[rowOff..] @ curM) : (curM[rowOff..] @ recvM)
         if (needM) {
           GlobalTensor<float> rmGm, tmGm;
-          rmGm.SetGlobalBuffer(recvM + off, MAT);
-          tmGm.SetGlobalBuffer(tmpM + off, MAT);
-          cube.CopyGmToL1NzFp32(l1B, rmGm, D, D, D, D);
-          cube.WaitMte2ToMte1();
+          tmGm.SetGlobalBuffer(tmpM + headOff + rowOff, static_cast<uint64_t>(M) * D);
           if (isBwd) {
-            cube.LoadL0A_NoT_Fp32(A, l1B, D, D, D);
-            cube.LoadL0B_NoT_Fp32(B, l1A, D, D, D, D);
+            if (isHalf) {
+              GlobalTensor<float> fullMGm;
+              rmGm.SetGlobalBuffer(recvM + headOff + rowOff, static_cast<uint64_t>(M) * D);
+              fullMGm.SetGlobalBuffer(curM + headOff, MAT);
+              cube.CopyGmToL1NzFp32(l1A, rmGm, M, D, D, M);
+              cube.CopyGmToL1NzFp32(l1B, fullMGm, D, D, D, D);
+              cube.WaitMte2ToMte1();
+              cube.LoadL0A_NoT_Fp32(A, l1A, M, D, M);
+              cube.LoadL0B_NoT_Fp32(B, l1B, D, D, D, D);
+            } else {
+              rmGm.SetGlobalBuffer(recvM + headOff, MAT);
+              cube.CopyGmToL1NzFp32(l1B, rmGm, D, D, D, D);
+              cube.WaitMte2ToMte1();
+              cube.LoadL0A_NoT_Fp32(A, l1B, D, D, D);
+              cube.LoadL0B_NoT_Fp32(B, l1A, D, D, D, D);
+            }
           } else {
-            // A still holds curM in L0A!
+            // A still holds curM[rowOff..] (M x D) in L0A!
+            rmGm.SetGlobalBuffer(recvM + headOff, MAT);
+            cube.CopyGmToL1NzFp32(l1B, rmGm, D, D, D, D);
+            cube.WaitMte2ToMte1();
             cube.LoadL0B_NoT_Fp32(B, l1B, D, D, D, D);
           }
           cube.WaitMte1ToMte2();
           cube.WaitMte1ToM();
-          cube.RunMmadFp32(C0, A, B, D, D, D, true);
+          cube.RunMmadFp32(C0, A, B, M, D, D, true);
           cube.WaitMToMte1();
           cube.WaitMToFix();
-          cube.StoreFp32Gm(tmGm, C0, D, D, D);
+          cube.StoreFp32Gm(tmGm, C0, M, D, D);
           cube.WaitFixToM();
         }
 
@@ -1113,22 +1168,23 @@ __aicore__ inline void RunFsCpScanFusedMix(
     const int32_t peerShift = static_cast<int32_t>(isBwd ? (cpRank - 1U) : (cpRank + 1U));
     __gm__ float *recvShiftB = reinterpret_cast<__gm__ float *>(commRecv + cl.recvShiftBOff);
 
-    for (uint32_t h = logicalCore; h < H; h += logicalCount) {
-      const uint64_t headOff = static_cast<uint64_t>(h) * MAT;
-      const uint64_t halfOff = headOff + static_cast<uint64_t>(sub) * HALF_MAT;
-
-      // Step 0 (Backward only, ranks > 0): init sendB = cast(dh0[0]), sendM = UNTRANSPOSED mSrc (zero scalar transpose!)
-      if (isBwd && cpRank > 0U) {
-        TPipe pipe;
-        TBuf<TPosition::VECCALC> buf;
-        pipe.InitBuffer(buf, 2U * HALF_BYTES);
-        auto a = buf.GetWithOffset<float>(HALF_MAT, 0U);
-        auto b = buf.GetWithOffset<float>(HALF_MAT, HALF_BYTES);
+    // Step 0 (Backward only, ranks > 0): init sendB = cast(dh0[0]), sendM = UNTRANSPOSED mSrc
+    if (isBwd && cpRank > 0U && numJobs > 0U) {
+      TPipe pipe;
+      TBuf<TPosition::VECCALC> buf;
+      pipe.InitBuffer(buf, 2U * HALF_BYTES);
+      auto a = buf.GetWithOffset<float>(HALF_MAT, 0U);
+      auto b = buf.GetWithOffset<float>(HALF_MAT, HALF_BYTES);
+      for (uint32_t j = 0U; j < numJobs; ++j) {
+        const bool isHalf = (jobIsHalf[j] != 0U);
+        if (isHalf && sub != 0U) continue;
+        const uint32_t h = jobH[j];
+        const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+        const uint64_t halfOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
 
         GlobalTensor<float> sbGm, smGm;
         sbGm.SetGlobalBuffer(curB + halfOff, HALF_MAT);
         smGm.SetGlobalBuffer(curM + halfOff, HALF_MAT);
-
         if (hasInPrefix) {
           GlobalTensor<bfloat16_t> dhGm;
           dhGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(cpDh0Addr) + halfOff, HALF_MAT);
@@ -1157,87 +1213,143 @@ __aicore__ inline void RunFsCpScanFusedMix(
           DataCopy(smGm, a, HALF_MAT);
         }
         PipeBarrier<PIPE_ALL>();
-        pipe.Destroy();
       }
+      pipe.Destroy();
+    }
+    if (useSplitTail && isBwd && cpRank > 0U) {
+      SyncAll();
+    }
 
-      // Rounds 0..numRounds-1: per-head fine-grained SHMEM put_signal + AIC Cube compose + AIV add
-      for (uint32_t r = 0U; r < numRounds; ++r) {
-        const uint32_t dist = 1U << r;
-        const bool canSend = isBwd
-            ? (cpRank > dist)
-            : (cpRank + dist + 1U < cpSize);
-        const bool canRecv = isBwd
-            ? (cpRank > 0U && cpRank + dist < cpSize)
-            : (cpRank >= dist && cpRank + 1U < cpSize);
-        const bool needM = (dist << 1U) < cpSize;
-        __gm__ int32_t *sig = CpSigPtr(commRecv, cl, CpScanSigSlot(H, r, h, sub));
+    // Rounds 0..numRounds-1: Round-outer SHMEM put_signal burst across all core jobs, then wait + Cube + AIV add
+    for (uint32_t r = 0U; r < numRounds; ++r) {
+      const uint32_t dist = 1U << r;
+      const bool canSend = isBwd
+          ? (cpRank > dist)
+          : (cpRank + dist + 1U < cpSize);
+      const bool canRecv = isBwd
+          ? (cpRank > 0U && cpRank + dist < cpSize)
+          : (cpRank >= dist && cpRank + 1U < cpSize);
+      const bool needM = (dist << 1U) < cpSize;
+      const uint64_t rOff = cl.recvRoundsOff + static_cast<uint64_t>(r) * cl.recvRoundStride;
+      __gm__ float *dstM = reinterpret_cast<__gm__ float *>(commRecv + rOff);
+      __gm__ float *dstB = reinterpret_cast<__gm__ float *>(commRecv + rOff + cl.stateMatBytes);
 
-        if (canSend) {
-          const int32_t dstPeer = static_cast<int32_t>(isBwd ? (cpRank - dist) : (cpRank + dist));
-          const uint64_t rOff = cl.recvRoundsOff + static_cast<uint64_t>(r) * cl.recvRoundStride;
-          __gm__ float *dstM = reinterpret_cast<__gm__ float *>(commRecv + rOff);
-          __gm__ float *dstB = reinterpret_cast<__gm__ float *>(commRecv + rOff + cl.stateMatBytes);
+      if (canSend) {
+        const int32_t dstPeer = static_cast<int32_t>(isBwd ? (cpRank - dist) : (cpRank + dist));
+        for (uint32_t j = 0U; j < numJobs; ++j) {
+          const bool isHalf = (jobIsHalf[j] != 0U);
+          if (isHalf && sub != 0U) continue;
+          const uint32_t h = jobH[j];
+          const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+          const uint64_t halfOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
+          __gm__ int32_t *sig = CpSigPtr(commRecv, cl, CpScanSigSlot(H, r, h, myHalf));
           if (needM) {
             tp::put(dstM + halfOff, curM + halfOff, HALF_BYTES, dstPeer);
           }
           tp::put_signal(dstB + halfOff, curB + halfOff, HALF_BYTES, sig, gen, tp::SignalOp::Set, dstPeer);
         }
+      }
 
-        if (canRecv) {
-          tp::signal_wait(sig, tp::CompareOp::GreaterEqual, gen);
+      if (canRecv) {
+        // Phase A: signal_wait + AIC Cube matmuls -> writes tmpB/tmpM (never modifies curM!)
+        for (uint32_t j = 0U; j < numJobs; ++j) {
+          const uint32_t h = jobH[j];
+          // sub=0 waits for half 0, sub=1 waits for half 1 -> CrossCoreSetFlag(0) guarantees full 128x128 arrived!
+          __gm__ int32_t *sigWait = CpSigPtr(commRecv, cl, CpScanSigSlot(H, r, h, sub));
+          tp::signal_wait(sigWait, tp::CompareOp::GreaterEqual, gen);
           CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
           CrossCoreWaitFlag<0x2, PIPE_MTE2>(1);
-
+        }
+        // In Backward split-tail, both cores sharing tailH read full 128x128 curM in Phase A;
+        // barrier before overwriting curM guarantees zero read-after-write hazard across peer cores.
+        if (useSplitTail && isBwd && needM) {
+          SyncAll();
+        }
+        // Phase B: Single TPipe scope for AIV curB += tmpB and curM = tmpM across all core jobs
+        if (numJobs > 0U) {
           TPipe pipe;
           TBuf<TPosition::VECCALC> buf;
           pipe.InitBuffer(buf, 2U * HALF_BYTES);
           auto a = buf.GetWithOffset<float>(HALF_MAT, 0U);
           auto b = buf.GetWithOffset<float>(HALF_MAT, HALF_BYTES);
+          for (uint32_t j = 0U; j < numJobs; ++j) {
+            const bool isHalf = (jobIsHalf[j] != 0U);
+            if (isHalf && sub != 0U) continue;
+            const uint32_t h = jobH[j];
+            const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+            const uint64_t halfOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
 
-          GlobalTensor<float> cbGm, tbGm;
-          cbGm.SetGlobalBuffer(curB + halfOff, HALF_MAT);
-          tbGm.SetGlobalBuffer(tmpB + halfOff, HALF_MAT);
-          DataCopy(a, cbGm, HALF_MAT);
-          DataCopy(b, tbGm, HALF_MAT);
-          PipeBarrier<PIPE_ALL>();
-          Add(a, a, b, HALF_MAT);
-          PipeBarrier<PIPE_ALL>();
-          DataCopy(cbGm, a, HALF_MAT);
-          PipeBarrier<PIPE_ALL>();
-          if (needM) {
-            GlobalTensor<float> cmGm, tmGm;
-            cmGm.SetGlobalBuffer(curM + halfOff, HALF_MAT);
-            tmGm.SetGlobalBuffer(tmpM + halfOff, HALF_MAT);
-            DataCopy(a, tmGm, HALF_MAT);
+            GlobalTensor<float> cbGm, tbGm;
+            cbGm.SetGlobalBuffer(curB + halfOff, HALF_MAT);
+            tbGm.SetGlobalBuffer(tmpB + halfOff, HALF_MAT);
+            DataCopy(a, cbGm, HALF_MAT);
+            DataCopy(b, tbGm, HALF_MAT);
             PipeBarrier<PIPE_ALL>();
-            DataCopy(cmGm, a, HALF_MAT);
+            Add(a, a, b, HALF_MAT);
             PipeBarrier<PIPE_ALL>();
+            DataCopy(cbGm, a, HALF_MAT);
+            PipeBarrier<PIPE_ALL>();
+            if (needM) {
+              GlobalTensor<float> cmGm, tmGm;
+              cmGm.SetGlobalBuffer(curM + halfOff, HALF_MAT);
+              tmGm.SetGlobalBuffer(tmpM + halfOff, HALF_MAT);
+              DataCopy(a, tmGm, HALF_MAT);
+              PipeBarrier<PIPE_ALL>();
+              DataCopy(cmGm, a, HALF_MAT);
+              PipeBarrier<PIPE_ALL>();
+            }
           }
           pipe.Destroy();
         }
+        if (useSplitTail && isBwd && needM) {
+          SyncAll();
+        }
       }
+    }
 
-      // Final Exclusive Shift for head h: send curB -> peerShift, unpack -> cpInitState / cpDht
-      __gm__ int32_t *sigShift = CpSigPtr(commRecv, cl, CpScanSigSlot(H, FS_CP_MAX_SCAN_ROUNDS, h, sub));
-      if (canSendShift) {
+    // Final Exclusive Shift: burst put_signal across all core jobs, then wait + unpack in one TPipe scope
+    if (canSendShift) {
+      for (uint32_t j = 0U; j < numJobs; ++j) {
+        const bool isHalf = (jobIsHalf[j] != 0U);
+        if (isHalf && sub != 0U) continue;
+        const uint32_t h = jobH[j];
+        const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+        const uint64_t halfOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
+        __gm__ int32_t *sigShift = CpSigPtr(commRecv, cl, CpScanSigSlot(H, FS_CP_MAX_SCAN_ROUNDS, h, myHalf));
         tp::put_signal(recvShiftB + halfOff, curB + halfOff, HALF_BYTES,
                        sigShift, gen, tp::SignalOp::Set, peerShift);
       }
-      if (canRecvShift) {
+    }
+    if (canRecvShift) {
+      for (uint32_t j = 0U; j < numJobs; ++j) {
+        const bool isHalf = (jobIsHalf[j] != 0U);
+        if (isHalf && sub != 0U) continue;
+        const uint32_t h = jobH[j];
+        const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+        __gm__ int32_t *sigShift = CpSigPtr(commRecv, cl, CpScanSigSlot(H, FS_CP_MAX_SCAN_ROUNDS, h, myHalf));
         tp::signal_wait(sigShift, tp::CompareOp::GreaterEqual, gen);
       }
+    }
 
-      {
-        TPipe pipe;
-        TBuf<TPosition::VECCALC> buf;
-        pipe.InitBuffer(buf, 2U * HALF_BYTES);
-        auto a = buf.GetWithOffset<float>(HALF_MAT, 0U);
-        auto b = buf.GetWithOffset<float>(HALF_MAT, HALF_BYTES);
+    if (numJobs > 0U) {
+      TPipe pipe;
+      TBuf<TPosition::VECCALC> buf;
+      pipe.InitBuffer(buf, 2U * HALF_BYTES);
+      auto a = buf.GetWithOffset<float>(HALF_MAT, 0U);
+      auto b = buf.GetWithOffset<float>(HALF_MAT, HALF_BYTES);
+
+      for (uint32_t j = 0U; j < numJobs; ++j) {
+        const bool isHalf = (jobIsHalf[j] != 0U);
+        if (isHalf && sub != 0U) continue;
+        const uint32_t h = jobH[j];
+        const uint32_t myHalf = isHalf ? static_cast<uint32_t>(jobHalfIdx[j]) : sub;
+        const uint64_t halfOff = static_cast<uint64_t>(h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
 
         if (!isBwd) {
           __gm__ float *dst = reinterpret_cast<__gm__ float *>(dstStateOutAddr);
+          // Opt #1: Forward Pass 2 only reads doc 0 (s==0) when seqNum > 1 and !storeFinal.
           for (uint32_t s = 0U; s < seqNum; ++s) {
-            const uint64_t dOff = (static_cast<uint64_t>(s) * H + h) * MAT + static_cast<uint64_t>(sub) * HALF_MAT;
+            const uint64_t dOff = (static_cast<uint64_t>(s) * H + h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
             GlobalTensor<float> dGm;
             dGm.SetGlobalBuffer(dst + dOff, HALF_MAT);
             if (s == 0U && canRecvShift && hasBoundaryActive) {
@@ -1257,8 +1369,11 @@ __aicore__ inline void RunFsCpScanFusedMix(
         } else {
           __gm__ bfloat16_t *dst = reinterpret_cast<__gm__ bfloat16_t *>(dstStateOutAddr);
           auto bf = b.ReinterpretCast<bfloat16_t>();
-          for (uint32_t s = 0U; s < seqNum; ++s) {
-            const uint64_t dOff = (static_cast<uint64_t>(s) * H + h) * MAT + static_cast<uint64_t>(sub) * HALF_MAT;
+          // Opt #1: on cpRank > 0, Pass 2 only replays s == seqNum - 1; on cpRank == 0 (skipped Pass 1),
+          // Pass 2 runs all docs 0..seqNum-1 so docs 0..seqNum-2 must be zeroed.
+          const uint32_t sBegin = (cpRank > 0U && seqNum > 0U) ? (seqNum - 1U) : 0U;
+          for (uint32_t s = sBegin; s < seqNum; ++s) {
+            const uint64_t dOff = (static_cast<uint64_t>(s) * H + h) * MAT + static_cast<uint64_t>(myHalf) * HALF_MAT;
             GlobalTensor<bfloat16_t> dGm;
             dGm.SetGlobalBuffer(dst + dOff, HALF_MAT);
             if (s + 1U == seqNum && canRecvShift && hasBoundaryActive) {
@@ -1278,9 +1393,9 @@ __aicore__ inline void RunFsCpScanFusedMix(
             }
           }
         }
-        PipeBarrier<PIPE_ALL>();
-        pipe.Destroy();
       }
+      PipeBarrier<PIPE_ALL>();
+      pipe.Destroy();
     }
   }
 #endif
