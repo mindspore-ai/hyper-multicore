@@ -158,7 +158,7 @@ def test_preset_is_cached_outside_forward(monkeypatch):
         closing(MegaMoeExperts(**model, preset="aiv_bound")),
         patch.object(layer, "_prepare_invocation", return_value=nullcontext((None, None, None, None))),
         patch.object(layer._backend, "forward"),
-        patch("hyper_multicore.modules.mega_moe.module.resolve_preset", side_effect=AssertionError),
+        patch("hyper_multicore.modules.mega_moe.configuration.resolve_preset", side_effect=AssertionError),
     ):
         assert preset._load_preset.cache_info().misses == 1
         for _ in range(3):

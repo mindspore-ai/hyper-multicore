@@ -4,7 +4,9 @@ HotReplica 根据逻辑路由计数在 Host 或设备上规划执行配额。Meg
 
 ## 设计目标与整体结构
 
-核心目标：降低最繁忙 EP rank 的计算与接收负载；将复制与梯度归回开销纳入成本决策（自动模式允许保持原属）；保持逻辑专家、源 token、概率及参数归属语义不变；以投影级就绪和分块 dW 通知实现通算重叠。当前成本模型为启发式估计，不作全形状不退化的数学保证。
+规划器估计最繁忙 rank 的计算与接收负载，并计入权重复制和梯度归并的成本。自动模式可以保留原属布局。执行器保持逻辑专家、源 token、概率和参数归属不变，利用投影级就绪事件和分块 dW 通知掩盖通信。成本估计依赖形状和实际路由，部分负载仍可能变慢。
+
+新旧入口先在构造阶段解析成同一份执行配置。这里确定通信精度、归约顺序和调度方式，再按 EP 拓扑计算槽位与接收上界。保留是否显式要求融合的标记，用于区分工作空间不足时应报错还是改用独立设备规划。首次调用按输入所在设备绑定权重布局和梯度协议，所有成员确认成功后才发布共享资源。
 
 | 层次 | 输入 | 输出与职责 |
 | --- | --- | --- |
@@ -143,7 +145,8 @@ A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 parti
 
 | 职责 | 当前入口 |
 | --- | --- |
-| 稳定入口与预算 | [routing.py](../../hyper_multicore/modules/mega_moe/routing.py)、[config.py](../../hyper_multicore/modules/mega_moe/hot_replica/config.py) |
+| 入口与执行配置 | [routing.py](../../hyper_multicore/modules/mega_moe/routing.py)、[configuration.py](../../hyper_multicore/modules/mega_moe/configuration.py) |
+| 放置策略与接收预算 | [config.py](../../hyper_multicore/modules/mega_moe/hot_replica/config.py) |
 | 跨精度设备落位与缓冲区 | [device_route.py](../../hyper_multicore/modules/mega_moe/hot_replica/device_route.py)、[pool.py](../../hyper_multicore/modules/mega_moe/hot_replica/pool.py) |
 | BF16 角色与重放 | [bf16_device.cpp](../../hyper_multicore/modules/mega_moe/hot_replica/csrc/bf16_device.cpp)、[replay.py](../../hyper_multicore/modules/mega_moe/backends/bf16/replay.py) |
 | 自定义策略 | [experimental](../../hyper_multicore/experimental/__init__.py)、[planner/api.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/api.py) |
