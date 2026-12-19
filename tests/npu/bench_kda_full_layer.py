@@ -258,7 +258,7 @@ class FullKdaLayer(nn.Module):
         if self.backend == "fla_allgather":
             o_core = self._run_fla_allgather_core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens)
             return self.o_proj(o_core)
-        out = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens, o_proj_weight=o_w)
+        out = self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens, o_proj_weight=o_w) if o_w is not None else self.core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=cu_seqlens)
         return out if o_w is not None else self.o_proj(out)
 
     def forward_core_only(
