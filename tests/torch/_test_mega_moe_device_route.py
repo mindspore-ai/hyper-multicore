@@ -32,6 +32,7 @@ from hyper_multicore.experimental import (
 )
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
+from hyper_multicore.modules.mega_moe import configuration
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
 from hyper_multicore.modules.mega_moe.hot_replica.device_route import DeviceReplicaRoute
@@ -810,13 +811,13 @@ def _replay_pair(options, mode, fuse_permutations):
         reference = transport
 
     recompute = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
-    resolve = MegaMoeExperts._resolve_specification  # pylint: disable=protected-access
+    resolve = configuration._resolve_capacity  # pylint: disable=protected-access
 
     def _unfused(specification):
         return resolve({**specification, "fuse_token_permute": False, "fuse_token_unpermute": False})
 
     unfused_pull = fuse_permutations and not indexed_push
-    override = patch.object(MegaMoeExperts, "_resolve_specification", side_effect=_unfused)
+    override = patch.object(configuration, "_resolve_capacity", side_effect=_unfused)
     with override if unfused_pull else nullcontext():
         baseline = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(**reference),
                                   recompute_options=recompute if fuse_permutations else None)

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Precision-independent workspace, lease and distributed resource ownership."""
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -121,23 +121,27 @@ def _require_mx(tensor, cube_cores):
 def require_capability(
     tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
     dispatch_mode: str = "push", mx_cube_cores: int | None = None, device_planner: bool = False,
+    prepare_workspace: Callable[[], None] | None = None,
 ) -> tuple[bool, tuple[int, ...]]:
-    """Agree on the device artifacts and node labels before planning any route."""
-    local_error, bf16_partials = None, False
+    """Converge artifact checks and local workspace sizing before any Heap collective."""
+    local_error, bf16_partials, node = None, False, ""
     try:
         if mx_cube_cores is not None:
             _require_mx(tensor, mx_cube_cores)
         else:
             bf16_partials = _require_bf16(tensor, dispatch_mode=dispatch_mode, device=device_planner)
+        if prepare_workspace is not None:
+            prepare_workspace()
+        try:
+            node = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        node = node or socket.gethostname()
     except Exception as error:  # pylint: disable=broad-exception-caught
         local_error = error
-    try:
-        node = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
-    except OSError:
-        node = ""
     failure = None if local_error is None else _collective.failure_report(local_error)
     reports = _collective.exchange(
-        (bf16_partials, node or socket.gethostname(), failure), group=group,
+        (bf16_partials, node, failure), group=group,
         failure_prefix="HotReplica capability failed while converging ranks",
     )
     capabilities, nodes, failures = zip(*reports)
@@ -146,6 +150,31 @@ def require_capability(
         raise RuntimeError(f"HotReplica capability failed on {details}") from local_error
     labels = {node: rank for rank, node in enumerate(dict.fromkeys(nodes))}
     return all(capabilities), tuple(labels[node] for node in nodes)
+
+
+def _agree_configuration(ep_size, group, manifest, has_ub, local_error):
+    """Use the same first-binding vote even if one device cannot produce its manifest."""
+    failure = None if local_error is None else _collective.failure_report(local_error)
+    reports = [None] * ep_size
+    dist.all_gather_object(reports, (manifest, has_ub, failure), group=group)
+    manifests, capabilities, failures = zip(*reports)
+    if any(failures):
+        details = _collective.format_collective_failures(failures)
+        stage = "device binding" if None in manifests else "UB capacity lookup"
+        raise RuntimeError(f"MegaMoE {stage} failed on {details}") from local_error
+    if any(peer != manifest for peer in manifests):
+        raise ValueError("MegaMoe resource configurations differ across EP ranks")
+    return all(capabilities)
+
+
+def _bind_device(specification, tensor):
+    """Keep local hardware queries ahead of the first workspace collective."""
+    try:
+        return bind_mega_moe_spec(specification, tensor)
+    except Exception as error:
+        if specification["ep_size"] > 1:
+            _agree_configuration(specification["ep_size"], specification["ep_group"], None, False, error)
+        raise
 
 
 class _MegaMoeExecutionResources:
@@ -163,7 +192,7 @@ class _MegaMoeExecutionResources:
     ) -> None:
         """Bind resources once to the first NPU tensor."""
         bound_specification = {**specification, "expert_weight_layout": expert_weight_layout}
-        self.spec = bind_mega_moe_spec(bound_specification, tensor)
+        self.spec = _bind_device(bound_specification, tensor)
         self._token_capacity = self.spec.local_num_tokens
         self._plans = {}
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
@@ -173,20 +202,13 @@ class _MegaMoeExecutionResources:
         placement = specification.get("hot_replica", False)
         device_placement = self.spec.device_replica_planner
         mx_placement = device_placement and self.spec.precision == "mxfp8"
-        replica_bf16_partials = False
-        rank_nodes = ()
-        if placement:
-            replica_bf16_partials, rank_nodes = require_capability(
-                tensor, specification["ep_group"],
-                dispatch_mode=self.spec.dispatch_mode,
-                mx_cube_cores=self.spec.num_cube_cores if mx_placement else None, device_planner=device_placement,
-            )
-            if self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
-                self.spec = replace(self.spec, compact_pull=True)
-        self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+        if placement and self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
+            self.spec = replace(self.spec, compact_pull=True)
+        self.heap_manager = None
         device_class = MXPlacementResources if mx_placement else DeviceBF16Placement
-        bank_bytes = device_class.initial_bank_bytes(self, tensor, specification) if device_placement else 0
-        added_specifications = self._reserve_workspace(tensor, active_specifications, has_route_ub, bank_bytes)
+        added_specifications, replica_bf16_partials, rank_nodes = self._reserve_workspace(
+            tensor, specification, active_specifications, has_route_ub, device_class,
+        )
         attached = False
         self.plan = None
         self.workspace = None
@@ -244,22 +266,38 @@ class _MegaMoeExecutionResources:
         self._closed = False
         self._workspace_closed = False
 
-    def _reserve_workspace(self, tensor, active_specifications, has_route_ub, bank_bytes):
-        """Reserve compatible workspace layouts and the initial replica bank before attaching a runtime."""
-        has_indexed_dispatch = any(item.get("fuse_token_permute") for item in active_specifications)
-        allow_indexed_dispatch = not has_indexed_dispatch or (
-            has_route_ub and moe_transport.can_reserve_indexed_dispatch()
-        )
-        reservations = tuple(
-            (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed_dispatch))
-            for item in active_specifications
-        )
-        return self.heap_manager.reserve(
+    def _reserve_workspace(self, tensor, specification, active_specifications, has_route_ub, device_class):
+        """Size locally in the HotReplica vote, then enter Heap reservation on every rank."""
+        reservations, bank_bytes = (), 0
+
+        def prepare():
+            nonlocal reservations, bank_bytes
+            self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+            if self.spec.device_replica_planner:
+                bank_bytes = device_class.initial_bank_bytes(self, tensor, specification)
+            has_indexed = any(item.get("fuse_token_permute") for item in active_specifications)
+            allow_indexed = not has_indexed or (has_route_ub and moe_transport.can_reserve_indexed_dispatch())
+            reservations = tuple(
+                (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=allow_indexed))
+                for item in active_specifications
+            )
+
+        partials, nodes = False, ()
+        if specification.get("hot_replica", False):
+            partials, nodes = require_capability(
+                tensor, self.spec.ep_group, dispatch_mode=self.spec.dispatch_mode,
+                mx_cube_cores=self.spec.num_cube_cores if device_class is MXPlacementResources else None,
+                device_planner=self.spec.device_replica_planner, prepare_workspace=prepare,
+            )
+        else:
+            prepare()
+        added = self.heap_manager.reserve(
             reservations,
             initial_bank_bytes=bank_bytes,
             allow_resize=any(item.get("dispatch_mode", "push") == "push" or item.get("auto_tokens", False)
                              for item in active_specifications),
         )
+        return added, partials, nodes
 
     def route_spec(self, experts: int | None) -> MegaMoeSpec:
         """Change the graph's logical width within the same physical workspace."""
@@ -384,16 +422,7 @@ class _MegaMoeExecutionResources:
         if self.spec.architecture == 3510:
             manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"),
                         os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE", "auto"), manifest[-1])
-        failure = None if local_error is None else _collective.failure_report(local_error)
-        reports = [None] * self.spec.ep_size
-        dist.all_gather_object(reports, (manifest, has_ub, failure), group=self.spec.ep_group)
-        if any(report[0] != manifest for report in reports):
-            raise ValueError("MegaMoe resource configurations differ across EP ranks")
-        _, capabilities, failures = zip(*reports)
-        if any(failures):
-            details = _collective.format_collective_failures(failures)
-            raise RuntimeError(f"MegaMoE UB capacity lookup failed on {details}") from local_error
-        return all(capabilities)
+        return _agree_configuration(self.spec.ep_size, self.spec.ep_group, manifest, has_ub, local_error)
 
     def close(self) -> None:
         """Release the workspace and leave the shared SHMEM lifecycle."""

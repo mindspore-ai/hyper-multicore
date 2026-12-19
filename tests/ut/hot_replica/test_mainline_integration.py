@@ -301,6 +301,73 @@ def test_staged_binding_rejects_gradient_return():
     pool.claim.assert_not_called()
 
 
+def test_device_binding_failure_joins_the_configuration_vote():
+    """Both the failing device and a healthy peer reject before capability or heap setup."""
+    group = object()
+    options = {"ep_group": group, "ep_size": 2, "hot_replica": True, "device_replica_planner": True}
+    valid = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, expert_weight_layout="EIO",
+                            architecture=2201)
+    reports = []
+
+    def exchange(output, local, **kwargs):
+        assert kwargs["group"] is group
+        reports.append(local)
+        output[:] = [reports[0], local if len(reports) == 2 else (("peer",), True, None)]
+
+    error = RuntimeError("device probe failed")
+    with (
+        patch.object(resource_module, "bind_mega_moe_spec", side_effect=[error, valid]),
+        patch.object(resource_module, "device_ub_bytes", return_value=256 * 1024),
+        patch.object(resource_module.dist, "all_gather_object", side_effect=exchange),
+        patch.object(resource_module, "require_capability") as gate,
+        patch.object(resource_module, "_get_heap_manager") as heap,
+    ):
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="device binding failed on rank=0.*device probe failed"):
+                resource_module._MegaMoeExecutionResources(
+                    options, SimpleNamespace(device="cpu:0"), expert_weight_layout="EIO",
+                    shared=False, active_specifications=(options,),
+                )
+    assert len(reports) == 2
+    gate.assert_not_called()
+    heap.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["manager", "bank", "layout"])
+def test_replica_workspace_failure_joins_capability_vote(stage):
+    """Do not let peers enter a Heap collective after local sizing fails."""
+    group, manager = object(), Mock()
+    options = {"ep_group": group, "ep_size": 2, "hot_replica": True, "device_replica_planner": True}
+    spec = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, architecture=3510,
+                           precision="bf16", device_replica_planner=True, dispatch_mode="push")
+    owner = resource_module._MegaMoeExecutionResources
+    reports = []
+
+    def exchange(local, **kwargs):
+        assert kwargs["group"] is group
+        reports.append(local)
+        return [reports[0], local if len(reports) == 2 else (False, "peer", None)]
+
+    def attempt(step, result):
+        return [RuntimeError("sizing failed"), result] if step == stage else [result, result]
+
+    with (
+        patch.object(resource_module, "bind_mega_moe_spec", return_value=spec),
+        patch.object(owner, "_validate_distributed_configuration", return_value=True),
+        patch.object(resource_module, "_require_bf16", return_value=False),
+        patch.object(resource_module, "_get_heap_manager", side_effect=attempt("manager", manager)),
+        patch.object(resource_module.DeviceBF16Placement, "initial_bank_bytes", side_effect=attempt("bank", 4096)),
+        patch.object(resource_module, "_workspace_layout", side_effect=attempt("layout", object())),
+        patch.object(resource_module._collective, "exchange", side_effect=exchange),
+    ):
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="HotReplica capability failed on rank=0.*sizing failed"):
+                owner(options, torch.empty(1, 1), expert_weight_layout="EIO",
+                      shared=False, active_specifications=(options,))
+    assert len(reports) == 2
+    manager.reserve.assert_not_called()
+
+
 def test_configuration_mismatch_fails_before_optional_capability_collective():
     """A disagreement on custom planner settings must precede HotReplica collectives."""
     cls = resource_module._MegaMoeExecutionResources

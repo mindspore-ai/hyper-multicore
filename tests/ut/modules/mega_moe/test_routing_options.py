@@ -226,3 +226,15 @@ def test_legacy_wave_keeps_base_transport_and_order(topology, monkeypatch):
         assert layer.token_reduction == "default"
         assert _spec(layer)["forward_dispatch_dtype"] == "bf16"
         assert _spec(layer)["dispatch_mode"] == "pull"
+
+
+@pytest.mark.parametrize("key", ["hidden_size", "num_experts", "top_k"])
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+def test_replica_shape_is_validated_before_planning(topology, key, planner):
+    """Reject non-integer dimensions before planner-specific arithmetic."""
+    topology[key] = str(topology[key])
+    with pytest.raises(ValueError, match=key + " must be a positive integer"):
+        MegaMoeExperts(
+            **topology, numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+            routing_options=MegaMoeRoutingOptions(planner=planner),
+        )

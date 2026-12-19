@@ -18,14 +18,16 @@ from dataclasses import dataclass, replace
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
-from .hot_replica.config import resolve_replica_options, supports_indexed_replica
+from .hot_replica.config import (
+    check_indexed_scratch, resolve_replica_options, resolve_replica_receive_bound, supports_indexed_replica,
+)
 from .hot_replica.planner.moonep import MoonEPPlanner
 from .numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation
 from .preset import apply_tuning_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
 from .routing import apply_routing_options
 from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
-from .spec import _COMMUNICATION_SPLIT
+from .spec import _COMMUNICATION_SPLIT, _align_capacity, _grow_source_capacity, _resolve_capacity_factors
 from .transport import requested_transport
 
 
@@ -170,6 +172,65 @@ def _validate_dispatch_options(tuning, indexed, numerics, recompute):
     _validate_replay_precision(tuning.input_replay_dtype, dispatch_dtype, recompute)
 
 
+def _validate_topology(hidden_size, intermediate_size, num_experts, top_k, ep_size, tuning):
+    """Validate static shape and topology values before allocation."""
+    values = {
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_experts": num_experts,
+        "top_k": top_k,
+        "ep_size": ep_size,
+    }
+    for name, value in values.items():
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    if top_k > num_experts:
+        raise ValueError(
+            f"top_k ({top_k}) cannot exceed num_experts ({num_experts})."
+        )
+    if num_experts % ep_size:
+        raise ValueError(
+            f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size})."
+        )
+    for name, split in (("dispatch_split", tuning.dispatch_split), ("combine_split", tuning.combine_split)):
+        if (not isinstance(split, int) or isinstance(split, bool)
+                or split <= 0 or split % _COMMUNICATION_SPLIT):
+            raise ValueError(
+                f"{name} must be a positive integer multiple of {_COMMUNICATION_SPLIT}, got {split!r}.")
+
+
+def _resolve_capacity(specification):
+    """Keep logical token bounds distinct from aligned and preallocated workspace sizes."""
+    initial_capacity_factor, capacity_growth_factor = _resolve_capacity_factors(
+        specification["dispatch_mode"],
+        specification["initial_capacity_factor"],
+        specification["capacity_growth_factor"],
+    )
+    if specification["route_mode"] == "bounded_device":
+        if specification["device_replica_planner"]:
+            bound = specification["device_route_token_bound"]
+            if bound is None:
+                dtype = specification["precision"].upper()
+                raise ValueError(f"Bounded {dtype} HotReplica requires device_route_token_bound")
+            specification.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
+        elif specification["dispatch_mode"] != "pull" and not specification["fuse_token_permute"]:
+            raise ValueError("MegaMoE device routing requires Pull dispatch or indexed MXFP8 Push")
+    if (specification["precision"] == "mxfp8" and specification["apply_probs_before_fc2"]
+            and specification["top_k"] > 512):
+        raise ValueError("MXFP8 FC2 preweighting requires top_k <= 512 for output restoration")
+    local_num_tokens = specification["local_num_tokens"]
+    if specification["dispatch_mode"] == "pull" and initial_capacity_factor > 1.0:
+        local_num_tokens = _grow_source_capacity(
+            local_num_tokens, local_num_tokens, initial_capacity_factor,
+            specification["hidden_size"], specification["top_k"],
+        )
+    return {
+        **specification,
+        "local_num_tokens": local_num_tokens,
+        "initial_capacity_factor": initial_capacity_factor,
+        "capacity_growth_factor": capacity_growth_factor,
+    }
+
 def resolve_expert_options(
     *, precision, activation, numerics_options, tuning_options, routing_options, recompute_options,
     shared_intermediate_size, preset,
@@ -227,6 +288,7 @@ class ExpertOptions:
     def specification(self, *, hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group):
         """Combine the selected execution path and topology in the shared resource specification."""
         tuning, scheduler = self.tuning, self.scheduler
+        _validate_topology(hidden_size, intermediate_size, num_experts, top_k, ep_size, tuning)
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, self.precision, self.shared_intermediate_size, indexed=self.indexed,
         )
@@ -289,6 +351,11 @@ class ExpertOptions:
         if spec["device_replica_planner"] and self.precision == "mxfp8":
             self._configure_mx_replica(spec)
         spec["auto_tokens"] = True
+        spec = _resolve_capacity(spec)
+        if spec["device_replica_planner"]:
+            resolve_replica_receive_bound(spec, planner)
+            if spec["fuse_route_metadata"]:
+                check_indexed_scratch(spec, self.explicit_fusion)
         return spec
 
     def _configure_mx_replica(self, spec):

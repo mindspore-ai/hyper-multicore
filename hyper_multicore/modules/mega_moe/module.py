@@ -41,14 +41,7 @@ from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
-from .hot_replica.config import check_indexed_scratch, resolve_replica_receive_bound
 from .routing import MegaMoeRoutingOptions
-from .spec import (
-    _COMMUNICATION_SPLIT,
-    _align_capacity,
-    _grow_source_capacity,
-    _resolve_capacity_factors,
-)
 from .preset import DEFAULT_PRESET
 from .recompute import MegaMoeRecomputeOptions
 from .configuration import resolve_expert_options
@@ -167,11 +160,6 @@ class MegaMoeExperts(MulticoreModule):
             hidden_size=hidden_size, intermediate_size=intermediate_size, num_experts=num_experts, top_k=top_k,
             ep_size=_resolve_ep_size(ep_group), ep_group=ep_group,
         )
-        specification = self._resolve_specification(specification)
-        if specification["device_replica_planner"]:
-            resolve_replica_receive_bound(specification, planner)
-            if specification["fuse_route_metadata"]:
-                check_indexed_scratch(specification, options.explicit_fusion)
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(
@@ -224,91 +212,6 @@ class MegaMoeExperts(MulticoreModule):
         """Return the Top-K summation policy for routed outputs and input gradients."""
         return self._resource_group.specification["token_reduction"]
 
-    @classmethod
-    def _resolve_specification(cls, specification: dict[str, Any]) -> dict[str, Any]:
-        """Validate and normalize configuration before registering an execution owner."""
-        initial_capacity_factor, capacity_growth_factor = _resolve_capacity_factors(
-            specification["dispatch_mode"],
-            specification["initial_capacity_factor"],
-            specification["capacity_growth_factor"],
-        )
-        if specification["route_mode"] == "bounded_device":
-            if specification["device_replica_planner"]:
-                bound = specification["device_route_token_bound"]
-                if bound is None:
-                    dtype = specification["precision"].upper()
-                    raise ValueError(f"Bounded {dtype} HotReplica requires device_route_token_bound")
-                specification.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
-            elif specification["dispatch_mode"] != "pull" and not specification["fuse_token_permute"]:
-                raise ValueError("MegaMoE device routing requires Pull dispatch or indexed MXFP8 Push")
-        cls._validate_topology(
-            local_num_tokens=specification["local_num_tokens"],
-            hidden_size=specification["hidden_size"],
-            intermediate_size=specification["intermediate_size"],
-            num_experts=specification["num_experts"],
-            top_k=specification["top_k"],
-            ep_size=specification["ep_size"],
-            dispatch_split=specification["dispatch_split"],
-            combine_split=specification["combine_split"],
-            auto_tokens=specification.get("auto_tokens", False),
-        )
-        if (specification["precision"] == "mxfp8" and specification["apply_probs_before_fc2"]
-                and specification["top_k"] > 512):
-            raise ValueError("MXFP8 FC2 preweighting requires top_k <= 512 for output restoration")
-        local_num_tokens = specification["local_num_tokens"]
-        if specification["dispatch_mode"] == "pull" and initial_capacity_factor > 1.0:
-            local_num_tokens = _grow_source_capacity(
-                local_num_tokens, local_num_tokens, initial_capacity_factor,
-                specification["hidden_size"], specification["top_k"],
-            )
-        return {
-            **specification,
-            "local_num_tokens": local_num_tokens,
-            "initial_capacity_factor": initial_capacity_factor,
-            "capacity_growth_factor": capacity_growth_factor,
-        }
-
-    @staticmethod
-    def _validate_topology(
-        *,
-        local_num_tokens: int,
-        hidden_size: int,
-        intermediate_size: int,
-        num_experts: int,
-        top_k: int,
-        ep_size: int,
-        dispatch_split: int,
-        combine_split: int,
-        auto_tokens: bool = False,
-    ) -> None:
-        """Validate static shape and topology values before allocation."""
-        values = {
-            "local_num_tokens": local_num_tokens,
-            "hidden_size": hidden_size,
-            "intermediate_size": intermediate_size,
-            "num_experts": num_experts,
-            "top_k": top_k,
-            "ep_size": ep_size,
-        }
-        for name, value in values.items():
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer, got {value!r}.")
-        if top_k > num_experts:
-            raise ValueError(
-                f"top_k ({top_k}) cannot exceed num_experts ({num_experts})."
-            )
-        if num_experts % ep_size:
-            raise ValueError(
-                f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size})."
-            )
-        for name, split in (("dispatch_split", dispatch_split), ("combine_split", combine_split)):
-            if (not isinstance(split, int) or isinstance(split, bool)
-                    or split <= 0 or split % _COMMUNICATION_SPLIT):
-                raise ValueError(
-                    f"{name} must be a positive integer multiple of {_COMMUNICATION_SPLIT}, got {split!r}.")
-            if not auto_tokens and local_num_tokens % split:
-                raise ValueError(f"local_num_tokens ({local_num_tokens}) must be divisible by {name} ({split}).")
-
     def _root_group(self) -> Any:
         """Keep lifecycle coordination within this module's EP group."""
         return self._ep_group
@@ -324,6 +227,20 @@ class MegaMoeExperts(MulticoreModule):
             f"expert_weights must have EIO shapes {self._weight_shapes['EIO']} or "
             f"EOI shapes {self._weight_shapes['EOI']}, got {actual}.")
 
+    def _accepts_fp32_weights(self, device: torch.device) -> bool:
+        """Use the bound accumulation type after the first BF16 replica call."""
+        group = self._resource_group
+        partials = group.specification["partial_weight_grad_dtype"]
+        if partials is not None or not group.specification["device_replica_planner"]:
+            return partials == "float32"
+        if group.resources is not None:
+            return group.resources.spec.partial_weight_grad_dtype == "float32"
+        try:
+            index = device.index if device.index is not None else torch.npu.current_device()
+            return query_npu_arch(index) == 3510
+        except RuntimeError as error:
+            raise _InvalidExpertWeights(f"Cannot resolve the BF16 replica gradient dtype: {error}") from error
+
     def _validate_weight_storage(self, hidden_states, weight1, weight2, layout):
         """Validate device, dtype and layout without reading device values."""
         if (
@@ -334,10 +251,7 @@ class MegaMoeExperts(MulticoreModule):
                 "expert weights and hidden states must be on the same NPU."
             )
         if weight1.dtype != hidden_states.dtype or weight2.dtype != hidden_states.dtype:
-            grad_dtype = self._resource_group.specification["partial_weight_grad_dtype"]
-            fp32 = grad_dtype == "float32" or (
-                self._resource_group.specification["device_replica_planner"] and grad_dtype is None
-                and query_npu_arch(hidden_states.device.index) == 3510)
+            fp32 = self._accepts_fp32_weights(hidden_states.device)
             if not fp32 or weight1.dtype != torch.float32 or weight2.dtype != torch.float32:
                 raise _InvalidExpertWeightType(
                     "BF16 experts require BF16 weights or two FP32 roots with FP32 dW.")

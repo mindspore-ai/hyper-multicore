@@ -404,7 +404,7 @@ class TestMegaMoeExperts(unittest.TestCase):
               card_mark="allcards", essential_mark="unessential")
     def test_indexed_route_uses_the_ep_ub_capability_before_reserving(self) -> None:
         """Use the same ordinary Pull layout on both ranks when either lacks UB information."""
-        tensor = SimpleNamespace(device=torch.device("npu:0"), dtype=torch.bfloat16)
+        tensor = SimpleNamespace(device=torch.device("privateuseone:0"), dtype=torch.bfloat16)
         bound = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 2, "ep", 0, 32, precision="mxfp8",
                             architecture=3510, dispatch_mode="pull", transport_engine=None,
                             fuse_token_permute=True, fuse_token_unpermute=True)
