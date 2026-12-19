@@ -28,6 +28,7 @@ import torch.distributed as dist
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
+from .capacity import _DEFAULT_CAPACITY_FACTOR
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
 
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
 
 
 _COMMUNICATION_SPLIT = 128
-_DEFAULT_CAPACITY_FACTOR = 1.25
 
 
 class SharedForwardStage(str, Enum):
@@ -248,35 +248,6 @@ def _grow_source_capacity(current: int, required: int, factor: float, hidden_siz
     """Size the source token reservation within the descriptor's INT32 range."""
     limit = ((2**31 - 1) // max(hidden_size, top_k) // _COMMUNICATION_SPLIT) * _COMMUNICATION_SPLIT
     return _align_capacity(max(required, math.ceil(min(limit, current * factor))))
-
-
-def _capacity_factor(name: str, value: float | None, default: float = _DEFAULT_CAPACITY_FACTOR) -> float:
-    """Normalize an optional capacity multiplier before binding EP resources."""
-    if value is None:
-        return default
-    try:
-        valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
-        valid = valid_type and math.isfinite(value) and value >= 1.0
-    except OverflowError:
-        valid = False
-    if not valid:
-        raise ValueError(f"{name} must be a finite number at least 1.0, got {value!r}")
-    return float(value)
-
-
-def _resolve_capacity_factors(
-    dispatch_mode: str,
-    initial_capacity_factor: float | None,
-    capacity_growth_factor: float | None,
-) -> tuple[float, float]:
-    """Resolve factors for the initial directional buffer and dynamic growth."""
-    if dispatch_mode not in ("push", "pull"):
-        raise ValueError("dispatch_mode must be push or pull")
-    initial_default = 1.0 if dispatch_mode == "pull" else _DEFAULT_CAPACITY_FACTOR
-    return (
-        _capacity_factor("initial_capacity_factor", initial_capacity_factor, initial_default),
-        _capacity_factor("capacity_growth_factor", capacity_growth_factor),
-    )
 
 
 def _bind_ep_rank(ep_group, ep_size: int) -> int:

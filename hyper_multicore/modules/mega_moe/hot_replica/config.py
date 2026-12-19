@@ -14,7 +14,8 @@
 # ============================================================================
 """Resolve replica policy and capacity before creating shared execution resources."""
 
-from ..spec import MegaMoeSpec, _capacity_factor, _COMMUNICATION_SPLIT
+from ..capacity import _capacity_factor
+from ..spec import MegaMoeSpec, _COMMUNICATION_SPLIT
 from .planner.api import BasePlanner
 from .planner.hot_replica import HotReplicaPlanner
 from .planner.moonep import MoonEPPlanner, moon_receive_rows

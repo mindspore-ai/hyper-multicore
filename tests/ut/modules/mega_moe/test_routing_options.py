@@ -15,7 +15,11 @@
 """Verify the stable device routing API and legacy configuration boundaries."""
 
 from contextlib import closing
-from dataclasses import FrozenInstanceError
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -37,6 +41,64 @@ def _ep_group(monkeypatch):
     """Four EP ranks sharing one group object for resource comparisons."""
     monkeypatch.setattr(module, "_resolve_ep_size", lambda _: 4)
     return {"hidden_size": 512, "intermediate_size": 256, "num_experts": 32, "top_k": 8, "ep_group": object()}
+
+
+def test_route_configuration_before_runtime_import():
+    """Construct the public policies without importing the framework, diagnostic graph or NPU adapter."""
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules.update(torch=None, torch_npu=None)
+import hyper_multicore as hmc
+from hyper_multicore.experimental import HotReplicaPlanner, MoonEPPlanner
+assert set(hmc.__all__) <= set(dir(hmc))
+assert hmc.HotReplicaPlanner is HotReplicaPlanner and hmc.MoonEPPlanner is MoonEPPlanner
+for planner in (HotReplicaPlanner(), MoonEPPlanner()):
+    hmc.MegaMoeRoutingOptions(planner=planner, receive_factor=1.25, token_bound=256)
+assert "hyper_multicore.diagnostics" not in sys.modules
+assert "hyper_multicore._loader" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parents[4])],
+                   check=True, timeout=30)
+
+
+def test_route_planner_value_semantics():
+    """A frozen route keeps its identity under config copies and distinguishes different placements."""
+    hot = HotReplicaPlanner(replica_slots_per_rank=2, preserve_token_order=True)
+    for planner in (hot, MoonEPPlanner()):
+        route = MegaMoeRoutingOptions(planner=planner)
+        assert deepcopy(route) == route
+        assert hash(deepcopy(route)) == hash(route)
+    assert hot != replace(hot, replica_slots_per_rank=1)
+    assert hot != replace(hot, preserve_token_order=False)
+    with pytest.raises(FrozenInstanceError):
+        hot.replica_slots_per_rank = 1
+
+
+def test_restore_experimental_planner_state():
+    """Preserve settings saved before the public dataclass and round-trip them for an older reader."""
+    state = {"_cross_node_cost": 1.5, "_replica_slots_per_rank": 2, "_preserve_token_order": True}
+    planner = HotReplicaPlanner.__new__(HotReplicaPlanner)
+    planner.__setstate__(state)
+    assert planner == HotReplicaPlanner(replica_slots_per_rank=2, cross_node_cost=1.5, preserve_token_order=True)
+    assert planner.__getstate__() == state
+
+
+def test_copy_host_planner_extension():
+    """Host policies can add their own serialized state to the built-in planner."""
+
+    class HostPlanner(HotReplicaPlanner):
+        """Model a host-only planner with an extra policy setting."""
+
+        def __init__(self, policy):
+            super().__init__(replica_slots_per_rank=1)
+            self.policy = policy
+
+    planner = HostPlanner(["local"])
+    restored = deepcopy(planner)
+    assert restored.policy == planner.policy
+    assert restored.policy is not planner.policy
+    assert restored.replica_slots_per_rank == 1
 
 
 def test_routing_immutable():

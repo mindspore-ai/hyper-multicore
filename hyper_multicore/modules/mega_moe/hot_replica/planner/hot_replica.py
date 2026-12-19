@@ -15,6 +15,7 @@
 """Plan one expert placement over validated EP counts."""
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
 from sys import float_info
 
 import numpy as np
@@ -24,46 +25,43 @@ from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 from .receive import ReplicaCost, bf16_cost, receive_limit, receive_percent, select_replica_plan
 
 
+@dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
 class HotReplicaPlanner(BasePlanner):
-    """Choose execution slots without allocating either backend's workspaces."""
+    """Select guest slots and the source order within each physical slot.
 
-    def __init__(
-        self, *, replica_slots_per_rank: int | None = None,
-        cross_node_cost: float | None = None,
-        preserve_token_order: bool = False,
-    ) -> None:
-        """Set placement limits and optionally retain source order within each physical slot."""
+    Omitting replica_slots_per_rank derives a budget from the receive factor.
+    The optional cross-node cost multiplier is specific to host planning.
+    """
+
+    replica_slots_per_rank: int | None = None
+    cross_node_cost: float | None = None
+    preserve_token_order: bool = False
+
+    def __post_init__(self) -> None:
         # Placement settings use exact Python scalar types in their collective configuration key.
         # pylint: disable=unidiomatic-typecheck
-        if replica_slots_per_rank is not None and (
-            type(replica_slots_per_rank) is not int or replica_slots_per_rank <= 0
-        ):
+        slots, cost = self.replica_slots_per_rank, self.cross_node_cost
+        if slots is not None and (type(slots) is not int or slots <= 0):
             raise ValueError("replica_slots_per_rank must be a positive integer")
-        if cross_node_cost is not None:
-            if type(cross_node_cost) not in (int, float) or not 0 < cross_node_cost <= float_info.max:
+        if cost is not None:
+            if type(cost) not in (int, float) or not 0 < cost <= float_info.max:
                 raise ValueError("cross_node_cost must be a finite positive multiplier")
-            cross_node_cost = float(cross_node_cost)
-        if type(preserve_token_order) is not bool:
+            object.__setattr__(self, "cross_node_cost", float(cost))
+        if type(self.preserve_token_order) is not bool:
             raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
-        self._preserve_token_order = preserve_token_order
-        self._replica_slots_per_rank = replica_slots_per_rank
-        self._cross_node_cost = cross_node_cost
 
-    @property
-    def replica_slots_per_rank(self) -> int | None:
-        """Return the optional cap on active guest experts on each rank."""
-        return self._replica_slots_per_rank
+    def __getstate__(self):
+        """Keep serialized settings readable by the original experimental planner."""
+        names = {item.name: "_" + item.name for item in fields(HotReplicaPlanner)}
+        return {names.get(key, key): value for key, value in vars(self).items()}
 
-    @property
-    def cross_node_cost(self) -> float | None:
-        """Return the optional cross-node replica transfer multiplier."""
-        return self._cross_node_cost
-
-    @property
-    def preserve_token_order(self) -> bool:
-        """Keep each physical slot in source rank order, including across transfer waves."""
-        return self._preserve_token_order
+    def __setstate__(self, state):
+        """Restore the private field names used by saved experimental configurations."""
+        names = {"_" + item.name: item.name for item in fields(HotReplicaPlanner)}
+        for key, value in state.items():
+            object.__setattr__(self, names.get(key, key), value)
+        self.__post_init__()
 
     def configuration_key(self) -> str:
         """Include the explicit limits in the configuration agreed by EP ranks."""

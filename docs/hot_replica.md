@@ -113,6 +113,8 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 
 `token_bound` 限制每卡实际输入行数。调度按计算块对齐输入行数，接收硬限仍用未对齐的 `token_bound` 计算。Pull 可以通过 `MegaMoeTuningOptions(initial_capacity_factor=...)` 多预留工作区。额外空间不增加可接收行数，也不改变调度分块。
 
+路由选项与两种内置规划器都是不可变的配置对象。可以在加载 Torch 之前构造它们，复制配置后仍能按字段比较。需要改变一个选项时，可用 `dataclasses.replace` 创建新配置。
+
 同一个模块使用一套路由配置。`routing_options` 可以与 `tuning_options` 的调度、诊断和副本缓冲区选项组合。若后者同时指定规划器、路由模式、容量、方向或通信精度，构造时会报冲突。
 
 ### HotReplicaPlanner

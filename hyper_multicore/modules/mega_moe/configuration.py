@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
+from .capacity import _resolve_capacity_factors
 from .hot_replica.config import (
     check_indexed_scratch, resolve_replica_options, resolve_replica_receive_bound, supports_indexed_replica,
 )
@@ -27,7 +28,7 @@ from .preset import apply_tuning_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
 from .routing import apply_routing_options
 from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
-from .spec import _COMMUNICATION_SPLIT, _align_capacity, _grow_source_capacity, _resolve_capacity_factors
+from .spec import _COMMUNICATION_SPLIT, _align_capacity, _grow_source_capacity
 from .transport import requested_transport
 
 

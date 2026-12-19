@@ -17,9 +17,9 @@
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from .capacity import _capacity_factor
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .hot_replica.planner.moonep import MoonEPPlanner
-from .spec import _capacity_factor
 
 
 @dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
