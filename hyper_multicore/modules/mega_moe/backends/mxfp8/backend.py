@@ -251,6 +251,8 @@ class Resources(_MXResources):
         if not is_forward:
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
+            if spec.input_replay_dtype == "mxfp8" and not (spec.recompute.permute and host.row_plan.replay_slot):
+                raise RuntimeError("An MXFP8 input replay requires a bound backward source")
             host = finalize_backward_vector_schedule(host, spec)
             if spec.indexed_home_experts:
                 events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)

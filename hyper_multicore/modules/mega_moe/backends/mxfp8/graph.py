@@ -620,7 +620,7 @@ def _encode_graph_wave(cfg, graph, spec, task_starts, weight_stages, combine_pat
     wave_descriptor = serialize_token_wave_plan(
         receive_capacity=capacity, local_experts=spec.local_experts, compute_split=wave_rows,
         stage_tasks=((task_starts['quant_dy'],) if requantize_dy else ()) +
-                    ((0xFFFFFFFF,) if forward and quantize_source else ()) +
+                    ((task_starts.get('requantize_x_col', 0xFFFFFFFF),) if forward and quantize_source else ()) +
                     tuple(task_starts[stage] for stage in (*combine_path, *weight_stages)),
         dispatch_task=task_starts['dispatch'], dispatch_split=dispatch.split_value,
         dispatch_size_slot=dispatch.param_positions[3], dispatch_fragments=dispatch_fragments,

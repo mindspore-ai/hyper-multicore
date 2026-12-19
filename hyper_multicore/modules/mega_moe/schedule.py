@@ -139,14 +139,14 @@ def validate_schedule_options(
     return _resolve_priority(options, defaults, shared=shared, replay=replay)
 
 
-def resolve_compute_split(tuning, scheduler, precision):
+def resolve_compute_split(tuning, scheduler, precision, *, indexed=False):
     """Resolve the row granularity before the execution configuration is shared."""
     split = tuning.compute_split
     if scheduler.policy != TOKEN_WAVE:
         if split is not None:
             raise ValueError('compute_split requires MegaMoE policy="token_wave"')
         return None
-    if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and tuning.forward_dispatch_dtype != 'mxfp8'):
+    if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and not indexed):
         raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
     if scheduler.lowering != 'auto':
         raise ValueError('token_wave requires lowering="auto"')
@@ -252,6 +252,10 @@ def _expert_stages(graph, spec, forward, cfg, cube_path=(), deferred_cubes=(), *
         offset += op.task_num
     if 'restore_input_quant' in offsets:
         vectors += ('restore_input_quant',)
+    # In Wave the AIVs consume saved X columns through the row-ready bitmap.
+    # An ordinary copy of the same task would wait on an expert event that Wave never posts.
+    if spec.schedule_policy == TOKEN_WAVE and 'requantize_x_col' in offsets:
+        vectors += ('requantize_x_col',)
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
     if 'requantize_x_col' in offsets:
         ranges['requantize_x_col'] = offsets['requantize_x_col']
@@ -445,7 +449,8 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
                         else [candidate_depth] * len(cubes) + [1] * len(vectors))
     fifo = set(shared_candidates) - window_candidates
-    _defer_input_columns(stages, vectors, fifo)
+    if spec.schedule_policy != TOKEN_WAVE:
+        _defer_input_columns(stages, vectors, fifo)
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=depth,
         vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],

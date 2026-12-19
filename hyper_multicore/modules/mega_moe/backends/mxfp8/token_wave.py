@@ -23,7 +23,7 @@ from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TILES, MxGmmDescriptor
 from ...spec import MegaMoeSpec, token_wave_tile_capacity
 
 _PLAN_MAGIC = 0x4D585756  # MXWV
-_PLAN_VERSION = 7
+_PLAN_VERSION = 8
 TOKEN_WAVE_GMM_TILE = 't6'
 _WAVE_PLAN = struct.Struct('<19I')
 _DISPATCH_ROUTE = struct.Struct('<3I')

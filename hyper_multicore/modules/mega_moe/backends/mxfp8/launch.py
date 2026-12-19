@@ -31,7 +31,8 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 34
+# Indexed Pull reuses the MX replay source and permutation table in the backward launch.
+_MXFP8_ABI_VERSION = 35
 
 
 @lru_cache(maxsize=1)

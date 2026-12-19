@@ -460,20 +460,35 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
         layer.close()
 
 
-@pytest.mark.parametrize('forward,backward,replay,policy,error', [
-    ('mxfp8', 'bf16', 'mxfp8', 'two_expert_pipeline', 'input replay requires permute=True'),
-    ('mxfp8', 'bf16', 'bf16', 'token_wave', 'token_wave with MXFP8'),
-    ('bf16', 'mxfp8', 'bf16', 'token_wave', 'token_wave with MXFP8'),
-])
-def test_invalid_transport_without_input_replay(monkeypatch, forward, backward, replay, policy, error):
-    """Reject replay-only formats or unsupported wave combinations before binding."""
+@pytest.mark.parametrize('policy', ['two_expert_pipeline', 'token_wave'])
+def test_invalid_transport_without_input_replay(monkeypatch, policy):
+    """A requested MX input replay requires permutation recomputation."""
     monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
-    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype=forward,
-                                  backward_dispatch_dtype=backward, input_replay_dtype=replay,
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype='mxfp8',
+                                  backward_dispatch_dtype='bf16', input_replay_dtype='mxfp8',
                                   scheduler=MegaMoeSchedulerOptions(policy=policy))
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match="input replay requires permute=True"):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
                        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
+
+
+@pytest.mark.parametrize('mode', ['push', 'pull'])
+@pytest.mark.parametrize('forward,backward', [('mxfp8', 'bf16'), ('bf16', 'mxfp8'), ('bf16', 'bf16')])
+def test_wave_transport_independent_of_replay(monkeypatch, mode, forward, backward):
+    """A Wave can save columns and choose each indexed transport precision independently."""
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    tuning = MegaMoeTuningOptions(dispatch_mode=mode, forward_dispatch_dtype=forward,
+                                  backward_dispatch_dtype=backward,
+                                  scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
+    layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                           numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
+    try:
+        spec = layer._resource_group.specification
+        assert spec['fuse_token_permute'] and spec['compute_split'] == 256
+        assert (spec['forward_dispatch_dtype'], spec['backward_dispatch_dtype']) == (forward, backward)
+        assert not spec['recompute'].permute
+    finally:
+        layer.close()
 
 
 @pytest.mark.parametrize('forward,replay,error', [

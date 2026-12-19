@@ -67,7 +67,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 ### 有界 MXFP8 索引 Push 和 Pull
 
-上例使用 UDMA 和 FC2 前加权。两种内置规划器在新入口下均可继承 [`aiv_bound` 预设](mega_moe.md#执行预设)。在满足索引条件时，前向 X 默认传 MXFP8，反向 dY 和输入重放 X 默认传 BF16。上例显式选择 MXFP8 重放，以复用前向量化表示。
+上例使用 UDMA 和 FC2 前加权。两种内置规划器在新入口下均可继承 [`aiv_bound` 预设](mega_moe.md#执行预设)。整专家调度满足索引条件时，前向 X 默认传 MXFP8，反向 dY 和输入重放 X 默认传 BF16。上例显式选择 MXFP8 重放，以复用前向量化表示。
 
 整专家调度下的有界索引 Push 和 Pull 可在核内交换计数、规划切分并生成物理偏移。前反向共用落位，调用方无需检查路由是否均衡。全组无副本时没有权重或梯度的跨卡传输，仍会进行规划、维护借入槽和完成事件。
 
@@ -84,6 +84,8 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 - 索引 Dispatch 需要 MXFP8 计算、UDMA 和 FC2 前加权。`forward_dispatch_dtype` 与 `backward_dispatch_dtype` 分开设置。切换 dY 精度可能改变 dW2 的量化输入。
 - `input_replay_dtype="mxfp8"` 要求 `permute=True` 且前向使用 MXFP8 Dispatch。用原始 BF16 X 重放会重新生成列表示，dW1 可能不同。对比 Push 和 Pull 时应固定三项精度。
 - `preset=None` 可保留基础执行配置。关闭梯度记录时，非索引 Push 可在源端将 X 及其 scale 打包为 MXFP8，此优化与上表的训练通信选项独立。
+
+Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(policy="token_wave")` 选择调度，方向与三项精度仍由 `routing_options` 指定。两种内置规划器在索引路径上均支持分块，默认通信精度为 BF16。若显式选择前向 MXFP8 并关闭输入重算，前向会保留反向 dW1 需要的列表示。
 
 ### 融合本地共享专家
 

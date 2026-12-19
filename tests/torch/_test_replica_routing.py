@@ -26,6 +26,7 @@ from hyper_multicore import (
     HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, MegaMoeRoutingOptions,
     MoonEPPlanner,
 )
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from tests.common.multicore._mega_moe_utils import (
     mxfp8_test_device_supported, start_shmem_lifetime, write_evidence,
 )
@@ -44,18 +45,24 @@ def _fixtures(device, rank, peers, local):
         yield hidden, ids.to(device), probs, torch.randn_like(hidden) * .02, counts
 
 
-def _check_replay(options, route, fixtures, weights):
+def _check_replay(options, route, fixtures, weights, *, wave):
     """Require identical routed and shared results under matching wire precisions."""
     with closing(MegaMoeExperts(**options, routing_options=route)) as reference:
         saved = [_outputs_and_grads(reference, *batch, *weights) for batch in fixtures]
+    if wave:
+        scheduler = MegaMoeSchedulerOptions(policy="token_wave")
+        options = dict(options, tuning_options=MegaMoeTuningOptions(scheduler=scheduler, compute_split=256))
     for mode in ("activation", "full"):
         replay = mode == "full"
         recompute = MegaMoeRecomputeOptions(activation=True, permute=replay, shared=mode)
-        test = replace(route, dispatch_mode="pull", input_replay_dtype=route.forward_dispatch_dtype if replay else None)
+        test = replace(route, dispatch_mode="push" if wave and not replay else "pull",
+                       input_replay_dtype=route.forward_dispatch_dtype if replay else None)
         with closing(MegaMoeExperts(**options, routing_options=test, recompute_options=recompute)) as layer:
             _outputs_and_grads(layer, *fixtures[0], *weights)
             spec = layer._resource_group.resources.spec  # pylint: disable=protected-access
-            assert spec.fuse_token_permute and spec.fuse_token_unpermute and spec.fuse_route_metadata
+            assert spec.fuse_token_permute and spec.fuse_token_unpermute and spec.device_replica_planner
+            assert spec.fuse_route_metadata is not wave
+            assert (spec.compute_split == 256) == wave
             assert spec.forward_dispatch_dtype == route.forward_dispatch_dtype
             assert spec.backward_dispatch_dtype == route.backward_dispatch_dtype
             for batch, want in zip(fixtures, saved, strict=True):
@@ -64,7 +71,7 @@ def _check_replay(options, route, fixtures, weights):
                 _compare_replay_gradients(found, want, bitwise=True)
 
 
-def test_shared_replica_replay():
+def _shared_replica_replay(*, wave):
     """Compare receipt, activation and full replay through both public planners."""
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     if not mxfp8_test_device_supported():
@@ -81,11 +88,13 @@ def test_shared_replica_replay():
     shared = weight(256, 512), weight(512, 128)
     cases = []
     for planner, local in ((HotReplicaPlanner(), 6), (MoonEPPlanner(), 8), (MoonEPPlanner(), 6)):
+        if wave and local == 8:
+            continue
         options = {
             "hidden_size": 512, "intermediate_size": 128, "shared_intermediate_size": 128,
             "num_experts": local * peers, "top_k": local, "precision": "mxfp8", "ep_group": dist.group.WORLD,
             "numerics_options": MegaMoeNumericsOptions(
-                apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+                apply_probs_before_fc2=True, partial_weight_grad_dtype="float32", token_reduction="default"),
         }
         routed = weight(local, 512, 256), weight(local, 128, 512)
         batches = list(_fixtures(device, rank, peers, local))
@@ -93,7 +102,17 @@ def test_shared_replica_replay():
             route = MegaMoeRoutingOptions(planner=planner, token_bound=320, dispatch_mode="push",
                                           forward_dispatch_dtype=x, backward_dispatch_dtype=dy)
             print("Replicated and shared", type(planner).__name__, x, dy, flush=True)
-            _check_replay(options, route, batches, (routed, shared))
+            _check_replay(options, route, batches, (routed, shared), wave=wave)
             cases.append((type(planner).__name__, local, x, dy))
-    write_evidence({"shared_replica_replay": cases})
+    write_evidence({"shared_replica_replay": cases, "wave": wave})
     dist.destroy_process_group()
+
+
+def test_shared_replica_replay():
+    """Check shared replay against the saved whole-expert path."""
+    _shared_replica_replay(wave=False)
+
+
+def test_shared_replica_wave():
+    """Cross-check Wave column retention and replay against the same whole-expert reference."""
+    _shared_replica_replay(wave=True)

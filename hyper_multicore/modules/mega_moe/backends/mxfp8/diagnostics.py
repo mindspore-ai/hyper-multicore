@@ -345,7 +345,9 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
     quant, activation, first, last = (('quant_x', 'swiglu_quant', 'up', 'down') if direction == 'forward'
                                       else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
     quantized_forward = direction == 'forward' and spec.forward_dispatch_dtype == 'mxfp8'
-    quant_ops = (activation,) if quantized_forward else (quant, activation)
+    if quantized_forward:
+        quant = 'requantize_x_col'
+    quant_ops = (activation,) if quantized_forward and not host.save_x_columns else (quant, activation)
     quant_stages = tuple(operator_stage_name(graph.get_op(op)) for op in quant_ops)
     wave_stages = tuple(operator_stage_name(graph.get_op(op)) for op in (first, last))
     transport = {}

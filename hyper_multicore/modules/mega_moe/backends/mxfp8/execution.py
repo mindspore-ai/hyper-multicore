@@ -825,7 +825,7 @@ class MXFP8Execution:
         pull = spec.dispatch_mode == 'pull'
         indexed_push = indexed_dispatch and not pull
         quantize_dy = spec.backward_dispatch_dtype == "mxfp8"
-        quantize_x = spec.input_replay_dtype == "mxfp8"
+        quantize_x = spec.recompute.permute and spec.input_replay_dtype == "mxfp8"
         pack_scales = (quantize_dy or quantize_x) and spec.ep_size > 1
         if indexed_push:
             dispatch_records = shared_saved.pop()
@@ -897,14 +897,16 @@ class MXFP8Execution:
             if quantize_x:
                 replay_buffers, packed_dy = _mx_replay_buffers(
                     workspace, spec, original_hidden, shared_rows, mapping, dispatch, capacity)
-                input_replay_source = replay_buffers[1]
             elif indexed_push:
                 # Both replay slots are part of the indexed Push ABI even when dW1 reads saved columns.
                 if original_hidden is None:
                     replay_buffers = (dy[:0],) * 2
                 else:
                     replay_buffers = (workspace.input_replay_buffer, input_replay_source)
-            if replay_buffers and plan.backward.wave is not None:
+            # Wave declares the replay tasks before shared math. With retained columns
+            # the two Push placeholders belong to the tail, after shared math and dX.
+            wave_replay = original_hidden is not None and spec.compute_split is not None
+            if wave_replay:
                 buffers.extend(replay_buffers)
             shared = None
             if shared_weights is not None:
@@ -922,7 +924,7 @@ class MXFP8Execution:
                             if weight_grad_destinations else absent)
                     buffers.extend((mask, *targets))
             events = workspace.prepare_event_counters(forward=False)
-            if replay_buffers and plan.backward.wave is None:
+            if replay_buffers and not wave_replay:
                 buffers.extend(replay_buffers)
             if indexed_push:
                 push_scratch = prepared.scratch
@@ -931,13 +933,17 @@ class MXFP8Execution:
                     push_scratch = torch.empty(shape, dtype=torch.uint8, device=device)
                 buffers.extend((dispatch_records, push_scratch))
             elif indexed_dispatch:
-                buffers.extend((input_replay_source if original_hidden is not None else source[:0],
-                                token_ids, received_probs))
+                # An MX replay already binds the source and mapping. Only BF16
+                # replay needs a separate Pull source before the two route tensors.
+                if not quantize_x:
+                    buffers.append(input_replay_source if original_hidden is not None else source[:0])
+                buffers.extend((token_ids, received_probs))
             if quantize_dy:
                 if pull and pack_scales:
-                    if packed_dy is None:
-                        packed_dy = workspace.packed_dispatch_scales(spec)
-                    buffers.extend((mapping, packed_dy))
+                    if quantize_x:
+                        buffers.append(packed_dy)
+                    else:
+                        buffers.extend((mapping, workspace.packed_dispatch_scales(spec)))
                 buffers.extend((dy, source_scale))
             if spec.indexed_home_experts:
                 self._launch_replica(buffers, plan.backward, events, (weight1, weight2), None, 0, mapping)

@@ -114,6 +114,17 @@ int main(int, char **argv) {
       launch.buffer_bytes[backward_tail] != 0 || launch.buffer_bytes[backward_tail + 1] != 512 ||
       launch.buffer_bytes[backward_tail + 2] != 512) return 6;
 
+  if (BackwardIndexedOperands(MX_INDEXED_BACKWARD_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, true) != 4 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, false) != 5 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, false) != 4) return 90;
+  if (!IsReplayRangeValid(MX_INDEXED_BACKWARD_PUSH_VERSION, 42, 35, false, 0) ||
+      !IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 54, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 42, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, UINT32_MAX, true, 1)) return 91;
+
   // The expert starts at 11. The peer starts 480 rows inside it, so its
   // first GET overlaps two compute tiles and its final PUT is short.
   constexpr RowRange expert{11, 661};

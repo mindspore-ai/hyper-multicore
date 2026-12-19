@@ -102,12 +102,13 @@ def test_mxfp8_replica_indexed(monkeypatch, tmp_path):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
-def test_shared_replica_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("worker_case", ["test_shared_replica_replay", "test_shared_replica_wave"])
+def test_shared_replica_replay(monkeypatch, tmp_path, worker_case):
     """Exercise the stable replica interface and shared experts on four devices."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
     worker = str(Path(__file__).with_name("_test_replica_routing.py"))
-    _run_mxfp8(monkeypatch, tmp_path, worker, 'test_shared_replica_replay', cards=4, timeout=600)
+    _run_mxfp8(monkeypatch, tmp_path, worker, worker_case, cards=4, timeout=600)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",

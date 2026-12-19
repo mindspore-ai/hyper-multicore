@@ -158,9 +158,9 @@ def _resolve_expert_options(precision, activation, numerics, tuning, preset, rec
     return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 
-def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_size):
+def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_size, *, indexed):
     """Validate shared expert dimensions and resolve the effective Wave settings."""
-    compute_split = resolve_compute_split(tuning, scheduler, precision)
+    compute_split = resolve_compute_split(tuning, scheduler, precision, indexed=indexed)
     shared_compute_split = tuning.shared_compute_split
     if shared_compute_split is not None:
         if compute_split is None or shared_intermediate_size is None:
@@ -217,13 +217,6 @@ def _resolve_route_fusion(tuning, compute_split, indexed):
         raise ValueError("fuse_route_metadata requires whole-expert MXFP8")
     _validate_device_route_options(tuning, indexed)
     return tuning.fuse_route_metadata
-
-
-def _validate_wave_transport(tuning, recompute):
-    """Wave replay owns the X column task in the low-precision template."""
-    if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype):
-        if tuning.forward_dispatch_dtype != "mxfp8" or not recompute.permute:
-            raise ValueError('token_wave with MXFP8 communication requires MXFP8 forward Dispatch and permute=True')
 
 
 def _validate_replay_precision(replay_dtype, dispatch_dtype, recompute):
@@ -404,15 +397,13 @@ class MegaMoeExperts(MulticoreModule):
             shared=shared_intermediate_size is not None, routing=routing_options,
         )
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
-            tuning, scheduler, precision, shared_intermediate_size,
+            tuning, scheduler, precision, shared_intermediate_size, indexed=indexed,
         )
         planner, ep_size = tuning.expert_placement, _resolve_ep_size(ep_group)
         placement_options = resolve_replica_options(
             tuning, precision, ep_size, num_experts, device=routing_options is not None, indexed=indexed,
         )
         _validate_dispatch_options(tuning, indexed, numerics, recompute)
-        if compute_split is not None:
-            _validate_wave_transport(tuning, recompute)
         specification = _expert_specification(
             hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group, precision,
             numerics, tuning, scheduler, recompute, activation_parameters, placement_options,

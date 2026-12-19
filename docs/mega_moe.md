@@ -174,7 +174,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | 索引 Dispatch | — | — | — | UDMA、FC2 前加权，支持 Pull 和 Push |
 | 核内前向输出恢复 | — | — | — | 随索引 Dispatch 启用，要求 `top_k ≤ 512` |
 | MXFP8 Dispatch | — | — | — | UDMA，见前反向 Dispatch 的[配置条件](#公开实验性调优配置) |
-| Token Wave | — | — | — | UDMA，支持 Pull 或启用 MXFP8 前向 Dispatch 的 Push |
+| Token Wave | — | — | — | UDMA，支持 Pull 和索引 Push |
 | `task` / `task_unfenced` 采集 | 支持 | 支持 | 支持 | 支持 |
 | `wave` 采集 | — | — | — | 支持 Token Wave 调用 |
 
@@ -185,15 +185,16 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | 路径 | 前向 / 反向 Dispatch 载荷 | 路由 | Token Wave |
 | --- | --- | --- | --- |
 | Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
-| 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 仅 MXFP8 前向通信 |
+| 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
 | HotReplica 非索引 Push / Pull | BF16 / BF16 | 精确或有界 | — |
-| HotReplica 索引 Push / Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 需满足 Token Wave 通信约束 |
+| HotReplica 索引 Push / Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |
 
 普通MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
 前向 BF16 的 Push 也遵循这一规则。普通 Push 用于不满足索引条件的配置。MXFP8 通信要求索引 Dispatch。
-整专家调度下，X 和 dY 的通信精度均不要求输入重算。Token Wave 使用 MXFP8 通信时，仍要求前向
-MXFP8 Dispatch 和 `permute=True`。设备路由的等长和容量约束见[设备路由](#设备路由)。
+索引路径下，整专家和 Token Wave 都可分别指定 X 与 dY 的通信精度，保存输入和重放输入均可用。
+仅 `input_replay_dtype="mxfp8"` 要求前向 MXFP8 Dispatch 和 `permute=True`。
+设备路由的输入上界和接收容量约束见[设备路由](#设备路由)。
 
 前向 MXFP8 Dispatch 直接将接收的 X 行表示交给 FC1。关闭输入重算时，训练前向另由 AIV0 的
 `RequantizeXCol` 在 UB 内解码行表示并按专家列量化，保存结果及 scale 供反向 dW1 使用。

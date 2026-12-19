@@ -672,15 +672,16 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedBackwardGet(
   const uint64_t source_row = (slice.source + slice.first) / slice.hidden;
   const uint64_t target_row = (slice.destination + slice.first) / slice.hidden;
   const uint32_t scale_tail = PackedPullScaleOperands(launch);
-  const uint32_t base = operands - BackwardIndexedOperands(launch->version) - scale_tail;
-  const uint32_t source_slot = input_replay && !quantized ? base : task.inputs[1].input_position;
-  const uint32_t index_slot = base + 1;
+  // The last two routing operands are always the saved token IDs and probabilities.
+  const uint32_t tail = BackwardIndexedOperands(launch->version, launch->replay_slot != 0);
+  const uint32_t index_slot = operands - tail - scale_tail + (launch->replay_slot == 0);
+  const uint32_t source_slot = input_replay && !quantized ? index_slot - 1 : task.inputs[1].input_position;
   if (!ValidateIndexedBackwardBounds(launch, source_row + total_rows, target_row + total_rows,
       task.outputs[0].input_position, index_slot, source_slot, row_bytes, scale_bytes, slots,
       quantized, input_replay)) {
     return;
   }
-  const uint32_t probability_slot = base + 2;
+  const uint32_t probability_slot = index_slot + 1;
   GM_ADDR received_base = nullptr;
   if (!input_replay) {
     if ((target_row + total_rows) * sizeof(uint32_t) > launch->buffer_bytes[probability_slot]) AscendC::Trap();

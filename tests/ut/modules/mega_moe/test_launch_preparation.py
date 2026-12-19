@@ -135,7 +135,7 @@ def test_launch_cache_distinguishes_wave_metadata():
     assert (record.version, record.wave_buffer) == (2, 1)
 
 
-@pytest.mark.parametrize("mode,forward_version,backward_version", [("pull", 9, 11), ("push", 18, 14)])
+@pytest.mark.parametrize("mode,forward_version,backward_version", [("pull", 9, 20), ("push", 18, 14)])
 def test_indexed_backward_has_its_own_launch_format(mode, forward_version, backward_version):
     """Separate the indexed bindings by direction even when byte sizes match."""
     cache = OrderedDict()
@@ -278,7 +278,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         assert calls[-2][3].data_ptr() != calls[-1][3].data_ptr()
 
 
-@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
+@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 20, 21), ('push', 14, 16)])
 def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
     """Check launch cache distinguishes backward dispatch dtype."""
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
@@ -316,8 +316,8 @@ def test_capability_rechecks_only_failures(monkeypatch, name):
     require.cache_clear()
     provider, capability = SimpleNamespace(), Mock(side_effect=[False, True])
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[25, 34, 34, 34]))
-    with pytest.raises(RuntimeError, match="expected 34, found 25"):
+    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[34, 35, 35, 35]))
+    with pytest.raises(RuntimeError, match="expected 35, found 34"):
         require(name)
     with pytest.raises(RuntimeError, match="provider lacks"):
         require(name)
@@ -403,7 +403,7 @@ def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch
     require.cache_clear()
     provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 35)
     try:
         with pytest.raises(RuntimeError, match="command staging"):
             require("indexed_replica")

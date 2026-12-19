@@ -940,6 +940,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         (grad ? TaskType::TASK_MX_SWIGLU_GRAD_QUANT : TaskType::TASK_MX_SWIGLU_QUANT);
     if (task.task_type != type) AscendC::Trap();
     if (grad) CheckWaveOperands<4, 4>(task);
+    else if (done == TileEvent::QUANT && task.num_inputs == 4) CheckWaveOperands<4, 2>(task);
     else CheckWaveOperands<3, 4>(task);
     if (idle_start != 0) {
       wave_trace_.Interval(task_id, id, idle_start, ready_at, MulticoreMx::CYCLE_TRACE_TILE_READY_WAIT);
@@ -1490,8 +1491,9 @@ __aicore__ inline void ValidateIndexedReplicaLaunch(const __gm__ MulticoreMx::Mx
     const uint32_t end = Backward ? MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + 8 :
         MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 5 + 2 +
         (launch->route_event ? 3 + MulticoreMx::ROUTE_OPERANDS : 0);
-    const uint32_t tail = Backward ? MulticoreMx::BackwardIndexedOperands(launch->version) :
-                                     MulticoreMx::ForwardIndexedOperands(launch->version);
+    const uint32_t tail = Backward
+        ? MulticoreMx::BackwardIndexedOperands(launch->version, launch->replay_slot != 0)
+        : MulticoreMx::ForwardIndexedOperands(launch->version);
     if (!indexed || launch->cube_count < 4 ||
         launch->replica_operands >= launch->experts / launch->ep ||
         operands < end + tail + MulticoreMx::PackedPullScaleOperands(launch) ||
@@ -1508,7 +1510,8 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
   const bool indexed = !Backward && forward_tail != 0 &&
                        operands >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail;
 #elif defined(HMC_MX_INDEXED_BACKWARD)
-  const uint32_t backward_tail = MulticoreMx::BackwardIndexedOperands(launch->version) + scale_tail;
+  const uint32_t backward_tail =
+      MulticoreMx::BackwardIndexedOperands(launch->version, launch->replay_slot != 0) + scale_tail;
   const bool indexed = Backward && backward_tail != 0 &&
       operands >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + backward_tail;
 #else
@@ -1520,8 +1523,8 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
   }
   ValidateMxMoeLayout(launch, runtime, operands, indexed);
   ValidateIndexedReplicaLaunch<Backward>(launch, operands, indexed);
-  if (launch->replay_slot && (!Backward || !indexed || launch->replay_slot +
-      (MulticoreMx::IsIndexedPush(launch->version) ? 5 : 7) > operands)) AscendC::Trap();
+  if (launch->replay_slot && (!Backward || !indexed || !MulticoreMx::IsReplayRangeValid(
+      launch->version, operands, launch->replay_slot, launch->replica_operands != 0, scale_tail))) AscendC::Trap();
   ValidateMxMoeRoute<Backward>(launch, operands, forward_tail);
   ValidateMxMoeUnpermute<Backward>(launch, operands, indexed, forward_tail);
 }
