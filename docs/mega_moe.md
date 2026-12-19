@@ -98,7 +98,10 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 | 反向通信 AIV 借核 | `default` | `swiglu_grad_quant` |
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
-例如 `MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
+普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
+使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 BF16 前向通信时使用基础配置。
+
+使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，默认保留 BF16 训练通信。显式指定 `forward_dispatch_dtype="mxfp8"` 可在有界 Push 下使用索引执行器，输出和 dX 始终按 Top8 选择顺序归约。
 `priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
@@ -450,7 +453,7 @@ return self.experts.forward_fx(
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
 实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。
 
-[Ascend 950 MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 支持 Push 和 Pull，可选内置规划器或面向 PanGu 逐位对照的 [MoonEPPlanner](hot_replica.md#moonepplanner)。精确模式读回落位后的接收摘要，按需扩容。有界模式必须指定源 token 上界。内置 HotReplicaPlanner 在两种模式下均接受 `device_route_receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。MoonEPPlanner 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。内置 HotReplicaPlanner 支持[有界 MXFP8 索引 Push](hot_replica.md#有界-mxfp8-索引-push) 的核内路由融合。MoonEPPlanner 使用独立的路由规划。
+[Ascend 950 MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 支持 Push 和 Pull，可选内置规划器或面向 PanGu 逐位对照的 [MoonEPPlanner](hot_replica.md#moonepplanner)。精确模式读回落位后的接收摘要，按需扩容。有界模式必须指定源 token 上界。内置 HotReplicaPlanner 在两种模式下均接受 `device_route_receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。MoonEPPlanner 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。两者都支持[有界 MXFP8 索引 Push](hot_replica.md#有界-mxfp8-索引-push) 的核内路由融合。
 
 以下容量规则适用于未启用 HotReplica 的路径。
 
@@ -497,7 +500,7 @@ tuning = MegaMoeTuningOptions(
 
 传给 `MegaMoeExperts(tuning_options=tuning, ...)`。该路径要求 UDMA、整专家编排和有界索引 Dispatch。
 全局专家数须能被 EP 大小整除。支持 EP1 和非 2 次幂 EP，融合本身不再限制为 EP32 或 256 个专家。
-实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave、精确路由和 MoonEPPlanner 不支持此开关。HotReplica 仅在有界 MXFP8 索引 Push 下支持此开关。
+实际规模仍须满足设备内存、通信域、任务图与算子支持的形状要求。Token Wave 和精确路由不支持此开关。两种 HotReplica 规划器仅在有界 MXFP8 索引 Push 下支持此开关。
 反向 dY 和重算 X 的通信精度仍由各自选项控制。共享专家融合可独立启用。
 
 前向 `HyperMegaMoeMxfp8` 根据最终 Top-K ID 生成稳定的专家内顺序和反向映射。

@@ -142,7 +142,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
-    reduction_cores: int = 0  # Native scatter AIV count, zero for default token reduction.
+    reduction_cores: int = 0  # FP32 reduction segments. One preserves serial Top8, zero uses the default kernel.
     prioritize_routed: bool = False
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
@@ -151,6 +151,7 @@ class MegaMoeSpec:
     device_replica_planner: bool = False
     # Physical indexed plans add guest slots after these logical experts.
     indexed_home_experts: int = 0
+    indexed_moonep: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -318,6 +319,13 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
     return transport_engine, activation
 
 
+def _reduction_segments(specification, core_spec):
+    """Use one FP32 segment across all routes for ordered Top8, regardless of token count."""
+    if specification.get("indexed_moonep"):
+        return 1
+    return core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32" else 0
+
+
 def bind_mega_moe_spec(
     specification: Mapping[str, Any],
     tensor: torch.Tensor,
@@ -370,8 +378,8 @@ def bind_mega_moe_spec(
         ep_group=ep_group,
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
-        reduction_cores=(core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32"
-                         else 0),
+        indexed_moonep=specification.get("indexed_moonep", False),
+        reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
         partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
         dispatch_mode=dispatch_mode,

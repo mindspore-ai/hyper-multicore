@@ -178,7 +178,8 @@ def test_mx_replica_separate_route_order(cores, monkeypatch):
     op = MagicMock(return_value=[object(), order] if cores else [object()])
     monkeypatch.setattr(multicore_ops, "bounded_indexed_route", op)
     spec = SimpleNamespace(rank_id=1, ep_size=2, max_receive_rows=8, top_k=2, num_cube_cores=32,
-                           max_local_num_tokens=2, hidden_size=512, compute_split=0, reduction_cores=cores)
+                           max_local_num_tokens=2, hidden_size=512, compute_split=0, reduction_cores=cores,
+                           indexed_moonep=False)
     planner = SimpleNamespace(native_inputs=(None, None, 256))
     wire = torch.ones((2, 9), dtype=torch.int32)
     _, records, actual = _indexed_records(ids, torch.ones(4), spec, planner, wire)

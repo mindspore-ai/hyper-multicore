@@ -91,6 +91,10 @@ def allocate_route(
     binding = None
     if spec.device_replica_planner:
         binding = resources.placement.bind_fused_route(hidden, metadata, plan_tokens, capacity)
+    # The indexed scatter writes this map in original TopK order. MoonEP needs no second sort.
+    order = None
+    if spec.reduction_cores:
+        order = mapping if spec.indexed_moonep else torch.empty_like(mapping)
     return PreparedTopKRoute(
         routed_tokens=hidden if pull else None, unpermute_mapping=mapping,
         tokens_per_expert=header[3:3 + spec.num_experts],
@@ -99,7 +103,7 @@ def allocate_route(
         local_preparation=prepare_local() if prepare_local is not None else None,
         indexed_dispatch=True, dispatch_records=None if pull else records,
         indexed_layout_mapping=layout if pull else None,
-        reduction_mapping=torch.empty_like(mapping) if spec.reduction_cores else None,
+        reduction_mapping=order,
         caller_stream=torch.npu.current_stream(hidden.device), route_operands=operands,
         route_mask=mask | _INDEXED_SOURCE_MASK,
     )

@@ -309,7 +309,7 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
 
 
 @pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
-                                  "packet_empty_credits"])
+                                  "packet_empty_credits", "indexed_moonep"])
 def test_capability_rechecks_only_failures(monkeypatch, name):
     """A missing feature must not cache a failure or eagerly probe other ops."""
     require = _require_mxfp8_capability
@@ -377,7 +377,7 @@ def test_replica_operand_boundary_preserves_weight_and_return_ports(boundary):
         meta(replica_operands=boundary)
 
 
-@pytest.mark.parametrize("cores,span", [(0, 0), (64, 3)])
+@pytest.mark.parametrize("cores,span", [(0, 0), (64, 3), (1, 130)])
 def test_indexed_replica_restore_span(cores, span):
     """Forward and backward use the actual route count for ordered reduction, even with guest operands."""
     runtime = SimpleNamespace(spec=SimpleNamespace(reduction_cores=cores, indexed_home_experts=2))

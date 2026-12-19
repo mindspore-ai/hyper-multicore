@@ -30,7 +30,7 @@ __simt_vf__ __launch_bounds__(256) inline void PadReplicaCounts(
 struct IndexedReplicaRoute {
   int ep, home, logical, columns, slots, pitch, rank, hidden;
   int bound, topk, cap, percent, limit;
-  bool active;
+  bool active, moon;
   using Address = GM_ADDR;
   Address nodes, edges, input, expanded, ids, keep, totals, wire, starts;
 
@@ -44,12 +44,11 @@ struct IndexedReplicaRoute {
         nodes(args[34]), edges(args[35]), input(reinterpret_cast<GM_ADDR>(exchange.table)), expanded(args[36]) {
     if (ep < 2 || ep > 4095 || !home || slots < 1 || slots > home || topk > logical ||
         bound <= 0 || bound > INT32_MAX / topk / ep || bound > INT32_MAX / hidden ||
-        launch->buffer_bytes[34] != (ep + 1) * sizeof(int32_t) ||
         launch->buffer_bytes[35] != ep * ep * sizeof(int32_t)) AscendC::Trap();
-    percent = reinterpret_cast<Global>(nodes)[ep];
+    ReadPolicy(launch->buffer_bytes[34]);
     const int prefix = 3 * Line(ep * slots) + 2 * Line(ep) + Line(logical);
     const int64_t words = prefix + static_cast<int64_t>(ep) * (pitch + Line(columns));
-    if (percent < 100 || launch->buffer_bytes[36] != words * sizeof(int32_t)) AscendC::Trap();
+    if (launch->buffer_bytes[36] != words * sizeof(int32_t)) AscendC::Trap();
     ids = expanded + 3 * Line(ep * slots) * sizeof(int32_t);
     keep = ids + Line(ep) * sizeof(int32_t);
     totals = keep + Line(ep) * sizeof(int32_t);
@@ -58,10 +57,20 @@ struct IndexedReplicaRoute {
     CheckScratch();
   }
 
+  __aicore__ inline void ReadPolicy(uint64_t bytes) {
+    // Keep the original [nodes, percent] ABI. Only MoonEP appends a policy tag.
+    moon = bytes == (ep + 2) * sizeof(int32_t);
+    if (!moon && bytes != (ep + 1) * sizeof(int32_t)) AscendC::Trap();
+    const auto config = reinterpret_cast<Global>(nodes);
+    percent = config[ep];
+    if (percent < 100 || (moon && (config[ep + 1] != metadata::kMoonEP ||
+                                  slots != home || topk != 8 || percent != 200))) AscendC::Trap();
+  }
+
   __aicore__ inline void CheckScratch() const {
     using metadata::Aligned;
     const int64_t shared = Aligned(logical) + Aligned(ep * ep) + 6 * Aligned(ep);
-    const int64_t decision = shared + Aligned(logical + 3) + Aligned(3 * ep) + 3 * Aligned(ep * slots);
+    const int64_t decision = shared + Aligned(logical + 3) + Aligned(3 * ep) + (moon ? 4 : 3) * Aligned(ep * slots);
     const int64_t rendering = Aligned(logical + 3) + Aligned(logical) + 2 * Aligned(ep) +
         2 * Aligned(columns + 3) + Aligned(5 * logical) + 8 * ep + Aligned(columns);
     if (decision > kScratchWords || rendering > kScratchWords || (ep + 1) * 16 > kScratchWords) AscendC::Trap();
@@ -74,7 +83,7 @@ struct IndexedReplicaRoute {
 
   __aicore__ inline void Decide() const {
     metadata::DecideReplicaPlan<true>(nodes, edges, ids, keep, totals, ep, home, cap, bound, topk,
-                                percent, MX_ROUTE_UB_BYTES, 0, slots, expanded);
+                                     percent, MX_ROUTE_UB_BYTES, moon ? metadata::kMoonEP : 0, slots, expanded);
   }
 
   __aicore__ inline void Render(int lane, int lanes) {
@@ -90,7 +99,7 @@ struct IndexedReplicaRoute {
     }
     for (int src = lane; src < ep; src += lanes)
       metadata::RenderReplicaRow(input, wire, ids, keep, starts, ep, home, bound, topk, pitch,
-                                 MX_ROUTE_UB_BYTES, nullptr, slots, expanded, false, src, pitch);
+                                 MX_ROUTE_UB_BYTES, nullptr, slots, expanded, moon, src, pitch);
   }
 
   __aicore__ inline void OffsetsFor(const LocalRoute &local, int lane, int lanes) const {

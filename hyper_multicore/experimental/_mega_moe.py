@@ -151,7 +151,7 @@ class MegaMoeTuningOptions:
         dispatch_mode: ``"push"`` uses PUT dispatch; ``"pull"`` uses GET dispatch.
             Omitted selects Pull, or Push with aiv_bound or expert placement.
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
-            MXFP8 experts with UDMA and FC2 pre-weighting automatically use indexed
+            Without replicas, MXFP8 experts with UDMA and FC2 pre-weighting use indexed
             Dispatch and fused token restoration in either direction, including BF16 payloads.
         initial_capacity_factor: Initial reservation multiplier for Push receive
             rows or Pull source tokens. ``None`` selects 1.25 for Push and 1.0 for Pull.
@@ -195,9 +195,11 @@ class MegaMoeTuningOptions:
             allocation. Only bounded_device requires a source token ceiling.
             For MXFP8 HotReplicaPlanner set device_route_receive_factor to infer the guest slots
             per rank, or replica_slots_per_rank to infer the multiplier.
-            Setting both fixes both budgets. Bounded preweighted MXFP8 Push with
-            HotReplicaPlanner and permute replay supports indexed Dispatch, fused
-            restore and the ordinary routed schedule. Other modes use replica queues.
+            Setting both fixes both budgets. With HotReplicaPlanner, UDMA and FC2
+            pre-weighting, bounded whole-expert MXFP8 inherits indexed Push from
+            aiv_bound. MoonEPPlanner retains BF16 by default. Request "mxfp8"
+            forward Dispatch to use bounded indexed Push with ordered Top8 reduction.
+            Explicit Pull or BF16 forward payloads keep the replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.
         fuse_route_metadata: Build indexed Dispatch records and exchange counts over UDMA
