@@ -180,6 +180,17 @@ def test_ordinary_routing_keeps_defaults(topology):
         assert _spec(new) == _spec(old)
 
 
+def test_default_legacy_mode_allows_new_bound(topology):
+    """An explicit legacy default is equivalent to omitting that tuning field."""
+    tuning = MegaMoeTuningOptions(route_mode="exact")
+    route = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), token_bound=512)
+    with closing(MegaMoeExperts(**topology, routing_options=route, tuning_options=tuning)) as layer:
+        spec = _spec(layer)
+        assert spec["route_mode"] == "bounded_device"
+        assert spec["device_route_token_bound"] == 512
+    assert tuning.route_mode == "exact"
+
+
 @pytest.mark.parametrize("key,value", [
     ("expert_placement", HotReplicaPlanner()), ("route_mode", "bounded_device"),
     ("dispatch_mode", "pull"), ("device_route_token_bound", 256), ("device_route_receive_factor", 1.25),
@@ -314,8 +325,27 @@ def test_wave_keeps_routing_semantics(topology, monkeypatch, planner, bound, pre
         for name in ("token_reduction", "dispatch_mode", "forward_dispatch_dtype", "backward_dispatch_dtype",
                      "input_replay_dtype", "device_route_receive_factor", "replica_slots_per_rank"):
             assert candidate.get(name) == baseline.get(name), name
+        ordered = preset == "aiv_bound" and not isinstance(planner, MoonEPPlanner)
+        assert candidate["token_reduction"] == ("expert_order_fp32" if ordered else "default")
         assert not candidate["fuse_route_metadata"]
         assert candidate["early_replay_quant_experts"] == 0
+
+
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+@pytest.mark.parametrize("preset", [None, "aiv_bound"])
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_exact_mxfp8_replay_selects_indexing(topology, monkeypatch, planner, preset, mode):
+    """The selected payload needs indexing even without a preset or fused device planning."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    route = MegaMoeRoutingOptions(planner=planner, dispatch_mode=mode, forward_dispatch_dtype="mxfp8",
+                                  input_replay_dtype="mxfp8")
+    with closing(MegaMoeExperts(**topology, routing_options=route, precision="mxfp8", preset=preset,
+                                recompute_options=MegaMoeRecomputeOptions(permute=True),
+                                numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))) as layer:
+        spec = _spec(layer)
+        assert spec["route_mode"] == "exact" and spec["dispatch_mode"] == mode
+        assert spec["fuse_token_permute"] and not spec["fuse_route_metadata"]
+        assert spec["forward_dispatch_dtype"] == spec["input_replay_dtype"] == "mxfp8"
 
 
 def test_moon_rejects_invalid_order_before_planner_rules(topology):

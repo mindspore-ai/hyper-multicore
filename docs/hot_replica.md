@@ -18,7 +18,7 @@ experts = MegaMoeExperts(
 )
 ```
 
-`token_bound` 是每卡每次调用在 Top-K 展开前的最大 token 数。可变长度输入可共用同一上界。省略时按本轮实际落位申请空间，需要读取设备摘要。省略 `planner` 时使用普通专家路由。所有反向完成后，在各 rank 上按相同顺序调用 `experts.close()`。
+`token_bound` 是每卡每次调用在 Top-K 展开前的最大 token 数。可变长度输入可共用同一上界。省略时按本轮实际落位申请空间，需要读取设备摘要。省略 `planner` 时使用普通专家路由。若用本例做普通 BF16 基线，请同时省略 `planner` 和 `token_bound`，普通 BF16 仅支持精确路由。所有反向完成后，在各 rank 上按相同顺序调用 `experts.close()`。
 
 ## 支持范围
 
@@ -67,7 +67,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 ### 有界 MXFP8 索引 Push 和 Pull
 
-上例使用 UDMA 和 FC2 前加权。两种内置规划器在新入口下均可继承 [`aiv_bound` 预设](mega_moe.md#执行预设)。满足索引条件时，整专家和 Token Wave 的前向 X 均默认传 MXFP8，反向 dY 和输入重放 X 默认传 BF16。上例显式选择 MXFP8 重放，以复用前向量化表示。
+上例使用 UDMA 和 FC2 前加权。两种内置规划器在新入口下均可继承 [`aiv_bound` 预设](mega_moe.md#执行预设)。满足索引条件时，整专家和 Token Wave 的前向 X 均默认传 MXFP8，反向 dY 和输入重放 X 默认传 BF16。上例显式选择 MXFP8 重放，以复用前向量化表示。改成 BF16 前向或关闭 `permute` 重算时，请同时省略 `input_replay_dtype`。
 
 整专家调度下的有界索引 Push 和 Pull 可在核内交换计数、规划切分并生成物理偏移。前反向共用落位，调用方无需检查路由是否均衡。全组无副本时没有权重或梯度的跨卡传输，仍会进行规划、维护借入槽和完成事件。
 
@@ -87,7 +87,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(policy="token_wave")` 选择调度，方向与三项精度仍由 `routing_options` 指定。两种内置规划器在索引路径上均支持分块。切换分块时，`routing_options` 继承的通信精度与归约顺序保持不变。若显式选择前向 MXFP8 并关闭输入重算，前向会保留反向 dW1 需要的列表示。
 
-比较整专家与 Token Wave 时请同时固定三项通信精度和 `MegaMoeNumericsOptions.token_reduction`。`HotReplicaPlanner` 在 `aiv_bound` 索引执行时默认按专家号归约。`preset=None` 或仅使用旧调优入口的 Token Wave 默认按 Top-K 顺序归约。两种顺序都可确定性执行，浮点加法顺序不同仍可能产生舍入差异。选用 `"default"` 可以与 `MoonEPPlanner` 保持相同的归约顺序。
+比较整专家与 Token Wave 时请同时固定三项通信精度和 `MegaMoeNumericsOptions.token_reduction`。传入 `routing_options` 时，普通路由和 `HotReplicaPlanner` 在 `aiv_bound` 索引执行下默认按专家号归约，整专家和 Token Wave 相同。`preset=None` 或仅使用旧调优入口的 Token Wave 默认按 Top-K 顺序归约。两种顺序都可确定性执行，浮点加法顺序不同仍可能产生舍入差异。选用 `"default"` 可以与 `MoonEPPlanner` 保持相同的归约顺序。
 
 ### 融合本地共享专家
 
@@ -115,7 +115,7 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 
 路由选项与两种内置规划器都是不可变的配置对象。可以在加载 Torch 之前构造它们，复制配置后仍能按字段比较。需要改变一个选项时，可用 `dataclasses.replace` 创建新配置。
 
-同一个模块使用一套路由配置。`routing_options` 可以与 `tuning_options` 的调度、诊断和副本缓冲区选项组合。若后者同时指定规划器、路由模式、容量、方向或通信精度，构造时会报冲突。
+同一个模块使用一套路由配置。`routing_options` 可以与 `tuning_options` 的调度、诊断和副本缓冲区选项组合。若 `tuning_options` 中的规划器、路由模式、token 上界、接收倍率、方向或通信精度偏离该字段的默认值，构造时会报冲突。显式传入默认值与省略等效。例如，旧字段 `route_mode="exact"` 仍允许新接口通过 `token_bound` 启用有界路由。
 
 ### HotReplicaPlanner
 
@@ -133,7 +133,7 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 - 只提供槽数时，执行器反推满足条件的最小倍率。每卡 6 个原属专家时，1、2 个槽分别对应 2.67、1.69。同时显式指定两项时保留两项约束，过紧的组合可能无解。
 - 常规规划目标为 `ceil(T × factor / P)`。精确和有界都支持各卡 token 数不同，包含空卡。精确模式按设备落位后的实际接收量准备空间。
 - 有界模式的接收硬限为 `ceil(B × top_k × factor)`，不含对齐填充。预热完成后无需读回路由计数。小输入可能无法在本轮目标内完成 K64 切分。常规规划和多槽修复均未能满足目标时，设备可在硬限内提高本轮目标。拓扑受限或预算不足时会报错，所有 token 均须保留。
-- `preserve_token_order=True` 固定每个物理槽的行序，保持同一组计数的专家选择、槽号和行数。已有序的路径无需调整。物理行序和输出归并顺序分别控制。索引路径上的 `aiv_bound` 整专家预设默认按逻辑专家 ID 升序归并，切换规划器或执行预设时应核对数值。
+- `preserve_token_order=True` 固定每个物理槽的行序，保持同一组计数的专家选择、槽号和行数。已有序的路径无需调整。物理行序和输出归并顺序分别控制。通过 `routing_options` 使用 `aiv_bound` 索引路径时，整专家和 Token Wave 默认按逻辑专家 ID 升序归并，切换规划器或执行预设时应核对数值。
 
 ### MoonEPPlanner
 
