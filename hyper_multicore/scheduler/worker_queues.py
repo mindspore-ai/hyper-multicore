@@ -133,7 +133,7 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
             or sum(record.end - fifo for record, fifo in zip(records, fifo_begins)) != len(fifo_candidates)):
         raise ValueError("Worker queues must cover every candidate task exactly once")
     priority_depths = ()
-    if candidate_tasks and (fifo_candidates or any(depth != 1 for depth in candidate_depths)):
+    if fifo_candidates or (candidate_tasks and any(depth != 1 for depth in candidate_depths)):
         priority_depths = candidate_depths or (1,) * len(records)
     return _attach(result, records, splits, priority_depths, fifo_begins if fifo_candidates else ())
 
