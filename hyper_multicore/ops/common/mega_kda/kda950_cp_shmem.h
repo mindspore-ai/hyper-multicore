@@ -711,7 +711,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
           __gm__ bfloat16_t *dxBase = reinterpret_cast<__gm__ bfloat16_t *>(dxAddrs[which]);
           for (uint32_t k = 0U; k < 3U; ++k) {
             const int64_t tok = static_cast<int64_t>(t.seqLen) - 3LL + static_cast<int64_t>(k);
-            if (tok >= 0LL && tok < static_cast<int64_t>(t.seqLen)) {
+            if (tok >= static_cast<int64_t>(t.lastSegStart) && tok < static_cast<int64_t>(t.seqLen)) {
               GlobalTensor<bfloat16_t> dGm;
               dGm.SetGlobalBuffer(dxBase + (static_cast<uint64_t>(tok) * t.totalHeads + h) * D, D);
               DataCopy(curBf[k * D], dGm, D);

@@ -181,7 +181,7 @@ struct Kda950CpShmemTiling {
   uint32_t numRounds;      // ceil(log2(cpSize - 1)) for scan, log2(cpSize) for param
   uint32_t boundaryEnd;    // firstSegEnd (bwd) or lastSegStart (fwd)
   uint32_t gen;            // monotonic generation counter per direction (>= 1)
-  uint32_t reserved;
+  uint32_t lastSegStart;   // first local token of the outgoing document (bwd)
 };
 static_assert(sizeof(Kda950CpShmemTiling) == 48, "Kda950CpShmemTiling size mismatch");
 

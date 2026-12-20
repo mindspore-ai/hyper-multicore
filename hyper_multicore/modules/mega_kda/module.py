@@ -784,6 +784,7 @@ class MegaKda(nn.Module):
             has_out_suffix=has_out_suffix,
             zero_trans=zero_trans,
             first_seg_end=first_seg_end,
+            last_seg_start=int(local_cu[-2]) if is_varlen else 0,
         )
 
         runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device)

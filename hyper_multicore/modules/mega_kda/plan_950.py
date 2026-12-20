@@ -1283,6 +1283,7 @@ def build_kda950_bwd_plan(
     has_out_suffix: bool = False,
     zero_trans: bool = True,
     first_seg_end: int = 0,
+    last_seg_start: int = 0,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
@@ -1314,6 +1315,7 @@ def build_kda950_bwd_plan(
         bool(has_out_suffix) if is_cp else False,
         bool(zero_trans) if is_cp else True,
         eff_first_seg_end if is_cp else 0,
+        int(last_seg_start) if is_cp else 0,
     )
     cached = _BWD_PLAN_CACHE.get(cache_key)
     if cached is not None:
@@ -2365,6 +2367,7 @@ def build_kda950_bwd_plan(
             seq_len=seq_len,
             seq_num=seq_num,
             boundary_end=eff_first_seg_end,
+            last_seg_start=last_seg_start,
             gen=1,
         )
         halo_bwd_flags = (

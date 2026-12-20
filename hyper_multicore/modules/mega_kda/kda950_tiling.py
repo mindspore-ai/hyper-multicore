@@ -364,7 +364,7 @@ class CpShmemTilingC(ctypes.Structure):
         ("numRounds", ctypes.c_uint32),
         ("boundaryEnd", ctypes.c_uint32),
         ("gen", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
+        ("lastSegStart", ctypes.c_uint32),
     ]
 
 
@@ -1068,6 +1068,7 @@ def pack_cp_shmem_tiling(
     num_rounds: int = 0,
     boundary_end: int = 0,
     gen: int = 1,
+    last_seg_start: int = 0,
 ) -> bytes:
     """Pack zero-SyncAll 950DT SHMEM CP doubling PrefixSum / Halo / ParamAllReduce tiling (48 bytes)."""
     return bytes(
@@ -1083,6 +1084,6 @@ def pack_cp_shmem_tiling(
             numRounds=num_rounds,
             boundaryEnd=boundary_end,
             gen=gen,
-            reserved=0,
+            lastSegStart=last_seg_start,
         )
     )
