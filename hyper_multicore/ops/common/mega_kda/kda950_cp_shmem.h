@@ -240,6 +240,13 @@ __aicore__ inline __gm__ int32_t *CpSigPtr950(
          static_cast<uint64_t>(slot) * KDA950_CP_SIG_STRIDE_INTS;
 }
 
+// Each direction owns two alternating banks. The receiver acknowledges only
+// after the last consumer of a slot has completed.
+__aicore__ inline void CpWaitForBank950(__gm__ int32_t *ack, int32_t gen) {
+  namespace tp = hyper_multicore::shmem::data_plane;
+  if (gen > 2) tp::signal_wait(ack, tp::CompareOp::GreaterEqual, gen - 2);
+}
+
 // 1. Zero-SyncAll Forward 3-token Causal ShortConv Halo exchange (per-head put_signal, Head-Group sliceable).
 __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
     GM_ADDR qInAddr, GM_ADDR kInAddr, GM_ADDR vInAddr,
@@ -270,10 +277,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
     // Pack & send tail 3 tokens to cpRank + 1
     if (t.cpRank + 1U < t.cpSize) {
       const int32_t dstPeer = static_cast<int32_t>(t.cpRank + 1U);
-      if (gen >= 3) {
-        tp::signal_wait(CpSigPtr950(commRecv, cl, false, CpSigHaloAck(t.totalHeads, h)),
-                        tp::CompareOp::GreaterEqual, gen - 2);
-      }
+      CpWaitForBank950(CpSigPtr950(commRecv, cl, false, CpSigHaloAck(t.totalHeads, h)), gen);
       {
         TPipe pipe;
         TBuf<TPosition::VECCALC> buf;
@@ -384,10 +388,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
     // Rank > 0: compute exact 3-token dxTail for cpRank - 1 and send
     if (t.cpRank > 0U) {
       const int32_t dstPeer = static_cast<int32_t>(t.cpRank - 1U);
-      if (gen >= 3) {
-        tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigHaloAck(t.totalHeads, h)),
-                        tp::CompareOp::GreaterEqual, gen - 2);
-      }
+      CpWaitForBank950(CpSigPtr950(commRecv, cl, true, CpSigHaloAck(t.totalHeads, h)), gen);
       {
         TPipe pipe;
         TBuf<TPosition::VECCALC> buf;
@@ -762,10 +763,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
       const uint32_t dist = 1U << r;
       if (dist + 1U >= t.cpSize) continue;
       const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - dist : dist);
-      if (gen >= 3) {
-        tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, r, 0U)),
-                        tp::CompareOp::GreaterEqual, gen - 2);
-      }
+      CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, r, 0U)), gen);
       auto recvM = commRecv + bankOff + cl.bankRoundsOff + r * 2ULL * cl.matBytes + headByteOff;
       auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U));
       puts.Post(r, peer, signal, gen, recvM + cl.matBytes, sendB, groupBytes,
@@ -773,10 +771,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
     }
     // Round zero and the final shift share a peer. Drain only its QPs before reuse.
     puts.Complete(0U);
-    if (gen >= 3) {
-      tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)),
-                      tp::CompareOp::GreaterEqual, gen - 2);
-    }
+    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
     const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - 1U : 1U);
     puts.Post(0U, peer, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
               gen, recvShiftB, sendB, groupBytes);
@@ -801,10 +796,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
 
     if (canSend) {
       const int32_t dstPeer = static_cast<int32_t>(isBwd ? (t.cpRank - dist) : (t.cpRank + dist));
-      if (gen >= 3) {
-        tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)),
-                        tp::CompareOp::GreaterEqual, gen - 2);
-      }
+      CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)), gen);
       auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U));
       puts.Post(0U, dstPeer, signal, gen, recvB, sendB, groupBytes, recvM, curM, needM ? groupBytes : 0U);
       puts.Complete(0U);
@@ -822,10 +814,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
   const bool canRecvShift = isBwd ? (t.cpRank + 1U < t.cpSize) : (t.cpRank > 0U);
   const int32_t peerSend = static_cast<int32_t>(isBwd ? (t.cpRank - 1U) : (t.cpRank + 1U));
   if (canSendShift) {
-    if (gen >= 3) {
-      tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)),
-                      tp::CompareOp::GreaterEqual, gen - 2);
-    }
+    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
     puts.Post(0U, peerSend, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
               gen, recvShiftB, sendB, groupBytes);
     puts.Complete(0U);
@@ -966,10 +955,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
   const bool isSendPeer = isBwd ? (p < t.cpRank) : (p > t.cpRank);
   if (isSendPeer) {
     const int32_t dstPeer = static_cast<int32_t>(p);
-    if (gen >= 3) {
-      tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, p, 0U)),
-                      tp::CompareOp::GreaterEqual, gen - 2);
-    }
+    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, p, 0U)), gen);
     __gm__ uint8_t *dstSlot = agHmBase + static_cast<uint64_t>(t.cpRank) * hmBytes;
     tp::put_then_signal(dstSlot, sendHm, hmBytes, dstPeer,
                         CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen);
@@ -1140,10 +1126,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
         const int32_t peer = static_cast<int32_t>(t.cpRank ^ dist);
         __gm__ float *pRecvR = reinterpret_cast<__gm__ float *>(
             commRecv + bankOff + cl.bankParamOff + static_cast<uint64_t>(r) * cl.paramBytes);
-        if (gen >= 3) {
-          tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, h)),
-                          tp::CompareOp::GreaterEqual, gen - 2);
-        }
+        CpWaitForBank950(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, h)), gen);
         __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + hSliceOff, peer));
         cann_dev::copy_ub_to_gm(rDst, curUbRaw, HEAD_BYTES);
         PipeBarrier<PIPE_ALL>();
@@ -1310,10 +1293,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
         const int32_t peer = static_cast<int32_t>(t.cpRank ^ dist);
         __gm__ float *pRecvR = reinterpret_cast<__gm__ float *>(
             commRecv + bankOff + cl.bankParamOff + static_cast<uint64_t>(r) * cl.paramBytes);
-        if (gen >= 3) {
-          tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)),
-                          tp::CompareOp::GreaterEqual, gen - 2);
-        }
+        CpWaitForBank950(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)), gen);
         __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + myStart, peer));
         cann_dev::copy_ub_to_gm(rDst, curUbRaw, myBytes);
         PipeBarrier<PIPE_ALL>();
@@ -1339,10 +1319,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
       const int32_t peer = static_cast<int32_t>(t.cpRank ^ dist);
       __gm__ float *pRecvR = reinterpret_cast<__gm__ float *>(
           commRecv + bankOff + cl.bankParamOff + static_cast<uint64_t>(r) * cl.paramBytes);
-      if (gen >= 3) {
-        tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)),
-                        tp::CompareOp::GreaterEqual, gen - 2);
-      }
+      CpWaitForBank950(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)), gen);
       tp::put_then_signal(reinterpret_cast<GM_ADDR>(pRecvR + myStart), reinterpret_cast<GM_ADDR>(pSend + myStart),
                           myCnt * sizeof(float), peer,
                           CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)), gen, false);
@@ -1461,10 +1438,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectParamAllGatherAiv(
       commRecv + bankOff + cl.bankParamOff + static_cast<uint64_t>(t.cpRank) * cl.paramBytes);
   const int32_t dstPeer = static_cast<int32_t>(p);
 
-  if (gen >= 3) {
-    tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, p, 0U)),
-                    tp::CompareOp::GreaterEqual, gen - 2);
-  }
+  CpWaitForBank950(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, p, 0U)), gen);
   tp::put_then_signal(pRecvSlot, pSend, paramBytes, dstPeer,
                       CpSigPtr950(commRecv, cl, true, CpSigParamData(H, t.cpRank, 0U)), gen);
   tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, p, 0U)),
