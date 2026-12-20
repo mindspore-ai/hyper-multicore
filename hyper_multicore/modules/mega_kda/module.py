@@ -3,6 +3,7 @@
 """Ascend 950DT (arch35) MegaKda PyTorch nn.Module (zero-transpose BSND/TND, pure BF16, AIMix megakernel)."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import OrderedDict
 from functools import lru_cache
 import math
@@ -781,7 +782,12 @@ class MegaKda(nn.Module):
         o_proj_n_out = int(o_proj_weight.shape[0]) if fuse_o_proj else 0
         g_proj_k_in = int(hidden_states2d.shape[1]) if fuse_g_proj else 0
 
+        prefix_history = 0
+        if has_in_prefix and cu_seqlens_tuple is not None:
+            boundary = self.cp_rank * seq_len
+            prefix_history = boundary - cu_seqlens_tuple[bisect_left(cu_seqlens_tuple, boundary) - 1]
         plan = build_kda950_bwd_plan(
+            prefix_history=prefix_history,
             num_cubes=num_cubes,
             num_heads=num_heads,
             seq_len=seq_len,

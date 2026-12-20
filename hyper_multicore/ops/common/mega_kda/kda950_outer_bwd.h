@@ -669,7 +669,7 @@ __simd_vf__ inline void SuffixKeyVf(
 }
 
 __simd_vf__ inline void SuffixProjectionVf(
-    __ubuf__ float *key, __ubuf__ bfloat16_t *dht, __ubuf__ bfloat16_t *dvLocal,
+    __ubuf__ float *key, __ubuf__ float *dht, __ubuf__ bfloat16_t *dvLocal,
     __ubuf__ float *dv, uint16_t rows) {
   MaskReg mask = CreateMask<float, MaskPattern::ALL>();
   for (uint16_t i = 0; i < rows; ++i) {
@@ -678,7 +678,7 @@ __simd_vf__ inline void SuffixProjectionVf(
     for (uint16_t j = 0; j < 128U; ++j) {
       RegTensor<float> k, hLo, hHi;
       DataCopy<float, LoadDist::DIST_BRC_B32>(k, key + i * 128U + j);
-      Load128Bf16AsFp32(hLo, hHi, dht + j * 128U);
+      Load128Fp32Deinterleaved(hLo, hHi, dht + j * 128U);
       MulAddDst(lo, hLo, k, mask);
       MulAddDst(hi, hHi, k, mask);
     }
@@ -735,10 +735,10 @@ __aicore__ inline AscendC::LocalTensor<T> TakeSuffixBuffer(
 }
 
 // The preceding halo exchange has finished, so each worker owns its UB again.
-// One head at a time, including the existing BF16 terminal gradient (32 KiB).
+// One head at a time. The scan path needs an extra BF16 input tile.
 __aicore__ __attribute__((noinline)) void RunKda950ShortSuffixBetaAiv(
     GM_ADDR k, GM_ADDR v, GM_ADDR wk, GM_ADDR wv, GM_ADDR dht, GM_ADDR gk, GM_ADDR beta,
-    GM_ADDR akk, GM_ADDR dvLocal, GM_ADDR dBeta, const Kda950CpShmemTiling &t,
+    GM_ADDR akk, GM_ADDR dvLocal, GM_ADDR dBeta, GM_ADDR suffixState, const Kda950CpShmemTiling &t,
     float epsilon, uint32_t worker, uint32_t workers) {
   using namespace AscendC;
   const uint32_t rows = t.seqLen - t.lastSegStart;
@@ -747,9 +747,10 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortSuffixBetaAiv(
   constexpr uint32_t maxRows = 3U;
   TPipe pipe;
   TBuf<TPosition::VECCALC> buf;
-  pipe.InitBuffer(buf, 48U * 1024U);
+  pipe.InitBuffer(buf, 112U * 1024U);
   uint32_t offset = 0;
-  auto state = TakeSuffixBuffer<bfloat16_t>(buf, offset, D * D);
+  auto state = TakeSuffixBuffer<float>(buf, offset, D * D);
+  auto scanState = TakeSuffixBuffer<bfloat16_t>(buf, offset, D * D);
   auto x = TakeSuffixBuffer<bfloat16_t>(buf, offset, 6U * D);
   auto w = TakeSuffixBuffer<bfloat16_t>(buf, offset, 4U * D);
   auto wf = TakeSuffixBuffer<float>(buf, offset, 4U * D);
@@ -773,9 +774,16 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortSuffixBetaAiv(
     const uint64_t th = static_cast<uint64_t>(t.lastSegStart) * t.totalHeads + h;
     GlobalTensor<bfloat16_t> bf;
     GlobalTensor<float> fp;
-    bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dht) +
-        (static_cast<uint64_t>(t.seqNum - 1U) * t.totalHeads + h) * D * D);
-    DataCopy(state, bf, D * D);
+    if (suffixState != nullptr) {
+      fp.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(suffixState) + h * D * D);
+      DataCopy(state, fp, D * D);
+    } else {
+      bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dht) +
+          (static_cast<uint64_t>(t.seqNum - 1U) * t.totalHeads + h) * D * D);
+      DataCopy(scanState, bf, D * D);
+      PipeBarrier<PIPE_ALL>();
+      Cast(state, scanState, RoundMode::CAST_NONE, D * D);
+    }
     bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dvLocal) + ht * D);
     DataCopy(local, bf, rows * D);
     bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk) + ht * 64U);
@@ -815,7 +823,7 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortSuffixBetaAiv(
     PipeBarrier<PIPE_V>();
     VF_CALL<RegDetail::SuffixProjectionVf>(
         reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ bfloat16_t *>(state.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr()),
         reinterpret_cast<__ubuf__ bfloat16_t *>(local.GetPhyAddr()),
         reinterpret_cast<__ubuf__ float *>(dv.GetPhyAddr()), static_cast<uint16_t>(rows));
     PipeBarrier<PIPE_V>();

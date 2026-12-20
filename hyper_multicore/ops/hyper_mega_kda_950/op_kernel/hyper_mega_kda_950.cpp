@@ -857,7 +857,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
           BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
           BufPtr(rec.buf_idx[15]), BufPtr(rec.buf_idx[16]), BufPtr(rec.buf_idx[17]),
           BufPtr(rec.buf_idx[18]), BufPtr(rec.buf_idx[19]), BufPtr(rec.buf_idx[20]),
-          t, normEps, logicalWorker, logicalWorkers);
+          BufPtr(rec.buf_idx[21]), t, normEps, logicalWorker, logicalWorkers);
     }
 #else
     (void)rec;
@@ -1047,7 +1047,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     AscendC::TPipe pipe;
     CP::PreProcessBwdKernelMergedVector<bfloat16_t, float> vec;
     vec.Init(qPtr, kPtr, wPtr, doPtr, dvPtr, nullptr, gkPtr, nullptr, dhmPtr, wsPtr, til,
-             static_cast<int32_t>(logicalCore), doTokenMajor, t.headOffset, t.totalHeads);
+             static_cast<int32_t>(logicalCore), doTokenMajor, t.headOffset, t.totalHeads, rec.extra_u64[1] != 0ULL);
     vec.InitBuffer(&pipe);
     vec.Process();
     pipe.Destroy();
@@ -1166,7 +1166,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
       GM_ADDR wsBase = BufPtr(rec.buf_idx[1]);
       GM_ADDR ws = (wsBase != nullptr) ? (wsBase + rec.extra_u64[0]) : nullptr;
       RunKda950CpDirectMergeMix(
-          BufPtr(rec.buf_idx[0]), ws, BufPtr(rec.buf_idx[2]),
+          BufPtr(rec.buf_idx[0]), ws, BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[3]),
           t, isBwd, hasActiveOut, logicalCore, logicalCount);
       return;
     }

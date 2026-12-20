@@ -16,10 +16,10 @@ index f247fd1..bcf0afc 100644
          this->ResolveSegment(cu_seqlens);
      }
 diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
-index be2647c..d3e50cf 100644
+index be2647c..64215e4 100644
 --- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
 +++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
-@@ -322,9 +322,13 @@ class PreProcessBwdKernelMergedVector : public PreProcessBwdKernelMergedBase<DT,
+@@ -322,9 +322,14 @@ class PreProcessBwdKernelMergedVector : public PreProcessBwdKernelMergedBase<DT,
  public:
      __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR w, GM_ADDR d_o, GM_ADDR dv, GM_ADDR g, GM_ADDR gk,
                                  GM_ADDR cu_seqlens, GM_ADDR dhm, GM_ADDR userWs,
@@ -28,24 +28,28 @@ index be2647c..d3e50cf 100644
 +                                int32_t logicalCore = -1,
 +                                bool doTokenMajor = false,
 +                                uint32_t doHeadOffset = 0U,
-+                                uint32_t doTotalHeads = 0U)
++                                uint32_t doTotalHeads = 0U,
++                                bool deferQScale = false)
      {
 -        this->InitTilingData(tiling);
 +        this->InitTilingData(tiling, logicalCore);
          this->SetUserWorkspace(userWs);
          this->ResolveSegment(cu_seqlens);
          qAddr_ = q;
-@@ -336,6 +340,9 @@ public:
+@@ -336,6 +341,12 @@ public:
          gkAddr_ = gk;
          dhmGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dhm));
          scale_ = (tiling.isScale != 0) ? tiling.scale : 1.0f;
++        // Short CP boundary: form E / scale so Qg never rounds a second time in BF16.
++        // The transition matrix is independent of scale. Restore E once, after the scan.
++        deferQScale_ = deferQScale && tiling.useGateGk && !tiling.useGateG && scale_ > 0.0f;
 +        doTokenMajor_ = doTokenMajor;
 +        doHeadOffset_ = doHeadOffset;
 +        doTotalHeads_ = (doTotalHeads > 0U) ? doTotalHeads : static_cast<uint32_t>(tiling.Hv);
      }
  
      __aicore__ inline void InitBuffer(TPipe *pipe)
-@@ -478,8 +485,17 @@ public:
+@@ -478,8 +489,17 @@ public:
                      CDHP_AIV_SET(CdhpFlag(CDHP_FLAG_V0_READY, nextIdx & 1u));
                  }
              }
@@ -64,7 +68,7 @@ index be2647c..d3e50cf 100644
      }
  
  private:
-@@ -735,16 +751,26 @@ private:
+@@ -735,16 +755,26 @@ private:
              CDHP_V0LastDecayVF(UbPtr(decayF), gateFirst + (rows - 1), static_cast<uint16_t>(kDim));
          } else if (useGk != 0) {
              GuardScratchRewrite();
@@ -101,7 +105,7 @@ index be2647c..d3e50cf 100644
              AscendC::Muls(decayF, decayF, CDHP_LN2, kDim);
              PipeBarrier<PIPE_V>();
              AscendC::Exp(decayF, decayF, kDim);
-@@ -771,19 +797,21 @@ private:
+@@ -771,32 +801,37 @@ private:
                              validRows, kDim, kDim);
                  LoadTileF32(kF, kAddr_ + static_cast<uint64_t>(hk * this->tiling_.T + t0 + r0) * kDim * sizeof(DT),
                              validRows, kDim, kDim);
@@ -129,8 +133,11 @@ index be2647c..d3e50cf 100644
                  }
                  LoadTileF32(dvF, dvAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
                              validRows, vDim, vDim);
-@@ -793,6 +821,9 @@ private:
-                 } else {
+                 if (useG != 0) {
+                     CDHP_V0GateScaleVF(UbPtr(qF), UbPtr(kF), gateFirst + r0, gateFirst + (rows - 1),
+                                        static_cast<uint16_t>(validRows), static_cast<uint16_t>(kDim), scale_);
+-                } else {
++                } else if (!deferQScale_) {
                      AscendC::Muls(qF, qF, scale_, validRows * kDim);
                  }
 +            } else {
@@ -139,10 +146,27 @@ index be2647c..d3e50cf 100644
              }
              // v3：K̄ 落盘取负（Cube 侧 T1 = Wᵀ@(-K̄) 即为 -T1），dv 落盘取负（AB 直接正累加）
              AscendC::Muls(kF, kF, -1.0f, validRows * kDim);
-@@ -1052,6 +1083,9 @@ private:
+-            AscendC::Muls(dvF, dvF, -1.0f, validRows * vDim);
++            AscendC::Muls(dvF, dvF, deferQScale_ ? -1.0f / scale_ : -1.0f, validRows * vDim);
+             StoreTileModel(qF, slotQ + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
+             StoreTileModel(kF, slotK + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim);
+             if (wdNeedF32) {
+@@ -1005,6 +1040,10 @@ private:
+         // 源由 V（VF 累加）写，搬出前建立 V→MTE3 顺序。
+         LocalTensor<float> dhState = dhStateF32_.Get<float>();
+         LocalTensor<float> pState = pStateF32_.Get<float>();
++        if (deferQScale_) {
++            PipeBarrier<PIPE_V>();
++            AscendC::Muls(dhState, dhState, scale_, kDim * ECols());
++        }
+         SetFlag<HardEvent::V_MTE3>(CDHP_EV_V_MTE3);
+         WaitFlag<HardEvent::V_MTE3>(CDHP_EV_V_MTE3);
+         for (uint32_t r0 = 0; r0 < kDim; r0 += CDHP_VEC_TILE) {
+@@ -1052,6 +1091,10 @@ private:
      GM_ADDR gAddr_ = nullptr;
      GM_ADDR gkAddr_ = nullptr;
      float scale_ = 1.0f;
++    bool deferQScale_ = false;
 +    bool doTokenMajor_ = false;
 +    uint32_t doHeadOffset_ = 0U;
 +    uint32_t doTotalHeads_ = 0U;

@@ -1285,6 +1285,7 @@ def build_kda950_bwd_plan(
     zero_trans: bool = True,
     first_seg_end: int = 0,
     last_seg_start: int = 0,
+    prefix_history: int = 0,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
@@ -1294,6 +1295,13 @@ def build_kda950_bwd_plan(
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
     num_param_rounds = cp_param_num_rounds(int(cp_size)) if is_cp else 0
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
+    # Only a new, outgoing document shorter than the 4-tap convolution
+    # starts with a zero state and fits in the short-suffix epilogue.
+    short_suffix = (
+        is_cp and is_varlen and has_out_suffix and cp_rank + 1 < cp_size
+        and (last_seg_start > 0 or not has_in_prefix) and 0 < seq_len - last_seg_start <= 3
+    )
+    short_prefix = is_cp and is_varlen and has_in_prefix and 0 < prefix_history <= 3
     cache_key = (
         int(num_cubes),
         int(num_heads),
@@ -1307,6 +1315,7 @@ def build_kda950_bwd_plan(
         float(qk_norm_eps),
         float(rms_norm_eps),
         bool(is_recompute),
+        short_prefix,
         int(o_proj_n_out),
         int(g_proj_k_in),
         int(eff_groups),
@@ -1640,7 +1649,7 @@ def build_kda950_bwd_plan(
                         BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
                         BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,
                     ],
-                    extra_u64=[pp_bwd_off_ws],
+                    extra_u64=[pp_bwd_off_ws, int(short_prefix and use_direct_merge)],
                     tiling_bytes=pp_bwd_til,
                 )
                 pp_bwd_rec_off = pb.add_record(pp_bwd_rec)
@@ -1756,7 +1765,9 @@ def build_kda950_bwd_plan(
                         merge_rec = pack_subtask_record(
                             kind=int(TaskType.TASK_KDA_FS_CP_SCAN_CUBE),
                             flags=bwd_cp_flags | KDA950_CP_FLAG_DIRECT_MERGE,
-                            buf_indices=[cp_recv_s, BWD_BUF_WORKSPACE, cp_dht_s],
+                            # Direct merge leaves the doubling scan's FP32 temporary free.
+                            buf_indices=[cp_recv_s, BWD_BUF_WORKSPACE, cp_dht_s,
+                                         cp_tmpb_s if short_suffix else KDA950_INVALID_BUF],
                             extra_u64=[0],
                             tiling_bytes=ag_til,
                         )
@@ -2378,17 +2389,13 @@ def build_kda950_bwd_plan(
             (KDA950_CP_FLAG_HAS_IN_PREFIX if has_in_prefix else 0)
             | (KDA950_CP_FLAG_HAS_OUT_SUFFIX if has_out_suffix else 0)
         )
-        # A new document shorter than the convolution window starts from zero.
-        # The halo workers can refine its sparse beta gradient from the saved
-        # FLA transform and terminal state, after the ordinary beta write.
-        short_suffix = (
-            a5_dht_slot != KDA950_INVALID_BUF and is_varlen
-            and (last_seg_start > 0 or not has_in_prefix)
-            and 0 < seq_len - last_seg_start <= 3
-        )
+        # Run after the ordinary beta write. The scan path still uses A5's BF16 state.
         beta_bufs = []
         if short_suffix:
-            beta_bufs = [a5_dht_slot, BWD_BUF_GK, BWD_BUF_BETA_EFF, BWD_BUF_AKK, BWD_BUF_DV_LOCAL, BWD_BUF_DBETA_OUT]
+            beta_bufs = [
+                a5_dht_slot, BWD_BUF_GK, BWD_BUF_BETA_EFF, BWD_BUF_AKK, BWD_BUF_DV_LOCAL, BWD_BUF_DBETA_OUT,
+                cp_tmpb_s if use_direct_merge else KDA950_INVALID_BUF,
+            ]
             halo_bwd_til += struct.pack("<f", qk_norm_eps)
         halo_bwd_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD),

@@ -425,7 +425,7 @@ class Kda950CpMergeVector {
       GM_ADDR agHm, GM_ADDR scratch, GM_ADDR outState,
       uint64_t hv, int64_t rank, int64_t n, uint32_t seqNum,
       bool forward, bool hasActiveOut,
-      uint32_t logicalCore, uint32_t logicalCount) {
+      uint32_t logicalCore, uint32_t logicalCount, GM_ADDR suffixState = nullptr) {
     using namespace AscendC;
     if (n <= 0 || hv == 0ULL || logicalCount == 0U || logicalCore >= logicalCount) {
       return;
@@ -440,6 +440,7 @@ class Kda950CpMergeVector {
     agHmTensor_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(agHm));
     scratchTensor_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scratch));
     outTensor_.SetGlobalBuffer(reinterpret_cast<__gm__ DstT *>(outState));
+    suffixState_ = reinterpret_cast<__gm__ float *>(suffixState);
     agHmTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     scratchTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     outTensor_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
@@ -627,6 +628,11 @@ class Kda950CpMergeVector {
         WaitFlag<HardEvent::V_MTE3>(vToMte3_);
         const uint64_t off = (static_cast<uint64_t>(seqNum_ - 1U) * hv_ + h) * kKvElems;
         DataCopy(outTensor_[off], bDst, kKvElems);
+        if (suffixState_ != nullptr) {
+          GlobalTensor<float> suffix;
+          suffix.SetGlobalBuffer(suffixState_ + h * kKvElems, kKvElems);
+          DataCopy(suffix, hFp32, kKvElems);
+        }
         SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2_);
         WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2_);
       }
@@ -654,6 +660,7 @@ class Kda950CpMergeVector {
   AscendC::GlobalTensor<float> agHmTensor_;
   AscendC::GlobalTensor<float> scratchTensor_;
   AscendC::GlobalTensor<DstT> outTensor_;
+  __gm__ float *suffixState_ = nullptr;
   AscendC::TBuf<AscendC::TPosition::VECCALC> fp32Buf_;
   AscendC::TBuf<AscendC::TPosition::VECCALC> hmmBuf_;
   AscendC::TBuf<AscendC::TPosition::VECCALC> bf16Buf_;
@@ -673,7 +680,7 @@ class Kda950CpMergeVector {
 }  // namespace CpMergeDetail
 
 static __aicore__ __attribute__((noinline)) void RunKda950CpDirectMergeMix(
-    GM_ADDR commRecv, GM_ADDR workspace, GM_ADDR outState,
+    GM_ADDR commRecv, GM_ADDR workspace, GM_ADDR outState, GM_ADDR suffixState,
     const Kda950CpShmemTiling &t, bool isBwd, bool hasActiveOut,
     uint32_t logicalCore, uint32_t logicalCount) {
   const int64_t n = isBwd
@@ -702,7 +709,7 @@ static __aicore__ __attribute__((noinline)) void RunKda950CpDirectMergeMix(
     CpMergeDetail::Kda950CpMergeVector<bfloat16_t> vec;
     vec.Run(agHm, workspace, outState,
             static_cast<uint64_t>(t.totalHeads), static_cast<int64_t>(t.cpRank), n,
-            t.seqNum, false, hasActiveOut, logicalCore, logicalCount);
+            t.seqNum, false, hasActiveOut, logicalCore, logicalCount, suffixState);
   }
 #endif
 }
