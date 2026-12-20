@@ -31,23 +31,36 @@ class HyperMegaKda950 : public OpDef {
 
 namespace hyper_mega_kda_950_detail {
 inline ge::graphStatus InferShape(gert::InferShapeContext* context) {
+  if (context == nullptr || context->GetAttrs() == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
   if (count == nullptr || *count <= 0 || *count > static_cast<int64_t>(MulticoreKda950::KDA950_BUFFER_LIMIT)) {
     return ge::GRAPH_FAILED;
   }
   for (int64_t i = 0; i < *count; ++i) {
-    *context->GetOutputShape(i) = *context->GetDynamicInputShape(0, i);
+    auto input = context->GetDynamicInputShape(0, i);
+    auto output = context->GetOutputShape(i);
+    if (input == nullptr || output == nullptr) {
+      return ge::GRAPH_FAILED;
+    }
+    *output = *input;
   }
   return ge::GRAPH_SUCCESS;
 }
 
 inline ge::graphStatus InferType(gert::InferDataTypeContext* context) {
+  if (context == nullptr || context->GetAttrs() == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
   if (count == nullptr || *count <= 0 || *count > static_cast<int64_t>(MulticoreKda950::KDA950_BUFFER_LIMIT)) {
     return ge::GRAPH_FAILED;
   }
   for (int64_t i = 0; i < *count; ++i) {
-    context->SetOutputDataType(i, ge::DT_UINT8);
+    if (context->SetOutputDataType(i, ge::DT_UINT8) != ge::GRAPH_SUCCESS) {
+      return ge::GRAPH_FAILED;
+    }
   }
   return ge::GRAPH_SUCCESS;
 }

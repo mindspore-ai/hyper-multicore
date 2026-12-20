@@ -25,11 +25,19 @@ aclnnStatus aclnnHyperMegaKda950GetWorkspaceSize(
     const aclTensor* diagnostic, const aclTensor* launch, const aclTensorList* outputs,
     int64_t count, uint64_t* workspaceSize, aclOpExecutor** executor) {
   OP_CHECK_COMM_INPUT(workspaceSize, executor);
+  CHECK_RET(buffers != nullptr && outputs != nullptr && runtime != nullptr && events != nullptr &&
+                diagnostic != nullptr && launch != nullptr && count > 0 &&
+                count <= static_cast<int64_t>(MulticoreKda950::KDA950_BUFFER_LIMIT) &&
+                buffers->Size() == static_cast<uint64_t>(count) && outputs->Size() == buffers->Size(),
+            ACLNN_ERR_PARAM_INVALID);
+  for (uint64_t i = 0; i < buffers->Size(); ++i) {
+    CHECK_RET((*buffers)[i] != nullptr && (*outputs)[i] != nullptr, ACLNN_ERR_PARAM_INVALID);
+  }
+  CHECK_RET(launch->GetViewShape().GetDimNum() == 1 &&
+                launch->GetViewShape().GetDim(0) == sizeof(MulticoreKda950::Kda950LaunchDescriptor),
+            ACLNN_ERR_PARAM_INVALID);
   L2_DFX_PHASE_1(aclnnHyperMegaKda950, DFX_IN(buffers, runtime, events, diagnostic, launch, count),
                  DFX_OUT(outputs));
-  CHECK_RET(buffers != nullptr && outputs != nullptr && count > 0 &&
-                count <= static_cast<int64_t>(MulticoreKda950::KDA950_BUFFER_LIMIT),
-            ACLNN_ERR_PARAM_INVALID);
   auto unique_executor = CREATE_EXECUTOR();
   CHECK_RET(unique_executor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
   auto result = l0op::HyperMegaKda950(buffers, runtime, events, diagnostic, launch,

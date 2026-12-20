@@ -9,8 +9,14 @@
 namespace optiling {
 namespace {
 ge::graphStatus HyperMegaKda950Tiling(gert::TilingContext* context) {
+  if (context == nullptr || context->GetAttrs() == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
   auto count = context->GetAttrs()->GetAttrPointer<int64_t>(0);
   if (count == nullptr || *count <= 0 || *count > static_cast<int64_t>(MulticoreKda950::KDA950_BUFFER_LIMIT)) {
+    return ge::GRAPH_FAILED;
+  }
+  if (context->GetPlatformInfo() == nullptr) {
     return ge::GRAPH_FAILED;
   }
   platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
@@ -22,14 +28,19 @@ ge::graphStatus HyperMegaKda950Tiling(gert::TilingContext* context) {
   tiling.set_bufferCount(static_cast<uint32_t>(*count));
   tiling.set_cubeCount(cores);
   auto raw = context->GetRawTilingData();
-  tiling.SaveToBuffer(raw->GetData(), raw->GetCapacity());
-  raw->SetDataSize(tiling.GetDataSize());
-  context->SetBlockDim(cores);
-  context->SetTilingKey(GET_TPL_TILING_KEY(1));
-  if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+  auto workspace = context->GetWorkspaceSizes(1);
+  if (raw == nullptr || raw->GetData() == nullptr || raw->GetCapacity() < tiling.GetDataSize() ||
+      workspace == nullptr) {
     return ge::GRAPH_FAILED;
   }
-  context->GetWorkspaceSizes(1)[0] = 0;
+  tiling.SaveToBuffer(raw->GetData(), raw->GetCapacity());
+  raw->SetDataSize(tiling.GetDataSize());
+  if (context->SetBlockDim(cores) != ge::GRAPH_SUCCESS ||
+      context->SetTilingKey(GET_TPL_TILING_KEY(1)) != ge::GRAPH_SUCCESS ||
+      context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+    return ge::GRAPH_FAILED;
+  }
+  workspace[0] = 0;
   return ge::GRAPH_SUCCESS;
 }
 }  // namespace
