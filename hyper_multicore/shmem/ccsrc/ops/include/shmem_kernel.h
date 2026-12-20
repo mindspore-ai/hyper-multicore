@@ -16,6 +16,9 @@
 
 namespace ShmemKernel {
 
+/** Store the first remote PE without MTE access, or -1 if all are reachable. */
+aclError query_mte_peers(aclrtStream stream, void *output, int32_t rank, int32_t size);
+
 /**
  * @brief Launch the Root WORLD Direct-Push AllGather on one NPU Stream.
  * @param stream Non-owning current NPU Stream used for asynchronous launch.

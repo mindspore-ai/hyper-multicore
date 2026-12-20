@@ -22,6 +22,7 @@ from ._api import (
     get,
     host_barrier,
     put,
+    require_mte_peers,
     signal,
     wait_signal,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "get",
     "host_barrier",
     "put",
+    "require_mte_peers",
     "release",
     "root_members",
     "signal",

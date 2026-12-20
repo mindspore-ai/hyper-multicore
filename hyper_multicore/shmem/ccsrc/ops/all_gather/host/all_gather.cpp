@@ -37,6 +37,14 @@ static_assert(SelectBlockDim(kLargeMessageBytes) == kLargeBlockDim);
 
 }  // namespace
 
+extern void launch_peer_access(void *stream, uint8_t *output, int32_t rank, int32_t size);
+
+aclError query_mte_peers(aclrtStream stream, void *output, int32_t rank, int32_t size) {
+  static_cast<void>(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+  launch_peer_access(stream, static_cast<uint8_t *>(output), rank, size);
+  return aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+}
+
 extern void launch_all_gather(uint32_t block_dim, void *stream, uint8_t *output, uint8_t *input, uint64_t local_bytes,
                               int32_t root_rank, int32_t root_size);
 

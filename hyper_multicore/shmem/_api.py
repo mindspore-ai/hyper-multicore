@@ -18,6 +18,7 @@ from __future__ import annotations
 
 __all__ = [
     "all_gather",
+    "require_mte_peers",
     "barrier",
     "empty",
     "free",
@@ -296,3 +297,14 @@ def all_gather(output: torch.Tensor, input_tensor: torch.Tensor) -> None:
         concurrently with this call.
     """
     _load_native()._all_gather(output, input_tensor)  # pylint: disable=protected-access
+
+
+@_runtime_access
+def require_mte_peers(device: torch.device) -> None:
+    """Check local Root reachability before starting a multi-writer MTE protocol."""
+    torch, _ = _torch_modules()
+    status = torch.empty(1, device=device, dtype=torch.int32)
+    _load_native()._query_mte_peers(status)
+    missing = status.item()
+    if missing != -1:
+        raise RuntimeError(f"SHMEM requires MTE data and signal access to peer {missing}")
