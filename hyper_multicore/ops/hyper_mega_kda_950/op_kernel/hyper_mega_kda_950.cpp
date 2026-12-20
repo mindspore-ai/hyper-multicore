@@ -1068,10 +1068,8 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
       RunKda950CpDirectMaskHmAiv(BufPtr(rec.buf_idx[0]), t, hasActive, zeroTrans, logicalWorker, logicalWorkers);
       return;
     }
-    if ((rec.flags & KDA950_CP_FLAG_FUSE_UNPACK_PUT) != 0U) {
-      RunKda950CpUnpackAndPut0Aiv(
-          BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[3]),
-          t, isBwd, hasActive, zeroTrans, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
+    if ((rec.flags & KDA950_CP_RESERVED_FLAGS) != 0U) {
+      AscendC::Trap();
       return;
     }
     RunKda950CpUnpackSummaryAiv(
@@ -1144,9 +1142,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
           t, isBwd, isFinalShift, logicalWorker, logicalWorkers);
       return;
     }
-    RunKda950CpScanPutWaitAiv(
-        BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
-        t, isBwd, isFinalShift, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
+    AscendC::Trap();
 #else
     (void)rec;
     (void)logicalWorker;
@@ -1192,17 +1188,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
           t, isBwd, logicalWorker, logicalWorkers);
       return;
     }
-    if ((rec.flags & KDA950_CP_FLAG_FUSE_ACCUM_PUT) != 0U) {
-      const bool hasInPrefix = (rec.flags & KDA950_CP_FLAG_HAS_IN_PREFIX) != 0U;
-      const bool hasOutSuffix = (rec.flags & KDA950_CP_FLAG_HAS_OUT_SUFFIX) != 0U;
-      RunKda950CpScanAccumAndNextPutAiv(
-          BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[3]),
-          t, isBwd, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
-      return;
-    }
-    RunKda950CpScanAccumAiv(
-        BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
-        t, isBwd, logicalWorker, logicalWorkers);
+    AscendC::Trap();
 #else
     (void)rec;
     (void)logicalWorker;
