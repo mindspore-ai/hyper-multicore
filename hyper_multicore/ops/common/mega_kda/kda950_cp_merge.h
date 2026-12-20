@@ -453,6 +453,9 @@ class Kda950CpMergeVector {
     mte2ToV_ = pipe_->AllocEventID<HardEvent::MTE2_V>();
     vToMte3_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
     mte3ToMte2_ = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
+    if constexpr (std::is_same<DstT, bfloat16_t>::value) {
+      mte3ToV_ = pipe_->AllocEventID<HardEvent::MTE3_V>();
+    }
 
     const uint32_t subIdx = GetSubBlockIdx();
     uint64_t hBegin = 0ULL;
@@ -537,6 +540,9 @@ class Kda950CpMergeVector {
     pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToV_);
     pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(vToMte3_);
     pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_);
+    if constexpr (std::is_same<DstT, bfloat16_t>::value) {
+      pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3ToV_);
+    }
   }
 
   __aicore__ inline void CopyStridedToUb(
@@ -626,6 +632,12 @@ class Kda950CpMergeVector {
       }
       const uint32_t zeroEnd = hasActiveOut_ ? (seqNum_ - 1U) : seqNum_;
       if (zeroEnd > 0U) {
+        // MTE3_MTE2 orders the next load. The vector clear also reuses the
+        // source of the active segment's store and must wait for its read.
+        if (hasActiveOut_) {
+          SetFlag<HardEvent::MTE3_V>(mte3ToV_);
+          WaitFlag<HardEvent::MTE3_V>(mte3ToV_);
+        }
         Duplicate(bDst, static_cast<bfloat16_t>(0), kKvElems);
         SetFlag<HardEvent::V_MTE3>(vToMte3_);
         WaitFlag<HardEvent::V_MTE3>(vToMte3_);
@@ -648,6 +660,7 @@ class Kda950CpMergeVector {
   int32_t mte2ToV_ = 0;
   int32_t vToMte3_ = 0;
   int32_t mte3ToMte2_ = 0;
+  int32_t mte3ToV_ = 0;
   uint64_t hv_ = 1ULL;
   int64_t rank_ = 0;
   int64_t n_ = 1;
