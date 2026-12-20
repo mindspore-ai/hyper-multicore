@@ -2093,12 +2093,10 @@ def build_kda950_bwd_plan(
         | KDA950_CONVBWD_FLAG_FUSE_NORM_W_REDUCE
         | KDA950_CONVBWD_FLAG_FUSE_STAGE12
     )
-    use_direct_param_ag = (
-        is_cp
-        and conv_bwd_ntb > 1
-        and int(cp_size) <= 8
-        and num_vecs >= 2 * int(cp_size)
-    )
+    # A pool shares one backward generation across sequence lengths. The ACK slot
+    # layout must stay fixed even when the convolution changes its token blocking.
+    use_direct_param_ag = is_cp and cp_size <= 8 and num_vecs >= 2 * cp_size
+    fuse_param_pack = use_direct_param_ag and conv_bwd_ntb > 1
     ev_local_grads = EVENT_INVALID_ID
     ev_conv_bwd = EVENT_INVALID_ID
     if conv_bwd_ntb > 1:
@@ -2132,7 +2130,7 @@ def build_kda950_bwd_plan(
             dep_event=ev_a6,
             trig_event=ev_conv_bwd,
         )
-        if use_direct_param_ag:
+        if fuse_param_pack:
             # Overlap Track 1 (AIV 0..31: ParamReduce+DirectPack -> 1-Hop UDMA ParamAG -> SumUnpack -> Ack)
             # concurrently with Track 2 (AIV 32..63: ConvHaloBwd) immediately upon ev_conv_bwd!
             param_vec_count = num_vecs // 2
@@ -2239,6 +2237,28 @@ def build_kda950_bwd_plan(
             num_rounds=num_param_rounds,
             gen=1,
         )
+        # The single-block convolution emits local gradients, not a packed send
+        # buffer. Reuse the same flat FP32 pack as the large-head butterfly.
+        use_fused_butterfly = not use_direct_param_ag and num_heads <= 64
+        ev_param_ready = ev_local_grads
+        if not fuse_param_pack and not use_fused_butterfly:
+            ppack_rec = pack_subtask_record(
+                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
+                flags=KDA950_CP_FLAG_PARAM_PACK,
+                buf_indices=param_bufs,
+                tiling_bytes=param_til,
+            )
+            ppack_off = _add_cp_gen_record(ppack_rec)
+            ev_param_ready = pb.alloc_event(param_vec_count)
+            pb.add_vec_stage(
+                task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
+                record_offset=ppack_off,
+                vec_begin=param_vec_begin,
+                vec_count=param_vec_count,
+                dep_event=ev_local_grads,
+                trig_event=ev_param_ready,
+            )
+
         if use_direct_param_ag:
             # 1-hop parallel multi-peer Dual-QP UDMA ParamAllGather (~10 us) -> Deterministic Ascending SumUnpack -> Ack
             pag_rec = pack_subtask_record(
@@ -2254,7 +2274,7 @@ def build_kda950_bwd_plan(
                 record_offset=pag_off,
                 vec_begin=param_vec_begin,
                 vec_count=int(cp_size),
-                dep_event=ev_local_grads,
+                dep_event=ev_param_ready,
                 trig_event=ev_pag,
             )
 
@@ -2290,7 +2310,7 @@ def build_kda950_bwd_plan(
                 dep_event=ev_psum,
                 trig_event=EVENT_INVALID_ID,
             )
-        elif num_heads <= 64:
+        elif use_fused_butterfly:
             # Single-stage 100% UB-resident per-head Butterfly AllReduce (zero Pack/Unpack GM barriers!)
             pfused_rec = pack_subtask_record(
                 kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
@@ -2308,23 +2328,6 @@ def build_kda950_bwd_plan(
                 trig_event=EVENT_INVALID_ID,
             )
         else:
-            ppack_rec = pack_subtask_record(
-                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                flags=KDA950_CP_FLAG_PARAM_PACK,
-                buf_indices=param_bufs,
-                tiling_bytes=param_til,
-            )
-            ppack_off = _add_cp_gen_record(ppack_rec)
-            ev_ppack = pb.alloc_event(param_vec_count)
-            pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                record_offset=ppack_off,
-                vec_begin=param_vec_begin,
-                vec_count=param_vec_count,
-                dep_event=ev_local_grads,
-                trig_event=ev_ppack,
-            )
-
             pred_rec = pack_subtask_record(
                 kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
                 flags=KDA950_CP_FLAG_PARAM_REDUCE,
@@ -2338,7 +2341,7 @@ def build_kda950_bwd_plan(
                 record_offset=pred_off,
                 vec_begin=param_vec_begin,
                 vec_count=param_vec_count,
-                dep_event=ev_ppack,
+                dep_event=ev_param_ready,
                 trig_event=ev_preduce,
             )
 
@@ -2393,7 +2396,7 @@ def build_kda950_bwd_plan(
             record_offset=halo_bwd_off,
             vec_begin=halo_vec_begin,
             vec_count=halo_vec_count,
-            dep_event=(ev_conv_bwd if use_direct_param_ag else ev_local_grads),
+            dep_event=(ev_conv_bwd if fuse_param_pack else ev_local_grads),
             trig_event=EVENT_INVALID_ID,
         )
 
