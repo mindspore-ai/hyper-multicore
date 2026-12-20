@@ -21,6 +21,7 @@ set(GATE_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate/op_host)
 set(GATE_GRAD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate_grad/op_host)
 set(MX_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe_mxfp8/op_host)
 set(MX_GRAD_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe_mxfp8_grad/op_host)
+set(KDA950_HOST ${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_kda_950/op_host)
 set(CANN_PACKAGE_ARCH_ROOT ${ASCEND_CANN_PACKAGE_PATH})
 string(APPEND CANN_PACKAGE_ARCH_ROOT "/${CMAKE_SYSTEM_PROCESSOR}-linux")
 set(MHC_GRAD_TILING
@@ -55,6 +56,7 @@ set(OP_SCHEMA_SOURCES
     ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_infershape.cpp
     ${MX_HOST}/hyper_mega_moe_mxfp8_def.cpp
     ${MX_GRAD_HOST}/hyper_mega_moe_mxfp8_grad_def.cpp
+    ${KDA950_HOST}/hyper_mega_kda_950_def.cpp
 )
 set(OP_TILING_SOURCES
     ${FWD_HOST}/hyper_mega_moe_tiling.cpp
@@ -68,9 +70,10 @@ set(OP_TILING_SOURCES
     ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_tiling.cpp
     ${MX_HOST}/hyper_mega_moe_mxfp8_tiling.cpp
     ${MX_GRAD_HOST}/hyper_mega_moe_mxfp8_grad_tiling.cpp
+    ${KDA950_HOST}/hyper_mega_kda_950_tiling.cpp
 )
 
-include_directories(${MX_HOST} ${MX_GRAD_HOST} ${HP_MULTICORE_SOURCE_ROOT})
+include_directories(${MX_HOST} ${MX_GRAD_HOST} ${KDA950_HOST} ${HP_MULTICORE_SOURCE_ROOT})
 
 function(hp_generate_op_definitions)
     set(ASCEND_COMPUTE_UNIT ${HP_MULTICORE_REGISTERED_SOCS})
@@ -128,7 +131,8 @@ set(ACLNN_SOURCES
 )
 list(APPEND ACLNN_SOURCES
     ${MX_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8.cpp
-    ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.cpp)
+    ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.cpp
+    ${KDA950_HOST}/op_api/aclnn_hyper_mega_kda_950.cpp)
 
 npu_op_library(cust_opapi ACLNN ${ACLNN_SOURCES})
 target_compile_options(cust_opapi PRIVATE -fvisibility=hidden)
@@ -209,6 +213,7 @@ npu_op_package_add(${package_name}
     FILES
         ${MX_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8.h
         ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.h
+        ${KDA950_HOST}/op_api/aclnn_hyper_mega_kda_950.h
         ${FWD_HOST}/op_api/aclnn_hyper_mega_moe.h
         ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.h
         ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.h

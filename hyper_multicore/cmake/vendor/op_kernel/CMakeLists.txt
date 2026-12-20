@@ -23,7 +23,7 @@ npu_op_kernel_library(ascendc_kernels
     TILING_LIBRARY cust_optiling
 )
 
-npu_op_kernel_options(ascendc_kernels ALL OPTIONS
+set(HP_ASCENDC_KERNEL_OPTIONS
     -I${HP_MULTICORE_SOURCE_ROOT}
     -I${HP_MULTICORE_SOURCE_ROOT}/arch35/include
     -I${HP_MULTICORE_SOURCE_ROOT}/arch35
@@ -38,6 +38,16 @@ npu_op_kernel_options(ascendc_kernels ALL OPTIONS
     -Wno-macro-redefined
     -Wno-ignored-attributes
 )
+
+if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/fla_npu")
+    list(APPEND HP_ASCENDC_KERNEL_OPTIONS
+        -I${HP_MULTICORE_SOURCE_ROOT}/arch35/catlass/include
+        -I${HP_MULTICORE_SOURCE_ROOT}/arch35/fla_npu/common
+        -I${HP_MULTICORE_SOURCE_ROOT}/arch35/fla_npu
+    )
+endif()
+
+npu_op_kernel_options(ascendc_kernels ALL OPTIONS ${HP_ASCENDC_KERNEL_OPTIONS})
 
 npu_op_kernel_sources(ascendc_kernels
     OP_TYPE HyperMegaMoe
@@ -88,6 +98,15 @@ if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
         KERNEL_DIR ./hyper_mega_moe_mxfp8_grad/op_kernel
         KERNEL_FILE hyper_mega_moe_mxfp8_grad.cpp
         SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+    if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/fla_npu")
+        npu_op_kernel_sources(ascendc_kernels
+            OP_TYPE HyperMegaKda950
+            KERNEL_DIR ./hyper_mega_kda_950/op_kernel
+            KERNEL_FILE hyper_mega_kda_950.cpp
+            SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+        npu_op_kernel_options(ascendc_kernels HyperMegaKda950
+            OPTIONS --cce-auto-sync=off -mllvm -cce-aicore-dcci-before-kernel-end=false)
+    endif()
 endif()
 
 npu_op_package_add(${package_name}

@@ -1,0 +1,73 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/arch35/chunk_kda_fwd_finalize_vec.h b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/arch35/chunk_kda_fwd_finalize_vec.h
+index e4f73cc7..df4927f7 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/arch35/chunk_kda_fwd_finalize_vec.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/arch35/chunk_kda_fwd_finalize_vec.h
+@@ -43,7 +43,7 @@ public:
+     __aicore__ inline void Init(const FinalizeArgs &args)
+     {
+         args_ = args;
+-        workgroup_ = WorkgroupId();
++        workgroup_ = (args.logicalCoreId != 0xFFFFFFFFU) ? args.logicalCoreId : WorkgroupId();
+         aiv_ = static_cast<uint32_t>(GetSubBlockIdx());
+         q_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.qgScaled));
+         a_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.aqk));
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h
+index 10de375a..ac01d685 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h
+@@ -63,7 +63,7 @@ public:
+     __aicore__ inline void Init(const FinalizeArgs &args)
+     {
+         args_ = args;
+-        core_ = WorkgroupId();
++        core_ = (args.logicalCoreId != 0xFFFFFFFFU) ? args.logicalCoreId : WorkgroupId();
+         q_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.qgScaled));
+         a_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.aqk));
+         v_.SetGlobalBuffer(reinterpret_cast<__gm__ Element *>(args.vNew));
+@@ -391,8 +391,10 @@ private:
+         WaitFlag<HardEvent::M_FIX>(outputSlot);
+ #endif
+         constexpr uint32_t n = Shape::kHeadDim;
++        const uint32_t outHeadStride = args_.stateHeadStride > 0
++                                           ? args_.stateHeadStride : args_.tiling.valueHeadNum;
+         const uint32_t dstStride = OutputSequenceMajor
+-                                       ? args_.tiling.valueHeadNum * n
++                                       ? outHeadStride * n
+                                        : n;
+         auto fix = FixpipeParamsV220(
+             n, chunk.validRows, CeilDiv(chunk.validRows, 16) * 16,
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h
+index 0b70ac55..bec9eb4e 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h
+@@ -41,6 +41,9 @@ struct FinalizeArgs {
+     GM_ADDR chunkIndices = nullptr;
+     GM_ADDR attnOut = nullptr;
+     ChunkKdaFwdFinalizeTilingData tiling{};
++    uint32_t logicalCoreId = 0xFFFFFFFFU;
++    uint32_t stateHeadOffset = 0;
++    uint32_t stateHeadStride = 0;
+ };
+ 
+ namespace Shape {
+@@ -151,16 +154,18 @@ __aicore__ inline uint64_t StateOffset(const FinalizeArgs &args, const FinalizeC
+ {
+     const uint64_t stateChunk = args.tiling.isVarLen
+         ? chunk.globalChunk : chunk.globalChunk % args.tiling.totalChunks;
++    const uint64_t headStride = args.stateHeadStride > 0 ? args.stateHeadStride : args.tiling.valueHeadNum;
+     return ((static_cast<uint64_t>(chunk.batch) * args.tiling.totalChunks + stateChunk) *
+-            args.tiling.valueHeadNum + valueHead) * Shape::kHeadDim * Shape::kHeadDim;
++            headStride + args.stateHeadOffset + valueHead) * Shape::kHeadDim * Shape::kHeadDim;
+ }
+ 
+ __aicore__ inline uint64_t OutputOffset(const FinalizeArgs &args, const FinalizeChunk &chunk,
+                                         uint32_t valueHead, uint32_t row)
+ {
+     if (args.tiling.outputSequenceMajor) {
++        const uint64_t headStride = args.stateHeadStride > 0 ? args.stateHeadStride : args.tiling.valueHeadNum;
+         return ((static_cast<uint64_t>(chunk.batch) * args.tiling.seqLen + chunk.tokenBegin + row) *
+-                args.tiling.valueHeadNum + valueHead) * Shape::kHeadDim;
++                headStride + args.stateHeadOffset + valueHead) * Shape::kHeadDim;
+     }
+     return InputOffset(args, chunk, valueHead, Shape::kHeadDim) + row * Shape::kHeadDim;
+ }

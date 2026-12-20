@@ -38,6 +38,7 @@ __all__ = [
     "cann_mhc_pre_sinkhorn_with_cache",
     "hyper_mega_mhc",
     "hyper_mega_mhc_grad",
+    "mega_kda_950",
     "mega_moe",
     "mega_moe_grad",
     "moe_token_permute_grad",
@@ -1185,3 +1186,15 @@ def capacity_replica_route(
         payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
         receive_percent, slots, prefix, preserve_token_order,
     )
+
+
+def mega_kda_950(
+    buffers: list[torch.Tensor],
+    runtime_config: torch.Tensor,
+    events: torch.Tensor,
+    diagnostic: torch.Tensor,
+    launch_metadata: torch.Tensor,
+) -> None:
+    """Launch HyperMegaKda950 megakernel on Ascend 950DT (arch35)."""
+    _load_native()
+    torch.ops.hyper_multicore.mega_kda_950(buffers, runtime_config, events, diagnostic, launch_metadata)

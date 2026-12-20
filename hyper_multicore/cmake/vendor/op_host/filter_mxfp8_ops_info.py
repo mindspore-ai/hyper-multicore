@@ -20,7 +20,7 @@ import sys
 
 
 _MX_OP_SECTIONS = re.compile(
-    r"^\[HyperMegaMoeMxfp8(?:Grad)?\][ \t]*\n.*?(?=^\[|\Z)",
+    r"^\[(?:HyperMegaMoeMxfp8(?:Grad)?|HyperMegaKda950)\][ \t]*\n.*?(?=^\[|\Z)",
     re.MULTILINE | re.DOTALL,
 )
 

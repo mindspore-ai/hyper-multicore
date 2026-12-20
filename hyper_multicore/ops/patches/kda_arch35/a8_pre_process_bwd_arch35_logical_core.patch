@@ -1,0 +1,160 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+index f247fd1..bcf0afc 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+@@ -89,9 +89,10 @@ template <typename DT>
+ class PreProcessBwdKernelMergedCube : public PreProcessBwdKernelMergedBase<DT, DT> {
+ public:
+     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR w, GM_ADDR d_o, GM_ADDR dv, GM_ADDR cu_seqlens,
+-                                GM_ADDR dhm, GM_ADDR userWs, const PreProcessBwdKernelMergedTilingData &tiling)
++                                GM_ADDR dhm, GM_ADDR userWs, const PreProcessBwdKernelMergedTilingData &tiling,
++                                int32_t logicalCore = -1)
+     {
+-        this->InitTilingData(tiling);
++        this->InitTilingData(tiling, logicalCore);
+         this->SetUserWorkspace(userWs);
+         this->ResolveSegment(cu_seqlens);
+     }
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+index be2647c..3f276b5 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+@@ -322,9 +322,13 @@ class PreProcessBwdKernelMergedVector : public PreProcessBwdKernelMergedBase<DT,
+ public:
+     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR w, GM_ADDR d_o, GM_ADDR dv, GM_ADDR g, GM_ADDR gk,
+                                 GM_ADDR cu_seqlens, GM_ADDR dhm, GM_ADDR userWs,
+-                                const PreProcessBwdKernelMergedTilingData &tiling)
++                                const PreProcessBwdKernelMergedTilingData &tiling,
++                                int32_t logicalCore = -1,
++                                bool doTokenMajor = false,
++                                uint32_t doHeadOffset = 0U,
++                                uint32_t doTotalHeads = 0U)
+     {
+-        this->InitTilingData(tiling);
++        this->InitTilingData(tiling, logicalCore);
+         this->SetUserWorkspace(userWs);
+         this->ResolveSegment(cu_seqlens);
+         qAddr_ = q;
+@@ -336,6 +340,9 @@ public:
+         gkAddr_ = gk;
+         dhmGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(dhm));
+         scale_ = (tiling.isScale != 0) ? tiling.scale : 1.0f;
++        doTokenMajor_ = doTokenMajor;
++        doHeadOffset_ = doHeadOffset;
++        doTotalHeads_ = (doTotalHeads > 0U) ? doTotalHeads : static_cast<uint32_t>(tiling.Hv);
+     }
+ 
+     __aicore__ inline void InitBuffer(TPipe *pipe)
+@@ -480,6 +487,12 @@ public:
+             }
+             WriteOutput(hv);
+         }
++        for (uint32_t s = 0; s < CDHP_UB_SLOT_NUM; ++s) {
++            WaitFlag<HardEvent::V_MTE2>(s);
++            WaitFlag<HardEvent::MTE3_V>(s);
++        }
++        WaitFlag<HardEvent::MTE3_MTE2>(CDHP_EV_COPY_MTE3_MTE2);
++        PipeBarrier<PIPE_ALL>();
+     }
+ 
+ private:
+@@ -735,16 +748,26 @@ private:
+             CDHP_V0LastDecayVF(UbPtr(decayF), gateFirst + (rows - 1), static_cast<uint16_t>(kDim));
+         } else if (useGk != 0) {
+             GuardScratchRewrite();
+-            AscendC::GlobalTensor<DT> gkSrc;
+-            gkSrc.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(gkAddr_));
+-            LocalTensor<DT> gkLast = gDT_.Get<DT>();
+-            AscendC::DataCopyExtParams gkParams{1, static_cast<uint32_t>(kDim * sizeof(DT)), 0, 0, 0};
+-            AscendC::DataCopyPadExtParams<DT> gkPad{false, 0, 0, 0};
+-            AscendC::DataCopyPad(gkLast, gkSrc[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParams, gkPad);
+-            SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+-            WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+-            AscendC::Cast(decayF, gkLast, AscendC::RoundMode::CAST_NONE, kDim);
+-            PipeBarrier<PIPE_V>();
++            if constexpr (PreProcessBwdKernelMergedSameType<GT, float>::value) {
++                AscendC::GlobalTensor<float> gkSrcF;
++                gkSrcF.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gkAddr_));
++                AscendC::DataCopyExtParams gkParamsF{1, static_cast<uint32_t>(kDim * sizeof(float)), 0, 0, 0};
++                AscendC::DataCopyPadExtParams<float> gkPadF{false, 0, 0, 0};
++                AscendC::DataCopyPad(decayF, gkSrcF[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParamsF, gkPadF);
++                SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
++                WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
++            } else {
++                AscendC::GlobalTensor<DT> gkSrc;
++                gkSrc.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(gkAddr_));
++                LocalTensor<DT> gkLast = gDT_.Get<DT>();
++                AscendC::DataCopyExtParams gkParams{1, static_cast<uint32_t>(kDim * sizeof(DT)), 0, 0, 0};
++                AscendC::DataCopyPadExtParams<DT> gkPad{false, 0, 0, 0};
++                AscendC::DataCopyPad(gkLast, gkSrc[(hv * this->tiling_.T + t0 + rows - 1) * kDim], gkParams, gkPad);
++                SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
++                WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
++                AscendC::Cast(decayF, gkLast, AscendC::RoundMode::CAST_NONE, kDim);
++                PipeBarrier<PIPE_V>();
++            }
+             AscendC::Muls(decayF, decayF, CDHP_LN2, kDim);
+             PipeBarrier<PIPE_V>();
+             AscendC::Exp(decayF, decayF, kDim);
+@@ -771,19 +794,21 @@ private:
+                             validRows, kDim, kDim);
+                 LoadTileF32(kF, kAddr_ + static_cast<uint64_t>(hk * this->tiling_.T + t0 + r0) * kDim * sizeof(DT),
+                             validRows, kDim, kDim);
++                const uint64_t doElemOff = doTokenMajor_
++                    ? (static_cast<uint64_t>(t0 + r0) * doTotalHeads_ + (doHeadOffset_ + hv)) * vDim
++                    : static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim;
++                const uint32_t doSrcStride = doTokenMajor_ ? (doTotalHeads_ * vDim) : vDim;
+                 if (wdNeedF32) {
+                     LoadTileF32(wF,
+                                 wAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * kDim * sizeof(DT),
+                                 validRows, kDim, kDim);
+-                    LoadTileF32(
+-                        doF, doAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
+-                        validRows, vDim, vDim);
++                    LoadTileF32(doF, doAddr_ + doElemOff * sizeof(DT), validRows, vDim, doSrcStride);
+                 } else {
+                     CopyTileModel(wAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * kDim * sizeof(DT),
+                                   slotW + static_cast<uint64_t>(r0) * kDim * sizeof(DT), validRows, kDim, kDim, kDim);
+-                    CopyTileModel(
+-                        doAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
+-                        slotDo + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim, vDim, bStride);
++                    CopyTileModel(doAddr_ + doElemOff * sizeof(DT),
++                                  slotDo + static_cast<uint64_t>(r0) * bStride * sizeof(DT),
++                                  validRows, vDim, doSrcStride, bStride);
+                 }
+                 LoadTileF32(dvF, dvAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
+                             validRows, vDim, vDim);
+@@ -1052,6 +1077,9 @@ private:
+     GM_ADDR gAddr_ = nullptr;
+     GM_ADDR gkAddr_ = nullptr;
+     float scale_ = 1.0f;
++    bool doTokenMajor_ = false;
++    uint32_t doHeadOffset_ = 0U;
++    uint32_t doTotalHeads_ = 0U;
+ };
+ 
+ } // namespace CP
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
+index 711f4c2..b7c7495 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
+@@ -41,7 +41,8 @@ struct PreProcessBwdKernelMergedTaskRange {
+ template <typename DT, typename GT>
+ class PreProcessBwdKernelMergedBase {
+ public:
+-    __aicore__ inline void InitTilingData(const PreProcessBwdKernelMergedTilingData &tiling)
++    __aicore__ inline void InitTilingData(const PreProcessBwdKernelMergedTilingData &tiling,
++                                          int32_t logicalCore = -1)
+     {
+         tiling_ = tiling;
+         coreNum_ = static_cast<uint32_t>(tiling.blockDim);
+@@ -51,7 +52,9 @@ public:
+         subBlockIdx_ = static_cast<uint32_t>(AscendC::GetSubBlockIdx());
+         // 1:2 核型下 AIV 侧 GetBlockIdx() 返回的是 AIV 的展平序号（0..2*blockDim-1），
+         // 除以 subBlockNum 才是所属 block；AIC 侧直接就是 block 序号。
+-        blockIdx_ = static_cast<uint32_t>(GetBlockIdx()) / static_cast<uint32_t>(AscendC::GetSubBlockNum());
++        blockIdx_ = (logicalCore >= 0)
++            ? static_cast<uint32_t>(logicalCore)
++            : (static_cast<uint32_t>(GetBlockIdx()) / static_cast<uint32_t>(AscendC::GetSubBlockNum()));
+         // v19：head 内并行时两个 AIV 合干同一条链（各切一半），操作数/中间量平面**按 block 共享**
+         // （每个 AIV 只写自己那一半的行/列），因此 slice 不再按 sub 分。
+         halfSplit_ = (tiling.halfSplit != 0) ? 1U : 0U;

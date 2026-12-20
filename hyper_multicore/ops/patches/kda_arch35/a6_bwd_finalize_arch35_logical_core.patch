@@ -1,0 +1,142 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_cube.h b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_cube.h
+index 17fe1ad..1c6fd27 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_cube.h
+@@ -26,8 +26,11 @@ public:
+     __aicore__ inline void Init(
+         GM_ADDR v, GM_ADDR akk, GM_ADDR vNew, GM_ADDR h, GM_ADDR dh,
+         GM_ADDR dvScan, GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+-        GM_ADDR workspace, const ChunkKdaBwdFinalizeTilingData *tiling)
++        GM_ADDR workspace, const ChunkKdaBwdFinalizeTilingData *tiling,
++        int64_t logicalCore = -1, int64_t logicalCores = -1)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
+         v_ = v;
+         akk_ = StreamingInput(akk);
+         vNew_ = StreamingInput(vNew);
+@@ -57,8 +60,8 @@ public:
+         Catlass::Arch::Resource<ArchTag> resource;
+         InitEvents();
+         ReleaseTaskL1();
+-        const int64_t coreIdx = AscendC::GetBlockIdx();
+-        const int64_t coreNum = AscendC::GetBlockNum();
++        const int64_t coreIdx = logicalCore_ >= 0 ? logicalCore_ : AscendC::GetBlockIdx();
++        const int64_t coreNum = logicalCores_ > 0 ? logicalCores_ : AscendC::GetBlockNum();
+         uint64_t groupGeneration = 0;
+         uint64_t headGeneration = 0;
+         for (int64_t workTask = coreIdx; workTask < tiling_->workTaskNum;
+@@ -822,6 +825,8 @@ private:
+     GM_ADDR workspace_ = nullptr;
+     const ChunkKdaBwdFinalizeTilingData *tiling_ = nullptr;
+     uint32_t l0Slot_ = 0;
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
+ };
+ 
+ } // namespace KDA
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_gate.h b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_gate.h
+index fd45ead..ea7082d 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_gate.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_gate.h
+@@ -121,7 +121,8 @@ __simd_vf__ inline void FinalizeStage12VF(
+ 
+ __aicore__ inline void FinalizeStage12(
+     GM_ADDR workspace, GM_ADDR dALog, GM_ADDR dDtBias,
+-    const ChunkKdaBwdFinalizeTilingData &tiling)
++    const ChunkKdaBwdFinalizeTilingData &tiling,
++    int64_t logicalVecIdx = -1, int64_t logicalVecNum = -1)
+ {
+     AscendC::TPipe pipe;
+     AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
+@@ -141,8 +142,10 @@ __aicore__ inline void FinalizeStage12(
+     const auto mte3V = pipe.AllocEventID<AscendC::HardEvent::MTE3_V>();
+     // Own complete 32-byte output blocks, including a possible final tail.
+     // No two cores write adjacent scalar lanes of the same DMA block.
+-    for (int64_t group = AscendC::GetBlockIdx() * 8; group < tiling.NV;
+-         group += AscendC::GetBlockNum() * AscendC::GetSubBlockNum() * 8) {
++    const int64_t vecIdx = logicalVecIdx >= 0 ? logicalVecIdx : AscendC::GetBlockIdx();
++    const int64_t vecNum = logicalVecNum > 0 ? logicalVecNum : (AscendC::GetBlockNum() * AscendC::GetSubBlockNum());
++    for (int64_t group = vecIdx * 8; group < tiling.NV;
++         group += vecNum * 8) {
+         const int64_t end = FinalizeMin(group + 8, tiling.NV);
+         for (int64_t head = group; head < end; ++head) {
+             for (int64_t start = 0; start < tiling.totalChunkNum; start += 128) {
+@@ -173,6 +176,11 @@ __aicore__ inline void FinalizeStage12(
+         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3V);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3V);
+     }
++    pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2V);
++    pipe.ReleaseEventID<AscendC::HardEvent::V_MTE2>(vMte2);
++    pipe.ReleaseEventID<AscendC::HardEvent::V_MTE3>(vMte3);
++    pipe.ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3V);
++    pipe.Destroy();
+ }
+ 
+ } // namespace KDA
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
+index e133e90..8970797 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
+@@ -1042,8 +1042,11 @@ public:
+         GM_ADDR kRstd, GM_ADDR dk, GM_ADDR dBeta,
+         GM_ADDR rawG, GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR dG,
+         GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR workspace,
+-        const ChunkKdaBwdFinalizeTilingData *tiling, AscendC::TPipe *pipe)
++        const ChunkKdaBwdFinalizeTilingData *tiling, AscendC::TPipe *pipe,
++        int64_t logicalCore = -1, int64_t logicalCores = -1)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
+         q_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
+         rawG_.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_RAW_G *>(rawG));
+         aLog_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog));
+@@ -1117,8 +1120,8 @@ public:
+ 
+     __aicore__ inline void Process()
+     {
+-        const int64_t logicalCore = AscendC::GetBlockIdx() / subBlockNum_;
+-        const int64_t coreNum = AscendC::GetBlockNum();
++        const int64_t logicalCore = logicalCore_ >= 0 ? logicalCore_ : (AscendC::GetBlockIdx() / subBlockNum_);
++        const int64_t coreNum = logicalCores_ > 0 ? logicalCores_ : AscendC::GetBlockNum();
+         uint64_t generation = 0;
+         uint64_t groupGeneration = 0;
+         for (int64_t workTask = logicalCore; workTask < tiling_->workTaskNum;
+@@ -1237,6 +1240,28 @@ public:
+         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage0Mte3ToMte2_);
+         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stage5VToMte2_);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
++        // Drain final unspent AIC->AIV credits before exit so subsequent MIX tasks
++        // on the same physical core observe a clean CrossCore flag state.
++        AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(
++            KDA_FINALIZE_TASK_L1_FREE);
++        for (uint32_t slot = 0; slot < KDA_FINALIZE_AIV_SLOTS; ++slot) {
++            if (zBPublishCount_[slot] != 0U) {
++                AscendC::CrossCoreWaitFlag<KDA_FINALIZE_CROSS_MODE, PIPE_MTE3>(
++                    KDA_FINALIZE_ZB_FREE_BASE + slot);
++            }
++        }
++        for (uint32_t slot = 0; slot < KDA_FINALIZE_AIV_SLOTS; ++slot) {
++            pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
++            pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(vToMte3_[slot]);
++            pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2_[slot]);
++        }
++        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(stage3Mte3ToV_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(stage3Mte3ToMte2_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(stage0Mte3ToMte2_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(stage5VToMte2_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(gateVToMte2_);
++        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(stateVToMte2_);
+     }
+ 
+ private:
+@@ -1823,6 +1848,8 @@ private:
+     uint32_t zBPublishCount_[KDA_FINALIZE_AIV_SLOTS];
+     uint32_t subBlockNum_ = KDA_FINALIZE_AIV_COUNT;
+     uint32_t subBlockIdx_ = 0;
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
+ };
+ 
+ } // namespace KDA

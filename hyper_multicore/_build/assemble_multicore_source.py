@@ -72,6 +72,63 @@ _OPS_TRANSFORMER_MHC_PATHS = (
     "mhc/mhc_pre_sinkhorn_backward/op_kernel/arch22",
     "mhc/mhc_pre_sinkhorn_backward/op_host/op_tiling",
 )
+_FLA_NPU_ARCH35_PATHS = (
+    "fla/ops/ascendc/common/kernel_utils",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_kernel.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_policy.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_runtime_key.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_fields.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_tiling_key.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/chunk_kda_fwd_prepare_utils.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_policy.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_struct.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_tiling_key.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/chunk_fwd_h_utils.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch35",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_kernel.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_tiling_key.h",
+    "fla/ops/ascendc/kda/chunk_kda_fwd_finalize/op_kernel/arch35",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_layout.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_tiling_key.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/chunk_kda_bwd_prepare_utils.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_base.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_common.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_struct.h",
+    "fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/chunk_kda_bwd_finalize_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_struct.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_tiling_key.h",
+    "fla/ops/ascendc/kda/chunk_kda_bwd_recompute/op_kernel/arch35",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d_common.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d_fn.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d_fn_tasks.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d_tiling_data.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/causal_conv1d_tiling_key.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d/op_kernel/arch35",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/op_kernel/causal_conv1d_bwd.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/op_kernel/causal_conv1d_bwd_input_layout.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/op_kernel/causal_conv1d_bwd_tiling_data.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/op_kernel/causal_conv1d_bwd_tiling_key.h",
+    "fla/ops/ascendc/gdn/gdn_preprocess/causal_conv1d_bwd/op_kernel/arch35",
+    "fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h",
+    "fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_policy.h",
+    "fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_struct.h",
+    "fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_tiling_key.h",
+    "fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35",
+    "fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h",
+    "fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_policy.h",
+    "fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_struct.h",
+    "fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_tiling_key.h",
+    "fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35",
+)
 _HYPER_OPERATORS = (
     "hyper_mega_moe",
     "hyper_mega_moe_grad",
@@ -79,6 +136,7 @@ _HYPER_OPERATORS = (
     "hyper_mega_gate_grad",
     "hyper_mega_moe_mxfp8",
     "hyper_mega_moe_mxfp8_grad",
+    "hyper_mega_kda_950",
 )
 
 
@@ -90,6 +148,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--architecture", choices=("arch22", "arch35"))
     parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
+    parser.add_argument("--fla-npu-source", help="Locked flash-linear-attention-npu source for arch35 MegaKda")
+    parser.add_argument("--catlass-source", help="Locked header-only CATLASS source for arch35 MegaKda")
     parser.add_argument("--work-dir", required=True)
     return parser.parse_args()
 
@@ -122,10 +182,20 @@ def main() -> int:
     ops_nn_source = Path(args.ops_nn_source).resolve()
     ops_transformer_source = Path(args.ops_transformer_source).resolve()
     ops_tensor_source = Path(args.ops_tensor_source).resolve() if args.ops_tensor_source else None
+    fla_npu_source = Path(args.fla_npu_source).resolve() if args.fla_npu_source else None
+    catlass_source = Path(args.catlass_source).resolve() if args.catlass_source else None
+    if bool(fla_npu_source) != bool(catlass_source):
+        raise ValueError("--fla-npu-source and --catlass-source must be provided together")
+    if fla_npu_source is not None and args.architecture != "arch35":
+        raise ValueError("--fla-npu-source and --catlass-source are only used on arch35")
     work_dir = Path(args.work_dir).resolve()
     _validate_new_work_dir(
         work_dir,
-        (ops_nn_source, ops_transformer_source, *((ops_tensor_source,) if ops_tensor_source else ())),
+        (
+            ops_nn_source,
+            ops_transformer_source,
+            *(p for p in (ops_tensor_source, fla_npu_source, catlass_source) if p is not None),
+        ),
     )
 
     nn_common = nn_revisions["common"]
@@ -198,10 +268,28 @@ def main() -> int:
         nn_mxfp8 = nn_revisions["mxfp8"]
         swiglu_grad = nn_revisions["mxfp8_swiglu_grad"]
         mxfp8_copy = _prepare_mxfp8_sources(ops_nn_source, work_dir / "adapter-inputs", nn_mxfp8, swiglu_grad)
-        _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
+        arch35_sources = {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_swiglu_grad": swiglu_grad,
             "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
-        })
+        }
+        fla_copy = None
+        catlass_copy = None
+        if fla_npu_source is not None and catlass_source is not None:
+            fla_lock = lock["flash_linear_attention_npu"]
+            catlass_lock = lock["catlass"]
+            verify_git_dependency(fla_lock, fla_npu_source, dependency_name="flash_linear_attention_npu")
+            verify_git_dependency(catlass_lock, catlass_source, dependency_name="catlass")
+            fla_copy = work_dir / "adapter-inputs" / "fla-npu"
+            catlass_copy = work_dir / "adapter-inputs" / "catlass"
+            _export_git_tree(fla_npu_source, fla_copy, fla_lock["commit"], _FLA_NPU_ARCH35_PATHS)
+            _apply_locked_adapters(fla_copy, fla_lock, architecture="arch35")
+            _export_git_tree(catlass_source, catlass_copy, catlass_lock["commit"], ("include",))
+            arch35_sources["flash_linear_attention_npu"] = fla_lock
+            arch35_sources["catlass"] = catlass_lock
+        _compose_arch35_sources(
+            source_root, ops_nn_copy, mxfp8_copy, tensor_copy, arch35_sources,
+            fla_npu=fla_copy, catlass=catlass_copy,
+        )
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
@@ -222,7 +310,8 @@ def _prepare_mxfp8_sources(source: Path, inputs: Path, mxfp8: dict[str, Any], sw
 
 
 def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_tensor: Path,
-                            sources: dict[str, Any]) -> None:
+                            sources: dict[str, Any], *, fla_npu: Path | None = None,
+                            catlass: Path | None = None) -> None:
     """Share upstream arch35 mathematics without vendoring a second implementation.
 
     The task adapters may change logical worker identity and entry boundaries;
@@ -245,6 +334,10 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
         shutil.copy2(mxfp8 / _MX_BMM / name, bmm / name)
     # GroupQuant uses ../../inc from its arch35 headers.
     shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / "inc")
+    if fla_npu is not None:
+        shutil.copytree(fla_npu / "fla" / "ops" / "ascendc", target / "fla_npu")
+    if catlass is not None:
+        shutil.copytree(catlass / "include", target / "catlass" / "include")
     files = {str(path.relative_to(target)): _sha256(path)
              for path in sorted(target.rglob("*")) if path.is_file()}
     manifest = {"components": {name: {"commit": source["commit"], "patches": source.get("patches", [])}
@@ -377,8 +470,8 @@ def _compose_hyper_multicore_ops(
         if operator_name == "hyper_mega_gate":
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")
             continue
-        if operator_name in ("hyper_mega_moe_mxfp8", "hyper_mega_moe_mxfp8_grad"):
-            # Share host ABI; MX device code is registered only for arch35.
+        if operator_name in ("hyper_mega_moe_mxfp8", "hyper_mega_moe_mxfp8_grad", "hyper_mega_kda_950"):
+            # Share host ABI; arch35 device code is registered only for arch35.
             continue
         if operator_name == "hyper_mega_gate_grad":
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")
@@ -466,6 +559,8 @@ def _require_assembled_files(source_root: Path) -> None:
         source_root / "common" / "mega_moe" / "op_host" / "mxfp8_schema.h",
         source_root / "hyper_mega_moe_mxfp8" / "op_host" / "hyper_mega_moe_mxfp8_def.cpp",
         source_root / "hyper_mega_moe_mxfp8_grad" / "op_host" / "hyper_mega_moe_mxfp8_grad_def.cpp",
+        source_root / "common" / "mega_kda" / "kda950_launch_descriptor.h",
+        source_root / "hyper_mega_kda_950" / "op_host" / "hyper_mega_kda_950_def.cpp",
         source_root / "shmem" / "data_plane" / "rma.h",
         source_root / "shmem" / "data_plane" / "sync.h",
         source_root / "shmem" / "data_plane" / "dual_qp_rma.h",

@@ -1,0 +1,76 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_cube.h
+index 196b9b9..191317e 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_cube.h
+@@ -30,8 +30,11 @@ public:
+         GM_ADDR aqk, GM_ADDR vNew, GM_ADDR dO, GM_ADDR h,
+         GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+         GM_ADDR dAqk, GM_ADDR dv, GM_ADDR dqRaw,
+-        const ChunkKdaBwdPrepareTilingData *tiling, bool doTokenMajor = false)
++        const ChunkKdaBwdPrepareTilingData *tiling, bool doTokenMajor = false,
++        int64_t logicalCore = -1, int64_t logicalCores = -1)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
+         aqk_ = aqk;
+         vNew_ = vNew;
+         dO_ = dO;
+@@ -57,8 +60,8 @@ public:
+         // its constructor.  Initialize our fixed events only afterwards so
+         // the two lifetimes never publish the same flag generation.
+         InitEvents();
+-        const int64_t blockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+-        const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
++        const int64_t blockIdx = logicalCore_ >= 0 ? logicalCore_ : static_cast<int64_t>(AscendC::GetBlockIdx());
++        const int64_t blockNum = logicalCores_ > 0 ? logicalCores_ : static_cast<int64_t>(AscendC::GetBlockNum());
+         uint64_t headStep = 0;
+         uint64_t matmulStep = 0;
+         for (int64_t workTask = blockIdx; workTask < tiling_->workTaskNum;
+@@ -495,6 +498,8 @@ private:
+     AscendC::TEventID l0cReady_[L0_SLOT_COUNT];
+     AscendC::TEventID l0cFree_[L0_SLOT_COUNT];
+     bool doTokenMajor_ = false;
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
+ };
+ 
+ } // namespace KDA
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_vector.h
+index f312c0c..a6ecfb9 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_vector.h
+@@ -78,8 +78,11 @@ public:
+     __aicore__ inline void Init(
+         GM_ADDR cuSeqlens, GM_ADDR chunkIndices,
+         GM_ADDR dAqk, GM_ADDR dv, GM_ADDR dqRaw,
+-        const ChunkKdaBwdPrepareTilingData *tiling, AscendC::TPipe *pipe)
++        const ChunkKdaBwdPrepareTilingData *tiling, AscendC::TPipe *pipe,
++        int64_t logicalCore = -1, int64_t logicalCores = -1)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
+         cuSeqlens_ = cuSeqlens;
+         chunkIndices_ = chunkIndices;
+         tiling_ = tiling;
+@@ -137,9 +140,9 @@ public:
+         // In a 1C2V launch GetBlockIdx() is the physical AIV index.  Both
+         // vector sub-blocks belong to the same logical AIC task and therefore
+         // must normalize it exactly as the mature DHU A5 implementation does.
+-        const int64_t blockIdx =
+-            static_cast<int64_t>(AscendC::GetBlockIdx() / subBlockNum_);
+-        const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
++        const int64_t blockIdx = logicalCore_ >= 0 ? logicalCore_
++            : static_cast<int64_t>(AscendC::GetBlockIdx() / subBlockNum_);
++        const int64_t blockNum = logicalCores_ > 0 ? logicalCores_ : static_cast<int64_t>(AscendC::GetBlockNum());
+         uint64_t generation = 0;
+         for (int64_t workTask = blockIdx; workTask < tiling_->workTaskNum;
+              workTask += blockNum) {
+@@ -236,6 +239,8 @@ private:
+     AscendC::LocalTensor<bfloat16_t> dRaw_;
+     AscendC::TEventID vToMte3_[KDA_PREPARE_RAW_SLOT_COUNT];
+     AscendC::TEventID mte3ToV_[KDA_PREPARE_RAW_SLOT_COUNT];
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
+ };
+ 
+ } // namespace KDA

@@ -118,6 +118,39 @@ class TaskType(IntEnum):
     TASK_MX_BMM_REDUCE             = 154
     TASK_MX_RESTORE_DX             = 150
     TASK_MX_WRITE_WEIGHT_GRAD      = 151
+    TASK_KDA_CONV                  = 160
+    TASK_KDA_PREPARE               = 161
+    TASK_KDA_RECURRENCE            = 162
+    TASK_KDA_NORM_GRAD             = 163
+    TASK_KDA_RECOMPUTE             = 164
+    TASK_KDA_STATE_GRAD            = 165
+    TASK_KDA_WY_GRAD               = 166
+    TASK_KDA_CONV_GRAD             = 167
+    TASK_KDA_DECODE                = 168
+    TASK_KDA_HALO                  = 169
+    TASK_KDA_SCAN                  = 170
+    TASK_KDA_COMPLETE              = 171
+    TASK_KDA_CONFIRM               = 172
+    TASK_KDA_OUTPUT                = 173
+    TASK_KDA_GATES                 = 175
+    TASK_KDA_NORM                  = 176
+    TASK_KDA_FS_FWD_PREPARE        = 180
+    TASK_KDA_FS_FWD_H              = 181
+    TASK_KDA_FS_FWD_FINALIZE       = 182
+    TASK_KDA_FS_BWD_PREPARE        = 183
+    TASK_KDA_FS_BWD_DHU            = 184
+    TASK_KDA_FS_BWD_FINALIZE       = 185
+    TASK_KDA_FS_BWD_RECOMPUTE      = 186
+    TASK_KDA_FS_DH0_ZERO           = 187
+    TASK_KDA_FS_PARAM_REDUCE       = 188
+    TASK_KDA_FS_CP_CONV_HALO       = 189
+    TASK_KDA_FS_CP_TRANSITION      = 190
+    TASK_KDA_FS_CP_SCAN_PUT        = 191
+    TASK_KDA_FS_CP_SCAN_SYNC       = 192
+    TASK_KDA_FS_CP_SCAN_CUBE       = 193
+    TASK_KDA_FS_CP_SCAN_UPDATE     = 194
+    TASK_KDA_FS_CP_BWD_INIT        = 195
+    TASK_KDA_FS_CP_CONV_HALO_BWD   = 196
 
 
 
