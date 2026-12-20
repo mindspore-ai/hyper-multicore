@@ -57,7 +57,13 @@ loss.backward()
 
 ### 分布式上下文并行（CP > 1）
 
-在 `torch.distributed`（HCCL）初始化完成后，将 `cp_size`、`cp_rank` 与 `cp_group` 传入 `MegaKda`，并在变长场景下传入**全局** `cu_seqlens`（由模块内部自动完成跨 Rank 切片、卷积 Halo 交换与跨文档状态清零）。进程退出前建议调用 `FsCpShmemPool.release_all()` 显式释放对称内存池。
+在 `torch.distributed`（HCCL）初始化后创建 CP 模块。仅传 `cp_group` 会按组推导规模和组内 rank。显式指定 `cp_size > 1` 时，`cp_rank` 必须与实际组内 rank 一致，省略组时使用 WORLD。最终规模须为 1 到 128 之间的 2 的幂。单机 8 卡验证仅覆盖 CP1/2/4/8。
+
+CP 模式下每卡长度一致且至少为 3，宽度 4 的因果卷积从相邻 rank 获取 3 个历史 token。变长输入传入**全局** `cu_seqlens`，末段只有 1 或 2 个 token 时，反向只向该文档的本地位置累加梯度。
+
+**训练梯度约定**　模块内部已对 Q/K/V 卷积权重、`A_log`、`dt_bias`、`o_norm_weight` 六项梯度按 CP 组求和。融合 G/O 投影时，调用方传入的 `g_proj_weight`、`o_proj_weight` 仍返回局部梯度。使用复制权重时，上层在更新前对这两项各做一次 CP 求和，避免对内部六项重复求和。数据并行归约和损失缩放由训练框架管理。
+
+进程组销毁前，所有参与者结束设备及远端访问后再调用 `FsCpShmemPool.release_all()`。对称堆按首次使用的规格创建，多种头数共用同一组时须预留足够容量。
 
 ```python
 from hyper_multicore.modules.mega_kda import MegaKda
