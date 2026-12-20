@@ -1259,8 +1259,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpScanAccumAndNextPutAiv(
 //   - Per-round Dual-QP bulk PUT (QP0 = M [2 MiB], QP1 = B [2 MiB]; or 50/50 split B across QP0+QP1).
 //   - Automatic fallback to MTE / tp::put when UDMA dual-QP is unavailable (e.g. MTE-only or cross-node RoCE).
 __aicore__ inline bool CpCanUseDualQpUdma950(int32_t dstPeer) {
-  return (hyper_multicore::shmem::cann::device::udma_qp_count() >= 2U) &&
-         (dstPeer != hyper_multicore::shmem::cann::device::my_pe());
+  return hyper_multicore::shmem::cann::device::supports_dual_qp(dstPeer);
 }
 
 __aicore__ inline bool CpUdmaPostDual950(

@@ -23,7 +23,17 @@ ACLSHMEM_DEVICE int32_t my_pe() { return aclshmem_my_pe(); }
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 /** @brief Return the initialized number of UDMA QPs per peer. */
-ACLSHMEM_DEVICE uint32_t udma_qp_count() { return aclshmemi_udma_qp_info_fetch()->qp_num; }
+ACLSHMEM_DEVICE uint32_t udma_qp_count() {
+  auto *info = aclshmemi_udma_qp_info_fetch();
+  return info == nullptr ? 0U : info->qp_num;
+}
+
+/** Topology is per peer. An MTE-only runtime has no UDMA queue table. */
+ACLSHMEM_DEVICE bool supports_dual_qp(int32_t peer) {
+  auto *state = aclshmemi_get_state();
+  return state != nullptr && peer >= 0 && peer < state->npes && peer != state->mype &&
+         (state->topo_list[peer] & ACLSHMEM_TRANSPORT_UDMA) != 0 && udma_qp_count() >= 2U;
+}
 
 /** @brief Complete a transfer on a caller-owned QP before returning to its consumer. */
 template <bool IsGet, typename T>
@@ -204,6 +214,7 @@ ACLSHMEM_DEVICE void mte_quiet() { aclshmemx_mte_quiet(); }
  */
 ACLSHMEM_DEVICE bool query_mte_resources(int32_t target_pe, uint64_t &ub_address, uint64_t &ub_bytes) {
   auto *state = aclshmemi_get_state();
+  if (state == nullptr || target_pe < 0 || target_pe >= state->npes) return false;
   ub_address = static_cast<uint64_t>(state->mte_config.aclshmem_ub);
   ub_bytes = state->mte_config.ub_size;
   return (state->topo_list[target_pe] & ACLSHMEM_TRANSPORT_MTE) != 0;
