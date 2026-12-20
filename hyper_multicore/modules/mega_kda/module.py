@@ -227,7 +227,17 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
 
 
 class MegaKda(nn.Module):
-    """Fused zero-transpose BSND/TND pure-BF16 KDA module for Ascend 950DT (arch35 AIMix megakernel)."""
+    """Fused BF16 KDA for Ascend 950DT.
+
+    With CP, each rank supplies at least three tokens and the same global
+    cu_seqlens. Pass an initialized group to infer its size and local rank,
+    or supply both explicitly (a missing group then selects WORLD).
+
+    Backward sums the six module parameter gradients across CP. Gradients
+    of caller-owned G/O projection weights are local contributions, even
+    when fused. Reduce those once over CP in the caller. DP and loss scaling
+    remain the caller's responsibility.
+    """
 
     def __init__(
         self,
@@ -261,8 +271,20 @@ class MegaKda(nn.Module):
             raise ValueError(f"MegaKda 950DT requires chunk_size=64, got {chunk_size}")
         if conv_size != 4:
             raise ValueError(f"MegaKda 950DT requires conv_size=4, got {conv_size}")
-        if cp_size < 1 or (cp_size & (cp_size - 1)) != 0:
-            raise ValueError(f"cp_size must be a power of 2, got {cp_size}")
+        if cp_size != 1 or cp_group is not None:
+            if not dist.is_initialized():
+                raise ValueError("MegaKda CP requires an initialized process group")
+            cp_group = dist.group.WORLD if cp_group is None else cp_group
+            size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
+            if (cp_size, cp_rank) == (1, 0):
+                # An explicit group alone selects its local size and rank.
+                cp_size, cp_rank = size, rank
+            elif (cp_size, cp_rank) != (size, rank):
+                raise ValueError(
+                    f"cp_size={cp_size}, cp_rank={cp_rank} disagree with group size={size}, rank={rank}"
+                )
+        if not 1 <= cp_size <= 128 or (cp_size & (cp_size - 1)) != 0:
+            raise ValueError(f"cp_size must be a power of 2 in [1, 128], got {cp_size}")
         if cp_rank < 0 or cp_rank >= cp_size:
             raise ValueError(f"cp_rank={cp_rank} out of range for cp_size={cp_size}")
 
@@ -278,9 +300,6 @@ class MegaKda(nn.Module):
         self.head_groups = int(head_groups)
         self.a3_use_aiv_mover = bool(a3_use_aiv_mover)
         self._num_cube_cores_override = num_cube_cores
-        if cp_group is not None and int(cp_size) == 1 and dist.is_initialized():
-            cp_size = dist.get_world_size(cp_group)
-            cp_rank = dist.get_rank(cp_group)
         self.cp_size = int(cp_size)
         self.cp_rank = int(cp_rank)
         self.cp_group = cp_group
