@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, wraps
 import math
 import operator
+from threading import RLock
 from typing import Any, Sequence
+from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
@@ -151,6 +153,44 @@ def _slice_bwd_scratch_specs(
     return tuple(slices), off
 
 
+class _ScratchArena:
+    """Stream-ordered scratch only. Saved tensors and model outputs own their storage."""
+
+    def __init__(self, stream: int):
+        self.stream = stream
+        self.buffer: torch.Tensor | None = None
+        self.views: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+
+    def reserve(self, size: int, device: torch.device) -> torch.Tensor:
+        if self.buffer is None or self.buffer.numel() < size:
+            self.views.clear()
+            self.buffer = None
+            self.buffer = torch.empty(size, device=device, dtype=torch.uint8)
+        return self.buffer
+
+    def remember(self, key: tuple[Any, ...], views: Any) -> None:
+        self.views[key] = views
+        if len(self.views) > 128:
+            self.views.popitem(last=False)
+
+
+_SHARED_ARENAS: WeakValueDictionary[tuple[torch.device, int], _ScratchArena] = WeakValueDictionary()
+
+
+@lru_cache(maxsize=None)
+def _submission_lock(device: torch.device):
+    return RLock()
+
+
+def _ordered_submission(function):
+    """Keep event reset, mutable task patching and enqueue together on the host."""
+    @wraps(function)
+    def submit(self, first, *args, **kwargs):
+        with _submission_lock(first.device):
+            return function(self, first, *args, **kwargs)
+    return submit
+
+
 class _MegaKda950AutogradFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -270,7 +310,7 @@ class MegaKda(nn.Module):
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        del share_pool
+        self.share_pool = bool(share_pool)
         if not isinstance(num_heads, int) or isinstance(num_heads, bool) or num_heads <= 0:
             raise ValueError(f"num_heads must be a positive integer, got {num_heads!r}")
         if dtype != torch.bfloat16:
@@ -331,8 +371,19 @@ class MegaKda(nn.Module):
         self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], str], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]] = OrderedDict()
         self._plan_device_cache: OrderedDict[tuple[object, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
-        self._ephemeral_buf: dict[str, torch.Tensor] = {}
-        self._eph_view_cache: dict[tuple[Any, ...], Any] = {}
+        self._arenas: dict[torch.device, _ScratchArena] = {}
+
+    def _bind_arena(self, device: torch.device) -> _ScratchArena:
+        stream = torch.npu.current_stream(device).npu_stream
+        arena = self._arenas.get(device)
+        if arena is None:
+            arena = _ScratchArena(stream)
+            if self.share_pool:
+                arena = _SHARED_ARENAS.setdefault((device, stream), arena)
+            self._arenas[device] = arena
+        elif arena.stream != stream:
+            raise RuntimeError("MegaKda cached events and tasks require one stream per module and device")
+        return arena
 
     def _launch_cores(self, device: torch.device) -> int:
         actual = _detect_num_cube_cores(device)
@@ -440,19 +491,6 @@ class MegaKda(nn.Module):
             self._launch_meta_cache.popitem(last=False)
         return t
 
-    def _get_ephemeral_arena(self, total_bytes: int, device: torch.device) -> torch.Tensor:
-        """Return a single per-device reusable ephemeral arena grown on demand (minimal peak HBM)."""
-        key = str(device)
-        buf = self._ephemeral_buf.get(key)
-        if buf is None or buf.numel() < total_bytes:
-            # Release previous buffer before allocating a larger one so peak HBM never doubles.
-            if key in self._ephemeral_buf:
-                del self._ephemeral_buf[key]
-            self._eph_view_cache.clear()
-            buf = torch.empty((total_bytes,), dtype=torch.uint8, device=device)
-            self._ephemeral_buf[key] = buf
-        return buf
-
     def _normalize_cu_seqlens(
         self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int
     ) -> tuple[int, ...] | None:
@@ -509,6 +547,7 @@ class MegaKda(nn.Module):
         check("dt_bias", self.dt_bias, (hd,), torch.float32)
         check("o_norm_weight", self.o_norm_weight, (self.head_dim,))
 
+    @_ordered_submission
     def _execute_fwd_950(
         self,
         q2d: torch.Tensor,
@@ -546,6 +585,7 @@ class MegaKda(nn.Module):
         num_heads = self.num_heads
         proj_dim = num_heads * self.head_dim
         num_cubes = self._launch_cores(device)
+        arena = self._bind_arena(device)
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
 
@@ -654,9 +694,9 @@ class MegaKda(nn.Module):
             if not keep_cp_h0_for_bwd:
                 cp_h0_off = eph_total
                 eph_total += align_up(cp_h0_sz, 512)
-        eph = self._get_ephemeral_arena(eph_total, device)
+        eph = arena.reserve(eph_total, device)
         fwd_view_key = ("fwd", eph.data_ptr(), seq_len, num_heads, total_chunks, plan.workspace_bytes, keep_core_for_bwd, need_grad, is_cp, keep_cp_h0_for_bwd, seq_num)
-        cached_views = self._eph_view_cache.get(fwd_view_key)
+        cached_views = arena.views.get(fwd_view_key)
         if cached_views is None:
             sv_c = tuple(eph[off:off + sz] for off, sz in scratch_slices)
             core_eph_c = None if keep_core_for_bwd else eph[core_eph_off:core_eph_off + core_bytes]
@@ -670,7 +710,7 @@ class MegaKda(nn.Module):
             else:
                 cp_hm_c = cp_tmpb_c = cp_conv_eph_c = cp_h0_eph_c = None
             cached_views = (sv_c, core_eph_c, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c)
-            self._eph_view_cache[fwd_view_key] = cached_views
+            arena.remember(fwd_view_key, cached_views)
         sv, core_eph_c, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c = cached_views
 
         if keep_core_for_bwd:
@@ -770,6 +810,7 @@ class MegaKda(nn.Module):
             cp_h0_saved,
         )
 
+    @_ordered_submission
     def _execute_bwd_950(
         self,
         d_out2d: torch.Tensor,
@@ -804,6 +845,7 @@ class MegaKda(nn.Module):
         num_heads = self.num_heads
         proj_dim = num_heads * self.head_dim
         num_cubes = self._launch_cores(device)
+        arena = self._bind_arena(device)
         num_vecs = 2 * num_cubes
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
@@ -884,9 +926,9 @@ class MegaKda(nn.Module):
             eph_total += align_up(cp_tmpb_sz, 512)
             cp_dht_off = eph_total
             eph_total += align_up(cp_dht_sz, 512)
-        eph = self._get_ephemeral_arena(eph_total, device)
+        eph = arena.reserve(eph_total, device)
         bwd_view_key = ("bwd", eph.data_ptr(), seq_len, num_heads, total_chunks, num_vecs, plan.workspace_bytes, is_recompute, is_cp, seq_num)
-        cached_bviews = self._eph_view_cache.get(bwd_view_key)
+        cached_bviews = arena.views.get(bwd_view_key)
         if cached_bviews is None:
             bwd_arena_c = eph[:bwd_bytes]
             bv_c = tuple(bwd_arena_c[off:off + sz] for off, sz in bwd_slices)
@@ -902,7 +944,7 @@ class MegaKda(nn.Module):
             else:
                 cp_dhm_c = cp_tmpb_c = cp_dht_c = None
             cached_bviews = (bv_c, recomp_cv_c, cp_dhm_c, cp_tmpb_c, cp_dht_c)
-            self._eph_view_cache[bwd_view_key] = cached_bviews
+            arena.remember(bwd_view_key, cached_bviews)
         bv, recomp_cv_c, cp_dhm_c, cp_tmpb_c, cp_dht_c = cached_bviews
         if is_recompute:
             cv = recomp_cv_c
