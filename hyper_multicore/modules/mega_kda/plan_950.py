@@ -1682,7 +1682,7 @@ def build_kda950_bwd_plan(
                         BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
                         BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,
                     ],
-                    extra_u64=[pp_bwd_off_ws, int(short_prefix and use_direct_merge)],
+                    extra_u64=[pp_bwd_off_ws, int(short_prefix)],
                     tiling_bytes=pp_bwd_til,
                 )
                 pp_bwd_rec_off = pb.add_record(pp_bwd_rec)
@@ -1708,7 +1708,9 @@ def build_kda950_bwd_plan(
                 mat_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
                     flags=bwd_cp_flags | KDA950_CP_FLAG_SHIFT_MAT,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
+                    # Last scan GEMM has consumed tmpB. Retain the FP32 tail until Halo backward.
+                    buf_indices=[cp_send_s, cp_recv_s, cp_dht_s,
+                                 cp_tmpb_s if short_suffix else KDA950_INVALID_BUF],
                     tiling_bytes=s_til,
                 )
                 mat_off = _add_cp_gen_record(mat_rec)
@@ -2427,7 +2429,7 @@ def build_kda950_bwd_plan(
         if short_suffix:
             beta_bufs = [
                 a5_dht_slot, BWD_BUF_GK, BWD_BUF_BETA_EFF, BWD_BUF_AKK, BWD_BUF_DV_LOCAL, BWD_BUF_DBETA_OUT,
-                cp_tmpb_s if use_direct_merge else KDA950_INVALID_BUF,
+                cp_tmpb_s,
             ]
             halo_bwd_til += struct.pack("<f", qk_norm_eps)
         halo_bwd_rec = pack_subtask_record(

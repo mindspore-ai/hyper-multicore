@@ -1130,7 +1130,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     }
     if ((rec.flags & KDA950_CP_FLAG_SHIFT_MAT) != 0U) {
       RunKda950CpShiftMaterializeAiv(
-          BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
+          BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[3]),
           t, isBwd, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
       return;
     }

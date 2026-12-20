@@ -805,7 +805,7 @@ __aicore__ inline void CpMaterializeHalfState950(
     GM_ADDR outStateAddr, __gm__ float *recvShiftB,
     AscendC::LocalTensor<float> fBuf, AscendC::LocalTensor<bfloat16_t> bBuf,
     uint32_t h, uint32_t half, uint32_t totalHeads, uint32_t seqNum,
-    bool isBwd, bool hasInPrefix, bool hasOutSuffix) {
+    bool isBwd, bool hasInPrefix, bool hasOutSuffix, GM_ADDR fp32Tail = nullptr) {
   using namespace AscendC;
   if (outStateAddr == nullptr) {
     return;
@@ -847,6 +847,12 @@ __aicore__ inline void CpMaterializeHalfState950(
       srcGm.SetGlobalBuffer(recvShiftB + hHalfOff, HALF_MAT);
       DataCopy(fBuf, srcGm, HALF_MAT);
       PipeBarrier<PIPE_ALL>();
+      if (fp32Tail != nullptr) {
+        GlobalTensor<float> tail;
+        tail.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(fp32Tail) + hHalfOff, HALF_MAT);
+        DataCopy(tail, fBuf, HALF_MAT);
+        PipeBarrier<PIPE_ALL>();
+      }
       Cast(bBuf, fBuf, RoundMode::CAST_RINT, HALF_MAT);
       PipeBarrier<PIPE_ALL>();
       const uint64_t dstOff =
@@ -1469,7 +1475,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
 
 // 4c. 64-AIV Half-Head FinalShift Materialization (recvShiftB -> outState FP32 h0 or BF16 dht).
 __aicore__ __attribute__((noinline)) void RunKda950CpShiftMaterializeAiv(
-    GM_ADDR commRecv, GM_ADDR outStateAddr,
+    GM_ADDR commRecv, GM_ADDR outStateAddr, GM_ADDR fp32Tail,
     const Kda950CpShmemTiling &t, bool isBwd, bool hasInPrefix, bool hasOutSuffix,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
   using namespace AscendC;
@@ -1496,7 +1502,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpShiftMaterializeAiv(
     const uint32_t h = t.headOffset + (wi >> 1U);
     const uint32_t half = wi & 1U;
     CpMaterializeHalfState950(outStateAddr, recvShiftB, fBuf, bBuf, h, half,
-                              t.totalHeads, t.seqNum, isBwd, hasInPrefix, hasOutSuffix);
+                              t.totalHeads, t.seqNum, isBwd, hasInPrefix, hasOutSuffix, fp32Tail);
   }
   pipe.Destroy();
 }
