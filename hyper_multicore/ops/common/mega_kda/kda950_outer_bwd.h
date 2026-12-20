@@ -1317,6 +1317,8 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluBwdAiv(
         const uint32_t cTile = static_cast<uint32_t>(HT) * D;
         if (resetMask == 0U) {
           for (uint16_t hi = 0U; hi < static_cast<uint16_t>(HT); ++hi) {
+            // Pass 2 of the previous head still reads the shared dz tile.
+            if (hi != 0U) PipeBarrier<PIPE_V>();
             const uint32_t hOff = static_cast<uint32_t>(hi) * D;
             __ubuf__ float *wTapH = wTapBase + static_cast<uint32_t>(hi) * 4U * D;
             __ubuf__ float *dwAccH = dwAccBase + static_cast<uint32_t>(hi) * 4U * D;
@@ -1333,6 +1335,8 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluBwdAiv(
           }
         } else {
           for (uint16_t hi = 0U; hi < static_cast<uint16_t>(HT); ++hi) {
+            // Pass 2 of the previous head still reads the shared dz tile.
+            if (hi != 0U) PipeBarrier<PIPE_V>();
             const uint32_t hOff = static_cast<uint32_t>(hi) * D;
             __ubuf__ float *wTapH = wTapBase + static_cast<uint32_t>(hi) * 4U * D;
             __ubuf__ float *dwAccH = dwAccBase + static_cast<uint32_t>(hi) * 4U * D;
