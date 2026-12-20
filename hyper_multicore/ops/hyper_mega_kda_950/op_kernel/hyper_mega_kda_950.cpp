@@ -1225,6 +1225,11 @@ __global__ __aicore__ void hyper_mega_kda950(
   (void)workspace;
   (void)tiling;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+  // Runtime, dynamic tensor lists and document offsets can be rebound at the same
+  // addresses between launches. Refresh once before the first scalar GM load.
+  AscendC::GlobalTensor<uint8_t> cache;
+  AscendC::DataCacheCleanAndInvalid<uint8_t, AscendC::CacheLine::ENTIRE_DATA_CACHE,
+                                    AscendC::DcciDst::CACHELINE_OUT>(cache);
   auto *launch = reinterpret_cast<__gm__ MulticoreKda950::Kda950LaunchDescriptor *>(launch_metadata);
   if (launch == nullptr || launch->magic != MulticoreKda950::KDA950_LAUNCH_MAGIC ||
       launch->version != MulticoreKda950::KDA950_LAUNCH_VERSION ||
