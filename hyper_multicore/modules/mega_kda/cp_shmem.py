@@ -98,12 +98,23 @@ class FsCpShmemPool:
                 shmem.acquire(root_group=group, heap_size_bytes=heap_bytes)
                 cls._acquired_groups.add(group)
 
+            def validate_layout() -> None:
+                if first:
+                    # Peer signals and multi-AIV puts require MTE on every link.
+                    shmem.require_mte_peers(device)
+                # Reject impossible layouts before allocating either half. Alignment and
+                # fragmentation can still make a later allocation fail, so keep rollback.
+                available = shmem.debug_state()["remaining_bytes"]
+                required = send_bytes + recv_bytes
+                if available is None or required > available:
+                    raise RuntimeError(
+                        f"Insufficient SHMEM for MegaKda H={heads}: required={required}, remaining={available}. "
+                        "Finish outstanding steps and collectively release unused layouts before retrying."
+                    )
+
             allocated = []
             try:
-                if first:
-                    # The configured engines require MTE for peer signals and multi-AIV puts.
-                    _collective.collective_call(lambda: shmem.require_mte_peers(device),
-                                                group=group, stage="MegaKda CP link validation")
+                _collective.collective_call(validate_layout, group=group, stage="MegaKda CP layout validation")
                 for size in (send_bytes, recv_bytes):
                     allocated.append(shmem.empty((size,), dtype=torch.uint8))
                 send, recv = allocated
