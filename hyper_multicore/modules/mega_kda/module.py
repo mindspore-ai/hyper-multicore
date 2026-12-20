@@ -7,6 +7,7 @@ from bisect import bisect_left
 from collections import OrderedDict
 from functools import lru_cache
 import math
+import operator
 from typing import Any, Sequence
 
 import torch
@@ -266,6 +267,10 @@ class MegaKda(nn.Module):
     ) -> None:
         super().__init__()
         del cp_mode, share_pool
+        if not isinstance(num_heads, int) or isinstance(num_heads, bool) or num_heads <= 0:
+            raise ValueError(f"num_heads must be a positive integer, got {num_heads!r}")
+        if dtype != torch.bfloat16:
+            raise ValueError(f"MegaKda requires dtype=torch.bfloat16, got {dtype}")
         if head_dim != 128:
             raise ValueError(f"MegaKda 950DT requires head_dim=128, got {head_dim}")
         if chunk_size != 64:
@@ -440,18 +445,56 @@ class MegaKda(nn.Module):
     ) -> tuple[int, ...] | None:
         if cu_seqlens is None:
             return None
-        cu_list = [
-            int(x)
-            for x in (
-                cu_seqlens.detach().cpu().tolist()
-                if isinstance(cu_seqlens, torch.Tensor)
-                else cu_seqlens
-            )
-        ]
+        if isinstance(cu_seqlens, torch.Tensor):
+            cu_seqlens = cu_seqlens.detach().cpu().tolist()
+        try:
+            cu = tuple(operator.index(x) for x in cu_seqlens)
+        except TypeError as exc:
+            raise ValueError("cu_seqlens must be a 1D sequence of integers") from exc
         expected = seq_len * self.cp_size
-        if len(cu_list) < 2 or cu_list[0] != 0 or cu_list[-1] != expected:
-            raise ValueError(f"Invalid cu_seqlens={cu_list} for seq_local={seq_len}, cp_size={self.cp_size}")
-        return tuple(cu_list)
+        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(a >= b for a, b in zip(cu, cu[1:])):
+            raise ValueError(f"Expected strictly increasing cu_seqlens [0, ..., {expected}], got {cu}")
+        return cu
+
+    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight) -> None:
+        """Check typed slots before the bridge erases shapes and dtypes."""
+        seq = q.shape[-2]
+        if seq <= 0:
+            raise ValueError("q sequence length must be positive")
+        hd = self.num_heads * self.head_dim
+        shape = (*q.shape[:-1], hd)
+
+        def check(name, tensor, expected, dtype=torch.bfloat16):
+            if (not isinstance(tensor, torch.Tensor) or tensor.shape != expected or
+                    tensor.dtype != dtype or tensor.device != q.device or tensor.layout != torch.strided):
+                raise ValueError(f"{name} must be a strided {dtype} tensor of shape {expected} on device {q.device}")
+
+        for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g)):
+            check(name, tensor, shape)
+        check("beta", beta, (*shape[:-1], self.num_heads))
+        if g_out is not None:
+            if hidden is not None or g_weight is not None:
+                raise ValueError("g_out conflicts with hidden_states and g_proj_weight")
+            check("g_out", g_out, shape)
+        else:
+            if hidden is None or g_weight is None:
+                raise ValueError("Provide g_out or both hidden_states and g_proj_weight")
+            if hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
+                raise ValueError("hidden_states must have shape [S, K] or [1, S, K] with K > 0")
+            width = hidden.shape[-1]
+            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            check("g_proj_weight", g_weight, (hd, width))
+        if o_weight is not None:
+            if o_weight.ndim != 2 or o_weight.shape[0] <= 0:
+                raise ValueError(f"o_proj_weight must have shape [N, {hd}] with N > 0")
+            check("o_proj_weight", o_weight, (o_weight.shape[0], hd))
+        for name in ("q_conv1d_weight", "k_conv1d_weight", "v_conv1d_weight"):
+            weight = getattr(self, name)
+            # Depthwise Conv1d may retain a singleton input channel.
+            check(name, weight, (hd, 1, self.conv_size) if weight.ndim == 3 else (hd, self.conv_size))
+        check("A_log", self.A_log, (self.num_heads,), torch.float32)
+        check("dt_bias", self.dt_bias, (hd,), torch.float32)
+        check("o_norm_weight", self.o_norm_weight, (self.head_dim,))
 
     def _execute_fwd_950(
         self,
@@ -976,6 +1019,9 @@ class MegaKda(nn.Module):
         o_proj_weight: torch.Tensor | None = None,
         proj_block_rows: int = 1024,
     ) -> torch.Tensor:
+        if q.ndim not in (2, 3):
+            raise ValueError("q must have shape [S, H*D] or [1, S, H*D]")
+        self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight)
         is_3d = q.ndim == 3
         if is_3d:
             if q.shape[0] != 1:
@@ -984,12 +1030,9 @@ class MegaKda(nn.Module):
             beta2d = beta.squeeze(0)
             g_out2d = g_out.squeeze(0) if g_out is not None else None
             hs2d = hidden_states.squeeze(0) if (hidden_states is not None and hidden_states.ndim == 3) else hidden_states
-        elif q.ndim == 2:
+        else:
             q2d, k2d, v2d, g2d, beta2d, g_out2d = q, k, v, g, beta, g_out
             hs2d = hidden_states.squeeze(0) if (hidden_states is not None and hidden_states.ndim == 3) else hidden_states
-        else:
-            raise ValueError(f"MegaKda expects 2D [S, H*D] or 3D [1, S, H*D] inputs, got ndim={q.ndim}")
-
         seq_len = int(q2d.shape[0])
         cu_tuple = self._normalize_cu_seqlens(cu_seqlens, seq_len)
         need_grad = torch.is_grad_enabled() and any(
@@ -1001,7 +1044,7 @@ class MegaKda(nn.Module):
                 g_proj_weight, o_proj_weight,
             )
         )
-        mode_int = resolve_save_mode(save_mode if save_mode is not None else self.save_mode, need_grad=True)
+        mode_int = resolve_save_mode(save_mode if save_mode is not None else self.save_mode, need_grad=need_grad)
 
         if need_grad:
             out2d = _MegaKda950AutogradFn.apply(
