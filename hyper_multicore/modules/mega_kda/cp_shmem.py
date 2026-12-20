@@ -74,7 +74,7 @@ class FsCpShmemPool:
         from hyper_multicore import shmem
 
         group, heads = key = cls._key(num_heads, cp_group)
-        stream = torch.npu.current_stream(device).npu_stream
+        stream = torch.accelerator.current_stream(device.index).stream_id
         with cls._lock:
             pool = cls._pools.get(key)
             if pool is not None:

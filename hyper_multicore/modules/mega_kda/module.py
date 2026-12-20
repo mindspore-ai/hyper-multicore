@@ -40,16 +40,11 @@ from .workspace import (
 )
 
 
-def _ensure_contiguous(t: torch.Tensor) -> torch.Tensor:
-    return t if t.is_contiguous() else t.contiguous()
-
-
-_CUBE_CORE_CACHE: dict[str, int] = {}
+_CUBE_CORE_CACHE: dict[torch.device, int] = {}
 
 
 def _detect_num_cube_cores(device: torch.device) -> int:
-    key = str(device)
-    cached = _CUBE_CORE_CACHE.get(key)
+    cached = _CUBE_CORE_CACHE.get(device)
     if cached is not None:
         return cached
     if device.type != "npu":
@@ -63,7 +58,7 @@ def _detect_num_cube_cores(device: torch.device) -> int:
         raise RuntimeError(f"Cannot determine MegaKda core counts on {device}") from exc
     if val <= 0 or vectors != 2 * val:
         raise RuntimeError(f"Expected 1:2 AIC/AIV on {device}, got {val}/{vectors}")
-    _CUBE_CORE_CACHE[key] = val
+    _CUBE_CORE_CACHE[device] = val
     return val
 
 
@@ -367,14 +362,14 @@ class MegaKda(nn.Module):
         self.o_norm_weight = nn.Parameter(torch.ones((head_dim,), **factory))
 
         self.reset_parameters()
-        self._dummy_cache: dict[str, dict[str, torch.Tensor]] = {}
-        self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], str], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]] = OrderedDict()
-        self._plan_device_cache: OrderedDict[tuple[object, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
+        self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], torch.device], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]] = OrderedDict()
+        self._plan_device_cache: OrderedDict[tuple[object, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._arenas: dict[torch.device, _ScratchArena] = {}
 
     def _bind_arena(self, device: torch.device) -> _ScratchArena:
-        stream = torch.npu.current_stream(device).npu_stream
+        stream = torch.accelerator.current_stream(device.index).stream_id
         arena = self._arenas.get(device)
         if arena is None:
             arena = _ScratchArena(stream)
@@ -402,21 +397,20 @@ class MegaKda(nn.Module):
             self.o_norm_weight.fill_(1.0)
 
     def _get_dummies(self, device: torch.device) -> dict[str, torch.Tensor]:
-        key = str(device)
-        d = self._dummy_cache.get(key)
+        d = self._dummy_cache.get(device)
         if d is None:
             d = {
                 "cu": torch.zeros((2,), dtype=torch.int64, device=device),
                 "ci": torch.zeros((2,), dtype=torch.int64, device=device),
                 "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
             }
-            self._dummy_cache[key] = d
+            self._dummy_cache[device] = d
         return d
 
     def _get_cu_ci_tensors(
         self, local_cu: tuple[int, ...], device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]:
-        key = (local_cu, str(device))
+        key = (local_cu, device)
         cached = self._cu_ci_cache.get(key)
         if cached is not None:
             self._cu_ci_cache.move_to_end(key)
@@ -439,7 +433,7 @@ class MegaKda(nn.Module):
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (plan.cache_token, str(device))
+        key = (plan.cache_token, device)
         cached = self._plan_device_cache.get(key)
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
@@ -473,7 +467,7 @@ class MegaKda(nn.Module):
         device: torch.device,
     ) -> torch.Tensor:
         buf_bytes = tuple(t.nbytes for t in buffers)
-        key = (plan.cache_token, str(device), buf_bytes)
+        key = (plan.cache_token, device, buf_bytes)
         cached = self._launch_meta_cache.get(key)
         if cached is not None:
             self._launch_meta_cache.move_to_end(key)
@@ -507,17 +501,18 @@ class MegaKda(nn.Module):
             raise ValueError(f"Expected strictly increasing cu_seqlens [0, ..., {expected}], got {cu}")
         return cu
 
-    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight) -> None:
+    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
         seq = q.shape[-2]
         if seq <= 0:
             raise ValueError("q sequence length must be positive")
         hd = self.num_heads * self.head_dim
         shape = (*q.shape[:-1], hd)
+        device = q.device
 
         def check(name, tensor, expected, dtype=torch.bfloat16):
             if (not isinstance(tensor, torch.Tensor) or tensor.shape != expected or
-                    tensor.dtype != dtype or tensor.device != q.device or tensor.layout != torch.strided):
+                    tensor.dtype != dtype or tensor.device != device or tensor.layout != torch.strided):
                 raise ValueError(f"{name} must be a strided {dtype} tensor of shape {expected} on device {q.device}")
 
         for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g)):
@@ -539,13 +534,13 @@ class MegaKda(nn.Module):
             if o_weight.ndim != 2 or o_weight.shape[0] <= 0:
                 raise ValueError(f"o_proj_weight must have shape [N, {hd}] with N > 0")
             check("o_proj_weight", o_weight, (o_weight.shape[0], hd))
-        for name in ("q_conv1d_weight", "k_conv1d_weight", "v_conv1d_weight"):
-            weight = getattr(self, name)
+        wq, wk, wv, a_log, dt_bias, norm = params
+        for name, weight in (("q_conv1d_weight", wq), ("k_conv1d_weight", wk), ("v_conv1d_weight", wv)):
             # Depthwise Conv1d may retain a singleton input channel.
             check(name, weight, (hd, 1, self.conv_size) if weight.ndim == 3 else (hd, self.conv_size))
-        check("A_log", self.A_log, (self.num_heads,), torch.float32)
-        check("dt_bias", self.dt_bias, (hd,), torch.float32)
-        check("o_norm_weight", self.o_norm_weight, (self.head_dim,))
+        check("A_log", a_log, (self.num_heads,), torch.float32)
+        check("dt_bias", dt_bias, (hd,), torch.float32)
+        check("o_norm_weight", norm, (self.head_dim,))
 
     @_ordered_submission
     def _execute_fwd_950(
@@ -611,8 +606,8 @@ class MegaKda(nn.Module):
         g_proj_k_in = 0
         g_proj_extra_bufs: list[torch.Tensor] = []
         if hidden_states2d is not None and g_proj_weight is not None:
-            hs2d = _ensure_contiguous(hidden_states2d)
-            wg = _ensure_contiguous(g_proj_weight)
+            hs2d = hidden_states2d.contiguous()
+            wg = g_proj_weight.contiguous()
             g_out2d = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
             g_proj_k_in = int(hs2d.shape[1])
             g_proj_extra_bufs = [hs2d, wg]
@@ -626,7 +621,7 @@ class MegaKda(nn.Module):
         o_proj_extra_bufs: list[torch.Tensor] = []
         y_out_t: torch.Tensor | None = None
         if o_proj_weight is not None:
-            wo = _ensure_contiguous(o_proj_weight)
+            wo = o_proj_weight.contiguous()
             o_proj_n_out = int(wo.shape[0])
             o_proj_blocks = _build_bf16_proj_blocks(seq_len, proj_block_rows)
             y_out_t = torch.empty((seq_len, o_proj_n_out), dtype=q2d.dtype, device=device)
@@ -746,18 +741,18 @@ class MegaKda(nn.Module):
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,
-            _ensure_contiguous(q2d),
-            _ensure_contiguous(k2d),
-            _ensure_contiguous(v2d),
-            _ensure_contiguous(g2d),
-            _ensure_contiguous(beta2d),
-            _ensure_contiguous(g_out2d),
-            _ensure_contiguous(w_conv_q),
-            _ensure_contiguous(w_conv_k),
-            _ensure_contiguous(w_conv_v),
-            _ensure_contiguous(a_log),
-            _ensure_contiguous(dt_bias),
-            _ensure_contiguous(o_norm_weight),
+            q2d.contiguous(),
+            k2d.contiguous(),
+            v2d.contiguous(),
+            g2d.contiguous(),
+            beta2d.contiguous(),
+            g_out2d.contiguous(),
+            w_conv_q.contiguous(),
+            w_conv_k.contiguous(),
+            w_conv_v.contiguous(),
+            a_log.contiguous(),
+            dt_bias.contiguous(),
+            o_norm_weight.contiguous(),
             cu_t,
             ci_t,
             sv[0],   # 15: q_conv
@@ -967,13 +962,13 @@ class MegaKda(nn.Module):
         d_dt_bias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format)
         d_o_norm_w = torch.empty_like(o_norm_weight, memory_format=torch.contiguous_format)
 
-        d_out_c = _ensure_contiguous(d_out2d)
+        d_out_c = d_out2d.contiguous()
         o_proj_extra_bufs: list[torch.Tensor] = []
         d_w_o: torch.Tensor | None = None
         if fuse_o_proj:
             d_out_norm_buf = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
             d_w_o = torch.empty_like(o_proj_weight, memory_format=torch.contiguous_format)
-            o_proj_extra_bufs = [d_out_c, _ensure_contiguous(o_proj_weight), _ensure_contiguous(out_norm_t), d_w_o]
+            o_proj_extra_bufs = [d_out_c, o_proj_weight.contiguous(), out_norm_t.contiguous(), d_w_o]
         else:
             d_out_norm_buf = d_out_c
 
@@ -983,34 +978,34 @@ class MegaKda(nn.Module):
         if fuse_g_proj:
             d_x_g = torch.empty_like(hidden_states2d, memory_format=torch.contiguous_format)
             d_w_g = torch.empty_like(g_proj_weight, memory_format=torch.contiguous_format)
-            g_proj_extra_bufs = [_ensure_contiguous(hidden_states2d), _ensure_contiguous(g_proj_weight), d_x_g, d_w_g]
+            g_proj_extra_bufs = [hidden_states2d.contiguous(), g_proj_weight.contiguous(), d_x_g, d_w_g]
 
         cp_extra_bufs: list[torch.Tensor] = []
         if is_cp:
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
-            cp_conv_buf = _ensure_contiguous(cp_conv_state_saved) if cp_conv_state_saved is not None else dummies["pad512"]
-            cp_h0_buf = _ensure_contiguous(cp_h0_saved) if cp_h0_saved is not None else dummies["pad512"]
+            cp_conv_buf = cp_conv_state_saved.contiguous() if cp_conv_state_saved is not None else dummies["pad512"]
+            cp_h0_buf = cp_h0_saved.contiguous() if cp_h0_saved is not None else dummies["pad512"]
             cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_c, cp_h0_buf]
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,
-            _ensure_contiguous(q2d),
-            _ensure_contiguous(k2d),
-            _ensure_contiguous(v2d),
-            _ensure_contiguous(g2d),
-            _ensure_contiguous(beta2d),
-            _ensure_contiguous(g_out2d),
-            _ensure_contiguous(w_conv_q),
-            _ensure_contiguous(w_conv_k),
-            _ensure_contiguous(w_conv_v),
-            _ensure_contiguous(a_log),
-            _ensure_contiguous(dt_bias),
-            _ensure_contiguous(o_norm_weight),
+            q2d.contiguous(),
+            k2d.contiguous(),
+            v2d.contiguous(),
+            g2d.contiguous(),
+            beta2d.contiguous(),
+            g_out2d.contiguous(),
+            w_conv_q.contiguous(),
+            w_conv_k.contiguous(),
+            w_conv_v.contiguous(),
+            a_log.contiguous(),
+            dt_bias.contiguous(),
+            o_norm_weight.contiguous(),
             cu_t,
             ci_t,
             d_out_norm_buf,          # 15: d_out_norm
-            _ensure_contiguous(o_core_t),  # 16: o_core
-            _ensure_contiguous(o_rstd_t),  # 17: o_rstd
+            o_core_t.contiguous(),  # 16: o_core
+            o_rstd_t.contiguous(),  # 17: o_rstd
             *cv,                     # 18..31: v_conv .. h
             *bv,                     # 32..43: d_o_core .. workspace
             dq_out,                  # 44
@@ -1074,7 +1069,11 @@ class MegaKda(nn.Module):
     ) -> torch.Tensor:
         if q.ndim not in (2, 3):
             raise ValueError("q must have shape [S, H*D] or [1, S, H*D]")
-        self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight)
+        params = (
+            self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
+            self.A_log, self.dt_bias, self.o_norm_weight,
+        )
+        self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight, params)
         is_3d = q.ndim == 3
         if is_3d:
             if q.shape[0] != 1:
@@ -1092,8 +1091,7 @@ class MegaKda(nn.Module):
             t is not None and t.requires_grad
             for t in (
                 q2d, k2d, v2d, g2d, beta2d, g_out2d, hs2d,
-                self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
-                self.A_log, self.dt_bias, self.o_norm_weight,
+                *params,
                 g_proj_weight, o_proj_weight,
             )
         )
@@ -1102,16 +1100,14 @@ class MegaKda(nn.Module):
         if need_grad:
             out2d = _MegaKda950AutogradFn.apply(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
-                self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
-                self.A_log, self.dt_bias, self.o_norm_weight,
+                *params,
                 hs2d, g_proj_weight, o_proj_weight,
                 self, cu_tuple, mode_int, int(proj_block_rows),
             )
         else:
             out2d, *_ = self._execute_fwd_950(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
-                self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
-                self.A_log, self.dt_bias, self.o_norm_weight,
+                *params,
                 cu_seqlens_tuple=cu_tuple,
                 save_mode_int=mode_int,
                 hidden_states2d=hs2d,
