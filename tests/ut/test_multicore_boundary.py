@@ -77,12 +77,13 @@ assert 'torch_npu' not in sys.modules
         Expectation: The package exports its business modules and diagnostic helpers.
         """
         self.assertCountEqual(multicore.__all__, [
-            "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+            "MegaMhc", "MegaGate", "MegaLMHead", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
-        for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+        for name in ("MegaMhc", "MegaGate", "MegaLMHead", "MegaMoeExperts", "MegaMoeNumericsOptions",
+                     "MegaMoeRecomputeOptions",
                      "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))
         for name in ("MhcState", "MegaMhcOutput", "GateOutput", "GateBackend"):
@@ -116,9 +117,10 @@ sys.meta_path.insert(0, RejectNpuBackend())
 if sys.argv[1] == "backward":
     backward = importlib.import_module("hyper_multicore.modules.mega_mhc_grad.function")
     assert callable(backward.hyper_mega_mhc_grad)
-from hyper_multicore import MegaGate, MegaMhc, MegaMoeExperts
+from hyper_multicore import MegaGate, MegaLMHead, MegaMhc, MegaMoeExperts
 from hyper_multicore._loader import load_torch_npu, NativeComponentUnavailableError
 assert MegaGate.__name__ == "MegaGate"
+assert MegaLMHead.__name__ == "MegaLMHead"
 assert MegaMhc.__name__ == "MegaMhc"
 assert MegaMoeExperts.__name__ == "MegaMoeExperts"
 import torch

@@ -26,12 +26,13 @@ from hyper_multicore.diagnostics import (
 
 if TYPE_CHECKING:
     from hyper_multicore.modules.mega_gate.module import MegaGate
+    from hyper_multicore.modules.mega_lm_head import MegaLMHead
     from hyper_multicore.modules.mega_mhc.module import MegaMhc
     from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
 
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
-    "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+    "MegaGate", "MegaLMHead", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
     "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
@@ -43,6 +44,8 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules.mega_mhc.module import (  # pylint: disable=import-outside-toplevel
             MegaMhc as value,
         )
+    elif name == "MegaLMHead":
+        from hyper_multicore.modules.mega_lm_head import MegaLMHead as value  # pylint: disable=import-outside-toplevel
     elif name == "MegaGate":
         from hyper_multicore.modules.mega_gate.module import (  # pylint: disable=import-outside-toplevel
             MegaGate as value,
