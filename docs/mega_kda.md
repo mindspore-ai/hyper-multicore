@@ -4,16 +4,7 @@
 
 详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
 
-## 职责边界与支持范围
-
-- **硬件与软件要求**：Ascend 950DT（`arch35 / DAV_3510`），CANN 9.2.2，上游算子源码锁定 `flashserve/flash-linear-attention-npu`（分支 `v26.11.0`，Tag `v26.11.0-release`，版本 `26.11.0`，`commit: b2155d74d3e925c540c4b80d27e8d75846549214`）与 `cann/catlass`（`41bf90da65`）。
-- **数据类型**：纯 BF16 激活与权重训练，关键门控、状态递推与参数归约在核内保持 FP32 累加。
-- **输入布局**：支持 2D `[S, H*D]` 与 3D `[1, S, H*D]`（token-major），同时支持定长序列（`cu_seqlens=None`）与非 64 对齐变长打包序列（传入 `cu_seqlens`）。
-- **激活保存模式**：
-  - `save_mode="save"`：保存前向中间状态，追求最低训练步耗时；
-  - `save_mode="recompute"`：释放部分前向中间张量并在反向核内重算，以显存换算力。
-- **上下文并行（Context Parallel）**：支持 2 的幂次规模 `cp_size`（`CP=1` 单卡；`CP=2/4/8` 采用 1-hop Dual-QP UDMA SHMEM + Fixpipe `L0C→UB` 直通 MIX 状态归并；`CP=16..128` 采用 $O(\log \text{CP})$ 倍增前缀和）。
-- **投影层衔接**：默认外部 `nn.Linear` 投影（`q_proj`、`k_proj`、`v_proj`、`f_a_proj`、`f_b_proj`、`b_proj`、`g_proj`、`o_proj`）与 `MegaKda` 解耦；亦提供可选核内纯 BF16 `g_proj_weight` / `o_proj_weight` 融合参数。
+硬件与软件要求为 Ascend 950DT（`arch35 / DAV_3510`），CANN 9.2.2，上游算子源码锁定 `flashserve/flash-linear-attention-npu`（分支 `v26.11.0`，Tag `v26.11.0-release`，版本 `26.11.0`，`commit: b2155d74d3e925c540c4b80d27e8d75846549214`）与 `cann/catlass`（`41bf90da65`）。
 
 ## 构建参数
 
@@ -31,6 +22,7 @@ device = torch.device("npu:0")
 torch.npu.set_device(device)
 
 # H、D、S 分别为注意力头数、单头维度与本地序列长度
+H, D, S = 32, 128, 512
 core = MegaKda(
     num_heads=H,
     head_dim=D,
@@ -55,15 +47,61 @@ loss = out.float().square().mean()
 loss.backward()
 ```
 
-### 分布式上下文并行（CP > 1）
+## 输入和梯度
 
-在 `torch.distributed`（HCCL）初始化后创建 CP 模块。仅传 `cp_group` 会按组推导规模和组内 rank。显式指定 `cp_size > 1` 时，`cp_rank` 必须与实际组内 rank 一致，省略组时使用 WORLD。最终规模须为 1 到 128 之间的 2 的幂。单机 8 卡验证仅覆盖 CP1/2/4/8。
+令 H 为头数，D 固定为 128，S 为本卡序列长度。输入都在同一 NPU 上。
+`q`、`k`、`v`、`g` 和 `g_out` 为 BF16，形状为 `[S, H*D]` 或 `[1, S, H*D]`。
+`beta` 的最后一维为 H，其他维度与 q 一致。非连续输入会在入队前连续化。
+S 必须为正，启用上下文并行时每个 rank 至少提供 3 个 token。
+可选的 `cu_seqlens` 为全局文档边界，严格递增，从 0 到 `S * cp_size`，所有 rank 传相同内容。
 
-CP 模式下每卡长度一致且至少为 3，宽度 4 的因果卷积从相邻 rank 获取 3 个历史 token。变长输入传入**全局** `cu_seqlens`，末段只有 1 或 2 个 token 时，反向只向该文档的本地位置累加梯度。
+三个深度卷积权重各有 `H*D` 行、4 个抽头，可保留单例输入通道。
+归一化权重为 `[D]`。这些权重均使用 BF16。
+`A_log` 为 `[H]`、`dt_bias` 为 `[H*D]`，两者必须保留 FP32。
+对整个模块调用 `.bfloat16()` 会破坏这两个参数的类型约定。
+构造模块时直接指定 NPU 设备并使用默认 dtype 即可。
 
-**训练梯度约定**　模块内部已对 Q/K/V 卷积权重、`A_log`、`dt_bias`、`o_norm_weight` 六项梯度按 CP 组求和。融合 G/O 投影时，调用方传入的 `g_proj_weight`、`o_proj_weight` 仍返回局部梯度。使用复制权重时，上层在更新前对这两项各做一次 CP 求和，避免对内部六项重复求和。数据并行归约和损失缩放由训练框架管理。
+提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
+后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
+可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
+训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
 
-进程组销毁前，所有参与者结束设备及远端访问后再调用 `FsCpShmemPool.release_all()`。对称堆按首次使用的规格创建，多种头数共用同一组时须预留足够容量。
+反向在算子内对三个卷积权重、归一化权重、`A_log` 和 `dt_bias` 的梯度做 CP 求和。
+调用方持有的 G/O 投影权重返回本卡贡献，调用方负责在 CP 组求和一次。数据并行归约和损失缩放由训练框架负责。
+
+## 通信策略
+
+在 HCCL 进程组初始化后创建 CP 模块。单机验证范围为 CP1、2、4、8。
+
+`cp_group` 选择进程组。只传进程组时自动推断大小与组内 rank。
+显式传 `cp_size` 和 `cp_rank` 时，两者需要与实际组一致。多卡省略组时使用 WORLD。
+CP 大小为 1 到 128 之间的 2 的幂。CP1 不通信。
+`num_cube_cores` 可省略，显式值必须与设备实际启动核数一致。
+
+| cp_mode | 跨卡状态交换 |
+| --- | --- |
+| `auto` | CP 不超过 8 且每个 rank 至少能分到一个向量工作者时使用 Direct AllGather，其他配置使用倍增 PrefixSum |
+| `allgather` | 显式要求 Direct AllGather，超出上述范围会报错 |
+| `prefix_sum` | 强制走倍增扫描和最终一跳，包括 CP2 |
+
+参数归约独立选择。CP 不超过 8 且向量工作者总数至少为 CP 的两倍时使用 Direct AllGather 并按 rank 顺序求和。
+其他配置使用 Butterfly AllReduce。H 不超过 64 时融合打包与归约，较大头数单独打包。
+同一进程组内所有 rank 需要按相同顺序使用相同的头数和策略。
+改变序列长度或训练保存模式不会切换参数协议。
+
+## 资源与退出
+
+首次建池会检查各 peer 的 MTE 可达性，缺失时全组在训练内核启动前报错。
+独占目标队列的批量传输仅在该 peer 支持 UDMA 且至少有两个可用 QP 时使用双 QP。
+单 QP、纯 MTE 和多工作者并发写同一 peer 的路径使用 MTE。接收方消费完成后发送 ACK。
+前向与反向各使用两个接收区，代次即将超出 int32 时全组排空并重置。
+
+同一模块在每台设备上固定使用一条流。`share_pool=True` 允许同设备同流的层复用临时工作区。
+`share_pool=False` 为本层保留独立临时工作区。反向需要保存的激活始终独立分配。
+相同组和头数的对称通信区仍要求串行使用同一条流。
+首次建池确定堆预算，多种头数共存时应预留足够容量，运行中不会自动扩堆。
+
+训练完成后，所有 rank 在销毁进程组前调用以下清理接口。切换实际状态协议前同样需要完成全部反向并集体释放旧池。
 
 ```python
 from hyper_multicore.modules.mega_kda import MegaKda
