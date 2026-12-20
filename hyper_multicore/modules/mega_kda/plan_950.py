@@ -1,6 +1,6 @@
 # Copyright 2026 Huawei Technologies Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""950DT (arch35) static AIMix schedule planner for MegaKda forward (CP=1, pure BF16)."""
+"""950DT (arch35) static AIMix schedule planner for MegaKda forward and backward."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -118,6 +118,31 @@ FWD_BUF_OUT           = 34
 FWD_BUF_O_RSTD        = 35
 FWD_BUF_WORKSPACE     = 36
 FWD_CORE_BUFFER_COUNT = 37
+
+
+@dataclass(frozen=True)
+class CpPolicy:
+    """State exchange and parameter reduction are independent wire protocols."""
+
+    state: str
+    parameters: str
+
+
+def select_cp_policy(cp_size: int, num_heads: int, num_vecs: int, cp_mode: str) -> CpPolicy:
+    if cp_mode not in ("auto", "allgather", "prefix_sum"):
+        raise ValueError(f"Unsupported cp_mode={cp_mode!r}, expected auto, allgather or prefix_sum")
+    if cp_size == 1:
+        return CpPolicy("local", "local")
+    direct = cp_size <= 8 and cp_size <= num_vecs
+    if cp_mode == "allgather" and not direct:
+        raise ValueError("cp_mode='allgather' requires CP <= 8 and at least one vector worker per rank")
+    state = "allgather" if direct and cp_mode != "prefix_sum" else "prefix_sum"
+    # Keep ACK indexing independent of sequence length, document cuts and pack fusion.
+    if direct and num_vecs >= 2 * cp_size:
+        parameters = "allgather"
+    else:
+        parameters = "fused_butterfly" if num_heads <= 64 else "packed_butterfly"
+    return CpPolicy(state, parameters)
 
 
 @dataclass(frozen=True)
@@ -358,6 +383,7 @@ def build_kda950_fwd_plan(
     o_proj_blocks: tuple[Bf16ProjBlockSpec, ...] = (),
     o_proj_n_out: int = 0,
     cp_size: int = 1,
+    cp_mode: str = "auto",
     cp_rank: int = 0,
     has_in_prefix: bool = False,
     has_out_suffix: bool = False,
@@ -366,8 +392,8 @@ def build_kda950_fwd_plan(
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    # In CP mode use eff_groups=1 so all H heads are contiguous for Dual-QP UDMA bulk transfers
-    # and AIV 0 exclusively owns all UDMA QPs with zero QP contention.
+    policy = select_cp_policy(cp_size, num_heads, 2 * num_cubes, cp_mode)
+    # CP exchanges a single contiguous range of heads.
     eff_groups = 1 if is_cp else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
     cache_key = (
@@ -390,6 +416,7 @@ def build_kda950_fwd_plan(
         o_proj_blocks,
         int(o_proj_n_out),
         int(cp_size),
+        policy,
         int(cp_rank),
         bool(has_in_prefix) if is_cp else False,
         bool(has_out_suffix) if is_cp else False,
@@ -596,7 +623,7 @@ def build_kda950_fwd_plan(
         a2_init_slot = KDA950_INVALID_BUF
         if is_cp:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
-            use_direct_merge = (int(cp_size) <= 8) and (int(cp_size) <= vec_count)
+            use_direct_merge = policy.state == "allgather"
             ev_pre_unpack = ev_a1
             if has_out_suffix:
                 pp_til, pp_ws = pack_cp_pre_process_fwd_tiling(
@@ -1283,6 +1310,7 @@ def build_kda950_bwd_plan(
     g_proj_k_in: int = 0,
     head_groups: int = 2,
     cp_size: int = 1,
+    cp_mode: str = "auto",
     cp_rank: int = 0,
     has_in_prefix: bool = False,
     has_out_suffix: bool = False,
@@ -1293,8 +1321,8 @@ def build_kda950_bwd_plan(
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    # In CP mode use eff_groups=1 so all H heads are contiguous for Dual-QP UDMA bulk transfers
-    # and AIV 0 exclusively owns all UDMA QPs with zero QP contention.
+    policy = select_cp_policy(cp_size, num_heads, 2 * num_cubes, cp_mode)
+    # CP exchanges a single contiguous range of heads.
     eff_groups = 1
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
     num_param_rounds = cp_param_num_rounds(int(cp_size)) if is_cp else 0
@@ -1324,6 +1352,7 @@ def build_kda950_bwd_plan(
         int(g_proj_k_in),
         int(eff_groups),
         int(cp_size),
+        policy,
         int(cp_rank),
         bool(has_in_prefix) if is_cp else False,
         bool(has_out_suffix) if is_cp else False,
@@ -1630,7 +1659,7 @@ def build_kda950_bwd_plan(
         for cube_begin, cube_count, head_offset, head_count in bwd_group_specs:
             vec_begin = 2 * cube_begin
             vec_count = 2 * cube_count
-            use_direct_merge = (int(cp_size) <= 8) and (int(cp_size) <= vec_count)
+            use_direct_merge = policy.state == "allgather"
             ev_pre_unpack = ev_a4
             if has_in_prefix:
                 pp_bwd_til, pp_bwd_ws = pack_cp_pre_process_bwd_tiling(
@@ -2111,7 +2140,7 @@ def build_kda950_bwd_plan(
     )
     # A pool shares one backward generation across sequence lengths. The ACK slot
     # layout must stay fixed even when the convolution changes its token blocking.
-    use_direct_param_ag = is_cp and cp_size <= 8 and num_vecs >= 2 * cp_size
+    use_direct_param_ag = policy.parameters == "allgather"
     fuse_param_pack = use_direct_param_ag and conv_bwd_ntb > 1
     ev_local_grads = EVENT_INVALID_ID
     ev_conv_bwd = EVENT_INVALID_ID
@@ -2255,7 +2284,7 @@ def build_kda950_bwd_plan(
         )
         # The single-block convolution emits local gradients, not a packed send
         # buffer. Reuse the same flat FP32 pack as the large-head butterfly.
-        use_fused_butterfly = not use_direct_param_ag and num_heads <= 64
+        use_fused_butterfly = policy.parameters == "fused_butterfly"
         ev_param_ready = ev_local_grads
         if not fuse_param_pack and not use_fused_butterfly:
             ppack_rec = pack_subtask_record(

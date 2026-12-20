@@ -29,6 +29,7 @@ from .plan_950 import (
     Kda950FwdPlan,
     build_kda950_bwd_plan,
     build_kda950_fwd_plan,
+    select_cp_policy,
 )
 from .workspace import (
     FS_SAVE_MODE_SAVE,
@@ -269,7 +270,7 @@ class MegaKda(nn.Module):
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        del cp_mode, share_pool
+        del share_pool
         if not isinstance(num_heads, int) or isinstance(num_heads, bool) or num_heads <= 0:
             raise ValueError(f"num_heads must be a positive integer, got {num_heads!r}")
         if dtype != torch.bfloat16:
@@ -312,6 +313,9 @@ class MegaKda(nn.Module):
         self.cp_size = int(cp_size)
         self.cp_rank = int(cp_rank)
         self.cp_group = cp_group
+        self.cp_mode = cp_mode
+        # Validate explicit mode requests even for CP1. Worker capacity is checked at planning.
+        select_cp_policy(self.cp_size, self.num_heads, self.cp_size, self.cp_mode)
 
         factory = {"device": device, "dtype": dtype}
         hd = self.num_heads * self.head_dim
@@ -608,6 +612,7 @@ class MegaKda(nn.Module):
             o_proj_blocks=o_proj_blocks,
             o_proj_n_out=o_proj_n_out,
             cp_size=self.cp_size,
+            cp_mode=self.cp_mode,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
             has_out_suffix=has_out_suffix,
@@ -847,6 +852,7 @@ class MegaKda(nn.Module):
             g_proj_k_in=g_proj_k_in,
             head_groups=self.head_groups,
             cp_size=self.cp_size,
+            cp_mode=self.cp_mode,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
             has_out_suffix=has_out_suffix,
