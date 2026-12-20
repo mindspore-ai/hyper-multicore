@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import struct
 
 from hyper_multicore.scheduler.config import (
     ATOMIC_ADD_VALUE_LEN,
@@ -2377,6 +2378,18 @@ def build_kda950_bwd_plan(
             (KDA950_CP_FLAG_HAS_IN_PREFIX if has_in_prefix else 0)
             | (KDA950_CP_FLAG_HAS_OUT_SUFFIX if has_out_suffix else 0)
         )
+        # A new document shorter than the convolution window starts from zero.
+        # The halo workers can refine its sparse beta gradient from the saved
+        # FLA transform and terminal state, after the ordinary beta write.
+        short_suffix = (
+            a5_dht_slot != KDA950_INVALID_BUF and is_varlen
+            and (last_seg_start > 0 or not has_in_prefix)
+            and 0 < seq_len - last_seg_start <= 3
+        )
+        beta_bufs = []
+        if short_suffix:
+            beta_bufs = [a5_dht_slot, BWD_BUF_GK, BWD_BUF_BETA_EFF, BWD_BUF_AKK, BWD_BUF_DV_LOCAL, BWD_BUF_DBETA_OUT]
+            halo_bwd_til += struct.pack("<f", qk_norm_eps)
         halo_bwd_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD),
             flags=halo_bwd_flags,
@@ -2387,6 +2400,7 @@ def build_kda950_bwd_plan(
                 cp_conv_s,
                 BWD_BUF_DQ_OUT, BWD_BUF_DK_OUT, BWD_BUF_DV_OUT,
                 cp_send_s, cp_recv_s,
+                *beta_bufs,
             ],
             tiling_bytes=halo_bwd_til,
         )
@@ -2396,7 +2410,7 @@ def build_kda950_bwd_plan(
             record_offset=halo_bwd_off,
             vec_begin=halo_vec_begin,
             vec_count=halo_vec_count,
-            dep_event=(ev_conv_bwd if fuse_param_pack else ev_local_grads),
+            dep_event=(ev_conv_bwd if fuse_param_pack and not short_suffix else ev_local_grads),
             trig_event=EVENT_INVALID_ID,
         )
 

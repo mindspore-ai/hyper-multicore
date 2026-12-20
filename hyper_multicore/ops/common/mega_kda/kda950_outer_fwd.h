@@ -4,6 +4,7 @@
 #define HYPER_MULTICORE_KDA950_OUTER_FWD_H_
 
 #include <cstdint>
+#include <type_traits>
 #include "kernel_operator.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && !defined(__DAV_CUBE__)
@@ -92,14 +93,24 @@ __simd_callee__ inline void RoundFp32PairToBf16InReg(
   Cast<float, bfloat16_t, kBf16ToFp32One>(high, packed, m16);
 }
 
+template <typename Out>
+__simd_callee__ inline void StoreConvRow(__ubuf__ Out *dst, RegTensor<float> &lo, RegTensor<float> &hi) {
+  if constexpr (std::is_same_v<Out, float>) {
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    StoreAlign<float, StoreDist::DIST_INTLV_B32>(dst, lo, hi, mask);
+  } else {
+    Store128Fp32AsBf16(dst, lo, hi);
+  }
+}
+
 // Register-resident 4-tap causal ShortConv1d + SiLU on Ascend 950DT SIMD-Regbase.
 // Keeps all 4 tap weights (8 regs) and the 3-token sliding window (6 regs) in vector registers:
 // 1 UB load + 1 UB store per 128-dim token, zero FP32 UB round-trips, exact varlen segment resets.
-template <bool HAS_RESET>
+template <bool HAS_RESET, typename Out = bfloat16_t>
 __simd_vf__ inline void ShortConvSiluRegBaseVf(
     __ubuf__ bfloat16_t *inBf,
     __ubuf__ float *wTapAll,
-    __ubuf__ bfloat16_t *outBf,
+    __ubuf__ Out *out,
     uint16_t curT,
     uint16_t ht,
     uint16_t validHalo,
@@ -208,8 +219,8 @@ __simd_vf__ inline void ShortConvSiluRegBaseVf(
       Mul(accALo, accALo, tALo, m32); Mul(accBLo, accBLo, tBLo, m32);
       Mul(accAHi, accAHi, tAHi, m32); Mul(accBHi, accBHi, tBHi, m32);
 
-      Store128Fp32AsBf16(outBf + static_cast<uint32_t>(r) * cTile + hOff, accALo, accAHi);
-      Store128Fp32AsBf16(outBf + static_cast<uint32_t>(r + 1U) * cTile + hOff, accBLo, accBHi);
+      StoreConvRow<Out>(out + static_cast<uint32_t>(r) * cTile + hOff, accALo, accAHi);
+      StoreConvRow<Out>(out + static_cast<uint32_t>(r + 1U) * cTile + hOff, accBLo, accBHi);
     }
     if (r < curT) {
       if constexpr (HAS_RESET) {
@@ -236,7 +247,7 @@ __simd_vf__ inline void ShortConvSiluRegBaseVf(
       FastDiv(tLo, one, tLo, m32);  FastDiv(tHi, one, tHi, m32);
       Mul(accLo, accLo, tLo, m32);  Mul(accHi, accHi, tHi, m32);
 
-      Store128Fp32AsBf16(outBf + static_cast<uint32_t>(r) * cTile + hOff, accLo, accHi);
+      StoreConvRow<Out>(out + static_cast<uint32_t>(r) * cTile + hOff, accLo, accHi);
     }
   }
 }

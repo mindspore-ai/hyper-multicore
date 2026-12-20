@@ -850,6 +850,15 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
         BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]), BufPtr(rec.buf_idx[12]),
         BufPtr(rec.buf_idx[13]), BufPtr(rec.buf_idx[14]),
         t, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
+    if (rec.buf_idx[15] != KDA950_INVALID_BUF) {
+      float normEps;
+      UnpackTiling(rec.tiling_bytes + sizeof(t), normEps);
+      RunKda950ShortSuffixBetaAiv(
+          BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
+          BufPtr(rec.buf_idx[15]), BufPtr(rec.buf_idx[16]), BufPtr(rec.buf_idx[17]),
+          BufPtr(rec.buf_idx[18]), BufPtr(rec.buf_idx[19]), BufPtr(rec.buf_idx[20]),
+          t, normEps, logicalWorker, logicalWorkers);
+    }
 #else
     (void)rec;
     (void)logicalWorker;

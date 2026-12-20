@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include "kernel_operator.h"
+#include "common/mega_kda/kda950_launch_descriptor.h"
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) && !defined(__DAV_CUBE__)
 #include "common/mega_kda/kda950_outer_fwd.h"
@@ -633,7 +634,209 @@ __simd_vf__ inline void ReduceNormWeightGradFp32Vf(
   Store128Fp32Interleaved(outFp, accLo, accHi);
 }
 
+// The suffix is a single chunk starting with zero state. Keep the normalized,
+// gated key in FP32 across the terminal-state projection.
+__simd_vf__ inline void SuffixKeyVf(
+    __ubuf__ float *key, __ubuf__ float *gk, uint16_t rows, float epsilon) {
+  MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+  RegTensor<float> endLo, endHi, one;
+  Load128Fp32Deinterleaved(endLo, endHi, gk + (rows - 1U) * 128U);
+  Duplicate(one, 1.0f, mask);
+  for (uint16_t i = 0; i < rows; ++i) {
+    const uint32_t off = i * 128U;
+    RegTensor<float> lo, hi, gLo, gHi, sq, norm;
+    Load128Fp32Deinterleaved(lo, hi, key + off);
+    Load128Fp32Deinterleaved(gLo, gHi, gk + off);
+    Mul(sq, lo, lo, mask);
+    MulAddDst(sq, hi, hi, mask);
+    ReduceSum(norm, sq, mask);
+    Duplicate(sq, norm, mask);
+    Adds(sq, sq, epsilon, mask);
+    Sqrt(sq, sq, mask);
+    FastDiv(norm, one, sq, mask);
+    Sub(gLo, endLo, gLo, mask);
+    Sub(gHi, endHi, gHi, mask);
+    Muls(gLo, gLo, 0.69314718056f, mask);
+    Muls(gHi, gHi, 0.69314718056f, mask);
+    FastExp(gLo, gLo, mask);
+    FastExp(gHi, gHi, mask);
+    Mul(lo, lo, norm, mask);
+    Mul(hi, hi, norm, mask);
+    Mul(lo, lo, gLo, mask);
+    Mul(hi, hi, gHi, mask);
+    Store128Fp32Interleaved(key + off, lo, hi);
+  }
+}
+
+__simd_vf__ inline void SuffixProjectionVf(
+    __ubuf__ float *key, __ubuf__ bfloat16_t *dht, __ubuf__ bfloat16_t *dvLocal,
+    __ubuf__ float *dv, uint16_t rows) {
+  MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+  for (uint16_t i = 0; i < rows; ++i) {
+    RegTensor<float> lo, hi;
+    Load128Bf16AsFp32(lo, hi, dvLocal + i * 128U);
+    for (uint16_t j = 0; j < 128U; ++j) {
+      RegTensor<float> k, hLo, hHi;
+      DataCopy<float, LoadDist::DIST_BRC_B32>(k, key + i * 128U + j);
+      Load128Bf16AsFp32(hLo, hHi, dht + j * 128U);
+      MulAddDst(lo, hLo, k, mask);
+      MulAddDst(hi, hHi, k, mask);
+    }
+    Store128Fp32Interleaved(dv + i * 128U, lo, hi);
+  }
+}
+
+// Reuse FLA's triangular transform A. U = A (beta * V), dU = dv_local + kg @ dht.
+// d_beta_raw = (1 - beta) * dot(U, A^T dU), without division by small beta.
+__simd_vf__ inline void SuffixBetaVf(
+    __ubuf__ float *v, __ubuf__ float *beta, __ubuf__ float *akk, __ubuf__ float *dv,
+    __ubuf__ float *out, uint16_t rows) {
+  MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+  for (uint16_t i = 0; i < rows; ++i) {
+    RegTensor<float> uLo, uHi, dLo, dHi, b, coeff, lo, hi;
+    Duplicate(uLo, 0.0f, mask);
+    Duplicate(uHi, 0.0f, mask);
+    Duplicate(dLo, 0.0f, mask);
+    Duplicate(dHi, 0.0f, mask);
+    for (uint16_t j = 0; j <= i; ++j) {
+      Load128Fp32Deinterleaved(lo, hi, v + j * 128U);
+      DataCopy<float, LoadDist::DIST_BRC_B32>(coeff, akk + i * 64U + j);
+      DataCopy<float, LoadDist::DIST_BRC_B32>(b, beta + j);
+      Mul(coeff, coeff, b, mask);
+      MulAddDst(uLo, lo, coeff, mask);
+      MulAddDst(uHi, hi, coeff, mask);
+    }
+    for (uint16_t j = i; j < rows; ++j) {
+      Load128Fp32Deinterleaved(lo, hi, dv + j * 128U);
+      DataCopy<float, LoadDist::DIST_BRC_B32>(coeff, akk + j * 64U + i);
+      MulAddDst(dLo, lo, coeff, mask);
+      MulAddDst(dHi, hi, coeff, mask);
+    }
+    DataCopy<float, LoadDist::DIST_BRC_B32>(b, beta + i);
+    Neg(b, b, mask);
+    Adds(b, b, 1.0f, mask);
+    Mul(lo, uLo, dLo, mask);
+    MulAddDst(lo, uHi, dHi, mask);
+    Mul(lo, lo, b, mask);
+    ReduceSum(hi, lo, mask);
+    DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(out + i * 8U, hi, mask);
+  }
+}
+
 }  // namespace RegDetail
+
+// Each slice is a multiple of a 32-byte transfer block.
+template <typename T>
+__aicore__ inline AscendC::LocalTensor<T> TakeSuffixBuffer(
+    AscendC::TBuf<AscendC::TPosition::VECCALC> &buf, uint32_t &offset, uint32_t count) {
+  auto slice = buf.GetWithOffset<T>(count, offset);
+  offset += count * sizeof(T);
+  return slice;
+}
+
+// The preceding halo exchange has finished, so each worker owns its UB again.
+// One head at a time, including the existing BF16 terminal gradient (32 KiB).
+__aicore__ __attribute__((noinline)) void RunKda950ShortSuffixBetaAiv(
+    GM_ADDR k, GM_ADDR v, GM_ADDR wk, GM_ADDR wv, GM_ADDR dht, GM_ADDR gk, GM_ADDR beta,
+    GM_ADDR akk, GM_ADDR dvLocal, GM_ADDR dBeta, const Kda950CpShmemTiling &t,
+    float epsilon, uint32_t worker, uint32_t workers) {
+  using namespace AscendC;
+  const uint32_t rows = t.seqLen - t.lastSegStart;
+  if (worker >= t.totalHeads || rows == 0U || rows > 3U) return;
+  constexpr uint32_t D = 128U;
+  constexpr uint32_t maxRows = 3U;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> buf;
+  pipe.InitBuffer(buf, 48U * 1024U);
+  uint32_t offset = 0;
+  auto state = TakeSuffixBuffer<bfloat16_t>(buf, offset, D * D);
+  auto x = TakeSuffixBuffer<bfloat16_t>(buf, offset, 6U * D);
+  auto w = TakeSuffixBuffer<bfloat16_t>(buf, offset, 4U * D);
+  auto wf = TakeSuffixBuffer<float>(buf, offset, 4U * D);
+  auto taps = TakeSuffixBuffer<float>(buf, offset, 4U * D);
+  auto offsets = TakeSuffixBuffer<uint32_t>(buf, offset, D);
+  auto key = TakeSuffixBuffer<float>(buf, offset, maxRows * D);
+  auto value = TakeSuffixBuffer<float>(buf, offset, maxRows * D);
+  auto gate = TakeSuffixBuffer<float>(buf, offset, maxRows * D);
+  auto local = TakeSuffixBuffer<bfloat16_t>(buf, offset, maxRows * D);
+  auto dv = TakeSuffixBuffer<float>(buf, offset, maxRows * D);
+  auto a = TakeSuffixBuffer<bfloat16_t>(buf, offset, maxRows * 64U);
+  auto af = TakeSuffixBuffer<float>(buf, offset, maxRows * 64U);
+  auto b = TakeSuffixBuffer<float>(buf, offset, 8U);
+  auto db = TakeSuffixBuffer<float>(buf, offset, maxRows * 8U);
+  auto result = TakeSuffixBuffer<bfloat16_t>(buf, offset, maxRows * 16U);
+  for (uint32_t i = 0; i < D; ++i) offsets.SetValue(i, i * 4U * sizeof(float));
+  PipeBarrier<PIPE_ALL>();
+
+  for (uint32_t h = worker; h < t.totalHeads; h += workers) {
+    const uint64_t ht = static_cast<uint64_t>(h) * t.seqLen + t.lastSegStart;
+    const uint64_t th = static_cast<uint64_t>(t.lastSegStart) * t.totalHeads + h;
+    GlobalTensor<bfloat16_t> bf;
+    GlobalTensor<float> fp;
+    bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dht) +
+        (static_cast<uint64_t>(t.seqNum - 1U) * t.totalHeads + h) * D * D);
+    DataCopy(state, bf, D * D);
+    bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dvLocal) + ht * D);
+    DataCopy(local, bf, rows * D);
+    bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(akk) + ht * 64U);
+    DataCopy(a, bf, rows * 64U);
+    fp.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gk) + ht * D);
+    DataCopy(gate, fp, rows * D);
+    fp.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(beta) + ht);
+    DataCopyExtParams betaLoad{1U, rows * 4U, 0U, 0U, 0U};
+    DataCopyPadExtParams<float> pad{true, 0U, 0U, 0.0f};
+    DataCopyPad(b, fp, betaLoad, pad);
+
+    for (uint32_t p = 0; p < 2U; ++p) {
+      bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(p == 0U ? k : v) + th * D);
+      for (uint32_t i = 0; i < rows; ++i) {
+        DataCopy(x[(3U + i) * D], bf[i * t.totalHeads * D], D);
+      }
+      bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(p == 0U ? wk : wv) + h * D * 4U);
+      DataCopy(w, bf, D * 4U);
+      PipeBarrier<PIPE_ALL>();
+      Cast(wf, w, RoundMode::CAST_NONE, D * 4U);
+      PipeBarrier<PIPE_V>();
+      for (uint32_t tap = 0; tap < 4U; ++tap) {
+        Gather(taps[tap * D], wf, offsets, tap * sizeof(float), D);
+      }
+      PipeBarrier<PIPE_V>();
+      VF_CALL<RegDetail::ShortConvSiluRegBaseVf<false, float>>(
+          reinterpret_cast<__ubuf__ bfloat16_t *>(x.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(taps.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(p == 0U ? key.GetPhyAddr() : value.GetPhyAddr()),
+          static_cast<uint16_t>(rows), 1U, 0U, 0U);
+      PipeBarrier<PIPE_ALL>();
+    }
+    Cast(af, a, RoundMode::CAST_NONE, rows * 64U);
+    VF_CALL<RegDetail::SuffixKeyVf>(
+        reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()), static_cast<uint16_t>(rows), epsilon);
+    PipeBarrier<PIPE_V>();
+    VF_CALL<RegDetail::SuffixProjectionVf>(
+        reinterpret_cast<__ubuf__ float *>(key.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ bfloat16_t *>(state.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ bfloat16_t *>(local.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(dv.GetPhyAddr()), static_cast<uint16_t>(rows));
+    PipeBarrier<PIPE_V>();
+    VF_CALL<RegDetail::SuffixBetaVf>(
+        reinterpret_cast<__ubuf__ float *>(value.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(b.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(af.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(dv.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float *>(db.GetPhyAddr()), static_cast<uint16_t>(rows));
+    PipeBarrier<PIPE_V>();
+    for (uint32_t i = 0; i < rows; ++i) {
+      Cast(result[i * 16U], db[i * 8U], RoundMode::CAST_RINT, 1U);
+    }
+    PipeBarrier<PIPE_ALL>();
+    bf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(dBeta) + th);
+    DataCopyExtParams store{static_cast<uint16_t>(rows), 2U, 0U, (t.totalHeads - 1U) * 2U, 0U};
+    DataCopyPad(bf, result, store);
+    PipeBarrier<PIPE_ALL>();
+  }
+  pipe.Destroy();
+}
 
 // Helper: load one 64-row tile for GatedRMSNormBwd (full-width linear 16 KiB DMA bursts).
 __aicore__ inline void IssueRmsNormBwdLoad950(
