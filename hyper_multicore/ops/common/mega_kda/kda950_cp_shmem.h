@@ -33,7 +33,7 @@
 #include "tla/layout.hpp"
 #include "tla/tensor.hpp"
 #else
-#include "data_plane/rma.h"
+#include "data_plane/peer_put.h"
 #endif
 
 namespace MulticoreKda950 {
@@ -240,116 +240,6 @@ __aicore__ inline __gm__ int32_t *CpSigPtr950(
          static_cast<uint64_t>(slot) * KDA950_CP_SIG_STRIDE_INTS;
 }
 
-// Multi-AIV-safe symmetric PUT: prefers double-buffered MTE direct remote GM write via caller-owned UB
-// (100% lock-free across all 64 AIVs without touching shared UDMA QP0 and without full-cache dcci_entire_cache()),
-// with fallback to tp::put for non-MTE peers.
-// Note: MTE3 writes bypass scalar DCache; PipeBarrier<PIPE_ALL>() guarantees MTE3 completion before signal_set.
-__aicore__ inline void CpPutBytesMteIntoPipe950(
-    __gm__ uint8_t *rDst, __gm__ uint8_t *lSrc, uint32_t bytes,
-    __ubuf__ uint8_t *ubPing, __ubuf__ uint8_t *ubPong, uint32_t halfBlk) {
-  using namespace AscendC;
-  namespace cann_dev = hyper_multicore::shmem::cann::device;
-  if (bytes <= halfBlk) {
-    cann_dev::copy_gm_to_ub(ubPing, lSrc, bytes);
-    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-    cann_dev::copy_ub_to_gm(rDst, ubPing, bytes);
-    return;
-  }
-  SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-  SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-  uint32_t blkIdx = 0U;
-  for (uint32_t off = 0U; off < bytes; off += halfBlk, ++blkIdx) {
-    const uint32_t chunk = (bytes - off < halfBlk) ? (bytes - off) : halfBlk;
-    const TEventID ev = (blkIdx & 1U) ? EVENT_ID1 : EVENT_ID0;
-    __ubuf__ uint8_t *ub = (blkIdx & 1U) ? ubPong : ubPing;
-    WaitFlag<HardEvent::MTE3_MTE2>(ev);
-    cann_dev::copy_gm_to_ub(ub, lSrc + off, chunk);
-    SetFlag<HardEvent::MTE2_MTE3>(ev);
-    WaitFlag<HardEvent::MTE2_MTE3>(ev);
-    cann_dev::copy_ub_to_gm(rDst + off, ub, chunk);
-    SetFlag<HardEvent::MTE3_MTE2>(ev);
-  }
-  WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-  WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-}
-
-__aicore__ inline void CpPutBytes950(
-    __gm__ void *remoteDst, __gm__ const void *localSrc, uint32_t bytes, int32_t targetPe) {
-  using namespace AscendC;
-  namespace tp = hyper_multicore::shmem::data_plane;
-  namespace cann_dev = hyper_multicore::shmem::cann::device;
-  if (bytes == 0U) {
-    return;
-  }
-  uint64_t ubAddr = 0ULL;
-  uint64_t ubBytes = 0ULL;
-  if (cann_dev::query_mte_resources(targetPe, ubAddr, ubBytes)) {
-    __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(remoteDst, targetPe));
-    __gm__ uint8_t *lSrc = reinterpret_cast<__gm__ uint8_t *>(const_cast<__gm__ void *>(localSrc));
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf;
-    constexpr uint32_t HALF_BLK = 32768U;  // 32 KiB ping + 32 KiB pong = 64 KiB UB (2 bursts for 64 KiB mat)
-    pipe.InitBuffer(buf, 2U * HALF_BLK);
-    auto pingT = buf.GetWithOffset<uint8_t>(HALF_BLK, 0U);
-    auto pongT = buf.GetWithOffset<uint8_t>(HALF_BLK, HALF_BLK);
-    __ubuf__ uint8_t *ubPing = reinterpret_cast<__ubuf__ uint8_t *>(pingT.GetPhyAddr());
-    __ubuf__ uint8_t *ubPong = reinterpret_cast<__ubuf__ uint8_t *>(pongT.GetPhyAddr());
-    CpPutBytesMteIntoPipe950(rDst, lSrc, bytes, ubPing, ubPong, HALF_BLK);
-    PipeBarrier<PIPE_ALL>();
-    pipe.Destroy();
-    return;
-  }
-  tp::put(remoteDst, localSrc, bytes, targetPe);
-}
-
-__aicore__ inline void CpPutSignal950(
-    __gm__ void *remoteDst, __gm__ const void *localSrc, uint32_t bytes,
-    __gm__ int32_t *remoteSig, int32_t sigVal, int32_t targetPe) {
-  CpPutBytes950(remoteDst, localSrc, bytes, targetPe);
-  hyper_multicore::shmem::data_plane::signal_set(remoteSig, sigVal, targetPe);
-}
-
-// Single-TPipe fused M+B PUT + signal (halves TPipe/barrier overhead on multi-round doubling scan).
-__aicore__ inline void CpPutTwoSignals950(
-    __gm__ void *remoteDst1, __gm__ const void *localSrc1, uint32_t bytes1,
-    __gm__ void *remoteDst2, __gm__ const void *localSrc2, uint32_t bytes2,
-    __gm__ int32_t *remoteSig, int32_t sigVal, int32_t targetPe) {
-  using namespace AscendC;
-  namespace tp = hyper_multicore::shmem::data_plane;
-  namespace cann_dev = hyper_multicore::shmem::cann::device;
-  uint64_t ubAddr = 0ULL;
-  uint64_t ubBytes = 0ULL;
-  if (cann_dev::query_mte_resources(targetPe, ubAddr, ubBytes)) {
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf;
-    constexpr uint32_t HALF_BLK = 32768U;
-    pipe.InitBuffer(buf, 2U * HALF_BLK);
-    auto pingT = buf.GetWithOffset<uint8_t>(HALF_BLK, 0U);
-    auto pongT = buf.GetWithOffset<uint8_t>(HALF_BLK, HALF_BLK);
-    __ubuf__ uint8_t *ubPing = reinterpret_cast<__ubuf__ uint8_t *>(pingT.GetPhyAddr());
-    __ubuf__ uint8_t *ubPong = reinterpret_cast<__ubuf__ uint8_t *>(pongT.GetPhyAddr());
-    if (bytes1 > 0U) {
-      CpPutBytesMteIntoPipe950(
-          reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(remoteDst1, targetPe)),
-          reinterpret_cast<__gm__ uint8_t *>(const_cast<__gm__ void *>(localSrc1)),
-          bytes1, ubPing, ubPong, HALF_BLK);
-    }
-    if (bytes2 > 0U) {
-      CpPutBytesMteIntoPipe950(
-          reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(remoteDst2, targetPe)),
-          reinterpret_cast<__gm__ uint8_t *>(const_cast<__gm__ void *>(localSrc2)),
-          bytes2, ubPing, ubPong, HALF_BLK);
-    }
-    PipeBarrier<PIPE_ALL>();
-    pipe.Destroy();
-  } else {
-    if (bytes1 > 0U) tp::put(remoteDst1, localSrc1, bytes1, targetPe);
-    if (bytes2 > 0U) tp::put(remoteDst2, localSrc2, bytes2, targetPe);
-  }
-  tp::signal_set(remoteSig, sigVal, targetPe);
-}
-
 // 1. Zero-SyncAll Forward 3-token Causal ShortConv Halo exchange (per-head put_signal, Head-Group sliceable).
 __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
     GM_ADDR qInAddr, GM_ADDR kInAddr, GM_ADDR vInAddr,
@@ -367,7 +257,6 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
   constexpr uint32_t HEAD_HALO_BYTES = HEAD_HALO_ELEMS * sizeof(bfloat16_t);
   const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
   const uint64_t bankOff = CpRecvBankBase(cl, false, t.gen);
-  __gm__ bfloat16_t *sendHalo = reinterpret_cast<__gm__ bfloat16_t *>(commSend + cl.sendHaloOff);
   __gm__ bfloat16_t *recvHalo = reinterpret_cast<__gm__ bfloat16_t *>(commRecv + bankOff + cl.bankHaloOff);
   __gm__ bfloat16_t *dstConv = reinterpret_cast<__gm__ bfloat16_t *>(cpConvStateDstAddr);
   GM_ADDR srcAddrs[3] = {qInAddr, kInAddr, vInAddr};
@@ -381,9 +270,6 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
     // Pack & send tail 3 tokens to cpRank + 1
     if (t.cpRank + 1U < t.cpSize) {
       const int32_t dstPeer = static_cast<int32_t>(t.cpRank + 1U);
-      uint64_t mteUbAddr = 0ULL;
-      uint64_t mteUbBytes = 0ULL;
-      const bool useMteDirect = hyper_multicore::shmem::cann::device::query_mte_resources(dstPeer, mteUbAddr, mteUbBytes);
       if (gen >= 3) {
         tp::signal_wait(CpSigPtr950(commRecv, cl, false, CpSigHaloAck(t.totalHeads, h)),
                         tp::CompareOp::GreaterEqual, gen - 2);
@@ -408,28 +294,14 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloFwdAiv(
           }
         }
         PipeBarrier<PIPE_ALL>();
-        if (useMteDirect) {
-          __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(
-              hyper_multicore::shmem::cann::device::remote_ptr(recvHalo + hOff, dstPeer));
-          __ubuf__ uint8_t *ubPtr = reinterpret_cast<__ubuf__ uint8_t *>(rowBuf.GetPhyAddr());
-          hyper_multicore::shmem::cann::device::copy_ub_to_gm(rDst, ubPtr, HEAD_HALO_BYTES);
-          PipeBarrier<PIPE_ALL>();
-        } else {
-          GlobalTensor<bfloat16_t> shGm;
-          shGm.SetGlobalBuffer(sendHalo + hOff, HEAD_HALO_ELEMS);
-          DataCopy(shGm, rowBuf, HEAD_HALO_ELEMS);
-          PipeBarrier<PIPE_ALL>();
-        }
+        __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(
+            hyper_multicore::shmem::cann::device::remote_ptr(recvHalo + hOff, dstPeer));
+        __ubuf__ uint8_t *ubPtr = reinterpret_cast<__ubuf__ uint8_t *>(rowBuf.GetPhyAddr());
+        hyper_multicore::shmem::cann::device::copy_ub_to_gm(rDst, ubPtr, HEAD_HALO_BYTES);
+        PipeBarrier<PIPE_ALL>();
         pipe.Destroy();
       }
-      if (useMteDirect) {
-        tp::signal_set(CpSigPtr950(commRecv, cl, false, CpSigHaloData(t.totalHeads, h)), gen, dstPeer);
-      } else {
-        CpPutSignal950(
-            recvHalo + hOff, sendHalo + hOff, HEAD_HALO_BYTES,
-            CpSigPtr950(commRecv, cl, false, CpSigHaloData(t.totalHeads, h)),
-            gen, dstPeer);
-      }
+      tp::signal_set(CpSigPtr950(commRecv, cl, false, CpSigHaloData(t.totalHeads, h)), gen, dstPeer);
     }
 
     // Receive from cpRank - 1 and materialize cpConvState[h]
@@ -496,7 +368,6 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
   constexpr uint32_t HEAD_HALO_BYTES = HEAD_HALO_ELEMS * sizeof(float);
   const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
   const uint64_t bankOff = CpRecvBankBase(cl, true, t.gen);
-  __gm__ float *sendHalo = reinterpret_cast<__gm__ float *>(commSend + cl.sendHaloOff);
   __gm__ float *recvHalo = reinterpret_cast<__gm__ float *>(commRecv + bankOff + cl.bankHaloOff);
   GM_ADDR xAddrs[3] = {qRawAddr, kRawAddr, vRawAddr};
   GM_ADDR dyAddrs[3] = {dqConvAddr, dkConvAddr, dvConvAddr};
@@ -513,9 +384,6 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
     // Rank > 0: compute exact 3-token dxTail for cpRank - 1 and send
     if (t.cpRank > 0U) {
       const int32_t dstPeer = static_cast<int32_t>(t.cpRank - 1U);
-      uint64_t mteUbAddr = 0ULL;
-      uint64_t mteUbBytes = 0ULL;
-      const bool useMteDirect = hyper_multicore::shmem::cann::device::query_mte_resources(dstPeer, mteUbAddr, mteUbBytes);
       if (gen >= 3) {
         tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigHaloAck(t.totalHeads, h)),
                         tp::CompareOp::GreaterEqual, gen - 2);
@@ -663,28 +531,14 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
           }
         }
 
-        if (useMteDirect) {
-          __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(
-              hyper_multicore::shmem::cann::device::remote_ptr(recvHalo + hOff, dstPeer));
-          __ubuf__ uint8_t *ubPtr = reinterpret_cast<__ubuf__ uint8_t *>(outFp.GetPhyAddr());
-          hyper_multicore::shmem::cann::device::copy_ub_to_gm(rDst, ubPtr, HEAD_HALO_BYTES);
-          PipeBarrier<PIPE_ALL>();
-        } else {
-          GlobalTensor<float> shGm;
-          shGm.SetGlobalBuffer(sendHalo + hOff, HEAD_HALO_ELEMS);
-          DataCopy(shGm, outFp, HEAD_HALO_ELEMS);
-          PipeBarrier<PIPE_ALL>();
-        }
+        __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(
+            hyper_multicore::shmem::cann::device::remote_ptr(recvHalo + hOff, dstPeer));
+        __ubuf__ uint8_t *ubPtr = reinterpret_cast<__ubuf__ uint8_t *>(outFp.GetPhyAddr());
+        hyper_multicore::shmem::cann::device::copy_ub_to_gm(rDst, ubPtr, HEAD_HALO_BYTES);
+        PipeBarrier<PIPE_ALL>();
         pipe.Destroy();
       }
-      if (useMteDirect) {
-        tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigHaloData(t.totalHeads, h)), gen, dstPeer);
-      } else {
-        CpPutSignal950(
-            recvHalo + hOff, sendHalo + hOff, HEAD_HALO_BYTES,
-            CpSigPtr950(commRecv, cl, true, CpSigHaloData(t.totalHeads, h)),
-            gen, dstPeer);
-      }
+      tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigHaloData(t.totalHeads, h)), gen, dstPeer);
     }
 
     // Rank < cpSize - 1: receive dxTail from cpRank + 1 and add onto dq/dk/dv[S-3..S-1]
@@ -877,38 +731,7 @@ __aicore__ inline void CpMaterializeHalfState950(
   }
 }
 
-// 4b. Hardware Dual-QP UDMA Bulk Doubling Scan Put/Wait (SINGLE-AIV exclusive QP owner -> zero QP race,
-// zero MTE3 HCCS contention, full 200+ GB/s hardware UDMA line rate, 1 signal per round).
-// Supports:
-//   - Source-only parallel multi-peer broadcast (rank 0 fwd / cpSize-1 bwd) across ALL rounds + FinalShift!
-//   - Per-round Dual-QP bulk PUT (QP0 = M [2 MiB], QP1 = B [2 MiB]; or 50/50 split B across QP0+QP1).
-//   - Automatic fallback to MTE / tp::put when UDMA dual-QP is unavailable (e.g. MTE-only or cross-node RoCE).
-__aicore__ inline bool CpCanUseDualQpUdma950(int32_t dstPeer) {
-  return hyper_multicore::shmem::cann::device::supports_dual_qp(dstPeer);
-}
-
-__aicore__ inline bool CpUdmaPostDual950(
-    __gm__ uint8_t *dst1, __gm__ uint8_t *src1, uint32_t bytes1,
-    __gm__ uint8_t *dst2, __gm__ uint8_t *src2, uint32_t bytes2,
-    int32_t dstPeer, __ubuf__ uint8_t *scratch0, __ubuf__ uint8_t *scratch1) {
-  if (bytes1 > 0U && bytes2 > 0U) {
-    aclshmemx_udma_qp_put_nbi<uint8_t>(dst1, src1, scratch0, bytes1, dstPeer, 0U, 0U);
-    aclshmemx_udma_qp_put_nbi<uint8_t>(dst2, src2, scratch1, bytes2, dstPeer, 1U, 0U);
-    return true;
-  }
-  if (bytes1 > 0U) {
-    const uint32_t half1 = (bytes1 >> 1U) & ~511U;
-    if (half1 > 0U && bytes1 > half1) {
-      aclshmemx_udma_qp_put_nbi<uint8_t>(dst1, src1, scratch0, half1, dstPeer, 0U, 0U);
-      aclshmemx_udma_qp_put_nbi<uint8_t>(dst1 + half1, src1 + half1, scratch1, bytes1 - half1, dstPeer, 1U, 0U);
-      return true;
-    }
-    aclshmemx_udma_qp_put_nbi<uint8_t>(dst1, src1, scratch0, bytes1, dstPeer, 0U, 0U);
-    return false;
-  }
-  return false;
-}
-
+// One worker owns the scan QPs. Source ranks pipeline sends to distinct peers.
 __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
     GM_ADDR commSend, GM_ADDR commRecv,
     const Kda950CpShmemTiling &t, bool isBwd, bool isFinalShift,
@@ -929,99 +752,36 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
   __gm__ uint8_t *sendB = reinterpret_cast<__gm__ uint8_t *>(commSend + cl.sendBOff + headByteOff);
   __gm__ uint8_t *recvShiftB = reinterpret_cast<__gm__ uint8_t *>(commRecv + bankOff + cl.bankShiftBOff + headByteOff);
 
-  constexpr uint32_t SLOT_SZ = ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE;
-  constexpr uint32_t MAX_SLOTS = (KDA950_CP_MAX_SCAN_ROUNDS + 1U) * 2U;  // 16 * 128B = 2048B
   TPipe pipe;
-  TBuf<TPosition::VECOUT> staging;
-  pipe.InitBuffer(staging, MAX_SLOTS * SLOT_SZ);
-  __ubuf__ uint8_t *scratchBase = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
-
-  // Source-only parallel multi-peer broadcast (CP >= 4, non-FinalShift round 0):
-  // Posts all scan rounds to distinct peers in parallel, quiets peer 0 first to chain FinalShift immediately!
-  const bool isSourceOnly = (!isBwd && t.cpRank == 0U) || (isBwd && (t.cpRank + 1U == t.cpSize));
-  if (!isFinalShift && t.numRounds > 0U && t.roundIdx == 0U && isSourceOnly) {
-    __gm__ uint8_t *sendM0 = reinterpret_cast<__gm__ uint8_t *>(commSend + cl.sendM0Off + headByteOff);
-    int32_t peers[KDA950_CP_MAX_SCAN_ROUNDS];
-    bool usedUdma[KDA950_CP_MAX_SCAN_ROUNDS];
-    bool usedQp1[KDA950_CP_MAX_SCAN_ROUNDS];
-    uint32_t postedCount = 0U;
-
+  tp::PeerPuts<KDA950_CP_MAX_SCAN_ROUNDS> puts;
+  puts.Init(pipe);
+  const bool source = isBwd ? t.cpRank + 1U == t.cpSize : t.cpRank == 0U;
+  if (!isFinalShift && t.numRounds > 0U && t.roundIdx == 0U && source) {
+    auto sendM = commSend + cl.sendM0Off + headByteOff;
     for (uint32_t r = 0U; r < t.numRounds; ++r) {
       const uint32_t dist = 1U << r;
-      const bool canSendR = isBwd ? (t.cpRank > dist) : (t.cpRank + dist + 1U < t.cpSize);
-      if (!canSendR) {
-        peers[r] = -1;
-        usedUdma[r] = false;
-        usedQp1[r] = false;
-        continue;
-      }
-      const int32_t dstPeer = static_cast<int32_t>(isBwd ? (t.cpRank - dist) : (t.cpRank + dist));
-      peers[r] = dstPeer;
+      if (dist + 1U >= t.cpSize) continue;
+      const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - dist : dist);
       if (gen >= 3) {
         tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, r, 0U)),
                         tp::CompareOp::GreaterEqual, gen - 2);
       }
-      const uint64_t rOff = bankOff + cl.bankRoundsOff + static_cast<uint64_t>(r) * 2ULL * cl.matBytes;
-      __gm__ uint8_t *recvMR = reinterpret_cast<__gm__ uint8_t *>(commRecv + rOff + headByteOff);
-      __gm__ uint8_t *recvBR = reinterpret_cast<__gm__ uint8_t *>(commRecv + rOff + cl.matBytes + headByteOff);
-      const bool needMR = (r + 1U) < t.numRounds;
-      if (CpCanUseDualQpUdma950(dstPeer)) {
-        __ubuf__ uint8_t *s0 = scratchBase + (2U * r + 0U) * SLOT_SZ;
-        __ubuf__ uint8_t *s1 = scratchBase + (2U * r + 1U) * SLOT_SZ;
-        usedUdma[r] = true;
-        usedQp1[r] = needMR
-            ? CpUdmaPostDual950(recvMR, sendM0, groupBytes, recvBR, sendB, groupBytes, dstPeer, s0, s1)
-            : CpUdmaPostDual950(recvBR, sendB, groupBytes, nullptr, nullptr, 0U, dstPeer, s0, s1);
-      } else {
-        usedUdma[r] = false;
-        usedQp1[r] = false;
-        if (needMR) {
-          CpPutTwoSignals950(recvMR, sendM0, groupBytes, recvBR, sendB, groupBytes,
-                             CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U)), gen, dstPeer);
-        } else {
-          CpPutSignal950(recvBR, sendB, groupBytes,
-                         CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U)), gen, dstPeer);
-        }
-      }
-      ++postedCount;
+      auto recvM = commRecv + bankOff + cl.bankRoundsOff + r * 2ULL * cl.matBytes + headByteOff;
+      auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U));
+      puts.Post(r, peer, signal, gen, recvM + cl.matBytes, sendB, groupBytes,
+                recvM, sendM, r + 1U < t.numRounds ? groupBytes : 0U);
     }
-
-    // Quiet round 0 first (peerShift == peers[0]) so FinalShift to peerShift can overlap with rounds 1..k!
-    const int32_t peerShift = static_cast<int32_t>(isBwd ? (t.cpRank - 1U) : (t.cpRank + 1U));
-    if (peers[0] >= 0 && usedUdma[0]) {
-      aclshmemx_udma_qp_quiet(peers[0], 0U);
-      if (usedQp1[0]) aclshmemx_udma_qp_quiet(peers[0], 1U);
-      tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, 0U, 0U)), gen, peers[0]);
-    }
+    // Round zero and the final shift share a peer. Drain only its QPs before reuse.
+    puts.Complete(0U);
     if (gen >= 3) {
       tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)),
                       tp::CompareOp::GreaterEqual, gen - 2);
     }
-    bool shiftUdma = false;
-    bool shiftQp1 = false;
-    if (CpCanUseDualQpUdma950(peerShift)) {
-      shiftUdma = true;
-      __ubuf__ uint8_t *s0 = scratchBase + (2U * KDA950_CP_MAX_SCAN_ROUNDS + 0U) * SLOT_SZ;
-      __ubuf__ uint8_t *s1 = scratchBase + (2U * KDA950_CP_MAX_SCAN_ROUNDS + 1U) * SLOT_SZ;
-      shiftQp1 = CpUdmaPostDual950(recvShiftB, sendB, groupBytes, nullptr, nullptr, 0U, peerShift, s0, s1);
-    } else {
-      CpPutSignal950(recvShiftB, sendB, groupBytes,
-                     CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)), gen, peerShift);
-    }
-
-    for (uint32_t r = 1U; r < t.numRounds; ++r) {
-      if (peers[r] >= 0 && usedUdma[r]) {
-        aclshmemx_udma_qp_quiet(peers[r], 0U);
-        if (usedQp1[r]) aclshmemx_udma_qp_quiet(peers[r], 1U);
-        tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U)), gen, peers[r]);
-      }
-    }
-    if (shiftUdma) {
-      aclshmemx_udma_qp_quiet(peerShift, 0U);
-      if (shiftQp1) aclshmemx_udma_qp_quiet(peerShift, 1U);
-      tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)), gen, peerShift);
-    }
-    (void)postedCount;
+    const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - 1U : 1U);
+    puts.Post(0U, peer, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
+              gen, recvShiftB, sendB, groupBytes);
+    for (uint32_t r = 1U; r < t.numRounds; ++r) puts.Complete(r);
+    puts.Complete(0U);
     pipe.Destroy();
     return;
   }
@@ -1045,22 +805,9 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
         tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)),
                         tp::CompareOp::GreaterEqual, gen - 2);
       }
-      if (CpCanUseDualQpUdma950(dstPeer)) {
-        const bool q1 = needM
-            ? CpUdmaPostDual950(recvM, curM, groupBytes, recvB, sendB, groupBytes, dstPeer,
-                                scratchBase, scratchBase + SLOT_SZ)
-            : CpUdmaPostDual950(recvB, sendB, groupBytes, nullptr, nullptr, 0U, dstPeer,
-                                scratchBase, scratchBase + SLOT_SZ);
-        aclshmemx_udma_qp_quiet(dstPeer, 0U);
-        if (q1) aclshmemx_udma_qp_quiet(dstPeer, 1U);
-        tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U)), gen, dstPeer);
-      } else if (needM) {
-        CpPutTwoSignals950(recvM, curM, groupBytes, recvB, sendB, groupBytes,
-                           CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U)), gen, dstPeer);
-      } else {
-        CpPutSignal950(recvB, sendB, groupBytes,
-                       CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U)), gen, dstPeer);
-      }
+      auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U));
+      puts.Post(0U, dstPeer, signal, gen, recvB, sendB, groupBytes, recvM, curM, needM ? groupBytes : 0U);
+      puts.Complete(0U);
     }
     if (canRecv) {
       tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U)),
@@ -1079,16 +826,9 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
       tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)),
                       tp::CompareOp::GreaterEqual, gen - 2);
     }
-    if (CpCanUseDualQpUdma950(peerSend)) {
-      const bool q1 = CpUdmaPostDual950(recvShiftB, sendB, groupBytes, nullptr, nullptr, 0U, peerSend,
-                                        scratchBase, scratchBase + SLOT_SZ);
-      aclshmemx_udma_qp_quiet(peerSend, 0U);
-      if (q1) aclshmemx_udma_qp_quiet(peerSend, 1U);
-      tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)), gen, peerSend);
-    } else {
-      CpPutSignal950(recvShiftB, sendB, groupBytes,
-                     CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)), gen, peerSend);
-    }
+    puts.Post(0U, peerSend, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
+              gen, recvShiftB, sendB, groupBytes);
+    puts.Complete(0U);
   }
   if (canRecvShift) {
     tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
@@ -1231,24 +971,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
                       tp::CompareOp::GreaterEqual, gen - 2);
     }
     __gm__ uint8_t *dstSlot = agHmBase + static_cast<uint64_t>(t.cpRank) * hmBytes;
-    if (CpCanUseDualQpUdma950(dstPeer)) {
-      constexpr uint32_t SLOT_SZ = ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE;
-      TPipe pipe;
-      TBuf<TPosition::VECOUT> staging;
-      pipe.InitBuffer(staging, 2U * SLOT_SZ);
-      __ubuf__ uint8_t *scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
-      const bool q1 = CpUdmaPostDual950(dstSlot, sendHm, hmBytes, nullptr, nullptr, 0U,
-                                        dstPeer, scratch, scratch + SLOT_SZ);
-      aclshmemx_udma_qp_quiet(dstPeer, 0U);
-      if (q1) {
-        aclshmemx_udma_qp_quiet(dstPeer, 1U);
-      }
-      pipe.Destroy();
-      tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen, dstPeer);
-    } else {
-      CpPutSignal950(dstSlot, sendHm, hmBytes,
-                     CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen, dstPeer);
-    }
+    tp::put_then_signal(dstSlot, sendHm, hmBytes, dstPeer,
+                        CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen);
   } else {
     tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, p, 0U)),
                     tp::CompareOp::GreaterEqual, gen);
@@ -1420,23 +1144,10 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
           tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, h)),
                           tp::CompareOp::GreaterEqual, gen - 2);
         }
-        uint64_t mteUbAddr = 0ULL;
-        uint64_t mteUbBytes = 0ULL;
-        if (cann_dev::query_mte_resources(peer, mteUbAddr, mteUbBytes)) {
-          __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + hSliceOff, peer));
-          cann_dev::copy_ub_to_gm(rDst, curUbRaw, HEAD_BYTES);
-          PipeBarrier<PIPE_ALL>();
-          tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, h)), gen, peer);
-        } else {
-          GlobalTensor<float> sGm;
-          sGm.SetGlobalBuffer(pSend + hSliceOff, HEAD_FLOATS);
-          DataCopy(sGm, curUb, HEAD_FLOATS);
-          PipeBarrier<PIPE_ALL>();
-          tp::put_signal(
-              pRecvR + hSliceOff, pSend + hSliceOff, HEAD_BYTES,
-              CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, h)),
-              gen, tp::SignalOp::Set, peer);
-        }
+        __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + hSliceOff, peer));
+        cann_dev::copy_ub_to_gm(rDst, curUbRaw, HEAD_BYTES);
+        PipeBarrier<PIPE_ALL>();
+        tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, h)), gen, peer);
         tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, h)),
                         tp::CompareOp::GreaterEqual, gen);
         GlobalTensor<float> rGm;
@@ -1579,10 +1290,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
     constexpr uint32_t MAX_RESIDENT_FLOATS = 4096U;  // 16 KiB per buffer (32 KiB total UB)
     // Fast UB-resident MTE butterfly path: loads pSend once, writes UB->remote_GM directly across all rounds,
     // writes final reduced slice back to pSend once (eliminates 2*(numRounds-1) GM round-trips).
-    uint64_t mteUbAddr = 0ULL;
-    uint64_t mteUbBytes = 0ULL;
-    const bool canResidentMte = (myCnt <= MAX_RESIDENT_FLOATS) && (t.numRounds > 0U) &&
-        hyper_multicore::shmem::cann::device::query_mte_resources(static_cast<int32_t>(t.cpRank ^ 1U), mteUbAddr, mteUbBytes);
+    const bool canResidentMte = myCnt <= MAX_RESIDENT_FLOATS && t.numRounds > 0U;
     if (canResidentMte) {
       namespace cann_dev = hyper_multicore::shmem::cann::device;
       TPipe pipe;
@@ -1606,19 +1314,10 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
           tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)),
                           tp::CompareOp::GreaterEqual, gen - 2);
         }
-        if (cann_dev::query_mte_resources(peer, mteUbAddr, mteUbBytes)) {
-          __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + myStart, peer));
-          cann_dev::copy_ub_to_gm(rDst, curUbRaw, myBytes);
-          PipeBarrier<PIPE_ALL>();
-          tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)), gen, peer);
-        } else {
-          DataCopy(sGm, curUb, myCnt);
-          PipeBarrier<PIPE_ALL>();
-          tp::put_signal(
-              pRecvR + myStart, pSend + myStart, myBytes,
-              CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)),
-              gen, tp::SignalOp::Set, peer);
-        }
+        __gm__ uint8_t *rDst = reinterpret_cast<__gm__ uint8_t *>(cann_dev::remote_ptr(pRecvR + myStart, peer));
+        cann_dev::copy_ub_to_gm(rDst, curUbRaw, myBytes);
+        PipeBarrier<PIPE_ALL>();
+        tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)), gen, peer);
         tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)),
                         tp::CompareOp::GreaterEqual, gen);
         GlobalTensor<float> rGm;
@@ -1644,10 +1343,9 @@ __aicore__ __attribute__((noinline)) void RunKda950CpParamAllReduceAiv(
         tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, r, logicalWorker)),
                         tp::CompareOp::GreaterEqual, gen - 2);
       }
-      CpPutSignal950(
-          pRecvR + myStart, pSend + myStart, myCnt * sizeof(float),
-          CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)),
-          gen, peer);
+      tp::put_then_signal(reinterpret_cast<GM_ADDR>(pRecvR + myStart), reinterpret_cast<GM_ADDR>(pSend + myStart),
+                          myCnt * sizeof(float), peer,
+                          CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)), gen, false);
       tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, r, logicalWorker)),
                       tp::CompareOp::GreaterEqual, gen);
       {
@@ -1767,24 +1465,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectParamAllGatherAiv(
     tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamAck(H, p, 0U)),
                     tp::CompareOp::GreaterEqual, gen - 2);
   }
-  if (CpCanUseDualQpUdma950(dstPeer)) {
-    constexpr uint32_t SLOT_SZ = ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE;
-    TPipe pipe;
-    TBuf<TPosition::VECOUT> staging;
-    pipe.InitBuffer(staging, 2U * SLOT_SZ);
-    __ubuf__ uint8_t *scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
-    const bool q1 = CpUdmaPostDual950(pRecvSlot, pSend, paramBytes, nullptr, nullptr, 0U,
-                                      dstPeer, scratch, scratch + SLOT_SZ);
-    aclshmemx_udma_qp_quiet(dstPeer, 0U);
-    if (q1) {
-      aclshmemx_udma_qp_quiet(dstPeer, 1U);
-    }
-    pipe.Destroy();
-    tp::signal_set(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, t.cpRank, 0U)), gen, dstPeer);
-  } else {
-    CpPutSignal950(pRecvSlot, pSend, paramBytes,
-                   CpSigPtr950(commRecv, cl, true, CpSigParamData(H, t.cpRank, 0U)), gen, dstPeer);
-  }
+  tp::put_then_signal(pRecvSlot, pSend, paramBytes, dstPeer,
+                      CpSigPtr950(commRecv, cl, true, CpSigParamData(H, t.cpRank, 0U)), gen);
   tp::signal_wait(CpSigPtr950(commRecv, cl, true, CpSigParamData(H, p, 0U)),
                   tp::CompareOp::GreaterEqual, gen);
 }
