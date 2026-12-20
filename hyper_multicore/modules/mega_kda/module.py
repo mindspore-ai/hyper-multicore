@@ -903,25 +903,25 @@ class MegaKda(nn.Module):
             cv = [saved_core_arena[off:off + sz] for off, sz in core_slices]
 
         # Output gradients
-        dq_out = torch.empty_like(q2d)
-        dk_out = torch.empty_like(k2d)
-        dv_out = torch.empty_like(v2d)
-        dg_out = torch.empty_like(g2d)
-        dbeta_out = torch.empty_like(beta2d)
+        dq_out = torch.empty_like(q2d, memory_format=torch.contiguous_format)
+        dk_out = torch.empty_like(k2d, memory_format=torch.contiguous_format)
+        dv_out = torch.empty_like(v2d, memory_format=torch.contiguous_format)
+        dg_out = torch.empty_like(g2d, memory_format=torch.contiguous_format)
+        dbeta_out = torch.empty_like(beta2d, memory_format=torch.contiguous_format)
         dg_norm_out = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
-        dw_conv_q = torch.empty_like(w_conv_q)
-        dw_conv_k = torch.empty_like(w_conv_k)
-        dw_conv_v = torch.empty_like(w_conv_v)
-        d_a_log = torch.empty_like(a_log)
-        d_dt_bias = torch.empty_like(dt_bias)
-        d_o_norm_w = torch.empty_like(o_norm_weight)
+        dw_conv_q = torch.empty_like(w_conv_q, memory_format=torch.contiguous_format)
+        dw_conv_k = torch.empty_like(w_conv_k, memory_format=torch.contiguous_format)
+        dw_conv_v = torch.empty_like(w_conv_v, memory_format=torch.contiguous_format)
+        d_a_log = torch.empty_like(a_log, memory_format=torch.contiguous_format)
+        d_dt_bias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format)
+        d_o_norm_w = torch.empty_like(o_norm_weight, memory_format=torch.contiguous_format)
 
         d_out_c = _ensure_contiguous(d_out2d)
         o_proj_extra_bufs: list[torch.Tensor] = []
         d_w_o: torch.Tensor | None = None
         if fuse_o_proj:
             d_out_norm_buf = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
-            d_w_o = torch.empty_like(o_proj_weight)
+            d_w_o = torch.empty_like(o_proj_weight, memory_format=torch.contiguous_format)
             o_proj_extra_bufs = [d_out_c, _ensure_contiguous(o_proj_weight), _ensure_contiguous(out_norm_t), d_w_o]
         else:
             d_out_norm_buf = d_out_c
@@ -930,8 +930,8 @@ class MegaKda(nn.Module):
         d_x_g: torch.Tensor | None = None
         d_w_g: torch.Tensor | None = None
         if fuse_g_proj:
-            d_x_g = torch.empty_like(hidden_states2d)
-            d_w_g = torch.empty_like(g_proj_weight)
+            d_x_g = torch.empty_like(hidden_states2d, memory_format=torch.contiguous_format)
+            d_w_g = torch.empty_like(g_proj_weight, memory_format=torch.contiguous_format)
             g_proj_extra_bufs = [_ensure_contiguous(hidden_states2d), _ensure_contiguous(g_proj_weight), d_x_g, d_w_g]
 
         cp_extra_bufs: list[torch.Tensor] = []
