@@ -395,6 +395,8 @@ struct LocalRoute {
     args = inputs + first;
     mapping = reinterpret_cast<Global>(inputs[pair]);
     order = launch->reduction_span ? reinterpret_cast<Global>(inputs[first - 1]) : nullptr;
+    // MoonEP consumes the original slot map directly in the serial FP32 reducer.
+    if (order == mapping) order = nullptr;
     slots = launch->buffer_bytes[pair] / sizeof(int32_t);
     if (IsIndexedPush(launch->version)) {
       records = reinterpret_cast<Global>(inputs[pair + 2]);

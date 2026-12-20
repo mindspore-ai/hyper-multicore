@@ -97,11 +97,13 @@ def _resolve_activation_parameters(
     return activation_parameters
 
 
-def _indexed_replica(tuning, *, before_defaults=False):
-    """Distinguish an unspecified Push default from an explicitly requested Pull."""
-    push = tuning.dispatch_mode != "pull" if before_defaults else tuning.dispatch_mode == "push"
-    return (isinstance(tuning.expert_placement, HotReplicaPlanner) and push
-            and tuning.forward_dispatch_dtype == "mxfp8" and tuning.route_mode == "bounded_device")
+def _supports_indexed_replica(tuning):
+    """MoonEP retains the BF16 baseline unless MXFP8 Push is explicitly requested."""
+    if tuning.route_mode != "bounded_device" or tuning.dispatch_mode not in (None, "push"):
+        return False
+    if isinstance(tuning.expert_placement, MoonEPPlanner):
+        return tuning.forward_dispatch_dtype == "mxfp8"
+    return isinstance(tuning.expert_placement, HotReplicaPlanner) and tuning.forward_dispatch_dtype in (None, "mxfp8")
 
 
 def _validate_expert_options(precision, numerics_options, tuning_options):
@@ -127,14 +129,21 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     transport = requested_transport()
     indexed = precision == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
     replica = tuning.expert_placement is not None
-    if replica and not _indexed_replica(tuning, before_defaults=True):
+    if replica and not _supports_indexed_replica(tuning):
         indexed = False
     wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
     defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
-    if replica and (tuning_options is None or tuning_options.device_route_receive_factor is None):
-        tuning = replace(tuning, device_route_receive_factor=None)
-    if numerics.token_reduction is None:
+    if replica:
+        # preset=None and Token Wave inherit BF16 unless the caller explicitly requests MXFP8.
+        indexed = indexed and _supports_indexed_replica(tuning)
+        if tuning_options.device_route_receive_factor is None:
+            tuning = replace(tuning, device_route_receive_factor=None)
+    if isinstance(tuning.expert_placement, MoonEPPlanner):
+        if numerics.token_reduction not in (None, "default"):
+            raise ValueError("MoonEPPlanner requires Top8 slot order, not expert_order_fp32")
+        numerics = replace(numerics, token_reduction="default")
+    elif numerics.token_reduction is None:
         numerics = replace(numerics, token_reduction=defaults.numerics_options.token_reduction)
     if numerics.token_reduction not in ("default", "expert_order_fp32"):
         raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
@@ -219,7 +228,7 @@ def _resolve_replica_options(tuning, precision, ep_group, num_experts):
         raise ValueError("replica_bank must be shared or dedicated")
     if tuning.replica_bank == "dedicated" and planner is None:
         raise ValueError("A dedicated replica bank requires expert_placement")
-    if planner is not None and tuning.fuse_route_metadata and not _indexed_replica(tuning):
+    if planner is not None and tuning.fuse_route_metadata and not _supports_indexed_replica(tuning):
         raise ValueError("HotReplica uses its own route metadata")
     ep_size = _resolve_ep_size(ep_group)
     placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
@@ -341,8 +350,9 @@ def _check_indexed_scratch(spec, explicit):
 
     peers, logical = spec["ep_size"], spec["num_experts"]
     copies = peers * spec["replica_slots_per_rank"]
+    planes = 4 if spec.get("indexed_moonep") else 3
     decision = (_align(logical) + _align(peers * peers) + 6 * _align(peers) + _align(logical + 3) +
-                _align(3 * peers) + 3 * _align(copies))
+                _align(3 * peers) + planes * _align(copies))
     render = (_align(logical + 3) + _align(logical) + 2 * _align(peers) + 2 * _align(logical + copies + 3) +
               _align(5 * logical) + 8 * peers + _align(logical + copies))
     if 4 * max(decision, render, (peers + 1) * 16) > 48 * 1024:
@@ -384,6 +394,7 @@ def _expert_specification(
         "max_local_num_tokens": None,
         "max_receive_rows": None,
         "device_replica_planner": precision == "mxfp8" and placement_options["hot_replica"],
+        "indexed_moonep": indexed and isinstance(tuning.expert_placement, MoonEPPlanner),
         "hidden_size": hidden_size,
         "intermediate_size": intermediate_size,
         "num_experts": num_experts,

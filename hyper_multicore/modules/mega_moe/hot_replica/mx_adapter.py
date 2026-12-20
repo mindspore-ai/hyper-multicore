@@ -27,6 +27,7 @@ from .planner.moonep import MoonEPPlanner
 
 _SOURCE_FP8_PACKET_MASK = 1 << 8
 _SHARED_GRAD_MASK = 3 << 12
+_MOONEP_POLICY = 2  # hyper_multicore::moe_route::kMoonEP
 
 
 def _exact_geometry(planner, gathered, outputs, spec, bands):
@@ -138,8 +139,10 @@ def _indexed_records(ids, probabilities, spec, planner, wire):
         spec.max_receive_rows, ids.numel() // spec.top_k, spec.top_k, ids.contiguous(),
         probabilities.float().contiguous(), mapping, storage, 2 * spec.num_cube_cores, pull=False,
         scratch_bytes=0, wave_compute_rows=spec.compute_split or 0, source_token_bound=spec.max_local_num_tokens,
-        expert_order=bool(spec.reduction_cores))
+        expert_order=bool(spec.reduction_cores) and not spec.indexed_moonep)
     end = words if columns else start + ids.numel() * 2
+    if spec.indexed_moonep:
+        return mapping, storage[start:end], mapping
     return mapping, storage[start:end], views[-1] if spec.reduction_cores else None
 
 
@@ -187,6 +190,8 @@ class MXPlacementResources:
         if self._device_route is None:
             edges = self.mte_edges or ((1,) * peers,) * peers
             nodes = (*self.nodes, self.receive_percent)
+            if spec.indexed_moonep:
+                nodes += (_MOONEP_POLICY,)
             self._device_route = tuple(_upload_route_tensor(torch.tensor(t, dtype=torch.int32), hidden.device)
                                        for t in (nodes, edges))
         inputs, counts, copies = _fused_stores(hidden, spec.num_experts, peers, slots)

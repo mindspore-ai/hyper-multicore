@@ -244,6 +244,17 @@ __aicore__ inline void RepairReplicaCapacity(Plan &plan, LocalTensor<int32_t> to
     }
 }
 
+// Totals are dead after planning. Publish the capacity and empty decision
+// on this same line before the existing inter-lane decision fence.
+__aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32_t> totals,
+                                              LocalTensor<int32_t> ids, int32_t count, int32_t limit) {
+    int32_t active = 0;
+    for (int32_t i = 0; i < count; ++i) active |= ids.GetValue(i) >= 0;
+    totals.SetValue(0, limit);
+    totals.SetValue(1, active);
+    Store(reduced, totals, 2);
+}
+
 template <bool Indexed = false>
 __aicore__ inline void DecideReplicaPlan(
     GM_ADDR node_ids, GM_ADDR mte_edges, GM_ADDR copy_table, GM_ADDR local_map,
@@ -284,6 +295,9 @@ __aicore__ inline void DecideReplicaPlan(
         Store(expanded + pitch * sizeof(int32_t), plan.begin, count);
         Store(expanded + 2 * pitch * sizeof(int32_t), plan.end, count);
         Store(local_map, remap, peers);
+        if constexpr (Indexed) {
+            PublishReplicaDecision(reduced, totals, ids, count, ReplicaReceiveLimit(sum, peers, receive_percent, cap));
+        }
         return;
     }
     bool multi = false;
@@ -318,13 +332,7 @@ __aicore__ inline void DecideReplicaPlan(
     Store(copy_table, copies, peers);
     Store(local_map, remap, peers);
     if constexpr (Indexed) {
-        // Totals are dead after planning. Publish the capacity and empty decision
-        // on this same line before the existing inter-lane decision fence.
-        int32_t active = 0;
-        for (int32_t i = 0; i < count; ++i) active |= ids.GetValue(i) >= 0;
-        totals.SetValue(0, ReplicaRepairLimit(limit, cap, slots, receive_percent));
-        totals.SetValue(1, active);
-        Store(reduced, totals, 2);
+        PublishReplicaDecision(reduced, totals, ids, count, ReplicaRepairLimit(limit, cap, slots, receive_percent));
     }
 }
 constexpr int32_t kReplicaColumns = 16;
