@@ -191,7 +191,7 @@ class _PlanBuilder:
         self.vec_queues: list[list[int]] = [[] for _ in range(self.num_vecs)]
         self.records: list[bytes] = []
         self._next_task = 0
-        self._next_event = ATOMIC_ADD_VALUE_LEN  # leave slot 0 unused; 64B cache-line stride
+        self._next_event = ATOMIC_ADD_VALUE_LEN  # reserve slot 0, one atomic update (8 int32 = 32 bytes) per event
 
     def add_record(self, rec_bytes: bytes) -> int:
         if len(rec_bytes) != KDA950_SUBTASK_SLOT_BYTES:
