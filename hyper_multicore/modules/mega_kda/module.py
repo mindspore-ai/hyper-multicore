@@ -49,14 +49,17 @@ def _detect_num_cube_cores(device: torch.device) -> int:
     cached = _CUBE_CORE_CACHE.get(key)
     if cached is not None:
         return cached
-    val = 32
+    if device.type != "npu":
+        raise ValueError(f"MegaKda requires NPU tensors, got device {device}")
     try:
         import torch_npu
         props = torch_npu.npu.get_device_properties(device)
-        if hasattr(props, "cube_core_num") and int(props.cube_core_num) > 0:
-            val = int(props.cube_core_num)
-    except Exception:
-        pass
+        val = int(props.cube_core_num)
+        vectors = int(props.vector_core_num)
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Cannot determine MegaKda core counts on {device}") from exc
+    if val <= 0 or vectors != 2 * val:
+        raise RuntimeError(f"Expected 1:2 AIC/AIV on {device}, got {val}/{vectors}")
     _CUBE_CORE_CACHE[key] = val
     return val
 
@@ -326,7 +329,13 @@ class MegaKda(nn.Module):
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._ephemeral_buf: dict[str, torch.Tensor] = {}
         self._eph_view_cache: dict[tuple[Any, ...], Any] = {}
-        self._cached_num_cubes: dict[str, int] = {}
+
+    def _launch_cores(self, device: torch.device) -> int:
+        actual = _detect_num_cube_cores(device)
+        override = self._num_cube_cores_override
+        if override is not None and override != actual:
+            raise ValueError(f"num_cube_cores={override} disagrees with BlockDim={actual} on {device}")
+        return actual
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -532,11 +541,7 @@ class MegaKda(nn.Module):
         seq_len = int(q2d.shape[0])
         num_heads = self.num_heads
         proj_dim = num_heads * self.head_dim
-        dev_key = str(device)
-        num_cubes = self._cached_num_cubes.get(dev_key)
-        if num_cubes is None:
-            num_cubes = int(self._num_cube_cores_override or _detect_num_cube_cores(device))
-            self._cached_num_cubes[dev_key] = num_cubes
+        num_cubes = self._launch_cores(device)
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
 
@@ -791,11 +796,7 @@ class MegaKda(nn.Module):
         seq_len = int(q2d.shape[0])
         num_heads = self.num_heads
         proj_dim = num_heads * self.head_dim
-        dev_key = str(device)
-        num_cubes = self._cached_num_cubes.get(dev_key)
-        if num_cubes is None:
-            num_cubes = int(self._num_cube_cores_override or _detect_num_cube_cores(device))
-            self._cached_num_cubes[dev_key] = num_cubes
+        num_cubes = self._launch_cores(device)
         num_vecs = 2 * num_cubes
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
