@@ -16,7 +16,7 @@ index f247fd1..bcf0afc 100644
          this->ResolveSegment(cu_seqlens);
      }
 diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
-index be2647c..3f276b5 100644
+index be2647c..d3e50cf 100644
 --- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
 +++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
 @@ -322,9 +322,13 @@ class PreProcessBwdKernelMergedVector : public PreProcessBwdKernelMergedBase<DT,
@@ -45,20 +45,26 @@ index be2647c..3f276b5 100644
      }
  
      __aicore__ inline void InitBuffer(TPipe *pipe)
-@@ -480,6 +487,12 @@ public:
+@@ -478,8 +485,17 @@ public:
+                     CDHP_AIV_SET(CdhpFlag(CDHP_FLAG_V0_READY, nextIdx & 1u));
+                 }
              }
-             WriteOutput(hv);
-         }
+-            WriteOutput(hv);
++            // Padded lanes still join every Cube handshake. Only the owning lane publishes dhm.
++            if (this->HalfSplit() || i * this->AivPerBlock() + this->HalfOf() < range.taskCount) {
++                WriteOutput(hv);
++            }
++        }
 +        for (uint32_t s = 0; s < CDHP_UB_SLOT_NUM; ++s) {
 +            WaitFlag<HardEvent::V_MTE2>(s);
 +            WaitFlag<HardEvent::MTE3_V>(s);
-+        }
+         }
 +        WaitFlag<HardEvent::MTE3_MTE2>(CDHP_EV_COPY_MTE3_MTE2);
 +        PipeBarrier<PIPE_ALL>();
      }
  
  private:
-@@ -735,16 +748,26 @@ private:
+@@ -735,16 +751,26 @@ private:
              CDHP_V0LastDecayVF(UbPtr(decayF), gateFirst + (rows - 1), static_cast<uint16_t>(kDim));
          } else if (useGk != 0) {
              GuardScratchRewrite();
@@ -95,7 +101,7 @@ index be2647c..3f276b5 100644
              AscendC::Muls(decayF, decayF, CDHP_LN2, kDim);
              PipeBarrier<PIPE_V>();
              AscendC::Exp(decayF, decayF, kDim);
-@@ -771,19 +794,21 @@ private:
+@@ -771,19 +797,21 @@ private:
                              validRows, kDim, kDim);
                  LoadTileF32(kF, kAddr_ + static_cast<uint64_t>(hk * this->tiling_.T + t0 + r0) * kDim * sizeof(DT),
                              validRows, kDim, kDim);
@@ -123,7 +129,17 @@ index be2647c..3f276b5 100644
                  }
                  LoadTileF32(dvF, dvAddr_ + static_cast<uint64_t>(hv * this->tiling_.T + t0 + r0) * vDim * sizeof(DT),
                              validRows, vDim, vDim);
-@@ -1052,6 +1077,9 @@ private:
+@@ -793,6 +821,9 @@ private:
+                 } else {
+                     AscendC::Muls(qF, qF, scale_, validRows * kDim);
+                 }
++            } else {
++                // InitState zeroed this lane. Do not issue a zero-row vector op or DMA.
++                continue;
+             }
+             // v3：K̄ 落盘取负（Cube 侧 T1 = Wᵀ@(-K̄) 即为 -T1），dv 落盘取负（AB 直接正累加）
+             AscendC::Muls(kF, kF, -1.0f, validRows * kDim);
+@@ -1052,6 +1083,9 @@ private:
      GM_ADDR gAddr_ = nullptr;
      GM_ADDR gkAddr_ = nullptr;
      float scale_ = 1.0f;
@@ -134,7 +150,7 @@ index be2647c..3f276b5 100644
  
  } // namespace CP
 diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
-index 711f4c2..b7c7495 100644
+index 711f4c2..452e6ac 100644
 --- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
 +++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
 @@ -41,7 +41,8 @@ struct PreProcessBwdKernelMergedTaskRange {
@@ -158,3 +174,24 @@ index 711f4c2..b7c7495 100644
          // v19：head 内并行时两个 AIV 合干同一条链（各切一半），操作数/中间量平面**按 block 共享**
          // （每个 AIV 只写自己那一半的行/列），因此 slice 不再按 sub 分。
          halfSplit_ = (tiling.halfSplit != 0) ? 1U : 0U;
+@@ -68,7 +71,7 @@ public:
+ 
+     // 同一个 block 里两个 AIV 必须步调完全一致：A2/A3 的 0x2 是"AIC:2*AIV 集合同步"，任一 flag 都要
+     // 两端 AIV 同时 set/wait。因此这里把本 block 的 head 数**向上取整到 aivPerBlock 的倍数**，
+-    // 多出来的槽用"本 block 最后一个 head"重复填满（幂等：重复算一遍、写同样的结果）。
++    // 多出来的槽用"本 block 最后一个 head"重复填满（参与握手，不写回）。
+     // 注意不要改成"不补齐 + 把 blockDim 开到 Hv"去让小 Hv 场景每 head 一个 AIC：
+     // 实测那个配置会让 2-chunk 用例的 P 面重新出错（另一处跨核 handoff 的时序依赖被暴露出来），
+     // 要启用得先把 PBf→Cube 这条跨核链也做成 fwd_h 那种双向 credit。
+@@ -94,9 +97,8 @@ public:
+             const uint32_t headNum = static_cast<uint32_t>(tiling_.Hv);
+             return (hv < headNum) ? hv : (headNum - 1);
+         }
+-        const uint32_t hv = range.taskBegin + subBlockIdx_ + i * aivPerBlock_;
+-        const uint32_t headNum = static_cast<uint32_t>(tiling_.Hv);
+-        return (hv < headNum) ? hv : (headNum - 1);  // 填充槽：重复最后一个 head
++        const uint32_t slot = subBlockIdx_ + i * aivPerBlock_;
++        return range.taskBegin + ((slot < range.taskCount) ? slot : range.taskCount - 1U);
+     }
+ 
+     // v19：本 AIV 在 head 内并行里的"半"序号（0/1）：

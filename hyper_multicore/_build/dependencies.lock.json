@@ -420,8 +420,8 @@
           },
           {
             "path": "hyper_multicore/ops/patches/kda_arch35/a8_pre_process_bwd_arch35_logical_core.patch",
-            "sha256": "f89bf18c7ee892acaff13b6a5cc15522fa8526c38365334481e75a285447c513",
-            "purpose": "add logicalCore, FP32 gk support, zero-transpose token-major d_o, and clean-exit local event drain to arch35 pre_process_bwd_kernel_merged",
+            "sha256": "a13ae6cb856877c0eee6fb2146ef2051f092558bda72eece99a4f1076ae255ea",
+            "purpose": "add logicalCore, FP32 gk support, zero-transpose token-major d_o, clean-exit event drain and guarded padding for arch35 pre_process_bwd_kernel_merged",
             "architectures": [
               "arch35"
             ]
