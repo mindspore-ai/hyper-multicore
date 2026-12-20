@@ -3,77 +3,144 @@
 """Built-in SHMEM symmetric buffer pool and global->local varlen slicing for CP PrefixSum."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
+from threading import RLock
 from typing import Any, Sequence
+
 import torch
+import torch.distributed as dist
+
+from hyper_multicore import _collective
+from .plan_950 import CpPolicy
 
 from .workspace import compute_cp_comm_bytes
 
 
+_MAX_GENERATION = (1 << 31) - 1
+
+
+@dataclass
+class _CpBuffers:
+    send: torch.Tensor
+    recv: torch.Tensor
+    stream: int
+    policy: CpPolicy
+
+
 class FsCpShmemPool:
-    """Process-cached symmetric SHMEM buffers backed directly by built-in hyper_multicore.shmem."""
+    """One ordered stream per symmetric layout. All peers enter in the same order."""
 
-    _pools: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-    _acquired_groups: set[int] = set()
-    _gen_counters: dict[tuple[int, int, str], int] = {}
+    _pools: dict[tuple[Any, int], _CpBuffers] = {}
+    _acquired_groups: set[Any] = set()
+    _gen_counters: dict[tuple[Any, int, str], int] = {}
+    _lock = RLock()
 
-    @classmethod
-    def next_gen(cls, num_heads: int, cp_group: Any, direction: str) -> int:
-        """Return strictly monotonic per-(cp_group, num_heads, direction) generation (>= 1)."""
-        gid = id(cp_group) if cp_group is not None else 0
-        key = (gid, int(num_heads), str(direction))
-        val = cls._gen_counters.get(key, 0) + 1
-        cls._gen_counters[key] = val
-        return val
+    @staticmethod
+    def _key(num_heads: int, group: Any) -> tuple[Any, int]:
+        # Hold the actual group for the full lifetime of the symmetric allocation.
+        return (dist.group.WORLD if group is None else group, num_heads)
 
     @classmethod
-    def get_buffers(
-        cls,
-        num_heads: int,
-        cp_group: Any,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        import hyper_multicore.shmem as shmem
+    def _reset(cls, key: tuple[Any, int], pool: _CpBuffers) -> None:
+        from hyper_multicore import shmem
 
-        gid = id(cp_group) if cp_group is not None else 0
-        key = (gid, int(num_heads))
-        cached = cls._pools.get(key)
-        if cached is not None:
-            return cached
-
-        send_bytes, recv_bytes = compute_cp_comm_bytes(num_heads)
-        if gid not in cls._acquired_groups:
-            # Align symmetric heap to 64 MiB granularity (required by HYBM VMM large-page segments)
-            align = 64 * 1024 * 1024
-            req = (send_bytes + recv_bytes) * 2 + 32 * 1024 * 1024
-            heap_bytes = max(512 * 1024 * 1024, ((req + align - 1) // align) * align)
-            shmem.acquire(root_group=cp_group, heap_size_bytes=heap_bytes)
-            cls._acquired_groups.add(gid)
-
-        send_buf = shmem.empty((send_bytes,), dtype=torch.uint8)
-        recv_buf = shmem.empty((recv_bytes,), dtype=torch.uint8)
-        send_buf.zero_()
-        recv_buf.zero_()
-        torch.npu.synchronize(device)
+        # No remote writer can reuse a bank until all participants have drained.
+        torch.npu.synchronize(pool.recv.device)
         shmem.host_barrier()
-        cls._pools[key] = (send_buf, recv_buf)
-        return send_buf, recv_buf
+        pool.recv.zero_()  # both directions, both banks, data signals and ACKs
+        torch.npu.synchronize(pool.recv.device)
+        shmem.host_barrier()
+        for direction in ("fwd", "bwd"):
+            cls._gen_counters.pop((*key, direction), None)
+
+    @classmethod
+    @contextmanager
+    def generation(cls, num_heads: int, group: Any, pool: _CpBuffers, direction: str):
+        """Commit a generation only after the operator has been enqueued."""
+        with cls._lock:
+            key = cls._key(num_heads, group)
+            if cls._pools.get(key) is not pool or direction not in ("fwd", "bwd"):
+                raise RuntimeError("Invalid or released MegaKda communication pool")
+            counter = (*key, direction)
+            if cls._gen_counters.get(counter, 0) >= _MAX_GENERATION:
+                cls._reset(key, pool)
+            gen = cls._gen_counters.get(counter, 0) + 1
+            yield gen
+            cls._gen_counters[counter] = gen
+
+    @classmethod
+    def get_buffers(cls, num_heads: int, cp_group: Any, device: torch.device, policy: CpPolicy) -> _CpBuffers:
+        from hyper_multicore import shmem
+
+        group, heads = key = cls._key(num_heads, cp_group)
+        stream = torch.npu.current_stream(device).npu_stream
+        with cls._lock:
+            pool = cls._pools.get(key)
+            if pool is not None:
+                if pool.recv.device != device or pool.stream != stream:
+                    raise RuntimeError("Shared MegaKda CP buffers require one device and stream")
+                if pool.policy != policy:
+                    raise RuntimeError("Change cp_mode only after collectively calling FsCpShmemPool.release_all()")
+                return pool
+
+            # Exchange configuration only on allocation, never on the per-layer hot path.
+            signature = (heads, policy.state, policy.parameters)
+            peers = _collective.exchange(signature, group=group, failure_prefix="MegaKda CP policy")
+            if any(peer != signature for peer in peers):
+                raise RuntimeError(f"MegaKda CP peers disagree on layout or protocol: {peers}")
+            send_bytes, recv_bytes = compute_cp_comm_bytes(heads)
+            first = group not in cls._acquired_groups
+            if first:
+                align = 64 * 1024 * 1024
+                req = (send_bytes + recv_bytes) * 2 + 32 * 1024 * 1024
+                heap_bytes = max(512 * 1024 * 1024, ((req + align - 1) // align) * align)
+                shmem.acquire(root_group=group, heap_size_bytes=heap_bytes)
+                cls._acquired_groups.add(group)
+
+            allocated = []
+            try:
+                if first:
+                    # The configured engines require MTE for peer signals and multi-AIV puts.
+                    _collective.collective_call(lambda: shmem.require_mte_peers(device),
+                                                group=group, stage="MegaKda CP link validation")
+                for size in (send_bytes, recv_bytes):
+                    allocated.append(shmem.empty((size,), dtype=torch.uint8))
+                send, recv = allocated
+                send.zero_()
+                recv.zero_()
+                torch.npu.synchronize(device)
+                shmem.host_barrier()
+            except Exception:
+                torch.npu.synchronize(device)
+                for tensor in reversed(allocated):
+                    shmem.free(tensor)
+                if first:
+                    shmem.release()
+                    cls._acquired_groups.remove(group)
+                raise
+            pool = _CpBuffers(send, recv, stream, policy)
+            cls._pools[key] = pool
+            return pool
 
     @classmethod
     def release_all(cls) -> None:
-        """Free all symmetric SHMEM buffers and release SHMEM handles before dist.destroy_process_group()."""
-        if not cls._pools and not cls._acquired_groups:
-            return
-        import hyper_multicore.shmem as shmem
+        """Collectively drain and free all layouts before destroying the process group."""
+        from hyper_multicore import shmem
 
-        for send_buf, recv_buf in list(cls._pools.values()):
-            shmem.free(send_buf)
-            shmem.free(recv_buf)
-        cls._pools.clear()
-        cls._gen_counters.clear()
-        n_groups = len(cls._acquired_groups)
-        cls._acquired_groups.clear()
-        for _ in range(n_groups):
-            shmem.release()
+        with cls._lock:
+            if cls._pools:
+                for device in {pool.recv.device for pool in cls._pools.values()}:
+                    torch.npu.synchronize(device)
+                shmem.host_barrier()
+            for key, pool in list(cls._pools.items()):
+                shmem.free(pool.send)
+                shmem.free(pool.recv)
+                del cls._pools[key]
+            cls._gen_counters.clear()
+            for group in list(cls._acquired_groups):
+                shmem.release()
+                cls._acquired_groups.remove(group)
 
 
 def slice_global_cu_seqlens(

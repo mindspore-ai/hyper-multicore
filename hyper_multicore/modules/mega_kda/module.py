@@ -691,7 +691,7 @@ class MegaKda(nn.Module):
         cp_conv_state_saved: torch.Tensor | None = None
         cp_h0_saved: torch.Tensor | None = None
         if is_cp:
-            cp_comm_send, cp_comm_recv = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device)
+            pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             if need_grad:
                 cp_conv_state_t = torch.empty((num_heads, 3, 3, 128), dtype=torch.bfloat16, device=device)
                 cp_conv_state_saved = cp_conv_state_t
@@ -702,10 +702,7 @@ class MegaKda(nn.Module):
                 cp_h0_saved = cp_h0_t
             else:
                 cp_h0_t = cp_h0_eph_c
-            cp_extra_bufs = [cp_comm_send, cp_comm_recv, cp_conv_state_t, cp_hm_c, cp_tmpb_c, cp_h0_t]
-            gen = FsCpShmemPool.next_gen(num_heads, self.cp_group, "fwd")
-            if gen_idx_t is not None:
-                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+            cp_extra_bufs = [pool.send, pool.recv, cp_conv_state_t, cp_hm_c, cp_tmpb_c, cp_h0_t]
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,
@@ -751,7 +748,12 @@ class MegaKda(nn.Module):
         ]
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
-        mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
+        if is_cp:
+            with FsCpShmemPool.generation(num_heads, self.cp_group, pool, "fwd") as gen:
+                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+                mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
+        else:
+            mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
         out_norm_for_bwd = out2d if (need_grad and o_proj_weight is not None) else None
         saved_core_ret = core_arena if keep_core_for_bwd else None
@@ -943,13 +945,10 @@ class MegaKda(nn.Module):
 
         cp_extra_bufs: list[torch.Tensor] = []
         if is_cp:
-            cp_comm_send, cp_comm_recv = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device)
+            pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             cp_conv_buf = _ensure_contiguous(cp_conv_state_saved) if cp_conv_state_saved is not None else dummies["pad512"]
             cp_h0_buf = _ensure_contiguous(cp_h0_saved) if cp_h0_saved is not None else dummies["pad512"]
-            cp_extra_bufs = [cp_comm_send, cp_comm_recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_c, cp_h0_buf]
-            gen = FsCpShmemPool.next_gen(num_heads, self.cp_group, "bwd")
-            if gen_idx_t is not None:
-                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+            cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_c, cp_h0_buf]
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,
@@ -990,7 +989,12 @@ class MegaKda(nn.Module):
         ]
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
-        mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
+        if is_cp:
+            with FsCpShmemPool.generation(num_heads, self.cp_group, pool, "bwd") as gen:
+                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+                mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
+        else:
+            mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
         return (
             dq_out,

@@ -169,6 +169,7 @@ class Kda950FwdPlan:
     o_proj_slots: tuple[int, ...] = ()   # (w_o, y_out)
     cp_slots: tuple[int, ...] = ()       # (comm_send, comm_recv, cp_conv_state, cp_hm, cp_scan_tmp_b, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
+    cp_policy: CpPolicy = CpPolicy("local", "local")
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -1187,6 +1188,7 @@ def build_kda950_fwd_plan(
         event_capacity=pb.event_capacity,
         workspace_bytes=max(512, ws_cursor),
         num_cube_cores=num_cubes,
+        cp_policy=policy,
         effective_head_groups=eff_groups,
         a3_use_aiv_mover=bool(a3_use_aiv_mover),
         num_subtask_records=len(pb.records),
@@ -1279,6 +1281,7 @@ class Kda950BwdPlan:
     g_proj_slots: tuple[int, ...]  # (hidden_states, w_g, dX_g, dW_g) when fused
     cp_slots: tuple[int, ...] = () # (comm_send, comm_recv, cp_conv_state, cp_dhm, cp_scan_tmp_b, cp_dht, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
+    cp_policy: CpPolicy = CpPolicy("local", "local")
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -2504,6 +2507,7 @@ def build_kda950_bwd_plan(
         event_capacity=pb.event_capacity,
         workspace_bytes=align_up(ws_bytes, 512),
         num_cube_cores=num_cubes,
+        cp_policy=policy,
         is_recompute=bool(is_recompute),
         num_subtask_records=len(pb.records),
         o_proj_slots=o_proj_slots,
