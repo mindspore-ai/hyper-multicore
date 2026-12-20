@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import struct
 
 from hyper_multicore.scheduler.config import (
@@ -144,6 +144,8 @@ class Kda950FwdPlan:
     o_proj_slots: tuple[int, ...] = ()   # (w_o, y_out)
     cp_slots: tuple[int, ...] = ()       # (comm_send, comm_recv, cp_conv_state, cp_hm, cp_scan_tmp_b, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
+    # Device cache entries can outlive this plan and its Python address.
+    cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
 class _PlanBuilder:
@@ -1250,6 +1252,8 @@ class Kda950BwdPlan:
     g_proj_slots: tuple[int, ...]  # (hidden_states, w_g, dX_g, dW_g) when fused
     cp_slots: tuple[int, ...] = () # (comm_send, comm_recv, cp_conv_state, cp_dhm, cp_scan_tmp_b, cp_dht, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
+    # Device cache entries can outlive this plan and its Python address.
+    cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
 _BWD_PLAN_CACHE: OrderedDict[tuple, Kda950BwdPlan] = OrderedDict()

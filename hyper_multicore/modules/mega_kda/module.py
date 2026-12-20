@@ -317,7 +317,7 @@ class MegaKda(nn.Module):
         self.reset_parameters()
         self._dummy_cache: dict[str, dict[str, torch.Tensor]] = {}
         self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], str], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]] = OrderedDict()
-        self._plan_device_cache: OrderedDict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._plan_device_cache: OrderedDict[tuple[object, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._ephemeral_buf: dict[str, torch.Tensor] = {}
         self._eph_view_cache: dict[tuple[Any, ...], Any] = {}
@@ -370,7 +370,7 @@ class MegaKda(nn.Module):
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (id(plan), str(device))
+        key = (plan.cache_token, str(device))
         cached = self._plan_device_cache.get(key)
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
@@ -402,12 +402,13 @@ class MegaKda(nn.Module):
         plan: Kda950FwdPlan | Kda950BwdPlan,
         buffers: list[torch.Tensor],
         device: torch.device,
-        fast_key: tuple[Any, ...],
     ) -> torch.Tensor:
-        cached = self._launch_meta_cache.get(fast_key)
+        buf_bytes = tuple(t.nbytes for t in buffers)
+        key = (plan.cache_token, str(device), buf_bytes)
+        cached = self._launch_meta_cache.get(key)
         if cached is not None:
+            self._launch_meta_cache.move_to_end(key)
             return cached
-        buf_bytes = tuple(int(t.numel() * t.element_size()) for t in buffers)
         meta_bytes = pack_launch_descriptor(
             runtime_bytes=len(plan.runtime_bytes),
             event_bytes=plan.event_capacity * 4,
@@ -416,7 +417,7 @@ class MegaKda(nn.Module):
             workspace_bytes=0,
         )
         t = _bytes_to_u8_npu(meta_bytes, device)
-        self._launch_meta_cache[fast_key] = t
+        self._launch_meta_cache[key] = t
         while len(self._launch_meta_cache) > 128:
             self._launch_meta_cache.popitem(last=False)
         return t
@@ -695,9 +696,7 @@ class MegaKda(nn.Module):
             *o_proj_extra_bufs,
             *cp_extra_bufs,
         ]
-        launch_meta_u8 = self._get_launch_meta(
-            plan, buffers, device, ("fwd", id(plan), dev_key, need_grad, keep_core_for_bwd, keep_cp_h0_for_bwd)
-        )
+        launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
@@ -939,10 +938,7 @@ class MegaKda(nn.Module):
             *g_proj_extra_bufs,      # optional 60..63
             *cp_extra_bufs,          # optional 64..70 (7 slots)
         ]
-        launch_meta_u8 = self._get_launch_meta(
-            plan, buffers, device,
-            ("bwd", id(plan), dev_key, cp_conv_state_saved is not None, cp_h0_saved is not None),
-        )
+        launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
