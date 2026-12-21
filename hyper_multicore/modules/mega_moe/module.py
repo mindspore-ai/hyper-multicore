@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -477,12 +478,12 @@ class MegaMoeExperts(MulticoreModule):
         tuning_options: MegaMoeTuningOptions | None = None,
         recompute_options: MegaMoeRecomputeOptions | None = None,
         shared_intermediate_size: int | None = None,
-        preset: str | None = DEFAULT_PRESET,
+        preset: str | Path | None = DEFAULT_PRESET,
     ) -> None:
         """Initialize a parameterless lazy execution owner.
 
         Args:
-            preset: "aiv_bound" selects defaults for whole-expert indexed MXFP8.
+            preset: "aiv_bound" or a preset YAML path selects defaults for whole-expert indexed MXFP8.
                 Explicit options take precedence. None keeps base settings on all paths.
             hidden_size: Input and output hidden dimension.
             intermediate_size: Intermediate dimension per expert after activation.

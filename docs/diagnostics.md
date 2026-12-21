@@ -14,10 +14,13 @@ HyperMulticore 提供 megakernel 内部任务时间线和张量快照采集。Pr
 | 哪些任务在等待，计算与通信是否重叠？ | Profiler | Chrome Trace JSON |
 | 一次 native 调用的输入输出是否异常？ | Kernel dump | 张量 `.pt` 文件和 manifest |
 | 哪个任务阶段开始产生数值偏差？ | Task dump | 按 task/worker 区分的快照和 manifest |
+| 调整编排后，计算与跨卡通信的重叠如何变化？ | [离线编排模拟](schedule_simulator.md) | 模拟时间线、分阶段耗时与候选编排统计 |
 | 内部任务如何对应外层 kernel？ | Trace 融合 | 合并后的时间线与对齐诊断 |
 
 Profiler 与 dump 在同一进程中互斥，需要分次采集，不能嵌套启用。Task 只支持组件已提供的安全端口，
 MXFP8 当前只支持 Profiler；具体范围见[支持范围与使用限制](#支持范围与使用限制)。
+
+离线模拟在 CPU 上读取已采集的任务时间线，不占用采集窗口。当前支持整专家 MXFP8 MegaMoE 的索引 Push 和 Pull。
 
 ## 采集任务时间线
 
