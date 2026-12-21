@@ -23,13 +23,16 @@ import torch
 from hyper_multicore import (
     MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, MegaMoeRoutingOptions, SwiGLUParameters,
 )
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
-from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import _prepare_backward_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
-from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import BF16ExpertWeightBinding
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, MoonEPPlanner
+from hyper_multicore.modules.mega_moe.indexed.backend import _prepare_backward_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.weights import BF16ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.execution import InputReplay, input_replay
+from hyper_multicore.modules.mega_moe.spec import (
+    MegaMoeSpec, _bind_execution_options, expert_event_layout, staged_event_layout,
+)
 
 
 @pytest.fixture(name="options")
@@ -45,15 +48,21 @@ def _options(monkeypatch):
         }
 
 
+@pytest.mark.parametrize("planner", [HotReplicaPlanner(), MoonEPPlanner()])
+@pytest.mark.parametrize("engine", ["mte", "mte_udma"])
 @pytest.mark.parametrize("mode", ["push", "pull"])
 @pytest.mark.parametrize("wave", [False, True])
-def test_indexed_bf16_policy(options, mode, wave):
+def test_indexed_bf16_policy(options, mode, wave, engine, monkeypatch, planner):
     """Indexed execution never changes the input, replay, or gradient representation."""
-    options["tuning_options"] = replace(options["tuning_options"], dispatch_mode=mode,
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", engine)
+    options["tuning_options"] = replace(options["tuning_options"], dispatch_mode=mode, expert_placement=planner,
                                         scheduler=MegaMoeSchedulerOptions(policy="token_wave") if wave else None)
     with closing(MegaMoeExperts(**options, shared_intermediate_size=128,
                                 recompute_options=MegaMoeRecomputeOptions(permute=True, shared="full"))) as layer:
         spec = layer._resource_group.specification  # pylint: disable=protected-access
+        arch, wire = (2201, "mte") if engine == "mte" else (3510, "udma")
+        assert _bind_execution_options(spec, arch)[0] == wire
+        assert spec["indexed_moonep"] is isinstance(planner, MoonEPPlanner)
         assert layer.precision == "bf16" and spec["partial_weight_grad_dtype"] == "float32"
         assert spec["fuse_token_permute"] and spec["fuse_token_unpermute"] and spec["fuse_backward_epilogue"]
         assert all(spec[key] == "bf16" for key in ("forward_dispatch_dtype", "backward_dispatch_dtype",
@@ -124,19 +133,25 @@ def test_indexed_bf16_views():
 @pytest.mark.parametrize("mode", ["push", "pull"])
 @pytest.mark.parametrize("wave", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
-def test_indexed_bf16_backward(mode, wave, shared):
+@pytest.mark.parametrize("arch,engine,cores", [(2201, "mte", 24), (3510, "udma", 32)])
+def test_indexed_bf16_backward(mode, wave, shared, arch, engine, cores):
     """Replay into dW1 input storage without destroying the dY operand shared by dA and dW2."""
     spec = MegaMoeSpec(
-        320, 512, 128, 36, 8, None, 4096, 4, None, 0, 32,
-        precision="bf16", architecture=3510, dispatch_mode=mode, ready_depth=4, prioritize_routed=True,
+        320, 512, 128, 36, 8, None, 4096, 4, None, 0, cores,
+        precision="bf16", architecture=arch, dispatch_mode=mode, ready_depth=4, prioritize_routed=True,
         apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
-        transport_engine="udma", indexed_home_experts=8, device_replica_planner=True,
+        transport_engine=engine, indexed_home_experts=8, device_replica_planner=True,
         fuse_route_metadata=not wave, device_route_token_bound=320,
         partial_weight_grad_dtype="float32", fuse_backward_epilogue=True,
         shared_intermediate_size=128 if shared else None, shared_single_axis=shared,
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if shared else "none"))
     if wave:
         spec = replace(spec, schedule_policy="token_wave", compute_split=256)
+    assert input_replay(spec) == (InputReplay.WAVE if wave else InputReplay.EXPERT)
+    assert staged_event_layout(spec) == expert_event_layout(
+        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size, indexed=True)
+    assert staged_event_layout(spec) == expert_event_layout(
+        spec.num_experts, spec.ep_size, "mxfp8", spec.shared_intermediate_size)
     tilings = prepare_shared_tilings(spec, 256, torch.device("cpu"), with_backward=True) if shared else None
     forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
     runtime = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)

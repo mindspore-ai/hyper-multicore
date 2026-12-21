@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "adapters/arch_traits.h"
 #include "route_metadata.h"
 #include "replica_validation.h"
 #include "guest_bands.h"
@@ -246,15 +247,12 @@ __aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32
 __aicore__ inline bool TryBalance(ReplicaCapacityPlan<LocalTensor<int32_t>> plan, LocalTensor<int32_t> totals,
                                   LocalTensor<int32_t> access, LocalTensor<int32_t> logical,
                                   LocalTensor<int32_t> loads, int64_t sum, int32_t limit) {
-#if defined(HMC_UTILITY_ARCH) && HMC_UTILITY_ARCH == 2201
+    if constexpr (!MulticoreRuntime::IndexedArch::kBalanceBeforeMatching) return false;
     if (plan.slots == 1 || sum == 0) return false;
     ReplicaBalance<LocalTensor<int32_t>> balance{logical, loads, loads[Aligned(plan.peers)], plan};
     const int64_t divisor = 64LL * plan.peers;
     const int64_t target = (sum * 65 + divisor - 1) / divisor;
     return balance.Build(totals, access, target < limit ? static_cast<int32_t>(target) : limit);
-#else
-    return false;
-#endif
 }
 
 template <bool Indexed = false>

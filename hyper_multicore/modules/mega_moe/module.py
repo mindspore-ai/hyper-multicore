@@ -36,6 +36,7 @@ from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from ..module import MulticoreModule
 from .backends import get_backend
+from .formats import format_profile
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
@@ -69,12 +70,12 @@ def _resolve_ep_size(ep_group: Any | None) -> int:
 def _framework_callback_mask(precision, gradients, offload):
     """Validate the framework hooks before binding the route participation flags."""
     if gradients is not None:
-        if precision != "mxfp8":
+        if not format_profile(precision).uses_scales:
             raise ValueError("Weight gradient destinations require MXFP8 MegaMoE")
         if not callable(gradients):
             raise TypeError("weight_grad_buffers must be callable")
     if offload is not None:
-        if precision != "mxfp8":
+        if not format_profile(precision).uses_scales:
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         if not callable(offload):
             raise TypeError("routed_up_offload must be callable")
@@ -113,8 +114,7 @@ class MegaMoeExperts(MulticoreModule):
         """Choose the private precision provider behind the common public contract."""
         spec = self._resource_group.specification
         separate_layout = spec["device_replica_planner"] and not spec["fuse_token_permute"]
-        executor = "mxfp8" if spec["fuse_token_permute"] else self.precision
-        return get_backend(executor, separate_replica_layout=separate_layout)
+        return get_backend(self.precision, indexed=spec["fuse_token_permute"], separate_replica_layout=separate_layout)
 
     def _register_runtime_release(self, manager: Any, resources: Any) -> None:
         """Register the Heap Manager's sole Runtime reference for final cleanup."""
@@ -283,7 +283,8 @@ class MegaMoeExperts(MulticoreModule):
             shape1, shape2 = tuple(weight1.shape), tuple(weight2.shape)
         except (AttributeError, TypeError, ValueError) as error:
             raise _InvalidExpertWeights("expert_weights must contain two tensors") from error
-        if self.precision == "mxfp8":
+        profile = format_profile(self.precision)
+        if profile.uses_scales:
             try:
                 prepared = self._backend.prepare_weights(self, expert_weights, hidden_states)
                 if self._planner is not None and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
@@ -291,8 +292,8 @@ class MegaMoeExperts(MulticoreModule):
             except (AttributeError, TypeError, ValueError, RuntimeError) as error:
                 raise _InvalidExpertWeights(str(error)) from error
             if self._resource_group.resources is None:
-                self._pending_layout = "EIO"
-                self._resource_group.compatibility_key = (self._base_compatibility_key, "EIO")
+                self._pending_layout = profile.weight_layout
+                self._resource_group.compatibility_key = (self._base_compatibility_key, profile.weight_layout)
             return prepared
         resources = self._resource_group.resources
         if resources is None:
@@ -308,7 +309,9 @@ class MegaMoeExperts(MulticoreModule):
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
         if self._resource_group.specification["fuse_token_permute"]:
-            normalized = tuple((w if layout == "EIO" else w.transpose(1, 2)).contiguous() for w in expert_weights)
+            normalized = tuple(
+                (w if layout == profile.weight_layout else w.transpose(1, 2)).contiguous() for w in expert_weights
+            )
             expert_weights = self._backend.prepare_weights(self, normalized, hidden_states)
         if resources is None:
             self._pending_layout = layout

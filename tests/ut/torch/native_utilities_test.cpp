@@ -137,6 +137,18 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
   launch_test::last_status = launch_test::injected_status;
 }
 
+extern "C" void HmcLaunchBoundedIndexedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
+    int32_t compute_rows, int32_t source_token_bound, int32_t, uint8_t* order) {
+  TORCH_CHECK(order != nullptr, "expert order output must be forwarded");
+  launch_test::selected_arch = 2201;
+  launch_test::forwarded_compute_rows = compute_rows;
+  launch_test::forwarded_source_token_bound = source_token_bound;
+  ++launch_test::launch_calls;
+  launch_test::last_status = launch_test::injected_status;
+}
+
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
@@ -400,6 +412,12 @@ int main(int argc, char** argv) {
   }
   if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
   return 0;
+}
+
+extern "C" void HmcStageMxReplica_arch2201(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  throw std::logic_error("unexpected MX command launch");
 }
 
 extern "C" void HmcStageMxReplica_arch3510(

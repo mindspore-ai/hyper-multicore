@@ -78,19 +78,4 @@ struct IndexedActivation {
   }
 };
 
-__aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
-    const IndexedActivation &op, const MxQuantDescriptor &r, GM_ADDR groups,
-    int64_t begin, int64_t count, uint64_t capacity) {
-  const auto offsets = reinterpret_cast<const __gm__ int64_t *>(groups);
-  const int64_t start = r.expert_index ? offsets[r.expert_index - 1] : 0;
-  const int64_t end = offsets[r.expert_index];
-  if (count == -1 && begin == 0) count = end - start;
-  if (r.clamp_limit != 0 || start < 0 || end < start || static_cast<uint64_t>(end) > capacity ||
-      begin < 0 || count < 0 || begin > end - start || count > end - start - begin) AscendC::Trap();
-  const int64_t first = count * r.worker_index / r.worker_count;
-  const int64_t last = count * (r.worker_index + 1) / r.worker_count;
-  for (int64_t i = first; i < last; i += 16) {
-    op.Apply(start + begin + i, static_cast<uint32_t>(last - i > 16 ? 16 : last - i));
-  }
-}
 }  // namespace MulticoreMx

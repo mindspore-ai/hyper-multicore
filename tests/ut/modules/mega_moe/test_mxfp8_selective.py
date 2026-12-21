@@ -28,13 +28,13 @@ import torch
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
+from hyper_multicore.modules.mega_moe.indexed import backend, execution
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
-from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MxLaunchDescriptor
+from hyper_multicore.modules.mega_moe.indexed.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType

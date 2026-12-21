@@ -26,11 +26,11 @@ import torch
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe import invocation, route as route_module
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import (
+from hyper_multicore.modules.mega_moe.indexed import backend, execution
+from hyper_multicore.modules.mega_moe.indexed.execution import (
     _mx_private_sizes, _mx_private_views, _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
@@ -291,7 +291,7 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
             return bmm_mxfp8.MxBmmTiling(key | (11 << 8), struct.pack("<3I156x", m, n, k), 16)
         return bmm_mxfp8.MxBmmTiling(key, struct.pack("<3I52x", m, n, k))
 
-    monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling", make_tiling)
+    monkeypatch.setattr("hyper_multicore.modules.mega_moe.indexed.shared_expert.make_mx_bmm_tiling", make_tiling)
     device = torch.device("cpu")
 
     resources = _plan_resources(spec)

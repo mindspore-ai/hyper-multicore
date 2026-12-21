@@ -31,6 +31,8 @@ class MegaMoeMxfp8Schema : public OpDef {
       .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false).PrecisionReduceFlag(false)
       .ExtendCfgInfo("prebuildPattern.value", "Opaque").ExtendCfgInfo("coreType.value", "AiCore")
       .ExtendCfgInfo("aclnnSupport.value", "support_aclnn");
+    AICore().AddConfig("ascend910b", config);
+    AICore().AddConfig("ascend910_93", config);
     AICore().AddConfig("ascend950", config);
   }
 };

@@ -28,12 +28,12 @@ from hyper_multicore.experimental import (
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.modules.mega_moe import spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
-from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _reduction_span
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import _mx_gradient_ready_events, build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import with_home_queues
-from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
+from hyper_multicore.modules.mega_moe.indexed import fused_route
+from hyper_multicore.modules.mega_moe.indexed.execution import _reduction_span
+from hyper_multicore.modules.mega_moe.indexed.graph import _mx_gradient_ready_events, build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.indexed_queues import with_home_queues
+from hyper_multicore.modules.mega_moe.indexed.input_pipeline import fuse_input_replay
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records

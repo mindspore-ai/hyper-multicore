@@ -15,23 +15,18 @@
 
 #include "common/mega_moe/indexed_route_record.h"
 #include "common/mega_moe/contracts/mx_token_wave.h"
-#include "data_plane/dual_qp_rma.h"
-#include "data_plane/udma_gather.h"
-#include "runtime/cycle_trace_recorder.h"
-#include "simt_api/asc_simt.h"
+#include "common/mega_moe/adapters/arch_traits.h"
+#if HMC_INDEXED_ARCH == 22
+#include "common/mega_moe/adapters/arch22/indexed_rows.h"
+#else
+#include "common/mega_moe/adapters/arch35/indexed_rows.h"
+#endif
 
 namespace MulticoreMx {
-namespace plane = hyper_multicore::shmem::data_plane;
-
-struct DispatchIndexTrace {
-  MulticoreRuntime::CycleTraceRecorder *recorder;
-  uint32_t task_id;
-  uint32_t stage_task_index;
-  uint32_t owner_id;
-};
+using RowTransfer = MulticoreRuntime::IndexedArch::IndexedRows;
 
 __aicore__ inline void CheckIndexedSlice(const MulticoreMoE::TransferSlice &slice) {
-  if (slice.source < 0 || slice.destination < 0 ||
+  if (slice.engine != kIndexedEngine || slice.source < 0 || slice.destination < 0 ||
       slice.first % slice.hidden || slice.count % slice.hidden ||
       slice.source % slice.hidden || slice.destination % slice.hidden) AscendC::Trap();
 }
@@ -51,148 +46,6 @@ __aicore__ inline GM_ADDR IndexedReceivedProbabilities(const MulticoreRuntime::T
       (ProbabilityLayout::RECEIVED * stride + first + rows) * sizeof(float) > launch->buffer_bytes[aux.input_position])
     AscendC::Trap();
   return ProbabilityPlane(inputs[aux.input_position], stride, ProbabilityLayout::RECEIVED) + first * sizeof(float);
-}
-
-__aicore__ inline void PrefetchDispatchRecords(
-    GM_ADDR staging, GM_ADDR records, const __gm__ uint32_t *directory, uint32_t routes,
-    uint64_t staging_bytes, int32_t rank, uint32_t ep, uint32_t lane, uint32_t lanes,
-    const DispatchIndexTrace &trace) {
-  constexpr uint32_t kIndexPrefetch = 0x1000c;
-  constexpr uint32_t kRecordBytes = kIndexedRecordWords * sizeof(uint32_t);
-  using MulticoreRuntime::CycleTraceRecorder;
-  const uint64_t start = trace.recorder ? CycleTraceRecorder::Stamp() : 0;
-  plane::UdmaByteRequest batch[2];
-  uint32_t pending = 0;
-  // Match the fixed transport owners. A lane can cover several remote peers.
-  for (uint32_t relative = lane ? lane : lanes; relative < ep; relative += lanes) {
-    const int32_t peer = (rank + relative) % ep;
-    const uint32_t begin = directory[2 * peer];
-    const uint32_t count = directory[2 * peer + 1];
-    if (!count) continue;
-    const uint32_t offset = directory[2 * ep + peer];
-    if (static_cast<uint64_t>(begin) + count > routes ||
-        (static_cast<uint64_t>(offset) + count) * kRecordBytes > staging_bytes) AscendC::Trap();
-    batch[pending++] = {staging + static_cast<uint64_t>(offset) * kRecordBytes,
-                        records + static_cast<uint64_t>(begin) * kRecordBytes,
-                        static_cast<uint64_t>(count) * kRecordBytes, peer};
-    if (pending == 2) {
-      plane::get_peer_pair_complete(batch);
-      pending = 0;
-    }
-  }
-  if (pending) {
-    const auto &request = batch[0];
-    plane::get_udma<uint8_t>(request.destination, request.source, request.bytes, request.peer, 0);
-  }
-  if (trace.recorder) {
-    // The GET has already completed and the enclosing Dispatch record flushes this entry.
-    trace.recorder->RecordSparse(kIndexPrefetch, trace.task_id, trace.stage_task_index, trace.owner_id,
-                                 start, CycleTraceRecorder::Stamp());
-  }
-}
-
-template <typename T>
-__aicore__ inline uint32_t LocalIndexedColumns(uint32_t width) {
-  constexpr uint32_t kLocalColumns = 65536 / sizeof(T);
-  return width < kLocalColumns ? width : kLocalColumns;
-}
-
-template <typename T>
-__aicore__ inline uint32_t AlignedIndexedColumns(uint32_t columns) {
-  constexpr uint32_t kElementsPerBlock = 32 / sizeof(T);
-  return (columns + kElementsPerBlock - 1) / kElementsPerBlock * kElementsPerBlock;
-}
-
-template <uint32_t RecordWords, typename T>
-__aicore__ inline void CopyLocalIndexedRows(GM_ADDR output, GM_ADDR input, AscendC::LocalTensor<uint32_t> records,
-                                           uint32_t rows, uint32_t hidden, AscendC::LocalTensor<T> buf) {
-  using AscendC::DataCopy;
-  using AscendC::DataCopyExtParams;
-  using AscendC::DataCopyPad;
-  using AscendC::GlobalTensor;
-  using AscendC::HardEvent;
-  using AscendC::PipeBarrier;
-  using AscendC::SetFlag;
-  using AscendC::TEventID;
-  using AscendC::WaitFlag;
-  const uint32_t columns = LocalIndexedColumns<T>(hidden);
-  const uint32_t aligned_columns = AlignedIndexedColumns<T>(columns);
-  GlobalTensor<T> src, dst;
-  src.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(input));
-  dst.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(output));
-  for (uint32_t column = 0; column < hidden; column += columns) {
-    const uint32_t width = hidden - column < columns ? hidden - column : columns;
-    const DataCopyExtParams copy{1, width * static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    for (uint32_t row = 0; row < rows; ++row) {
-      auto event = static_cast<TEventID>(row % 2);
-      WaitFlag<HardEvent::MTE3_MTE2>(event);
-      const uint64_t source_row = records.GetValue(RecordWords * row);
-      if constexpr (sizeof(T) == 1) {
-        DataCopyPad(buf[(row % 2) * aligned_columns], src[source_row * hidden + column], copy,
-                    {false, 0, 0, 0});
-      } else {
-        DataCopy(buf[(row % 2) * aligned_columns], src[source_row * hidden + column], width);
-      }
-      SetFlag<HardEvent::MTE2_MTE3>(event);
-      if (row) {
-        auto previous = static_cast<TEventID>((row - 1) % 2);
-        WaitFlag<HardEvent::MTE2_MTE3>(previous);
-        auto previous_dst = dst[static_cast<uint64_t>(row - 1) * hidden + column];
-        const auto previous_buf = buf[((row - 1) % 2) * aligned_columns];
-        if constexpr (sizeof(T) == 1) DataCopyPad(previous_dst, previous_buf, copy);
-        else DataCopy(previous_dst, previous_buf, width);
-        SetFlag<HardEvent::MTE3_MTE2>(previous);
-      }
-    }
-    const uint32_t tail = rows - 1;
-    auto event = static_cast<TEventID>(tail % 2);
-    WaitFlag<HardEvent::MTE2_MTE3>(event);
-    if constexpr (sizeof(T) == 1)
-      DataCopyPad(dst[static_cast<uint64_t>(tail) * hidden + column], buf[(tail % 2) * aligned_columns], copy);
-    else
-      DataCopy(dst[static_cast<uint64_t>(tail) * hidden + column], buf[(tail % 2) * aligned_columns], width);
-    SetFlag<HardEvent::MTE3_MTE2>(event);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-  }
-  PipeBarrier<PIPE_ALL>();
-}
-
-template <uint32_t RecordWords>
-__aicore__ inline void ReadLocalIndexedRows(GM_ADDR output, GM_ADDR input, AscendC::LocalTensor<uint32_t> records,
-                                            uint32_t rows, uint32_t hidden, AscendC::TPipe &pipe) {
-  using AscendC::TBuf;
-  using AscendC::TPosition;
-  TBuf<TPosition::VECCALC> staging;
-  const uint32_t columns = LocalIndexedColumns<bfloat16_t>(hidden);
-  pipe.InitBuffer(staging, 2 * AlignedIndexedColumns<bfloat16_t>(columns) * sizeof(bfloat16_t));
-  CopyLocalIndexedRows<RecordWords>(output, input, records, rows, hidden, staging.Get<bfloat16_t>());
-}
-
-template <uint32_t RecordWords>
-struct IndexedRows {
-  GM_ADDR output;
-  GM_ADDR input;
-  AscendC::LocalTensor<uint32_t> records;
-  uint32_t row_bytes;
-
-  __aicore__ inline plane::UdmaSpan operator()(uint32_t row, uint32_t limit) const {
-    const uint32_t token = records.GetValue(RecordWords * row);
-    uint32_t next = row + 1;
-    while (next < limit && records.GetValue(RecordWords * next) == token + next - row) ++next;
-    return {output + static_cast<uint64_t>(row) * row_bytes,
-            input + static_cast<uint64_t>(token) * row_bytes, (next - row) * row_bytes, next};
-  }
-};
-
-template <uint32_t RecordWords>
-__aicore__ inline void GetIndexedMxRows(const IndexedRows<RecordWords> &data, GM_ADDR output_scale,
-                                       GM_ADDR packed_scale, uint32_t scale_bytes, uint32_t rows,
-                                       int32_t peer, bool dual_qp, AscendC::TPipe &pipe) {
-  const plane::UdmaSpan scales{output_scale, packed_scale, rows * scale_bytes, rows};
-  plane::gather_udma_complete(rows, data.row_bytes, peer, dual_qp, pipe, data, &scales);
 }
 
 __aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::LocalTensor<uint32_t> records,
@@ -217,17 +70,6 @@ __aicore__ inline void WriteIndexedProbabilities(GM_ADDR destination, AscendC::L
   DataCopyPad(output, probabilities, {1, rows * static_cast<uint32_t>(sizeof(uint32_t)), 0, 0, 0});
   SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
   WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-}
-
-__simt_vf__ __launch_bounds__(128) inline void PackIndexedScales(
-    __gm__ uint16_t *packed, const __gm__ uint16_t *scale, const __ubuf__ uint32_t *records,
-    uint32_t rows, uint32_t words) {
-  for (uint32_t row = threadIdx.x / 32; row < rows; row += 4) {
-    const uint32_t token = records[row * kIndexedRecordWords];
-    for (uint32_t word = threadIdx.x % 32; word < words; word += 32)
-      packed[row * words + word] = scale[static_cast<uint64_t>(token) * words + word];
-  }
-  asc_threadfence();
 }
 
 struct WavePushCredit {
@@ -293,38 +135,6 @@ __aicore__ inline void ValidateIndexedPushBounds(const __gm__ MxLaunchDescriptor
   }
 }
 
-__aicore__ inline void MoveIndexedPushRows(GM_ADDR data, GM_ADDR input, GM_ADDR scale, GM_ADDR input_scale,
-    GM_ADDR packed_storage, AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t row_bytes,
-    uint32_t scale_bytes, uint32_t peer, bool local, bool quantized, bool dual_qp, AscendC::TPipe &pipe) {
-  using AscendC::HardEvent;
-  using AscendC::SetFlag;
-  using AscendC::TBuf;
-  using AscendC::TPosition;
-  using AscendC::WaitFlag;
-  if (local) {
-    TBuf<TPosition::VECCALC> stage;
-    pipe.InitBuffer(stage, 2 * AlignedIndexedColumns<uint8_t>(LocalIndexedColumns<uint8_t>(row_bytes)));
-    auto buf = stage.Get<uint8_t>();
-    CopyLocalIndexedRows<kIndexedRecordWords>(data, input, records, rows, row_bytes, buf);
-    if (quantized) CopyLocalIndexedRows<kIndexedRecordWords>(scale, input_scale, records, rows, scale_bytes, buf);
-  } else if (quantized) {
-    auto packed = packed_storage;
-    SetFlag<HardEvent::S_V>(EVENT_ID0);
-    WaitFlag<HardEvent::S_V>(EVENT_ID0);
-    asc_vf_call<PackIndexedScales>(dim3(128), reinterpret_cast<__gm__ uint16_t *>(packed),
-        reinterpret_cast<__gm__ const uint16_t *>(input_scale),
-        reinterpret_cast<__ubuf__ const uint32_t *>(records.GetPhyAddr()), rows, scale_bytes / 2U);
-    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    const plane::UdmaSpan scales{scale, packed, rows * scale_bytes, rows};
-    plane::gather_udma_complete<false>(rows, row_bytes, peer, dual_qp, pipe,
-        IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes}, &scales);
-  } else {
-    const IndexedRows<kIndexedRecordWords> span{data, input, records, row_bytes};
-    plane::put_indexed_rows_complete(rows, peer, dual_qp, pipe, span);
-  }
-}
-
 __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
     const __gm__ MxLaunchDescriptor *launch, const WavePushCredit &credit, const WaveDestination &destination,
     uint64_t source_row, uint64_t destination_row, uint32_t rows, uint32_t base,
@@ -355,7 +165,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   auto scale = quantized ? inputs[scale_slot] + destination_row * scale_bytes : nullptr;
   const auto packed_storage = quantized && !local
       ? inputs[base + 1] + probability_scratch_bytes + (worker / 2) * scale_tile_bytes : nullptr;
-  MoveIndexedPushRows(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
+  RowTransfer::Push(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
                       scale_bytes, peer, local, quantized, dual_qp, pipe);
   if (!replay) {
     auto probs = IndexedReceivedProbabilities(task, inputs, launch, destination_row, rows);
@@ -364,7 +174,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   }
   pipe.Destroy();
   if (remote_probs != nullptr) {
-    plane::put_udma<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), peer, 0);
+    plane::put_complete<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), peer, kIndexedEngine);
   }
   // A Tile can advance as soon as its part of this transfer is visible.
   if (tiled) CreditIndexedPushRows(credit, destination, destination_row, rows, peer);
@@ -453,30 +263,6 @@ __aicore__ static __attribute__((noinline)) bool RunIndexedPush(const MulticoreR
   return slice.count > 0;
 }
 
-template<uint32_t RecordWords>
-__aicore__ inline void MoveIndexedPullRows(GM_ADDR output, GM_ADDR input, GM_ADDR output_scale, GM_ADDR input_scale,
-    GM_ADDR packed, AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t row_bytes,
-    uint32_t scale_bytes, uint32_t hidden, uint32_t peer, bool local, bool quantized, bool dual_qp,
-    AscendC::TPipe &pipe) {
-  if (quantized) {
-    if (local) {
-      AscendC::TBuf<AscendC::TPosition::VECCALC> staging;
-      pipe.InitBuffer(staging, 2 * AlignedIndexedColumns<uint8_t>(LocalIndexedColumns<uint8_t>(row_bytes)));
-      auto scratch = staging.Get<uint8_t>();
-      CopyLocalIndexedRows<RecordWords>(output, input, records, rows, row_bytes, scratch);
-      CopyLocalIndexedRows<RecordWords>(output_scale, input_scale, records, rows, scale_bytes, scratch);
-    } else {
-      GetIndexedMxRows(IndexedRows<RecordWords>{output, input, records, row_bytes}, output_scale,
-                       packed, scale_bytes, rows, peer, dual_qp, pipe);
-    }
-  } else if (local) {
-    ReadLocalIndexedRows<RecordWords>(output, input, records, rows, hidden, pipe);
-  } else {
-    plane::gather_udma_complete(rows, row_bytes, peer, dual_qp, pipe,
-                                IndexedRows<RecordWords>{output, input, records, row_bytes});
-  }
-}
-
 __aicore__ inline void SaveIndexedForwardRoute(AscendC::LocalTensor<uint32_t> records,
     AscendC::LocalTensor<uint32_t> probabilities, AscendC::TBuf<AscendC::TPosition::VECCALC> &token_buffer,
     GM_ADDR *inputs, GM_ADDR probability_plane,
@@ -532,17 +318,6 @@ __aicore__ inline void ValidateIndexedPullBounds(const MulticoreRuntime::TaskDes
     AscendC::Trap();
 }
 
-// Relocating experts breaks the one-interval-per-peer invariant of the
-// logical records. Each physical slice owns a disjoint receive range.
-__aicore__ inline GM_ADDR FetchReplicaRecords(GM_ADDR storage, GM_ADDR remote, uint64_t bytes,
-                                               uint64_t target, uint32_t count, uint32_t peer) {
-  constexpr uint32_t kRecordBytes = kIndexedRecordWords * sizeof(uint32_t);
-  if ((target + count) * kRecordBytes > bytes) AscendC::Trap();
-  auto staging = storage + target * kRecordBytes;
-  plane::get_udma<uint8_t>(staging, remote, static_cast<uint64_t>(count) * kRecordBytes, peer, 0);
-  return staging;
-}
-
 __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
     const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs, const MulticoreMoE::TransferSlice &slice,
     const __gm__ MxLaunchDescriptor *launch, uint32_t worker, bool &prefetched, const DispatchIndexTrace &trace) {
@@ -576,29 +351,15 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
   constexpr uint32_t kRecordBytes = kIndexedRecordWords * sizeof(uint32_t);
   const uint64_t sort_bytes = IndexedSortWords(total_routes) * sizeof(uint32_t);
   const uint64_t directory_bytes = sort_bytes + IndexedAlignedRoutes(total_routes) * kRecordBytes;
-  const uint32_t lanes = ep < launch->cube_count ? ep : launch->cube_count;
   ValidateIndexedPullBounds(task, launch, source_row + total_rows, target_row + total_rows, directory_bytes,
                             total_routes, base, row_bytes, scale_bytes, source_scale_slot, packed_scale_slot,
                             ep, quantized, scale_tail != 0);
   auto record_base = inputs[base + 1] + sort_bytes;
   const bool local = slice.peer == plane::my_pe();
   const bool dual_qp = MulticoreRuntime::UsesDualQp(task);
-  auto fetch = record_base + source_row * kRecordBytes;
-  if (!local && launch->replica_operands) {
-    fetch = FetchReplicaRecords(inputs[base + 2], fetch, launch->buffer_bytes[base + 2],
-                                target_row, total_rows, slice.peer);
-  } else if (!local) {
-    const auto directory = reinterpret_cast<__gm__ const uint32_t *>(inputs[base + 1] + directory_bytes);
-    if (!prefetched) {
-      PrefetchDispatchRecords(inputs[base + 2], record_base, directory, total_routes,
-                              launch->buffer_bytes[base + 2], launch->rank, ep, worker / 2, lanes, trace);
-      prefetched = true;
-    }
-    const uint32_t begin = directory[2 * slice.peer];
-    const uint32_t count = directory[2 * slice.peer + 1];
-    if (source_row < begin || source_row + total_rows > static_cast<uint64_t>(begin) + count) AscendC::Trap();
-    fetch = inputs[base + 2] + (directory[2 * ep + slice.peer] + source_row - begin) * kRecordBytes;
-  }
+  const auto fetch = RowTransfer::Records(record_base, inputs[base + 1] + directory_bytes, inputs[base + 2],
+      launch->buffer_bytes[base + 2], launch, source_row, target_row, total_rows, total_routes, slice.peer,
+      local, worker, prefetched, trace);
   const bool save_route = launch->buffer_bytes[base + 3] != 0;
   const auto probability_plane = IndexedReceivedProbabilities(task, inputs, launch, target_row, total_rows);
   const auto output_base = inputs[task.outputs[0].input_position] + target_row * row_bytes;
@@ -624,7 +385,7 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedDispatch(
     auto output_scale = quantized ? inputs[MX_FORWARD_RECEIVED_SCALE] + (target_row + offset) * scale_bytes : nullptr;
     const auto input_scale = quantized ? inputs[source_scale_slot] : nullptr;
     const auto packed = quantized && !local ? inputs[packed_scale_slot] + (source_row + offset) * scale_bytes : nullptr;
-    MoveIndexedPullRows<kIndexedRecordWords>(output, input, output_scale, input_scale, packed, records, rows,
+    RowTransfer::Pull<kIndexedRecordWords>(output, input, output_scale, input_scale, packed, records, rows,
         row_bytes, scale_bytes, slice.hidden, slice.peer, local, quantized, dual_qp, pipe);
 
     SaveIndexedForwardRoute(records, probabilities, token_buffer, inputs, probability_plane,
@@ -708,7 +469,7 @@ __aicore__ inline __attribute__((noinline)) void RunIndexedBackwardGet(
     auto output_scale = quantized ? inputs[slots.received] + (target_row + offset) * scale_bytes : nullptr;
     const auto input_scale = quantized ? inputs[slots.source] : nullptr;
     const auto packed = quantized && !local ? inputs[slots.packed] + (source_row + offset) * scale_bytes : nullptr;
-    MoveIndexedPullRows<1>(output, input, output_scale, input_scale, packed, route_words, rows,
+    RowTransfer::Pull<1>(output, input, output_scale, input_scale, packed, route_words, rows,
         row_bytes, scale_bytes, slice.hidden, slice.peer, local, quantized, dual_qp, pipe);
 
     if (!input_replay) {

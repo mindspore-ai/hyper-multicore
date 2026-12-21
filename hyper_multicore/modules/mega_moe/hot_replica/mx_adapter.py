@@ -8,11 +8,13 @@ import torch
 
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
-from ..backends.mxfp8.launch import _require_mxfp8_capability
+from ..formats import operands
+from ..indexed.launch import _require_mxfp8_capability
 from ..route import (
     RouteMetadata, _indexed_mapping, _permute_topk_input, _prepare_indexed_route_records, _upload_route_tensor,
 )
 from ..spec import MegaMoeSpec
+from ..transport import uses_mte_indexing
 from .pool import acquire_bank
 from .device_route import DevicePlacement, _SOURCE_FP8_PACKET_MASK
 from .mx_gradient import MXGradientPool
@@ -116,7 +118,7 @@ def _indexed_records(ids, probabilities, spec, planner, wire, workspace, tokens,
     # The planner already checked participation. The sort needs only the physical counts.
     payload = wire.clone(memory_format=torch.contiguous_format)
     payload[:, 2].zero_()
-    ordered = bool(spec.reduction_cores) and not spec.indexed_moonep
+    ordered = operands(spec).ordered_dx(spec)
     views = multicore_ops.bounded_indexed_route(
         payload, spec.rank_id, planner.native_inputs[2], spec.hidden_size,
         # A global empty exact route has zero live rows. The record builder
@@ -142,7 +144,8 @@ class MXPlacementResources(DevicePlacement):
         return MXGradientPool(
             tensor, spec.ep_group, spec.local_experts, spec.intermediate_size,
             spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
-            guest_slots=replica_slot_budget(spec.local_experts, requested), bf16=spec.precision == "bf16",
+            guest_slots=replica_slot_budget(spec.local_experts, requested), bf16=not operands(spec).uses_scales,
+            mapped=uses_mte_indexing(spec),
         )
 
     @classmethod
@@ -169,7 +172,7 @@ class MXPlacementResources(DevicePlacement):
                 hidden, self, tokens=plan_tokens, received=cap,
                 create=lambda: self._gradient_pool(self.parent, hidden, slots),
                 key_tail=(MXGradientPool, spec.expert_weight_layout, spec.transport_engine, slots, spec.precision),
-                signature_tail=(slots, int(spec.precision == "bf16")),
+                signature_tail=(slots, int(not operands(spec).uses_scales)),
             )
 
     _fused_topology: tuple[torch.Tensor, ...] | None = None

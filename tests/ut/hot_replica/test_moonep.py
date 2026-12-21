@@ -25,7 +25,7 @@ import torch
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions, MoonEPPlanner
 from hyper_multicore.modules.mega_moe import module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
+from hyper_multicore.modules.mega_moe.indexed import replica_execution
 from hyper_multicore.modules.mega_moe.hot_replica.config import _placement_options
 from tests.common.native_sources import native_source
 

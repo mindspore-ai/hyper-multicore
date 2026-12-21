@@ -163,11 +163,10 @@ extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_
 extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t);
-#if defined(HMC_UTILITY_ARCH3510)
 extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t, uint8_t*);
-#endif
+extern "C" decltype(HmcLaunchBoundedIndexedRoute_arch3510) HmcLaunchBoundedIndexedRoute_arch2201;
 namespace {
 using PreparedRoute = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
 using RouteBuffers = std::tuple<at::Tensor, at::Tensor>;
@@ -247,8 +246,7 @@ void CheckIndexedRouteOperands(const at::Tensor& payload, const RouteLayout& g, 
     int64_t routes, int64_t layout_routes, int64_t wave_compute_rows, const c10::optional<at::Tensor>& ids,
     const c10::optional<at::Tensor>& probabilities, const c10::optional<at::Tensor>& mapping,
     const c10::optional<at::Tensor>& index_scratch) {
-  TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(payload.get_device(), "architecture") == 3510,
-              "Indexed route requires NPU_ARCH=3510");
+  TORCH_CHECK(routes <= layout_routes, "indexed source exceeds its layout bound");
   TORCH_CHECK(probabilities && mapping && index_scratch &&
               workers >= 2 && workers <= 64 && workers % 2 == 0, "invalid indexed route launch");
   const int64_t index_words = 8 * ((layout_routes + 7) / 8 * 8) +
@@ -347,17 +345,15 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
   auto buffers = BuildRouteMetadata(payload, g, ids ? "HmcBoundedIndexedRoute" : "HmcBoundedRoute",
       [=](const auto& offsets, const auto& sizes, void* stream) {
     if (ids) {
-#if defined(HMC_UTILITY_ARCH3510)
+      auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedIndexedRoute),
+                                  HMC_UTILITY_ARCH35(HmcLaunchBoundedIndexedRoute));
       auto address = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
-      HmcLaunchBoundedIndexedRoute_arch3510(workers, stream, address(payload), address(offsets), address(sizes),
+      launch(workers, stream, address(payload), address(offsets), address(sizes),
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
           wave_compute_rows, source_token_bound, layout_routes, expert_order ? address(order) : nullptr);
       return;
-#else
-      TORCH_CHECK(false, "Indexed route requires NPU_ARCH=3510");
-#endif
     }
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),
                                 HMC_UTILITY_ARCH35(HmcLaunchBoundedRoute));
@@ -858,10 +854,11 @@ TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
     return TokenRowsMeta<true>(rows, mapping, false, 8);
   });
 }
-#if HMC_UTILITY_ARCH3510
 extern "C" void HmcStageMxReplica_arch3510(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+extern "C" decltype(HmcStageMxReplica_arch3510) HmcStageMxReplica_arch2201;
 
 namespace {
 void CheckMxCommand(const at::Tensor& packet, const at::Tensor& copies, int64_t weight, int64_t rank) {
@@ -899,7 +896,11 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   else TORCH_CHECK(values.empty(), "unexpected gradient storage in MX forward");
   const int64_t home = groups ? values[0].size(0) : 0;
   const int64_t slots = copies.size(1);
-  const int64_t words = 16 + home + slots + 4 * copies.size(0);
+  const auto device = packet.get_device();
+  const auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcStageMxReplica),
+                                    HMC_UTILITY_ARCH35(HmcStageMxReplica));
+  const bool mapped = UtilityDeviceAttribute<kNpuArchAttribute>(device, "architecture") == 2201;
+  const int64_t words = 16 + home + slots + (mapped ? 0 : 4 * copies.size(0));
   TORCH_CHECK(packet.numel() == 64 + (groups ? 24 + 16 * words : 0), "MX command size mismatch");
   std::vector<at::Tensor> inputs{packet, copies};
   inputs.insert(inputs.end(), values.begin(), values.end());
@@ -912,14 +913,12 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   const int64_t bytes1 = groups ? values[0].nbytes() / home : 0;
   const int64_t bytes2 = groups ? values[1].nbytes() / home : 0;
   const c10::DeviceGuard guard(packet.device());
-  const auto device = packet.get_device();
-  TORCH_CHECK(UtilityDeviceAttribute<kNpuArchAttribute>(device, "architecture") == 3510, "MX requires A5");
   const auto cores = groups ? UtilityDeviceAttribute<ACL_DEV_ATTR_VECTOR_CORE_NUM>(device, "vector-core count") : 1;
   auto stream = c10_npu::getCurrentNPUStream(device).stream(false);
   auto run = [=]() -> int {
     (void)inputs;
-    HmcStageMxReplica_arch3510(cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
-                               weight, epoch, home, slots, rank, words, bytes1, bytes2);
+    launch(cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
+           weight, epoch, home, slots, rank, words, bytes1, bytes2);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcStageMxReplica", run);
@@ -931,4 +930,3 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "Tensor(b!)[] gradients, Tensor? groups) -> ()");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("stage_mx_replica_", &StageMxCommand); }
-#endif

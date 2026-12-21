@@ -33,7 +33,7 @@ from hyper_multicore.experimental import (
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.modules.mega_moe import configuration
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
+from hyper_multicore.modules.mega_moe.indexed import backend as mx_backend
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
 from hyper_multicore.modules.mega_moe.hot_replica.device_route import DeviceReplicaRoute
 from hyper_multicore.modules.mega_moe.route import (
@@ -70,6 +70,8 @@ def test_shared_metadata_entries():
     """Compare exact, summary and bounded entries with the same count oracle."""
     torch.npu.set_device(int(os.environ.get('LOCAL_RANK', 0)))
     device = torch.device('npu', torch.npu.current_device())
+    if query_npu_arch(device.index) == 2201:
+        _check_mapped_command(device)
     checked = []
     for ep, experts, tokens, topk in ((1, 3, 17, 2), (2, 2, 17, 2), (2, 4, 128, 2), (2, 32, 17, 2),
                                       (3, 3, 17, 2), (2, 6, 129, 2), (3, 21, 127, 3),
@@ -136,22 +138,49 @@ def _assert_indexed_peer_staging(payload, counts, spec, capacity, ids):
 
     ep, rank, device = spec.ep_size, spec.rank_id, payload.device
     routes = ids.numel()
-    _, words = indexed_route_words(routes, ep)
+    begin, words = indexed_route_words(routes, ep)
     args = (payload, rank, device_ub_bytes(device.index), spec.hidden_size, capacity,
             spec.local_num_tokens, spec.top_k, ids.to(device),
-            torch.ones(routes, dtype=torch.float32, device=device),
+            torch.arange(routes, dtype=torch.float32, device=device),
             torch.empty(routes, dtype=torch.int32, device=device))
     scratch = torch.empty(words, dtype=torch.int32, device=device)
     workers = 2 * spec.num_cube_cores
     with pytest.raises(RuntimeError, match='invalid indexed route operands'):
         ops.bounded_indexed_route(*args, scratch[:words - ep + spec.num_cube_cores], workers)
     ops.bounded_indexed_route(*args, scratch, workers)
+    ordered = ids.argsort(stable=True)
+    torch.testing.assert_close(args[-1].cpu(), ordered.argsort().int(), rtol=0, atol=0)
+    records = scratch[begin:begin + 2 * routes].cpu().view(-1, 2)
+    torch.testing.assert_close(records[:, 0], (ordered // spec.top_k).int(), rtol=0, atol=0)
+    torch.testing.assert_close(records[:, 1].contiguous().view(torch.float32), ordered.float(), rtol=0, atol=0)
     first = rank * spec.local_experts
     rows = counts[:, first:first + spec.local_experts].sum(1)
     rows[rank] = 0  # Local Dispatch reads the original records.
     aligned_rows = (rows + 3) // 4 * 4
     expected_offsets = (aligned_rows.cumsum(0) - aligned_rows).int()
     torch.testing.assert_close(scratch[-ep:].cpu(), expected_offsets, rtol=0, atol=0)
+
+
+def _check_mapped_command(device):
+    """Verify the queue-free MTE return record and the assigned-empty guest rule."""
+    words = 16 + 3 + 2
+    copies = torch.tensor([[-1, -1], [1, -1]], device=device, dtype=torch.int32)
+    groups = torch.tensor([1, 1, 2, 2, 2], device=device, dtype=torch.int64)
+    values = tuple(torch.ones((count, width, 64), device=device, dtype=torch.float32)
+                   for count, width in ((3, 16), (3, 32), (2, 16), (2, 32)))
+    packet = torch.full((11 + 2 * words,), -1, dtype=torch.int64, device=device)
+    ops.stage_mx_replica(packet.view(torch.uint8), copies, 17, 1, 22, values, groups)
+    table = packet.cpu().tolist()
+    assert table[0] == 17 and table[5] == copies.data_ptr()
+    for index, address in enumerate((values[1].data_ptr(), values[0].data_ptr())):
+        offset = 11 + index * words
+        assert table[offset + 3] == 22 + index and table[offset + 5] == address
+        assert table[offset + 10] == copies.data_ptr()
+        assert table[offset + words - 1] == -1
+    for index, value in enumerate(values):
+        expected = torch.ones(value.shape, dtype=torch.float32)
+        expected[1 if index < 2 else 0].zero_()
+        torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
 
 
 def test_bounded_metadata():
@@ -185,7 +214,7 @@ def test_bounded_metadata():
                 actual = RouteMetadata(*views[:7], capacity, _elements=(5120, elements))
                 expected = _compute_route_metadata(counts[rank], counts, None, spec, capacity)
                 _assert_metadata_equal(actual, expected, 5120)
-                if ep == 64 and changed and query_npu_arch(device.index) == 3510:
+                if ep == 64 and changed:
                     ids = _balanced_ids(tokens, topk, ep, experts, rank * 13).flatten()
                     _assert_indexed_peer_staging(payload, counts, spec, capacity, ids)
                 checked.append({'ep': ep, 'changed': changed, 'rank': rank, 'capacity': capacity})
@@ -700,7 +729,13 @@ def _exercise_replica_dispatch(options, config, batches, roots):
 def test_bf16_replica_indexed():
     """Check dense expert operands and gradients on both indexed transports."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
-    if not mxfp8_test_device_supported():
+    device_id = torch.npu.current_device()
+    name = torch.npu.get_device_name(device_id).lower()
+    mapped = query_npu_arch(device_id) == 2201 and any(part in name for part in ("910_93", "910c"))
+    if mapped:
+        os.environ["HYPER_MULTICORE_SHMEM_DATA_ENGINE"] = "mte"
+        os.environ.pop("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", None)
+    elif not mxfp8_test_device_supported():
         return
     dist.init_process_group('hccl')
     start_shmem_lifetime()
@@ -722,8 +757,24 @@ def test_bf16_replica_indexed():
         _check_dense_indexed(options, config, roots, batches, shared)
     routed, cancellation = _bf16_cancellation_case(rank, peers, device)
     _check_dense_indexed(options, config, routed, [cancellation], False)
+    if mapped:
+        _check_dense_activation_tiles(options, config, rank, peers, device)
     write_evidence({"indexed_bf16": len(batches), "bf16_cancellation": True})
     dist.destroy_process_group()
+
+
+def _check_dense_activation_tiles(options, config, rank, peers, device):
+    """Exercise the second vector tile of a 56-row slice in the mapped BF16 gradient."""
+    rows = 896
+    ids = _balanced_ids(rows, 8, peers, 8 * peers, rank)
+    x = torch.randn(rows, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+    p = torch.randn(rows, 8, device=device).softmax(-1).requires_grad_()
+    counts = torch.bincount(ids.flatten(), minlength=8 * peers).to(device)
+    batch = x, ids.to(device), p, torch.randn_like(x) * .02, counts
+    roots = tuple((torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
+                  for shape in ((8, 512, 512), (8, 256, 512)))
+    _check_dense_indexed({**options, "intermediate_size": 256},
+                         replace(config, device_route_token_bound=rows), roots, [batch], False)
 
 
 def _bf16_cancellation_case(rank, peers, device):

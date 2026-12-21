@@ -157,7 +157,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 
 ## 平台与功能支持
 
-Ascend 950 上的[索引 BF16](hot_replica.md#ascend-950-索引-bf16)通过实验选项 `indexed_bf16=True` 启用，要求 UDMA 和 FC2 前加权。表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
+[索引 BF16](hot_replica.md#索引-bf16) 通过实验选项 `indexed_bf16=True` 启用，要求 FC2 前加权、未裁剪的 SwiGLU 和 FP32 权重梯度部分和。Atlas A3 使用组内直接可达的 MTE，Ascend 950 使用 UDMA。常规 BF16 继续支持紧凑执行、SiTUGLU、SiLU 后裁剪和 FC2 后加权。表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
 产品系列、SoC 构建目标与 NPU 架构的对应关系见 [SoC 选择](build.md#soc-选择)。
 
 | 用户能力 | Atlas A2系列产品（BF16） | Atlas A3系列产品（BF16） | Ascend 950PR&950DT系列产品（BF16） | Ascend 950PR&950DT系列产品（MXFP8） |
@@ -168,14 +168,14 @@ Ascend 950 上的[索引 BF16](hot_replica.md#ascend-950-索引-bf16)通过实�
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
 | [有界设备路由](#设备路由) | Pull | Pull、HotReplica Push | Pull、HotReplica Push | Pull、索引 Push 或 HotReplica Push / Pull |
 | HotReplica 专家放置 | — | MTE，Push / Pull¹ | 直接 MTE 可达，Push / Pull，FP32 partial dW | UDMA，Push / Pull，FP32 partial dW |
-| [共享专家融合](#mxfp8-共享专家) | — | — | 索引 BF16 | 支持 |
-| [选择性重算](#选择性重算) | — | Eager 输入与激活 | Eager 输入与激活，索引 BF16 支持共享专家 | 路由输入、路由激活和共享专家 |
+| [共享专家融合](#mxfp8-共享专家) | — | 索引 BF16 | 索引 BF16 | 支持 |
+| [选择性重算](#选择性重算) | — | Eager 输入与激活，索引 BF16 支持共享专家 | Eager 输入与激活，索引 BF16 支持共享专家 | 路由输入、路由激活和共享专家 |
 | [外部权重梯度缓冲](#训练框架回调) | — | — | — | 支持 |
 | [路由专家 FC1 激活换出](#训练框架回调) | — | — | — | 支持 |
-| 索引 Dispatch | — | — | 索引 BF16 | UDMA、FC2 前加权，支持 Pull 和 Push |
-| 核内前向输出恢复 | — | — | 索引 BF16 | 随索引 Dispatch 启用，要求 `top_k ≤ 512` |
+| 索引 Dispatch | — | 索引 BF16 | 索引 BF16 | UDMA、FC2 前加权，支持 Pull 和 Push |
+| 核内前向输出恢复 | — | 索引 BF16 | 索引 BF16 | 随索引 Dispatch 启用，要求 `top_k ≤ 512` |
 | MXFP8 Dispatch | — | — | — | UDMA，见前反向 Dispatch 的[配置条件](#公开实验性调优配置) |
-| Token Wave | — | — | 索引 BF16 | UDMA，支持 Pull 和索引 Push |
+| Token Wave | — | 索引 BF16 | 索引 BF16 | UDMA，支持 Pull 和索引 Push |
 | `task` / `task_unfenced` 采集 | 支持 | 支持 | 支持 | 支持 |
 | `wave` 采集 | — | — | — | 支持 Token Wave 调用 |
 
@@ -508,7 +508,7 @@ tuning = MegaMoeTuningOptions(
 反向 dY 和重算 X 的通信精度仍由各自选项控制。共享专家融合可独立启用。
 
 前向 `HyperMegaMoeMxfp8` 根据最终 Top-K ID 生成稳定的专家内顺序和反向映射。
-EP1 直接使用本地计数。多卡时每个来源用 UDMA QP0 发布本轮计数，保留 Ready 握手和逐源到达检查。只交换控制信息，
+EP1 直接使用本地计数。多卡时每个来源用 MTE（Atlas A3）或 UDMA QP0（Ascend 950）发布本轮计数，保留 Ready 握手和逐源到达检查。只交换控制信息，
 Push 可在生成索引记录时通知对端计数已就绪。Pull 等到本地源数据、索引记录和所需的 scale 全部就绪后才通知对端发起 GET。
 Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 主核会逐专家核对它与 ID 的一致性。ID 越界、计数不匹配或接收超限会触发设备错误，

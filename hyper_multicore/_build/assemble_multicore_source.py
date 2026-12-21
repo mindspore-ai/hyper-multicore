@@ -379,7 +379,7 @@ def _compose_hyper_multicore_ops(
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")
             continue
         if operator_name in ("hyper_mega_moe_mxfp8", "hyper_mega_moe_mxfp8_grad"):
-            # Share host ABI; MX device code is registered only for arch35.
+            # Indexed entries use the common ABI and select compute adapters at compile time.
             continue
         if operator_name == "hyper_mega_gate_grad":
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")

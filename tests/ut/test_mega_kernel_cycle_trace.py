@@ -27,7 +27,7 @@ from hyper_multicore.diagnostics.profiler.cycle_trace import (
     _parse_cycle_buffer,
     _profile_buffer_bytes_for_capacities,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import (
+from hyper_multicore.modules.mega_moe.indexed.diagnostics import (
     TILE_BLOCK_DESC, TILE_COLUMN_BLOCK_DESC, _format_wave_profile_record,
 )
 from hyper_multicore.scheduler.config import TaskDescC, TaskType

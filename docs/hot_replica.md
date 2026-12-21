@@ -31,17 +31,17 @@ experts = MegaMoeExperts(
 | 路由权重布局 | EIO、EOI | EIO、EOI | EIO |
 | 权重梯度部分和 | BF16、FP32 | FP32 | FP32 |
 | 输入重放、激活重算 | 可独立启用 | 可独立启用 | 可独立启用 |
-| 融合本地共享专家及其重算 | — | 索引模式 | 支持 |
-| 有界整专家融合路由元数据 | — | 索引模式 | 索引模式 |
-| 索引 Dispatch 与核内输出恢复 | — | 索引模式 | 索引模式 |
-| 反向图内重放路由输入 | — | 索引模式 | 索引模式 |
-| Token Wave | — | 索引模式 | 索引模式 |
+| 融合本地共享专家及其重算 | 索引模式 | 索引模式 | 支持 |
+| 有界整专家融合路由元数据 | 索引模式 | 索引模式 | 索引模式 |
+| 索引 Dispatch 与核内输出恢复 | 索引模式 | 索引模式 | 索引模式 |
+| 反向图内重放路由输入 | 索引模式 | 索引模式 | 索引模式 |
+| Token Wave | 索引模式 | 索引模式 | 索引模式 |
 
 要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。使用 `MegaMoeRoutingOptions` 和默认预设时，`HotReplicaPlanner` 在索引执行器上默认用 Pull，以减少对称堆占用。需要由源端写入时可显式设置 `dispatch_mode="push"`。其余副本配置默认使用 Push。
 
-### Ascend 950 索引 BF16
+### 索引 BF16
 
-在支持 UDMA 的 Ascend 950 上，实验选项 `indexed_bf16=True` 让 BF16 使用与 MXFP8 相同的索引执行器。所有 EP 成员使用相同设置。路由专家和本地共享专家的矩阵乘、SwiGLU、前向 X、反向 dY、重放 X 都使用 BF16。权重梯度部分和及副本回传使用 FP32。计算从当前 BF16 或 FP32 权重根取值，最终参数梯度保持根张量的类型。
+实验选项 `indexed_bf16=True` 让 BF16 使用七阶段索引执行器。Atlas A3 要求 EP 组内所有成员可通过 MTE 直接访问，不使用 UDMA 队列。Ascend 950 要求 UDMA。所有 EP 成员使用相同设置。路由专家和本地共享专家的矩阵乘、SwiGLU、前向 X、反向 dY、重放 X 都使用 BF16。权重梯度部分和及副本回传使用 FP32。计算从当前 BF16 或 FP32 权重根取值，最终参数梯度保持根张量的类型。
 
 ```python
 from hyper_multicore import (

@@ -25,17 +25,17 @@ from hyper_multicore.experimental import (
     CubeScheduleOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.input_pipeline import fuse_input_replay
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS

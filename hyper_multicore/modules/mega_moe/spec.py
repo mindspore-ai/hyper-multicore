@@ -28,7 +28,10 @@ import torch.distributed as dist
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
+from .capabilities import indexed_features
 from .capacity import _DEFAULT_CAPACITY_FACTOR
+from .execution import uses_staged_graph
+from .formats import operands
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
 
@@ -66,20 +69,31 @@ _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 def is_indexed_bf16(spec) -> bool:
     """Older MX graph plans without an explicit precision use packed operands."""
-    return getattr(spec, "precision", None) == "bf16" and getattr(spec, "fuse_token_permute", False)
+    return getattr(spec, "fuse_token_permute", False) and not operands(spec).uses_scales
 
 
 def expert_event_layout(
     num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
-    *, shared_events: int = _SHARED_EXPERT_EVENTS,
+    *, shared_events: int = _SHARED_EXPERT_EVENTS, indexed: bool = False,
 ) -> tuple[int, int]:
     """Return the capacity and the shared event cursor for either direction."""
+    return _event_layout(num_experts, ep_size, shared_intermediate_size, shared_events,
+                         staged=uses_staged_graph(precision, indexed))
+
+
+def staged_event_layout(spec: MegaMoeSpec, *, shared_events: int = _SHARED_EXPERT_EVENTS) -> tuple[int, int]:
+    """Use the staged graph's event layout for both packed and dense operands."""
+    return _event_layout(spec.num_experts, spec.ep_size, spec.shared_intermediate_size, shared_events, staged=True)
+
+
+def _event_layout(num_experts, ep_size, shared_intermediate_size, shared_events, *, staged):
+    """Reserve counters using the stages materialized by the selected graph."""
     if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
         raise ValueError("num_experts must be positive and divisible by ep_size")
-    compute_stages = 7 if precision == 'mxfp8' else 3
+    compute_stages = 7 if staged else 3
     # Route and compute events, followed by termination and separate ready/completion atomic writes.
     routed_slots = num_experts + compute_stages * (num_experts // ep_size) + 4 + 2 * ATOMIC_ADD_VALUE_LEN
-    if precision == 'mxfp8':
+    if staged:
         # A fused input replay has an independent Dispatch counter per expert.
         # Keep this geometry identical in forward, replay and backward launches.
         # Banded replica Push reuses four local banks for waves and needs
@@ -280,8 +294,6 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
     """Validate architecture-dependent activation, transport and scheduler choices."""
     forward_schedule = specification.get("forward_schedule")
     backward_schedule = specification.get("backward_schedule")
-    if architecture != 3510 and (forward_schedule is not None or backward_schedule is not None):
-        raise ValueError("MegaMoE phase schedule overrides require NPU_ARCH=3510")
     activation = specification["activation_parameters"]
     if isinstance(activation, SiTUGLUParameters):
         if architecture not in (2201, 3510):
@@ -290,6 +302,14 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
         if specification["intermediate_size"] % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
     transport_engine = specification.get("transport_engine", "mte")
+    if (architecture == 2201 and transport_engine is None and specification.get("precision") == "bf16"
+            and specification.get("fuse_token_permute")):
+        # Size the 910C indexed bank for mapped peers before SHMEM is acquired.
+        transport_engine = "mte"
+    indexed = specification.get("fuse_token_permute") and indexed_features(
+        architecture, transport_engine, specification.get("precision"))
+    if architecture != 3510 and not indexed and (forward_schedule is not None or backward_schedule is not None):
+        raise ValueError("MegaMoE phase schedule overrides require NPU_ARCH=3510 or indexed BF16 on 910C")
     if transport_engine == "udma" and architecture != 3510:
         raise ValueError("UDMA expert transport requires NPU_ARCH=3510")
 

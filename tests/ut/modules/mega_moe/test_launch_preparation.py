@@ -24,11 +24,11 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _require_mxfp8_capability, prepare_mxfp8_launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor, MxRowPlan
+from hyper_multicore.modules.mega_moe.indexed import launch
+from hyper_multicore.modules.mega_moe.indexed import execution
+from hyper_multicore.modules.mega_moe.indexed import replica_execution
+from hyper_multicore.modules.mega_moe.indexed.launch import _require_mxfp8_capability, prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MxLaunchDescriptor, MxRowPlan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
 

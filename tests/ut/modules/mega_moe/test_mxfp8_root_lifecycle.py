@@ -20,13 +20,13 @@ import weakref
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import autograd, replica_backend
+from hyper_multicore.modules.mega_moe.indexed import autograd, replica_backend
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace
-from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import (
+from hyper_multicore.modules.mega_moe.indexed.autograd import (
     MXFP8ForwardState, _offload_activations, _restore_up, execute_mxfp8_experts,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
-from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.indexed.backend import prepare_weights
+from hyper_multicore.modules.mega_moe.indexed.weights import MXFP8ExpertWeightBinding
 
 
 def physical(root, shape):

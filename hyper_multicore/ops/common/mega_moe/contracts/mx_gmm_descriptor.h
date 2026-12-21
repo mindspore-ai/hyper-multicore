@@ -64,16 +64,20 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTileShapeValid(const MxGmmDescriptor& r) {
 #endif
 }
 
-MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
+MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r, bool dense) {
   const bool scale256 = r.k_al1 == 256 && r.k_bl1 == 256 && r.scale_k == 256;
   const bool scale512 = r.k_al1 == 512 && r.k_bl1 == 512 && r.scale_k == 512;
   const bool tile256 = scale256 && IsMxGmmTileShapeValid(r);
   const bool tile512 = scale512 && r.base_m == 128 && r.base_n == 128;
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ == 3510)
   if (r.base_m == 256 && r.base_n == 256 && scale256 && r.db_l0c == 1) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ != 3510)
+    // This is a logical wave partition for dense operands. The mapped
+    // provider splits it into 128 x 256 physical tiles within 128 KiB L0C.
+    return dense;
+#else
     return true;
-  }
 #endif
+  }
   return (tile256 || tile512) && r.db_l0c == 2;
 }
 
@@ -90,11 +94,11 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replic
   return whole || wave;
 }
 
-MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool replica) {
+MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool replica, bool dense) {
   return r.magic == MX_GMM_MAGIC && IsMxGmmModeValid(r, replica) && r.size == sizeof(r)
     && r.layout <= static_cast<uint32_t>(MxLayout::TN) && r.cube_count > 0 && r.cube_index < r.cube_count
     && r.n > 0
-    && IsMxGmmTilingValid(r) && r.base_k == 128
+    && IsMxGmmTilingValid(r, dense) && r.base_k == 128
     && r.x_scale_position < MX_GMM_MAX_BUFFERS && r.w_scale_position < MX_GMM_MAX_BUFFERS
     && r.output_dtype <= static_cast<uint32_t>(MxOutput::FP32) && r.group_list_offset % 8 == 0;
 }

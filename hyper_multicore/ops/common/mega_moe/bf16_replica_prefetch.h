@@ -4,7 +4,7 @@
 
 #include "replica_weight_ready.h"
 
-#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+#if !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
 namespace MulticoreMoE::prefetch {
 using AscendC::DataCopy;
 using AscendC::GlobalTensor;
@@ -51,6 +51,7 @@ __aicore__ inline void CopyStripe(LocalTensor<int> local, __gm__ int *src, __gm_
   PipeBarrier<PIPE_ALL>();
 }
 
+#if HMC_BF16_REPLICA_ENABLED
 // One edge per helper team. A lane handling multiple edges is its own
 // team. Separate local lines for W13 and W2 let a nonleader proceed before
 // the leader has observed its first completion.
@@ -136,5 +137,6 @@ __aicore__ inline void Run(const __gm__ ReplicaLaunch *launch, int worker, int h
     if (owners[slot] >= 0) WaitReplicaEpoch(last + slot * kReplicaFlagLineBytes, launch->epoch);
   }
 }
+#endif
 }  // namespace MulticoreMoE::prefetch
 #endif

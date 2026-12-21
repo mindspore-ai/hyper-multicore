@@ -25,9 +25,9 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecom
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.modules.mega_moe import route
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
-from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed import fused_route
+from hyper_multicore.modules.mega_moe.indexed.backend import Resources
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.route import _prepare_device_metadata_route, _unpack_route_offsets
 from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN
@@ -628,7 +628,7 @@ def test_expert_order_accepts_wide_rows_and_requires_exact_sort_keys():
     resources = Resources.__new__(Resources)
     spec = replace(specification(), architecture=3510, precision="mxfp8", reduction_cores=64)
     # pylint: disable=protected-access
-    with patch("hyper_multicore.modules.mega_moe.backends.mxfp8.backend.require_mxfp8_backend"):
+    with patch("hyper_multicore.modules.mega_moe.indexed.backend.require_mxfp8_backend"):
         for hidden in (3584, 9856, 9920, 12288, 16384, 32768):
             resources.spec = replace(spec, hidden_size=hidden, num_experts=256)
             resources._initial_plan(None)
