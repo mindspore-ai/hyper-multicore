@@ -128,21 +128,37 @@ def _bind_source_scales(buffers, spec, route, workspace, hidden, source_scale):
     buffers.extend((hidden.reshape(-1, spec.hidden_size).contiguous(), source_scale))
 
 
-def _mx_push_buffer_sizes(spec):
+def _mx_private_sizes(spec, capacity):
+    """The batched allocator provides a byte vector and a byte matrix.
+
+    Push owns a packed source and per-worker scratch. Pull publishes its
+    source in SHMEM and needs local received rows and their E8M0 scales.
+    """
+    if spec.dispatch_mode == 'pull':
+        return capacity * spec.hidden_size, capacity, spec.hidden_size // 32
     elements = spec.local_num_tokens * spec.hidden_size
     return elements + elements // 32, *_indexed_push_scratch_shape(spec, spec.ep_size > 1)
 
 
-def _prepare_push_forward_buffers(workspace, spec, capacity, hidden, save_x_columns):
-    """Use planned source strides but size the unpermuted output from the actual input."""
+def _mx_private_views(workspace, spec, data, auxiliary):
+    """Keep private receive views per invocation. Only symmetric views are cached."""
+    h = spec.hidden_size
+    if spec.dispatch_mode == 'push':
+        return _mx_receive_views(workspace, h), data, auxiliary
+    return (data.view(torch.float8_e4m3fn).view(-1, h), auxiliary.view(-1, h // 64, 2)), None, None
+
+
+def _prepare_indexed_forward(workspace, spec, capacity, hidden, save_x_columns):
+    """Batch both indexed transports with the existing native allocation ABI."""
     dispatch, row, row_scale, col, col_scale, up, down, source, origin, scratch, output, *columns = (
         multicore_ops.mx_push_forward_buffers(
             hidden, capacity, spec.intermediate_size, spec.local_experts,
-            *_mx_push_buffer_sizes(spec), spec.fuse_token_unpermute, save_x_columns=save_x_columns))
+            *_mx_private_sizes(spec, capacity), spec.fuse_token_unpermute, save_x_columns=save_x_columns))
+    received, source, scratch = _mx_private_views(workspace, spec, source, scratch)
     if not save_x_columns:
         columns = (dispatch, dispatch)
     return _ForwardBuffers(
-        dispatch=dispatch, x=(*_mx_receive_views(workspace, spec.hidden_size), *columns),
+        dispatch=dispatch, x=(*received, *columns),
         activation=(row, row_scale, col, col_scale), up=up, down=down,
         source_bytes=source, origin=origin, scratch=scratch, output=output if spec.fuse_token_unpermute else None,
     )
@@ -153,8 +169,8 @@ def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor,
     """Allocate from known capacity without consuming current route counts."""
     device = rows.device
     if spec.forward_dispatch_dtype == "mxfp8":
-        if spec.dispatch_mode == "push":
-            return _prepare_push_forward_buffers(workspace, spec, capacity, rows, save_x_columns)
+        if capacity:
+            return _prepare_indexed_forward(workspace, spec, capacity, rows, save_x_columns)
         dispatch = rows.new_empty(0)
         columns = (_column_buffers(capacity, spec.hidden_size, spec.local_experts, device)
                    if save_x_columns else (dispatch, dispatch))
@@ -239,22 +255,23 @@ class _BackwardBuffers:
     shared: list[torch.Tensor] | None = None
 
 
-def _prepare_push_backward_buffers(workspace, spec, capacity, dy, x_columns, activation):
-    """Receive dY in the forward receive area and reuse saved X columns when available."""
+def _prepare_indexed_backward(workspace, spec, capacity, dy, x_columns, activation):
+    """Allocate dY with the same private and symmetric layouts as forward X."""
     routed, shared = multicore_ops.mx_push_backward_buffers(
         dy, capacity, spec.intermediate_size, spec.local_experts, spec.shared_intermediate_size or 0,
-        *_mx_push_buffer_sizes(spec),
+        *_mx_private_sizes(spec, capacity),
         activation=spec.recompute.activation, shared_activation=spec.recompute.shared != "none",
         replay_x=x_columns is None)
     if x_columns is None:
         x_columns, routed = tuple(routed[:2]), routed[2:]
     (dy_col, dy_col_scale, du_row, du_row_scale, du_col, du_col_scale,
      da, dx, source, scratch, *replayed) = routed
+    received, source, scratch = _mx_private_views(workspace, spec, source, scratch)
     if spec.recompute.activation:
         activation = tuple(replayed)
     return _BackwardBuffers(
         x_columns=x_columns, activation=activation,
-        dy=(*_mx_receive_views(workspace, spec.hidden_size), dy_col, dy_col_scale),
+        dy=(*received, dy_col, dy_col_scale),
         du=(du_row, du_row_scale, du_col, du_col_scale), da=da, dx=dx,
         source_bytes=source, scratch=scratch, shared=shared,
     )
@@ -262,8 +279,8 @@ def _prepare_push_backward_buffers(workspace, spec, capacity, dy, x_columns, act
 
 def _prepare_backward_buffers(workspace, spec, capacity, dy, x_columns, activation):
     """Allocate after standalone replay has released its scratch."""
-    if spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'mxfp8':
-        return _prepare_push_backward_buffers(workspace, spec, capacity, dy, x_columns, activation)
+    if capacity and spec.backward_dispatch_dtype == 'mxfp8':
+        return _prepare_indexed_backward(workspace, spec, capacity, dy, x_columns, activation)
     h, width, experts = spec.hidden_size, spec.intermediate_size, spec.local_experts
     if x_columns is None:
         x_columns = _column_buffers(capacity, h, experts, dy.device)
@@ -578,7 +595,7 @@ class MXFP8Execution:
         return output, saved
 
     def _bind_shared_forward(self, hidden, route, plan, weights, retain_backward):
-        """Bind current weights after claiming any shared Push scratch for this call."""
+        """Bind current weights after claiming any shared scratch for this call."""
         shared = route.local_preparation
         if shared is None:
             reuse = retain_backward and self.resources.reuse_shared_buffers

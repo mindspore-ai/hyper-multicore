@@ -37,8 +37,10 @@ class MegaMoeRoutingOptions:
 
     Switching to token waves preserves the resolved transport and reduction
     order. An omitted transfer dtype inherits the execution preset. MXFP8
-    transfers require indexed MXFP8 execution. BF16 execution always exchanges
-    BF16 rows. input_replay_dtype applies when recomputing the permutation.
+    transfers require indexed MXFP8 execution. The aiv_bound preset uses Pull
+    for indexed MXFP8 HotReplicaPlanner calls unless dispatch_mode is set.
+    BF16 execution always exchanges BF16 rows. input_replay_dtype applies
+    when recomputing the permutation.
     Ascend950 replicas use FP32 weight-gradient partials. MoonEPPlanner
     requires apply_probs_before_fc2=True in MegaMoeNumericsOptions.
     """

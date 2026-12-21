@@ -33,7 +33,7 @@ experts = MegaMoeExperts(
 | 输入重放、激活重算 | 可独立启用 | 可独立启用 | 可独立启用 |
 | 融合本地共享专家及其重算 | — | — | 支持 |
 
-要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。两种内置规划器默认使用 Push，也可以显式选择 `dispatch_mode="pull"`。
+要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。使用 `MegaMoeRoutingOptions` 和默认预设时，`HotReplicaPlanner` 在索引 MXFP8 上默认用 Pull，以减少对称堆占用。需要由源端写入时可显式设置 `dispatch_mode="push"`。其余副本配置默认使用 Push。
 
 ### BF16 设备规划
 
@@ -105,7 +105,7 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 | `planner` | 普通路由 | 选择 `HotReplicaPlanner()` 或 `MoonEPPlanner()` |
 | `token_bound` | 精确路由 | 指定正整数后启用有界设备路由 |
 | `receive_factor` | 按规划器确定 | 控制接收预算，范围见下文 |
-| `dispatch_mode` | 启用副本时为 Push | `"push"` 由源端写入，`"pull"` 由目标端读取 |
+| `dispatch_mode` | 默认预设的索引 MXFP8 `HotReplicaPlanner` 为 Pull，其余副本配置为 Push | `"push"` 由源端写入，`"pull"` 由目标端读取 |
 | `forward_dispatch_dtype` | 按执行预设 | 前向 X 的通信精度 |
 | `backward_dispatch_dtype` | 按执行预设 | 反向 dY 的通信精度 |
 | `input_replay_dtype` | 按执行预设 | 选择性重算时的 X 通信精度 |

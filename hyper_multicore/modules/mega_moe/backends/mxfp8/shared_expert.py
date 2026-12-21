@@ -55,7 +55,7 @@ class SharedMatmulTilings:
             raise ValueError("Shared backward requires training tilings")
         # MX replay already needs X rows before task queues start. Split stages
         # and Stream-K retain their own joins and scratch lifetime.
-        if (spec.dispatch_mode == 'push' and spec.forward_dispatch_dtype == 'mxfp8'
+        if (spec.forward_dispatch_dtype == 'mxfp8'
                 and spec.input_replay_dtype == 'bf16' and spec.recompute.shared == 'full'
                 and spec.shared_stage_endpoints[1] == Backward.DX and spec.compute_split is None
                 and not self.backward_tiles and not self.forward[Forward.UP].native_cubes

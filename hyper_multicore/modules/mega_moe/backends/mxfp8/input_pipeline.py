@@ -28,18 +28,18 @@ from ...spec import MegaMoeSpec
 from .graph import MXFP8Runtime, backward_replay_events, bind_source_rows, declare_received_scale, replay_row_plan
 from .launch_contract import INDEXED_INPUT_REPLAY, MxRowPlan, replay_operands
 from .recompute import build_input_recompute_runtime
-from .vector_schedule import task_ranges, transport_prefix_ready
+from .vector_schedule import independent_dy_events, task_ranges, transport_prefix_ready
 
 
-def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths):
+def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths, readers):
     """Move deferred X quantization behind the communication worker's primary FIFO."""
     dispatch, replay_dispatch = ranges['dispatch'], ranges['restore_input_dispatch']
     replay_quant = ranges['restore_input_quant']
     for worker in range(1, len(vectors), 2):
         aiv0, aiv1 = vectors[worker - 1], vectors[worker]
-        # AIV1 only checks candidates when its FIFO head cannot run. Both
-        # Dispatch stages must therefore have the already-satisfied entry event.
-        if not transport_prefix_ready(cfg, aiv1, dispatch, replay_dispatch):
+        # AIV1 can issue candidates behind the prefix only when their
+        # producers make progress even with all candidates blocked.
+        if not transport_prefix_ready(cfg, aiv1, dispatch, replay_dispatch, readers):
             continue
         deferred = [tid for tid in aiv0 if tid in replay_quant and tid in candidates]
         if deferred:
@@ -267,9 +267,11 @@ def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges):
         tasks.extend(replay_quant)
         candidates.update(replay_quant)
         (cubes if worker < spec.num_cube_cores else vectors).append(tasks)
-    if spec.early_replay_quant_experts and spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'bf16':
-        _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths)
     vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates)
+    if (spec.early_replay_quant_experts and spec.backward_dispatch_dtype == 'bf16'
+            and (spec.dispatch_mode == 'push' or spec.indexed_home_experts)):
+        readers = independent_dy_events(cfg, spec, ranges, vectors, vector_depths, candidates | shared_candidates)
+        _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths, readers)
     return install_replay_queues(cfg, old, spec, cubes, vectors, vector_depths,
                                  candidates, candidate_depths, shared_candidates)
 

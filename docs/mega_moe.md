@@ -88,7 +88,7 @@ BF16 专家、非索引路径和显式 `preset=None` 使用基础值。
 
 | 配置 | 基础值 | `aiv_bound` |
 | --- | --- | --- |
-| Dispatch 方向 | Pull，HotReplica 默认 Push | Push |
+| Dispatch 方向 | Pull，HotReplica 默认 Push | 通过 `routing_options` 配置 `HotReplicaPlanner` 时为 Pull，其余为 Push |
 | Dispatch / Combine 分片行数 | 4096 / 4096 | 4096 / 4096 |
 | 就绪窗口 / 路由优先 | 8 / 允许 | 8 / 允许 |
 | 前向 X 通信 | BF16 | MXFP8 |
@@ -379,6 +379,8 @@ BF16 和 MXFP8 的 Eager 路径可通过 `recompute_options=MegaMoeRecomputeOpti
 使用 `shared="full"` 时，框架需在反向提供共享 FC1 重放所需的前向权重。
 融合共享专家时，普通 MXFP8 和 HotReplica 的索引 Push、Pull 均可显式设置
 `MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")`，同时重放路由输入、路由激活和共享 FC1。
+整专家调度下，若前向 X 传 MXFP8、输入重放传 BF16，且共享专家反向优先到 dX，两个方向都可以在反向图内重算共享 FC1。
+分块或 Stream-K 等需要独立同步的布局保留图外重算。使用有界融合路由和完整共享重算的串行层可以复用同一流上的临时缓冲。
 启用 HotReplica 不会自动更改重算选项。
 整模块 checkpoint 由外部框架控制。依据训练显存和耗时选择覆盖范围。
 
@@ -529,7 +531,7 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 
 | 字段 | 默认值 | 用途和限制 |
 | --- | --- | --- |
-| `dispatch_mode` | `None` | 可选 `"pull"` 或 `"push"`。基础值为 Pull，`aiv_bound` 或 HotReplica 默认 Push |
+| `dispatch_mode` | `None` | 可选 `"pull"` 或 `"push"`。省略时按[执行预设](#执行预设)选择，显式值优先 |
 | `initial_capacity_factor` | `None` | 初始容量倍数，Pull 源数据默认 1.0，Push 接收默认 1.25 |
 | `capacity_growth_factor` | `None` | 容量增长倍数，默认 1.25。两个倍数均支持有限且不小于 1 的数值 |
 | `dispatch_split`、`combine_split` | `4096` | 通信分片行数，须为 128 的正整数倍。Ascend 950PR&950DT系列产品上符合自动编排条件的 BF16 MTE Pull 会按容量调整值为 128 的分片设置 |
@@ -582,7 +584,9 @@ scheduler = MegaMoeSchedulerOptions(
 后半组的专家数量按本地专家总数除以二向下取整。
 每个 AIV0 仅将分片交给同核 AIV1，空闲的 AIV1 也可参与。AIV1 先完成 dY 和重放 X 的 Dispatch，
 再依次检查借入的梯度、已有的 X 列量化候选，最后按原顺序推进 Combine 等任务。
-若 Dispatch 依赖其他任务、队列不满足配对条件或候选总数超过 256，整层保留原调度。
+索引 HotReplica Pull 在 dY 和重放 X 同为 BF16 时复用接收区。只有首轮 Dispatch 可以直接执行，
+且数学核初始就绪窗口能覆盖全部 dY 读取任务，才允许通信核在等待这些任务的同时分担计算。
+其他未满足的通信依赖、无法配对的队列或超过 256 的候选总数都会使本层保留原有的梯度分工。
 以下配置关闭反向借核，两个方向的计算顺序继续继承预设。Token Wave 使用联合调度。
 
 ```python

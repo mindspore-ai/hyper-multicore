@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Project backward worklists from the same indexed Push graph and task descriptors."""
+"""Project backward worklists from the shared indexed graph and task descriptors."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -136,7 +136,7 @@ def _queue_image(home):
 def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Attach an alternate queue view. Both paths share all descriptors and event pairs."""
     if not (spec.indexed_home_experts and spec.fuse_route_metadata and spec.compute_split is None
-            and spec.dispatch_mode == 'push' and spec.prioritize_routed and hasattr(host.config, 'worker_queues')):
+            and spec.prioritize_routed and hasattr(host.config, 'worker_queues')):
         return host
     home = _home_queues(host, spec)
     if home is None:

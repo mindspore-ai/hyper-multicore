@@ -141,6 +141,7 @@ def test_route_exact_device(topology):
         assert spec["route_mode"] == "exact"
         assert spec["device_replica_planner"]
         assert spec["replica_bank"] == "dedicated"
+        assert spec["dispatch_mode"] == "push"
     legacy = MegaMoeTuningOptions(expert_placement=routing.planner)
     with closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old:
         assert _spec(old)["device_replica_planner"]
@@ -298,6 +299,10 @@ def test_wave_keeps_routing_semantics(topology, monkeypatch, planner, bound, pre
         for name in ("token_reduction", "dispatch_mode", "forward_dispatch_dtype", "backward_dispatch_dtype",
                      "input_replay_dtype", "device_route_receive_factor", "replica_slots_per_rank"):
             assert candidate.get(name) == baseline.get(name), name
+        if preset == "aiv_bound":
+            assert baseline["dispatch_mode"] == ("pull" if isinstance(planner, HotReplicaPlanner) else "push")
+        elif planner is not None:
+            assert baseline["dispatch_mode"] == "push"
         ordered = preset == "aiv_bound" and not isinstance(planner, MoonEPPlanner)
         assert candidate["token_reduction"] == ("expert_order_fp32" if ordered else "default")
         assert not candidate["fuse_route_metadata"]

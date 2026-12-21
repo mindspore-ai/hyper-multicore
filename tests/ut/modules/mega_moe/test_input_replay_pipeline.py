@@ -128,6 +128,37 @@ def test_vector_sharing_preserves_work_and_events(ep, local_experts, cores, dept
         _drain(cfg)
 
 
+@pytest.mark.parametrize("ep,slots", [(2, 1), (8, 5), (32, 5), (64, 1)])
+def test_indexed_pull_shares_after_quant_dy(ep, slots):
+    """Shared jobs cannot satisfy the dY credits that guard the aliased X replay."""
+    cores, local = 32, 8 + slots
+    spec = MegaMoeSpec(128, 512, 128, ep * local, 8, None, 2048, ep, None, 0, cores,
+        precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        transport_engine="udma", udma_dual_qp=True, pair_peer_puts=True, indexed_home_experts=8,
+        device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=128,
+        forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="bf16", input_replay_dtype="bf16",
+        early_replay_quant_experts=2, fuse_backward_epilogue=True,
+        backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    host = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg = finalize_backward_vector_schedule(host, spec).config
+    stages = task_ranges(host.graph)
+    assert cfg.schedule_info["vector_tasks_moved"] == local // 2 * cores
+    assert bytes(cfg.all_tasks) == bytes(host.config.all_tasks)
+    dy_events = {cfg.all_tasks[t].trigger_event for t in stages["quant_dy"]}
+    assert len(dy_events) == local
+    assert {cfg.all_tasks[t].dependent_event for t in stages["restore_input_dispatch"]} == dy_events
+    for worker in range(cores + 1, cores * 3, 2):
+        queue = cfg.worker_queues[worker]
+        tasks = cfg.vector_task_indices[queue.begin:queue.end]
+        assert len(set(tasks).intersection(stages["restore_input_quant"])) == 2 * (local - 2)
+    _drain(cfg)
+    # A constrained scan can hide a required reader behind a blocked gradient.
+    host.config.worker_queues[cores].ready_depth = 1
+    assert finalize_backward_vector_schedule(host, spec) is host
+
+
 def test_vector_sharing_leaves_dispatch_with_replay_dependencies_in_place():
     """BF16 Pull input replay cannot overwrite the receive area before QuantDy."""
     spec = MegaMoeSpec(128, 512, 128, 8, 2, None, 1024, 2, None, 0, 4,

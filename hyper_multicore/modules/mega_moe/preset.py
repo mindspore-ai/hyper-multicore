@@ -23,7 +23,9 @@ from hyper_multicore.experimental import (
     MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 
+from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .numerics import MegaMoeNumericsOptions
+from .routing import MegaMoeRoutingOptions
 
 
 @dataclass(frozen=True)
@@ -75,16 +77,19 @@ def _load_preset(name: str) -> MegaMoePreset:
 
 
 def resolve_preset(
-    name: str | None, *, indexed: bool, whole_expert: bool, stable_routing: bool,
+    name: str | None, *, indexed: bool, whole_expert: bool, routing: MegaMoeRoutingOptions | None,
 ) -> MegaMoePreset:
     """A preset never enables indexed transport or changes the requested compute policy."""
     if name is not None and name != DEFAULT_PRESET:
         raise ValueError(f"Unknown MegaMoE preset {name!r}. Expected {DEFAULT_PRESET!r} or None")
-    if name is None or not indexed or (not whole_expert and not stable_routing):
+    if name is None or not indexed or (not whole_expert and routing is None):
         return BASE_PRESET
     # functools.cache alone can execute concurrent first calls more than once.
     with _LOAD_LOCK:
         preset = _load_preset(name)
+    if routing is not None and isinstance(routing.planner, HotReplicaPlanner):
+        # Keep the smaller symmetric source on the indexed replica path.
+        preset = replace(preset, tuning_options=replace(preset.tuning_options, dispatch_mode="pull"))
     if whole_expert:
         return preset
     # A stable routing configuration binds the transfer and reduction semantics

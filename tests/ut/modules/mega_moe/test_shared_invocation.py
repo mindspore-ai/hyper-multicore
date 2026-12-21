@@ -28,7 +28,7 @@ from hyper_multicore.modules.mega_moe import invocation, route as route_module
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import (
-    _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
+    _mx_private_sizes, _mx_private_views, _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
 )
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -348,6 +348,23 @@ def test_push_mx_receive_views_follow_restarted_storage():
         assert repeated[0] is q and repeated[1] is scale
         previous = q
         workspace.shared_forward_scratch = ((), {})
+
+
+@pytest.mark.parametrize("rows", [1, 65, 8192])
+def test_pull_mx_receive_views_use_private_allocations(rows):
+    """Batched Pull allocation must retain one byte per element and two scales per 64 columns."""
+    spec = MegaMoeSpec(128, 128, 128, 2, 1, None, rows, 1, None, 0, 32,
+                       precision="mxfp8", dispatch_mode="pull")
+    workspace = MegaMoeWorkspace(shared=True)
+    elements, height, width = _mx_private_sizes(spec, rows)
+    assert (elements, height, width) == (rows * 128, rows, 4)
+    data = torch.empty(elements, dtype=torch.uint8)
+    aux = torch.empty(height, width, dtype=torch.uint8)
+    (x, scale), source, scratch = _mx_private_views(workspace, spec, data, aux)
+    assert x.shape == (rows, 128) and x.dtype == torch.float8_e4m3fn
+    assert scale.shape == (rows, 2, 2) and scale.dtype == torch.uint8
+    assert x.data_ptr() == data.data_ptr() and scale.data_ptr() == aux.data_ptr()
+    assert source is None and scratch is None and workspace.mx_receive_views is None
 
 
 def test_full_replay_scratch_uses_current_input_and_separates_streams():

@@ -164,8 +164,8 @@ class _MXResources(_MegaMoeExecutionResources):
         )
         # Only serial layers with full shared replay can discard all shared forward intermediates.
         self.reuse_shared_buffers = (shared and self.spec.recompute.shared == "full"
-                                     and self.spec.dispatch_mode == "push"
-                                     and self.spec.route_mode == "bounded_device")
+                                     and self.spec.route_mode == "bounded_device"
+                                     and (self.spec.dispatch_mode == "push" or self.spec.fuse_route_metadata))
         self._plans = OrderedDict()
         self._shared_templates = OrderedDict()
         # Only immutable launch bounds are cached; route contents and pointers
@@ -244,7 +244,7 @@ class Resources(_MXResources):
     def prepare_bounded_shared(self, hidden: torch.Tensor, shared_tilings: SharedMatmulTilings) -> Any:
         """Allocate shared operands on the caller stream without reading route counts."""
         if self.reuse_shared_buffers and shared_tilings.backward is not None:
-            # The Push workspace lease starts after route preparation.
+            # The workspace lease starts after route preparation.
             return None
         scratch_bytes = max(tiling.scratch_bytes for tiling in shared_tilings.forward.values())
         return prepare_shared_forward_buffers(

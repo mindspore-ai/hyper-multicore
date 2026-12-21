@@ -1044,10 +1044,11 @@ def _check_replica_push_replay(host, bands):
 
 @pytest.mark.parametrize("home", [0, 8])
 @pytest.mark.parametrize("priority,replay", [(True, "bf16"), (False, "bf16"), (True, "mxfp8")])
-def test_shared_push_fc1_replay_events(home, priority, replay, dense_tiler):
-    """The same shared FC1 producers serve indexed Push with and without guests."""
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_shared_fc1_replay_events(mode, home, priority, replay, dense_tiler):
+    """The same shared FC1 producers serve both indexed directions with and without guests."""
     del dense_tiler
-    spec = replace(_shared_replica_spec("push", 32 * (13 if home else 8), priority=priority, replay=True),
+    spec = replace(_shared_replica_spec(mode, 32 * (13 if home else 8), priority=priority, replay=True),
                    receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype=replay,
                    indexed_home_experts=home, device_replica_planner=bool(home), device_route_token_bound=4096,
                    fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,

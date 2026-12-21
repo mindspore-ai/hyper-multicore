@@ -254,7 +254,7 @@ def resolve_expert_options(
         indexed = supports_indexed_replica(
             tuning, stable=stable, preset=preset, wave=wave, reduction=numerics.token_reduction,
         )
-    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave, stable_routing=stable)
+    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave, routing=routing_options)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica and tuning.fuse_route_metadata and not indexed:
         raise ValueError("HotReplica uses its own route metadata without indexed MXFP8 Dispatch")

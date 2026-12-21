@@ -15,7 +15,7 @@
 """Place late MXFP8 gradient partitions on communication workers."""
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -40,12 +40,41 @@ def task_ranges(graph: ComputeGraph) -> dict[str, range]:
     return ranges
 
 
-def transport_prefix_ready(cfg: RuntimeConfigC, queue: Sequence[int],
-                           dispatch: Collection[int], replay: Collection[int]) -> bool:
-    """Keep transport primary until both entry-ready Dispatch stages have run."""
-    return cfg.all_event_num_triggers[0] == 0 and all(
-        cfg.all_tasks[tid].dependent_event == 0 for tid in queue if tid in dispatch or tid in replay
-    )
+def independent_dy_events(
+    cfg: RuntimeConfigC, spec: MegaMoeSpec, ranges: Mapping[str, range],
+    vectors: Sequence[Sequence[int]], depths: Sequence[int], deferred: set[int],
+) -> set[int]:
+    """Allow replay to wait on dY only when every dY reader can progress without replay."""
+    if not (spec.indexed_home_experts and spec.dispatch_mode == 'pull' and spec.early_replay_quant_experts
+            and spec.backward_dispatch_dtype == spec.input_replay_dtype == 'bf16'):
+        return set()
+    dispatch, readers = ranges['dispatch'], ranges['quant_dy']
+    if any(cfg.all_tasks[t].dependent_event for t in dispatch):
+        return set()
+    arrivals = {cfg.all_tasks[t].trigger_event for t in dispatch}
+    if any(cfg.all_tasks[t].dependent_event not in arrivals for t in readers):
+        return set()
+    # Only the math workers may produce the reuse credits. Their initial
+    # window must reach every reader even if all delayed candidates stall.
+    visible = set()
+    for i in range(0, len(vectors), 2):
+        primary = [t for t in vectors[i] if t not in deferred]
+        visible.update(primary[:depths[i]])
+    if not visible.issuperset(readers):
+        return set()
+    return {cfg.all_tasks[t].trigger_event for t in readers}
+
+
+def transport_prefix_ready(cfg: RuntimeConfigC, queue: Sequence[int], dispatch: Collection[int],
+                           replay: Collection[int], readers: Collection[int] = ()) -> bool:
+    """Keep the first transfers entry-ready. A Pull replay may wait on independent dY readers."""
+    if cfg.all_event_num_triggers[0] != 0:
+        return False
+    for tid in queue:
+        event = cfg.all_tasks[tid].dependent_event
+        if event and (tid in dispatch or (tid in replay and event not in readers)):
+            return False
+    return True
 
 
 def _worker_layout(cfg, cores):
@@ -61,14 +90,14 @@ def _worker_layout(cfg, cores):
     return cubes, vectors, candidates, fifo
 
 
-def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed):
-    """Keep entry-ready Dispatch in front of gradients and deferred X columns."""
+def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed, readers):
+    """Keep Dispatch and replay ahead of gradients and deferred X columns."""
     dispatch = ranges['dispatch']
     replay = ranges.get('restore_input_dispatch', ())
     prefix = [t for t in queue if t in dispatch or t in replay]
     if queue[:len(prefix)] != prefix or not fifo.isdisjoint(prefix):
         return None
-    if not transport_prefix_ready(cfg, prefix, dispatch, replay):
+    if not transport_prefix_ready(cfg, prefix, dispatch, replay, readers):
         return None
     replay_quant = ranges.get('restore_input_quant', ())
     deferred = [t for t in queue if t in candidates]
@@ -108,11 +137,12 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
 
     depths = [queue.ready_depth for queue in cfg.worker_queues[cores:]]
     candidate_depths = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
+    readers = independent_dy_events(cfg, spec, ranges, vectors, depths, candidates | fifo)
     for source in range(0, len(vectors), 2):
         target = source + 1
         math, comm = vectors[source], vectors[target]
         borrowed = _late_gradients(cfg, math, comm, gradients, cores, count)
-        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count)
+        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count, readers)
         if len(borrowed) != count or windows is None:
             return host
         prefix, depth = windows

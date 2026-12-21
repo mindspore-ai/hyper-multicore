@@ -302,11 +302,12 @@ def test_indexed_route_uses_sorted_records_without_mutating_the_wire(cores, moon
 @pytest.mark.parametrize("dy", ["bf16", "mxfp8"])
 @pytest.mark.parametrize("wave", [False, True])
 @pytest.mark.parametrize("slots", [1, 5])
-def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots):
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots, mode):
     """Resolve every guest TN producer after adding the replay and vector schedules."""
     spec = MegaMoeSpec(
         128, 512, 128, 8 * (home + slots), topk, None, 2048, 8, None, 0, 32,
-        precision='mxfp8', architecture=3510, dispatch_mode='push', ready_depth=4, prioritize_routed=True,
+        precision='mxfp8', architecture=3510, dispatch_mode=mode, ready_depth=4, prioritize_routed=True,
         apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
         transport_engine='udma', udma_dual_qp=False, pair_peer_puts=False, indexed_home_experts=home,
         device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=128,
@@ -329,7 +330,8 @@ def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots):
         assert first == 0
     else:
         assert first > 0
-        assert all(forward.config.all_event_num_triggers[first + i] == 32 for i in range(7))
+        joins = 9 if mode == "pull" else 7
+        assert all(forward.config.all_event_num_triggers[first + i] == 32 for i in range(joins))
     ready = _mx_gradient_ready_events(backward.config, home + slots, 32, indexed=True)
     if not wave:
         _check_weight_join(backward, home + slots, ready)
