@@ -49,35 +49,47 @@ BASE_PRESET = MegaMoePreset(
 _LOAD_LOCK = Lock()
 
 
-def _make_preset(*, numerics_options, tuning_options):
-    """Fill omitted YAML entries from the base options, validating names at each level."""
-    tuning = dict(tuning_options)
-    scheduler = dict(tuning.pop("scheduler", {}))
+def scheduler_defaults(fields: dict) -> MegaMoeSchedulerOptions:
+    """Decode the scheduler section shared by packaged and offline presets."""
+    scheduler = dict(fields)
     priority = scheduler.pop("priority", {})
     backward = dict(scheduler.pop("backward", {}))
     vector = backward.pop("vector", {})
     base = BASE_PRESET.tuning_options.scheduler
     phase = replace(base.backward, vector=replace(base.backward.vector, **vector), **backward)
-    schedule = replace(base, priority=replace(base.priority, **priority), backward=phase, **scheduler)
+    return replace(base, priority=replace(base.priority, **priority), backward=phase, **scheduler)
+
+
+def _make_preset(*, numerics_options, tuning_options):
+    """Fill omitted YAML entries from the base options, validating names at each level."""
+    tuning = dict(tuning_options)
+    schedule = scheduler_defaults(tuning.pop("scheduler", {}))
     return MegaMoePreset(
         replace(BASE_PRESET.numerics_options, **numerics_options),
         replace(BASE_PRESET.tuning_options, scheduler=schedule, **tuning),
     )
 
 
-@cache
-def _load_preset(name: str) -> MegaMoePreset:
-    """Read a packaged preset once, without loading YAML on import."""
+def read_preset(name: str) -> dict:
+    """Read a built-in preset or an explicit YAML file with the same schema."""
     import yaml  # pylint: disable=import-outside-toplevel
 
-    path = Path(__file__).with_name("presets") / f"{name}.yaml"
-    return _make_preset(**yaml.safe_load(path.read_text(encoding="utf-8")))
+    path = Path(__file__).with_name("presets") / f"{name}.yaml" if name == DEFAULT_PRESET else Path(name)
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def resolve_preset(name: str | None, *, indexed: bool, whole_expert: bool) -> MegaMoePreset:
+@cache
+def _load_preset(name: str) -> MegaMoePreset:
+    """Resolve once across constructors. Never load files from the training loop."""
+    return _make_preset(**read_preset(name))
+
+
+def resolve_preset(name: str | Path | None, *, indexed: bool, whole_expert: bool) -> MegaMoePreset:
     """A preset never enables indexed transport or changes the requested compute policy."""
     if name is not None and name != DEFAULT_PRESET:
-        raise ValueError(f"Unknown MegaMoE preset {name!r}. Expected {DEFAULT_PRESET!r} or None")
+        if not isinstance(name, (str, Path)) or Path(name).suffix not in (".yaml", ".yml"):
+            raise ValueError(f"Unknown MegaMoE preset {name!r}. Expected {DEFAULT_PRESET!r}, YAML path or None")
+        name = str(Path(name).absolute())
     if name is None or not indexed or not whole_expert:
         return BASE_PRESET
     # functools.cache alone can execute concurrent first calls more than once.

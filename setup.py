@@ -92,6 +92,7 @@ setup(
     license_files=["LICENSE", "Third_Party_Open_Source_Software_Notice"],
     python_requires=BUILD_HELPERS.PYTHON_REQUIRES,
     packages=find_packages(include=["hyper_multicore", "hyper_multicore.*"]),
+    entry_points={"console_scripts": ["hmc-sim=hyper_multicore.schedule_simulator:main"]},
     install_requires=get_install_requires(),
     scripts=["scripts/hyper_multicore_set_env.bash", "scripts/hyper_multicore_build_info"],
     include_package_data=False,
