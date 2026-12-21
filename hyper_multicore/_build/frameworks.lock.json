@@ -9,7 +9,7 @@
     ]
   },
   "build_requirements": [
-    "numpy>=1.26,<2",
+    "numpy>=1.26,<3",
     "setuptools",
     "wheel",
     "packaging>=22",
