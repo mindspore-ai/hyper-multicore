@@ -48,7 +48,7 @@ diagnostics/
 
 离线模拟器独立于采集会话。Profiler 保存组件提供的执行计划和每次调用的负载，组件适配层读取这些数据，
 构造任务计划、队列和物理传输记录，再调用 `diagnostics.simulator`。通用模拟器不导入组件，也不解析具体算子。
-[MegaMoE 适配层](../../hyper_multicore/modules/mega_moe/simulation/)复用训练侧构图和编排，使用方式见[离线编排模拟](../schedule_simulator.md)。
+[MegaMoE 适配层](../../hyper_multicore/modules/mega_moe/simulation/)复用训练侧构图和编排，跨卡事件传播与对称折叠见[离线编排模拟器设计](schedule_simulator_design.md)，采集和复测见[使用手册](../schedule_simulator.md)。
 
 用户通过 `profiler.profile()` 和 `dumper.dump()` 创建 `ProfilerSession` 和 `DumperSession`。
 组件从 `hyper_multicore.diagnostics.dumper` 导入 `TaskDumpTensorView` 和 `TaskDumpTensorViewContext`，
