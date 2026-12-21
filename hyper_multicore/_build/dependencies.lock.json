@@ -404,8 +404,8 @@
           },
           {
             "path": "hyper_multicore/ops/patches/kda_arch35/a6_bwd_finalize_arch35_logical_core.patch",
-            "sha256": "c1607bfabca5ecdb953fd29196feae81f0ab5af715b3363f7f5d4c776a5ad8f9",
-            "purpose": "add logicalCore/logicalCores, exit CrossCore credit drain (TASK_L1_FREE + ZB_FREE), and logical Stage12 vector binding to arch35 chunk_kda_bwd_finalize",
+            "sha256": "59a6ea1c47eaf5766fa70a6a899721e89bcc673b1cd6ef7371d3fb6966a247d6",
+            "purpose": "add logicalCore/logicalCores, exit CrossCore credit drain (TASK_L1_FREE + ZB_FREE), logical Stage12 vector binding, and FP32 external-step gradients to arch35 chunk_kda_bwd_finalize",
             "architectures": [
               "arch35"
             ]

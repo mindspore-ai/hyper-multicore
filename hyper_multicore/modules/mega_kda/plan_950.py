@@ -28,6 +28,7 @@ from .kda950_tiling import (
     KDA950_A4_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
+    KDA950_A6_FLAG_EXTERNAL_STEP,
     KDA950_BF16_GEMM_TILE_M64_N128,
     KDA950_BF16_GEMM_TILE_M128_N128,
     KDA950_CONVBWD_FLAG_FUSE_BETA_BWD,
@@ -397,7 +398,6 @@ def clear_fwd_plan_cache() -> None:
 class ChunkOptions:
     """Schedule A1–A6 directly, without the convolution or gated RMSNorm."""
 
-    prepared: bool = False
     initial: bool = False
     final: bool = False
     final_grad: bool = False
@@ -460,7 +460,7 @@ def build_kda950_fwd_plan(
     external_step = chunk is not None and chunk.external_step
     if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
         raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
-    prepared = bool(fold_beta or external_step or (chunk and chunk.prepared))
+    prepared = bool(fold_beta or external_step)
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -1453,7 +1453,7 @@ def build_kda950_bwd_plan(
     external_step = chunk is not None and chunk.external_step
     if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
         raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
-    prepared = bool(fold_beta or external_step or (chunk and chunk.prepared))
+    prepared = bool(fold_beta or external_step)
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -2292,23 +2292,21 @@ def build_kda950_bwd_plan(
     a6_til, a6_ws = pack_a6_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
         seq_num=seq_num, is_varlen=is_varlen, has_qk_l2norm=not prepared,
-        # External log steps need only the reverse prefix scan. The existing safe
-        # gate adjoint is exactly identity with zero logits, log A, bias and bound 4.
-        scale=scale, lower_bound=4.0 if external_step else lower_bound, num_cores=num_cubes,
+        scale=scale, lower_bound=lower_bound, num_cores=num_cubes,
         output_token_major=True, qk_token_major=False, v_token_major=True, raw_token_major=True,
     )
     ws_bytes = max(ws_bytes, a6_ws)
     gate_part_off, dt_bias_part_off = a6_stage12_offsets(num_cubes, total_chunks, num_heads)
     a6_rec = pack_subtask_record(
         kind=int(TaskType.TASK_KDA_FS_BWD_FINALIZE),
-        flags=0,
+        flags=KDA950_A6_FLAG_EXTERNAL_STEP if external_step else 0,
         buf_indices=[
             BWD_BUF_Q_HAT, BWD_BUF_K_HAT, BWD_BUF_V_CONV, BWD_BUF_GK, BWD_BUF_BETA_EFF,
             BWD_BUF_AKK, BWD_BUF_V_NEW, BWD_BUF_H, BWD_BUF_DH, BWD_BUF_DV_SCAN,
             BWD_BUF_D_AQK, BWD_BUF_DQ_RAW,
             BWD_BUF_Q_RSTD, BWD_BUF_DQ_CONV, BWD_BUF_DV_CONV,
             BWD_BUF_K_RSTD, BWD_BUF_DK_CONV, BWD_BUF_D_BETA_EFF,
-            BWD_BUF_G_OUT if external_step else BWD_BUF_G, BWD_BUF_A_LOG, BWD_BUF_DT_BIAS, BWD_BUF_DG_OUT,
+            BWD_BUF_G, BWD_BUF_A_LOG, BWD_BUF_DT_BIAS, BWD_BUF_DG_OUT,
             cu_slot, ci_slot, BWD_BUF_WORKSPACE,
         ],
         extra_u64=[0],
@@ -2357,6 +2355,9 @@ def build_kda950_bwd_plan(
         return plan
 
 
+    if external_step:
+        # A6 wrote the FP32 reverse scan. No parameter partials are produced.
+        return finish()
     if chunk is not None:
         # No convolution tail, beta-logit chain rule or norm-weight reduction.
         # A6 still writes one FP32 gate and bias partial per head and chunk.

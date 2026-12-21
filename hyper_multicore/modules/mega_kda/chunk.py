@@ -193,7 +193,8 @@ class MegaKdaChunk(_KdaRuntime):
         cv = _views(temporary if cfg.recompute else saved_core, specs)
         if not cfg.fold_beta:
             cv.insert(0, v)
-        dq, dk, dv, dg = (torch.empty_like(q) for _ in range(4))
+        dq, dk, dv = (torch.empty_like(q) for _ in range(3))
+        dg = torch.empty_like(g)
         db = q.new_empty(q.shape[:2], dtype=torch.float32)
         da, dbias = torch.empty_like(a), torch.empty_like(bias)
         dh0 = None if h0 is None else torch.empty_like(h0, dtype=torch.bfloat16)
@@ -211,18 +212,18 @@ class MegaKdaChunk(_KdaRuntime):
         elif cfg.fold_beta or h0 is not None or dht is not None:
             buffers.extend((pad if h0 is None else h0, pad if dht is None else dht.to(torch.bfloat16).contiguous(),
                             pad if dh0 is None else dh0))
-        if cfg.options.external_step:
-            buffers[plan.BWD_BUF_G_OUT] = torch.zeros_like(q)
         if cfg.fold_beta:
             buffers[plan.BWD_BUF_BETA] = self._unit_beta(q.shape[0], self.num_heads, q.device)
             buffers.append(beta)
             db = torch.empty_like(beta)
             buffers[plan.BWD_BUF_DBETA_OUT] = db
         self._submit(program, buffers, "bwd")
-        if not cfg.options.prepared and not cfg.fold_beta:
+        if not cfg.options.external_step and not cfg.fold_beta:
             value = beta.float().sigmoid()
             db = db * value * (1 - value)
-        return dq, dk, dv, dg.to(g.dtype), db.to(beta.dtype), da, dbias, None if dh0 is None else dh0.float()
+        if cfg.options.external_step:
+            da = dbias = None
+        return dq, dk, dv, dg, db.to(beta.dtype), da, dbias, None if dh0 is None else dh0.float()
 
     def forward(
         self,

@@ -75,23 +75,49 @@ index fd45ead..ea7082d 100644
  
  } // namespace KDA
 diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
-index e133e90..8970797 100644
+index e133e90..5f6a188 100644
 --- a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
 +++ b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
-@@ -1042,8 +1042,11 @@ public:
+@@ -1033,6 +1033,23 @@ __simd_vf__ inline void FinalizeResidualVF(
+     }
+ }
+-
++
++// The caller owns the gate chain rule when A1 consumed log steps.
++__simd_vf__ inline void ReverseStepScanVF(__ubuf__ float *dg, uint16_t rows)
++{
++    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
++    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
++    RegTensor<float> even, odd, sum0, sum1;
++    Duplicate(sum0, 0.0f, mask);
++    Duplicate(sum1, 0.0f, mask);
++    for (uint16_t i = 0; i < rows; ++i) {
++        const uint32_t offset = (rows - 1U - i) * KDA_FINALIZE_DIM;
++        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(even, odd, dg + offset);
++        Add(sum0, sum0, even, mask);
++        Add(sum1, sum1, odd, mask);
++        StoreAlign<float, StoreDist::DIST_INTLV_B32>(dg + offset, sum0, sum1, mask);
++    }
++}
++
+ class ChunkKdaBwdFinalizeVectorStage12 {
+ public:
+     __aicore__ inline void Init(
+@@ -1042,8 +1059,12 @@ public:
          GM_ADDR kRstd, GM_ADDR dk, GM_ADDR dBeta,
          GM_ADDR rawG, GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR dG,
          GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR workspace,
 -        const ChunkKdaBwdFinalizeTilingData *tiling, AscendC::TPipe *pipe)
 +        const ChunkKdaBwdFinalizeTilingData *tiling, AscendC::TPipe *pipe,
-+        int64_t logicalCore = -1, int64_t logicalCores = -1)
++        int64_t logicalCore = -1, int64_t logicalCores = -1, bool externalStep = false)
      {
++        externalStep_ = externalStep;
 +        logicalCore_ = logicalCore;
 +        logicalCores_ = logicalCores;
          q_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
          rawG_.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_RAW_G *>(rawG));
          aLog_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(aLog));
-@@ -1117,8 +1120,8 @@ public:
+@@ -1117,8 +1138,8 @@ public:
  
      __aicore__ inline void Process()
      {
@@ -102,7 +128,7 @@ index e133e90..8970797 100644
          uint64_t generation = 0;
          uint64_t groupGeneration = 0;
          for (int64_t workTask = logicalCore; workTask < tiling_->workTaskNum;
-@@ -1237,6 +1240,28 @@ public:
+@@ -1237,6 +1258,28 @@ public:
          AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage0Mte3ToMte2_);
          AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(stage5VToMte2_);
          AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
@@ -131,12 +157,33 @@ index e133e90..8970797 100644
      }
  
  private:
-@@ -1823,6 +1848,8 @@ private:
+@@ -1267,6 +1310,19 @@ private:
+         // Both bands leave the complete dg frame resident at 216 KiB; scan it
+         // in place for the unchanged full-chunk reverse scan.
+         auto dg = UbBytes(KDA_FINALIZE_UB_DG).ReinterpretCast<float>();
++        if (externalStep_) {
++            ReverseStepScanVF(reinterpret_cast<__ubuf__ float *>(dg.GetPhyAddr()), chunk.validRows);
++            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
++            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3_[0]);
++            const uint64_t out = FinalizeOutputOffset(*tiling_, chunk, head, 0, KDA_FINALIZE_DIM, true);
++            AscendC::DataCopyPad(dG_.ReinterpretCast<float>()[out], dg, AscendC::DataCopyExtParams{
++                static_cast<uint16_t>(chunk.validRows), KDA_FINALIZE_DIM * sizeof(float), 0,
++                static_cast<uint32_t>((tiling_->NV - 1) * KDA_FINALIZE_DIM * sizeof(float)), 0});
++            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(stage3Mte3ToV_);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(stage3Mte3ToV_);
++            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stage7Mte3ToMte2_);
++            return;
++        }
+         auto raw = UbBytes(176 * 1024).ReinterpretCast<DTYPE_RAW_G>();
+         auto bias = UbBytes(160 * 1024).ReinterpretCast<float>();
+         auto log = UbBytes(161 * 1024).ReinterpretCast<float>();
+@@ -1823,6 +1879,9 @@ private:
      uint32_t zBPublishCount_[KDA_FINALIZE_AIV_SLOTS];
      uint32_t subBlockNum_ = KDA_FINALIZE_AIV_COUNT;
      uint32_t subBlockIdx_ = 0;
 +    int64_t logicalCore_ = -1;
 +    int64_t logicalCores_ = -1;
++    bool externalStep_ = false;
  };
  
  } // namespace KDA

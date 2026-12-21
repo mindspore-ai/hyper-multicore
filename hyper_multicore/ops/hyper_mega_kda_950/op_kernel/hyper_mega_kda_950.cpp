@@ -698,7 +698,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
              BufPtr(rec.buf_idx[18]), BufPtr(rec.buf_idx[19]), BufPtr(rec.buf_idx[20]),
              BufPtr(rec.buf_idx[21]), BufPtr(rec.buf_idx[22]), BufPtr(rec.buf_idx[23]),
              ws, &tiling, &pipe, static_cast<int64_t>(logicalCore),
-             static_cast<int64_t>(logicalCount));
+             static_cast<int64_t>(logicalCount), (rec.flags & KDA950_A6_FLAG_EXTERNAL_STEP) != 0U);
     vec.Process();
     pipe.Destroy();
 #endif

@@ -9,7 +9,7 @@
 namespace MulticoreKda950 {
 
 constexpr uint32_t KDA950_LAUNCH_MAGIC = 0x4B443935U;  // "KD95"
-constexpr uint32_t KDA950_LAUNCH_VERSION = 1U;
+constexpr uint32_t KDA950_LAUNCH_VERSION = 2U;
 constexpr uint32_t KDA950_BUFFER_LIMIT = 80U;
 constexpr uint32_t KDA950_INVALID_BUF = 0xFFFFFFFFU;
 constexpr uint32_t KDA950_SUBTASK_SLOT_BYTES = 512U;
@@ -112,7 +112,6 @@ constexpr uint32_t KDA950_BF16_GEMM_NN = 0U;
 constexpr uint32_t KDA950_BF16_GEMM_NT = 1U;
 constexpr uint32_t KDA950_BF16_GEMM_TN = 2U;
 
-// Flag bits for TASK_KDA_FS_FWD_PREPARE (A1)
 struct Kda950FoldTiling {
   uint32_t rows;
   float epsilon;
@@ -120,6 +119,7 @@ struct Kda950FoldTiling {
 };
 static_assert(sizeof(Kda950FoldTiling) == 12, "Fold tiling size mismatch");
 
+// Flag bits for TASK_KDA_FS_FWD_PREPARE (A1)
 constexpr uint32_t KDA950_A1_FLAG_EXTERNAL_STEP = 1U << 3;
 constexpr uint32_t KDA950_A1_FLAG_OUTPUT_SAVE = 1U << 0;     // 1=Save, 0=Recompute
 constexpr uint32_t KDA950_A1_FLAG_NORM_L2 = 1U << 1;         // 1=L2, 0=Identity
@@ -137,6 +137,9 @@ constexpr uint32_t KDA950_A4_FLAG_DO_TOKEN_MAJOR = 1U << 0;
 // Flag bits for TASK_KDA_FS_BWD_DHU (A5)
 constexpr uint32_t KDA950_A5_FLAG_DO_TOKEN_MAJOR = 1U << 0;
 constexpr uint32_t KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1U << 1;  // bypasses L452 SyncAll<true>()
+
+// Flag bits for TASK_KDA_FS_BWD_FINALIZE (A6)
+constexpr uint32_t KDA950_A6_FLAG_EXTERNAL_STEP = 1U << 0;
 
 // Flag bits for TASK_KDA_CONV (ShortConv1d + SiLU)
 constexpr uint32_t KDA950_SHORTCONV_FLAG_VARLEN = 1U << 0;
