@@ -51,6 +51,7 @@ def require_mxfp8_backend() -> None:
 _MX_CAPABILITIES = {
     "indexed_moonep": "fused MoonEP indexed Push",
     "indexed_replica_dual_qp": "dual-QP indexed HotReplica Push",
+    "replica_shared_qp": "HotReplica with 2 or 4 UDMA QPs (rebuild the Ascend 950 wheel)",
     "indexed_replica": "indexed HotReplica Push",
     "replica_shared": "fused shared experts on the replica worker",
     "before_fc2": "before-FC2 probability weighting",

@@ -9,6 +9,19 @@ namespace MulticoreMx {
 constexpr uint32_t kMxReplicaHelpers = 4;
 constexpr uint32_t kMxGroupedGradientRecord = 17;
 constexpr uint32_t kMxMaxGradientTeams = 4;
+
+// One physical lane owns each (peer, QP) for prefetch and the subsequent FP32 return.
+// The four logical stripes, their ready flags and the command layout stay fixed.
+struct MxReplicaQueues {
+  uint32_t first, lanes;
+};
+
+HMC_MOE_INLINE MxReplicaQueues MxReplicaQueueLayout(uint32_t count, bool indexed) {
+  const uint32_t first = indexed && count > 5 ? 2U : 1U;
+  const uint32_t available = count > first ? count - first : 0;
+  return {first, available < kMxReplicaHelpers ? available : kMxReplicaHelpers};
+}
+
 constexpr uint32_t kMxForwardWeightPort = 31;
 constexpr uint32_t kMxBackwardWeightPort = 37;
 constexpr uint32_t kMxBackwardGroupsPort = 19;

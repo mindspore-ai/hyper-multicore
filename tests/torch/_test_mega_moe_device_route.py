@@ -626,7 +626,7 @@ def _check_indexed_moon(options, tuning, x, dy, roots, shared):
     options = dict(options, top_k=8, recompute_options=MegaMoeRecomputeOptions(
         permute=True, activation=True, shared="full"))
     tuning = replace(tuning, expert_placement=MoonEPPlanner(), device_route_receive_factor=None,
-                     forward_dispatch_dtype="mxfp8", device_route_token_bound=512, fuse_route_metadata=True)
+                     forward_dispatch_dtype=None, device_route_token_bound=512, fuse_route_metadata=None)
     experts = options["num_experts"]
     rank, world = dist.get_rank(), dist.get_world_size()
     balanced = _balanced_ids(256, 8, world, experts, rank)

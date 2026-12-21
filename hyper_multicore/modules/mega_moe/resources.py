@@ -25,10 +25,12 @@ from hyper_multicore import _collective, shmem
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
+from .backends.mxfp8.launch import _require_mxfp8_capability
 from .heap_manager import _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
 from .hot_replica.mx_adapter import MXPlacementResources
+from .hot_replica.mx_gradient import GRADIENT_HELPERS, replica_qp_count
 from .schedule import MX_GRADIENT_CUBE_CORES
 from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
@@ -150,9 +152,10 @@ class _MegaMoeExecutionResources:
                     paired_put=specification.get("pair_peer_puts", False),
                 )
                 if mx_placement:
-                    config = shmem.debug_state()["config"]
-                    if self.spec.transport_engine != "udma" or config["udma_qp_count"] not in (5, 8, 16, 32):
-                        raise ValueError("MXFP8 HotReplica requires mte_udma and 5, 8, 16 or 32 UDMA QPs")
+                    if self.spec.transport_engine != "udma":
+                        raise ValueError("MXFP8 HotReplica requires mte_udma")
+                    if replica_qp_count(shmem.debug_state()["config"]) <= GRADIENT_HELPERS:
+                        _require_mxfp8_capability("replica_shared_qp")
                     edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
                     if edges_op is None or not edges_op():
                         raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")

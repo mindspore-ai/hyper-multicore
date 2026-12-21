@@ -33,7 +33,17 @@ experts = MegaMoeExperts(
 
 ### Ascend 950 MXFP8
 
-使用含 K64 容量修复的 `ascend950` 制品。启动前全组设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`、`HYPER_MULTICORE_SHMEM_DATA_ENGINE=mte_udma`、`HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8`。支持 5、8、16 或 32 个 QP。5 个 QP 时，QP0 传 token，QP1 到 QP4 用于副本。配置 8、16 或 32 个 QP 时，索引 Push 用 QP0 和 QP1 传 token，副本使用 QP2 到 QP5。原有整专家副本队列保留 QP1 到 QP4，token 可使用 QP0 和 QP5。[本地路由](shmem.md) 默认使用 `auto`。
+使用配套的 `ascend950` 制品。启动前全组设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`。Ascend 950 默认使用 `mte_udma` 和 2 个 QP，无需手动设置这两项。所有 rank 的[通信配置](shmem.md)须一致。2 或 4 个 QP 需要支持分片串行传输的新版制品。
+
+| `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | Token 通信 | 权重预取和梯度回传 |
+| --- | --- | --- |
+| 2（默认） | QP0 | QP1 串行处理全部 4 个分片 |
+| 4 | QP0 | QP1、QP2、QP3、QP1 依次对应 4 个分片 |
+| 5 | QP0 | QP1 到 QP4 |
+| 8、16、32（索引 Push） | QP0、QP1 | QP2 到 QP5 |
+| 8、16、32（其他路径） | QP0，可使用 QP5 | QP1 到 QP4 |
+
+副本需要至少一个独立于 token 的 QP。希望并行传输 4 个分片时，可设置 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8`。
 
 ```python
 from hyper_multicore import MegaMoeNumericsOptions
@@ -49,7 +59,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 ### 有界 MXFP8 索引 Push
 
-上例使用 UDMA、FC2 前加权和有界设备路由。`HotReplicaPlanner` 默认继承 [`aiv_bound` 预设](mega_moe.md#执行预设)，前向 X 使用 MXFP8 索引 Push，反向 dY 和输入重放 X 保持 BF16。切换前向精度和归并顺序可能改变输出和梯度。
+上例使用 UDMA、FC2 前加权和有界设备路由。`HotReplicaPlanner` 和 `MoonEPPlanner` 默认继承 [`aiv_bound` 预设](mega_moe.md#执行预设)，前向 X 使用 MXFP8 索引 Push，反向 dY 和输入重放 X 保持 BF16。切换前向精度和归并顺序可能改变输出和梯度。
 
 需要保留原有 BF16 通信和归并顺序时，给 `MegaMoeExperts` 传入 `preset=None`，或在上例的 `MegaMoeTuningOptions` 中设置 `forward_dispatch_dtype="bf16"`。显式设置 `dispatch_mode="pull"` 时，目标卡读取源端排好的 BF16 行。
 
@@ -64,7 +74,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 | 规划器与路径 | 前向 X | 反向 dY | 输入重放 X |
 | --- | --- | --- | --- |
 | `HotReplicaPlanner` 有界索引 Push | MXFP8（预设默认） | BF16 或 MXFP8 | BF16 或 MXFP8 |
-| `MoonEPPlanner` 有界索引 Push | MXFP8（显式开启） | BF16 或 MXFP8 | BF16 或 MXFP8 |
+| `MoonEPPlanner` 有界索引 Push | MXFP8（预设默认） | BF16 或 MXFP8 | BF16 或 MXFP8 |
 | 两种规划器的 BF16 前向、精确路由或 Pull | BF16 | BF16 | BF16 |
 
 两种规划器都支持[选择性重算](#训练与资源管理)。仅 `permute=True` 时重放输入。改用 MXFP8 传输 dY 或重放 X 会分别影响 dW2 或 dW1 的量化输入。关闭梯度记录时，非索引 Push 可在源端将 X 及其 scale 打包为 MXFP8，此优化与上表的训练通信选项独立。
@@ -121,14 +131,14 @@ experts = MegaMoeExperts(
     numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
     tuning_options=MegaMoeTuningOptions(
         expert_placement=MoonEPPlanner(), route_mode="bounded_device",
-        device_route_token_bound=4096, dispatch_mode="push"),
+        device_route_token_bound=4096, dispatch_mode="push", forward_dispatch_dtype="bf16"),
 )
 ```
 
 - 所有 EP rank 选用相同策略。要求 MXFP8、Top8、FC2 前乘、FP32 权重梯度，以及 64 对齐且不超过 5120 的隐藏维度。
 - Push 和 Pull 均支持。每卡保留与原属专家数相同的借入槽，保留空槽位置。倍率不改变专家选择、借槽、行序或归约顺序。
-- 上例保留 BF16 训练通信。使用 UDMA 时，显式设置 `forward_dispatch_dtype="mxfp8"` 即可切换到有界索引 Push。整专家调度下，`aiv_bound` 默认融合路由元数据。设置 `fuse_route_metadata=False` 可改用独立设备规划。两条路径都按原始 Top8 顺序归约，不接受 `token_reduction="expert_order_fp32"`。
-- 对照 PanGu 时请先保持默认通信精度。开启 MXFP8 通信会改变传输数据，需按训练配置重新核对数值。
+- 上例显式指定 BF16，以便和使用 BF16 通信的 PanGu 对照。使用 UDMA 时，去掉 `forward_dispatch_dtype="bf16"` 即采用默认的 MXFP8 索引 Push。通信精度变化可能影响逐位对齐。
+- 整专家索引调度下，`aiv_bound` 默认融合路由元数据。设置 `fuse_route_metadata=False` 可改用独立设备规划。两条路径都按原始 Top8 顺序归约，不接受 `token_reduction="expert_order_fp32"`。
 - 有界模式默认根据源上界、Top-K 和原属专家数自动预留。记 `M = device_route_token_bound × top_k`，每卡原属专家数为 L。若 `M < 192 × L` 则预留 M 行，否则预留 `M + 127 × L` 行。上例每卡上限为 33530 行，工作区再按计算块对齐。推导见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
 - 显式设置 `device_route_receive_factor` 时，有界接收硬限改为 `ceil(M × factor)`，不额外补齐安全余量。倍率须为不小于 1.0 的有限数。1.0 可能不足以容纳均衡容差和切分取整。超过上限或预取边不可达时会报错。
 - 切换到 `route_mode="exact"` 时，省略源上界和接收倍率，按实际落位准备工作区。

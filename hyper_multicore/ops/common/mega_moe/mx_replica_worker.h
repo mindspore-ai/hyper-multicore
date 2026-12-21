@@ -44,6 +44,8 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     if (!indexed && !MulticoreMx::HasMxReplicaTail(MulticoreMx::MxReplicaOperandCount(launch), return_position)) return;
     auto team = MulticoreMx::MxGradientWorker(worker_id_);
     if (team.id >= MulticoreMx::kMxMaxGradientTeams || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
+    const auto queues = MulticoreMx::GetMxReplicaQueues(indexed);
+    if (team.lane >= queues.lanes) return;
     const uint64_t words = launch->buffer_bytes[return_position] / sizeof(uint64_t);
     const auto table = reinterpret_cast<__gm__ const uint64_t *>(input_list[return_position]);
     ValidateGradientPair(launch, table, words);
@@ -56,9 +58,9 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     // Both projections use the same edges. Each helper finishes its W2 reads
     // before W13; W13's final ACK therefore releases both guest banks.
     ReturnMxProjection(table + table[1], table[2] - table[1], launch->ep,
-                       launch->experts / launch->ep, false, team, MulticoreMx::FirstMxReplicaQp(indexed));
+                       launch->experts / launch->ep, false, team, queues);
     ReturnMxProjection(table + table[2], words - table[2], launch->ep,
-                       launch->experts / launch->ep, true, team, MulticoreMx::FirstMxReplicaQp(indexed));
+                       launch->experts / launch->ep, true, team, queues);
 #endif
   }
 
@@ -409,8 +411,8 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     return ends[expert] == (expert == 0 ? 0 : ends[expert - 1]);
   }
 
-  __aicore__ inline void ValidateProjection(const __gm__ uint64_t *record, uint64_t words, uint32_t ep,
-                                           uint32_t local_experts) {
+  __aicore__ inline uint32_t ProjectionChunk(const __gm__ uint64_t *record, uint64_t words, uint32_t ep,
+                                             uint32_t local_experts, uint32_t teams) {
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
     const uint32_t rank = record[1], slots = record[2], epoch = record[3];
     const uint64_t elements = record[4];
@@ -420,17 +422,20 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
         record[15] != qp_offset || words != qp_offset + ep * helpers) {
       AscendC::Trap();
     }
+    // Keep the staging banks and logical stripes independent of the physical queue count.
+    const uint32_t banks = teams == 3 ? 4 : teams;
+    if (record[13] == 0 || record[13] > (1U << 19) || record[13] % (8 * banks)) AscendC::Trap();
+    return record[13] / banks;
   }
 
   __aicore__ inline void AcknowledgeGradients(const __gm__ uint64_t *record, uint32_t ep, uint32_t home,
-                                             MulticoreMx::MxGradientTeam team, GM_ADDR done) {
-    constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
+                                             MulticoreMx::MxGradientTeam team, GM_ADDR done, uint32_t lanes) {
     const uint32_t rank = record[1], slots = record[2], epoch = record[3], worker = team.lane;
     const uint64_t incoming_count = slots, owned_count = ep * slots;
     const auto ack = reinterpret_cast<GM_ADDR>(record[8]);
     PublishReplicaEpoch(done + worker * kReplicaFlagLineBytes, epoch);
     if (worker == 0) {
-      for (uint32_t i = 0; i < helpers; ++i) {
+      for (uint32_t i = 0; i < lanes; ++i) {
         WaitReplicaEpoch(reinterpret_cast<uint64_t>(done) + i * kReplicaFlagLineBytes, epoch);
       }
       // Readers of different guests do not wait for each other to release the banks.
@@ -453,8 +458,8 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
 
   __aicore__ inline void ReturnMxProjection(__gm__ const uint64_t *record, uint64_t words, uint32_t ep,
                                            uint32_t local_experts, bool acknowledge,
-                                           MulticoreMx::MxGradientTeam team, uint32_t first_qp) {
-    ValidateProjection(record, words, ep, local_experts);
+                                           MulticoreMx::MxGradientTeam team, MulticoreMx::MxReplicaQueues queues) {
+    const uint32_t chunk = ProjectionChunk(record, words, ep, local_experts, team.count);
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
     const uint32_t rank = record[1], slots = record[2], epoch = record[3], worker = team.lane;
     const uint64_t elements = record[4];
@@ -463,10 +468,6 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const auto output = reinterpret_cast<GM_ADDR>(record[5]);
     const auto guest = reinterpret_cast<GM_ADDR>(record[6]);
     const auto ready = reinterpret_cast<GM_ADDR>(record[7]);
-    // Partition the existing two-bank staging area. Never borrow token QP0.
-    const uint32_t banks = team.count == 3 ? 4 : team.count;
-    if ((record[13] == 0 || record[13] > (1U << 19) || record[13] % (8 * banks))) AscendC::Trap();
-    const uint32_t chunk = record[13] / banks;
     const auto done = reinterpret_cast<GM_ADDR>(record[9]) + team.id * helpers * kReplicaFlagLineBytes;
     const auto scratch = reinterpret_cast<GM_ADDR>(record[12]) + team.id * helpers * 2 * chunk * sizeof(float);
     const uint32_t home = local_experts - slots;
@@ -489,13 +490,15 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       if (!EmptyHomeExpert(edge.home_expert)) WaitForDependency(edge.event, 5);
       WaitReplicaEpoch(reinterpret_cast<uint64_t>(ready) + (edge.peer * slots + edge.slot) * kReplicaFlagLineBytes,
                        epoch);
-      const uint32_t qp = record[qp_offset + edge.peer * helpers + worker];
-      if (qp != worker + first_qp) AscendC::Trap();
       auto dst = output + edge.home_expert * elements * sizeof(float);
       auto src = guest + edge.slot * elements * sizeof(float);
-      AddReplicaGradientUdma(dst, src, elements, edge.peer, worker, helpers, scratch, chunk, qp);
+      for (uint32_t part = worker; part < helpers; part += queues.lanes) {
+        const uint32_t qp = record[qp_offset + edge.peer * helpers + part];
+        if (qp != worker + queues.first) AscendC::Trap();
+        AddReplicaGradientUdma(dst, src, elements, edge.peer, part, helpers, scratch, chunk, qp);
+      }
     }
-    if (acknowledge) AcknowledgeGradients(record, ep, home, team, done);
+    if (acknowledge) AcknowledgeGradients(record, ep, home, team, done, queues.lanes);
   }
 #endif
 };
