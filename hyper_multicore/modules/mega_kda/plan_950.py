@@ -28,6 +28,7 @@ from .kda950_tiling import (
     KDA950_A4_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_FP32_BOUNDARY,
+    KDA950_A5_FLAG_FP32_PRODUCTS,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
     KDA950_A6_FLAG_EXTERNAL_STEP,
     KDA950_BF16_GEMM_TILE_M64_N128,
@@ -2267,13 +2268,16 @@ def build_kda950_bwd_plan(
             a5_dht_slot = cp_dht_s
 
     # Wave B2: A5 (chunk_gated_delta_rule_bwd_dhu, MIX 1:2, doTokenMajor=True, skipDh0Clear=True)
+    fp32_products = chunk is not None or bool(fold_beta)
     a5_til, a5_ws = pack_a5_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
         seq_num=seq_num, is_varlen=is_varlen, has_dh0=initial_grad, scale=scale,
-        num_cores=num_cubes,
+        num_cores=num_cubes, fp32_products=fp32_products,
     )
     ws_bytes = max(ws_bytes, a5_ws)
     a5_flags = KDA950_A5_FLAG_DO_TOKEN_MAJOR | KDA950_A5_FLAG_SKIP_DH0_CLEAR
+    if fp32_products:
+        a5_flags |= KDA950_A5_FLAG_FP32_PRODUCTS
     if cp_size == 1 and chunk is not None and (chunk.initial or chunk.final_grad):
         a5_flags |= KDA950_A5_FLAG_FP32_BOUNDARY
     a5_rec = pack_subtask_record(

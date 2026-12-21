@@ -139,6 +139,7 @@ constexpr uint32_t KDA950_A5_FLAG_DO_TOKEN_MAJOR = 1U << 0;
 constexpr uint32_t KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1U << 1;  // bypasses L452 SyncAll<true>()
 
 constexpr uint32_t KDA950_A5_FLAG_FP32_BOUNDARY = 1U << 2;
+constexpr uint32_t KDA950_A5_FLAG_FP32_PRODUCTS = 1U << 3;
 
 // Flag bits for TASK_KDA_FS_BWD_FINALIZE (A6)
 constexpr uint32_t KDA950_A6_FLAG_EXTERNAL_STEP = 1U << 0;

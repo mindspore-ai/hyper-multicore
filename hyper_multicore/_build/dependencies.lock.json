@@ -419,6 +419,14 @@
             ]
           },
           {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a5_fp32_products.patch",
+            "sha256": "e4c95845b408182bd1a72cb28f9bac6ea8de6a0ba96f59af52ecfad304e715b5",
+            "purpose": "Keep A5 recurrent products in FP32 through the CV handoff and the state update",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
             "path": "hyper_multicore/ops/patches/kda_arch35/a6_bwd_finalize_arch35_logical_core.patch",
             "sha256": "59a6ea1c47eaf5766fa70a6a899721e89bcc673b1cd6ef7371d3fb6966a247d6",
             "purpose": "add logicalCore/logicalCores, exit CrossCore credit drain (TASK_L1_FREE + ZB_FREE), logical Stage12 vector binding, and FP32 external-step gradients to arch35 chunk_kda_bwd_finalize",

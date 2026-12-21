@@ -1,0 +1,256 @@
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
+index 0f4ebd3..5dc66ae 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
+@@ -38,7 +38,7 @@
+
+ namespace GDN {
+
+-template <typename DT, int V_DIM>
++template <typename DT, int V_DIM, typename ProductT = DT>
+ class ChunkGatedDeltaRuleBwdDhuCube {
+ public:
+     __aicore__ inline ChunkGatedDeltaRuleBwdDhuCube() = default;
+@@ -121,10 +121,10 @@ public:
+             l0C[1] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_BYTES);
+         }
+         const uint32_t cvStrideBytes =
+-            static_cast<uint32_t>(vecRow_ * V_ * static_cast<int64_t>(sizeof(DT)));
+-        AscendC::LocalTensor<DT> matrixCvBuf[CV_BUFFER_COUNT] = {
+-            resource.ubBuf.template GetBufferByByte<DT>(0),
+-            resource.ubBuf.template GetBufferByByte<DT>(cvStrideBytes)};
++            static_cast<uint32_t>(vecRow_ * V_ * static_cast<int64_t>(sizeof(ProductT)));
++        AscendC::LocalTensor<ProductT> matrixCvBuf[CV_BUFFER_COUNT] = {
++            resource.ubBuf.template GetBufferByByte<ProductT>(0),
++            resource.ubBuf.template GetBufferByByte<ProductT>(cvStrideBytes)};
+         InitPipeFlags();
+
+         const int64_t blockIdx = logicalCore_ >= 0 ? logicalCore_ : static_cast<int64_t>(AscendC::GetBlockIdx());
+@@ -176,7 +176,7 @@ public:
+                     LayoutTagDvState tagDvState = LayoutTagDvState::MakeLayout<DT>(chunkSize_, V_DIM);
+                     LayoutTagDO tagDO = LayoutTagDO::MakeLayout<DT>(
+                         chunkSize_, doTokenMajor_ ? HV_ * V_DIM : V_DIM);
+-                    LayoutTagTermQ tagTermQ = LayoutTagTermQ::MakeLayout<DT>(K_, V_DIM);
++                    LayoutTagTermQ tagTermQ = LayoutTagTermQ::MakeLayout<ProductT>(K_, V_DIM);
+
+                     auto layoutK = tla::MakeLayoutFromTag(tagK);
+                     auto layoutState = tla::MakeLayoutFromTag(tagState);
+@@ -188,7 +188,7 @@ public:
+                     AscendC::GlobalTensor<DT> gmState;
+                     AscendC::GlobalTensor<DT> gmDvState;
+                     AscendC::GlobalTensor<DT> gmDO;
+-                    AscendC::GlobalTensor<DT> gmTermQ;
++                    AscendC::GlobalTensor<ProductT> gmTermQ;
+                     gmK.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(k_) + kBase);
+                     // K 为一次性流式读（组内复用走 L1 kResident，与 L2 无关），
+                     // 禁 L2 防止无收益的写分配驱逐 dh/dv2 生产者-消费者行（fwd_o 先例）
+@@ -199,8 +199,9 @@ public:
+                     gmDO.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dO_) + dOBase);
+                     // dO 同为一次性流式读，禁 L2（见 gmK 注释）
+                     gmDO.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+-                    gmTermQ.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(workspace_) + slotBase +
+-                                            termQWorkspaceOffset_);
++                    // Workspace offsets are expressed in input elements, including for FP32 termQ.
++                    gmTermQ.SetGlobalBuffer(reinterpret_cast<__gm__ ProductT *>(
++                        reinterpret_cast<__gm__ DT *>(workspace_) + slotBase + termQWorkspaceOffset_));
+
+                     auto tensorK = tla::MakeTensor(gmK, layoutK, Catlass::Arch::PositionGM{});
+                     const bool needLoadKResident = !cachedKResidentValid_ || cachedKResidentBase_ != kBase;
+@@ -688,13 +689,13 @@ private:
+     using TileCopyDvState =
+         Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, DT, LayoutTagK, DT, LayoutTagState, DT, LayoutTagDvState>;
+     using TileCopyTermQ =
+-        Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, DT, LayoutTagQGT, DT, LayoutTagDO, DT, LayoutTagTermQ>;
++        Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, DT, LayoutTagQGT, DT, LayoutTagDO, ProductT, LayoutTagTermQ>;
+     using TileCopyTermW =
+         Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, DT, LayoutTagWT, DT, LayoutTagDv2, DT, LayoutTagTermW>;
+     using TileCopyDvStateToUB =
+-        Common::Tile::PackedTileCopyTlaToUB<ArchTag, DT, LayoutTagK, DT, LayoutTagState, DT, LayoutTagDvState>;
++        Common::Tile::PackedTileCopyTlaToUB<ArchTag, DT, LayoutTagK, DT, LayoutTagState, ProductT, LayoutTagDvState>;
+     using TileCopyTermWToUB =
+-        Common::Tile::PackedTileCopyTlaToUB<ArchTag, DT, LayoutTagWT, DT, LayoutTagDv2, DT, LayoutTagTermW>;
++        Common::Tile::PackedTileCopyTlaToUB<ArchTag, DT, LayoutTagWT, DT, LayoutTagDv2, ProductT, LayoutTagTermW>;
+     using ElementAccumulator = typename TileCopyDvState::ElementAccumulator;
+     using CopyL1ToL0A_DvState = typename TileCopyDvState::CopyL1ToL0A;
+     using CopyL1ToL0B_DvState = typename TileCopyDvState::CopyL1ToL0B;
+@@ -761,9 +762,9 @@ private:
+     static constexpr auto L1B_LAYOUT_DV2 =
+         tla::MakeLayout<DT, LayoutTagL1B_TermW>(tla::Int<CHUNK_MAX>{}, tla::Int<V_DIM>{});
+     static constexpr auto UB_LAYOUT_DVSTATE_CV =
+-        tla::MakeLayout<DT, LayoutTagDvState>(tla::Int<CHUNK_MAX>{}, tla::Int<V_DIM>{});
++        tla::MakeLayout<ProductT, LayoutTagDvState>(tla::Int<CHUNK_MAX>{}, tla::Int<V_DIM>{});
+     static constexpr auto UB_LAYOUT_TERMW_CV =
+-        tla::MakeLayout<DT, LayoutTagTermW>(tla::Int<K_DIM>{}, tla::Int<V_DIM>{});
++        tla::MakeLayout<ProductT, LayoutTagTermW>(tla::Int<K_DIM>{}, tla::Int<V_DIM>{});
+     static constexpr uint32_t K_RESIDENT_BUFFER_COUNT = BUFFER_COUNT_2;
+     static constexpr uint32_t W_RESIDENT_BUFFER_COUNT = BUFFER_COUNT_2;
+     static constexpr uint32_t L1A_SCRATCH_BUFFER_COUNT = HEADS_PER_TASK;
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+index d9dff21..c4d64d5 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+@@ -297,8 +297,11 @@ __simd_vf__ inline void MulRowsByFactorsAddCastOutRegbase(__ubuf__ DT *dst, __ub
+     }
+ }
+
+-template <typename DT, typename GT, int USE_GK>
++template <typename DT, typename GT, int USE_GK, typename ProductT = DT>
+ class ChunkGatedDeltaRuleBwdDhuVector {
++    // This specialization is for the embedded BF16 KDA scan (K=V=128, C=64).
++    static constexpr bool FP32_PRODUCTS = std::is_same<ProductT, float>::value;
++    static_assert(!FP32_PRODUCTS || (USE_GK == 1 && std::is_same<DT, bfloat16_t>::value));
+ public:
+     __aicore__ inline ChunkGatedDeltaRuleBwdDhuVector() = default;
+
+@@ -380,11 +383,11 @@ public:
+         const int64_t outputRows = vecRow_ > 16 ? vecRow_ : 16;
+         const int64_t outputElems = outputRows * (K_ > V_ ? K_ : V_);
+         if constexpr (std::is_same<DT, bfloat16_t>::value) {
+-            pipe_->InitBuffer(matrixCvPing_, vecRow_ * V_ * static_cast<int64_t>(sizeof(DT)));
+-            pipe_->InitBuffer(matrixCvPong_, vecRow_ * V_ * static_cast<int64_t>(sizeof(DT)));
++            pipe_->InitBuffer(matrixCvPing_, vecRow_ * V_ * static_cast<int64_t>(sizeof(ProductT)));
++            pipe_->InitBuffer(matrixCvPong_, vecRow_ * V_ * static_cast<int64_t>(sizeof(ProductT)));
+         }
+-        pipe_->InitBuffer(qInputPing_, inputElems * static_cast<int64_t>(sizeof(DT)));
+-        pipe_->InitBuffer(qInputPong_, inputElems * static_cast<int64_t>(sizeof(DT)));
++        pipe_->InitBuffer(qInputPing_, inputElems * static_cast<int64_t>(sizeof(ProductT)));
++        pipe_->InitBuffer(qInputPong_, inputElems * static_cast<int64_t>(sizeof(ProductT)));
+         pipe_->InitBuffer(gInputPing_, gateElems_ * static_cast<int64_t>(sizeof(GT)));
+         pipe_->InitBuffer(gInputPong_, gateElems_ * static_cast<int64_t>(sizeof(GT)));
+         pipe_->InitBuffer(outputPing_, outputElems * static_cast<int64_t>(sizeof(DT)));
+@@ -401,11 +404,13 @@ public:
+             pipe_->InitBuffer(dvGateFactorAllFp32_,
+                               HEADS_PER_TASK * gateElems_ * static_cast<int64_t>(sizeof(float)));
+         }
+-        pipe_->InitBuffer(outFp32Buf_, inputElems * static_cast<int64_t>(sizeof(float)));
++        if constexpr (!FP32_PRODUCTS) {
++            pipe_->InitBuffer(outFp32Buf_, inputElems * static_cast<int64_t>(sizeof(float)));
++        }
+
+         if constexpr (std::is_same<DT, bfloat16_t>::value) {
+-            matrixCvBuf_[0] = matrixCvPing_.template Get<DT>();
+-            matrixCvBuf_[1] = matrixCvPong_.template Get<DT>();
++            matrixCvBuf_[0] = matrixCvPing_.template Get<ProductT>();
++            matrixCvBuf_[1] = matrixCvPong_.template Get<ProductT>();
+         }
+         qInputBuf_[0] = qInputPing_.template Get<DT>();
+         qInputBuf_[1] = qInputPong_.template Get<DT>();
+@@ -704,9 +709,17 @@ public:
+                         const int64_t curRows = Min(vecRow_, chunkInfo.chunkLen - rowOffset);
+                         const int64_t rowElems = rowOffset * V_;
+                         const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+-                        AscendC::LocalTensor<float> outFp32 = outFp32Buf_.template Get<float>();
++                        AscendC::LocalTensor<float> outFp32;
++                        if constexpr (!FP32_PRODUCTS) {
++                            outFp32 = outFp32Buf_.template Get<float>();
++                        }
+                         uint32_t dvIdx = 0;
+-                        if constexpr (std::is_same<DT, bfloat16_t>::value) {
++                        if constexpr (FP32_PRODUCTS) {
++                            // Keep the CV slot until the sum has been cast to the BF16 dv2 output.
++                            dvIdx = CopyInRows(dvGm_, qInputBuf_[curQInputPingPong_], dvBase + rowElems, elems);
++                            AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(MATRIX_CV_AIC_TO_AIV_FLAG_BEGIN + cvListId);
++                            outFp32 = matrixCvBuf_[cvListId];
++                        } else if constexpr (std::is_same<DT, bfloat16_t>::value) {
+                             const bool useGmDvState = V_ == 256 && chunkInfo.chunkLen > 64;
+                             if (useGmDvState) {
+                                 const uint32_t dvStateIdx = CopyInRows(
+@@ -766,6 +779,10 @@ public:
+                                 static_cast<uint16_t>(elems));
+                             AscendC::PipeBarrier<PIPE_V>();
+                             CopyOutFp32Rows(dv2Gm_, outFp32, dvBase + rowElems, elems);
++                            if constexpr (FP32_PRODUCTS) {
++                                AscendC::CrossCoreSetFlag<0x4, PIPE_V>(MATRIX_CV_AIV_TO_AIC_FLAG_BEGIN + cvListId);
++                                cvListId ^= 1U;
++                            }
+                         }
+                     }
+                     Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecToCubeFlag_);
+@@ -780,17 +797,28 @@ public:
+                     const int64_t workspaceBase = WorkspaceBase(coreIdx, workspaceSlot);
+                     const int64_t stateBase = StateWorkspaceFloatOffset(workspaceBase, 0);
+                     const int64_t termQBase = workspaceBase + termQWorkspaceOffset_;
+-                    AscendC::LocalTensor<float> termQFp32 = qFp32Buf_.template Get<float>();
+-                    AscendC::LocalTensor<float> outFp32 = outFp32Buf_.template Get<float>();
++                    AscendC::LocalTensor<float> termQFp32;
++                    AscendC::LocalTensor<float> outFp32;
++                    if constexpr (!FP32_PRODUCTS) {
++                        termQFp32 = qFp32Buf_.template Get<float>();
++                        outFp32 = outFp32Buf_.template Get<float>();
++                    }
+                     uint32_t cvListId = 0;
+
+                     for (int64_t rowOffset = 0; rowOffset < K_; rowOffset += vecRow_) {
+                         const int64_t curRows = Min(vecRow_, K_ - rowOffset);
+                         const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                         const int64_t rowElems = rowOffset * V_;
+-                        const uint32_t termQIdx = CopyInRows(
+-                            workspaceGm_, qInputBuf_[curQInputPingPong_], termQBase + rowElems, elems);
+-                        CastInputRows(termQFp32, qInputBuf_[termQIdx], elems, termQIdx);
++                        uint32_t termQIdx;
++                        if constexpr (FP32_PRODUCTS) {
++                            termQFp32 = qInputBuf_[curQInputPingPong_].template ReinterpretCast<float>();
++                            termQIdx = CopyInRows(workspaceStateGm_, termQFp32, termQBase / 2 + rowElems, elems);
++                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[termQIdx]);
++                        } else {
++                            termQIdx = CopyInRows(
++                                workspaceGm_, qInputBuf_[curQInputPingPong_], termQBase + rowElems, elems);
++                            CastInputRows(termQFp32, qInputBuf_[termQIdx], elems, termQIdx);
++                        }
+                         // termW 填充（CV 握手 / GM 读）所有路径必须执行：
+                         // 驻留态跳过它会导致 AIV 不消费 CV tile、mode-4 握手失衡
+                         uint32_t stateIdx = 0;
+@@ -798,7 +826,10 @@ public:
+                             stateIdx = CopyInStateRows(
+                                 stateBuf_[curStatePingPong_], stateBase + rowElems, elems);
+                         }
+-                        if constexpr (std::is_same<DT, bfloat16_t>::value) {
++                        if constexpr (FP32_PRODUCTS) {
++                            AscendC::CrossCoreWaitFlag<0x4, PIPE_V>(MATRIX_CV_AIC_TO_AIV_FLAG_BEGIN + cvListId);
++                            outFp32 = matrixCvBuf_[cvListId];
++                        } else if constexpr (std::is_same<DT, bfloat16_t>::value) {
+                             const bool useGmTermW = V_ == 256 && chunkInfo.chunkLen > 64;
+                             if (useGmTermW) {
+                                 const int64_t termWBase = workspaceBase + termWWorkspaceOffset_;
+@@ -836,6 +867,7 @@ public:
+                                 (__ubuf__ float *)reinterpret_cast<uint64_t>(outFp32.GetPhyAddr()),
+                                 scaleLocal, static_cast<uint16_t>(elems));
+                             AscendC::PipeBarrier<PIPE_V>();
++                            ReleaseProducts(termQIdx, cvListId);
+                             continue;
+                         }
+                         AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
+@@ -850,6 +882,7 @@ public:
+                             (__ubuf__ float *)reinterpret_cast<uint64_t>(outFp32.GetPhyAddr()),
+                             scaleLocal, static_cast<uint16_t>(elems));
+                         AscendC::PipeBarrier<PIPE_V>();
++                        ReleaseProducts(termQIdx, cvListId);
+                         CopyOutStateRows(stateIdx, stateFp32, stateBase + rowElems, elems);
+                     }
+                 }
+@@ -969,6 +1002,16 @@ private:
+         return inputIdx;
+     }
+
++    __aicore__ inline void ReleaseProducts(uint32_t termQIdx, uint32_t &cvListId)
++    {
++        if constexpr (FP32_PRODUCTS) {
++            // Both products are read directly by the VF. Only now can MTE2 and FIX refill them.
++            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[termQIdx]);
++            AscendC::CrossCoreSetFlag<0x4, PIPE_V>(MATRIX_CV_AIV_TO_AIC_FLAG_BEGIN + cvListId);
++            cvListId ^= 1U;
++        }
++    }
++
+     __aicore__ inline void CastInputRows(AscendC::LocalTensor<float> dstTensor, AscendC::LocalTensor<DT> srcTensor,
+                                          uint32_t elements, uint32_t inputIdx)
+     {
+@@ -1241,7 +1284,7 @@ private:
+     AscendC::TBuf<AscendC::TPosition::VECCALC> dvGateFactorAllFp32_;
+     AscendC::TBuf<AscendC::TPosition::VECCALC> outFp32Buf_;
+
+-    AscendC::LocalTensor<DT> matrixCvBuf_[CV_BUFFER_COUNT];
++    AscendC::LocalTensor<ProductT> matrixCvBuf_[CV_BUFFER_COUNT];
+     AscendC::LocalTensor<DT> qInputBuf_[BUFFER_COUNT];
+     AscendC::LocalTensor<GT> gateInputBuf_[BUFFER_COUNT];
+     AscendC::LocalTensor<DT> outputBuf_[BUFFER_COUNT];

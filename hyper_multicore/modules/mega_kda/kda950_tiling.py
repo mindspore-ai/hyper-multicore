@@ -28,6 +28,7 @@ KDA950_A4_FLAG_DO_TOKEN_MAJOR = 1 << 0
 KDA950_A5_FLAG_DO_TOKEN_MAJOR = 1 << 0
 KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1 << 1
 KDA950_A5_FLAG_FP32_BOUNDARY = 1 << 2
+KDA950_A5_FLAG_FP32_PRODUCTS = 1 << 3
 KDA950_A6_FLAG_EXTERNAL_STEP = 1 << 0
 KDA950_SHORTCONV_FLAG_VARLEN = 1 << 0
 KDA950_SHORTCONV_FLAG_HAS_CONV_STATE = 1 << 1
@@ -797,6 +798,7 @@ def pack_a5_tiling(
     scale: float,
     num_cores: int,
     ub_size: int = ARCH35_UB_SIZE_BYTES,
+    fp32_products: bool = False,
 ) -> tuple[bytes, int]:
     """Pack A5 (chunk_gated_delta_rule_bwd_dhu arch35) tiling matching FLA GetVecRow & WorkspaceTiling.
 
@@ -842,11 +844,14 @@ def pack_a5_tiling(
 
     def _vec_tile_bytes(row: int) -> int:
         out_r = max(row, 16)
+        # TermQ shares the input pair. FP32 CV data is consumed in-place,
+        # eliminating the temporary conversion buffer for dvState/termW.
+        itemsize = 4 if fp32_products else 2
         return (
-            2 * align_up(row * 128 * 2, 32)
+            2 * align_up(row * 128 * itemsize, 32)
             + 2 * align_up(out_r * 128 * 2, 32)
-            + 2 * align_up(row * 128 * 4, 32)
-            + 2 * align_up(row * 128 * 2, 32)
+            + (1 if fp32_products else 2) * align_up(row * 128 * 4, 32)
+            + 2 * align_up(row * 128 * itemsize, 32)
         )
 
     row = 128
@@ -867,9 +872,10 @@ def pack_a5_tiling(
     t.qgWorkspaceElems = 64 * 128
     t.stateWorkspaceElems = align_up(128 * 128 * 4, 32) // 2
     t.dvStateWorkspaceElems = 64 * 128
-    t.termQWorkspaceElems = 128 * 128
+    t.termQWorkspaceElems = 128 * 128 * (2 if fp32_products else 1)
     t.dv2WorkspaceElems = 0
-    t.termWWorkspaceElems = 128 * 128
+    # FP32 specialization always uses direct L0C -> UB for V=128 and chunk=64.
+    t.termWWorkspaceElems = 0 if fp32_products else 128 * 128
 
     off = 0
     t.qgWorkspaceOffset = off

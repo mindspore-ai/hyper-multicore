@@ -644,6 +644,16 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 
   __aicore__ __attribute__((noinline)) void RunA5BwdDhu(const Kda950SubtaskRecord &rec,
                                                         uint32_t logicalCore, uint32_t logicalCount) {
+    if ((rec.flags & KDA950_A5_FLAG_FP32_PRODUCTS) != 0U) {
+      RunA5Products<float>(rec, logicalCore, logicalCount);
+    } else {
+      RunA5Products<bfloat16_t>(rec, logicalCore, logicalCount);
+    }
+  }
+
+  template <typename ProductT>
+  __aicore__ __attribute__((noinline)) void RunA5Products(const Kda950SubtaskRecord &rec,
+                                                         uint32_t logicalCore, uint32_t logicalCount) {
     GDN::ChunkGatedDeltaRuleBwdDhuTilingData tiling{};
     UnpackTiling(rec.tiling_bytes, tiling);
     GM_ADDR wsBase = BufPtr(rec.buf_idx[12]);
@@ -653,7 +663,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 
 #ifdef __DAV_CUBE__
     (void)skipDh0Clear;
-    GDN::ChunkGatedDeltaRuleBwdDhuCube<bfloat16_t, 128> cube;
+    GDN::ChunkGatedDeltaRuleBwdDhuCube<bfloat16_t, 128, ProductT> cube;
     cube.Init(BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
               BufPtr(rec.buf_idx[3]), BufPtr(rec.buf_idx[9]), BufPtr(rec.buf_idx[11]),
               BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]), ws, &tiling, doTokenMajor,
@@ -662,7 +672,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 #else
     (void)doTokenMajor;
     AscendC::TPipe pipe;
-    GDN::ChunkGatedDeltaRuleBwdDhuVector<bfloat16_t, float, 1> vec;
+    GDN::ChunkGatedDeltaRuleBwdDhuVector<bfloat16_t, float, 1, ProductT> vec;
     vec.Init(BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[4]), BufPtr(rec.buf_idx[5]),
              BufPtr(rec.buf_idx[6]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
              BufPtr(rec.buf_idx[9]), BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]),
