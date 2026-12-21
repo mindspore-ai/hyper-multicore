@@ -107,6 +107,26 @@ A3 BF16 使用默认的 `route_mode="exact"` 和 Host 规划。Ascend 950 MXFP8 
 
 Host 规划省略倍率时按成本自动决策。显式设置倍率后，每卡硬上限为 `ceil(T × factor / P)`。原属峰值超限时，必须找到并执行满足限制的布局，即使净收益非正，找不到则报错。
 
+### 独立 K64 设备规划
+
+只需要专家配额时，可以复用 HotReplica 的设备规划，交给调用方完成权重、梯度和 token 通信。每个设备创建一次规划器，后续各层在同一流上复用。此接口不创建进程组、通信窗口或专家权重池。
+
+```python
+from hyper_multicore.experimental import HotReplicaPlanner
+
+planner = HotReplicaPlanner(replica_slots_per_rank=2).bind_device(
+    ep_size=8, num_experts=16, top_k=6, hidden_size=5120,
+    token_bound=4096, receive_factor=1.3, device=counts.device,
+)
+placement = planner.plan(counts, rank)
+physical_counts = placement.dispatch_counts
+guest_ids = placement.copies_by_rank
+```
+
+- 各卡提供相同的 INT32 设备矩阵 `counts[来源卡, 逻辑专家]`。调用方应先验证每行来自不重复的 Top-K 选择，行和等于本卡 token 数乘 K，且 token 数不超过上界。K 取值为 1 到逻辑专家数。使用已有通用 K64 算子，不使用 Top8 专用归约。
+- `physical_counts` 每行按目标卡排列，卡内依次是原属专家、借入槽。`guest_ids[目标卡, 借入槽]` 为逻辑专家号，空槽为 -1。空槽可以在有效槽之前。两项输出均留在设备上，调用方负责将配额映射回 token。
+- 按整数百分比指定接收倍率。实际接收受全组平均负载和工作区上限约束。过小的倍率或不可达的拓扑可能无法满足 K64 切分。默认拓扑假设单机全互通，其他拓扑应显式传入 `rank_nodes` 和 `mte_edges`。
+
 ### MoonEPPlanner
 
 在 Ascend 950 上与 PanGu MoonEP 做逐位对照时，设置 `expert_placement=MoonEPPlanner()`。该策略只使用 MegaMoE 的设备计数、规划与通信资源，无需安装 PanGu 或额外创建通信窗口。以下示例使用 EP8，每卡 6 个原属专家。

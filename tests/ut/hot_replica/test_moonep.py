@@ -131,3 +131,29 @@ def test_ordered_reduction_never_falls_back_to_pairwise(monkeypatch):
     with pytest.raises(RuntimeError, match="invalid mapping"):
         replica_execution._reduce_topk(spec, rows, mapping.long(), strict_top8=True)
     fallback.assert_called_once()
+
+
+@pytest.mark.parametrize("k", [2, 4, 6, 8, 12])
+def test_independent_k64_planner(monkeypatch, k):
+    """The public route reuses topology and never selects the ordered Top8 ABI."""
+    from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route
+
+    monkeypatch.setattr(mx_fixed_route, "device_ub_bytes", lambda _: 192 * 1024)
+    wire = torch.zeros(8, 35, dtype=torch.int32)
+    copies = torch.full((8, 2), -1, dtype=torch.int32)
+    prepare = Mock(return_value=(wire, copies, None, None))
+    monkeypatch.setattr(mx_fixed_route.multicore_ops, "capacity_replica_route", prepare)
+    plan = HotReplicaPlanner(replica_slots_per_rank=2).bind_device(
+        ep_size=8, num_experts=16, top_k=k, hidden_size=5120, token_bound=4096,
+        receive_factor=1.3, device="cpu")
+    counts = torch.full((8, 16), k, dtype=torch.int32)
+    placement = plan.plan(counts, 3)
+    assert placement.copies_by_rank is copies and placement.dispatch_counts.shape == (8, 32)
+    args, kwargs = prepare.call_args
+    assert torch.equal(args[0][:, 3:], counts) and args[0][:, 1].tolist() == [16] * 8
+    assert args[3:] == (3, 192 * 1024, (4096 * k * 130 + 99) // 100, 4096, k, 5120, 130, 2, False)
+    assert not kwargs["moon"]
+    with pytest.raises(ValueError, match="INT32"):
+        plan.plan(counts.long(), 3)
+    with pytest.raises(ValueError, match="rank"):
+        plan.plan(counts, 8)

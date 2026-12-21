@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plan MXFP8 source suffixes without splitting a 64-row reduction group."""
 
+from dataclasses import dataclass
+
 import torch
 
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch import ops as multicore_ops
 from ..route import _upload_route_tensor
+from .planner.hot_replica import replica_slot_budget
+from .planner.receive import receive_limit, receive_percent
 
 # The count header carries only the physical layout choice. All ranks run
 # the same K64 planner, including the capacity repair pass.
@@ -48,3 +52,61 @@ class MXDeviceReplicaRoute:
             self.receive_percent, self.slots, prefix, moon=self.moon,
             preserve_token_order=self.preserve_token_order,
         )
+
+
+@dataclass(frozen=True)
+class DevicePlacement:
+    """Source quotas in [destination, home | guest] order and logical guest IDs (-1 if empty)."""
+
+    dispatch_counts: torch.Tensor
+    copies_by_rank: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _RouteGeometry:
+    ep_size: int
+    local_experts: int
+    max_receive_rows: int
+    max_local_num_tokens: int
+    top_k: int
+
+
+class K64DevicePlanner:
+    """Reuse the standalone HotReplica K64 worker without the MegaMoE executor."""
+
+    def __init__(self, peers, experts, top_k, hidden, bound, factor, slots, device, nodes, edges):
+        if (any(type(x) is not int or x < 1 for x in (peers, experts, top_k, hidden, bound))
+                or not 2 <= peers <= 4095 or experts % peers or top_k > experts
+                or bound * max(hidden, top_k * peers) >= 2**31):
+            raise ValueError("Invalid K64 placement geometry")
+        percent = receive_percent(factor)
+        if percent is None:
+            raise ValueError("K64 placement requires an explicit receive_factor")
+        cap = receive_limit(percent, bound * top_k, 1)
+        if cap * hidden >= 2**31:
+            raise ValueError("K64 receive offsets exceed INT32")
+        nodes = tuple(nodes) or (0,) * peers
+        if (len(nodes) != peers or any(type(n) is not int or not 0 <= n < 2**31 for n in nodes)
+                or (edges and (len(edges) != peers or any(len(row) != peers for row in edges)
+                               or any(v not in (0, 1) for row in edges for v in row)))):
+            raise ValueError("Invalid K64 rank topology")
+        self.geometry = _RouteGeometry(peers, experts // peers, cap, bound, top_k)
+        self.hidden_size = hidden
+        self.route = MXDeviceReplicaRoute(
+            self.geometry, nodes, device, mte_edges=edges, receive_percent=percent,
+            slots=replica_slot_budget(experts // peers, slots), preserve_token_order=True,
+        )
+
+    def plan(self, counts_by_source: torch.Tensor, rank: int) -> DevicePlacement:
+        """Plan validated counts on the current stream. No host read or communication."""
+        spec = self.geometry
+        counts = counts_by_source
+        if (type(rank) is not int or not 0 <= rank < spec.ep_size or counts.dtype != torch.int32
+                or counts.device != self.route.native_inputs[0].device
+                or counts.shape != (spec.ep_size, spec.ep_size * spec.local_experts)):
+            raise ValueError("K64 requires a valid rank and INT32 [EP, experts] counts on the bound device")
+        tokens = counts.sum(1, keepdim=True, dtype=torch.int32) // spec.top_k
+        zeros = torch.zeros_like(tokens)
+        packet = torch.cat((zeros, tokens, zeros, counts), dim=1)
+        wire, copies, _, _ = self.route.prepare(packet, rank, self.hidden_size, False)
+        return DevicePlacement(wire[:, 3:], copies)

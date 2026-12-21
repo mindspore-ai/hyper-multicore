@@ -95,6 +95,40 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_prepared_fused_route_uses_external_binding(self):
+        """Build fresh token metadata while retaining the caller's physical weights."""
+        from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute
+
+        engine = MegaMoeExperts(
+            hidden_size=5120, intermediate_size=2304, num_experts=24, top_k=6, precision="mxfp8",
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device",
+                                               fuse_route_metadata=True, device_route_token_bound=4096),
+        )
+        hidden = torch.empty(2, 5120)
+        ids = torch.arange(12, dtype=torch.int32).reshape(2, 6)
+        scores = torch.ones_like(ids, dtype=torch.float32)
+        binding = SimpleNamespace(home_experts=2)
+        prepared = common_invocation.PreparedExpertInvocation(ids, None, binding)
+        resources = Mock(placement=None)
+        resources.spec.fuse_route_metadata = True
+        resources.prepare_fused_route.return_value = PreparedTopKRoute(None, ids, ids, None)
+        with (closing(engine), patch.object(engine, "_validate_tensors"),
+              patch.object(engine, "_get_execution_resources", return_value=resources),
+              patch.object(torch, "npu", create=True) as npu,
+              patch.object(engine._backend, "forward") as forward):
+            npu.is_current_stream_capturing.return_value = False
+            engine.forward(hidden, ids, scores, expert_weights=(hidden, hidden), prepared=prepared)
+            resources.prepare_fused_route.assert_called_once()
+            self.assertIs(resources.prepare_fused_route.call_args.args[1], ids)
+            self.assertIs(forward.call_args.args[-1].weight_binding, binding)
+            self.assertTrue(forward.call_args.kwargs["managed"])
+            prepared.counts_by_source = ids
+            with self.assertRaisesRegex(ValueError, "fuse_route_metadata=False"):
+                engine.forward(hidden, ids, scores, expert_weights=(hidden, hidden), prepared=prepared)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_fp32_weight_gradient_plan_has_a_separate_cache_entry(self) -> None:
         """FP32 gradient plans cannot change a retained ordinary BF16 plan."""
         resources = self._cache_resources(256, automatic=True)
