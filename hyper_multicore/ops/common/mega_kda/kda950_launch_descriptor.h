@@ -141,6 +141,9 @@ constexpr uint32_t KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1U << 1;  // bypasses L452 Sy
 constexpr uint32_t KDA950_A5_FLAG_FP32_BOUNDARY = 1U << 2;
 constexpr uint32_t KDA950_A5_FLAG_FP32_PRODUCTS = 1U << 3;
 
+// A2 and CP transition records have no exp-domain field in the packed tiling.
+constexpr uint32_t KDA950_FLAG_NATURAL_GK = 1U << 7;
+
 // Flag bits for TASK_KDA_FS_BWD_FINALIZE (A6)
 constexpr uint32_t KDA950_A6_FLAG_EXTERNAL_STEP = 1U << 0;
 

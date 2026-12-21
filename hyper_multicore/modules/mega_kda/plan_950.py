@@ -29,6 +29,7 @@ from .kda950_tiling import (
     KDA950_A5_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_FP32_BOUNDARY,
     KDA950_A5_FLAG_FP32_PRODUCTS,
+    KDA950_FLAG_NATURAL_GK,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
     KDA950_A6_FLAG_EXTERNAL_STEP,
     KDA950_BF16_GEMM_TILE_M64_N128,
@@ -465,6 +466,7 @@ def build_kda950_fwd_plan(
     if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
         raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
     prepared = bool(fold_beta or external_step)
+    gate_flags = KDA950_FLAG_NATURAL_GK if prepared else 0
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -763,7 +765,7 @@ def build_kda950_fwd_plan(
                 pp_hm_dst = cp_send_s if use_direct_merge else cp_hm_s
                 pp_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_TRANSITION),
-                    flags=0,
+                    flags=gate_flags,
                     buf_indices=[FWD_BUF_KG, FWD_BUF_W, FWD_BUF_U, FWD_BUF_GK, pp_hm_dst, FWD_BUF_WORKSPACE],
                     extra_u64=[group_ws_off],
                     tiling_bytes=pp_til,
@@ -1156,7 +1158,7 @@ def build_kda950_fwd_plan(
         ws_cursor = align_up(group_ws_off + group_ws_max, 512)
         a2_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_FWD_H),
-            flags=KDA950_A2_FLAG_STORE_FINAL if store_final_state else 0,
+            flags=gate_flags | (KDA950_A2_FLAG_STORE_FINAL if store_final_state else 0),
             buf_indices=[
                 FWD_BUF_KG, FWD_BUF_W, FWD_BUF_U, FWD_BUF_GK,
                 a2_init_slot, cu_slot, ci_slot,
@@ -1463,6 +1465,7 @@ def build_kda950_bwd_plan(
     if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
         raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
     prepared = bool(fold_beta or external_step)
+    gate_flags = KDA950_FLAG_NATURAL_GK if prepared else 0
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -1780,7 +1783,7 @@ def build_kda950_bwd_plan(
         ws_bytes = max(ws_bytes, a2_ws)
         a2_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_FWD_H),
-            flags=0,
+            flags=gate_flags,
             buf_indices=[
                 BWD_BUF_KG, BWD_BUF_W, BWD_BUF_DV_CONV, BWD_BUF_GK,
                 r2_init_slot, cu_slot, ci_slot,
@@ -1884,7 +1887,7 @@ def build_kda950_bwd_plan(
                 pp_bwd_dst = cp_send_s if use_direct_merge else cp_dhm_s
                 pp_bwd_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_BWD_INIT),
-                    flags=KDA950_CP_FLAG_DO_TOKEN_MAJOR,
+                    flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR,
                     buf_indices=[
                         BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
                         BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,
@@ -2272,7 +2275,7 @@ def build_kda950_bwd_plan(
     a5_til, a5_ws = pack_a5_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
         seq_num=seq_num, is_varlen=is_varlen, has_dh0=initial_grad, scale=scale,
-        num_cores=num_cubes, fp32_products=fp32_products,
+        num_cores=num_cubes, fp32_products=fp32_products, natural_gk=prepared,
     )
     ws_bytes = max(ws_bytes, a5_ws)
     a5_flags = KDA950_A5_FLAG_DO_TOKEN_MAJOR | KDA950_A5_FLAG_SKIP_DH0_CLEAR

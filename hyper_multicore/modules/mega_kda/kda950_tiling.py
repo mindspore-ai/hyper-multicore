@@ -29,6 +29,7 @@ KDA950_A5_FLAG_DO_TOKEN_MAJOR = 1 << 0
 KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1 << 1
 KDA950_A5_FLAG_FP32_BOUNDARY = 1 << 2
 KDA950_A5_FLAG_FP32_PRODUCTS = 1 << 3
+KDA950_FLAG_NATURAL_GK = 1 << 7
 KDA950_A6_FLAG_EXTERNAL_STEP = 1 << 0
 KDA950_SHORTCONV_FLAG_VARLEN = 1 << 0
 KDA950_SHORTCONV_FLAG_HAS_CONV_STATE = 1 << 1
@@ -510,7 +511,7 @@ def pack_a1_tiling(
         gateMode=0 if external_step else 2,
         outputMode=2 if output_save else 1,
         pipelineVariant=0,
-        useExp2=True,
+        useExp2=use_qk_l2norm,
     )
     # One FP32 band buffer per active A1 slot, shared by V1 and C2.
     # Four slots and (3 + 4 + 5 + 6) matrices of 16 x 128 per slot.
@@ -799,6 +800,7 @@ def pack_a5_tiling(
     num_cores: int,
     ub_size: int = ARCH35_UB_SIZE_BYTES,
     fp32_products: bool = False,
+    natural_gk: bool = False,
 ) -> tuple[bytes, int]:
     """Pack A5 (chunk_gated_delta_rule_bwd_dhu arch35) tiling matching FLA GetVecRow & WorkspaceTiling.
 
@@ -835,7 +837,7 @@ def pack_a5_tiling(
     t.isVariable = 1 if is_varlen else 0
     t.hasDh0 = 1 if has_dh0 else 0
     t.hasGk = 1
-    t.useExp2 = 1
+    t.useExp2 = 0 if natural_gk else 1
     t.stateVFirst = 0
 
     # Exact FLA GetVecRow() for K=V=128 bf16 + fp32 gk on arch35 (enforcing row >= 16 L0C fractal alignment).
@@ -936,7 +938,7 @@ def pack_a6_tiling(
     t.hasQkL2Norm = 1 if has_qk_l2norm else 0
     t.safeGate = 1
     t.useGateInKernel = 1
-    t.useExp2 = 1
+    t.useExp2 = int(has_qk_l2norm)
     t.stateVFirst = 0
     t.outputTokenMajor = 1 if output_token_major else 0
     t.qkTokenMajor = 1 if qk_token_major else 0

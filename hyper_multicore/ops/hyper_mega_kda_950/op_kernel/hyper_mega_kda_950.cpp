@@ -391,10 +391,10 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     if ((rec.flags & KDA950_A1_FLAG_EXTERNAL_STEP) != 0U) {
       if (outputSave) {
         RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::PrecomputedStep,
-                                             true, false, OutputMode::Save>, float>(args);
+                                             false, false, OutputMode::Save>, float>(args);
       } else {
         RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::PrecomputedStep,
-                                             true, false, OutputMode::Recompute>, float>(args);
+                                             false, false, OutputMode::Recompute>, float>(args);
       }
     } else if (betaSigmoid) {
       if (normL2) {
@@ -408,10 +408,10 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
       } else {
         if (outputSave) {
           RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Sigmoid, GateMode::SafeSigmoid,
-                                               true, true, OutputMode::Save>>(args);
+                                               false, true, OutputMode::Save>>(args);
         } else {
           RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Sigmoid, GateMode::SafeSigmoid,
-                                               true, true, OutputMode::Recompute>>(args);
+                                               false, true, OutputMode::Recompute>>(args);
         }
       }
     } else {
@@ -426,18 +426,18 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
       } else {
         if (outputSave) {
           RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::SafeSigmoid,
-                                               true, true, OutputMode::Save>>(args);
+                                               false, true, OutputMode::Save>>(args);
         } else {
           RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::SafeSigmoid,
-                                               true, true, OutputMode::Recompute>>(args);
+                                               false, true, OutputMode::Recompute>>(args);
         }
       }
     }
   }
 
-  template <bool STORE_FINAL>
+  template <bool STORE_FINAL, bool USE_EXP2>
   __aicore__ __attribute__((noinline)) void RunA2WithPolicy(const GDN::FwdHKernelArgs &args) {
-    using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::KEY_GK, true, true, STORE_FINAL, false>;
+    using Policy = GDN::FwdHCompilePolicy<GDN::FwdHGateMode::KEY_GK, USE_EXP2, true, STORE_FINAL, false>;
 #ifdef __DAV_CUBE__
     const bool hasCubeWork = args.tiling.useInitialState || STORE_FINAL ||
                              args.tiling.seqlen > static_cast<uint32_t>(GDN::FWD_H_CHUNK);
@@ -504,11 +504,20 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     GM_ADDR wsBase = BufPtr(rec.buf_idx[10]);
     args.workspace = wsBase != nullptr ? (wsBase + rec.extra_u64[0]) : nullptr;
 
+    const bool naturalGk = (rec.flags & KDA950_FLAG_NATURAL_GK) != 0U;
     if ((rec.flags & KDA950_A2_FLAG_STORE_FINAL) != 0U || args.tiling.storeFinalState) {
       args.tiling.storeFinalState = true;
-      RunA2WithPolicy<true>(args);
+      if (naturalGk) {
+        RunA2WithPolicy<true, false>(args);
+      } else {
+        RunA2WithPolicy<true, true>(args);
+      }
     } else {
-      RunA2WithPolicy<false>(args);
+      if (naturalGk) {
+        RunA2WithPolicy<false, false>(args);
+      } else {
+        RunA2WithPolicy<false, true>(args);
+      }
     }
   }
 
@@ -969,7 +978,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     GDN::PpFwdCube cube(ctx);
     cube.Run();
 #else
-    GDN::PpFwdVector vec(ctx);
+    GDN::PpFwdVector vec(ctx, (rec.flags & KDA950_FLAG_NATURAL_GK) != 0U);
     vec.Run();
 #endif
   }
@@ -1099,7 +1108,8 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     AscendC::TPipe pipe;
     CP::PreProcessBwdKernelMergedVector<bfloat16_t, float> vec;
     vec.Init(qPtr, kPtr, wPtr, doPtr, dvPtr, nullptr, gkPtr, nullptr, dhmPtr, wsPtr, til,
-             static_cast<int32_t>(logicalCore), doTokenMajor, t.headOffset, t.totalHeads, rec.extra_u64[1] != 0ULL);
+             static_cast<int32_t>(logicalCore), doTokenMajor, t.headOffset, t.totalHeads, rec.extra_u64[1] != 0ULL,
+             (rec.flags & KDA950_FLAG_NATURAL_GK) != 0U);
     vec.InitBuffer(&pipe);
     vec.Process();
     pipe.Destroy();

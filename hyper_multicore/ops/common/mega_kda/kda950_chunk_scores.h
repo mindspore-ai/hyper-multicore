@@ -30,7 +30,7 @@ __aicore__ inline AscendC::GlobalTensor<float> Payload(const PrepareKernelArgs &
 #ifndef __DAV_CUBE__
 using namespace AscendC::MicroAPI;
 
-// G is already in base 2. Q/K inputs have the requested BF16 rounding point.
+// Prepared G is a natural-log prefix. Q/K inputs have the requested BF16 rounding point.
 // Write [Q+, K+, K-] as one contiguous block per band without rounding
 // decay-scaled values before the Cube computes both causal score matrices.
 __simd_vf__ inline void ScaleBand(__ubuf__ bfloat16_t *q, __ubuf__ bfloat16_t *k, __ubuf__ float *g,
@@ -51,14 +51,12 @@ __simd_vf__ inline void ScaleBand(__ubuf__ bfloat16_t *q, __ubuf__ bfloat16_t *k
     Sub(d1, ref1, e1, mask);
     LoadIn<bfloat16_t, false>(raw, k + off);
     CastHalf2Float<bfloat16_t>(x0, x1, raw, packedMask);
-    // exp2(ref - g) for K-. A 16-row band and the safe -5 gate
-    // keep the increasing exponent below 109 in the normal path.
-    Maxs(e0, d0, -126.0F, mask);
-    Maxs(e1, d1, -126.0F, mask);
-    Mins(e0, e0, 120.0F, mask);
-    Mins(e1, e1, 120.0F, mask);
-    Muls(e0, e0, ExpDomainTraits<true>::expInputScale, mask);
-    Muls(e1, e1, ExpDomainTraits<true>::expInputScale, mask);
+    // exp(ref - g) for K-. A 16-row band and the safe -5 gate
+    // keep the increasing exponent below 76 in the normal path.
+    Maxs(e0, d0, ExpDomainTraits<false>::StoredBound(-126.0F), mask);
+    Maxs(e1, d1, ExpDomainTraits<false>::StoredBound(-126.0F), mask);
+    Mins(e0, e0, ExpDomainTraits<false>::StoredBound(120.0F), mask);
+    Mins(e1, e1, ExpDomainTraits<false>::StoredBound(120.0F), mask);
     Exp(e0, e0, mask);
     Exp(e1, e1, mask);
     RegTensor<float> y0, y1;
@@ -73,12 +71,10 @@ __simd_vf__ inline void ScaleBand(__ubuf__ bfloat16_t *q, __ubuf__ bfloat16_t *k
     LoadAlign<float, LoadDist::DIST_DINTLV_B32>(e0, e1, g + off);
     Sub(e0, e0, ref0, mask);
     Sub(e1, e1, ref1, mask);
-    Maxs(e0, e0, -126.0F, mask);
-    Maxs(e1, e1, -126.0F, mask);
-    Mins(e0, e0, 120.0F, mask);
-    Mins(e1, e1, 120.0F, mask);
-    Muls(e0, e0, ExpDomainTraits<true>::expInputScale, mask);
-    Muls(e1, e1, ExpDomainTraits<true>::expInputScale, mask);
+    Maxs(e0, e0, ExpDomainTraits<false>::StoredBound(-126.0F), mask);
+    Maxs(e1, e1, ExpDomainTraits<false>::StoredBound(-126.0F), mask);
+    Mins(e0, e0, ExpDomainTraits<false>::StoredBound(120.0F), mask);
+    Mins(e1, e1, ExpDomainTraits<false>::StoredBound(120.0F), mask);
     Exp(e0, e0, mask);
     Exp(e1, e1, mask);
     LoadIn<bfloat16_t, false>(raw, q + off);

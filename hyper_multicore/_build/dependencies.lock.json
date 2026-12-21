@@ -449,6 +449,14 @@
             "architectures": [
               "arch35"
             ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/prepared_gate_domain.patch",
+            "sha256": "dd4410ba18095ab630b3d76907a032c632eb0c1e05960bfc7adfcd5ea0a39602",
+            "purpose": "Use natural-log gate scans for prepared Q/K throughout backward and CP boundary summaries",
+            "architectures": [
+              "arch35"
+            ]
           }
         ],
         "upgrade_policy": "preserve arch35 task-local logical core binding and 0-SyncAll clean-exit contracts"
