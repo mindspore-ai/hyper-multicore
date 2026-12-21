@@ -25,8 +25,8 @@ from typing import Any, Callable, Sequence
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
 from hyper_multicore.diagnostics.common.graph import operator_stage_name
 from hyper_multicore.diagnostics.common.session import _get_active_session
-
 from .launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
+from .profile_plan import schedule_capture
 from .token_wave import read_token_wave_packets, token_wave_profile_records, uses_wave_input_replay
 
 _SCOPE = ContextVar('mx_profile_scope', default=None)
@@ -116,7 +116,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     floors = (token_wave_profile_records(host.wave_descriptor, spec.local_experts, host.config, host.gmm_descriptors)
               if host.wave_descriptor else None)
     if floors and host.shared_buffer_names:
-        def max_tasks(queues):
+        def max_tasks(queues: Sequence[Any]) -> int:
+            """Count the longest worker queue for the profiler record budget."""
             return max(len(range(queue.begin, queue.end, queue.stride)) for queue in queues)
 
         cubes = spec.num_cube_cores
@@ -131,7 +132,8 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         extra = (int(spec.fuse_token_permute) + int(spec.fuse_token_unpermute)
                  + int(spec.forward_dispatch_dtype == "mxfp8") + 5 * int(spec.fuse_route_metadata))
     else:
-        extra = int(bool(host.row_plan.replay_ready))
+        # The BF16 fast path also records the leader's rendezvous.
+        extra = int(bool(host.row_plan.replay_ready)) + int(spec.fuse_token_permute)
     if extra and floors:
         floors = {name: (aic, aiv + extra) for name, (aic, aiv) in floors.items()}
     elif extra:
@@ -368,11 +370,14 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
 
 
 def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any,
-                      direction: str, prepare: Callable, launch: Callable, *, scope=None) -> None:
+                      direction: str, prepare: Callable, launch: Callable, *, scope: dict | None = None) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
-    capture = (_token_wave_annotation_capture(buffers, runtime.host, runtime.spec, direction)
-               if runtime.wave is not None else None)
+    if runtime.wave is not None:
+        capture = _token_wave_annotation_capture(buffers, runtime.host, runtime.spec, direction)
+    else:
+        phase = scope.get('phase', direction) if scope else direction
+        capture = schedule_capture(buffers, runtime.host, runtime.spec, phase)
     with runtime.diagnostics.launch(
             parameters, direction=direction, event_counters=events, tags=scope,
             capture_trace_annotation=capture) as call:
