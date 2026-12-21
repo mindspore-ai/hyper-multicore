@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "release_baseline": {
-    "cann": "9.2.0",
+    "cann": "9.3.0",
     "glibc_policy": "runtime must satisfy the version requirements recorded by the release-built ELF payload",
     "host_arches": [
       "aarch64",

@@ -121,7 +121,8 @@ bash build.sh --all --jobs 24
 全量构建使用当前 Python ABI、CPU 架构和已激活的 CANN，输出位置与默认构建相同。
 成功后，一个 wheel 包含全部矩阵目标；安装时切换到配套的运行环境，再按[安装已有 wheel](#安装已有-wheel)操作。
 
-正式发布使用框架矩阵中 `reference_cann` 指定的单一配套 CANN 版本。每个 wheel 对应构建时的 Python 主次版本。
+全量构建推荐使用 CANN 9.3.0。正式发布以[框架矩阵](../hyper_multicore/_build/frameworks.lock.json)中的
+`reference_cann` 为准。每个 wheel 对应构建时的 Python 主次版本。
 开发构建使用当前激活的 CANN。全量构建会在它与参考版本不同时发出告警。
 
 ### SoC 选择
@@ -357,6 +358,9 @@ python setup.py sdist
 
 [框架矩阵](../hyper_multicore/_build/frameworks.lock.json)中的 `torch_version` 和 `pta_build_version`
 指定 Torch/TorchNpu 配对版本，`build_requirements` 指定 venv 补充依赖。
+当前矩阵覆盖 PyTorch 2.10.0 至 2.15.0 共六个版本。各版本的 TorchNpu 包名和版本号取自
+[Ascend/pytorch](https://gitcode.com/Ascend/pytorch) 对应 `v<PyTorch 版本>-26.3.0` 分支的
+`README.zh.md` 安装命令，例如 [PyTorch 2.10.0 配套说明](https://gitcode.com/Ascend/pytorch/blob/v2.10.0-26.3.0/README.zh.md)。
 
 `indexes.dependencies_extra` 为框架下载及依赖安装配置额外索引。局部字段示例：
 
