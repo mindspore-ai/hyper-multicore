@@ -371,6 +371,14 @@
             ]
           },
           {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a1_prepare_scores.patch",
+            "sha256": "ecaa337edb87ad67f5558f70bdb7403190adfb2b073be7fdc0c146bfb26a0f94",
+            "purpose": "Route channel and external operands to the HP full-precision A1 score calculation",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
             "path": "hyper_multicore/ops/patches/kda_arch35/a2_fwd_h_arch35_logical_core.patch",
             "sha256": "8bf3b226db889af21e3a94602cf739fa449443715bab2f026c570cd45f424637",
             "purpose": "add logicalCoreId, logicalCoreNum, and head-group state stride support to arch35 chunk_fwd_h cube and vector",

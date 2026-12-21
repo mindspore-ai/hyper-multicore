@@ -510,7 +510,10 @@ def pack_a1_tiling(
         pipelineVariant=0,
         useExp2=True,
     )
-    return bytes(t), align_up(num_cores * A1_WORKSPACE_BYTES_PER_CORE, 512)
+    # One FP32 band buffer per active A1 slot, shared by V1 and C2.
+    # Four slots and (3 + 4 + 5 + 6) matrices of 16 x 128 per slot.
+    score_bytes = 0 if use_qk_l2norm else 4 * 18 * 16 * 128 * 4
+    return bytes(t), align_up(num_cores * (A1_WORKSPACE_BYTES_PER_CORE + score_bytes), 512)
 
 
 def _compute_a2_balanced_core_bounds(

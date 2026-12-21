@@ -1,0 +1,52 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
+index c55d8a9..978800f 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
+@@ -16,6 +16,8 @@
+ #include "../chunk_kda_fwd_prepare_struct.h"
+ #include "../chunk_kda_fwd_prepare_utils.h"
+-
++
++#include "common/mega_kda/kda950_chunk_scores.h"
++
+ namespace KdaPrepare::Arch35 {
+-
++
+ constexpr AscendC::FixpipeConfig kFixpipeRowMajorUb = {
+@@ -234,6 +236,10 @@ private:
+     __aicore__ inline void StageC2(const ChunkRange &chunk,
+                                    uint32_t localHead)
+     {
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            ChannelScore::Scores(resource_, args_, workgroup_, localHead, chunk.validRows);
++            return;
++        }
+         const uint64_t slot = WorkspaceSlotBase(
+             workgroup_, localHead, Workspace::kArch35WorkgroupStride);
+         const uint32_t lane = L1::kHeadLane[localHead];
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+index d73fc42..1e912b1 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+@@ -18,6 +18,8 @@
+ #include "../chunk_kda_fwd_prepare_struct.h"
+ #include "../chunk_kda_fwd_prepare_utils.h"
+-
++
++#include "common/mega_kda/kda950_chunk_scores.h"
++
+ namespace KdaPrepare::Arch35 {
+-
++
+ namespace Detail {
+@@ -1232,6 +1234,10 @@ private:
+                                     uint32_t localHead,
+                                     uint32_t localSlot)
+     {
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            ChannelScore::Prepare(resource_, args_, workgroup_, localHead, localSlot, chunk.validRows);
++            return;
++        }
+         const uint8_t mutex = static_cast<uint8_t>(localSlot); // slot0=0，slot1=1
+         const uint32_t computeSlot = Arch35Ub::kComputeSlotBase[localSlot];
+         const uint32_t state = Arch35Ub::kStateBase[localSlot];
