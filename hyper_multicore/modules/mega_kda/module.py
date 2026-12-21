@@ -152,13 +152,35 @@ def _slice_bwd_scratch_specs(
     return tuple(slices), off
 
 
+def _upload_plan(
+    plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
+    # CP generations are patched in-place on NPU with index_fill_.
+    subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32), device)
+    gen_idx_t: torch.Tensor | None = None
+    if plan.cp_gen_record_indices:
+        stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
+        off_i32 = CP_SHMEM_GEN_RECORD_OFFSET // 4
+        indices = [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices]
+        gen_idx_t = _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
+    return runtime_u8, subtasks_i32, gen_idx_t
+
+
 class _ScratchArena:
-    """Stream-ordered scratch only. Saved tensors and model outputs own their storage."""
+    """Stream-local scratch and read-only metadata, independent of saved tensors and outputs."""
 
     def __init__(self, stream: int):
         self.stream = stream
         self.buffer: torch.Tensor | None = None
         self.views: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+
+        # These allocations are independent of the resizable scratch buffer.
+        self._cu_ci_cache: OrderedDict[
+            tuple[tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]
+        ] = OrderedDict()
+        self.templates: OrderedDict[object, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self.launch_meta: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
 
     def reserve(self, size: int, device: torch.device) -> torch.Tensor:
         if self.buffer is None or self.buffer.numel() < size:
@@ -171,6 +193,43 @@ class _ScratchArena:
         self.views[key] = views
         if len(self.views) > 128:
             self.views.popitem(last=False)
+
+    def get_cu_ci_tensors(
+        self, local_cu: tuple[int, ...], chunk_size: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]:
+        key = (local_cu, chunk_size)
+        cached = self._cu_ci_cache.get(key)
+        if cached is not None:
+            self._cu_ci_cache.move_to_end(key)
+            return cached
+        seq_num = len(local_cu) - 1
+        ci_list = build_chunk_indices(local_cu, chunk_size)
+        total_chunks = len(ci_list) // 2
+        seq_chunk_counts = tuple(
+            (local_cu[i + 1] - local_cu[i] + chunk_size - 1) // chunk_size
+            for i in range(seq_num)
+        )
+        cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
+        ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
+        val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
+        self._cu_ci_cache[key] = val
+        while len(self._cu_ci_cache) > 64:
+            self._cu_ci_cache.popitem(last=False)
+        return val
+
+    def get_template(
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        key = plan.cache_token
+        cached = self.templates.get(key)
+        if cached is not None:
+            self.templates.move_to_end(key)
+            return cached
+        template = _upload_plan(plan, device)
+        self.templates[key] = template
+        if len(self.templates) > 128:
+            self.templates.popitem(last=False)
+        return template
 
 
 _SHARED_ARENAS: WeakValueDictionary[tuple[torch.device, int], _ScratchArena] = WeakValueDictionary()
@@ -375,7 +434,6 @@ class MegaKda(nn.Module):
 
         self.reset_parameters()
         self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
-        self._cu_ci_cache: OrderedDict[tuple[tuple[int, ...], torch.device], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]] = OrderedDict()
         self._plan_device_cache: OrderedDict[tuple[object, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._arenas: dict[torch.device, _ScratchArena] = {}
@@ -419,29 +477,6 @@ class MegaKda(nn.Module):
             self._dummy_cache[device] = d
         return d
 
-    def _get_cu_ci_tensors(
-        self, local_cu: tuple[int, ...], device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]:
-        key = (local_cu, device)
-        cached = self._cu_ci_cache.get(key)
-        if cached is not None:
-            self._cu_ci_cache.move_to_end(key)
-            return cached
-        seq_num = len(local_cu) - 1
-        ci_list = build_chunk_indices(local_cu, self.chunk_size)
-        total_chunks = len(ci_list) // 2
-        seq_chunk_counts = tuple(
-            (local_cu[i + 1] - local_cu[i] + self.chunk_size - 1) // self.chunk_size
-            for i in range(seq_num)
-        )
-        cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
-        ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
-        val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
-        self._cu_ci_cache[key] = val
-        while len(self._cu_ci_cache) > 64:
-            self._cu_ci_cache.popitem(last=False)
-        return val
-
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -450,17 +485,16 @@ class MegaKda(nn.Module):
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
             return cached
-        runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
-        # CP generations are patched in-place on NPU with index_fill_.
-        subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32), device)
+        arena = self._arenas.get(device) if self.share_pool else None
+        if arena is None:
+            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
+        else:
+            runtime, subtasks, gen_idx_t = arena.get_template(plan, device)
+            # The native ABI marks runtime and task buffers writable. Never submit the
+            # shared originals, even when a plan has no CP generation fields.
+            runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
         events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
         diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
-        gen_idx_t: torch.Tensor | None = None
-        if plan.cp_gen_record_indices:
-            stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
-            off_i32 = CP_SHMEM_GEN_RECORD_OFFSET // 4
-            indices = [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices]
-            gen_idx_t = _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
         val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
         self._plan_device_cache[key] = val
         while len(self._plan_device_cache) > 128:
@@ -473,11 +507,13 @@ class MegaKda(nn.Module):
         buffers: list[torch.Tensor],
         device: torch.device,
     ) -> torch.Tensor:
+        arena = self._arenas.get(device) if self.share_pool else None
+        cache = arena.launch_meta if arena is not None else self._launch_meta_cache
         buf_bytes = tuple(t.nbytes for t in buffers)
         key = (plan.cache_token, device, buf_bytes)
-        cached = self._launch_meta_cache.get(key)
+        cached = cache.get(key)
         if cached is not None:
-            self._launch_meta_cache.move_to_end(key)
+            cache.move_to_end(key)
             return cached
         meta_bytes = pack_launch_descriptor(
             runtime_bytes=len(plan.runtime_bytes),
@@ -487,9 +523,9 @@ class MegaKda(nn.Module):
             workspace_bytes=0,
         )
         t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
-        self._launch_meta_cache[key] = t
-        while len(self._launch_meta_cache) > 128:
-            self._launch_meta_cache.popitem(last=False)
+        cache[key] = t
+        while len(cache) > 128:
+            cache.popitem(last=False)
         return t
 
     def _normalize_cu_seqlens(
@@ -616,7 +652,9 @@ class MegaKda(nn.Module):
 
         is_varlen = local_cu is not None
         if is_varlen:
-            cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts = self._get_cu_ci_tensors(local_cu, device)
+            cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts = arena.get_cu_ci_tensors(
+                local_cu, self.chunk_size, device,
+            )
             last_seg_start = int(local_cu[-2])
         else:
             cu_t, ci_t = dummies["cu"], dummies["ci"]
@@ -887,7 +925,9 @@ class MegaKda(nn.Module):
 
         is_varlen = local_cu is not None
         if is_varlen:
-            cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts = self._get_cu_ci_tensors(local_cu, device)
+            cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts = arena.get_cu_ci_tensors(
+                local_cu, self.chunk_size, device,
+            )
             first_seg_end = int(local_cu[1])
         else:
             cu_t, ci_t = dummies["cu"], dummies["ci"]
