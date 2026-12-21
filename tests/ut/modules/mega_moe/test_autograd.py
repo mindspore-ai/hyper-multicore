@@ -15,6 +15,7 @@
 """CPU storage-lifetime tests for the MegaMoe autograd bridge."""
 
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -25,10 +26,13 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
+from hyper_multicore import MegaMoeExperts
 from hyper_multicore.diagnostics import MegaKernelDiagnostics
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import graph as graph_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
+from hyper_multicore.modules.mega_moe.backends.graph import register_executor
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import fx
 from tests.common.mark_utils import arg_mark
 
 
@@ -38,14 +42,100 @@ class TestMegaMoeFunction(unittest.TestCase):
 
     # pylint: disable=protected-access
 
+    def test_block_fp8_fx_joint_graph(self):
+        """Trace BF16 logical roots with no device kernel or dynamic routing during capture."""
+        executor = Mock(precision="block_fp8", apply_probs_before_fc2=True, _planner=None, num_experts=2)
+        executor._resource_group.specification = {
+            "dispatch_mode": "pull",
+            "token_reduction": "expert_order_fp32",
+        }
+        executor._fx_id, executor._fx_handle = register_executor(executor)
+
+        def _joint(x, ids, scores, up, down):
+            y = MegaMoeExperts.forward_fx(executor, x, ids, scores, expert_weights=(up.mT, down.mT))
+            return y, torch.autograd.grad(y.sum(), (x, scores, up, down))
+
+        x, up, down = [torch.empty(shape, dtype=torch.bfloat16, requires_grad=True)
+                       for shape in ((4, 64), (2, 256, 64), (2, 64, 128))]
+        for replay, count in ((True, 13), (False, 18)):
+            with self.subTest(recompute=replay):
+                executor._resource_group.specification["recompute"] = SimpleNamespace(
+                    permute=replay, activation=replay,
+                )
+                graph = make_fx(_joint, tracing_mode="symbolic")(
+                    x, torch.zeros(4, 1, dtype=torch.int32), torch.ones(4, 1, requires_grad=True), up, down,
+                )
+                ops = torch.ops.hyper_multicore
+                forward, = [n for n in graph.graph.nodes if n.target == ops.mega_moe_block_fp8_forward.default]
+                backward, = [n for n in graph.graph.nodes if n.target == ops.mega_moe_block_fp8_backward.default]
+                self.assertEqual(len(backward.args[-1]), count)
+                for tensor in backward.args[-1]:
+                    self.assertIs(tensor.args[0].args[0], forward)
+
+    def test_block_fp8_fx_reuses_route_and_up(self):
+        """Backward must use the exact route and W13 produced by the single forward."""
+        executor = Mock(precision="block_fp8", apply_probs_before_fc2=True, _planner=None, num_experts=2)
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed):
+                self._check_block_backward(executor, indexed)
+
+    def _check_block_backward(self, executor: Mock, indexed: bool) -> None:
+        """Check indexed replay and retained columns after transport fallback."""
+        replay = SimpleNamespace(permute=indexed, activation=indexed)
+        executor._resource_group.specification = {"recompute": replay, "dispatch_mode": "pull",
+                                                  "token_reduction": "default"}
+        executor._fx_id, executor._fx_handle = register_executor(executor)
+        executor.reset_mock()
+        resources = executor._get_execution_resources.return_value
+        plan = resources.plan_for_capacity.return_value
+        plan.spec = SimpleNamespace(recompute=replay, local_num_tokens=8, receive_capacity=16,
+                                    fuse_token_permute=indexed)
+        x, w1, w2 = [torch.ones(shape, requires_grad=True) for shape in ((4, 8), (2, 8, 8), (2, 4, 8))]
+        probs = torch.ones(4, 1, requires_grad=True)
+        ids = torch.zeros(4, 1, dtype=torch.int32)
+        prepared = SimpleNamespace(physical=(None, None))
+        executor._prepare_invocation.return_value = nullcontext((x, prepared, resources, Mock()))
+        up = torch.randn(6, 8)
+        packed = torch.arange(14).view(7, 2)
+        records = (torch.arange(6, dtype=torch.int32), torch.randn(6))
+        if not indexed:
+            records = ()
+        columns = (torch.randn(6, 8), torch.ones(2), torch.randn(6, 4), torch.ones(3))
+        origin = torch.randn(6, 4)
+        saved = (*columns, up, torch.empty(0), probs, torch.arange(4), *packed, origin, *records)
+        with patch.object(fx, "_quantize", side_effect=lambda w: w), \
+                patch.object(fx, "_operands", return_value=(None, None)), \
+                patch.object(fx, "MXFP8Execution") as execution:
+            kernel = execution.return_value
+            kernel.forward.return_value = SimpleNamespace(
+                output=x.detach().clone(), saved_tensors=saved, metadata=SimpleNamespace(plan=plan, source_rows=4),
+            )
+            kernel.backward.return_value = (*[torch.ones_like(t) for t in (x, probs, w1, w2)], None)
+            y = fx.forward_fx(executor, x, ids, probs, (w1, w2))
+            packed.fill_(-1)
+            y.sum().backward()
+        executor._prepare_invocation.assert_called_once()
+        kernel.forward.assert_called_once()
+        kernel.backward.assert_called_once()
+        resources.plan_for_capacity.assert_called_once_with(16, x.device, tokens=8)
+        restored = kernel.backward.call_args.args[1]
+        self.assertEqual(restored[4].data_ptr(), up.data_ptr())
+        torch.testing.assert_close(torch.stack(restored[8:15]), torch.arange(14).view(7, 2))
+        self.assertEqual(len(restored), 16 + len(records))
+        if indexed:
+            torch.testing.assert_close(restored[-2:], records)
+        else:
+            torch.testing.assert_close(restored[:4], columns)
+            torch.testing.assert_close(restored[15], origin)
+
     def test_fx_backward_consumes_forward_state(self) -> None:
         """The joint graph has one forward and its state flows into the native backward."""
-        executor = Mock(hidden_size=8, intermediate_size=4, num_experts=2, local_experts=2)
-        executor._fx_id, executor._fx_handle = graph_module.register_executor(executor)
+        executor = Mock(precision="bf16", hidden_size=8, intermediate_size=4, num_experts=2, local_experts=2)
+        executor._fx_id, executor._fx_handle = register_executor(executor)
         ids = torch.zeros(4, 1, dtype=torch.long)
 
         def _joint(hidden, ids, probs, w1, w2):
-            output = graph_module.forward_fx(executor, hidden, ids, probs, (w1, w2))
+            output = MegaMoeExperts.forward_fx(executor, hidden, ids, probs, expert_weights=(w1, w2))
             return output, torch.autograd.grad(output.sum(), (hidden, probs, w1, w2))
 
         hidden, probs, w1, w2 = [
@@ -65,7 +155,7 @@ class TestMegaMoeFunction(unittest.TestCase):
     def test_fx_backward_restores_expert_activity_with_route_descriptors(self) -> None:
         """Pass the same backward state layout to the eager and FX kernel launch."""
         executor = Mock(hidden_size=8)
-        _, handle = graph_module.register_executor(executor)
+        _, handle = register_executor(executor)
         hidden = torch.empty(4, 8)
         probs = torch.empty(4, 1)
         weights = (torch.empty(2, 8, 8), torch.empty(2, 8, 4))

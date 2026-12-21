@@ -45,6 +45,7 @@ class MXFP8ExpertWeightBinding:
     root: torch.Tensor
     logical_shape: tuple[int, int, int]
     forward_axis: Literal["row", "col"] = "col"
+    block_fp8: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, torch.Tensor):
@@ -59,12 +60,23 @@ class MXFP8ExpertWeightBinding:
             raise ValueError(
                 f'MegaMoE MXFP8 root shape {tuple(self.root.shape)} does not match expert shape {self.logical_shape}.')
 
-    def _physical_pair(self, direction: Literal['row', 'col']) -> tuple[torch.Tensor, torch.Tensor]:
-        """Validate and return the required packed weight axis."""
+    def _weight_storage(self, direction):
+        """Read the current root after any FSDP reshard and gather."""
+        if self.block_fp8:
+            field = 'scale2' if direction == 'col' else 'scale1'
+            data, scale = getattr(self.root, 'qdata', None), getattr(self.root, field, None)
+            if data is None or scale is None:
+                raise ValueError(f'Block FP8 current root is missing required {direction} qdata/{field}.')
+            return data, scale
         data = getattr(self.root, f'{direction}_data', None)
         scale = getattr(self.root, f'{direction}_scale', None)
         if data is None or scale is None:
             raise ValueError(f'MegaMoE MXFP8 current root is missing required {direction} data/scale.')
+        return data, scale
+
+    def _physical_pair(self, direction: Literal['row', 'col']) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate and return the required packed weight axis."""
+        data, scale = self._weight_storage(direction)
         if data.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
             raise TypeError('MegaMoE MXFP8 physical storage requires E4M3FN data and packed uint8 E8M0 scales.')
         if not data.is_contiguous() or not scale.is_contiguous():
@@ -74,6 +86,13 @@ class MXFP8ExpertWeightBinding:
         experts, rows, columns = self.logical_shape
         scale_shape = ((experts, rows, columns // 64, 2) if direction == 'row'
                        else (experts, rows // 64, columns, 2))
+        if self.block_fp8:
+            # Reject transposed or swapped grids even when the element counts match.
+            flat_scale = (scale_shape[0] * scale_shape[1], *scale_shape[2:])
+            if data.shape not in (self.logical_shape, (experts * rows, columns)):
+                raise ValueError(f'Block FP8 qdata must match EIO shape {self.logical_shape}')
+            if scale.shape not in (scale_shape, flat_scale):
+                raise ValueError(f'Block FP8 {direction} scale must match packed shape {scale_shape}')
         return data.view(self.logical_shape), scale.view(scale_shape)
 
     def resolve(self, phase: Literal['forward', 'backward']) -> MXFP8PhysicalWeight:

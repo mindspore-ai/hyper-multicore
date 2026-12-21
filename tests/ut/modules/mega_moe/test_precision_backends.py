@@ -27,7 +27,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backen
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 
 
-@pytest.mark.parametrize('precision', ['bf16', 'mxfp8'])
+@pytest.mark.parametrize('precision', ['bf16', 'mxfp8', 'block_fp8'])
 def test_one_frontend_dispatches_without_owning_external_weights(precision):
     """Verify backend selection with caller-owned weights."""
     layer = MegaMoeExperts(precision=precision, hidden_size=64,
