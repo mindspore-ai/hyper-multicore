@@ -661,7 +661,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const uint32_t row_block = (rows.begin - tile.expert_start) / r.base_m;
     r.cube_index = MulticoreMx::WaveColumn(logical % binding.columns, row_block, binding.columns, core_num);
     const auto buffers = binding.Slice(tile.expert, rows.begin);
-    if (batch != nullptr) {
+    if (binding.bf16) {
+      r.cube_count = binding.columns;
+      MulticoreMx::RunBf16Projection(r, buffers);
+    } else if (batch != nullptr) {
       batch->Run(r, buffers);
     } else {
       // Keep every logical column participating in the general tail scheduler.
@@ -805,7 +808,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     uint64_t wave_end = 0;
     bool active;
     TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
-    if (BindWaveTiles(state, wave, tiles)) {
+    if (BindWaveTiles(state, wave, tiles) && !binding.bf16) {
       batch.BeginWave(wave.stage);
       active = RunRowWave(state, binding, wave, tiles, task_start, ring, start_lane, &batch,
                           idle_start, ready_at);
@@ -1447,7 +1450,9 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
 __aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
     GM_ADDR runtime, uint32_t operands, bool indexed) {
   const bool wave = launch->wave_buffer != 0;
-  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
+  const bool bf16 = launch->magic == MulticoreMx::INDEXED_BF16_MAGIC;
+  if (bf16 && (!indexed || launch->source_quant_event || launch->replay_slot)) AscendC::Trap();
+  if ((!bf16 && launch->magic != MulticoreMx::MX_LAUNCH_MAGIC) ||
       (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
       launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||

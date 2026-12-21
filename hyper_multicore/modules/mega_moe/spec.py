@@ -64,6 +64,11 @@ class SharedBackwardStage(str, Enum):
 _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 
+def is_indexed_bf16(spec) -> bool:
+    """Older MX graph plans without an explicit precision use packed operands."""
+    return getattr(spec, "precision", None) == "bf16" and getattr(spec, "fuse_token_permute", False)
+
+
 def expert_event_layout(
     num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
     *, shared_events: int = _SHARED_EXPERT_EVENTS,

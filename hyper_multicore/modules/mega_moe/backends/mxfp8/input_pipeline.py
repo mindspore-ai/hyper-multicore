@@ -303,8 +303,9 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     overlap = spec.prioritize_routed
     push = spec.dispatch_mode == "push"
     quantized = spec.input_replay_dtype == 'mxfp8'
-    aliases_receive = not push and not quantized and spec.backward_dispatch_dtype == "bf16"
-    dispatch_port = backward.buffer_count if push or quantized else 0
+    dense = spec.precision == "bf16"
+    aliases_receive = not push and not quantized and not dense and spec.backward_dispatch_dtype == "bf16"
+    dispatch_port = backward.buffer_count if push or quantized else (17 if dense else 0)
     source_port = backward.buffer_count + 1 if push or quantized else 13
     ports = {0: dispatch_port, 1: 1, 2: source_port, 3: 3, 4: 4,
              6: 19, 18: 17, 19: 30, 26: 32}

@@ -84,13 +84,16 @@ class MXGradientPool(ReplicaPool):
     """Own the MX weight prefetch and the symmetric FP32 return storage."""
 
     pool_kind = "hot_replica_mx_gradients"
+    bf16 = False
     chunk_elements = 1 << 19
     _completion_words = GRADIENT_HELPERS * GRADIENT_TEAMS * 16  # One cache line per reader.
     cache_generation = None
 
-    def __init__(self, hidden, group, local_experts, intermediate_size, blocks, layout, *, root, access, guest_slots):
+    def __init__(self, hidden, group, local_experts, intermediate_size, blocks, layout, *, root, access,
+                 guest_slots, bf16=False):
         super().__init__(hidden, group, local_experts, intermediate_size, blocks, layout, root=root, access=access)
         self.guest_slots = guest_slots
+        self.bf16 = bf16
         self.prefetch = None
         self.statistics['gradient_returns'] = 0
         self._guests = None
@@ -140,8 +143,9 @@ class MXGradientPool(ReplicaPool):
         weight_bytes = (2 * MX_WEIGHT_HELPERS + self.ranks) * self.guest_slots * 64
         for rows, cols in ((self.hidden, 2 * self.intermediate), (self.intermediate, self.hidden)):
             scales = 2 * max((rows + 63) // 64 * cols, (cols + 63) // 64 * rows)
+            fields = (2 * rows * cols,) if self.bf16 else (rows * cols, scales)
             weight_bytes += sum((size * self.guest_slots + 63) // 64 * 64
-                                for size in (rows * cols, scales))
+                                for size in fields)
         return *guests, (flags + scratch,), (weight_bytes // self.dtype.itemsize,)
 
     def _gradient_views(self, owners, slots):

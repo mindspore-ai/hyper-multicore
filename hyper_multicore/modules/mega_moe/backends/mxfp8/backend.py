@@ -44,7 +44,7 @@ from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
 from .vector_schedule import finalize_backward_vector_schedule
-from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
+from .weights import BF16ExpertWeightBinding, ExpertWeightBinding, MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
 
 if TYPE_CHECKING:
@@ -198,6 +198,8 @@ class _MXResources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
+        if self.spec.precision == "bf16":
+            _require_mxfp8_capability("indexed_bf16")
         if self.spec.device_replica_planner:
             self._check_replica_backend()
             return
@@ -334,19 +336,25 @@ class Resources(_MXResources):
         return plan
 
 
-def _forward_weights(first: MXFP8ExpertWeightBinding, second: MXFP8ExpertWeightBinding,
+def _forward_weights(first: ExpertWeightBinding, second: ExpertWeightBinding,
                      hidden: torch.Tensor) -> MXFP8ForwardWeights:
     if first.root.device != hidden.device or second.root.device != hidden.device:
         raise ValueError("MX physical weights and hidden states must share a device")
     return MXFP8ForwardWeights((first, second), (first.resolve("forward"), second.resolve("forward")))
 
 
+def _weight_binding(module):
+    """Legacy providers expose only the physical MX axes."""
+    return BF16ExpertWeightBinding if getattr(module, "precision", "mxfp8") == "bf16" else MXFP8ExpertWeightBinding
+
+
 def prepare_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.Tensor],
                     hidden: torch.Tensor) -> MXFP8ForwardWeights:
     """Resolve both routed forward axes once, before collective error agreement."""
     e, h, width = module.local_experts, module.hidden_size, module.intermediate_size
-    first = MXFP8ExpertWeightBinding(weights[0], (e, h, 2 * width))
-    second = MXFP8ExpertWeightBinding(weights[1], (e, width, h))
+    binding = _weight_binding(module)
+    first = binding(weights[0], (e, h, 2 * width))
+    second = binding(weights[1], (e, width, h))
     return _forward_weights(first, second, hidden)
 
 
@@ -359,8 +367,9 @@ def prepare_shared_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, 
     if (not isinstance(weight1, torch.Tensor) or tuple(weight1.shape) != (2 * width, h)
             or not isinstance(weight2, torch.Tensor) or tuple(weight2.shape) != (h, width)):
         raise ValueError(f"shared_expert_weights must contain Dense roots of shapes {(2 * width, h)} and {(h, width)}")
-    first = MXFP8ExpertWeightBinding(weight1, (1, 2 * width, h), forward_axis="row")
-    second = MXFP8ExpertWeightBinding(weight2, (1, h, width), forward_axis="row")
+    binding = _weight_binding(module)
+    first = binding(weight1, (1, 2 * width, h), forward_axis="row")
+    second = binding(weight2, (1, h, width), forward_axis="row")
     return _forward_weights(first, second, hidden)
 
 

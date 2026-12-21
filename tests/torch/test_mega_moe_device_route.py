@@ -93,6 +93,15 @@ def test_mxfp8_replica_training(monkeypatch, tmp_path):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
+def test_bf16_replica_indexed(monkeypatch, tmp_path):
+    """Compare BF16 indexed replay with saved inputs on Ascend950."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_bf16_replica_indexed', cards=4, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
 def test_mxfp8_replica_indexed(monkeypatch, tmp_path):
     """Compare physical transfers on equally sized Push and Pull plans."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")

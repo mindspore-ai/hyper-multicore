@@ -67,6 +67,7 @@ def _require_bf16(tensor, *, dispatch_mode: str = "push") -> bool:
 def _without_route_ub(spec):
     """Only standalone permutations can be lowered without the device UB size."""
     if (spec.device_replica_planner or spec.route_mode == "bounded_device"
+            or (spec.precision == "bf16" and spec.fuse_token_permute)
             or "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype)
             or spec.shared_single_axis or spec.reduction_cores):
         raise ValueError(
@@ -91,7 +92,7 @@ def _require_device_route_ops(ordered, top_k):
 
 def _require_device_replica(spec, bf16_partials, slots):
     """Check the selected executor before asymmetric publication."""
-    if spec.precision == "mxfp8":
+    if spec.precision == "mxfp8" or getattr(spec, "fuse_token_permute", False):
         edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
         if edges_op is None or not edges_op():
             raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
@@ -207,7 +208,8 @@ class _MegaMoeExecutionResources:
             self.spec = _without_route_ub(self.spec)
         # Agree on optional stages before any HotReplica-only collective.
         placement = specification.get("hot_replica", False)
-        mx_placement = placement and self.spec.precision == "mxfp8"
+        mx_placement = placement and (
+            self.spec.precision == "mxfp8" or getattr(self.spec, "fuse_token_permute", False))
         if placement and self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
             self.spec = replace(self.spec, compact_pull=True)
         self.heap_manager = None

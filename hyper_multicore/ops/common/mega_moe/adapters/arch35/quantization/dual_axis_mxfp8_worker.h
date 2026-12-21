@@ -20,6 +20,7 @@
 #include "common/mega_moe/contracts/mx_quant_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/probability_workspace.h"
+#include "common/mega_moe/adapters/arch35/swiglu/indexed_bf16.h"
 #define HYPER_MULTICORE_MX_LOGICAL_VECTOR
 #ifndef TPL_SCALE_ALG_0
 #define TPL_SCALE_ALG_0 0
@@ -348,6 +349,29 @@ __aicore__ inline void RunBoundMxQuant(const MxQuantDescriptor& record, const Mu
     GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch, uint32_t group_slot, bool backward, bool column_only,
     bool row_only, bool requantize, int64_t row_begin, int64_t row_count, MxQuantAxes axes,
     GM_ADDR probability, GM_ADDR origin, GM_ADDR grad_probability) {
+  if (launch->magic == INDEXED_BF16_MAGIC) {
+    // Raw X/dY and replay already occupy their matrix operands. Their
+    // scheduled events still join Dispatch before a Cube can read them.
+    const uint32_t x = task.inputs[0].input_position, y = task.outputs[0].input_position;
+    if (record.task_type == MX_QUANT_TASK) {
+      if (input_list[x] != input_list[y]) AscendC::Trap();
+      return;
+    }
+    const uint32_t width = backward ? record.columns / 2 : record.columns;
+    const uint32_t dy = task.inputs[1].input_position;
+    const IndexedActivation op{input_list[x], backward ? input_list[dy] : nullptr, input_list[y],
+                               probability, origin, grad_probability, width};
+    uint64_t rows = launch->buffer_bytes[x] / (4 * width);
+    rows = IndexedMin(rows, launch->buffer_bytes[y] / ((backward ? 4 : 2) * width));
+    if (backward) rows = IndexedMin(rows, launch->buffer_bytes[dy] / (2 * width));
+    if (probability) {
+      rows = IndexedMin(rows, launch->buffer_bytes[record.origin_position] / (2 * width));
+      rows = IndexedMin(rows, record.probability_stride);
+    }
+    ExecuteIndexedActivation(op, record, input_list[task.inputs[group_slot].input_position],
+                             row_begin, row_count, rows);
+    return;
+  }
   ExecuteMxQuant(record, input_list[task.inputs[0].input_position],
     backward ? input_list[task.inputs[1].input_position] : nullptr,
     input_list[task.inputs[group_slot].input_position],

@@ -20,16 +20,34 @@ from typing import Literal
 import torch
 
 
-
 @dataclass(frozen=True)
 class MXFP8PhysicalWeight:
-    """Borrow one phase's physical data and packed E8M0 scales without conversion."""
+    """Borrow one phase of the indexed operands. BF16 leaves the scale ports empty."""
 
     logical_shape: tuple[int, int, int]
     col_data: torch.Tensor | None = None
     col_scale: torch.Tensor | None = None
     row_data: torch.Tensor | None = None
     row_scale: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class BF16ExpertWeightBinding:
+    """Borrow a dense root in logical order. No scales are read or transferred."""
+
+    root: torch.Tensor
+    logical_shape: tuple[int, int, int]
+    forward_axis: Literal["row", "col"] = "col"
+
+    def resolve(self, phase: Literal["forward", "backward"]) -> MXFP8PhysicalWeight:
+        """Materialize the compute copy only after the current FSDP unshard."""
+        if self.root.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("Indexed BF16 weights require BF16 or FP32 roots")
+        data = self.root.detach().to(torch.bfloat16).contiguous().view(self.logical_shape)
+        unused = data.new_empty((self.logical_shape[0], 0), dtype=torch.uint8)
+        if (phase == "forward") == (self.forward_axis == "col"):
+            return MXFP8PhysicalWeight(self.logical_shape, col_data=data, col_scale=unused)
+        return MXFP8PhysicalWeight(self.logical_shape, row_data=data, row_scale=unused)
 
 
 @dataclass(frozen=True)
@@ -90,9 +108,12 @@ class MXFP8ExpertWeightBinding:
         return MXFP8PhysicalWeight(self.logical_shape, row_data=data, row_scale=scale)
 
 
+ExpertWeightBinding = BF16ExpertWeightBinding | MXFP8ExpertWeightBinding
+
+
 @dataclass(frozen=True)
 class MXFP8ForwardWeights:
     """Borrow the checked forward views and keep their root bindings for backward."""
 
-    bindings: tuple[MXFP8ExpertWeightBinding, MXFP8ExpertWeightBinding]
+    bindings: tuple[ExpertWeightBinding, ExpertWeightBinding]
     physical: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight]

@@ -70,6 +70,21 @@ def _validate_expert_options(precision, numerics_options, tuning_options):
     return numerics, tuning
 
 
+def _indexed_bf16_options(precision, indexed, tuning, numerics, defaults, activation):
+    """Keep the indexed schedule independent of the operand representation."""
+    if precision != "bf16" or not indexed:
+        raise ValueError("indexed_bf16 requires BF16, UDMA, indexed routing and FC2 preweighting")
+    if activation is not None and activation != SwiGLUParameters():
+        raise ValueError("indexed_bf16 requires unclamped SwiGLU")
+    if numerics.partial_weight_grad_dtype not in (None, "float32"):
+        raise ValueError("indexed_bf16 requires float32 partial weight gradients")
+    if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype, tuning.input_replay_dtype):
+        raise ValueError("indexed_bf16 requires BF16 Dispatch and replay")
+    transfer = replace(defaults.tuning_options, forward_dispatch_dtype="bf16",
+                       backward_dispatch_dtype="bf16", input_replay_dtype="bf16")
+    return replace(numerics, partial_weight_grad_dtype="float32"), replace(defaults, tuning_options=transfer)
+
+
 def _resolve_numerics(numerics, defaults, precision, planner, *, stable):
     """Resolve weight partials and reduction order after selecting the route preset."""
     if (planner is not None and stable and precision == "mxfp8"
@@ -98,8 +113,8 @@ def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_s
         if type(shared_compute_split) is not int or shared_compute_split <= 0 or shared_compute_split % 64:
             raise ValueError('shared_compute_split must be a positive multiple of 64')
     if shared_intermediate_size is not None:
-        if precision != "mxfp8":
-            raise ValueError("The shared expert requires MXFP8 precision")
+        if precision != "mxfp8" and not indexed:
+            raise ValueError("The shared expert requires MXFP8 precision or indexed BF16")
         # pylint: disable-next=unidiomatic-typecheck
         if (type(shared_intermediate_size) is not int
                 or shared_intermediate_size <= 0 or shared_intermediate_size % 64):
@@ -217,7 +232,8 @@ def _resolve_capacity(specification):
             specification.update(local_num_tokens=_align_capacity(bound), max_local_num_tokens=bound)
         elif specification["dispatch_mode"] != "pull" and not specification["fuse_token_permute"]:
             raise ValueError("MegaMoE device routing requires Pull dispatch or indexed MXFP8 Push")
-    if (specification["precision"] == "mxfp8" and specification["apply_probs_before_fc2"]
+    if ((specification["precision"] == "mxfp8" or specification["fuse_token_permute"])
+            and specification["apply_probs_before_fc2"]
             and specification["top_k"] > 512):
         raise ValueError("MXFP8 FC2 preweighting requires top_k <= 512 for output restoration")
     local_num_tokens = specification["local_num_tokens"]
@@ -241,13 +257,17 @@ def resolve_expert_options(
     shared_intermediate_size: int | None, preset: str | None,
 ) -> "ExpertOptions":
     """Normalize both API generations once, preserving caller-owned settings before preset selection."""
-    recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
+    indexed_bf16 = tuning.indexed_bf16
+    if not isinstance(indexed_bf16, bool):
+        raise TypeError("indexed_bf16 must be a bool")
+    executor = "mxfp8" if indexed_bf16 else precision
+    recompute = _resolve_recompute_options(recompute_options, executor, shared_intermediate_size)
     tuning = apply_routing_options(tuning, routing_options)
     explicit_fusion = tuning.fuse_route_metadata
     stable = routing_options is not None
     transport = requested_transport()
-    indexed = precision == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
+    indexed = executor == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
     replica = tuning.expert_placement is not None
     wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
     if replica and indexed:
@@ -255,6 +275,8 @@ def resolve_expert_options(
             tuning, stable=stable, preset=preset, wave=wave, reduction=numerics.token_reduction,
         )
     defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave, routing=routing_options)
+    if indexed_bf16:
+        numerics, defaults = _indexed_bf16_options(precision, indexed, tuning, numerics, defaults, activation)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica and tuning.fuse_route_metadata and not indexed:
         raise ValueError("HotReplica uses its own route metadata without indexed MXFP8 Dispatch")
@@ -263,7 +285,7 @@ def resolve_expert_options(
         tuning.scheduler, defaults=defaults.tuning_options.scheduler, shared=shared_intermediate_size is not None,
         replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
     )
-    _validate_precision_schedule(precision, scheduler)
+    _validate_precision_schedule(executor, scheduler)
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
@@ -297,6 +319,8 @@ class ExpertOptions:
         """Combine the selected execution path and topology in the shared resource specification."""
         tuning, scheduler = self.tuning, self.scheduler
         _validate_topology(hidden_size, intermediate_size, num_experts, top_k, ep_size, tuning)
+        if tuning.indexed_bf16 and (hidden_size % 64 or intermediate_size % 64):
+            raise ValueError("indexed_bf16 requires hidden and intermediate sizes aligned to 64")
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, self.precision, self.shared_intermediate_size, indexed=self.indexed,
         )
@@ -332,7 +356,7 @@ class ExpertOptions:
             "combine_split": tuning.combine_split,
             "compute_split": compute_split,
             "shared_compute_split": shared_compute_split,
-            "fuse_backward_epilogue": self.precision == "mxfp8",
+            "fuse_backward_epilogue": self.precision == "mxfp8" or self.indexed,
             "fuse_token_permute": self.indexed,
             "fuse_token_unpermute": self.indexed,
             "forward_dispatch_dtype": tuning.forward_dispatch_dtype,
@@ -356,7 +380,7 @@ class ExpertOptions:
         planner = tuning.expert_placement
         if isinstance(planner, MoonEPPlanner):
             planner.validate(spec)
-        if spec["device_replica_planner"] and self.precision == "mxfp8":
+        if spec["device_replica_planner"] and (self.precision == "mxfp8" or self.indexed):
             self._configure_mx_replica(spec)
         spec["auto_tokens"] = True
         spec = _resolve_capacity(spec)

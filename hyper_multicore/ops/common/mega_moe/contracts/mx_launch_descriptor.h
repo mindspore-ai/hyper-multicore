@@ -17,6 +17,9 @@
 #include <cstddef>
 namespace MulticoreMx {
 constexpr uint32_t MX_LAUNCH_MAGIC = 0x4D584C47;
+// Same indexed operand order, but two-byte matrix inputs and no scales.
+// An older executor must reject this launch before accessing any tensor.
+constexpr uint32_t INDEXED_BF16_MAGIC = 0x42464C47;
 constexpr uint32_t MX_LAUNCH_VERSION = 1;
 constexpr uint32_t MX_INDEXED_DISPATCH_VERSION = 9;
 constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 20;

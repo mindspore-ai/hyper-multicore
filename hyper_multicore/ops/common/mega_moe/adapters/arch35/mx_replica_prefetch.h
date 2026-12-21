@@ -107,7 +107,8 @@ struct MxWeightBatch {
     constexpr uint64_t line = MulticoreRuntime::kReplicaFlagLineBytes;
     const bool udma = MxUdmaPeer(peer);
     MulticoreRuntime::WaitReplicaEpoch(weights->credit + (peer * slots + slot) * line, weights->epoch);
-    for (uint32_t field = 2 * projection; field < 2 * projection + 2; ++field) {
+    const uint32_t fields = launch->magic == INDEXED_BF16_MAGIC ? 1 : 2;
+    for (uint32_t field = 2 * projection; field < 2 * projection + fields; ++field) {
       const uint32_t source = sources[field], guest = port - 4 + field;
       const uint64_t bytes = launch->buffer_bytes[source] / home;
       if (!bytes || bytes % 32 != 0 || bytes * home != launch->buffer_bytes[source] ||

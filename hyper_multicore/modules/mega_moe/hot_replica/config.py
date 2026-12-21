@@ -34,7 +34,9 @@ def supports_indexed_replica(
     """Separate the transfer dtype from route indexing and preserve legacy defaults."""
     if type(tuning.expert_placement) not in (HotReplicaPlanner, MoonEPPlanner):
         return False
-    if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype) or tuning.fuse_route_metadata:
+    if tuning.indexed_bf16 or tuning.fuse_route_metadata:
+        return True
+    if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype):
         return True
     if wave or reduction == "expert_order_fp32":
         return True

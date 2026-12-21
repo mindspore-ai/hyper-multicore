@@ -113,7 +113,8 @@ class MegaMoeExperts(MulticoreModule):
         """Choose the private precision provider behind the common public contract."""
         spec = self._resource_group.specification
         separate_layout = spec["device_replica_planner"] and not spec["fuse_token_permute"]
-        return get_backend(self.precision, separate_replica_layout=separate_layout)
+        executor = "mxfp8" if spec["fuse_token_permute"] else self.precision
+        return get_backend(executor, separate_replica_layout=separate_layout)
 
     def _register_runtime_release(self, manager: Any, resources: Any) -> None:
         """Register the Heap Manager's sole Runtime reference for final cleanup."""
@@ -306,6 +307,9 @@ class MegaMoeExperts(MulticoreModule):
                 raise _InvalidExpertWeights(
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
+        if self._resource_group.specification["fuse_token_permute"]:
+            normalized = tuple((w if layout == "EIO" else w.transpose(1, 2)).contiguous() for w in expert_weights)
+            expert_weights = self._backend.prepare_weights(self, normalized, hidden_states)
         if resources is None:
             self._pending_layout = layout
             self._resource_group.compatibility_key = (self._base_compatibility_key, layout)
@@ -409,7 +413,7 @@ class MegaMoeExperts(MulticoreModule):
                 scales for forward, and packed row data and scales for backward.
             tokens_per_expert: Exact global-expert histogram. The fused route verifies it against
                 the final IDs. Other routes reuse it instead of counting again.
-            shared_expert_weights: Current local Dense MXFP8 root weights in EOI order.
+            shared_expert_weights: Current local Dense root weights in EOI order.
             weight_grad_buffers: Optional backward callback returning FP32 destination tensors,
                 a bitmask of destinations to accumulate into, and a completion callback.
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.

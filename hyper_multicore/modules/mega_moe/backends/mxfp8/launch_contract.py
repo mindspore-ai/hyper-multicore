@@ -108,7 +108,7 @@ def _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, u
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
-    direction: str = 'forward', indexed_dispatch: bool = False,
+    direction: str = 'forward', indexed_dispatch: bool = False, indexed_bf16: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
     route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
@@ -127,7 +127,7 @@ def serialize_mx_launch_metadata(
               "cube_count": cube_count, "runtime_bytes": runtime_bytes, "event_bytes": event_bytes}
     for name, value in fields.items():
         setattr(record, name, value)
-    record.magic = 0x4D584C47
+    record.magic = 0x42464C47 if indexed_bf16 else 0x4D584C47
     if wave_buffer and not 0 < wave_buffer == len(buffer_sizes) - 2:
         raise ValueError("MX Wave plan and scratch must follow all operator operands")
     _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, unpermute_top_k,

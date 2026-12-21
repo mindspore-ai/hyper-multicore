@@ -256,7 +256,7 @@ def _add_wave_replay(graph, specs, spec, quant):
         specs[receive] = TensorSpec('replay_receive', [spec.receive_capacity, h], receive, dtype_size=2)
         specs[source] = TensorSpec('replay_source', [spec.local_num_tokens, h], source, dtype_size=2)
     else:
-        receive, source = 0, 13
+        receive, source = (17 if spec.precision == "bf16" else 0), 13
     graph.get_op('combine').fill_config.advance = 'vector_only'
     _add_transfer(graph, specs, 'restore_input_dispatch', [1, source, 3, 4], receive,
                   spec.dispatch_split, AllToAllType.DISPATCH)

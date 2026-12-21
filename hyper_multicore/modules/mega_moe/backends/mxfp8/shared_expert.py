@@ -15,6 +15,7 @@
 """Lower a local dense expert onto the routed math workers."""
 
 import functools
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -26,6 +27,7 @@ from hyper_multicore.modules.mega_moe.spec import (
     SharedBackwardStage as Backward,
     SharedForwardStage as Forward,
     expert_event_layout,
+    is_indexed_bf16,
 )
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import OperatorNode, OpType, SplitSpec, TensorSpec
@@ -53,6 +55,8 @@ class SharedMatmulTilings:
             return self.forward
         if self.backward is None:
             raise ValueError("Shared backward requires training tilings")
+        if is_indexed_bf16(spec) and spec.recompute.shared == "full":
+            return {**self.backward, Forward.UP: self.forward[Forward.UP]}
         # MX replay already needs X rows before task queues start. Split stages
         # and Stream-K retain their own joins and scratch lifetime.
         if (spec.forward_dispatch_dtype == 'mxfp8'
@@ -86,6 +90,8 @@ class SharedRows:
 
 def prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
     """Resolve the local matmuls before EP route agreement."""
+    if is_indexed_bf16(spec):
+        return _prepare_shared_tilings(spec, rows, device, with_backward=with_backward)
     with mx_bmm_tiling_scope(device, spec.num_cube_cores):
         return _prepare_shared_tilings(spec, rows, device, with_backward=with_backward)
 
@@ -96,6 +102,8 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
 
     def stage(name, layout, m, n, k, output_bytes):
+        if is_indexed_bf16(spec):
+            return MxBmmTiling({"NN": 0, "TN": 1, "NT": 2}[layout], struct.pack("<3I52x", m, n, k))
         try:
             return make_mx_bmm_tiling(layout, m, n, k, output_bytes, spec.num_cube_cores, device=device)
         except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
@@ -117,7 +125,7 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
 
     tiles = (rows + split - 1) // split
     forward_priority, backward_priority = spec.shared_stage_endpoints
-    geometry = spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size
+    geometry = spec.num_experts, spec.ep_size, "mxfp8", spec.shared_intermediate_size
     capacity, _ = expert_event_layout(*geometry)
 
     def dense_tiles(dims, events):
@@ -142,6 +150,7 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
                                                  and spec.recompute.shared != "full"))
     backward_tiles = None
     if (backward is not None and backward_priority == Backward.DX
+            and not (is_indexed_bf16(spec) and spec.recompute.shared == "full")
             and not any(tiling.native_cubes for tiling in backward.values())):
         backward_tiles = dense_tiles(((Backward.DA, 'NN', width, h), (Backward.DX, 'NN', h, 2 * width)),
                                      3 * tiles + 5 + (spec.recompute.shared != "none"))

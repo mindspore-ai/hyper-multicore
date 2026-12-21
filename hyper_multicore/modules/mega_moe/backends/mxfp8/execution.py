@@ -29,7 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
-from ...spec import _COMMUNICATION_SPLIT
+from ...spec import _COMMUNICATION_SPLIT, is_indexed_bf16
 
 
 @dataclass(frozen=True)
@@ -164,6 +164,12 @@ def _prepare_indexed_forward(workspace, spec, capacity, hidden, save_x_columns):
     )
 
 
+def _bf16_axes(data):
+    """Both GEMM axes read a single dense operand. Scale ports are unused."""
+    unused = data.new_empty(0, dtype=torch.uint8)
+    return data, unused, data, unused
+
+
 def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor, *,
                              save_x_columns: bool = False) -> _ForwardBuffers:
     """Allocate from known capacity without consuming current route counts."""
@@ -178,7 +184,8 @@ def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor,
     else:
         dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
                     if spec.dispatch_mode == 'pull' else workspace.expert_buffer)
-        x = _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device)
+        x = (_bf16_axes(dispatch) if is_indexed_bf16(spec) else
+             _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device))
     return _expert_forward_buffers(dispatch, x, spec, capacity, device)
 
 
@@ -191,7 +198,8 @@ def _expert_forward_buffers(dispatch, x, spec, capacity, device):
     return _ForwardBuffers(
         dispatch,
         x,
-        _quantized_buffers(capacity, spec.intermediate_size, spec.local_experts, device),
+        (_bf16_axes(dispatch.new_empty((capacity, spec.intermediate_size))) if is_indexed_bf16(spec) else
+         _quantized_buffers(capacity, spec.intermediate_size, spec.local_experts, device)),
         torch.empty((capacity, 2 * spec.intermediate_size), dtype=torch.bfloat16, device=device),
         torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device),
         scratch=scratch,
@@ -203,6 +211,16 @@ def prepare_shared_forward_buffers(hidden, spec, scratch_bytes, *, retain_backwa
     h, device = hidden.shape[-1], hidden.device
     source = hidden.reshape(-1, h).contiguous()
     rows = source.shape[0]
+    if is_indexed_bf16(spec):
+        width = spec.shared_intermediate_size
+        activation = source.new_empty((rows, width))
+        unused = source.new_empty(0, dtype=torch.uint8)
+        return {
+            "x": source, "x_row": source, "x_col": source, "x_row_scale": unused, "x_col_scale": unused,
+            "gate_up": source.new_empty((rows, 2 * width)), "output": torch.empty_like(source),
+            "activation_row": activation, "activation_col": activation,
+            "activation_row_scale": unused, "activation_col_scale": unused,
+        }
     if workspace is not None:
         # Keep one shape on its allocation stream. Only temporary destinations may survive this call.
         key = (rows, scratch_bytes, workspace.lease_stream)
@@ -277,8 +295,32 @@ def _prepare_indexed_backward(workspace, spec, capacity, dy, x_columns, activati
     )
 
 
+def _bf16_backward(workspace, spec, capacity, dy, x_columns, activation):
+    """Keep dY live through both dA and dW2. Pull replay targets dW1 storage directly."""
+    h, width = spec.hidden_size, spec.intermediate_size
+    push = spec.dispatch_mode == "push"
+    received = workspace.expert_buffer if push else dy.new_empty((capacity, h))
+    unused = dy.new_empty(0, dtype=torch.uint8)
+    if x_columns is None:
+        x_columns = (workspace.input_replay_buffer if push else dy.new_empty((capacity, h)), unused)
+    if spec.recompute.activation:
+        activation = (dy.new_empty((capacity, width)), unused, dy.new_empty((capacity, width)))
+    shared = None
+    if spec.shared_intermediate_size:
+        rows, dense = dy.shape[0], spec.shared_intermediate_size
+        shared = [dy.new_empty((rows, dense)), torch.empty_like(dy), *_bf16_axes(dy),
+                  *_bf16_axes(dy.new_empty((rows, 2 * dense)))]
+        if spec.recompute.shared != "none":
+            shared.extend((dy.new_empty((rows, dense)), unused))
+    return _BackwardBuffers(
+        x_columns, activation, _bf16_axes(received), _bf16_axes(dy.new_empty((capacity, 2 * width))),
+        dy.new_empty((capacity, width)), dy.new_empty((capacity, h)), shared=shared)
+
+
 def _prepare_backward_buffers(workspace, spec, capacity, dy, x_columns, activation):
     """Allocate after standalone replay has released its scratch."""
+    if is_indexed_bf16(spec):
+        return _bf16_backward(workspace, spec, capacity, dy, x_columns, activation)
     if capacity and spec.backward_dispatch_dtype == 'mxfp8':
         return _prepare_indexed_backward(workspace, spec, capacity, dy, x_columns, activation)
     h, width, experts = spec.hidden_size, spec.intermediate_size, spec.local_experts
@@ -413,7 +455,8 @@ def _prepare_shared_replay(saved, weight, spec, names):
         return {}, rows
     hidden = saved[1].reshape(-1, spec.hidden_size).contiguous()
     rows, h = hidden.shape
-    row, scale, saved[1], saved[2] = _quantized_buffers(rows, h, 1, hidden.device)
+    row, scale, saved[1], saved[2] = (_bf16_axes(hidden) if is_indexed_bf16(spec) else
+                                      _quantized_buffers(rows, h, 1, hidden.device))
     saved[5] = hidden.new_empty((rows, 2 * width))
     return {"x": hidden, "x_row": row, "x_row_scale": scale,
             "w1_restore": weight.row_data, "w1_restore_scale": weight.row_scale}, None
@@ -689,6 +732,9 @@ class MXFP8Execution:
         _, _, x_col, x_col_scale = prepared.x
         _, _, a_col, a_col_scale = prepared.activation
         up = prepared.up
+        if retain_backward and is_indexed_bf16(spec) and spec.dispatch_mode == "push" and not spec.recompute.permute:
+            # The next call can immediately overwrite the symmetric receive buffer.
+            x_col = x_col[:up.shape[0]].clone()
         if retain_backward and spec.recompute.permute:
             x_col = hidden
             if not self.replica:
@@ -890,8 +936,8 @@ class MXFP8Execution:
             a_col, a_col_scale, origin = prepared.activation
             dy_row, dy_scale, dy_col, dy_col_scale = prepared.dy
             du_row, du_scale, du_col, du_col_scale = prepared.du
-            dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
-                        if pull else workspace.expert_buffer)
+            dispatch = dy_row if is_indexed_bf16(spec) else (
+                dy.new_empty((capacity, spec.hidden_size)) if pull else workspace.expert_buffer)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
             direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
             dw1, dw2 = _gradient_destinations(

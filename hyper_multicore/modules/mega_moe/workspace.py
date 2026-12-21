@@ -58,7 +58,7 @@ def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     if not specification.get("hot_replica"):
         return experts
     slots = specification.get("replica_slots_per_rank")
-    if specification.get("precision") == "mxfp8" and slots is not None:
+    if slots is not None and (specification.get("precision") == "mxfp8" or specification.get("fuse_token_permute")):
         return experts + specification["ep_size"] * slots
     return 2 * experts
 
@@ -123,7 +123,8 @@ def _workspace_allocation_specs(
         # X and dY share one Push destination. Either BF16 transfer needs the full plane.
         compact = dispatch_dtypes == ("mxfp8", "mxfp8")
         data = ("expert_buffer", _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=compact))
-    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_capacity, _ = expert_event_layout(
+        num_experts, ep_size, "mxfp8" if fuse_token_permute else precision, shared_intermediate_size)
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
@@ -217,9 +218,14 @@ def _bound_workspace_allocations(
     )
 
 
+def _event_precision(spec):
+    """Indexed BF16 and MXFP8 use the same graph stages and event layout."""
+    return "mxfp8" if getattr(spec, "fuse_token_permute", False) else getattr(spec, "precision", "bf16")
+
+
 def _event_counter_bytes(spec: MegaMoeSpec) -> int:
     event_capacity, _ = expert_event_layout(
-        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size,
+        spec.num_experts, spec.ep_size, _event_precision(spec), spec.shared_intermediate_size,
     )
     return 4 * event_capacity
 
@@ -394,7 +400,7 @@ class MegaMoeWorkspace:
         self.routed_slots = spec.routed_slots
         event_capacity, _ = expert_event_layout(
             self.event_experts or spec.num_experts, spec.ep_size,
-            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+            _event_precision(spec), getattr(spec, "shared_intermediate_size", None),
         )
         self.event_counter_bytes = event_capacity * 4
         self.push_credit_offset = (
@@ -487,7 +493,7 @@ class MegaMoeWorkspace:
         self.routed_slots = spec.routed_slots
         event_capacity, _ = expert_event_layout(
             self.event_experts or spec.num_experts, spec.ep_size,
-            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+            _event_precision(spec), getattr(spec, "shared_intermediate_size", None),
         )
         self.event_counter_bytes = event_capacity * 4
         self.push_credit_offset = (
@@ -510,7 +516,8 @@ class MegaMoeWorkspace:
                 device=device,
             )
             # Only BF16 consumes global scratch for the pre-FC2 probability gradient.
-            needs_scratch = spec.apply_probs_before_fc2 and spec.precision == "bf16"
+            needs_scratch = (spec.apply_probs_before_fc2 and spec.precision == "bf16"
+                             and not getattr(spec, "fuse_token_permute", False))
             self.swiglu_grad_workspace = torch.empty(
                 ((2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * dtype.itemsize)
                  if needs_scratch else _SWIGLU_GRAD_WORKSPACE_BYTES,),

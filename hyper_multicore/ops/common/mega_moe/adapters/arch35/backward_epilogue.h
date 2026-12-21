@@ -118,6 +118,24 @@ __aicore__ inline void RestoreSlotOrder(GM_ADDR input, GM_ADDR mapping, GM_ADDR 
   }
 }
 
+#ifdef HMC_MX_INDEXED_BACKWARD
+// True when the output already includes any shared contribution.
+template <class Task>
+__aicore__ inline bool GatherGradient(const Task &task, GM_ADDR *buffers, GM_ADDR input, uint32_t mapping,
+                                     uint32_t output, Restore::TokenRange range, bool full) {
+  if (full) {
+    Restore::Gather<false, true>(input, buffers[mapping], nullptr, buffers[output], range);
+    return false;
+  }
+  if (task.num_inputs == 3) {
+    Restore::Gather<true>(input, buffers[mapping], buffers[task.inputs[2].input_position], buffers[output], range);
+  } else {
+    Restore::Gather<false>(input, buffers[mapping], nullptr, buffers[output], range);
+  }
+  return true;
+}
+#endif
+
 template <class Task>
 __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
                                             const __gm__ MxLaunchDescriptor *launch) {
@@ -143,19 +161,17 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
 #endif
   } else {
 #ifdef HMC_MX_INDEXED_BACKWARD
-  if (IsIndexedPush(launch->version) && Restore::Supports(hidden, top_k, routes)) {
-    const Restore::TokenRange span{static_cast<uint32_t>(hidden), static_cast<uint32_t>(top_k),
-        static_cast<uint32_t>(routes), static_cast<uint32_t>(first), static_cast<uint32_t>(length)};
-    if (task.num_inputs == 3) {
-      Restore::Gather<true>(input, buffers[mapping], buffers[task.inputs[2].input_position], buffers[output], span);
+    const bool full = launch->magic == INDEXED_BF16_MAGIC && top_k <= kFullLoadTopK;
+    if ((full || IsIndexedPush(launch->version)) && Restore::Supports(hidden, top_k, routes)) {
+      const Restore::TokenRange range{static_cast<uint32_t>(hidden), static_cast<uint32_t>(top_k),
+          static_cast<uint32_t>(routes), static_cast<uint32_t>(first), static_cast<uint32_t>(length)};
+      if (GatherGradient(task, buffers, input, mapping, output, range, full)) return;
     } else {
-      Restore::Gather<false>(input, buffers[mapping], nullptr, buffers[output], span);
-    }
-    return;
-  }
 #endif
-
-    RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
+      RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
+#ifdef HMC_MX_INDEXED_BACKWARD
+    }
+#endif
   }
   if (task.num_inputs == 3) {
     const uint64_t begin = first * hidden;

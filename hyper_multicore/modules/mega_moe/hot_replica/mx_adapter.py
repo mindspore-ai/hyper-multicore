@@ -142,7 +142,7 @@ class MXPlacementResources(DevicePlacement):
         return MXGradientPool(
             tensor, spec.ep_group, spec.local_experts, spec.intermediate_size,
             spec.num_cube_cores, spec.expert_weight_layout, root=manager, access=manager.access,
-            guest_slots=replica_slot_budget(spec.local_experts, requested),
+            guest_slots=replica_slot_budget(spec.local_experts, requested), bf16=spec.precision == "bf16",
         )
 
     @classmethod
@@ -168,8 +168,8 @@ class MXPlacementResources(DevicePlacement):
             self.pool = acquire_bank(
                 hidden, self, tokens=plan_tokens, received=cap,
                 create=lambda: self._gradient_pool(self.parent, hidden, slots),
-                key_tail=(MXGradientPool, spec.expert_weight_layout, spec.transport_engine, slots),
-                signature_tail=(slots,),
+                key_tail=(MXGradientPool, spec.expert_weight_layout, spec.transport_engine, slots, spec.precision),
+                signature_tail=(slots, int(spec.precision == "bf16")),
             )
 
     _fused_topology: tuple[torch.Tensor, ...] | None = None

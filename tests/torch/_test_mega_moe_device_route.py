@@ -697,6 +697,76 @@ def _exercise_replica_dispatch(options, config, batches, roots):
             _compare_replay_gradients((first, *actual), (want[0], *want), bitwise=True)
 
 
+def test_bf16_replica_indexed():
+    """Check dense expert operands and gradients on both indexed transports."""
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    if not mxfp8_test_device_supported():
+        return
+    dist.init_process_group('hccl')
+    start_shmem_lifetime()
+    rank, peers = dist.get_rank(), dist.get_world_size()
+    device = torch.device('npu', torch.npu.current_device())
+    torch.manual_seed(91219 + rank)
+    roots = tuple((torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02).float().requires_grad_()
+                  for shape in ((8, 512, 256), (8, 128, 512), (256, 512), (512, 128)))
+    options = {
+        "hidden_size": 512, "intermediate_size": 128, "num_experts": 8 * peers, "top_k": 8,
+        "ep_group": dist.group.WORLD,
+        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32",
+                                                    token_reduction="default"),
+    }
+    config = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=320,
+                                  expert_placement=HotReplicaPlanner())
+    batches = list(_replica_dispatch_batches(rank, peers, device))
+    for shared in (False, True):
+        _check_dense_indexed(options, config, roots, batches, shared)
+    routed, cancellation = _bf16_cancellation_case(rank, peers, device)
+    _check_dense_indexed(options, config, routed, [cancellation], False)
+    write_evidence({"indexed_bf16": len(batches), "bf16_cancellation": True})
+    dist.destroy_process_group()
+
+
+def _bf16_cancellation_case(rank, peers, device):
+    """Expose serial versus four-way FP32 dX summation even at a small hidden size."""
+    up = torch.zeros(8, 512, 256)
+    down = torch.zeros(8, 128, 512)
+    # Gate zero and value two make the gate derivative one. With uniform
+    # probabilities the first four routes contribute 1, 2^-26, -1, 2^-26.
+    up[:, 0, 0] = 1
+    up[:, 1, 128] = 1
+    down[:4, 0, 0] = torch.tensor([8., 2. ** -23, -8., 2. ** -23])
+    routed = tuple(w.to(device).requires_grad_() for w in (up, down))
+    x = torch.zeros((128, 512), dtype=torch.bfloat16, device=device)
+    x[:, 1] = 2
+    dy = torch.zeros_like(x)
+    dy[:, 0] = 1
+    ids = (torch.arange(8, dtype=torch.int32) + 8 * rank).repeat(128, 1)
+    counts = torch.bincount(ids.flatten(), minlength=8 * peers)
+    probs = torch.full(ids.shape, 0.125, device=device, requires_grad=True)
+    return routed, (x.requires_grad_(), ids.to(device), probs, dy, counts.to(device))
+
+
+def _check_dense_indexed(options, config, roots, batches, shared):
+    """Compare whole and tiled plans with input replay to saved BF16 inputs."""
+    weights = (roots[:2], roots[2:] if shared else ())
+    options = {**options, "shared_intermediate_size": 128 if shared else None}
+    base = replace(config, indexed_bf16=shared, fuse_route_metadata=False)
+    with closing(MegaMoeExperts(**options, tuning_options=base)) as layer:
+        expected = [_outputs_and_grads(layer, *batch, *weights) for batch in batches]
+    replay = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if shared else "none")
+    for wave in (False, True):
+        schedule = MegaMoeSchedulerOptions(policy="token_wave") if wave else None
+        for mode in ("push", "pull"):
+            tuning = replace(config, indexed_bf16=True, dispatch_mode=mode,
+                             fuse_route_metadata=not wave, scheduler=schedule)
+            with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=replay)) as layer:
+                _outputs_and_grads(layer, *batches[0], *weights)
+                for batch, want in zip(batches, expected, strict=True):
+                    with _reject_route_readback():
+                        result = _outputs_and_grads(layer, *batch, *weights)
+                    _compare_replay_gradients(result, want, bitwise=True)
+
+
 def test_mxfp8_replica_indexed():
     """Check the two planners on fused, standalone and exact indexed routes."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))

@@ -18,7 +18,7 @@ experts = MegaMoeExperts(
 )
 ```
 
-`token_bound` 是每卡每次调用在 Top-K 展开前的最大 token 数。可变长度输入可共用同一上界。省略时按本轮实际落位申请空间，需要读取设备摘要。省略 `planner` 时使用普通专家路由。若用本例做普通 BF16 基线，请同时省略 `planner` 和 `token_bound`，普通 BF16 仅支持精确路由。所有反向完成后，在各 rank 上按相同顺序调用 `experts.close()`。
+`token_bound` 是每卡每次调用在 Top-K 展开前的最大 token 数。可变长度输入可共用同一上界。省略时按本轮实际落位申请空间，需要读取设备摘要。省略 `planner` 时使用普通专家路由。若用本例做普通 BF16 基线，请同时省略 `planner` 和 `token_bound`，默认的普通 BF16 仅支持精确路由。所有反向完成后，在各 rank 上按相同顺序调用 `experts.close()`。
 
 ## 支持范围
 
@@ -31,13 +31,46 @@ experts = MegaMoeExperts(
 | 路由权重布局 | EIO、EOI | EIO、EOI | EIO |
 | 权重梯度部分和 | BF16、FP32 | FP32 | FP32 |
 | 输入重放、激活重算 | 可独立启用 | 可独立启用 | 可独立启用 |
-| 融合本地共享专家及其重算 | — | — | 支持 |
+| 融合本地共享专家及其重算 | — | 索引模式 | 支持 |
+| 有界整专家融合路由元数据 | — | 索引模式 | 索引模式 |
+| 索引 Dispatch 与核内输出恢复 | — | 索引模式 | 索引模式 |
+| 反向图内重放路由输入 | — | 索引模式 | 索引模式 |
+| Token Wave | — | 索引模式 | 索引模式 |
 
-要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。使用 `MegaMoeRoutingOptions` 和默认预设时，`HotReplicaPlanner` 在索引 MXFP8 上默认用 Pull，以减少对称堆占用。需要由源端写入时可显式设置 `dispatch_mode="push"`。其余副本配置默认使用 Push。
+要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。使用 `MegaMoeRoutingOptions` 和默认预设时，`HotReplicaPlanner` 在索引执行器上默认用 Pull，以减少对称堆占用。需要由源端写入时可显式设置 `dispatch_mode="push"`。其余副本配置默认使用 Push。
+
+### Ascend 950 索引 BF16
+
+在支持 UDMA 的 Ascend 950 上，实验选项 `indexed_bf16=True` 让 BF16 使用与 MXFP8 相同的索引执行器。所有 EP 成员使用相同设置。路由专家和本地共享专家的矩阵乘、SwiGLU、前向 X、反向 dY、重放 X 都使用 BF16。权重梯度部分和及副本回传使用 FP32。计算从当前 BF16 或 FP32 权重根取值，最终参数梯度保持根张量的类型。
+
+```python
+from hyper_multicore import (
+    HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions,
+    MegaMoeRecomputeOptions, MegaMoeRoutingOptions,
+)
+from hyper_multicore.experimental import MegaMoeTuningOptions
+
+experts = MegaMoeExperts(
+    hidden_size=5120, intermediate_size=1792, shared_intermediate_size=1792,
+    num_experts=6 * ep_group.size(), top_k=8, ep_group=ep_group, precision="bf16",
+    routing_options=MegaMoeRoutingOptions(
+        planner=HotReplicaPlanner(), token_bound=4096, dispatch_mode="pull",
+    ),
+    numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, token_reduction="default"),
+    recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full"),
+    tuning_options=MegaMoeTuningOptions(indexed_bf16=True),
+)
+```
+
+- 示例用 `token_reduction="default"` 保持普通 BF16 的 Top-K 槽位累加顺序。使用 `routing_options` 和 `aiv_bound` 时，索引 HotReplica 默认选择 Pull，未设置 `token_reduction` 时按专家号累加。
+- 切换为 Push 时设置 `dispatch_mode="push"`。路由权重支持 EIO 和 EOI。共享专家传入形状为 `([2I_s,H], [H,I_s])` 的 `shared_expert_weights`。
+- 选择未裁剪的 SwiGLU，要求 FC2 前加权，H、I、共享专家中间维度为 64 的正整数倍。开启有界整专家路由后可融合元数据，也可以设 `fuse_route_metadata=False` 单独生成元数据。
+- 在 `MegaMoeTuningOptions` 里设置 `scheduler=MegaMoeSchedulerOptions(policy="token_wave")` 及 `compute_split=256` 或 `512` 可按行分片。调度类从 `hyper_multicore.experimental` 导入。Wave 使用独立路由元数据，支持图内重放和共享专家。
+- 关闭输入重放时，Push 保存当前调用的输入副本。开启时，Push 使用独立的重放接收区，Pull 直接写入 dW1 输入，两种模式均保留 dY 供 dA 和 dW2 使用。
 
 ### BF16 设备规划
 
-Atlas A3 需要 `ascend910_93`、MTE 和设备放置制品，Pull 还需要按实际行数 GET。Ascend 950 需要支持 FP32 梯度回传的 `ascend950` 制品。BF16 设备规划要求 EP 组内任意两卡可直接通过 MTE 访问副本，每卡原属专家数至多 64，并满足[设备角色表的容量限制](design/hot_replica_design.md#bf16-权重与重放)。输入、Dispatch 和激活采用 BF16。激活重算沿用前向的 SwiGLU 裁剪参数或 SiTUGLU 参数。每种权重布局对应的逻辑维度和调用方式见 [MegaMoE 接口](mega_moe.md#接口说明)。
+Atlas A3 需要 `ascend910_93`、MTE 和设备放置制品，Pull 还需要按实际行数 GET。Ascend 950 需要支持 FP32 梯度回传的 `ascend950` 制品。默认 BF16 设备规划要求 EP 组内任意两卡可直接通过 MTE 访问副本，每卡原属专家数至多 64，并满足[设备角色表的容量限制](design/hot_replica_design.md#bf16-权重与重放)。输入、Dispatch 和激活采用 BF16。激活重算沿用前向的 SwiGLU 裁剪参数或 SiTUGLU 参数。每种权重布局对应的逻辑维度和调用方式见 [MegaMoE 接口](mega_moe.md#接口说明)。
 
 同一组参数可以用 BF16 根张量，也可以在启用 FP32 权重梯度时提供两个 FP32 根张量。A3 默认使用 BF16 部分和，设置 `MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")` 可改用 FP32。Ascend 950 设备副本默认使用 FP32 部分和，显式选择 `"native"` 会报错。每个原属专家以 FP32 归并并写回参数梯度对应的数据类型。
 
