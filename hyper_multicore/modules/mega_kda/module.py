@@ -331,7 +331,101 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         return (*grads[:15], None, None, None, None, *grads[15:])
 
 
-class MegaKda(nn.Module):
+class _KdaRuntime(nn.Module):
+    """Shared launch resources. Only immutable templates can be reused across modules."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.share_pool = True
+        self._num_cube_cores_override = None
+        self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
+        self._plan_device_cache: OrderedDict[tuple[object, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
+        self._arenas: dict[torch.device, _ScratchArena] = {}
+
+    def _bind_arena(self, device: torch.device) -> _ScratchArena:
+        stream = torch.accelerator.current_stream(device.index).stream_id
+        arena = self._arenas.get(device)
+        if arena is None:
+            arena = _ScratchArena(stream)
+            if self.share_pool:
+                arena = _SHARED_ARENAS.setdefault((device, stream), arena)
+            self._arenas[device] = arena
+        elif arena.stream != stream:
+            raise RuntimeError("MegaKda cached events and tasks require one stream per module and device")
+        return arena
+
+    def _launch_cores(self, device: torch.device) -> int:
+        actual = _detect_num_cube_cores(device)
+        override = self._num_cube_cores_override
+        if override is not None and override != actual:
+            raise ValueError(f"num_cube_cores={override} disagrees with BlockDim={actual} on {device}")
+        return actual
+
+    def _get_dummies(self, device: torch.device) -> dict[str, torch.Tensor]:
+        d = self._dummy_cache.get(device)
+        if d is None:
+            d = {
+                "cu": torch.zeros((2,), dtype=torch.int64, device=device),
+                "ci": torch.zeros((2,), dtype=torch.int64, device=device),
+                "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
+            }
+            self._dummy_cache[device] = d
+        return d
+
+    def _get_plan_device_resources(
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        key = (plan.cache_token, device)
+        cached = self._plan_device_cache.get(key)
+        if cached is not None:
+            self._plan_device_cache.move_to_end(key)
+            return cached
+        arena = self._arenas.get(device) if self.share_pool else None
+        if arena is None:
+            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
+        else:
+            runtime, subtasks, gen_idx_t = arena.get_template(plan, device)
+            # The native ABI marks runtime and task buffers writable. Never submit the
+            # shared originals, even when a plan has no CP generation fields.
+            runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
+        events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
+        diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
+        val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
+        self._plan_device_cache[key] = val
+        while len(self._plan_device_cache) > 128:
+            self._plan_device_cache.popitem(last=False)
+        return val
+
+    def _get_launch_meta(
+        self,
+        plan: Kda950FwdPlan | Kda950BwdPlan,
+        buffers: list[torch.Tensor],
+        device: torch.device,
+    ) -> torch.Tensor:
+        arena = self._arenas.get(device) if self.share_pool else None
+        cache = arena.launch_meta if arena is not None else self._launch_meta_cache
+        buf_bytes = tuple(t.nbytes for t in buffers)
+        key = (plan.cache_token, device, buf_bytes)
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+        meta_bytes = pack_launch_descriptor(
+            runtime_bytes=len(plan.runtime_bytes),
+            event_bytes=plan.event_capacity * 4,
+            buffer_bytes=buf_bytes,
+            cube_count=plan.num_cube_cores,
+            workspace_bytes=0,
+        )
+        t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
+        cache[key] = t
+        while len(cache) > 128:
+            cache.popitem(last=False)
+        return t
+
+
+class MegaKda(_KdaRuntime):
     """Fused BF16 KDA for Ascend 950DT.
 
     With CP, each rank supplies at least three tokens and the same global
@@ -433,29 +527,6 @@ class MegaKda(nn.Module):
         self.o_norm_weight = nn.Parameter(torch.ones((head_dim,), **factory))
 
         self.reset_parameters()
-        self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
-        self._plan_device_cache: OrderedDict[tuple[object, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
-        self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
-        self._arenas: dict[torch.device, _ScratchArena] = {}
-
-    def _bind_arena(self, device: torch.device) -> _ScratchArena:
-        stream = torch.accelerator.current_stream(device.index).stream_id
-        arena = self._arenas.get(device)
-        if arena is None:
-            arena = _ScratchArena(stream)
-            if self.share_pool:
-                arena = _SHARED_ARENAS.setdefault((device, stream), arena)
-            self._arenas[device] = arena
-        elif arena.stream != stream:
-            raise RuntimeError("MegaKda cached events and tasks require one stream per module and device")
-        return arena
-
-    def _launch_cores(self, device: torch.device) -> int:
-        actual = _detect_num_cube_cores(device)
-        override = self._num_cube_cores_override
-        if override is not None and override != actual:
-            raise ValueError(f"num_cube_cores={override} disagrees with BlockDim={actual} on {device}")
-        return actual
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -465,68 +536,6 @@ class MegaKda(nn.Module):
             self.A_log.uniform_(-1.0, 0.0)
             self.dt_bias.zero_()
             self.o_norm_weight.fill_(1.0)
-
-    def _get_dummies(self, device: torch.device) -> dict[str, torch.Tensor]:
-        d = self._dummy_cache.get(device)
-        if d is None:
-            d = {
-                "cu": torch.zeros((2,), dtype=torch.int64, device=device),
-                "ci": torch.zeros((2,), dtype=torch.int64, device=device),
-                "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
-            }
-            self._dummy_cache[device] = d
-        return d
-
-    def _get_plan_device_resources(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (plan.cache_token, device)
-        cached = self._plan_device_cache.get(key)
-        if cached is not None:
-            self._plan_device_cache.move_to_end(key)
-            return cached
-        arena = self._arenas.get(device) if self.share_pool else None
-        if arena is None:
-            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
-        else:
-            runtime, subtasks, gen_idx_t = arena.get_template(plan, device)
-            # The native ABI marks runtime and task buffers writable. Never submit the
-            # shared originals, even when a plan has no CP generation fields.
-            runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
-        events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
-        diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
-        val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
-        self._plan_device_cache[key] = val
-        while len(self._plan_device_cache) > 128:
-            self._plan_device_cache.popitem(last=False)
-        return val
-
-    def _get_launch_meta(
-        self,
-        plan: Kda950FwdPlan | Kda950BwdPlan,
-        buffers: list[torch.Tensor],
-        device: torch.device,
-    ) -> torch.Tensor:
-        arena = self._arenas.get(device) if self.share_pool else None
-        cache = arena.launch_meta if arena is not None else self._launch_meta_cache
-        buf_bytes = tuple(t.nbytes for t in buffers)
-        key = (plan.cache_token, device, buf_bytes)
-        cached = cache.get(key)
-        if cached is not None:
-            cache.move_to_end(key)
-            return cached
-        meta_bytes = pack_launch_descriptor(
-            runtime_bytes=len(plan.runtime_bytes),
-            event_bytes=plan.event_capacity * 4,
-            buffer_bytes=buf_bytes,
-            cube_count=plan.num_cube_cores,
-            workspace_bytes=0,
-        )
-        t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
-        cache[key] = t
-        while len(cache) > 128:
-            cache.popitem(last=False)
-        return t
 
     def _normalize_cu_seqlens(
         self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int

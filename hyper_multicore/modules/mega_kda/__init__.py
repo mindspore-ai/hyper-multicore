@@ -62,6 +62,7 @@ from .kda950_tiling import (
     pack_subtask_record,
 )
 from .module import MegaKda
+from .chunk import MegaKdaChunk
 from .plan_950 import (
     Bf16ProjBlockSpec,
     Kda950BwdPlan,
@@ -134,6 +135,7 @@ __all__ = [
     "Kda950LaunchDescriptorC",
     "Kda950SubtaskRecordC",
     "MegaKda",
+    "MegaKdaChunk",
     "P1_CORE_WORKSPACE_BYTES",
     "ShortConvTilingC",
     "FsCpShmemPool",

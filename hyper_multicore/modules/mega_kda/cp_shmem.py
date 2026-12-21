@@ -162,6 +162,7 @@ def slice_global_cu_seqlens(
     seq_local: int,
     cp_size: int,
     cp_rank: int,
+    with_convolution: bool = True,
 ) -> tuple[tuple[int, ...] | None, bool, bool, bool]:
     """Slice global cu_seqlens for rank `cp_rank` and return (local_cu, has_in_prefix, has_out_suffix, zero_trans).
 
@@ -173,7 +174,7 @@ def slice_global_cu_seqlens(
         raise ValueError(f"Invalid CP parameters: seq_local={seq_local}, cp_size={cp_size}, cp_rank={cp_rank}")
 
     # A width-4 causal convolution exchanges three historical tokens with one peer.
-    if cp_size > 1 and seq_local < 3:
+    if with_convolution and cp_size > 1 and seq_local < 3:
         raise ValueError(f"CP one-hop convolution requires seq_local >= 3, got {seq_local}")
 
     if cp_size == 1:

@@ -392,6 +392,16 @@ def clear_fwd_plan_cache() -> None:
     _FWD_PLAN_CACHE.clear()
 
 
+@dataclass(frozen=True)
+class ChunkOptions:
+    """Schedule A1–A6 directly, without the convolution or gated RMSNorm."""
+
+    prepared: bool = False
+    initial: bool = False
+    final: bool = False
+    final_grad: bool = False
+
+
 def build_kda950_fwd_plan(
     *,
     num_cubes: int,
@@ -421,16 +431,26 @@ def build_kda950_fwd_plan(
     has_out_suffix: bool = False,
     zero_trans: bool = True,
     last_seg_start: int = 0,
+    chunk: ChunkOptions | None = None,
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
+    prepared = chunk is not None and chunk.prepared
+    if chunk is not None:
+        if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
+            raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
+        if is_cp and (chunk.initial or chunk.final or chunk.final_grad):
+            raise ValueError("Explicit boundary states require CP1")
     policy = select_cp_policy(
         cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
     )
+    if chunk is not None:
+        store_final_state = chunk.final
     # CP exchanges a single contiguous range of heads.
     eff_groups = 1 if is_cp else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
     cache_key = (
+        chunk,
         int(num_cubes),
         int(num_heads),
         int(seq_len),
@@ -565,7 +585,7 @@ def build_kda950_fwd_plan(
         ev_pre_conv = EVENT_INVALID_ID
         conv_state_slot = KDA950_INVALID_BUF
         sc_flags = KDA950_SHORTCONV_FLAG_VARLEN if is_varlen else 0
-        if is_cp:
+        if is_cp and chunk is None:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
             halo_til = pack_cp_shmem_tiling(
                 cp_size=cp_size,
@@ -599,35 +619,37 @@ def build_kda950_fwd_plan(
                 conv_state_slot = cp_conv_s
                 sc_flags |= KDA950_SHORTCONV_FLAG_HAS_CONV_STATE
 
-        # 1. Zero-transpose token-major ShortConv1d + SiLU (pure AIV)
-        sc_til = pack_shortconv_tiling(
-            head_offset=head_offset,
-            head_count=head_count,
-            total_heads=num_heads,
-            seq_len=seq_len,
-            seq_num=seq_num,
-        )
-        sc_rec = pack_subtask_record(
-            kind=int(TaskType.TASK_KDA_CONV),
-            flags=sc_flags,
-            buf_indices=[
-                FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V,
-                FWD_BUF_W_CONV_Q, FWD_BUF_W_CONV_K, FWD_BUF_W_CONV_V,
-                cu_slot, conv_state_slot, KDA950_INVALID_BUF,
-                FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV,
-            ],
-            tiling_bytes=sc_til,
-        )
-        sc_off = pb.add_record(sc_rec)
-        ev_conv = pb.alloc_event(vec_count)
-        pb.add_vec_stage(
-            task_type=TaskType.TASK_KDA_CONV,
-            record_offset=sc_off,
-            vec_begin=vec_begin,
-            vec_count=vec_count,
-            dep_event=ev_pre_conv,
-            trig_event=ev_conv,
-        )
+        ev_conv = EVENT_INVALID_ID
+        if chunk is None:
+            # 1. Zero-transpose token-major ShortConv1d + SiLU (pure AIV)
+            sc_til = pack_shortconv_tiling(
+                head_offset=head_offset,
+                head_count=head_count,
+                total_heads=num_heads,
+                seq_len=seq_len,
+                seq_num=seq_num,
+            )
+            sc_rec = pack_subtask_record(
+                kind=int(TaskType.TASK_KDA_CONV),
+                flags=sc_flags,
+                buf_indices=[
+                    FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V,
+                    FWD_BUF_W_CONV_Q, FWD_BUF_W_CONV_K, FWD_BUF_W_CONV_V,
+                    cu_slot, conv_state_slot, KDA950_INVALID_BUF,
+                    FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV,
+                ],
+                tiling_bytes=sc_til,
+            )
+            sc_off = pb.add_record(sc_rec)
+            ev_conv = pb.alloc_event(vec_count)
+            pb.add_vec_stage(
+                task_type=TaskType.TASK_KDA_CONV,
+                record_offset=sc_off,
+                vec_begin=vec_begin,
+                vec_count=vec_count,
+                dep_event=ev_pre_conv,
+                trig_event=ev_conv,
+            )
 
         # 2. A1: chunk_kda_fwd_prepare (arch35 MIX 1:2, built-in Q/K L2Norm + BetaSigmoid + SafeSigmoid)
         a1_til, a1_ws = pack_a1_tiling(
@@ -643,12 +665,12 @@ def build_kda950_fwd_plan(
             is_varlen=is_varlen,
             input_sequence_major=True,
             has_dt_bias=True,
-            use_qk_l2norm=True,
-            use_beta_sigmoid=True,
+            use_qk_l2norm=not prepared,
+            use_beta_sigmoid=not prepared,
             output_save=output_save,
         )
         group_ws_max = max(group_ws_max, a1_ws)
-        a1_flags = KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID
+        a1_flags = 0 if prepared else KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID
         if output_save:
             a1_flags |= KDA950_A1_FLAG_OUTPUT_SAVE
         a1_rec = pack_subtask_record(
@@ -678,8 +700,9 @@ def build_kda950_fwd_plan(
 
         # 2.5 (CP only). Zero-SyncAll Doubling PrefixSum (Head-Group sliced, native FP32 Cube GEMM)
         ev_pre_a2 = ev_a1
-        a2_use_init = False
-        a2_init_slot = KDA950_INVALID_BUF
+        a2_use_init = chunk is not None and chunk.initial
+        a2_init_slot = FWD_CORE_BUFFER_COUNT if a2_use_init else KDA950_INVALID_BUF
+        final_slot = FWD_CORE_BUFFER_COUNT + 1 if chunk is not None and chunk.final else KDA950_INVALID_BUF
         if is_cp:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
             use_direct_merge = policy.state == "allgather"
@@ -1095,7 +1118,7 @@ def build_kda950_fwd_plan(
             buf_indices=[
                 FWD_BUF_KG, FWD_BUF_W, FWD_BUF_U, FWD_BUF_GK,
                 a2_init_slot, cu_slot, ci_slot,
-                FWD_BUF_H, FWD_BUF_V_NEW, KDA950_INVALID_BUF,
+                FWD_BUF_H, FWD_BUF_V_NEW, final_slot,
                 FWD_BUF_WORKSPACE,
             ],
             extra_u64=[group_ws_off],
@@ -1158,7 +1181,7 @@ def build_kda950_fwd_plan(
         a3_done_events.append(ev_a3)
 
         # 5a. Per-group GatedRMSNorm when OutProj is not fused
-        if not fuse_o_proj:
+        if not fuse_o_proj and chunk is None:
             rn_til = pack_gated_rmsnorm_tiling(
                 head_offset=head_offset,
                 head_count=head_count,
@@ -1386,9 +1409,16 @@ def build_kda950_bwd_plan(
     first_seg_end: int = 0,
     last_seg_start: int = 0,
     prefix_history: int = 0,
+    chunk: ChunkOptions | None = None,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
+    prepared = chunk is not None and chunk.prepared
+    if chunk is not None:
+        if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
+            raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
+        if is_cp and (chunk.initial or chunk.final or chunk.final_grad):
+            raise ValueError("Explicit boundary states require CP1")
     policy = select_cp_policy(
         cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
     )
@@ -1404,6 +1434,7 @@ def build_kda950_bwd_plan(
     )
     short_prefix = is_cp and is_varlen and has_in_prefix and 0 < prefix_history <= 3
     cache_key = (
+        chunk,
         int(num_cubes),
         int(num_heads),
         int(seq_len),
@@ -1589,7 +1620,7 @@ def build_kda950_bwd_plan(
                 dep_event=ev_norm_done,
                 trig_event=EVENT_INVALID_ID,
             )
-        else:
+        elif chunk is None:
             pb.add_vec_stage(
                 task_type=TaskType.TASK_KDA_NORM_GRAD,
                 record_offset=rn_bwd_off,
@@ -1598,50 +1629,54 @@ def build_kda950_bwd_plan(
                 dep_event=ev_do_norm,
                 trig_event=EVENT_INVALID_ID,
             )
-        # Wave R0: ShortConvSilu (pure AIV) -> writes q_conv(39), k_conv(40), v_conv(18)
-        r0_conv_state = cp_slots[2] if (is_cp and has_in_prefix) else KDA950_INVALID_BUF
-        r0_flags = (KDA950_SHORTCONV_FLAG_VARLEN if is_varlen else 0) | (
-            KDA950_SHORTCONV_FLAG_HAS_CONV_STATE if (is_cp and has_in_prefix) else 0
-        )
-        sc_til = pack_shortconv_tiling(
-            head_offset=0, head_count=num_heads, total_heads=num_heads,
-            seq_len=seq_len, seq_num=seq_num,
-        )
-        sc_rec = pack_subtask_record(
-            kind=int(TaskType.TASK_KDA_CONV),
-            flags=r0_flags,
-            buf_indices=[
-                BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V,
-                BWD_BUF_W_CONV_Q, BWD_BUF_W_CONV_K, BWD_BUF_W_CONV_V,
-                cu_slot, r0_conv_state, KDA950_INVALID_BUF,
-                BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_V_CONV,
-            ],
-            tiling_bytes=sc_til,
-        )
-        sc_off = pb.add_record(sc_rec)
-        ev_r0 = pb.alloc_event(num_vecs)
-        pb.add_vec_stage(
-            task_type=TaskType.TASK_KDA_CONV,
-            record_offset=sc_off,
-            vec_begin=0,
-            vec_count=num_vecs,
-            dep_event=EVENT_INVALID_ID,
-            trig_event=ev_r0,
-        )
+        ev_r0 = EVENT_INVALID_ID
+        if chunk is None:
+            # Wave R0: ShortConvSilu (pure AIV) -> writes q_conv(39), k_conv(40), v_conv(18)
+            r0_conv_state = cp_slots[2] if (is_cp and has_in_prefix) else KDA950_INVALID_BUF
+            r0_flags = (KDA950_SHORTCONV_FLAG_VARLEN if is_varlen else 0) | (
+                KDA950_SHORTCONV_FLAG_HAS_CONV_STATE if (is_cp and has_in_prefix) else 0
+            )
+            sc_til = pack_shortconv_tiling(
+                head_offset=0, head_count=num_heads, total_heads=num_heads,
+                seq_len=seq_len, seq_num=seq_num,
+            )
+            sc_rec = pack_subtask_record(
+                kind=int(TaskType.TASK_KDA_CONV),
+                flags=r0_flags,
+                buf_indices=[
+                    BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V,
+                    BWD_BUF_W_CONV_Q, BWD_BUF_W_CONV_K, BWD_BUF_W_CONV_V,
+                    cu_slot, r0_conv_state, KDA950_INVALID_BUF,
+                    BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_V_CONV,
+                ],
+                tiling_bytes=sc_til,
+            )
+            sc_off = pb.add_record(sc_rec)
+            ev_r0 = pb.alloc_event(num_vecs)
+            pb.add_vec_stage(
+                task_type=TaskType.TASK_KDA_CONV,
+                record_offset=sc_off,
+                vec_begin=0,
+                vec_count=num_vecs,
+                dep_event=EVENT_INVALID_ID,
+                trig_event=ev_r0,
+            )
         # Wave R1: A1 (MIX 1:2, output_save=True) -> recomputes gk, aqk, akk, w, u(41), qg, kg, qg_scaled(35), q/k_hat, rstd, beta_eff
         a1_til, a1_ws = pack_a1_tiling(
             batch=1, seq_num=seq_num, seq_len=seq_len, num_heads=num_heads,
             total_chunks=total_chunks, num_cores=num_cubes, scale=scale,
             lower_bound=lower_bound, epsilon=qk_norm_eps, is_varlen=is_varlen,
-            input_sequence_major=True, has_dt_bias=True, use_qk_l2norm=True,
-            use_beta_sigmoid=True, output_save=True,
+            input_sequence_major=True, has_dt_bias=True, use_qk_l2norm=not prepared,
+            use_beta_sigmoid=not prepared, output_save=True,
         )
         ws_bytes = max(ws_bytes, a1_ws)
+        r1_q, r1_k = (BWD_BUF_Q, BWD_BUF_K) if chunk else (BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV)
+        prep_flags = 0 if prepared else KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID
         a1_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_FWD_PREPARE),
-            flags=KDA950_A1_FLAG_OUTPUT_SAVE | KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID,
+            flags=KDA950_A1_FLAG_OUTPUT_SAVE | prep_flags,
             buf_indices=[
-                BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_V_CONV, BWD_BUF_G, BWD_BUF_BETA,
+                r1_q, r1_k, BWD_BUF_V_CONV, BWD_BUF_G, BWD_BUF_BETA,
                 BWD_BUF_A_LOG, BWD_BUF_DT_BIAS, cu_slot, ci_slot,
                 BWD_BUF_GK, BWD_BUF_AQK, BWD_BUF_AKK, BWD_BUF_W, BWD_BUF_DV_CONV,
                 BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_DV_LOCAL,
@@ -1664,6 +1699,9 @@ def build_kda950_bwd_plan(
         # Wave R2: A2 (MIX 1:2, store_final=False) -> recomputes h(31), v_new(30)
         r2_use_init = bool(is_cp and cp_rank > 0 and has_in_prefix)
         r2_init_slot = cp_slots[6] if r2_use_init else KDA950_INVALID_BUF
+        if chunk is not None and chunk.initial:
+            r2_use_init = True
+            r2_init_slot = BWD_CORE_BUFFER_COUNT
         a2_til, a2_ws = pack_a2_tiling(
             batch=1, seq_len=seq_len, num_heads=num_heads, num_cores=num_cubes,
             is_varlen=is_varlen, seq_num=seq_num, seq_chunk_counts=seq_chunk_counts,
@@ -1692,6 +1730,8 @@ def build_kda950_bwd_plan(
             dep_event=ev_r1,
             trig_event=ev_pre_a4,
         )
+    elif chunk is not None:
+        ev_pre_a4 = EVENT_INVALID_ID
     else:
         ev_pre_a4 = pb.alloc_event(num_vecs)
         pb.add_vec_stage(
@@ -1731,7 +1771,9 @@ def build_kda950_bwd_plan(
 
     # Wave B1.5 (CP only): Zero-SyncAll Head-Group Suffix Doubling PrefixSum -> cp_dht
     ev_pre_a5 = ev_a4
-    a5_dht_slot = KDA950_INVALID_BUF
+    initial_grad = chunk is not None and chunk.initial
+    a5_dht_slot = BWD_CORE_BUFFER_COUNT + 1 if chunk and chunk.final_grad else KDA950_INVALID_BUF
+    a5_dh0_slot = BWD_CORE_BUFFER_COUNT + 2 if initial_grad else KDA950_INVALID_BUF
     if is_cp:
         cp_send_s, cp_recv_s, cp_conv_s, cp_dhm_s, cp_tmpb_s, cp_dht_s, _ = cp_slots
         bwd_group_specs: list[tuple[int, int, int, int]] = []
@@ -2159,7 +2201,7 @@ def build_kda950_bwd_plan(
     # Wave B2: A5 (chunk_gated_delta_rule_bwd_dhu, MIX 1:2, doTokenMajor=True, skipDh0Clear=True)
     a5_til, a5_ws = pack_a5_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
-        seq_num=seq_num, is_varlen=is_varlen, has_dh0=False, scale=scale,
+        seq_num=seq_num, is_varlen=is_varlen, has_dh0=initial_grad, scale=scale,
         num_cores=num_cubes,
     )
     ws_bytes = max(ws_bytes, a5_ws)
@@ -2170,7 +2212,7 @@ def build_kda950_bwd_plan(
             BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
             BWD_BUF_GK, BWD_BUF_DV_LOCAL, a5_dht_slot,
             cu_slot, ci_slot,
-            BWD_BUF_DH, KDA950_INVALID_BUF, BWD_BUF_DV_SCAN,
+            BWD_BUF_DH, a5_dh0_slot, BWD_BUF_DV_SCAN,
             BWD_BUF_WORKSPACE,
         ],
         extra_u64=[0],
@@ -2190,7 +2232,7 @@ def build_kda950_bwd_plan(
     # Wave B3: A6 (chunk_kda_bwd_finalize, MIX 1:2, hasQkL2Norm=True, zero-transpose token-major outputs)
     a6_til, a6_ws = pack_a6_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
-        seq_num=seq_num, is_varlen=is_varlen, has_qk_l2norm=True,
+        seq_num=seq_num, is_varlen=is_varlen, has_qk_l2norm=not prepared,
         scale=scale, lower_bound=lower_bound, num_cores=num_cubes,
         output_token_major=True, qk_token_major=False, v_token_major=True, raw_token_major=True,
     )
@@ -2221,6 +2263,47 @@ def build_kda950_bwd_plan(
         dep_event=ev_a5,
         trig_event=ev_a6,
     )
+
+    def finish() -> Kda950BwdPlan:
+        runtime_bytes, subtask_bytes = pb.finalize()
+        plan = Kda950BwdPlan(
+            runtime_bytes=runtime_bytes,
+            subtask_bytes=subtask_bytes,
+            event_capacity=pb.event_capacity,
+            workspace_bytes=align_up(ws_bytes, 512),
+            num_cube_cores=num_cubes,
+            cp_policy=policy,
+            is_recompute=bool(is_recompute),
+            num_subtask_records=len(pb.records),
+            o_proj_slots=o_proj_slots,
+            g_proj_slots=g_proj_slots,
+            cp_slots=cp_slots,
+            cp_gen_record_indices=tuple(cp_gen_records),
+        )
+        _BWD_PLAN_CACHE[cache_key] = plan
+        while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:
+            _BWD_PLAN_CACHE.popitem(last=False)
+        return plan
+
+
+    if chunk is not None:
+        # No convolution tail, beta-logit chain rule or norm-weight reduction.
+        # A6 still writes one FP32 gate and bias partial per head and chunk.
+        reduce_record = pack_subtask_record(
+            kind=int(TaskType.TASK_KDA_FS_PARAM_REDUCE),
+            flags=0,
+            buf_indices=[BWD_BUF_WORKSPACE, BWD_BUF_DA_LOG_OUT, BWD_BUF_DDT_BIAS_OUT],
+            tiling_bytes=a6_til,
+        )
+        pb.add_vec_stage(
+            task_type=TaskType.TASK_KDA_FS_PARAM_REDUCE,
+            record_offset=pb.add_record(reduce_record),
+            vec_begin=0,
+            vec_count=num_vecs,
+            dep_event=ev_a6,
+            trig_event=EVENT_INVALID_ID,
+        )
+        return finish()
 
     # Wave B4 (AIV): High-throughput ShortConvSiluBwd (+ split-token deterministic reduction for large shapes)
     # Dense uses HT=2, BT=56 -> N_TB=4 gives 3*(H/2)*4 = 192 tasks (exact 3 tasks/AIV across 64 AIVs, halves partials);
@@ -2609,22 +2692,4 @@ def build_kda950_bwd_plan(
             trig_event=EVENT_INVALID_ID,
         )
 
-    runtime_bytes, subtask_bytes = pb.finalize()
-    plan = Kda950BwdPlan(
-        runtime_bytes=runtime_bytes,
-        subtask_bytes=subtask_bytes,
-        event_capacity=pb.event_capacity,
-        workspace_bytes=align_up(ws_bytes, 512),
-        num_cube_cores=num_cubes,
-        cp_policy=policy,
-        is_recompute=bool(is_recompute),
-        num_subtask_records=len(pb.records),
-        o_proj_slots=o_proj_slots,
-        g_proj_slots=g_proj_slots,
-        cp_slots=cp_slots,
-        cp_gen_record_indices=tuple(cp_gen_records),
-    )
-    _BWD_PLAN_CACHE[cache_key] = plan
-    while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:
-        _BWD_PLAN_CACHE.popitem(last=False)
-    return plan
+    return finish()
