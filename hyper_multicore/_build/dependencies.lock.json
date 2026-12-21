@@ -372,8 +372,8 @@
           },
           {
             "path": "hyper_multicore/ops/patches/kda_arch35/a1_prepare_scores.patch",
-            "sha256": "ecaa337edb87ad67f5558f70bdb7403190adfb2b073be7fdc0c146bfb26a0f94",
-            "purpose": "Route channel and external operands to the HP full-precision A1 score calculation",
+            "sha256": "977864c0769492fea2d844b393cde47675f2e6922dd6a3be6fc15ffe5382cedd",
+            "purpose": "Use FP32 scores and single-round Qg scaling on channel and external paths",
             "architectures": [
               "arch35"
             ]
