@@ -1,0 +1,45 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+index 83d5abc..25f5476 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+@@ -161,6 +161,12 @@ __simd_vf__ inline void StageV0Vf(
+     RegTensor<float> a;
+     Duplicate(carryLow, 0.0F, mask);
+     Duplicate(carryHigh, 0.0F, mask);
++    RegTensor<float> errorLow;
++    RegTensor<float> errorHigh;
++    if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++        Duplicate(errorLow, 0.0F, mask);
++        Duplicate(errorHigh, 0.0F, mask);
++    }
+
+     // dt_bias 和 A_log 都是 head 常量，在行循环前只判断和读取一次。
+     if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep) {
+@@ -315,8 +321,25 @@ __simd_vf__ inline void StageV0Vf(
+             Muls(gateLow, gateLow, Domain::stepScale, mask);
+             Muls(gateHigh, gateHigh, Domain::stepScale, mask);
+         }
+-        Add(carryLow, carryLow, gateLow, mask);
+-        Add(carryHigh, carryHigh, gateHigh, mask);
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            // Kahan scan in natural log units, shared by save and recompute.
++            // Keep the lost low bits live in registers for the next row.
++            RegTensor<float> nextLow;
++            RegTensor<float> nextHigh;
++            Sub(gateLow, gateLow, errorLow, mask);
++            Sub(gateHigh, gateHigh, errorHigh, mask);
++            Add(nextLow, carryLow, gateLow, mask);
++            Add(nextHigh, carryHigh, gateHigh, mask);
++            Sub(errorLow, nextLow, carryLow, mask);
++            Sub(errorHigh, nextHigh, carryHigh, mask);
++            Sub(errorLow, errorLow, gateLow, mask);
++            Sub(errorHigh, errorHigh, gateHigh, mask);
++            carryLow = nextLow;
++            carryHigh = nextHigh;
++        } else {
++            Add(carryLow, carryLow, gateLow, mask);
++            Add(carryHigh, carryHigh, gateHigh, mask);
++        }
+         StoreAlign<float, StoreDist::DIST_INTLV_B32>(
+             g + row * Shape::kHeadDim, carryLow, carryHigh, mask);
+     }

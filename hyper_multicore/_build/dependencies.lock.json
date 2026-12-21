@@ -457,6 +457,14 @@
             "architectures": [
               "arch35"
             ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a1_compensated_scan.patch",
+            "sha256": "c64078d1b471be91b2a2520a06208242086e0d7302c0ce8c178c119f7943710a",
+            "purpose": "Apply compensated FP32 summation to the per-feature natural log gate prefix",
+            "architectures": [
+              "arch35"
+            ]
           }
         ],
         "upgrade_policy": "preserve arch35 task-local logical core binding and 0-SyncAll clean-exit contracts"
