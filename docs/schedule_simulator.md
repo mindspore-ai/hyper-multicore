@@ -1,10 +1,119 @@
-# HMC EP Schedule Simulator
+# MegaMoE 跨机 EP 离线编排调优指南
 
-使用训练中单个 rank 或完整 EP 组的 MegaKernel 流水，在 CPU 上比较不同编排对跨卡通信和计算时序的影响，再导出训练使用的预设 YAML。HMC 提供数据、模拟和合法性检查。人或 LLM 负责提出假设、编写候选、解释差异和决定实测方案。
+当目标训练使用 EP32、EP64 等跨机专家并行时，单机八卡很难重现目标 EP 组的 Dispatch 到达次序和 Combine 等待。可以先在目标集群采集一次 MegaKernel profiling，在 CPU 上用同一批实测时长回放多种队列编排，再把少量候选带回集群复测。
 
-## 从任务流水开始
+HMC 负责重建队列、校验依赖、输出时间线和统计量。使用者或 LLM 负责提出候选、分析差异、决定复测方案。模拟器不自动搜索或排名。计算与通信模型见[离线编排模拟器设计](design/schedule_simulator_design.md)。
 
-适用于整专家 MXFP8 计算、索引 Push 或 Pull、显式队列和固定专家放置。优先使用负载可重复的样本。Token Wave 和动态副本迁移不在当前模拟范围内。
+## 适用场景
+
+| 需要回答的问题 | 建议做法 |
+| --- | --- |
+| 目标 EP 组的布局固定，路由均衡且可重复。调整队列顺序或 AIV 分工后，接收端何时能开算？ | 优先采集一个 rank 的一个稳定窗口，使用 [`--symmetric-ep`](#从一个-rank-模拟-ep-组) |
+| 想保留各 rank 在采样中实际出现的负载、算力和通信差异 | 采集同一 EP 组同一窗口的全部 rank，使用 [`--joint-ep`](#完整-ep-组联合回放) |
+| 只有部分 rank，或专家负载不具备轮转对称性 | 分析已采集的本地流水，不能据此还原缺失 rank 的完成时刻 |
+| 单机已能复现目标规模，或候选间差值与训练波动接近 | 优先做实机 A/B 对照 |
+| 改变 EP 规模、硬件、通信方向、精度、重算方式或任务图 | 在新配置下重新采样。EP8 的流水不能推算 EP32 的跨机开销 |
+
+支持整专家 MXFP8 计算、索引 Push 或 Pull、显式队列和固定专家放置。Token Wave、HotReplica 动态副本和标记为 `recompute` 的独立重算调用只保留原始采集，不生成模拟计划。反向内融合的输入重算仍随反向一起模拟。使用 fix-router 或 MoonEP 时仍需检查[对称条件](#从一个-rank-模拟-ep-组)，仅凭各 rank 收到的 token 总量相近无法确认逐专家流量对称。
+
+## EP32 调优示例
+
+下面沿用一次 200B VLM 训练的规格，演示怎样从一份流水筛选反向编排。使用自己的同规格采样即可运行，数值会随硬件状态和路由变化。仓库提供[四组候选参数](examples/schedule_simulator/ep32.yaml)，不包含训练数据或原始 trace。
+
+| 配置项 | 示例值 |
+| --- | --- |
+| 并行与路由 | EP32，fix-router，每个 rank 8 个路由专家 |
+| MoE 输入 | 每卡 8192 行，H 3584，FFN 1792，256 个专家，TopK 8 |
+| 通信 | 索引 Push，正向 X 为 MXFP8，反向 dY 和重算 X 为 BF16 |
+| 重算与共享专家 | 路由输入及激活重算，融合共享专家 |
+| 对照编排 S2 | 通信 AIV 分担 SwiGLU 梯度量化，提前处理 2 个专家的重算输入列量化 |
+
+### 1. 采集目标 EP 组的一个窗口
+
+完成预热后，选一个稳定 step、一个 MoE 层和一个 microbatch。以下片段展示如何在已有分布式层测试中只采集全局 rank 0。所有 rank 继续执行相同的业务通信。变量 `experts`、`x`、`ids`、`probs`、`dy` 和 `layer_kwargs` 均来自原测试，`layer_kwargs` 包含原有的专家权重及其他关键字参数。
+
+```python
+from contextlib import nullcontext
+from pathlib import Path
+
+import torch.distributed as dist
+from hyper_multicore.diagnostics import profiler
+
+record = dist.get_rank() == 0
+session = profiler.profile(capture_mode="task_unfenced") if record else nullcontext()
+with session as capture:
+    y = experts(x, ids, probs, **layer_kwargs)
+    y.backward(dy)
+
+if record:
+    output = Path("baseline/rank-0")
+    output.mkdir(parents=True, exist_ok=True)
+    capture.export_chrome_trace(output / "trace.json")
+```
+
+整网训练沿用原训练循环中的正反向与梯度累积，不额外调用反向。若已有任务级采集，直接使用包含目标调用的原始 trace。保留 step、layer 和 microbatch 标签。多进程分别写入独立目录。采集窗口和模式见[诊断指南](diagnostics.md#采集任务时间线)。
+
+### 2. 核对采样与基准编排
+
+使用与采集版本匹配的 HMC 环境。以下命令从仓库根目录运行，安装版也可用 `hmc-sim` 代替 `python -m hyper_multicore.schedule_simulator`。每次使用新的输出目录和预设文件名。示例使用 `trace.json`，已有 `trace.json.gz` 时直接替换文件名即可。
+
+```bash
+python -m hyper_multicore.schedule_simulator analyze \
+    --profile baseline/rank-0/trace.json --output inspection
+```
+
+打开 `inspection/summary.json`，确认目标阶段有执行计划，检查 `phases.backward.target` 中的 EP、通信精度和重算配置，以及 `phases.backward.scheduler` 中的原编排。若目标调用出现在 `unbound` 中，先补齐计划。模拟时，选中的每次调用都需要对应的计划。采样文件包含其他调用时，用 `--phase backward` 和 `--invocation` 选择目标阶段及调用编号。
+
+### 3. 在相同采样上模拟候选
+
+```bash
+python -m hyper_multicore.schedule_simulator simulate --symmetric-ep \
+    --profile baseline/rank-0/trace.json \
+    --candidates docs/examples/schedule_simulator/ep32.yaml --output comparison
+```
+
+示例中 S 表示通信 AIV 分担梯度量化，D 表示默认分工。数字是 `early_replay_quant_experts`，0 表示全部延后，8 表示提前处理全部 8 个本地专家。先看 `comparison/summary.json` 的 `phases.backward.candidates`，再对照同阶段的 `balanced`。默认 `median_delta_us` 为候选减基准，**负值表示候选更快**。
+
+下表为同一规格各轮训练第 10 步、第 8 层、microbatch 0 的反向结果，单位 μs。只给模拟器 rank 0 的基准采样和候选配置。实测列来自后续核验，按各 rank 的 ReadyHandshake 结束对齐，取组内最晚完成时刻之差。
+
+| 候选 | 保留本地 Combine 尾差 | 对称 EP 模拟 | 集群实测 |
+| --- | ---: | ---: | ---: |
+| S8 | −693 | −694 | −576 |
+| D2 | −223 | +295 | +590 |
+| D8 | −1441 | −1437 | −1104 |
+| D0 | −1441 | −1437 | −1075 |
+
+先核对基准回放。本例 `comparison/backward/metrics.json` 的 `candidates.baseline.samples[0].end_error_us` 约为 −220 μs，表示基准模拟比采样 rank 的实测跨度短 220 μs。候选差值要用同一模型下的两次模拟相减，不能把这项偏差直接扣在候选上。
+
+D2 的两种模拟给出相反方向。打开 `comparison/backward/comparison.html`，结合各候选 `samples[0]` 的 `combine_ready_us`、`cube_end_us` 和 `end_us` 查看原因。在对称模拟中，D2 的 Combine 接收就绪时刻从 10.907 ms 提前到 9.468 ms，最后一个 Cube 任务却从 10.601 ms 推迟到 11.532 ms，内核总跨度增加了 295 μs。仅看通信提前量会漏掉这项代价。
+
+D0 和 D8 的模拟结果持平。示例选择关闭提前列量化的 D0 做复测。两者在该步的实测差仅 29 μs，同配置三步复测的绝对差中位数为 138 μs，无法据此判定两者的稳定排序。这四个候选只调整反向，正向模拟差值均为零。该例只衡量内核时序，不能换算成整网 MFU 收益。
+
+### 4. 导出预设并在集群复测
+
+假设原训练的自定义预设为 `baseline.yaml`。若使用内置 `aiv_bound`，省略 `--base-preset baseline.yaml`。
+
+```bash
+python -m hyper_multicore.schedule_simulator export \
+    --input comparison --candidate D0 --base-preset baseline.yaml --output trial.yaml
+```
+
+将 `trial.yaml` 放在所有 EP 成员可读的路径，并在创建执行器时替换原预设。
+
+```python
+from hyper_multicore import MegaMoeExperts
+
+trial_options = {**options, "preset": "/shared/trial.yaml"}
+experts = MegaMoeExperts(**trial_options)
+```
+
+1. 核对原预设和导出文件的差异，保持模型、通信、重算和数值配置不变。Python 显式配置优先，避免原先传入的调度字段覆盖候选。预设按路径缓存，更新内容后换用新路径或重启进程。
+2. 让所有 EP 成员使用同一份预设。复测时先确认实际队列生效，按原训练的精度验收方式核对输出和梯度。
+3. 在相同模型、路由和采样条件下比较多个稳定窗口。先比较每个窗口的组内最晚完成时间，再取配对差值的中位数。若只有单 rank 采样，单独报告本卡结果。整网性能以训练日志为准。
+
+## 输入与通信配置
+
+`--profile` 可以是单个文件或递归包含 `trace.json`、`trace.json.gz` 的目录。用 `--phase backward` 或 `--invocation 3` 限定范围。同一目录用同一模型、固定 EP 组和相同的 rank 覆盖。多次调用应有可区分的 step、layer 和 microbatch 标签。若同时包含正反向，工具分别模拟两个阶段，导出时合并已验证的参数。使用 `analyze` 后，从 `summary.json` 的 `phases.<phase>.scheduler` 查看当前调度配置。
 
 ### 通信方向与精度
 
@@ -20,40 +129,6 @@
 
 旧版 Pull trace 可能没有内嵌执行计划。可使用 `--sample PLAN TRACE` 提供与该次调用匹配的计划，缺少分片行数时仅可进行不依赖行数的回放。单 rank 对称推演需要带计划和路由行数的采样。
 
-### 采集
-
-日常调优只需采集一个 rank、一个 step、一个 MoE 层和一个 microbatch 的正反向。保留 step、layer 和 microbatch 标签。使用带执行计划的 HMC 版本，沿用 `task_unfenced` 或 `task` 采样。每个进程写入独立目录。只有实测 EP 组联合模拟需要同一组全部 rank 的匹配样本。
-
-```python
-from pathlib import Path
-import torch.distributed as dist
-from hyper_multicore import MegaMoeExperts
-from hyper_multicore.diagnostics import profiler
-
-output = Path("baseline") / f"rank-{dist.get_rank()}"
-output.mkdir(parents=True, exist_ok=True)
-experts = MegaMoeExperts(**options)
-# 按原训练流程完成预热，然后在选定的一次 MoE 正反向外使用以下上下文
-with profiler.profile(capture_mode="task_unfenced") as capture:
-    y = experts(x, ids, probs, expert_weights=(w1, w2))
-    y.backward(dy)
-capture.export_chrome_trace(output / "trace.json")
-```
-
-执行计划在 profiler 原有设备同步之后生成。Chrome trace 的 `executionPlans` 按内容去重。`megaKernelCycleTrace.invocations` 中的 `executionPlanId` 指向计划，`workload` 记录当次共享行数、Dispatch 和 Combine 的路由行数，以及由主机名摘要生成的节点标识。主机名应能区分节点，同节点多容器需要核实标识。计划中的 `transfers` 记录分片行数上限、每行附加标量字节数和成对 PUT 的首任务 ID、配对分片索引。双 QP 沿用 `geometry` 的配置。导出的数据包含任务、队列、事件和规格，不包含输入或权重张量。普通训练不启用采样时无需生成这些数据。
-
-安装后使用 `hmc-sim`，源码环境使用 `python -m hyper_multicore.schedule_simulator`。以下命令在 CPU 上运行，输出目录须尚未创建。
-
-```bash
-python -m hyper_multicore.schedule_simulator analyze --profile baseline --output inspection
-python -m hyper_multicore.schedule_simulator simulate --symmetric-ep --profile baseline/rank-0/trace.json \
-    --candidates docs/examples/schedule_simulator/candidates.yaml --output comparison
-python -m hyper_multicore.schedule_simulator export --input comparison \
-    --candidate early_columns --output trial.yaml
-```
-
-`--profile` 可以是单个文件或递归包含 `trace.json`、`trace.json.gz` 的目录。用 `--phase backward` 或 `--invocation 3` 限定范围。同一目录用同一模型、固定 EP 组和相同的 rank 覆盖。多次调用应有可区分的 step、layer 和 microbatch 标签。若同时包含正反向，工具分别模拟两个阶段，导出时合并已验证的参数。使用 `analyze` 后，从 `summary.json` 的 `phases.<phase>.scheduler` 查看当前调度配置。
-
 ## 从一个 rank 模拟 EP 组
 
 使用 `--symmetric-ep` 同时生成两份结果。主目录按对称 EP 组传播事件，`balanced/` 保留采样中的 Combine 尾差。两者都用同一份采样分别回放原编排和候选，均不引入候选的实测时间。多阶段时，两个目录位于各自的 `forward/` 或 `backward/` 下。可在 `summary.json` 中对照同一阶段的 `candidates` 和 `balanced`。这两种假设不代表耗时上下界。
@@ -61,14 +136,14 @@ python -m hyper_multicore.schedule_simulator export --input comparison \
 适用条件如下。
 
 - 单个 EP rank 的索引 Push 或 Pull 流水，包含原生执行计划、分片信息及逐专家 Dispatch 和 Combine 行数。EP 规模取自采样。不能用 EP8 流水外推 EP32 的传输成本。
-- 各 rank 使用相同编排、相同专家布局，按相对 peer 轮转后流量一致。例如每个源 rank 向各专家发送相同的行数。Push 模式下若采样 rank 为 r，发往 r+d 的逐专家行数必须等于收到的 r−d 的对应行数，rank 按 EP 大小取模。Pull 模式只观察到本卡的接收行，按来源端相对位置旋转到其他卡，无法从单卡验证对端实际分布。单份采样无法确认其余 rank 的实际负载，平均负载相同也不能保证此条件成立。
+- 各 rank 使用相同编排、相同通信分片配置、相同专家布局，按相对 peer 轮转后流量一致。例如每个源 rank 向各专家发送相同的行数。Push 模式下若采样 rank 为 r，发往 r+d 的逐专家行数必须等于收到的 r−d 的对应行数，rank 按 EP 大小取模。Pull 模式只观察到本卡的接收行，按来源端相对位置旋转到其他卡，无法从单卡验证对端实际分布。单份采样无法确认其余 rank 的实际负载，平均负载相同也不能保证此条件成立。
 - 对称模型假设各 rank 同时进入，复用采样时的计算、通信服务时间和队列发射间隔。它不能恢复实际慢卡、节点间速率差或网络变化。需要评估这些影响时，提供同一窗口的完整实测 EP 组并使用 `--joint-ep`。
 
 HMC 按原生调度器重建各 rank 的队列，按通信阶段、相对 peer、专家槽位及分片匹配任务，校验成对 PUT 的物理载荷。Dispatch、输入重算 Dispatch 和 Combine 按计数释放接收端依赖。Combine 不再附加原先的发送到消费间隔。依赖改变可能改变就绪队列实际选择任务的顺序。
 
 默认的 `--symmetric-ep` 会核对各卡队列、依赖、阈值和分片计数。满足轮转等价条件时只执行一份等价队列。若候选保持各核通信任务顺序，可复用已验证的轮转关系。无法折叠的队列走全组回放。路由、物理载荷或任务图不兼容时拒绝推演。用 `--symmetric-ep full` 强制逐卡构图和执行，适合检查等价性或查看全组流水。
 
-`metrics.json` 中 `clock` 标记 `symmetric_folded` 或 `symmetric_full`。`samples` 的任务统计和回放误差对应输入 rank，`ep_ends_us` 按组内 rank 列出模拟完成时刻，`windows.end_us` 取其中最大值。折叠时 Perfetto 只输出代表 rank，全组执行时输出第一个窗口的所有虚拟 rank。对称模式与 `--balanced`、`--joint-ep` 分开使用。
+`metrics.json` 中 `clock` 标记 `symmetric_folded` 或 `symmetric_full`。`samples` 的任务统计和回放误差对应输入 rank，`ep_ends_us` 按组内 rank 列出模拟完成时刻，`windows.end_us` 取其中最大值。对称模式下 `windows.last_ep_ranks` 列出同时最晚完成的组内编号，`rank` 和 `reference_rank` 置空，无法从单卡推断其他卡的全局编号。折叠时 Perfetto 只输出代表 rank，全组执行时输出第一个窗口的所有虚拟 rank。对称模式与 `--balanced`、`--joint-ep` 分开使用。
 
 ## 单 rank 的通信假设
 
@@ -101,21 +176,13 @@ no_borrow:
 
 批量模拟可用 `--metrics-only` 跳过 HTML、Perfetto 和事件表。可通过 `--reference 名称` 指定实验对照，各样本和窗口的差值均相对指定对照，任务迁移数仍相对采样队列。
 
-## 在训练中复测
-
-`export` 默认从内置 `aiv_bound` 复制数值和通信配置，写入采样的调度配置及选定的改动。若原训练使用了自定义预设，传入 `--base-preset 原文件.yaml` 保持其他配置不变。`simulate --export early_columns` 也可在结果目录中直接生成 `preset.yaml`。未明确指定候选时不导出预设。
-
-```python
-experts = MegaMoeExperts(**options, preset="/shared/trial.yaml")
-```
-
-所有 EP 成员使用相同文件。保留原有模型、数值和通信配置。Python 显式传入的配置优先于预设，复测前检查待调参数没有被显式覆盖。文件按路径缓存，更新内容时换用新路径。复测时核对实际生效的调度、输出、梯度及每个窗口的最晚完成时间。
+选择候选后使用 `export`。也可以在 `simulate` 时显式指定 `--export early_columns`，直接在结果目录生成 `preset.yaml`。默认以 `aiv_bound` 为基础，自定义预设需传入 `--base-preset`。
 
 ## 读取结果
 
 - `summary.json` 汇总采样窗口数、目标规格、策略字段、各窗口最晚完成时间的中位数和配对差值中位数。差值为候选减指定对照（默认 `baseline`），单位 μs。候选按输入顺序列出。非法候选带有错误信息，不能导出。
 - `observed.json` 逐样本列出实测跨度、资源组占用、内部空档和各阶段区间并集长度。`metrics.json` 逐方案列出每个窗口与每个 rank 的模拟值、任务迁移数和回放误差。实测跨度从第一个记录开始到最后一个记录结束。
-- `run-*.json.gz` 可用 Perfetto 打开。联合模拟导出第一个窗口全组的 Cube、AIV0、AIV1，每个 EP rank 一个进程，时间已按组内时钟偏移。`peer` 标记计数的目标 rank，`credits` 为发布数量，`payloads` 为实际执行搬运的目标和字节数，`last_remote_credit` 记录触发等待结束的远端 rank 和任务 ID。独立回放导出第一份样本。
+- `run-*.json.gz` 可用 Perfetto 打开。联合模拟导出第一个窗口全组的 Cube、AIV0、AIV1，每个 EP rank 一个进程，时间已按组内时钟偏移。`peer` 对 PUT 表示接收端，对 GET 表示读取来源。GET 在发起端完成计数。`credits` 为发布数量，`payloads` 为参与搬运的对端和字节数，`last_remote_credit` 记录触发等待结束的远端 rank 和任务 ID。独立回放导出第一份样本。
 - `comparison.html` 和 `events.json.gz` 展示第一份样本的全核时序。多个阶段的文件分别写入 `forward/` 和 `backward/`。事件表包含 `tasks`、队列内相邻任务间的 `idle`、队列外的 `fixed`、`events` 计数阈值。模拟记录额外提供事件释放时刻和最后一份计数来源，远端来源表示为组内 rank 与任务 ID，本地来源为任务 ID，固定边界为 null。空档不附带原因判断。
 - 老版本单独的流水可用 `analyze` 读取调用跨度与事件次数，见 `summary.json` 的 `unbound`。模拟需要同时提供旧的 `--sample PLAN TRACE`，可多次追加。缺少执行计划、丢记录或任务归属不匹配时不生成候选模拟。
 
@@ -140,34 +207,38 @@ print(difference(spans("Cube"), spans("AIV1")))
 
 ## EP 通信流水
 
-每个采样窗口独立运行。模拟保留该窗口各 rank 的计算耗时、路由负载和入口偏差，不预测下一次训练中哪个 rank 会变慢。相同候选在各窗口复用同一份编排，服务耗时与到达次序可不同。
+每个采样窗口独立运行。完整实测组保留该窗口各 rank 的计算耗时、路由负载和按握手对齐的入口偏移。单 rank 对称推演只拥有采样卡的时长和负载。两者都无法预测下一次训练中哪个 rank 会变慢。相同候选在各窗口复用同一份编排，服务耗时与到达次序可不同。
 
 | 指标 | 读法 |
 | --- | --- |
 | `windows[].clock` | `ready_handshake` 按握手结束对齐，`equal_start` 假设同步进入，`local` 为逐卡独立回放 |
-| `measured_finish_us` | 原始采样窗口最晚完成时间，所有候选共用 |
+| `measured_finish_us` | 输入采样中最晚的完成时间。对称推演时只有一个实测 rank |
 | `fixed_service_finish_us` | 保持每个任务原耗时，仅重排队列与传播事件后的最晚完成时间 |
-| `end_us` | 窗口的最终模拟时间，包含有数据支持的并发修正 |
+| `end_us` | 模拟窗口的最晚完成时间，对称推演时取虚拟 EP 组最大值 |
 | `samples[].transport` | 各发起 rank 每阶段的远端载荷和任务数。`measured` 和 `simulated` 分列实测和模拟的有效吞吐、活跃时间及平均并发数 |
 | `calibrated_tasks` 和 `adjusted_tasks` | 能估算并发影响的任务数和实际修改耗时的任务数 |
 
-**载荷与事件。** 统计远端有效载荷时包含 MXFP8 的 scale、实际携带的 FP32 路由概率或概率梯度。本地复制和空分片保留任务时间。索引 Push 的首分片代发空分片计数。成对 PUT 的首任务承担两个载荷，后一个任务按原队列位置发布自己的计数。双 QP 按同一个任务的实际载荷计量。`effective_GBps` 等于载荷字节数除以有远端传输的任务区间并集时长，再换算成十进制 GB/s。该值包含任务内索引、打包和等待开销，不能当作物理链路峰值。
-
-**Pull 的预取与带宽。** 正向首次非空远端 GET 会批量预取索引记录。导出时拆开的 `Dispatch_IndexPrefetch` 与对应 Dispatch 共享任务 ID，回放将连续两段合回一次任务，避免重复计时。统计有效载荷时按每行 8 字节摊入 token ID 和概率，反向 dY 和重算 X 复用本地保存的信息。MXFP8 另计每 32 个元素 1 字节 scale。模拟不展开批量预取内部各次请求的时序。
-
-**并发修正。** PUT 的发起端计入发送、对端计入接收，GET 的方向相反。对每个远端传输任务，在其执行区间内分别统计发送端和接收端的平均活跃任务数，取较大者。成对 PUT 在发送端占一个任务，在两个接收端各占一个任务。按阶段、每个目标是否同节点及其载荷大小分组。每组按并发度排序，两端各取一半样本，至少各四份。如果高并发组的并发度和任务耗时中位数都更高，用两组中位数做线性插值，范围外沿用端点值。
-
-候选先按原耗时运行一次。根据这次与原编排回放之间的并发变化，用插值耗时的比值修正原实测耗时，再传播一次事件。这样保留各 rank 的服务时间差异，避免重复叠加通信耗时。该模型只描述采样中观察到的相关性，没有模拟交换机、QP 内部队列和其他作业的干扰。基准回放不应用修正。核验收益时，应同时比较固定耗时结果、修正结果和独立实测。
-
-缺失握手、节点标识、实际载荷或足够的同类样本时，对相应任务保留原耗时。历史流水没有分片行数时无法还原空分片的合并计数，按每个任务发布一次计数回放。不要把单卡流水复制到其他 rank 或跨 EP 规模外推。
+对称模式复用采样的服务时间。完整实测组在具备握手、节点标识、载荷和足够样本时可以修正传输并发变化。详见[传输耗时与并发修正](design/schedule_simulator_design.md#传输耗时与并发修正)。
 
 ## 模拟边界
 
+### 完整 EP 组联合回放
+
+如需检查节点差异或慢卡尾部，将同一 EP 组各成员的 `trace.json` 或 `trace.json.gz` 分目录存入 `ep-group/`。每个窗口必须覆盖全部组内 rank，勿混入其他 EP 组。
+
+```bash
+python -m hyper_multicore.schedule_simulator simulate --joint-ep \
+    --profile ep-group --candidates docs/examples/schedule_simulator/ep32.yaml \
+    --output joint-comparison
+```
+
 完整实测 EP 组使用组内 rank 和分片索引跨卡传递 PUT 的计数，GET 在本卡释放依赖，按专家校验行数。部分 rank 仅模拟本地队列，按首个消费者估计接收边界，可能含等待。此时无法计算缺失 rank 的尾部。用 `--joint-ep` 强制检查完整性，或 `--no-joint-ep` 指定独立回放。
 
-按实际生产任务的模拟完成时间释放远端计数。完整组按 ReadyHandshake 结束时刻对齐各 rank 的相对时钟，未采到握手时假设同时进入。该假设无法还原跨机绝对时钟。联合模拟时 `windows` 以 `entry_us + end_us` 最晚的 rank 为准。样本中的任务时刻仍相对本 rank 的内核入口。`combine_end_us` 表示本地发送结束，`combine_ready_us` 表示接收端满足依赖。
+按实际生产任务的模拟完成时间释放远端计数。完整组按 ReadyHandshake 结束时刻对齐各 rank 的相对时钟，全部未采到握手时假设同时进入，仅部分 rank 有握手记录时拒绝联合模拟。该假设无法还原跨机绝对时钟。联合模拟时 `windows` 以 `entry_us + end_us` 最晚的 rank 为准。样本中的任务时刻仍相对本 rank 的内核入口。`combine_end_us` 表示本地发送结束，`combine_ready_us` 表示接收端满足依赖。
 
-`baseline.samples` 提供任务起点绝对误差 `start_p90_us`、核均内部空档误差 `gap_error_us` 和总耗时误差 `end_error_us`。后两项均为模拟减实测。各方案的 `stage_end_us`、`internal_gap_us` 用于定位时序变化。基准回放误差与候选收益预测误差要分开计算，候选的实测数据仅用于独立核验。
+### 回放误差与依赖
+
+`metrics.json` 中的 `candidates.baseline.samples` 提供任务起点绝对误差 `start_p90_us`、核均内部空档误差 `gap_error_us` 和总耗时误差 `end_error_us`。后两项均为模拟减实测。各方案的 `stage_end_us`、`internal_gap_us` 用于定位时序变化。基准回放误差与候选收益预测误差要分开计算，候选的实测数据仅用于独立核验。
 
 队列外的 PrepareReplayX 和共享 QuantXRow 由快照声明就绪事件，按各生产核完成时间释放。TokenUnpermute 同时等待本核队列和 Combine 接收结束。支持带任务编号的详细打点名。缺失生产者、采样丢失和事件计数不一致会报错。
 
@@ -199,19 +270,4 @@ print(result["candidates"]["trial"])
 - 对称 EP 模式会逐 rank 调用自定义构造函数。所有队列满足旋转等价才允许折叠，否则在完整 EP 时钟上执行。
 - 自定义结果带有 `custom_queues` 标记，仅用于离线模拟。要把策略用于训练，须将其接入原生构图器和 preset，再通过原生路径验证和导出。新增算子、改变事件图或物理传输分组后需要重新采样。
 
-### 维护边界
-
-[通用模拟器](../hyper_multicore/diagnostics/simulator/)接收任务依赖、队列和传输记录。
-[MegaMoE 适配层](../hyper_multicore/modules/mega_moe/simulation/)负责从 profiling 构建这些输入，并将候选配置交给训练侧构图器。
-命令行入口 `hyper_multicore/schedule_simulator.py` 只在离线运行时加载这两部分。
-
-| 变化 | 修改位置 |
-| --- | --- |
-| 任务排序、计算核分工、已有就绪窗口 | 离线试验使用 `queue_builder`。原生策略在 `simulation/presets.py` 映射配置，`simulation/geometry.py` 复用训练构图器 |
-| 分片、成对 PUT、完成计数归属 | `simulation/transport.py` 将任务转换为物理载荷和事件计数。两者独立表达，允许任务只发计数 |
-| 算子特有的首尾处理、握手、路由旋转 | `simulation/replay.py`、`simulation/ep.py`、`simulation/symmetric.py` |
-| Cube、AIV0、AIV1 的核编号与时间区间统计 | `simulator/worker.py` 对齐物理核编号，`simulator/metrics.py` 计算区间并集、交集、差集与资源占用 |
-| 通用的跨 rank 计数校验、端点并发模型和对称性校验 | `simulator/communication/` 只依赖任务计划、传输记录和时钟偏移 |
-| 设备队列选择或事件语义变化 | `simulator/engine.py` 和 `simulator/worker.py` 按 `TaskPlan` 和显式队列执行，返回 `Timeline`，不读取算子名或训练配置 |
-
-新增编排至少要验证原编排可以重建、候选队列与训练生成结果一致、非法候选不会污染基准。对称模式还要对照全组展开结果。评估预测误差时，只用 A 的耗时和 B 的编排参数生成预测，B 的真实队列和实测耗时留作核验。
+组件适配边界和回归检查见[扩展与验证](design/schedule_simulator_design.md#扩展与验证)。

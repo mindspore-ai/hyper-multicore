@@ -1,0 +1,16 @@
+S8:
+  early_replay_quant_experts: 8
+D2:
+  backward:
+    vector:
+      comm_aiv_work_sharing: default
+D8:
+  early_replay_quant_experts: 8
+  backward:
+    vector:
+      comm_aiv_work_sharing: default
+D0:
+  early_replay_quant_experts: 0
+  backward:
+    vector:
+      comm_aiv_work_sharing: default
