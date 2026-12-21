@@ -497,8 +497,8 @@ def _verify_tiler_failure(layer, roots, shared):
     ids, counts = _streamk_routes(255, rank, device)
     probs = torch.ones((255, 2), device=device)
     bmm_mxfp8.clear_mx_bmm_tiling_cache()
-    # Inject before both typed tiling and the compile-time fallback.
-    failure = patch("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling",
+    # Fail the local batch before peers enter route agreement.
+    failure = patch("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tilings",
                     side_effect=RuntimeError("injected tiling failure"))
     with (failure if rank == 0 else nullcontext()):
         with pytest.raises(ValueError, match=r"Shared expert tiling failed on EP ranks \[0\]") as caught:

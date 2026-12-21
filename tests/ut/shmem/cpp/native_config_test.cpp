@@ -41,7 +41,7 @@ void test_data_engine_configuration() {
     check(config.ok(), "valid configuration was rejected");
     check(config.value().data_engine == entry.expected, "wrong data engine");
 #ifdef HP_SHMEM_ASCEND950
-    const uint32_t expected_qps = entry.expected == DataEngine::MteUdma ? 2U : 1U;
+    const uint32_t expected_qps = entry.expected == DataEngine::MteUdma ? 8U : 1U;
 #else
     const uint32_t expected_qps = 1U;
 #endif
@@ -56,11 +56,16 @@ void test_data_engine_configuration() {
 void test_udma_qp_configuration() {
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma", 1);
 #ifdef HP_SHMEM_ASCEND950
-  constexpr uint32_t default_qps = 2;
+  constexpr uint32_t default_qps = 8;
 #else
   constexpr uint32_t default_qps = 1;
 #endif
   check(LoadConfigFromEnvironment().value().udma_qp_count == default_qps, "wrong default QP count");
+#ifdef HP_SHMEM_ASCEND950
+  setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2", 1);
+  check(LoadConfigFromEnvironment().value().udma_qp_count == 2, "explicit QP count must override the default");
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+#endif
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte", 1);
   check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "MTE default must use one QP");
 }

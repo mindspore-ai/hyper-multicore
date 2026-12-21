@@ -15,6 +15,7 @@
 """Unit tests for the model-facing MegaMoe module."""
 
 import inspect
+import os
 import struct
 import unittest
 from collections import OrderedDict
@@ -300,6 +301,28 @@ class TestMegaMoeExperts(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "configurations differ")):
                 resources._validate_distributed_configuration(
                     ({"local_num_tokens": 128, "auto_tokens": True, "expert_weight_layout": "EOI"},))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_resource_consensus_uses_native_qp_default(self) -> None:
+        """Agree with peers that explicitly select the effective default QP count."""
+        resources = mega_moe_module._MegaMoeExecutionResources.__new__(mega_moe_module._MegaMoeExecutionResources)
+        resources.spec = SimpleNamespace(ep_size=2, ep_group=object(), expert_weight_layout="EIO", architecture=3510)
+        for engine, requested, expected in (
+            ("mte_udma", None, "8"), ("mte_udma", "8", "8"), ("mte_udma", "2", "2"), ("mte", None, "1"),
+        ):
+            def gather(output: list, value: Any, qp: str = expected, **kwargs: Any) -> None:
+                manifest, has_ub, failure = value
+                peer = (*manifest[:-3], qp, *manifest[-2:])
+                output[:] = [value, (peer, has_ub, failure)]
+
+            with (self.subTest(engine=engine, requested=requested),
+                  patch.dict(os.environ, HYPER_MULTICORE_SHMEM_DATA_ENGINE=engine),
+                  patch.object(mega_moe_module.dist, "all_gather_object", side_effect=gather)):
+                os.environ.pop("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", None)
+                if requested is not None:
+                    os.environ["HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"] = requested
+                self.assertTrue(resources._agree_distributed_configuration(({},), True, None))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

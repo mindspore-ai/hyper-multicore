@@ -68,7 +68,7 @@ int ReadRecord(gert::TilingContext* context, Record& result) {
     return 0;
 }
 
-int Tile(Context& state, const Request& req, int32_t deterministic, int32_t level, Record& result) {
+int Tile(Context& state, const Request& req, int32_t level, Record& result) {
     const bool ta = req.transpose_a != 0, tb = req.transpose_b != 0;
     const auto m = req.m, n = req.n, k = req.k;
     const auto groups = (k + 63) / 64;
@@ -91,7 +91,7 @@ int Tile(Context& state, const Request& req, int32_t deterministic, int32_t leve
         .AppendAttr(static_cast<int64_t>(kGroups))
         .CompileInfo(state.compile_info)
         .PlatformInfo(&state.platform)
-        .Deterministic(deterministic)
+        .Deterministic(level != 0)
         .DeterministicLevel(level)
         .TilingDataSize(result.data.size())
         .Workspace(reinterpret_cast<gert::ContinuousVector*>(workspace.get()))
@@ -171,10 +171,17 @@ extern "C" void* hmc_qbmm_tiler_create(const char* soc, int32_t cubes, const cha
     }
 }
 
-extern "C" int hmc_qbmm_tiler_run(void* ctx, const Request* request, int32_t deterministic,
-                                  int32_t level, Record* record) {
+extern "C" int hmc_qbmm_tiler_batch(void* ctx, const Request* requests, uint32_t count, int32_t level,
+                                    Record* results, uint32_t* index) {
     try {
-        return Tile(*static_cast<Context*>(ctx), *request, deterministic, level, *record);
+        auto& state = *static_cast<Context*>(ctx);
+        for (*index = 0; *index < count; ++*index) {
+            const int status = Tile(state, requests[*index], level, results[*index]);
+            if (status != 0) {
+                return status;
+            }
+        }
+        return 0;
     } catch (const std::exception&) {
         return -8;
     }

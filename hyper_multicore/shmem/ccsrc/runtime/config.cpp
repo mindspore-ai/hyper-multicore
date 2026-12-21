@@ -129,7 +129,7 @@ Result<Config> ParseConfig(const ConfigInput &input) {
   }
   config.data_engine = engine.value();
   const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
-  config.udma_qp_count = multi_qp ? 2U : 1U;
+  config.udma_qp_count = multi_qp ? 8U : 1U;
   if (input.udma_qp_count.has_value()) {
     auto qp_count = ParsePositiveUnsigned<uint32_t>(*input.udma_qp_count, kUdmaQpNumEnv);
     if (!qp_count.ok()) {

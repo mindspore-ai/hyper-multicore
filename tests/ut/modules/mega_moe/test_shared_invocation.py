@@ -103,7 +103,6 @@ def test_early_forward_preparation_preserves_the_pull_lease(route_mode):
     resources.workspace.release.assert_called_once()
 
 
-@pytest.mark.usefixtures("compile_tiling_only")
 @pytest.mark.parametrize("rank", [0, 1])
 def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     """Check shared tiling failure reports rank and local cause."""
@@ -141,7 +140,7 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     monkeypatch.setattr(torch.npu, 'is_current_stream_capturing', lambda: False)
     monkeypatch.setattr(route_module.dist, 'all_gather_into_tensor', gather)
     monkeypatch.setattr(route_module, '_permute_topk_input', lambda x, indices: (x, indices.flatten()))
-    monkeypatch.setattr(bmm_mxfp8, '_native_tiling', Mock(side_effect=AttributeError('missing DoOpTilingForCompile')))
+    monkeypatch.setattr(bmm_mxfp8._cann_typed_tiling, "context", Mock(side_effect=OSError("missing bridge")))
     bmm_mxfp8.clear_mx_bmm_tiling_cache()
     try:
         with torch.no_grad(), pytest.raises(ValueError, match=r"tiling failed on EP ranks \[0\]") as caught:
@@ -151,7 +150,7 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
         bmm_mxfp8.clear_mx_bmm_tiling_cache()
     assert (caught.value.__cause__ is not None) == (rank == 0)
     assert ('Shared expert up (NT, (1, 128, 64))' in str(caught.value)) == (rank == 0)
-    assert ('missing DoOpTilingForCompile' in str(caught.value)) == (rank == 0)
+    assert ('missing bridge' in str(caught.value)) == (rank == 0)
     cached.wait.assert_not_called()
     resources.prepare_auto_workspace.assert_not_called()
     # pylint: disable-next=protected-access
@@ -267,7 +266,8 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
             return bmm_mxfp8.MxBmmTiling(key | (11 << 8), struct.pack("<3I156x", m, n, k), 16)
         return bmm_mxfp8.MxBmmTiling(key, struct.pack("<3I52x", m, n, k))
 
-    monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling", make_tiling)
+    monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tilings",
+                        lambda shapes, *_args, **_kwargs: tuple(make_tiling(*shape) for shape in shapes))
     device = torch.device("cpu")
 
     resources = _plan_resources(spec)

@@ -30,7 +30,7 @@ from hyper_multicore.modules.mega_moe.spec import (
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskAiCoreType, TaskDescC, TaskType, event_pair
 from hyper_multicore.scheduler.graph import OperatorNode, OpType, SplitSpec, TensorSpec
 from hyper_multicore.tasks.bmm_mxfp8 import (
-    Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, make_mx_bmm_tiling, mx_bmm_tiling_scope,
+    Mxfp8BmmFillConfig, Mxfp8BmmReduceFillConfig, MxBmmTiling, TilingError, make_mx_bmm_tilings,
 )
 from hyper_multicore.tasks.quantization_mxfp8 import (
     MX_QUANT_TASK, MX_SWIGLU_GRAD_TASK, MX_SWIGLU_TASK, Mxfp8QuantFillConfig, MxQuantAxes,
@@ -84,33 +84,39 @@ class SharedRows:
     count: int
 
 
-def prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
-    """Resolve the local matmuls before EP route agreement."""
-    with mx_bmm_tiling_scope(device, spec.num_cube_cores):
-        return _prepare_shared_tilings(spec, rows, device, with_backward=with_backward)
+def _resolve_stages(stages, cubes, device):
+    """Attach the local stage and matrix geometry to errors before EP agreement."""
+    shapes = tuple(stages.values())
+    try:
+        tilings = make_mx_bmm_tilings(shapes, cubes, device=device)
+    except (AttributeError, KeyError, OSError, RuntimeError) as error:
+        # Provider setup failures affect the whole group, starting with the first stage.
+        index = error.index if isinstance(error, TilingError) else 0
+        name = tuple(stages)[index].value
+        layout, m, n, k, _ = shapes[index]
+        raise ValueError(f"Shared expert {name} ({layout}, {(m, n, k)}) on {device}: {error}") from error
+    return dict(zip(stages, tilings, strict=True))
 
 
-def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmulTilings:
-    """Obtain the CANN Dense tilings for the live shared-expert rows."""
+def prepare_shared_tilings(spec: MegaMoeSpec, rows: int, device: torch.device, *,
+                           with_backward: bool) -> SharedMatmulTilings:
+    """Resolve all whole matrices in one native call before EP route agreement."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
-
-    def stage(name, layout, m, n, k, output_bytes):
-        try:
-            return make_mx_bmm_tiling(layout, m, n, k, output_bytes, spec.num_cube_cores, device=device)
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
-            raise ValueError(f"Shared expert {name.value} ({layout}, {(m, n, k)}) on {device}: {error}") from error
-
-    forward = MappingProxyType({
-        Forward.UP: stage(Forward.UP, 'NT', rows, 2 * width, h, 2),
-        Forward.DOWN: stage(Forward.DOWN, 'NT', rows, h, width, 2),
-    })
-    backward = MappingProxyType({
-        Backward.DW2: stage(Backward.DW2, 'TN', h, width, rows, grad_bytes),
-        Backward.DA: stage(Backward.DA, 'NN', rows, width, h, 2),
-        Backward.DW1: stage(Backward.DW1, 'TN', 2 * width, h, rows, grad_bytes),
-        Backward.DX: stage(Backward.DX, 'NN', rows, h, 2 * width, 2),
-    }) if with_backward else None
+    stages = {
+        Forward.UP: ('NT', rows, 2 * width, h, 2),
+        Forward.DOWN: ('NT', rows, h, width, 2),
+    }
+    if with_backward:
+        stages.update({
+            Backward.DW2: ('TN', h, width, rows, grad_bytes),
+            Backward.DA: ('NN', rows, width, h, 2),
+            Backward.DW1: ('TN', 2 * width, h, rows, grad_bytes),
+            Backward.DX: ('NN', rows, h, 2 * width, 2),
+        })
+    resolved = _resolve_stages(stages, spec.num_cube_cores, device)
+    forward = MappingProxyType({name: resolved.pop(name) for name in (Forward.UP, Forward.DOWN)})
+    backward = MappingProxyType(resolved) if with_backward else None
     split = spec.shared_compute_split
     if split is None or rows <= split or (rows - 1) * max(h, 2 * width) > 0xFFFFFFFF:
         return SharedMatmulTilings(rows, forward, backward)
@@ -127,7 +133,8 @@ def _prepare_shared_tilings(spec, rows, device, *, with_backward) -> SharedMatmu
         by_count = {}
         for count in {split, rows % split} - {0}:
             try:
-                tilings = {name: stage(name, layout, count, n, k, 2) for name, layout, n, k in dims}
+                tile = {name: (layout, count, n, k, 2) for name, layout, n, k in dims}
+                tilings = _resolve_stages(tile, spec.num_cube_cores, device)
             except ValueError:
                 return None  # The already resolved whole-matrix tiling still applies.
             if any(tiling.native_cubes for tiling in tilings.values()):

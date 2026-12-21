@@ -71,10 +71,11 @@ def _replica_layer(tuning, *, preweight=True, reduction=None, **kwargs):
 
 
 @pytest.mark.parametrize("mode,replay", [(None, True), ("push", False)])
-def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
+@pytest.mark.parametrize("planner", [HotReplicaPlanner, MoonEPPlanner])
+def test_replica_inherits_indexed_push(monkeypatch, mode, replay, planner):
     """Omitted communication options should match the explicitly tuned EP32 executor."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
-    tuning = _replica_options(dispatch_mode=mode)
+    tuning = _replica_options(dispatch_mode=mode, expert_placement=planner())
     manual = replace(tuning, dispatch_mode="push", forward_dispatch_dtype="mxfp8", fuse_route_metadata=True,
                      backward_dispatch_dtype="bf16", input_replay_dtype="bf16")
     policy = MegaMoeRecomputeOptions(permute=replay, activation=True)
@@ -84,7 +85,7 @@ def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
         closing(_replica_layer(tuning, recompute_options=policy, preset=None)) as base,
     ):
         assert implicit.specification == explicit.specification
-        assert implicit.token_reduction == "expert_order_fp32"
+        assert implicit.token_reduction == ("default" if planner is MoonEPPlanner else "expert_order_fp32")
         assert implicit.specification["fuse_token_permute"] and implicit.specification["fuse_token_unpermute"]
         MegaMoeExperts.share_execution_resources([implicit, explicit])
         assert base.specification["forward_dispatch_dtype"] == "bf16"
@@ -94,7 +95,8 @@ def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
 @pytest.mark.parametrize("options,preweight,engine", [
     ({"forward_dispatch_dtype": "bf16"}, True, "mte_udma"),
     ({"dispatch_mode": "pull"}, True, "mte_udma"),
-    ({"expert_placement": MoonEPPlanner()}, True, "mte_udma"),
+    ({"expert_placement": MoonEPPlanner(), "forward_dispatch_dtype": "bf16"}, True, "mte_udma"),
+    ({"expert_placement": MoonEPPlanner(), "dispatch_mode": "pull"}, True, "mte_udma"),
     ({"route_mode": "exact", "device_route_token_bound": None}, True, "mte_udma"),
     ({}, False, "mte_udma"),
     ({}, True, "mte"),

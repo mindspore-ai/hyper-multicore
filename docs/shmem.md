@@ -402,14 +402,14 @@ flowchart TB
 | `SHMEM_UID_SOCK_IFNAME` | CANN自动选择 | 子组UID bootstrap使用的Host网卡，所有group成员必须可达 |
 | `HYPER_MULTICORE_SHMEM_TIMEOUT_SEC` | 120 | Runtime超时秒数 |
 | `HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE` | `auto` | 保留 SDK 默认选路。Ascend 950 的 `mte_udma` 可显式设为 `mesh`，要求同一层 0 网络实例内所有对端均有直连。所有 rank 必须一致。 |
-| `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | Ascend 950 的 `mte_udma` 默认 2，其余默认 1 | 允许 1、2、4、5、8、16、32。多 QP 要求 Ascend 950 和 `mte_udma`。MXFP8 HotReplica 至少需要 5 个，所有 rank 必须一致。 |
+| `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | Ascend 950 的 `mte_udma` 默认 8，其余默认 1 | 允许 1、2、4、5、8、16、32。多 QP 要求 Ascend 950 和 `mte_udma`。MXFP8 HotReplica 至少需要 5 个，所有 rank 必须一致。 |
 | `HYPER_MULTICORE_SHMEM_DATA_ENGINE` | `ascend950` 为 `mte_udma`，`ascend910b`、`ascend910_93` 为 `mte` | 数据搬移引擎。两种后端都支持 `mte`，只有 `ascend950` 支持 `mte_udma`。 |
 | `SHMEM_LOG_LEVEL` | `ERROR` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
 | `SHMEM_LOG_TO_STDOUT` | `0` | `1`输出到stdout且不落盘；其他值使用文件sink |
 | `SHMEM_LOG_PATH` | `${HOME}/shmem/log` | CANN及HP SHMEM日志的统一落盘目录 |
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
-沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 配置 2 个 UDMA QP。`mte` 模式不启用 UDMA，
+沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 默认配置 8 个 UDMA QP，显式设置的 QP 数优先。`mte` 模式不启用 UDMA，
 配置字段 `udma_qp_count` 保留默认值 `1`。运行时初始化后可用 `debug_state()["config"]["udma_qp_count"]`
 读取该字段。算子实际使用哪些 QP 由其传输路径决定。
 

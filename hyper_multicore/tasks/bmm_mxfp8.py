@@ -13,17 +13,20 @@
 # limitations under the License.
 # ============================================================================
 """Lower Dense MXFP8 BMM tilings into Cube and Stream-K reduction tasks."""
-from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from functools import lru_cache
 import struct
-from threading import RLock
+from typing import TYPE_CHECKING
 
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.tasks import _cann_typed_tiling
-from hyper_multicore.tasks._cann_tiling import quant_batch_matmul_tiling, tiling_cache_context
+from hyper_multicore.tasks._cann_typed_tiling import Matrix, TilingError
 from hyper_multicore.tasks.utils import fill_expert_compute_tasks
+
+if TYPE_CHECKING:
+    import torch
 
 _TRANSPOSE = {"NN": 0, "NT": 4, "TN": 1}
 _DENSE_BLAZE = 0x20010
@@ -38,8 +41,6 @@ _STREAMK_MATMUL_OFFSET = 88
 _STREAMK_SPLIT_OFFSET = 128
 _STREAMK_TILE_EDGE = 256
 _STREAMK_KEY = 11 << 8
-_PLATFORM_LOCK = RLock()
-_TILING_SCOPE = ContextVar("_TILING_SCOPE", default=None)
 
 
 @dataclass(frozen=True)
@@ -50,130 +51,39 @@ class MxBmmTiling:
 
     @property
     def scratch_bytes(self) -> int:
-        # The CANN Stream-K ABI allocates a full 256x256 FP32 slot per native Cube.
+        """Reserve a full 256x256 FP32 slot per native Cube for Stream-K."""
         return self.native_cubes * _STREAMK_TILE_EDGE ** 2 * 4
 
 
-@contextmanager
-def _compile_platform(device, cubes):
-    """Read platform attributes lazily from the active NPU."""
-    # Keep CANN and Torch imports lazy for CPU-only planning.
-    import torch  # pylint: disable=import-outside-toplevel
-    from tbe.common import platform  # pylint: disable=import-outside-toplevel
+def make_mx_bmm_tilings(shapes: tuple[Matrix, ...], cubes: int, *, device: torch.device) -> tuple[MxBmmTiling, ...]:
+    """Resolve one group of matrices sharing the same token extent, including empty ranks."""
+    if all(not m or not k for _, m, _, k, _ in shapes):
+        return tuple(MxBmmTiling(_DENSE_BLAZE | _TRANSPOSE[layout], struct.pack("<3I52x", m, n, k))
+                     for layout, m, n, k, _ in shapes)
+    return _cached_tilings(*_cann_typed_tiling.context(device, cubes), shapes)
 
-    with _PLATFORM_LOCK, torch.npu.device(device):
-        # The TBE compile platform is process-wide, separate from the runtime device.
-        current = tuple(platform.get_soc_spec(name) for name in ("SOC_VERSION", "AICORE_TYPE", "CORE_NUM"))
-        target = (torch.npu.get_device_name(device), "AiCore", cubes)
-        if target == current:
-            yield
-            return
+
+@lru_cache(maxsize=256)
+def _cached_tilings(platform, level, shapes):
+    records = _cann_typed_tiling.tile(platform, level, shapes)
+    tilings = []
+    for index, (record, shape) in enumerate(zip(records, shapes, strict=True)):
         try:
-            platform.set_current_compile_soc_info(*target)
-            yield
-        finally:
-            platform.set_current_compile_soc_info(*current)
-
-
-@contextmanager
-def mx_bmm_tiling_scope(device, cubes):
-    """Keep the target compile platform active from the first cache miss."""
-    target = (device, cubes)
-    active = _TILING_SCOPE.get()
-    if active is not None and active[0] == target:
-        yield
-        return
-    with ExitStack() as stack:
-        entered = False
-
-        def enter_platform():
-            nonlocal entered
-            if not entered:
-                stack.enter_context(_compile_platform(device, cubes))
-                entered = True
-
-        token = _TILING_SCOPE.set((target, enter_platform, tiling_cache_context()))
-        try:
-            yield
-        finally:
-            _TILING_SCOPE.reset(token)
-
-
-def _native_tiling(device, cubes, inputs, output, attrs):
-    scope = _TILING_SCOPE.get()
-    if scope is not None and scope[0] == (device, cubes):
-        scope[1]()
-        return quant_batch_matmul_tiling(inputs, output, attrs)
-    with _compile_platform(device, cubes):
-        return quant_batch_matmul_tiling(inputs, output, attrs)
-
-
-def _nd_tensor(shape, dtype):
-    return {"shape": shape, "ori_shape": shape, "format": "ND", "ori_format": "ND", "dtype": dtype}
-
-
-def make_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, *, device) -> MxBmmTiling:
-    """Resolve a shape against the active CANN tiling context."""
-    scope = _TILING_SCOPE.get()
-    context = scope[2] if scope is not None and scope[0] == (device, cubes) else tiling_cache_context()
-    if context is None:
-        return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, None)
-    return _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device)
-
-
-# Cache complete shapes, including short and tail shapes revisited by later microbatches.
-@lru_cache(maxsize=1024)
-def _cached_mx_bmm_tiling(context, layout, m, n, k, output_bytes, cubes, device):
-    return _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, context)
+            tilings.append(_decode_mx_bmm_tiling(record, *shape))
+        except ValueError as error:
+            raise TilingError(index, str(error)) from error
+    return tuple(tilings)
 
 
 def clear_mx_bmm_tiling_cache() -> None:
-    """Reset the shared Dense tiling results for reproducible measurements."""
-    _cached_mx_bmm_tiling.cache_clear()
-
-
-def _compute_mx_bmm_tiling(layout, m, n, k, output_bytes, cubes, device, context):
-    """Build and validate one unbatched CANN matrix descriptor."""
-    base_key = _DENSE_BLAZE | _TRANSPOSE[layout]
-    if output_bytes != 2 and (layout != "TN" or output_bytes != 4):
-        raise ValueError(f"Unsupported MXFP8 BMM output for {layout}: {output_bytes} bytes")
-    if not m or not k:
-        return MxBmmTiling(base_key, struct.pack("<3I52x", m, n, k))
-
-    if context is not None:
-        typed = _cann_typed_tiling.tile(device, cubes, layout, m, n, k, output_bytes, context)
-        if typed is not None:
-            try:
-                tiling = _decode_mx_bmm_tiling(typed, layout, m, n, k, output_bytes)
-            except ValueError:
-                _cann_typed_tiling.announce_result(device, valid=False)
-            else:
-                _cann_typed_tiling.announce_result(device, valid=True)
-                return tiling
-
-    transpose_x, transpose_w = layout[0] == "T", layout[1] == "T"
-    scale_k = (k + 63) // 64
-    x_shape, x_scale = ((k, m), (scale_k, m, 2)) if transpose_x else ((m, k), (m, scale_k, 2))
-    w_shape, w_scale = ((n, k), (n, scale_k, 2)) if transpose_w else ((k, n), (scale_k, n, 2))
-    inputs = [_nd_tensor(x_shape, "float8_e4m3fn"), _nd_tensor(w_shape, "float8_e4m3fn"),
-              _nd_tensor(w_scale, "float8_e8m0"), None, None, _nd_tensor(x_scale, "float8_e8m0")]
-    fp32 = output_bytes == 4
-    dtype = "float32" if fp32 else "bfloat16"
-    attrs = [{"name": name, "dtype": kind, "value": value} for name, kind, value in (
-        ("dtype", "int", 0 if fp32 else 27), ("transpose_x1", "bool", transpose_x),
-        ("transpose_x2", "bool", transpose_w), ("group_size", "int", (1 << 32) | (1 << 16) | 32),
-    )]
-    try:
-        result = _native_tiling(device, cubes, inputs, _nd_tensor((m, n), dtype), attrs)
-    except (AttributeError, KeyError) as error:
-        raise ValueError(f"CANN QuantBatchMatmulV3 tiler failed: {error}") from error
-    return _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes)
+    """Reset shape results without unloading the registered CANN operator."""
+    _cached_tilings.cache_clear()
 
 
 def _decode_streamk_bmm_tiling(result, key, data, layout, m, n, k, dtype):
     """Decode and validate the grouped matmul Stream-K tail record."""
-    native_cubes = result.get("block_dim")
-    if len(data) != _STREAMK_TILING_BYTES or not isinstance(native_cubes, int) or native_cubes <= 0:
+    native_cubes = result.block_dim
+    if len(data) != _STREAMK_TILING_BYTES or native_cubes <= 0:
         raise ValueError(f"Invalid MXFP8 Stream-K record for {layout} {(m, n, k)} -> {dtype}")
     stream_m, stream_n, stream_k, base_m, base_n, base_k = struct.unpack_from("<6I", data, _STREAMK_MATMUL_OFFSET)
     single_core_k, k_l1 = struct.unpack_from("<2I", data, _STREAMK_SPLIT_OFFSET)
@@ -192,11 +102,7 @@ def _decode_mx_bmm_tiling(result, layout, m, n, k, output_bytes):
     base_key = _DENSE_BLAZE | _TRANSPOSE[layout]
     fp32 = output_bytes == 4
     dtype = "float32" if fp32 else "bfloat16"
-    try:
-        key = result["tiling_key"]
-        data = bytes(result["tiling_data"])
-    except KeyError as error:
-        raise ValueError(f"CANN QuantBatchMatmulV3 tiler response is missing {error}") from error
+    key, data = result.key, result.payload
 
     if key == (base_key | _STREAMK_KEY):
         return _decode_streamk_bmm_tiling(result, key, data, layout, m, n, k, dtype)

@@ -101,7 +101,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
 使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 BF16 前向通信时使用基础配置。
 
-使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，默认保留 BF16 训练通信。显式指定 `forward_dispatch_dtype="mxfp8"` 可在有界 Push 下使用索引执行器，输出和 dX 始终按 Top8 选择顺序归约。
+使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，相同条件下也默认继承此预设，无需额外指定通信精度。输出和 dX 始终按 Top8 选择顺序归约。显式选择 BF16、Pull 或 `preset=None` 时使用基础配置。
 `priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
@@ -251,6 +251,11 @@ scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元
 共享专家权重使用 MXFP8 root，采用 Dense EOI 形状 `([2I_s,H], [H,I_s])`。
 当前前向提供 `row_data/row_scale`，当前反向提供 `col_data/col_scale`。
 共享专家使用执行器的激活与 partial dW 精度设置。
+
+Ascend 950 的 MXFP8 共享专家在 Eager 模式下使用安装包中的原生 tiling 库和当前 CANN 的 QuantBatchMatmulV3。
+先按[环境准备](build.md#环境准备)加载 CANN，并激活匹配的 HMC 包。确定性级别随 PTA 设置生效，
+仅支持布尔开关的版本沿用 PyTorch 确定性设置。该路径无需 Python TBE、TVM 或 ml_dtypes。
+原生库或算子注册不可用时，检查安装包、CANN 环境和 OPP 路径。执行器不会回退到 Python 编译入口。
 
 ### 通信与诊断支持
 
