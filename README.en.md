@@ -1,6 +1,14 @@
-# HyperMulticore
+<!-- markdownlint-disable MD033 -->
+<h1 id="hypermulticore" align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hypermulticore-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hypermulticore-light.svg">
+    <img src="docs/images/hypermulticore-light.svg" alt="HyperMulticore" width="467">
+  </picture>
+</h1>
 
-[简体中文](README.md) | English
+<p align="center"><a href="README.md">简体中文</a> | <strong>English</strong></p>
+<!-- markdownlint-enable MD033 -->
 
 HyperMulticore is a megakernel programming framework for Ascend NPUs. It combines computation and
 communication operations within a single kernel execution. The framework manages task dependencies
