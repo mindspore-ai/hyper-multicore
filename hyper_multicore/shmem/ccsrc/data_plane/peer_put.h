@@ -9,7 +9,7 @@ namespace hyper_multicore::shmem::data_plane {
 
 // One caller owns each in-flight peer/QP pair. MTE-only writers share no queues.
 // The caller supplies one pipe for the entire batch, including mixed links.
-template <uint32_t Slots>
+template <uint32_t Slots, DualQpSplit Split = DualQpSplit::ThreeToOne>
 class PeerPuts {
  public:
   __aicore__ inline void Init(AscendC::TPipe &pipe) {
@@ -41,7 +41,7 @@ class PeerPuts {
     op.generation = generation;
     auto scratch = scratch_ + kMteBytes + slot * kSlotBytes;
     if (bytes2 == 0U) {
-      post_udma_batch<false, 2>({dst, src, bytes, peer}, 0, scratch, op.posted);
+      post_udma_batch<false, 2, Split>({dst, src, bytes, peer}, 0, scratch, op.posted);
     } else {
       aclshmemx_udma_qp_put_nbi<uint8_t>(dst, src, scratch, bytes, peer, 0U, 0U);
       aclshmemx_udma_qp_put_nbi<uint8_t>(dst2, src2, scratch + ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE,
@@ -73,10 +73,11 @@ class PeerPuts {
   __ubuf__ uint8_t *scratch_ = nullptr;
 };
 
+template <DualQpSplit Split = DualQpSplit::ThreeToOne>
 __aicore__ inline void put_then_signal(GM_ADDR dst, GM_ADDR src, uint32_t bytes, int32_t peer,
                                        __gm__ int32_t *signal, int32_t generation, bool exclusive = true) {
   AscendC::TPipe pipe;
-  PeerPuts<1> puts;
+  PeerPuts<1, Split> puts;
   puts.Init(pipe);
   puts.Post(0, peer, signal, generation, dst, src, bytes, nullptr, nullptr, 0, exclusive);
   puts.Complete(0);

@@ -930,8 +930,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectMaskHmAiv(
 
 // 4f. 1-Hop Parallel Multi-Peer Dual-QP UDMA Lower-Triangular Exchange (CP <= 8, vec_count == cpSize).
 // AIV p (0..cpSize-1) exclusively owns peer p's Dual-QP UDMA (QP0+QP1):
-//   - FWD: AIV p > cpRank sends 4 MiB hm to peer p (slot cpRank); AIV p < cpRank waits on peer p concurrently.
-//   - BWD: AIV p < cpRank sends 4 MiB dhm to peer p (slot cpRank); AIV p > cpRank waits on peer p concurrently.
+//   - FWD: AIV p > cpRank sends hm to peer p (slot cpRank); AIV p < cpRank waits on peer p concurrently.
+//   - BWD: AIV p < cpRank sends dhm to peer p (slot cpRank); AIV p > cpRank waits on peer p concurrently.
 __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
     GM_ADDR commSend, GM_ADDR commRecv, const Kda950CpShmemTiling &t, bool isBwd,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
@@ -957,8 +957,10 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
     const int32_t dstPeer = static_cast<int32_t>(p);
     CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, p, 0U)), gen);
     __gm__ uint8_t *dstSlot = agHmBase + static_cast<uint64_t>(t.cpRank) * hmBytes;
-    tp::put_then_signal(dstSlot, sendHm, hmBytes, dstPeer,
-                        CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen);
+    // Both queues must complete before signaling. Each half is already 512-byte aligned.
+    tp::put_then_signal<tp::DualQpSplit::Equal>(
+        dstSlot, sendHm, hmBytes, dstPeer,
+        CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen);
   } else {
     tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, p, 0U)),
                     tp::CompareOp::GreaterEqual, gen);

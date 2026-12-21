@@ -14,12 +14,12 @@ struct UdmaByteRequest {
 };
 
 /** Each in-flight QP has its own staging slot until the batch is quiet. */
-template <bool IsGet, uint32_t Qps>
+template <bool IsGet, uint32_t Qps, DualQpSplit Split = DualQpSplit::ThreeToOne>
 __aicore__ inline void post_udma_batch(const UdmaByteRequest &request, uint64_t offset,
                                      __ubuf__ uint8_t *scratch, bool (&posted)[Qps]) {
   if (offset >= request.bytes) return;
   const uint32_t bytes = request.bytes - offset < kUdmaBatchBytes ? request.bytes - offset : kUdmaBatchBytes;
-  const uint32_t first = Qps == 2 ? dual_qp_first_bytes(bytes) : bytes;
+  const uint32_t first = Qps == 2 ? dual_qp_first_bytes(bytes, Split) : bytes;
   for (uint32_t qp = 0; qp < Qps; ++qp) {
     const uint32_t begin = qp == 0 ? 0 : first;
     const uint32_t length = qp == 0 ? first : bytes - first;
