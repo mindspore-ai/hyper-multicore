@@ -1,9 +1,23 @@
 # Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Lower logical routing and device placement to one physical exchange for BF16 and MXFP8."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from dataclasses import replace
+from typing import Any
 
 import torch
 
@@ -30,8 +44,12 @@ HOME_PREFIX = 1 << 12
 class DeviceReplicaRoute:
     """Try ordinary single-guest placement before planning K64 capacity repair."""
 
-    def __init__(self, spec, rank_nodes, device, *, mte_edges=(), receive_percent=0, slots=1,
-                 moon=False, preserve_token_order=False):
+    def __init__(
+        self, spec: MegaMoeSpec, rank_nodes: Sequence[int], device: torch.device, *,
+        mte_edges: Sequence[Sequence[int]] = (), receive_percent: int = 0, slots: int = 1,
+        moon: bool = False, preserve_token_order: bool = False,
+    ) -> None:
+        """Upload the group's placement constraints once per route configuration."""
         self.preserve_token_order = preserve_token_order
         self.moon = moon
         self.slots = slots
@@ -46,7 +64,9 @@ class DeviceReplicaRoute:
         edges = _upload_route_tensor(torch.tensor(allowed, dtype=torch.int32), device)
         self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
 
-    def prepare(self, gathered, rank, hidden_size, prefix):
+    def prepare(
+        self, gathered: torch.Tensor, rank: int, hidden_size: int, prefix: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         return multicore_ops.capacity_replica_route(
@@ -81,8 +101,11 @@ def _planning_limits(spec: MegaMoeSpec, width: int) -> MegaMoeSpec:
 class DevicePlacement(ABC):
     """Prepare one immutable physical mapping per invocation, including empty plans."""
 
-    def __init__(self, parent, *, replica_slots_per_rank, dedicated_bank, receive_percent,
-                 rank_nodes, mte_edges):
+    def __init__(
+        self, parent: Any, *, replica_slots_per_rank: int, dedicated_bank: bool, receive_percent: int,
+        rank_nodes: Sequence[int], mte_edges: Sequence[Sequence[int]],
+    ) -> None:
+        """Keep the planner topology and bank ownership for this executor."""
         self.parent = parent
         self.route_spec = _planning_limits(parent.spec, self._packet_width(parent.spec.hidden_size))
         self.pool = None
@@ -96,7 +119,7 @@ class DevicePlacement(ABC):
 
     @staticmethod
     @abstractmethod
-    def initial_bank_bytes(parent, tensor, specification) -> int:
+    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, specification: dict[str, Any]) -> int:
         """Include the mandatory symmetric bank in the first adaptive reservation."""
 
     @abstractmethod
@@ -104,7 +127,7 @@ class DevicePlacement(ABC):
         """Acquire the storage associated with this route before publishing rows."""
 
     @abstractmethod
-    def bind_device(self, placement: _LoweredPlacement, bands: bool, moon: bool):
+    def bind_device(self, placement: _LoweredPlacement, bands: bool, moon: bool) -> Any:
         """Bind a physical plan to the executor's weight and gradient protocol."""
 
     @staticmethod
@@ -144,7 +167,7 @@ class DevicePlacement(ABC):
         del spec, mask
         return _permute_topk_input(hidden, ids)
 
-    def reject_input(self, error):
+    def reject_input(self, error: Exception) -> None:
         """Join peers' count exchange even if local shapes cannot produce counts.
 
         The first binding vote handles cold errors. Once bound, the rank owning
@@ -212,7 +235,11 @@ class DevicePlacement(ABC):
             sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
 
-    def prepare_route(self, hidden, ids, probs, supplied_counts, mask, prepare_workspace, policy=None):
+    def prepare_route(
+        self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
+        supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
+        policy: HotReplicaPlanner | MoonEPPlanner | None = None,
+    ) -> PreparedTopKRoute:
         """Gather logical counts once and materialize only the route selected for this invocation."""
         spec, workspace = self.route_spec, self.parent.workspace
         # MegaMoeExperts validates local input metadata before the binding vote.

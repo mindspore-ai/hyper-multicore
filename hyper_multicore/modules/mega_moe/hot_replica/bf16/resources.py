@@ -403,13 +403,13 @@ class DeviceBF16Placement(DevicePlacement):
     """Use the shared device route and the platform BF16 gradient protocol."""
 
     @staticmethod
-    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, specification) -> int:
+    def initial_bank_bytes(parent: Any, tensor: torch.Tensor, specification: dict[str, Any]) -> int:
         """Include the mandatory bank in the first adaptive heap reservation."""
         dedicated = specification.get("replica_bank") == "dedicated"
         return _bf16_pool(parent, tensor, _bank_extent(parent.spec), dedicated).allocation_bytes
 
     @property
-    def bank_extent(self):
+    def bank_extent(self) -> int:
         """Match the size reserved before the first symmetric allocation."""
         return _bank_extent(self.parent.spec)
 
@@ -417,7 +417,7 @@ class DeviceBF16Placement(DevicePlacement):
         if self.pool is None:
             self.pool = _get_mega_bank(hidden, self, tokens=plan_tokens, received=cap, pipeline=True)
 
-    def bind_device(self, placement, bands, moon):
+    def bind_device(self, placement: _LoweredPlacement, bands: bool, moon: bool) -> ExpertWeightBinding:
         """The same role tensor drives both weight publication and gradient return."""
         if bands:
             raise ValueError("BF16 device placement requires contiguous physical expert rows")

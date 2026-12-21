@@ -15,11 +15,14 @@
 """Routing configuration shared by ordinary and replicated MegaMoE execution."""
 
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
 from .capacity import _capacity_factor
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .hot_replica.planner.moonep import MoonEPPlanner
+
+if TYPE_CHECKING:
+    from hyper_multicore.experimental import MegaMoeTuningOptions
 
 
 @dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
@@ -67,7 +70,9 @@ class MegaMoeRoutingOptions:
             raise ValueError("Device HotReplica does not support cross_node_cost")
 
 
-def apply_routing_options(tuning, routing):
+def apply_routing_options(
+    tuning: "MegaMoeTuningOptions", routing: MegaMoeRoutingOptions | None,
+) -> "MegaMoeTuningOptions":
     """Normalize one source of route settings before resolving execution defaults."""
     if routing is None:
         return tuning

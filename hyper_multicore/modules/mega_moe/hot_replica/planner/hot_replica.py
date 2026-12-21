@@ -51,8 +51,8 @@ class HotReplicaPlanner(BasePlanner):
             raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
 
-    def __eq__(self, other):
-        # Host extensions may have additional policy state. They retain identity equality by default.
+    def __eq__(self, other: object) -> bool:
+        """Compare built-in policy settings and defer equality for host extensions."""
         # pylint: disable-next=unidiomatic-typecheck
         if type(self) is not HotReplicaPlanner or type(other) is not HotReplicaPlanner:
             return NotImplemented

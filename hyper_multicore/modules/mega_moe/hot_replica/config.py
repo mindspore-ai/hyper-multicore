@@ -14,6 +14,10 @@
 # ============================================================================
 """Resolve replica policy and capacity before creating shared execution resources."""
 
+from __future__ import annotations
+
+from typing import Any, TYPE_CHECKING
+
 from ..capacity import _capacity_factor
 from ..spec import MegaMoeSpec, _COMMUNICATION_SPLIT
 from .planner.api import BasePlanner
@@ -21,8 +25,13 @@ from .planner.hot_replica import HotReplicaPlanner
 from .planner.moonep import MoonEPPlanner, moon_receive_rows
 from .planner.receive import receive_limit, receive_percent
 
+if TYPE_CHECKING:
+    from hyper_multicore.experimental import MegaMoeTuningOptions
 
-def supports_indexed_replica(tuning, *, stable, preset, wave, reduction):
+
+def supports_indexed_replica(
+    tuning: MegaMoeTuningOptions, *, stable: bool, preset: str | None, wave: bool, reduction: str | None,
+) -> bool:
     """Separate the transfer dtype from route indexing and preserve legacy defaults."""
     if type(tuning.expert_placement) not in (HotReplicaPlanner, MoonEPPlanner):
         return False
@@ -85,7 +94,9 @@ def _use_device_planner(tuning, precision, device):
     return type(planner) is HotReplicaPlanner and planner.preserve_token_order  # pylint: disable=unidiomatic-typecheck
 
 
-def resolve_replica_options(tuning, precision, ep_size, num_experts, *, device, indexed):
+def resolve_replica_options(
+    tuning: MegaMoeTuningOptions, precision: str, ep_size: int, num_experts: int, *, device: bool, indexed: bool,
+) -> dict[str, Any]:
     """Resolve the planner and verify its EP placement."""
     planner = tuning.expert_placement
     if planner is not None and not isinstance(planner, (BasePlanner, MoonEPPlanner)):
@@ -135,7 +146,7 @@ def _resolve_hot_budget(spec, home):
     spec["device_route_receive_factor"] = percent / 100
 
 
-def resolve_replica_receive_bound(spec, planner):
+def resolve_replica_receive_bound(spec: dict[str, Any], planner: BasePlanner | MoonEPPlanner) -> None:
     """Keep placement policy separate from the bounded workspace reservation."""
     home = spec["num_experts"] // spec["ep_size"]
     if isinstance(planner, HotReplicaPlanner):
@@ -155,7 +166,7 @@ def resolve_replica_receive_bound(spec, planner):
     spec["max_receive_rows"] = rows
 
 
-def check_indexed_scratch(spec, explicit):
+def check_indexed_scratch(spec: dict[str, Any], explicit: bool | None) -> None:
     """Mirror the count worker's 48 KiB UB budget without reading invocation data."""
     def _align(n):
         return (n + 7) // 8 * 8

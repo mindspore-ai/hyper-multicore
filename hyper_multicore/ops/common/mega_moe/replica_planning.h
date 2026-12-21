@@ -297,10 +297,7 @@ __aicore__ inline void DecideReplicaPlan(
         if (policy == kSpreadBands || policy == kOrderedBands) {
             cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
         }
-    }
-    // The single-slot route stays in the final, banded position. Only
-    // a failed match needs a wider set of K64 intervals and receivers.
-    if (multi) {
+        // Keep the single-slot route in the final, banded position.
         plan.Clear();
         if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
         for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));

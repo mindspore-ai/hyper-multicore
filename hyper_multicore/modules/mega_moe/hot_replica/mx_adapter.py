@@ -24,7 +24,7 @@ from .planner.hot_replica import replica_slot_budget
 _MOONEP_POLICY = 2  # hyper_multicore::moe_route::kMoonEP
 
 
-def use_home_prefix(spec):
+def use_home_prefix(spec: MegaMoeSpec) -> bool:
     """Source-local exchange requires full Dispatch messages and a paired FIFO."""
     return (spec.dispatch_mode == "push" and spec.transport_engine == "udma"
             and spec.dispatch_split >= spec.local_num_tokens
@@ -156,7 +156,7 @@ class MXPlacementResources(DevicePlacement):
     _permute_input = staticmethod(_permute_bounded_input)
     _home_prefix = staticmethod(use_home_prefix)
 
-    def bind_device(self, placement, bands, moon):
+    def bind_device(self, placement: _LoweredPlacement, bands: bool, moon: bool) -> MXBindings:
         """Retain the FP32 return bank and the planner's reduction order."""
         self.statistics["placements"] += 1
         return MXBindings(placement, self.pool.prefetch, self.pool, bands, ordered_reduction=moon)

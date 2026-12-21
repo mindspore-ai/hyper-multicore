@@ -82,7 +82,8 @@ def _shared_replica_replay(*, wave):
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(45481 + rank)
 
-    def weight(*shape):
+    def weight(*shape: int) -> torch.nn.Parameter:
+        """Quantize a shared expert weight with an FP32 root."""
         return _weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
 
     shared = weight(256, 512), weight(512, 128)

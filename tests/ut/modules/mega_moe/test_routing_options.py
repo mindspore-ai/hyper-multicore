@@ -90,7 +90,8 @@ def test_copy_host_planner_extension():
     class HostPlanner(HotReplicaPlanner):
         """Model a host-only planner with an extra policy setting."""
 
-        def __init__(self, policy):
+        def __init__(self, policy: list[str]) -> None:
+            """Keep a mutable host policy to exercise deep copying."""
             super().__init__(replica_slots_per_rank=1)
             self.policy = policy
 

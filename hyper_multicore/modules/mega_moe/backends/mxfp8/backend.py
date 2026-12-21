@@ -50,6 +50,33 @@ from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 if TYPE_CHECKING:
     from ...module import MegaMoeExperts
     from ...route import PreparedTopKRoute
+    from ...spec import MegaMoeSpec
+
+
+def _check_indexed_replica(spec: MegaMoeSpec) -> None:
+    """Check the indexed transport and scheduling features requested by this placement."""
+    _require_mxfp8_capability("indexed_replica")
+    if spec.dispatch_mode == "pull" or spec.forward_dispatch_dtype == "bf16":
+        _require_mxfp8_capability("replica_dispatch_v2")
+    if spec.indexed_moonep and spec.fuse_route_metadata:
+        _require_mxfp8_capability("indexed_moonep")
+    if spec.udma_dual_qp:
+        _require_mxfp8_capability("indexed_replica_dual_qp")
+    if spec.compute_split is not None:
+        validate_token_wave_device(spec)
+
+
+def _prepare_backward_runtime(host: MXFP8Runtime, spec: MegaMoeSpec, fuse_expert_replay: bool) -> MXFP8Runtime:
+    """Bind replay before assigning vector queues and gradient readiness events."""
+    if fuse_expert_replay:
+        host = fuse_input_replay(host, spec)
+    if spec.input_replay_dtype == "mxfp8" and not (spec.recompute.permute and host.row_plan.replay_slot):
+        raise RuntimeError("An MXFP8 input replay requires a bound backward source")
+    host = finalize_backward_vector_schedule(host, spec)
+    if spec.indexed_home_experts:
+        events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
+        host = replace(with_home_queues(host, spec), gradient_ready_events=events)
+    return host
 
 
 def _device_bytes(data, device):
@@ -155,15 +182,7 @@ class _MXResources(_MegaMoeExecutionResources):
     def _check_replica_backend(self):
         """Reject incompatible native builds before exchanging route counts."""
         if self.spec.fuse_token_permute:
-            _require_mxfp8_capability("indexed_replica")
-            if self.spec.dispatch_mode == "pull" or self.spec.forward_dispatch_dtype == "bf16":
-                _require_mxfp8_capability("replica_dispatch_v2")
-            if self.spec.indexed_moonep and self.spec.fuse_route_metadata:
-                _require_mxfp8_capability("indexed_moonep")
-            if self.spec.udma_dual_qp:
-                _require_mxfp8_capability("indexed_replica_dual_qp")
-            if self.spec.compute_split is not None:
-                validate_token_wave_device(self.spec)
+            _check_indexed_replica(self.spec)
         shared = self.spec.shared_intermediate_size is not None
         if shared or (self.spec.recompute.permute and self.spec.dispatch_mode == "push"):
             # The same operand boundary selects auxiliary MX quantization records.
@@ -249,14 +268,7 @@ class Resources(_MXResources):
         host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
                                     retain_backward=retain_backward)
         if not is_forward:
-            if fuse_expert_replay:
-                host = fuse_input_replay(host, spec)
-            if spec.input_replay_dtype == "mxfp8" and not (spec.recompute.permute and host.row_plan.replay_slot):
-                raise RuntimeError("An MXFP8 input replay requires a bound backward source")
-            host = finalize_backward_vector_schedule(host, spec)
-            if spec.indexed_home_experts:
-                events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
-                host = replace(with_home_queues(host, spec), gradient_ready_events=events)
+            host = _prepare_backward_runtime(host, spec, fuse_expert_replay)
         runtime = _device_runtime(host, device, spec)
         if template_key is not None:
             self._shared_templates[template_key] = runtime

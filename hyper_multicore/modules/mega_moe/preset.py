@@ -94,6 +94,19 @@ def resolve_preset(
     ))
 
 
+def _resolve_input_dtypes(
+    tuning: MegaMoeTuningOptions, defaults: MegaMoeTuningOptions, replay: bool,
+) -> tuple[str | None, str | None]:
+    """Inherit MXFP8 replay only for MXFP8 forward inputs with permutation replay."""
+    forward = tuning.forward_dispatch_dtype
+    if forward is None:
+        forward = defaults.forward_dispatch_dtype
+    replay_dtype = tuning.input_replay_dtype
+    if replay_dtype is None:
+        replay_dtype = defaults.input_replay_dtype if replay and forward == "mxfp8" else "bf16"
+    return forward, replay_dtype
+
+
 def apply_tuning_defaults(
     tuning: MegaMoeTuningOptions, defaults: MegaMoeTuningOptions, *, replay: bool,
 ) -> MegaMoeTuningOptions:
@@ -109,12 +122,7 @@ def apply_tuning_defaults(
     # Replica planners own their live load budgets, including automatic MoonEP capacity.
     if bounded and factor is None and tuning.expert_placement is None:
         factor = defaults.device_route_receive_factor
-    forward = tuning.forward_dispatch_dtype
-    if forward is None:
-        forward = defaults.forward_dispatch_dtype
-    replay_dtype = tuning.input_replay_dtype
-    if replay_dtype is None:
-        replay_dtype = defaults.input_replay_dtype if replay and forward == "mxfp8" else "bf16"
+    forward, replay_dtype = _resolve_input_dtypes(tuning, defaults, replay)
     return replace(
         tuning,
         dispatch_mode=mode,

@@ -35,17 +35,23 @@ from .spec import MegaMoeSpec, bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
-def _require_bf16(tensor, *, dispatch_mode: str = "push", device: bool = False) -> bool:
-    """Host planning is specific to 910C. Device placement also supports Ascend950."""
+def _bf16_replica_arch(tensor: torch.Tensor, device_planner: bool) -> int:
+    """Validate the input and supported hardware before probing the native runtime."""
     if tensor.device.type != "npu" or tensor.dtype != torch.bfloat16:
         raise ValueError("BF16 HotReplica requires a BF16 NPU input")
     load_torch_npu()
     index = torch.npu.current_device() if tensor.device.index is None else tensor.device.index
     name, arch = torch.npu.get_device_name(index).lower(), query_npu_arch(index)
     is_a3 = arch == 2201 and any(part in name for part in ("910_93", "910c"))
-    if not is_a3 and not (device and arch == 3510):
-        supported = "ascend910_93 or Ascend950" if device else "ascend910_93 (NPU_ARCH=2201)"
+    if not is_a3 and not (device_planner and arch == 3510):
+        supported = "ascend910_93 or Ascend950" if device_planner else "ascend910_93 (NPU_ARCH=2201)"
         raise ValueError(f"BF16 HotReplica requires {supported}, device {index} reports {name} and NPU_ARCH={arch}")
+    return arch
+
+
+def _require_bf16(tensor, *, dispatch_mode: str = "push", device: bool = False) -> bool:
+    """Host planning is specific to 910C. Device placement also supports Ascend950."""
+    arch = _bf16_replica_arch(tensor, device)
     capabilities = load_replica_capabilities(arch, host_planner=not device)
     if device and not capabilities.get("bf16_device_placement"):
         raise RuntimeError("The loaded artifact lacks BF16 device placement")
@@ -270,7 +276,8 @@ class _MegaMoeExecutionResources:
         """Size locally in the HotReplica vote, then enter Heap reservation on every rank."""
         reservations, bank_bytes = (), 0
 
-        def prepare():
+        def prepare() -> None:
+            """Calculate the rank's layout before voting on the shared reservation."""
             nonlocal reservations, bank_bytes
             self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
             if self.spec.device_replica_planner:

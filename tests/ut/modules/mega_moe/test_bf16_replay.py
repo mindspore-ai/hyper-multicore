@@ -1,5 +1,17 @@
 # Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Check the physical BF16 replay queues and the invocation-owned activation cache."""
 from types import SimpleNamespace
 
@@ -14,7 +26,15 @@ from hyper_multicore.modules.mega_moe.backends.bf16.replay import (
 )
 from hyper_multicore.modules.mega_moe.probability_abi import ProbabilityPlane
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
-from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskType
+from hyper_multicore.scheduler.config import EVENT_INVALID_ID, RuntimeConfigC, TaskType
+
+
+def _check_activation_queues(projected: RuntimeConfigC, cubes: list) -> None:
+    """Activation-only replay has no transfer events or Cube work."""
+    assert not cubes and not projected.ready_event and not projected.completion_event
+    for task in projected.all_tasks[:projected.task_num]:
+        assert task.dependent_event == EVENT_INVALID_ID
+        assert task.inputs[0].input_position == 2
 
 
 @pytest.mark.parametrize("arch,cores,engine", [(2201, 24, "mte"), (3510, 32, "udma")])
@@ -55,10 +75,7 @@ def test_stage_replay_preserves_physical_lanes(arch, cores, engine, dispatch, pr
             assert projected.ready_event == config.ready_event
             assert projected.completion_event == config.completion_event
         else:
-            assert not cubes and not projected.ready_event and not projected.completion_event
-            for task in projected.all_tasks[:projected.task_num]:
-                assert task.dependent_event == EVENT_INVALID_ID
-                assert task.inputs[0].input_position == 2
+            _check_activation_queues(projected, cubes)
             assert config.all_tasks[tasks.start].inputs[0].input_position == 7
 
 

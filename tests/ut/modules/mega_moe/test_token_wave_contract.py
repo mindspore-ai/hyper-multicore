@@ -40,12 +40,7 @@ from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, 
 from tests.common.native_sources import native_source
 
 
-def test_token_wave_descriptor_and_partition(tmp_path):
-    """Check token wave descriptor and partition."""
-    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
-    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
-    source = tmp_path / 'contract.cpp'
-    source.write_text('''
+_WAVE_CONTRACT = '''
 #include <fstream>
 #include "mx_launch_descriptor.h"
 #include "mx_token_wave.h"
@@ -162,7 +157,15 @@ int main(int, char **argv) {
   static_assert(WaveColumn(0, 2, 24, 32) == 16);
   static_assert(WaveColumn(21, 2, 24, 32) == 13);
 }
-''', encoding='utf-8')
+'''
+
+
+def test_token_wave_descriptor_and_partition(tmp_path):
+    """Check token wave descriptor and partition."""
+    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
+    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
+    source = tmp_path / 'contract.cpp'
+    source.write_text(_WAVE_CONTRACT, encoding='utf-8')
     descriptor = tmp_path / 'plan.bin'
     spec = MegaMoeSpec(
         local_num_tokens=3584, hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,

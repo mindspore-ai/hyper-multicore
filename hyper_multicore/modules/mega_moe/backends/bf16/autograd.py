@@ -603,7 +603,13 @@ def _launch_backward_kernel(
         )
 
 
-# Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
+def _release_forward_binding(binding: Any, launched: bool) -> None:
+    """Discard pending fused transfers if the forward kernel never launched."""
+    if not launched and binding.fused:
+        binding.pool.pipeline.invalidate()
+    binding.release()
+
+
 def _validate_forward_probabilities(spec, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
     if topk_weights is not None and (
@@ -615,6 +621,7 @@ def _validate_forward_probabilities(spec, permutation, topk_weights):
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 
 
+# Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
 class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
     """Autograd bridge for the in-place forward/backward custom ops."""
 
@@ -708,9 +715,7 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             )
         finally:
             if acquired:
-                if not launched and weight_binding.fused:
-                    weight_binding.pool.pipeline.invalidate()
-                weight_binding.release()
+                _release_forward_binding(weight_binding, launched)
             if not workspace_claimed:
                 workspace.release(stream=workspace.lease_stream)
 
@@ -740,6 +745,15 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         return gradients + (None,) * (len(ctx.needs_input_grad) - len(gradients))
 
 
+def _owner_gradient_dtype(ctx: Any, binding: Any) -> torch.dtype | None:
+    """Keep MoonEP's ordered FP32 owner accumulator separate from the guest inbox."""
+    if binding is None:
+        return None
+    if binding.ordered_reduction and ctx.plan.weight_grad_dtype == torch.float32:
+        return torch.float32
+    return ctx.root_dtype
+
+
 def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
     """Run the native gradient launch for eager and explicit graph state."""
     plan = ctx.plan
@@ -759,18 +773,13 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
         permutation_inputs = permutation_inputs[:1]
         fused_owner_weights = owner_weights if acquired and binding.fused else None
-        # MoonEP can send and receive on the same rank. Never place its FP32
-        # owner accumulator in the guest inbox. Autograd casts once at the root.
-        owner_dtype = ctx.root_dtype if acquired else None
-        if acquired and binding.ordered_reduction and plan.weight_grad_dtype == torch.float32:
-            owner_dtype = torch.float32
         execution = _prepare_backward_execution(
             workspace,
             plan,
             saved,
             grad_output,
             owner_weights=fused_owner_weights,
-            root_dtype=owner_dtype,
+            root_dtype=_owner_gradient_dtype(ctx, binding),
         )
         grad_weight1 = execution.intermediates.grad_weight1
         grad_weight2 = execution.intermediates.grad_weight2
@@ -1002,8 +1011,6 @@ def _execute_mega_moe_without_autograd(
         return _finish_no_grad_output(execution, route, plan, topk_weights, save_activation)
     finally:
         if acquired:
-            if not launched and weight_binding.fused:
-                weight_binding.pool.pipeline.invalidate()
-            weight_binding.release()
+            _release_forward_binding(weight_binding, launched)
         if not workspace_claimed:
             workspace.release(stream=workspace.lease_stream)

@@ -154,7 +154,8 @@ def _reject_partial_placement(op, sample, rank):
     constructor = DeviceBF16Placement.__init__
     parents = []
 
-    def fail_one(placement, parent, *args, **kwargs):
+    def fail_one(placement: object, parent: object, *args: object, **kwargs: object) -> None:
+        """Fail one rank after the placement has acquired its resources."""
         parents.append(parent)
         constructor(placement, parent, *args, **kwargs)
         if rank == 0:
@@ -212,7 +213,8 @@ def test_bf16_variable_repair():
         routing = MegaMoeRoutingOptions(planner=HotReplicaPlanner(), dispatch_mode=dispatch, token_bound=64)
         replay = MegaMoeRecomputeOptions(permute=True, activation=True)
 
-        def tensor(*shape):
+        def tensor(*shape: int) -> torch.Tensor:
+            """Create a differentiable BF16 input on this rank."""
             return (torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
 
         weights = tensor(1, 1024, 1024), tensor(1, 512, 1024)

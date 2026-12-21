@@ -13,7 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Project BF16 replay tasks from the lowered physical plan without rerunning the planner."""
+from __future__ import annotations
+
+from collections.abc import Iterator
 from dataclasses import replace
+from typing import Any, TYPE_CHECKING
 
 import torch
 
@@ -23,6 +27,12 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from hyper_multicore.torch import ops as multicore_ops
 from ...probability_abi import ProbabilityPlane
 from .operands import _kernel_workspace, _native_source
+
+if TYPE_CHECKING:
+    from hyper_multicore.scheduler.config import RuntimeConfigC, TaskSplitValue
+    from hyper_multicore.scheduler.graph import ComputeGraph
+    from ...spec import MegaMoeSpec
+    from .autograd import _SavedBackwardState
 
 
 def _worker_tasks(cfg, cubes):
@@ -103,7 +113,9 @@ def _build_stage(spec, graph, full, stage):
     return install_worker_queues(cfg, queues[:cubes], queues[cubes:])
 
 
-def replay_images(spec, graph, full, task_values):
+def replay_images(
+    spec: MegaMoeSpec, graph: ComputeGraph, full: RuntimeConfigC, task_values: TaskSplitValue,
+) -> Iterator[tuple[str, bytes]]:
     """Generate only requested stages. Neither stage contains an expert GMM."""
     for stage, enabled in (("dispatch", spec.recompute.permute), ("activation", spec.recompute.activation)):
         if enabled:
@@ -112,7 +124,7 @@ def replay_images(spec, graph, full, task_values):
             yield stage, serialize_runtime_config(cfg)
 
 
-def save_replay_inputs(ctx, rows, activation):
+def save_replay_inputs(ctx: Any, rows: int, activation: torch.Tensor) -> torch.Tensor | None:
     """Store at most one scalar per received row in place of the BF16 activation."""
     spec = ctx.plan.spec
     if spec.recompute.permute or spec.recompute.activation:
@@ -172,7 +184,7 @@ def _dispatch_source(ctx, hidden, permutation):
     return source
 
 
-def replay_saved(ctx, saved, permutation):
+def replay_saved(ctx: Any, saved: _SavedBackwardState, permutation: tuple[Any, ...]) -> _SavedBackwardState:
     """Materialize only the missing tensors in a leased backward workspace."""
     spec, workspace = ctx.plan.spec, ctx.workspace
     capacity = ctx.replay_capacity

@@ -66,6 +66,7 @@ class SharedExpertPool(ReplicaPool):
         intermediate_size: int, blocks: int, layout: str, *, root: Any,
         access: Callable[[], AbstractContextManager], pipeline: bool = False,
     ) -> None:
+        """Attach a BF16 pipeline when this bank serves overlapped transfers."""
         super().__init__(hidden, group, local_experts, intermediate_size, blocks, layout, root=root, access=access)
         if pipeline:
             self.pipeline = ReplicaPipeline(self)

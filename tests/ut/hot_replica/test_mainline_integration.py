@@ -398,7 +398,8 @@ def test_device_binding_failure_joins_the_configuration_vote():
                             architecture=2201)
     reports = []
 
-    def exchange(output, local, **kwargs):
+    def exchange(output: list, local: tuple, **kwargs: object) -> None:
+        """Record the local binding vote and simulate the peer's response."""
         assert kwargs["group"] is group
         reports.append(local)
         output[:] = [reports[0], local if len(reports) == 2 else (("peer",), True, None)]
@@ -432,12 +433,14 @@ def test_replica_workspace_failure_joins_capability_vote(stage):
     owner = resource_module._MegaMoeExecutionResources
     reports = []
 
-    def exchange(local, **kwargs):
+    def exchange(local: tuple, **kwargs: object) -> list:
+        """Return the peer and local capability reports in rank order."""
         assert kwargs["group"] is group
         reports.append(local)
         return [reports[0], local if len(reports) == 2 else (False, "peer", None)]
 
-    def attempt(step, result):
+    def attempt(step: str, result: object) -> list:
+        """Fail the selected stage on one simulated rank."""
         return [RuntimeError("sizing failed"), result] if step == stage else [result, result]
 
     with (

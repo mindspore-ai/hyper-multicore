@@ -15,6 +15,7 @@
 """Resolve one concrete MegaMoE configuration before binding any device resources."""
 
 from dataclasses import dataclass, replace
+from typing import Any
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
@@ -26,7 +27,7 @@ from .hot_replica.planner.moonep import MoonEPPlanner
 from .numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation
 from .preset import apply_tuning_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
-from .routing import apply_routing_options
+from .routing import MegaMoeRoutingOptions, apply_routing_options
 from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
 from .spec import _COMMUNICATION_SPLIT, _align_capacity, _grow_source_capacity
 from .transport import requested_transport
@@ -232,10 +233,13 @@ def _resolve_capacity(specification):
         "capacity_growth_factor": capacity_growth_factor,
     }
 
+
 def resolve_expert_options(
-    *, precision, activation, numerics_options, tuning_options, routing_options, recompute_options,
-    shared_intermediate_size, preset,
-):
+    *, precision: str, activation: SwiGLUParameters | SiTUGLUParameters | None,
+    numerics_options: MegaMoeNumericsOptions | None, tuning_options: MegaMoeTuningOptions | None,
+    routing_options: MegaMoeRoutingOptions | None, recompute_options: MegaMoeRecomputeOptions | None,
+    shared_intermediate_size: int | None, preset: str | None,
+) -> "ExpertOptions":
     """Normalize both API generations once, preserving caller-owned settings before preset selection."""
     recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
@@ -286,7 +290,10 @@ class ExpertOptions:
     explicit_fusion: bool | None
     shared_intermediate_size: int | None
 
-    def specification(self, *, hidden_size, intermediate_size, num_experts, top_k, ep_size, ep_group):
+    def specification(
+        self, *, hidden_size: int, intermediate_size: int, num_experts: int, top_k: int,
+        ep_size: int, ep_group: Any,
+    ) -> dict[str, Any]:
         """Combine the selected execution path and topology in the shared resource specification."""
         tuning, scheduler = self.tuning, self.scheduler
         _validate_topology(hidden_size, intermediate_size, num_experts, top_k, ep_size, tuning)
