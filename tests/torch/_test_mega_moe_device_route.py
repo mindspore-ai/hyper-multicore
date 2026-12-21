@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters, shmem
 from hyper_multicore.experimental import (
     CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
@@ -588,6 +588,8 @@ def test_mxfp8_replica_training():
                     policy = MegaMoeRecomputeOptions(activation=replay, permute=replay)
                     with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=policy)) as replica:
                         _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bound)
+                        expected_qps = int(os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8"))
+                        assert shmem.debug_state()["config"]["udma_qp_count"] == expected_qps
                     modes.append((dispatch, mode, replay))
     shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
                    for shape in ((2 * width, h), (h, width)))

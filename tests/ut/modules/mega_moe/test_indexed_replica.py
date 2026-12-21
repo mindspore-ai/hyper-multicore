@@ -42,6 +42,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
 )
 from hyper_multicore.modules.mega_moe.transport import bind_runtime_transport
 from hyper_multicore.modules.mega_moe.module import _check_indexed_scratch
+from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
@@ -343,6 +344,31 @@ def _check_weight_join(backward, experts, ready):
             elif tid in ranges['restore_input_quant']:
                 assert not seen
     assert visited == set(weight_credits)
+
+
+def test_replica_qp_agreement_uses_the_managed_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit eight and an unset peer agree, but explicit two must fail before initialization."""
+    group = object()
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.spec = SimpleNamespace(ep_size=2, ep_group=group, expert_weight_layout="EIO", architecture=3510)
+    specs = ({}, {"device_replica_planner": True})
+    reports = []
+
+    def exchange(output: list, report: tuple, **_kwargs: object) -> None:
+        """Keep one peer on its initial configuration as the local override changes."""
+        reports.append(report)
+        output[:] = [reports[0], report]
+
+    name = "HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"
+    agree = resources._agree_distributed_configuration  # pylint: disable=protected-access
+    with patch.object(spec_module.dist, "all_gather_object", side_effect=exchange):
+        monkeypatch.delenv(name, raising=False)
+        assert agree(specs, True, None)
+        monkeypatch.setenv(name, "8")
+        assert agree(specs, True, None)
+        monkeypatch.setenv(name, "2")
+        with pytest.raises(ValueError, match="configurations differ"):
+            agree(specs, True, None)
 
 
 @pytest.mark.parametrize("engine,queues", [("mte", 2), ("mte_udma", 1), ("mte_udma", 3)])

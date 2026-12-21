@@ -33,17 +33,19 @@ experts = MegaMoeExperts(
 
 ### Ascend 950 MXFP8
 
-使用配套的 `ascend950` 制品。启动前全组设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`。Ascend 950 默认使用 `mte_udma` 和 2 个 QP，无需手动设置这两项。所有 rank 的[通信配置](shmem.md)须一致。2 或 4 个 QP 需要支持分片串行传输的新版制品。
+使用配套的 `ascend950` 制品。启动前全组设置 `HCCL_OP_EXPANSION_MODE=AICPU_CacheDisable`。Ascend 950 默认使用 `mte_udma`。首次创建 SHMEM 通信组时，若已注册的 MegaMoE 层中有 MXFP8 HotReplica，默认使用 8 个 QP，适用于 `HotReplicaPlanner` 和 `MoonEPPlanner`。所有 rank 的[通信配置](shmem.md)须一致。
+
+显式设置 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` 可覆盖默认值。普通 MegaMoE 单独建组时默认 2 个 QP。后加入的层复用已有通信组的实际 QP 数，扩容保留原配置。
 
 | `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | Token 通信 | 权重预取和梯度回传 |
 | --- | --- | --- |
-| 2（默认） | QP0 | QP1 串行处理全部 4 个分片 |
+| 2 | QP0 | QP1 串行处理全部 4 个分片 |
 | 4 | QP0 | QP1、QP2、QP3、QP1 依次对应 4 个分片 |
 | 5 | QP0 | QP1 到 QP4 |
-| 8、16、32（索引 Push） | QP0、QP1 | QP2 到 QP5 |
+| 8（默认）、16、32（索引 Push） | QP0、QP1 | QP2 到 QP5 |
 | 8、16、32（其他路径） | QP0，可使用 QP5 | QP1 到 QP4 |
 
-副本需要至少一个独立于 token 的 QP。希望并行传输 4 个分片时，可设置 `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM=8`。
+副本需要至少一个独立于 token 的 QP。显式使用 2 或 4 个 QP 时，多个分片会在同一个队列上串行传输。
 
 ```python
 from hyper_multicore import MegaMoeNumericsOptions

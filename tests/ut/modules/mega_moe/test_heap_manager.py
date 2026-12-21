@@ -420,12 +420,12 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         """Reuse an attached manager and commit detach only after its sole release succeeds."""
         manager = self._manager_with_reservation({"name": "runtime"}, self._layout(512, 1))
         with (
-            patch.object(heap_manager_module.shmem, "acquire") as acquire,
+            patch.object(_lifecycle, "_acquire") as acquire,
             patch.object(heap_manager_module.shmem, "release") as release,
         ):
             self.assertTrue(manager.attach_runtime())
             self.assertFalse(manager.attach_runtime())
-            acquire.assert_called_once_with(self.root_group, heap_size_bytes=2 * 1024**2)
+            acquire.assert_called_once_with(self.root_group, heap_size_bytes=2 * 1024**2, default_udma_qp_count=None)
             release.side_effect = RuntimeError("busy")
             with self.assertRaisesRegex(RuntimeError, "busy"):
                 manager.detach_runtime()
@@ -440,6 +440,15 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         self.assertIs(_get_heap_manager(None, self.reference), first)
         first._runtime_attached = False
         self.assertIsNot(_get_heap_manager(None, self.reference), first)
+
+    def test_lazy_replica_influences_first_runtime_acquisition(self) -> None:
+        """Choose eight queues even if the ordinary layer requests the shared heap first."""
+        manager = self._manager_with_reservation({"name": "ordinary"}, self._layout(512, 1))
+        manager.reserve((({"device_replica_planner": True}, self._layout(512, 1)),), allow_resize=True)
+        with patch.object(_lifecycle, "_acquire") as acquire:
+            self.assertTrue(manager.attach_runtime())
+            self.assertFalse(manager.attach_runtime())
+            acquire.assert_called_once_with(self.root_group, heap_size_bytes=2 * 1024**2, default_udma_qp_count=8)
 
     def test_restart_binds_materialized_workspaces_and_preserves_lazy_entries(self) -> None:
         """Bind ordered result slices for shared and private workspaces around one lazy entry."""

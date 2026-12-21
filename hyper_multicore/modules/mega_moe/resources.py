@@ -26,7 +26,7 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from . import transport as moe_transport
 from .backends.mxfp8.launch import _require_mxfp8_capability
-from .heap_manager import _get_heap_manager, _workspace_layout
+from .heap_manager import _default_udma_qp_count, _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import a5_mte_edges, load_replica_capabilities
 from .hot_replica.bf16.resources import PlacementResources
 from .hot_replica.mx_adapter import MXPlacementResources
@@ -343,7 +343,8 @@ class _MegaMoeExecutionResources:
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
         if self.spec.architecture == 3510:
-            manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2"),
+            default_qps = _default_udma_qp_count(specifications) or 2
+            manifest = (*manifest[:-1], os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", str(default_qps)),
                         os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE", "auto"), manifest[-1])
         failure = None if local_error is None else _collective.failure_report(local_error)
         reports = [None] * self.spec.ep_size

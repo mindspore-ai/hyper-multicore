@@ -229,6 +229,13 @@ def acquire(root_group: ProcessGroup | None = None, *, heap_size_bytes: int | No
         RuntimeError: If the Root identity or framework state differs from the active lifecycle, or the Runtime was
             invalidated by a shutdown or restart failure.
     """
+    _acquire(root_group, heap_size_bytes=heap_size_bytes)
+
+
+def _acquire(
+    root_group: ProcessGroup | None, *, heap_size_bytes: int | None, default_udma_qp_count: int | None = None,
+) -> None:
+    """Apply a managed heap's queue preference only when creating a new Runtime."""
     global _users, _root_group, _root_uses_distributed, _root_size  # pylint: disable=global-statement
     global _root_ranks, _device_index  # pylint: disable=global-statement
 
@@ -266,7 +273,9 @@ def acquire(root_group: ProcessGroup | None = None, *, heap_size_bytes: int | No
         if heap_size_bytes is not None:
             unique_id = (_subgroup_unique_id(native, dist, selected_group, root_rank, root_ranks)
                          if uses_distributed else b"")
-            native._initialize(root_rank, root_size, unique_id, heap_size_bytes)  # pylint: disable=protected-access
+            native._initialize(  # pylint: disable=protected-access
+                root_rank, root_size, unique_id, heap_size_bytes, default_udma_qp_count,
+            )
         elif uses_distributed and root_ranks != tuple(range(dist.get_world_size())):
             unique_id = _subgroup_unique_id(native, dist, selected_group, root_rank, root_ranks)
             native._initialize(root_rank, root_size, unique_id)  # pylint: disable=protected-access
@@ -471,6 +480,7 @@ def _restart(
         torch, dist = _torch_modules()
         destructive_started = False
         current_stage = "Preflight"
+        udma_qp_count = None
 
         def run_stage(stage: str, operation: Callable[[], Any]) -> float:
             """Run one converged restart stage under a stable diagnostic label."""
@@ -485,6 +495,7 @@ def _restart(
 
         def preflight() -> tuple[Any, ...]:
             """Capture and validate the complete local pre-destructive state."""
+            nonlocal udma_qp_count
             if _runtime_invalidated:
                 raise _RuntimeUnavailableError(_INVALIDATED_RUNTIME_MESSAGE)
             if _users != 1:
@@ -510,13 +521,15 @@ def _restart(
                 raise RuntimeError("current NPU device differs from the SHMEM Runtime device")
             if torch.npu.is_current_stream_capturing():
                 raise RuntimeError("SHMEM restart is unavailable during graph capture")
+            # The existing task graphs retain their physical QP ownership after heap growth.
+            udma_qp_count = native_state["config"].get("udma_qp_count")
             business_state = preflight_hook()
             current_manifest, target_manifest = _validate_replacements(
                 replacements,
                 native_state,
                 heap_size_bytes,
             )
-            return heap_size_bytes, business_state, current_manifest, target_manifest
+            return heap_size_bytes, udma_qp_count, business_state, current_manifest, target_manifest
 
         try:
             stages_ms = {
@@ -573,6 +586,7 @@ def _restart(
                     _root_size,
                     unique_id,
                     heap_size_bytes,
+                    udma_qp_count,
                 )
                 native_state = native._debug_state()  # pylint: disable=protected-access
                 if int(native_state["device_index"]) != _device_index:

@@ -84,7 +84,7 @@ def test_mxfp8_bounded_training(monkeypatch, tmp_path):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
-@pytest.mark.parametrize("qps", [None, "4", "8"], ids=["default", "qp4", "qp8"])
+@pytest.mark.parametrize("qps", [None, "2", "4"], ids=["default", "qp2", "qp4"])
 def test_mxfp8_replica_training(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, qps: str | None) -> None:
     """Exercise real replicas with the ordinary MXFP8 worker as a reference."""
     monkeypatch.delenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", raising=False)
