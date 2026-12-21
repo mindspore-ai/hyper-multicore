@@ -18,9 +18,17 @@
 #include "bf16_problem.h"
 
 namespace MulticoreBf16 {
+struct GmmTile {
+  uint16_t m = 256;
+  uint16_t n = 256;
+  uint16_t k = 64;
+  uint16_t l0cStages = 1;
+};
+
 template <class LayoutA, class LayoutB, class Output = bfloat16_t>
 __aicore__ inline void RunStandardGmm(const Problem& p, GM_ADDR a, GM_ADDR b, GM_ADDR c,
-                                     uint32_t lane, uint32_t cores, uint32_t expert) {
+                                     uint32_t lane, uint32_t cores, uint32_t expert,
+                                     GmmTile tile = {}) {
   using Blaze::Gemm::KernelGroupedMmadNoQuant;
   using Blaze::Gemm::MatmulMultiBlockBasic;
   using Blaze::Gemm::MatmulOutputMode;
@@ -32,12 +40,12 @@ __aicore__ inline void RunStandardGmm(const Problem& p, GM_ADDR a, GM_ADDR b, GM
   using Shape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
   using Kernel = Blaze::Gemm::Kernel::GemmUniversal<Shape, Mmad, Blaze::Epilogue::Block::BlockEpilogueEmpty,
                                        Block::BlockSchedulerGmmNoQuant>;
-  // Basic arch35 tiling: BM/BN/BK=256/256/64, stepKa/stepKb=4.
+  // The scheduler and the MMAD must agree on output tiles. Each worker traverses all K.
   typename Mmad::Params mm{a, b, c, nullptr, nullptr, nullptr,
-      256, 256, 256, 256, 256, 64, 2, 1, nullptr, 0};
-  const auto tail = SplitTail(p.m, p.n, 256, 256, cores);
+      tile.m, tile.n, 256, tile.m, tile.n, tile.k, 2, tile.l0cStages, nullptr, 0};
+  const auto tail = SplitTail(p.m, p.n, tile.m, tile.n, cores);
   typename Block::BlockSchedulerGmmNoQuant::Params schedule{
-      256, 256, tail.m, tail.n, 1, 1, -1, 1, static_cast<int64_t>(p.m),
+      tile.m, tile.n, tail.m, tail.n, 1, 1, -1, 1, static_cast<int64_t>(p.m),
       true, true, true, Mmad::TRANS_B, false, sizeof(bfloat16_t)};
   typename Kernel::Params params{{p.m, p.n, p.k, 1}, mm, {}, schedule,
                                  {1, -1, 0, 1, 1, 1, 0, 0}};

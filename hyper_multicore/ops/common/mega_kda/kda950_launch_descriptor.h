@@ -105,6 +105,9 @@ struct Kda950Bf16GemmTiling {
 };
 static_assert(sizeof(Kda950Bf16GemmTiling) == 32, "Kda950Bf16GemmTiling size mismatch");
 
+// TASK_MATMUL flags select the full-K tile. Zero retains the default Blaze tile.
+constexpr uint32_t KDA950_BF16_GEMM_TILE_M64_N128 = 1U;
+constexpr uint32_t KDA950_BF16_GEMM_TILE_M128_N128 = 2U;
 constexpr uint32_t KDA950_BF16_GEMM_NN = 0U;
 constexpr uint32_t KDA950_BF16_GEMM_NT = 1U;
 constexpr uint32_t KDA950_BF16_GEMM_TN = 2U;

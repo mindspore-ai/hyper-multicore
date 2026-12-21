@@ -801,7 +801,14 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     if (t.layout == KDA950_BF16_GEMM_NT) {
       MulticoreBf16::RunStandardGmm<ND, DN, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U);
     } else if (t.layout == KDA950_BF16_GEMM_NN) {
-      MulticoreBf16::RunStandardGmm<ND, ND, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U);
+      // The B projection input gradient spans all 128 columns. Each Cube owns complete rows.
+      MulticoreBf16::GmmTile tile{};
+      if (rec.flags == KDA950_BF16_GEMM_TILE_M64_N128) {
+        tile = MulticoreBf16::GmmTile{64, 128, 128, 2};
+      } else if (rec.flags == KDA950_BF16_GEMM_TILE_M128_N128) {
+        tile = MulticoreBf16::GmmTile{128, 128, 128, 2};
+      }
+      MulticoreBf16::RunStandardGmm<ND, ND, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U, tile);
     } else if (t.layout == KDA950_BF16_GEMM_TN) {
       if (t.outputBytes == 4U) {
         MulticoreBf16::RunStandardGmm<DN, ND, float>(p, a, b, c, logicalCore, logicalCount, 0U);

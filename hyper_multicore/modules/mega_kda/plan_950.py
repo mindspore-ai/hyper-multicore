@@ -27,6 +27,8 @@ from .kda950_tiling import (
     KDA950_A4_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
+    KDA950_BF16_GEMM_TILE_M64_N128,
+    KDA950_BF16_GEMM_TILE_M128_N128,
     KDA950_CONVBWD_FLAG_FUSE_BETA_BWD,
     KDA950_CONVBWD_FLAG_FUSE_NORM_W_REDUCE,
     KDA950_CONVBWD_FLAG_FUSE_STAGE12,
@@ -289,13 +291,21 @@ class _PlanBuilder:
         dep: int = EVENT_INVALID_ID, done: int = EVENT_INVALID_ID,
         begin: int = 0, count: int | None = None,
     ) -> None:
+        # F_B/G_B dX: cover all 128 columns, with at most one full-K tile per Cube.
+        workers = self.num_cubes if count is None else count
+        tile = 0
+        if layout == "NN" and n == 128 and k >= 4096 and k % 256 == 0 and m % 128 == 0:
+            if m <= 64 * workers:
+                tile = KDA950_BF16_GEMM_TILE_M64_N128
+            elif m <= 128 * workers:
+                tile = KDA950_BF16_GEMM_TILE_M128_N128
         record = pack_subtask_record(
-            kind=int(TaskType.TASK_MATMUL), flags=0, buf_indices=buffers,
+            kind=int(TaskType.TASK_MATMUL), flags=tile, buf_indices=buffers,
             tiling_bytes=pack_bf16_gemm_tiling(m=m, n=n, k=k, layout=layout),
         )
         self.add_cube_stage(
             task_type=TaskType.TASK_MATMUL, record_offset=self.add_record(record),
-            cube_begin=begin, cube_count=self.num_cubes if count is None else count,
+            cube_begin=begin, cube_count=workers,
             dep_event=dep, trig_event=done,
         )
 
