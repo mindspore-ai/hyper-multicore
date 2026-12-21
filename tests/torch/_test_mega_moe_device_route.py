@@ -670,7 +670,11 @@ def _replica_dispatch_batches(rank, peers, device):
     tokens, local = 256, 8
     base = _balanced_ids(tokens, 8, peers, peers * local, rank)
     hot = ((torch.arange(tokens + rank)[:, None] + torch.arange(8)) % local + (peers - 1) * local).int()
-    for ids in (base, hot, base[:0], base[:129 - rank]):
+    # Two nonempty peers, both with unaligned record counts. Reuse the
+    # directory after a split plan and a zero-token invocation.
+    destinations = (rank + 1 + (torch.arange(8) >= 5)) % peers
+    sparse = ((torch.arange(131)[:, None] + torch.arange(8)) % local + destinations * local).int()
+    for ids in (base, hot, base[:0], sparse, base[:129 - rank]):
         x = torch.randn(len(ids), 512, device=device, dtype=torch.bfloat16, requires_grad=True)
         p = torch.randn(len(ids), 8, device=device).softmax(-1).requires_grad_()
         yield x, ids.to(device), p, torch.randn_like(x) * .02, torch.bincount(
