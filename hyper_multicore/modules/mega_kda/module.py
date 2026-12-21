@@ -62,8 +62,12 @@ def _detect_num_cube_cores(device: torch.device) -> int:
     return val
 
 
-def _bytes_to_u8_npu(data: bytes, device: torch.device) -> torch.Tensor:
-    return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device=device, non_blocking=False)
+def _upload_metadata(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    # Use framework-owned pinned storage so the host allocator tracks the async copy.
+    # All consumers (including generation patches) are enqueued on this same stream.
+    if device.type == "npu":
+        host = host.pin_memory()
+    return host.to(device=device, non_blocking=True)
 
 
 def _build_bf16_proj_blocks(seq_len: int, block_rows: int = 1024) -> tuple[Bf16ProjBlockSpec, ...]:
@@ -430,8 +434,8 @@ class MegaKda(nn.Module):
             (local_cu[i + 1] - local_cu[i] + self.chunk_size - 1) // self.chunk_size
             for i in range(seq_num)
         )
-        cu_t = torch.tensor(local_cu, dtype=torch.int64, device=device)
-        ci_t = torch.tensor(ci_list, dtype=torch.int64, device=device)
+        cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
+        ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
         val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
         self._cu_ci_cache[key] = val
         while len(self._cu_ci_cache) > 64:
@@ -446,22 +450,17 @@ class MegaKda(nn.Module):
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
             return cached
-        runtime_u8 = _bytes_to_u8_npu(plan.runtime_bytes, device)
-        # Keep subtasks as int32 so CP gen fields can be patched in-place on NPU via index_fill_ with zero H2D copy.
-        subtasks_i32 = torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32).to(
-            device=device, non_blocking=False
-        )
+        runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
+        # CP generations are patched in-place on NPU with index_fill_.
+        subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32), device)
         events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
         diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
         gen_idx_t: torch.Tensor | None = None
         if plan.cp_gen_record_indices:
             stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
             off_i32 = CP_SHMEM_GEN_RECORD_OFFSET // 4
-            gen_idx_t = torch.tensor(
-                [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices],
-                dtype=torch.int64,
-                device=device,
-            )
+            indices = [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices]
+            gen_idx_t = _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
         val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
         self._plan_device_cache[key] = val
         while len(self._plan_device_cache) > 128:
@@ -487,7 +486,7 @@ class MegaKda(nn.Module):
             cube_count=plan.num_cube_cores,
             workspace_bytes=0,
         )
-        t = _bytes_to_u8_npu(meta_bytes, device)
+        t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
         self._launch_meta_cache[key] = t
         while len(self._launch_meta_cache) > 128:
             self._launch_meta_cache.popitem(last=False)
