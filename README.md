@@ -3,7 +3,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/hypermulticore-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/hypermulticore-light.svg">
-    <img src="docs/images/hypermulticore-light.svg" alt="HyperMulticore" width="467">
+    <img src="docs/images/hypermulticore-light.svg" alt="HyperMultiCore" width="477">
   </picture>
 </h1>
 
