@@ -35,6 +35,7 @@
 #else
 #include "common/mega_kda/kda950_outer_fwd.h"
 #include "common/mega_kda/kda950_outer_bwd.h"
+#include "common/mega_kda/kda950_beta_fold.h"
 #include "arch35/fla_npu/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h"
 #endif
 // A2: chunk_fwd_h (arch35 MIX 1:2, KEY_GK + FP32 state)
@@ -166,6 +167,12 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     const uint32_t logicalCount = task.extra_value_1;
 
     switch (task.task_type) {
+      case TaskType::TASK_KDA_FS_BETA_FOLD:
+        RunFold<false>(rec, logicalCore, logicalCount);
+        break;
+      case TaskType::TASK_KDA_FS_BETA_FOLD_GRAD:
+        RunFold<true>(rec, logicalCore, logicalCount);
+        break;
       case TaskType::TASK_KDA_CONV:
         RunShortConvSilu(rec, logicalCore, logicalCount);
         break;
@@ -286,14 +293,33 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 #endif
   }
 
-  template <typename Policy>
+  template <bool Backward>
+  __aicore__ __attribute__((noinline)) void RunFold(const Kda950SubtaskRecord &rec,
+                                                   uint32_t worker, uint32_t workers) {
+#ifndef __DAV_CUBE__
+    Kda950FoldTiling t{};
+    UnpackTiling(rec.tiling_bytes, t);
+    constexpr uint32_t count = Backward ? 11U : 7U;
+    GM_ADDR inputs[count];
+    for (uint32_t i = 0; i < count; ++i) {
+      inputs[i] = BufPtr(rec.buf_idx[i]);
+    }
+    RunBetaFold950<Backward>(inputs, t.rows, t.epsilon, t.multiplier, worker, workers);
+#else
+    (void)rec;
+    (void)worker;
+    (void)workers;
+#endif
+  }
+
+  template <typename Policy, typename Auxiliary = bfloat16_t>
   __aicore__ __attribute__((noinline)) void RunA1WithPolicy(const KdaPrepare::PrepareKernelArgs &args) {
 #ifdef __DAV_CUBE__
     KdaPrepare::Arch35::ChunkKdaFwdPrepareCube<Policy> cube;
     cube.Init(args);
     cube.Process();
 #else
-    KdaPrepare::Arch35::ChunkKdaFwdPrepareVec<bfloat16_t, bfloat16_t, Policy> vec;
+    KdaPrepare::Arch35::ChunkKdaFwdPrepareVec<Auxiliary, Auxiliary, Policy> vec;
     vec.Init(args);
     vec.Process();
 #endif
@@ -362,7 +388,15 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     using KdaPrepare::PrepareCompilePolicy;
     using KdaPrepare::QkNormMode;
 
-    if (betaSigmoid) {
+    if ((rec.flags & KDA950_A1_FLAG_EXTERNAL_STEP) != 0U) {
+      if (outputSave) {
+        RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::PrecomputedStep,
+                                             true, false, OutputMode::Save>, float>(args);
+      } else {
+        RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::Identity, BetaMode::Raw, GateMode::PrecomputedStep,
+                                             true, false, OutputMode::Recompute>, float>(args);
+      }
+    } else if (betaSigmoid) {
       if (normL2) {
         if (outputSave) {
           RunA1WithPolicy<PrepareCompilePolicy<QkNormMode::L2, BetaMode::Sigmoid, GateMode::SafeSigmoid,

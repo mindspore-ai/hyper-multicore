@@ -20,6 +20,7 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues
 
 from .kda950_tiling import (
     KDA950_A1_FLAG_BETA_SIGMOID,
+    KDA950_A1_FLAG_EXTERNAL_STEP,
     KDA950_A1_FLAG_NORM_L2,
     KDA950_A1_FLAG_OUTPUT_SAVE,
     KDA950_A2_FLAG_STORE_FINAL,
@@ -400,6 +401,26 @@ class ChunkOptions:
     initial: bool = False
     final: bool = False
     final_grad: bool = False
+    external_step: bool = False
+
+
+def _fold_beta(
+    pb: _PlanBuilder, slots: list[int], workers: int, rows: int, epsilon: float,
+    multiplier: int, ready: int, *, backward: bool = False,
+) -> int:
+    """Run on token-major rows, before A1 or between A6 and the convolution gradient."""
+    kind = TaskType.TASK_KDA_FS_BETA_FOLD_GRAD if backward else TaskType.TASK_KDA_FS_BETA_FOLD
+    if len(slots) != (11 if backward else 7) or not 0 < rows < 2**32:
+        raise ValueError("Invalid beta folding shape or slots")
+    record = pack_subtask_record(
+        kind=int(kind), flags=0, buf_indices=slots, tiling_bytes=struct.pack("<Iff", rows, epsilon, multiplier),
+    )
+    done = pb.alloc_event(workers)
+    pb.add_vec_stage(
+        task_type=kind, record_offset=pb.add_record(record), vec_begin=0, vec_count=workers,
+        dep_event=ready, trig_event=done,
+    )
+    return done
 
 
 def build_kda950_fwd_plan(
@@ -432,10 +453,14 @@ def build_kda950_fwd_plan(
     zero_trans: bool = True,
     last_seg_start: int = 0,
     chunk: ChunkOptions | None = None,
+    fold_beta: int = 0,
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    prepared = chunk is not None and chunk.prepared
+    external_step = chunk is not None and chunk.external_step
+    if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
+        raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
+    prepared = bool(fold_beta or external_step or (chunk and chunk.prepared))
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -447,10 +472,11 @@ def build_kda950_fwd_plan(
     if chunk is not None:
         store_final_state = chunk.final
     # CP exchanges a single contiguous range of heads.
-    eff_groups = 1 if is_cp else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
+    eff_groups = 1 if is_cp or fold_beta else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
     cache_key = (
         chunk,
+        fold_beta,
         int(num_cubes),
         int(num_heads),
         int(seq_len),
@@ -507,7 +533,8 @@ def build_kda950_fwd_plan(
         cp_slots = tuple(range(next_buf, next_buf + 6))
         next_buf += 6
 
-    n_proj_stages = (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
+    raw_beta_slot = next_buf + (2 if chunk and not is_cp else 0)
+    n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
     n_cp_stages = (8 + 3 * num_scan_rounds) if is_cp else 0
     est_tasks = (num_cubes * 3) * (6 + n_proj_stages + n_cp_stages) + 128
     est_events = (16 + n_proj_stages * 3 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
@@ -651,6 +678,12 @@ def build_kda950_fwd_plan(
                 trig_event=ev_conv,
             )
 
+        if fold_beta:
+            folded = [FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV]
+            source = [FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V] if chunk else folded
+            ev_conv = _fold_beta(pb, [*source, raw_beta_slot, *folded], num_vecs, seq_len * num_heads,
+                                 qk_norm_eps, fold_beta, ev_conv)
+
         # 2. A1: chunk_kda_fwd_prepare (arch35 MIX 1:2, built-in Q/K L2Norm + BetaSigmoid + SafeSigmoid)
         a1_til, a1_ws = pack_a1_tiling(
             batch=1,
@@ -664,13 +697,16 @@ def build_kda950_fwd_plan(
             epsilon=qk_norm_eps,
             is_varlen=is_varlen,
             input_sequence_major=True,
-            has_dt_bias=True,
+            has_dt_bias=not external_step,
+            external_step=external_step,
             use_qk_l2norm=not prepared,
             use_beta_sigmoid=not prepared,
             output_save=output_save,
         )
         group_ws_max = max(group_ws_max, a1_ws)
         a1_flags = 0 if prepared else KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID
+        if external_step:
+            a1_flags |= KDA950_A1_FLAG_EXTERNAL_STEP
         if output_save:
             a1_flags |= KDA950_A1_FLAG_OUTPUT_SAVE
         a1_rec = pack_subtask_record(
@@ -1410,10 +1446,14 @@ def build_kda950_bwd_plan(
     last_seg_start: int = 0,
     prefix_history: int = 0,
     chunk: ChunkOptions | None = None,
+    fold_beta: int = 0,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    prepared = chunk is not None and chunk.prepared
+    external_step = chunk is not None and chunk.external_step
+    if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
+        raise ValueError("Expected a scalar beta or an internal per-channel sigmoid with multiplier 1 or 2")
+    prepared = bool(fold_beta or external_step or (chunk and chunk.prepared))
     if chunk is not None:
         if low_rank_hidden or o_proj_n_out or g_proj_k_in or reduce_param_grads:
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
@@ -1429,12 +1469,13 @@ def build_kda950_bwd_plan(
     # Only a new, outgoing document shorter than the 4-tap convolution
     # starts with a zero state and fits in the short-suffix epilogue.
     short_suffix = (
-        is_cp and is_varlen and has_out_suffix and cp_rank + 1 < cp_size
+        not fold_beta and not chunk and is_cp and is_varlen and has_out_suffix and cp_rank + 1 < cp_size
         and (last_seg_start > 0 or not has_in_prefix) and 0 < seq_len - last_seg_start <= 3
     )
-    short_prefix = is_cp and is_varlen and has_in_prefix and 0 < prefix_history <= 3
+    short_prefix = not chunk and not fold_beta and is_cp and is_varlen and has_in_prefix and 0 < prefix_history <= 3
     cache_key = (
         chunk,
+        fold_beta,
         int(num_cubes),
         int(num_heads),
         int(seq_len),
@@ -1493,7 +1534,10 @@ def build_kda950_bwd_plan(
 
     num_vecs = 2 * num_cubes
     n_cp_stages = (10 + 3 * num_scan_rounds) if is_cp else 0
+    raw_beta_slot = next_buf + (3 if chunk and not is_cp else 0)
     est_tasks = (num_cubes * 3) * (10 + (3 if is_recompute else 0) + n_cp_stages) + 128
+    if fold_beta:
+        est_tasks += 3 * num_vecs
     if low_rank_hidden:
         est_tasks += 8 * num_cubes
     est_events = (32 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
@@ -1591,6 +1635,43 @@ def build_kda950_bwd_plan(
     )
     rn_bwd_off = pb.add_record(rn_bwd_rec)
 
+    raw_qkv = [BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V] if chunk else [BWD_BUF_DQ_OUT, BWD_BUF_DK_OUT, BWD_BUF_DV_OUT]
+    folded_qkv = [BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_V_CONV]
+
+    def recompute_conv(dest: list[int], ready: int) -> int:
+        # Materialize the three convolved inputs. In the folded path the final
+        # dQ/dK/dV outputs can hold them until the convolution backward consumes them.
+        r0_conv_state = cp_slots[2] if (is_cp and has_in_prefix) else KDA950_INVALID_BUF
+        r0_flags = (KDA950_SHORTCONV_FLAG_VARLEN if is_varlen else 0) | (
+            KDA950_SHORTCONV_FLAG_HAS_CONV_STATE if (is_cp and has_in_prefix) else 0
+        )
+        sc_til = pack_shortconv_tiling(
+            head_offset=0, head_count=num_heads, total_heads=num_heads,
+            seq_len=seq_len, seq_num=seq_num,
+        )
+        sc_rec = pack_subtask_record(
+            kind=int(TaskType.TASK_KDA_CONV),
+            flags=r0_flags,
+            buf_indices=[
+                BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V,
+                BWD_BUF_W_CONV_Q, BWD_BUF_W_CONV_K, BWD_BUF_W_CONV_V,
+                cu_slot, r0_conv_state, KDA950_INVALID_BUF,
+                *dest,
+            ],
+            tiling_bytes=sc_til,
+        )
+        sc_off = pb.add_record(sc_rec)
+        ev_r0 = pb.alloc_event(num_vecs)
+        pb.add_vec_stage(
+            task_type=TaskType.TASK_KDA_CONV,
+            record_offset=sc_off,
+            vec_begin=0,
+            vec_count=num_vecs,
+            dep_event=ready,
+            trig_event=ev_r0,
+        )
+        return ev_r0
+
     if is_recompute:
         # In recompute mode with fused g_proj, dX_g can overlap with Wave R0 (ShortConvSilu) on idle AICs!
         if low_rank_hidden or fuse_g_proj:
@@ -1631,47 +1712,25 @@ def build_kda950_bwd_plan(
             )
         ev_r0 = EVENT_INVALID_ID
         if chunk is None:
-            # Wave R0: ShortConvSilu (pure AIV) -> writes q_conv(39), k_conv(40), v_conv(18)
-            r0_conv_state = cp_slots[2] if (is_cp and has_in_prefix) else KDA950_INVALID_BUF
-            r0_flags = (KDA950_SHORTCONV_FLAG_VARLEN if is_varlen else 0) | (
-                KDA950_SHORTCONV_FLAG_HAS_CONV_STATE if (is_cp and has_in_prefix) else 0
-            )
-            sc_til = pack_shortconv_tiling(
-                head_offset=0, head_count=num_heads, total_heads=num_heads,
-                seq_len=seq_len, seq_num=seq_num,
-            )
-            sc_rec = pack_subtask_record(
-                kind=int(TaskType.TASK_KDA_CONV),
-                flags=r0_flags,
-                buf_indices=[
-                    BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V,
-                    BWD_BUF_W_CONV_Q, BWD_BUF_W_CONV_K, BWD_BUF_W_CONV_V,
-                    cu_slot, r0_conv_state, KDA950_INVALID_BUF,
-                    BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_V_CONV,
-                ],
-                tiling_bytes=sc_til,
-            )
-            sc_off = pb.add_record(sc_rec)
-            ev_r0 = pb.alloc_event(num_vecs)
-            pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_CONV,
-                record_offset=sc_off,
-                vec_begin=0,
-                vec_count=num_vecs,
-                dep_event=EVENT_INVALID_ID,
-                trig_event=ev_r0,
-            )
+            ev_r0 = recompute_conv(raw_qkv if fold_beta else folded_qkv, ev_r0)
+        if fold_beta:
+            ev_r0 = _fold_beta(pb, [*raw_qkv, raw_beta_slot, *folded_qkv], num_vecs, seq_len * num_heads,
+                               qk_norm_eps, fold_beta, ev_r0)
+
         # Wave R1: A1 (MIX 1:2, output_save=True) -> recomputes gk, aqk, akk, w, u(41), qg, kg, qg_scaled(35), q/k_hat, rstd, beta_eff
         a1_til, a1_ws = pack_a1_tiling(
             batch=1, seq_num=seq_num, seq_len=seq_len, num_heads=num_heads,
             total_chunks=total_chunks, num_cores=num_cubes, scale=scale,
             lower_bound=lower_bound, epsilon=qk_norm_eps, is_varlen=is_varlen,
-            input_sequence_major=True, has_dt_bias=True, use_qk_l2norm=not prepared,
+            input_sequence_major=True, has_dt_bias=not external_step, use_qk_l2norm=not prepared,
+            external_step=external_step,
             use_beta_sigmoid=not prepared, output_save=True,
         )
         ws_bytes = max(ws_bytes, a1_ws)
-        r1_q, r1_k = (BWD_BUF_Q, BWD_BUF_K) if chunk else (BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV)
+        r1_q, r1_k = raw_qkv[:2] if chunk and not fold_beta else folded_qkv[:2]
         prep_flags = 0 if prepared else KDA950_A1_FLAG_NORM_L2 | KDA950_A1_FLAG_BETA_SIGMOID
+        if external_step:
+            prep_flags |= KDA950_A1_FLAG_EXTERNAL_STEP
         a1_rec = pack_subtask_record(
             kind=int(TaskType.TASK_KDA_FS_FWD_PREPARE),
             flags=KDA950_A1_FLAG_OUTPUT_SAVE | prep_flags,
@@ -2233,7 +2292,9 @@ def build_kda950_bwd_plan(
     a6_til, a6_ws = pack_a6_tiling(
         batch=1, num_heads=num_heads, seq_len=seq_len, total_chunks=total_chunks,
         seq_num=seq_num, is_varlen=is_varlen, has_qk_l2norm=not prepared,
-        scale=scale, lower_bound=lower_bound, num_cores=num_cubes,
+        # External log steps need only the reverse prefix scan. The existing safe
+        # gate adjoint is exactly identity with zero logits, log A, bias and bound 4.
+        scale=scale, lower_bound=4.0 if external_step else lower_bound, num_cores=num_cubes,
         output_token_major=True, qk_token_major=False, v_token_major=True, raw_token_major=True,
     )
     ws_bytes = max(ws_bytes, a6_ws)
@@ -2247,7 +2308,7 @@ def build_kda950_bwd_plan(
             BWD_BUF_D_AQK, BWD_BUF_DQ_RAW,
             BWD_BUF_Q_RSTD, BWD_BUF_DQ_CONV, BWD_BUF_DV_CONV,
             BWD_BUF_K_RSTD, BWD_BUF_DK_CONV, BWD_BUF_D_BETA_EFF,
-            BWD_BUF_G, BWD_BUF_A_LOG, BWD_BUF_DT_BIAS, BWD_BUF_DG_OUT,
+            BWD_BUF_G_OUT if external_step else BWD_BUF_G, BWD_BUF_A_LOG, BWD_BUF_DT_BIAS, BWD_BUF_DG_OUT,
             cu_slot, ci_slot, BWD_BUF_WORKSPACE,
         ],
         extra_u64=[0],
@@ -2263,6 +2324,16 @@ def build_kda950_bwd_plan(
         dep_event=ev_a5,
         trig_event=ev_a6,
     )
+
+    conv_ready = ev_a6
+    if fold_beta:
+        if chunk is None and not is_recompute:
+            conv_ready = recompute_conv(raw_qkv, ev_a6)
+        derivatives = [BWD_BUF_DQ_CONV, BWD_BUF_DK_CONV, BWD_BUF_DV_CONV]
+        conv_ready = _fold_beta(
+            pb, [*raw_qkv, raw_beta_slot, *derivatives, *derivatives, BWD_BUF_DBETA_OUT],
+            num_vecs, seq_len * num_heads, qk_norm_eps, fold_beta, conv_ready, backward=True,
+        )
 
     def finish() -> Kda950BwdPlan:
         runtime_bytes, subtask_bytes = pb.finalize()
@@ -2300,7 +2371,7 @@ def build_kda950_bwd_plan(
             record_offset=pb.add_record(reduce_record),
             vec_begin=0,
             vec_count=num_vecs,
-            dep_event=ev_a6,
+            dep_event=conv_ready,
             trig_event=EVENT_INVALID_ID,
         )
         return finish()
@@ -2323,7 +2394,7 @@ def build_kda950_bwd_plan(
         seq_len=seq_len, seq_num=seq_num, num_token_blocks=conv_bwd_ntb,
     )
     tail_flags = (
-        KDA950_CONVBWD_FLAG_FUSE_BETA_BWD
+        (0 if fold_beta else KDA950_CONVBWD_FLAG_FUSE_BETA_BWD)
         | KDA950_CONVBWD_FLAG_FUSE_NORM_W_REDUCE
         | KDA950_CONVBWD_FLAG_FUSE_STAGE12
     )
@@ -2361,7 +2432,7 @@ def build_kda950_bwd_plan(
             record_offset=conv_bwd_off,
             vec_begin=0,
             vec_count=num_vecs,
-            dep_event=ev_a6,
+            dep_event=conv_ready,
             trig_event=ev_conv_bwd,
         )
         if fuse_param_pack:
@@ -2444,7 +2515,7 @@ def build_kda950_bwd_plan(
             record_offset=conv_bwd_off,
             vec_begin=0,
             vec_count=num_vecs,
-            dep_event=ev_a6,
+            dep_event=conv_ready,
             trig_event=ev_local_grads,
         )
 

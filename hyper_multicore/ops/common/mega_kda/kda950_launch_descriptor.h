@@ -113,6 +113,14 @@ constexpr uint32_t KDA950_BF16_GEMM_NT = 1U;
 constexpr uint32_t KDA950_BF16_GEMM_TN = 2U;
 
 // Flag bits for TASK_KDA_FS_FWD_PREPARE (A1)
+struct Kda950FoldTiling {
+  uint32_t rows;
+  float epsilon;
+  float multiplier;
+};
+static_assert(sizeof(Kda950FoldTiling) == 12, "Fold tiling size mismatch");
+
+constexpr uint32_t KDA950_A1_FLAG_EXTERNAL_STEP = 1U << 3;
 constexpr uint32_t KDA950_A1_FLAG_OUTPUT_SAVE = 1U << 0;     // 1=Save, 0=Recompute
 constexpr uint32_t KDA950_A1_FLAG_NORM_L2 = 1U << 1;         // 1=L2, 0=Identity
 constexpr uint32_t KDA950_A1_FLAG_BETA_SIGMOID = 1U << 2;    // 1=Sigmoid, 0=Raw

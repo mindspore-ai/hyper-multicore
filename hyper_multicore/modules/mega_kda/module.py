@@ -373,6 +373,16 @@ class _KdaRuntime(nn.Module):
             self._dummy_cache[device] = d
         return d
 
+    def _unit_beta(self, tokens: int, heads: int, device: torch.device) -> torch.Tensor:
+        # A1's scalar recurrence consumes one after K and V have absorbed sqrt(beta).
+        cache = self._get_dummies(device)
+        length = tokens * heads
+        ones = cache.get("unit_beta")
+        if ones is None or ones.numel() < length:
+            ones = torch.ones(length, dtype=torch.bfloat16, device=device)
+            cache["unit_beta"] = ones
+        return ones[:length].view(tokens, heads)
+
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -455,6 +465,7 @@ class MegaKda(_KdaRuntime):
         rms_norm_eps: float = 1e-5,
         save_mode: str = "save",
         head_groups: int = 2,
+        beta_mode: str = "scalar",
         a3_use_aiv_mover: bool = False,
         num_cube_cores: int | None = None,
         cp_size: int = 1,
@@ -505,6 +516,9 @@ class MegaKda(_KdaRuntime):
         self.rms_norm_eps = float(rms_norm_eps)
         self.save_mode = str(save_mode)
         self.head_groups = int(head_groups)
+        if beta_mode not in ("scalar", "channel"):
+            raise ValueError("beta_mode must be 'scalar' or 'channel'")
+        self.beta_mode = beta_mode
         self.a3_use_aiv_mover = bool(a3_use_aiv_mover)
         self._num_cube_cores_override = num_cube_cores
         self.cp_size = int(cp_size)
@@ -569,7 +583,7 @@ class MegaKda(_KdaRuntime):
 
         for name, tensor in (("q", q), ("k", k), ("v", v)):
             check(name, tensor, shape)
-        check("beta", beta, (*shape[:-1], self.num_heads))
+        check("beta", beta, shape if self.beta_mode == "channel" else (*shape[:-1], self.num_heads))
         if gates is None:
             check("g", g, shape)
         if gates is not None:
@@ -704,7 +718,9 @@ class MegaKda(_KdaRuntime):
             y_out_t = torch.empty((seq_len, o_proj_n_out), dtype=q2d.dtype, device=device)
             o_proj_extra_bufs = [wo, y_out_t]
 
+        fold_beta = int(self.beta_mode == "channel")
         plan = build_kda950_fwd_plan(
+            fold_beta=fold_beta,
             num_cubes=num_cubes,
             num_heads=num_heads,
             seq_len=seq_len,
@@ -824,7 +840,7 @@ class MegaKda(_KdaRuntime):
             k2d.contiguous(),
             v2d.contiguous(),
             g2d.contiguous(),
-            beta2d.contiguous(),
+            self._unit_beta(seq_len, num_heads, device) if fold_beta else beta2d.contiguous(),
             g_out2d.contiguous(),
             w_conv_q.contiguous(),
             w_conv_k.contiguous(),
@@ -861,6 +877,8 @@ class MegaKda(_KdaRuntime):
             *gate_bufs,
             *cp_extra_bufs,
         ]
+        if fold_beta:
+            buffers.append(beta2d.contiguous())
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
@@ -955,7 +973,9 @@ class MegaKda(_KdaRuntime):
         if has_in_prefix and cu_seqlens_tuple is not None:
             boundary = self.cp_rank * seq_len
             prefix_history = boundary - cu_seqlens_tuple[bisect_left(cu_seqlens_tuple, boundary) - 1]
+        fold_beta = int(self.beta_mode == "channel")
         plan = build_kda950_bwd_plan(
+            fold_beta=fold_beta,
             prefix_history=prefix_history,
             num_cubes=num_cubes,
             num_heads=num_heads,
@@ -1085,7 +1105,7 @@ class MegaKda(_KdaRuntime):
             k2d.contiguous(),
             v2d.contiguous(),
             g2d.contiguous(),
-            beta2d.contiguous(),
+            self._unit_beta(seq_len, num_heads, device) if fold_beta else beta2d.contiguous(),
             g_out2d.contiguous(),
             w_conv_q.contiguous(),
             w_conv_k.contiguous(),
@@ -1117,6 +1137,8 @@ class MegaKda(_KdaRuntime):
             *gate_bufs,
             *cp_extra_bufs,
         ]
+        if fold_beta:
+            buffers.append(beta2d.contiguous())
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:

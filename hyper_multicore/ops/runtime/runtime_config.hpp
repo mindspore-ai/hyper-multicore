@@ -154,6 +154,8 @@ enum class TaskType : uint32_t {
   TASK_KDA_FS_CP_SCAN_UPDATE = 194,
   TASK_KDA_FS_CP_BWD_INIT = 195,
   TASK_KDA_FS_CP_CONV_HALO_BWD = 196,
+  TASK_KDA_FS_BETA_FOLD = 197,
+  TASK_KDA_FS_BETA_FOLD_GRAD = 198,
 };
 
 enum class EventType : uint32_t {

@@ -35,6 +35,7 @@ class _Geometry:
     lower: float
     epsilon: float
     options: plan.ChunkOptions
+    fold_beta: int
     recompute: bool
     save: bool
 
@@ -110,12 +111,13 @@ class MegaKdaChunk(_KdaRuntime):
             scale=cfg.scale, lower_bound=cfg.lower, qk_norm_eps=cfg.epsilon, rms_norm_eps=1e-5,
             cp_size=self.cp_size, cp_rank=self.cp_rank, cp_mode=self.cp_mode,
             has_in_prefix=cfg.prefix, has_out_suffix=cfg.suffix, zero_trans=cfg.reset,
-            last_seg_start=cfg.bounds[-2] if cfg.bounds else 0, reduce_param_grads=False, chunk=cfg.options,
+            last_seg_start=cfg.bounds[-2] if cfg.bounds else 0, reduce_param_grads=False, chunk=cfg.options, fold_beta=cfg.fold_beta,
         )
         specs, size = _slice_saved_core_specs(tokens, heads, count)
         # The caller retains V. No additional V tensor is needed for the convolution.
-        offset = specs[1][0]
-        core = [(a - offset, b) for a, b in specs[1:]]
+        first = 0 if cfg.fold_beta else 1
+        offset = specs[first][0]
+        core = [(a - offset, b) for a, b in specs[first:]]
         return arena, pad["pad512"], cu, ci, opts, core, size - offset
 
     def _submit(self, program, buffers, direction):
@@ -146,24 +148,31 @@ class MegaKdaChunk(_KdaRuntime):
         scratch = _workspace(
             arena, q.device, q.nbytes, q.nbytes, program.workspace_bytes, 0 if cfg.save else core_bytes,
             state_bytes * 2, state_bytes, 0 if save_h0 else state_bytes * opts["seq_num"],
+            q.nbytes if cfg.fold_beta else 0, k.nbytes if cfg.fold_beta else 0,
         )
-        u, qg_scaled, ws, ephemeral, hm, tmp, cp_state = scratch
+        u, qg_scaled, ws, ephemeral, hm, tmp, cp_state, folded_q, folded_k = scratch
         core = q.new_empty(core_bytes, dtype=torch.uint8) if cfg.save else ephemeral
-        cv = [v, *_views(core, specs)]
+        cv = _views(core, specs)
+        if not cfg.fold_beta:
+            cv.insert(0, v)
+            folded_q, folded_k = q, k
         out = torch.empty_like(q)
         final = q.new_empty(state_shape, dtype=torch.float32) if cfg.options.final else None
         cp_initial = q.new_empty(state_shape, dtype=torch.float32) if save_h0 else None
         buffers = [pad] * plan.FWD_CORE_BUFFER_COUNT
         buffers[1:6] = [q, k, v, g, beta]
         buffers[10:12] = [a, bias]
-        buffers[13:18] = [cu, ci, q, k, v]
+        buffers[13:18] = [cu, ci, folded_q, folded_k, cv[0]]
         buffers[18:26] = [*cv[6:10], u, cv[10], cv[11], qg_scaled]
         buffers[26:34] = [*cv[1:6], cv[13], cv[12], out]
         buffers[plan.FWD_BUF_WORKSPACE] = ws
         if cp:
             buffers.extend((pad, pad, pad, hm, tmp, cp_initial if save_h0 else cp_state))
-        elif h0 is not None or final is not None:
+        elif cfg.fold_beta or h0 is not None or final is not None:
             buffers.extend((pad if h0 is None else h0, pad if final is None else final))
+        if cfg.fold_beta:
+            buffers[plan.FWD_BUF_BETA] = self._unit_beta(q.shape[0], self.num_heads, q.device)
+            buffers.append(beta)
         self._submit(program, buffers, "fwd")
         return out, final, core if cfg.save else None, cp_initial
 
@@ -181,9 +190,11 @@ class MegaKdaChunk(_KdaRuntime):
                              core_bytes if cfg.recompute else 0, state_bytes * 2, state_bytes,
                              opts["seq_num"] * state_bytes // 2)
         daqk, dv_local, dq_raw, dh, dv_scan, ws, temporary, dhm, tmp, dstate = scratch
-        cv = [v, *_views(temporary if cfg.recompute else saved_core, specs)]
-        dq, dk, dv, dg = (torch.empty_like(x) for x in (q, k, v, g))
-        db = torch.empty_like(beta, dtype=torch.float32)
+        cv = _views(temporary if cfg.recompute else saved_core, specs)
+        if not cfg.fold_beta:
+            cv.insert(0, v)
+        dq, dk, dv, dg = (torch.empty_like(q) for _ in range(4))
+        db = q.new_empty(q.shape[:2], dtype=torch.float32)
         da, dbias = torch.empty_like(a), torch.empty_like(bias)
         dh0 = None if h0 is None else torch.empty_like(h0, dtype=torch.bfloat16)
         buffers = [pad] * plan.BWD_CORE_BUFFER_COUNT
@@ -197,14 +208,21 @@ class MegaKdaChunk(_KdaRuntime):
         buffers[plan.BWD_BUF_DDT_BIAS_OUT] = dbias
         if cp:
             buffers.extend((pad, pad, pad, dhm, tmp, dstate, pad if cp_initial is None else cp_initial))
-        elif h0 is not None or dht is not None:
+        elif cfg.fold_beta or h0 is not None or dht is not None:
             buffers.extend((pad if h0 is None else h0, pad if dht is None else dht.to(torch.bfloat16).contiguous(),
                             pad if dh0 is None else dh0))
+        if cfg.options.external_step:
+            buffers[plan.BWD_BUF_G_OUT] = torch.zeros_like(q)
+        if cfg.fold_beta:
+            buffers[plan.BWD_BUF_BETA] = self._unit_beta(q.shape[0], self.num_heads, q.device)
+            buffers.append(beta)
+            db = torch.empty_like(beta)
+            buffers[plan.BWD_BUF_DBETA_OUT] = db
         self._submit(program, buffers, "bwd")
-        if not cfg.options.prepared:
+        if not cfg.options.prepared and not cfg.fold_beta:
             value = beta.float().sigmoid()
             db = db * value * (1 - value)
-        return dq, dk, dv, dg, db.to(beta.dtype), da, dbias, None if dh0 is None else dh0.float()
+        return dq, dk, dv, dg.to(g.dtype), db.to(beta.dtype), da, dbias, None if dh0 is None else dh0.float()
 
     def forward(
         self,
@@ -283,9 +301,12 @@ class MegaKdaChunk(_KdaRuntime):
         ):
             raise ValueError(f"initial_state must have shape {state_shape} and dtype FP32")
         if not fuse_preprocess_in_kernel:
-            raise NotImplementedError("External gate input requires the native precomputed-step policy")
-        if lower_bound is None or not math.isfinite(lower_bound) or lower_bound >= 0:
-            raise ValueError("Expected a negative finite lower_bound for the safe gate")
+            if a_log is not None or dt_bias is not None or allow_neg_eigval or channel:
+                raise ValueError("External preprocessing requires effective scalar beta and no gate parameters")
+            a_log = q.new_zeros(h, dtype=torch.float32)
+            lower_bound = -5.0
+        elif lower_bound is not None and (not math.isfinite(lower_bound) or lower_bound >= 0):
+            raise ValueError("Expected a negative finite lower_bound or None for the softplus gate")
         if a_log is None or a_log.dtype != torch.float32 or a_log.shape != (h,) or a_log.device != q.device:
             raise ValueError("a_log must be an FP32 tensor with one value per head")
         if dt_bias is None:
@@ -318,20 +339,36 @@ class MegaKdaChunk(_KdaRuntime):
         )
         q, k, v, g = (x.reshape(tokens, h, d).contiguous() for x in (q, k, v, g))
         beta = beta.reshape(tokens, h, d) if channel else beta.reshape(tokens, h)
-        prepared = channel or allow_neg_eigval or beta.dtype == torch.float32
-        if prepared:
+        external = not fuse_preprocess_in_kernel
+        # General FP32 auxiliaries use the native A1 precomputed-step variant. Keep
+        # the common BF16 path inside the megakernel, including the channel adjoint.
+        if not external and (g.dtype == torch.float32 or beta.dtype == torch.float32
+                             or lower_bound is None or (allow_neg_eigval and not channel)):
             q, k = (_l2(x, epsilon) for x in (q, k))
             beta = beta.float().sigmoid() * (2 if allow_neg_eigval else 1)
             if channel:
                 weight = torch.sqrt(beta + 1e-10)
                 k, v = ((x.float() * weight).to(x.dtype) for x in (k, v))
-                beta = q.new_ones(tokens, h)
-        operands = (q, k, v, g.to(q.dtype), beta.to(q.dtype).contiguous(), a_log.contiguous(),
+                beta = torch.ones_like(beta[..., 0])
+                channel = False
+            z = g.float() + dt_bias.view(h, d)
+            rate = a_log.exp().view(h, 1)
+            if lower_bound is None:
+                g = -rate * torch.nn.functional.softplus(z)
+            else:
+                g = lower_bound * torch.sigmoid(rate * z)
+            a_log = torch.zeros_like(a_log)
+            dt_bias = torch.zeros_like(dt_bias)
+            external = True
+        if external:
+            g, beta = g.float(), beta.float()
+        operands = (q, k, v, g.contiguous(), beta.contiguous(), a_log.contiguous(),
                     dt_bias.reshape(-1).contiguous(), initial)
         train = torch.is_grad_enabled() and any(x is not None and x.requires_grad for x in operands)
-        options = plan.ChunkOptions(prepared=prepared, initial=initial is not None, final=return_output_final_state)
-        cfg = _Geometry(local, prefix, suffix, reset, scale, lower_bound, epsilon, options,
-                        train and enable_recompute, train and not enable_recompute)
+        options = plan.ChunkOptions(initial=initial is not None, final=return_output_final_state, external_step=external)
+        multiplier = (2 if allow_neg_eigval else 1) if channel else 0
+        cfg = _Geometry(local, prefix, suffix, reset, scale, -5.0 if external else lower_bound, epsilon,
+                        options, multiplier, train and enable_recompute, train and not enable_recompute)
         out, final = _Chunk.apply(*operands, self, cfg)
         if final is not None and keep is not None:
             base = initial_state if initial_state is not None else q.new_zeros(state_shape, dtype=torch.float32)

@@ -21,6 +21,7 @@ KDA950_SUBTASK_TILING_BYTES = 344
 KDA950_A1_FLAG_OUTPUT_SAVE = 1 << 0
 KDA950_A1_FLAG_NORM_L2 = 1 << 1
 KDA950_A1_FLAG_BETA_SIGMOID = 1 << 2
+KDA950_A1_FLAG_EXTERNAL_STEP = 1 << 3
 KDA950_A2_FLAG_STORE_FINAL = 1 << 0
 KDA950_A3_FLAG_USE_AIV_MOVER = 1 << 0
 KDA950_A4_FLAG_DO_TOKEN_MAJOR = 1 << 0
@@ -479,6 +480,7 @@ def pack_a1_tiling(
     has_dt_bias: bool = True,
     use_qk_l2norm: bool = True,
     use_beta_sigmoid: bool = True,
+    external_step: bool = False,
     output_save: bool = True,
     heads_per_partition: int = 2,
 ) -> tuple[bytes, int]:
@@ -502,7 +504,7 @@ def pack_a1_tiling(
         hasDtBias=has_dt_bias,
         normMode=1 if use_qk_l2norm else 0,
         betaMode=1 if use_beta_sigmoid else 0,
-        gateMode=2,
+        gateMode=0 if external_step else 2,
         outputMode=2 if output_save else 1,
         pipelineVariant=0,
         useExp2=True,
