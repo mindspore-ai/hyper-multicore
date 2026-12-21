@@ -193,7 +193,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         q2d: torch.Tensor,
         k2d: torch.Tensor,
         v2d: torch.Tensor,
-        g2d: torch.Tensor,
+        g2d: torch.Tensor | None,
         beta2d: torch.Tensor,
         g_out2d: torch.Tensor | None,
         w_conv_q: torch.Tensor,
@@ -209,8 +209,10 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         cu_seqlens_tuple: tuple[int, ...] | None,
         save_mode_int: int,
         proj_block_rows: int,
+        *gate_weights: torch.Tensor,
     ) -> torch.Tensor:
-        out, out_norm_t, g_out_saved, o_core_t, o_rstd_t, saved_core_arena, saved_core_views, cp_conv_state_saved, cp_h0_saved = (
+        (out, out_norm_t, g_out_saved, o_core_t, o_rstd_t, saved_core_arena, saved_core_views,
+         cp_conv_state_saved, cp_h0_saved, g2d, mids) = (
             module._execute_fwd_950(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
@@ -221,12 +223,12 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
                 o_proj_weight=o_proj_weight,
                 proj_block_rows=proj_block_rows,
                 need_grad=True,
+                gate_weights=gate_weights,
             )
         )
         ctx.module = module
         ctx.cu_seqlens_tuple = cu_seqlens_tuple
         ctx.save_mode_int = save_mode_int
-        ctx.has_g_proj = (hidden_states2d is not None and g_proj_weight is not None)
         ctx.has_o_proj = (o_proj_weight is not None)
         ctx.saved_core_views = saved_core_views
         ctx.save_for_backward(
@@ -234,7 +236,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved,
+            cp_conv_state_saved, cp_h0_saved, *gate_weights, *mids,
         )
         return out
 
@@ -245,7 +247,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved,
+            cp_conv_state_saved, cp_h0_saved, *gates,
         ) = ctx.saved_tensors
         saved_core_views = ctx.saved_core_views
         ctx.saved_core_views = None
@@ -256,15 +258,17 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             o_core_t, o_rstd_t, saved_core_arena,
             cu_seqlens_tuple=ctx.cu_seqlens_tuple,
             save_mode_int=ctx.save_mode_int,
-            hidden_states2d=hidden_states2d if ctx.has_g_proj else None,
-            g_proj_weight=g_proj_weight if ctx.has_g_proj else None,
+            hidden_states2d=hidden_states2d,
+            g_proj_weight=g_proj_weight,
+            gates=gates,
             o_proj_weight=o_proj_weight if ctx.has_o_proj else None,
             out_norm_t=out_norm_t if ctx.has_o_proj else None,
             cp_conv_state_saved=cp_conv_state_saved,
             cp_h0_saved=cp_h0_saved,
             saved_core_views=saved_core_views,
         )
-        return (*grads, None, None, None, None)
+        # Optional low-rank weights follow the four non-tensor arguments to apply().
+        return (*grads[:15], None, None, None, None, *grads[15:])
 
 
 class MegaKda(nn.Module):
@@ -279,6 +283,8 @@ class MegaKda(nn.Module):
     reduces gradients over the entire CP group. Each rank then receives
     local contributions for all parameters. Caller-owned G/O projection
     gradients are always local, even when fused. Reduce each gradient once.
+    For two low-rank gates, pass g=None, hidden_states and low_rank_gate_weights
+    in (f_a, f_b, g_a, g_b) order. Q/K/V, beta and O remain external.
     """
 
     def __init__(
@@ -506,7 +512,7 @@ class MegaKda(nn.Module):
             raise ValueError(f"Expected strictly increasing cu_seqlens [0, ..., {expected}], got {cu}")
         return cu
 
-    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params) -> None:
+    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
         seq = q.shape[-2]
         if seq <= 0:
@@ -520,10 +526,23 @@ class MegaKda(nn.Module):
                     tensor.dtype != dtype or tensor.device != device or tensor.layout != torch.strided):
                 raise ValueError(f"{name} must be a strided {dtype} tensor of shape {expected} on device {q.device}")
 
-        for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g)):
+        for name, tensor in (("q", q), ("k", k), ("v", v)):
             check(name, tensor, shape)
         check("beta", beta, (*shape[:-1], self.num_heads))
-        if g_out is not None:
+        if gates is None:
+            check("g", g, shape)
+        if gates is not None:
+            if any(t is not None for t in (g, g_out, g_weight, o_weight)):
+                raise ValueError("Low-rank gates replace g and g_out and require a separate output projection")
+            if not isinstance(gates, tuple) or len(gates) != 4:
+                raise ValueError("low_rank_gate_weights must be (f_a, f_b, g_a, g_b)")
+            if hidden is None or hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
+                raise ValueError("Low-rank gates require hidden_states with shape [S, K] or [1, S, K]")
+            width = hidden.shape[-1]
+            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            for name, weight in zip(("f_a", "f_b", "g_a", "g_b"), gates, strict=True):
+                check(name, weight, (self.head_dim, width) if name.endswith("_a") else (hd, self.head_dim))
+        elif g_out is not None:
             if hidden is not None or g_weight is not None:
                 raise ValueError("g_out conflicts with hidden_states and g_proj_weight")
             check("g_out", g_out, shape)
@@ -553,7 +572,7 @@ class MegaKda(nn.Module):
         q2d: torch.Tensor,
         k2d: torch.Tensor,
         v2d: torch.Tensor,
-        g2d: torch.Tensor,
+        g2d: torch.Tensor | None,
         beta2d: torch.Tensor,
         g_out2d: torch.Tensor | None,
         w_conv_q: torch.Tensor,
@@ -570,6 +589,7 @@ class MegaKda(nn.Module):
         o_proj_weight: torch.Tensor | None = None,
         proj_block_rows: int = 1024,
         need_grad: bool = False,
+        gate_weights: tuple[torch.Tensor, ...] = (),
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -579,6 +599,9 @@ class MegaKda(nn.Module):
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        tuple[torch.Tensor, ...],
     ]:
         device = q2d.device
         seq_len = int(q2d.shape[0])
@@ -617,8 +640,15 @@ class MegaKda(nn.Module):
             g_proj_k_in = int(hs2d.shape[1])
             g_proj_extra_bufs = [hs2d, wg]
 
-        if g_out2d is None:
-            raise ValueError("MegaKda.forward requires either g_out or (hidden_states, g_proj_weight)")
+        mids = ()
+        gate_bufs = []
+        if gate_weights:
+            g2d = q2d.new_empty((seq_len, proj_dim))
+            g_out2d = torch.empty_like(g2d)
+            mids = (q2d.new_empty((seq_len, self.head_dim)), q2d.new_empty((seq_len, self.head_dim)))
+            gate_bufs = [hidden_states2d.contiguous(), *(w.contiguous() for w in gate_weights), *mids]
+        if g_out2d is None or g2d is None:
+            raise ValueError("MegaKda requires both gates or their projections")
 
         # Optional fused pure-BF16 OutProj (token-block pipelined behind GatedRMSNorm)
         o_proj_blocks: tuple[Bf16ProjBlockSpec, ...] = ()
@@ -649,6 +679,7 @@ class MegaKda(nn.Module):
             a3_use_aiv_mover=self.a3_use_aiv_mover,
             store_final_state=False,
             g_proj_k_in=g_proj_k_in,
+            low_rank_hidden=hidden_states2d.shape[1] if gate_weights else 0,
             o_proj_blocks=o_proj_blocks,
             o_proj_n_out=o_proj_n_out,
             cp_size=self.cp_size,
@@ -785,6 +816,7 @@ class MegaKda(nn.Module):
             sv[4],   # 36: workspace
             *g_proj_extra_bufs,
             *o_proj_extra_bufs,
+            *gate_bufs,
             *cp_extra_bufs,
         ]
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
@@ -809,6 +841,8 @@ class MegaKda(nn.Module):
             saved_views_ret,
             cp_conv_state_saved,
             cp_h0_saved,
+            g2d,
+            mids,
         )
 
     @_ordered_submission
@@ -840,6 +874,7 @@ class MegaKda(nn.Module):
         cp_conv_state_saved: torch.Tensor | None = None,
         cp_h0_saved: torch.Tensor | None = None,
         saved_core_views: tuple[torch.Tensor, ...] | None = None,
+        gates: Sequence[torch.Tensor] = (),
     ) -> tuple[torch.Tensor | None, ...]:
         device = q2d.device
         seq_len = int(q2d.shape[0])
@@ -895,6 +930,7 @@ class MegaKda(nn.Module):
             is_recompute=is_recompute,
             o_proj_n_out=o_proj_n_out,
             g_proj_k_in=g_proj_k_in,
+            low_rank_hidden=hidden_states2d.shape[1] if gates else 0,
             head_groups=self.head_groups,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
@@ -987,6 +1023,16 @@ class MegaKda(nn.Module):
             d_w_g = torch.empty_like(g_proj_weight, memory_format=torch.contiguous_format)
             g_proj_extra_bufs = [hidden_states2d.contiguous(), g_proj_weight.contiguous(), d_x_g, d_w_g]
 
+        gate_bufs = []
+        gate_grads = []
+        if gates:
+            # Match the plan's X, four weights, two intermediates, four dW, two dX and two dMid.
+            x = hidden_states2d.contiguous()
+            gate_grads = [torch.empty_like(w, memory_format=torch.contiguous_format) for w in gates[:4]]
+            dx_f, dx_g = torch.empty_like(x), torch.empty_like(x)
+            gate_bufs = [x, *(t.contiguous() for t in gates), *gate_grads, dx_f, dx_g,
+                         torch.empty_like(gates[4]), torch.empty_like(gates[5])]
+
         cp_extra_bufs: list[torch.Tensor] = []
         if is_cp:
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
@@ -1029,7 +1075,8 @@ class MegaKda(nn.Module):
             d_o_norm_w,              # 55
             *o_proj_extra_bufs,      # optional 56..59
             *g_proj_extra_bufs,      # optional 60..63
-            *cp_extra_bufs,          # optional 64..70 (7 slots)
+            *gate_bufs,
+            *cp_extra_bufs,
         ]
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
@@ -1040,13 +1087,17 @@ class MegaKda(nn.Module):
         else:
             mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
+        if gates:
+            # Both branches share the same hidden input. Its other contributions remain with autograd.
+            d_x_g = dx_f.add_(dx_g)
+
         return (
             dq_out,
             dk_out,
             dv_out,
-            dg_out,
+            None if gates else dg_out,
             dbeta_out,
-            None if fuse_g_proj else dg_norm_out,
+            None if fuse_g_proj or gates else dg_norm_out,
             dw_conv_q,
             dw_conv_k,
             dw_conv_v,
@@ -1056,6 +1107,7 @@ class MegaKda(nn.Module):
             d_x_g,
             d_w_g,
             d_w_o,
+            *gate_grads,
         )
 
     def forward(
@@ -1063,7 +1115,7 @@ class MegaKda(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        g: torch.Tensor,
+        g: torch.Tensor | None,
         beta: torch.Tensor,
         g_out: torch.Tensor | None = None,
         *,
@@ -1073,6 +1125,7 @@ class MegaKda(nn.Module):
         g_proj_weight: torch.Tensor | None = None,
         o_proj_weight: torch.Tensor | None = None,
         proj_block_rows: int = 1024,
+        low_rank_gate_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if q.ndim not in (2, 3):
             raise ValueError("q must have shape [S, H*D] or [1, S, H*D]")
@@ -1080,12 +1133,15 @@ class MegaKda(nn.Module):
             self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
             self.A_log, self.dt_bias, self.o_norm_weight,
         )
-        self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight, params)
+        self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight,
+                              params, low_rank_gate_weights)
+        gate_weights = low_rank_gate_weights or ()
         is_3d = q.ndim == 3
         if is_3d:
             if q.shape[0] != 1:
                 raise ValueError(f"MegaKda 950DT expects batch=1 for 3D inputs, got shape {tuple(q.shape)}")
-            q2d, k2d, v2d, g2d = q.squeeze(0), k.squeeze(0), v.squeeze(0), g.squeeze(0)
+            q2d, k2d, v2d = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            g2d = g.squeeze(0) if g is not None else None
             beta2d = beta.squeeze(0)
             g_out2d = g_out.squeeze(0) if g_out is not None else None
             hs2d = hidden_states.squeeze(0) if (hidden_states is not None and hidden_states.ndim == 3) else hidden_states
@@ -1099,7 +1155,7 @@ class MegaKda(nn.Module):
             for t in (
                 q2d, k2d, v2d, g2d, beta2d, g_out2d, hs2d,
                 *params,
-                g_proj_weight, o_proj_weight,
+                g_proj_weight, o_proj_weight, *gate_weights,
             )
         )
         mode_int = resolve_save_mode(save_mode if save_mode is not None else self.save_mode, need_grad=need_grad)
@@ -1109,7 +1165,7 @@ class MegaKda(nn.Module):
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 *params,
                 hs2d, g_proj_weight, o_proj_weight,
-                self, cu_tuple, mode_int, int(proj_block_rows),
+                self, cu_tuple, mode_int, int(proj_block_rows), *gate_weights,
             )
         else:
             out2d, *_ = self._execute_fwd_950(
@@ -1122,5 +1178,6 @@ class MegaKda(nn.Module):
                 o_proj_weight=o_proj_weight,
                 proj_block_rows=int(proj_block_rows),
                 need_grad=False,
+                gate_weights=gate_weights,
             )
         return out2d.unsqueeze(0) if is_3d else out2d

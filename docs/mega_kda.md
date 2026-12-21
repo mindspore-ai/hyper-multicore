@@ -61,10 +61,20 @@ S 必须为正，启用上下文并行时每个 rank 至少提供 3 个 token。
 对整个模块调用 `.bfloat16()` 会破坏这两个参数的类型约定。
 构造模块时直接指定 NPU 设备并使用默认 dtype 即可。
 
-提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
+已在外部生成衰减门 `g` 时，提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
 后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
 可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
 训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
+
+**双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。Q/K/V、beta 与 O 保留在外部。
+
+```python
+y = layer(q, k, v, None, beta, hidden_states=x,
+          low_rank_gate_weights=(f_a.weight, f_b.weight, g_a.weight, g_b.weight))
+y = o_proj(y)
+```
+
+此时不可再传入已计算的门值、`g_proj_weight` 或 `o_proj_weight`。四个权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成，G 的扩展与前向状态交换并行。反向将已就绪的 G 梯度安排在状态交换时计算，F 梯度在 A6 后与短卷积反向并行。两路对输入的梯度在返回前相加。
 
 构造 `MegaKda` 时用 `reduce_param_grads` 指定三个卷积权重、归一化权重、`A_log` 和 `dt_bias` 的梯度归约方式。
 

@@ -284,6 +284,21 @@ class _PlanBuilder:
                 )
                 self.vec_queues[2 * phys_c + sub].append(v_tid)
 
+    def gate_gemm(
+        self, buffers: tuple[int, int, int], m: int, n: int, k: int, layout: str, *,
+        dep: int = EVENT_INVALID_ID, done: int = EVENT_INVALID_ID,
+        begin: int = 0, count: int | None = None,
+    ) -> None:
+        record = pack_subtask_record(
+            kind=int(TaskType.TASK_MATMUL), flags=0, buf_indices=buffers,
+            tiling_bytes=pack_bf16_gemm_tiling(m=m, n=n, k=k, layout=layout),
+        )
+        self.add_cube_stage(
+            task_type=TaskType.TASK_MATMUL, record_offset=self.add_record(record),
+            cube_begin=begin, cube_count=self.num_cubes if count is None else count,
+            dep_event=dep, trig_event=done,
+        )
+
     def add_cube_stage(
         self,
         *,
@@ -385,6 +400,7 @@ def build_kda950_fwd_plan(
     a3_use_aiv_mover: bool = False,
     store_final_state: bool = False,
     g_proj_k_in: int = 0,
+    low_rank_hidden: int = 0,
     o_proj_blocks: tuple[Bf16ProjBlockSpec, ...] = (),
     o_proj_n_out: int = 0,
     cp_size: int = 1,
@@ -421,6 +437,7 @@ def build_kda950_fwd_plan(
         bool(a3_use_aiv_mover),
         bool(store_final_state),
         int(g_proj_k_in),
+        int(low_rank_hidden),
         o_proj_blocks,
         int(o_proj_n_out),
         int(cp_size),
@@ -448,13 +465,19 @@ def build_kda950_fwd_plan(
     if fuse_o_proj:
         o_proj_slots = (next_buf, next_buf + 1)  # (o_proj_weight, y_out)
         next_buf += 2
+    gate_start = next_buf
+    if low_rank_hidden:
+        if fuse_g_proj or fuse_o_proj or low_rank_hidden < 0:
+            raise ValueError("Low-rank gates require separate output projection and no full-rank gate")
+        # X, Fa, Fb, Ga, Gb, Fmid, Gmid.
+        next_buf += 7
     cp_slots: tuple[int, ...] = ()
     if is_cp:
         # (comm_send, comm_recv, cp_conv_state, cp_hm, cp_scan_tmp_b, cp_h0)
         cp_slots = tuple(range(next_buf, next_buf + 6))
         next_buf += 6
 
-    n_proj_stages = (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
+    n_proj_stages = (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
     n_cp_stages = (8 + 3 * num_scan_rounds) if is_cp else 0
     est_tasks = (num_cubes * 3) * (6 + n_proj_stages + n_cp_stages) + 128
     est_events = (16 + n_proj_stages * 3 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
@@ -491,6 +514,24 @@ def build_kda950_fwd_plan(
             dep_event=EVENT_INVALID_ID,
             trig_event=EVENT_INVALID_ID,
         )
+
+    # Split the narrow A projections. F must be ready before A1, but G is only read after A3.
+    gates_ready = EVENT_INVALID_ID
+    if low_rank_hidden:
+        x, fa, fb, ga, gb, fmid, gmid = range(gate_start, gate_start + 7)
+        split = max(1, num_cubes // 2)
+        remainder = max(1, num_cubes - split)
+        mids_ready = pb.alloc_event(split + remainder)
+        pb.gate_gemm((x, fa, fmid), seq_len, 128, low_rank_hidden, "NT",
+                     done=mids_ready, count=split)
+        pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT",
+                     done=mids_ready, begin=num_cubes - remainder, count=remainder)
+        gates_ready = pb.alloc_event(num_cubes if is_cp else 2 * num_cubes)
+        pb.gate_gemm((fmid, fb, FWD_BUF_G), seq_len, num_heads * 128, 128, "NT",
+                     dep=mids_ready, done=gates_ready)
+        if not is_cp:
+            pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT",
+                         dep=mids_ready, done=gates_ready)
 
     # Partition cores and heads across head_groups (1 or 2)
     group_specs: list[tuple[int, int, int, int]] = []
@@ -621,7 +662,7 @@ def build_kda950_fwd_plan(
             record_offset=a1_off,
             cube_begin=cube_begin,
             cube_count=cube_count,
-            dep_event=ev_conv,
+            dep_event=pb.alloc_event_pair(ev_conv, gates_ready) if low_rank_hidden else ev_conv,
             trig_event=ev_a1,
         )
 
@@ -710,6 +751,11 @@ def build_kda950_fwd_plan(
                     trig_event=EVENT_INVALID_ID,
                 )
                 return ev_mat
+
+            # While AIV exchanges states, Cube expands G. A3 completion joins all Cube queues.
+            if low_rank_hidden:
+                pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT",
+                             dep=ev_pre_unpack)
 
             if use_direct_merge:
                 # CP <= 8 fast path: Zero-Copy Direct PreProcess->commSend + 1-Hop Parallel Multi-Peer
@@ -1318,6 +1364,7 @@ def build_kda950_bwd_plan(
     is_recompute: bool,
     o_proj_n_out: int = 0,
     g_proj_k_in: int = 0,
+    low_rank_hidden: int = 0,
     head_groups: int = 2,
     cp_size: int = 1,
     cp_mode: str = "auto",
@@ -1362,6 +1409,7 @@ def build_kda950_bwd_plan(
         short_prefix,
         int(o_proj_n_out),
         int(g_proj_k_in),
+        int(low_rank_hidden),
         int(eff_groups),
         int(cp_size),
         policy,
@@ -1390,6 +1438,12 @@ def build_kda950_bwd_plan(
     if fuse_g_proj:
         g_proj_slots = (next_buf, next_buf + 1, next_buf + 2, next_buf + 3)
         next_buf += 4
+    gate_start = next_buf
+    if low_rank_hidden:
+        if fuse_g_proj or fuse_o_proj or low_rank_hidden < 0:
+            raise ValueError("Low-rank gates require separate output projection and no full-rank gate")
+        # X, Fa, Fb, Ga, Gb, Fmid, Gmid. Backward also needs four dW, two dX and two dMid.
+        next_buf += 15
     cp_slots: tuple[int, ...] = ()
     if is_cp:
         # (comm_send, comm_recv, cp_conv_state, cp_dhm, cp_scan_tmp_b, cp_dht, cp_h0)
@@ -1399,6 +1453,8 @@ def build_kda950_bwd_plan(
     num_vecs = 2 * num_cubes
     n_cp_stages = (10 + 3 * num_scan_rounds) if is_cp else 0
     est_tasks = (num_cubes * 3) * (10 + (3 if is_recompute else 0) + n_cp_stages) + 128
+    if low_rank_hidden:
+        est_tasks += 8 * num_cubes
     est_events = (32 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
     pb = _PlanBuilder(num_cubes=num_cubes, max_tasks=est_tasks, max_events=max(2048, est_events))
 
@@ -1410,6 +1466,25 @@ def build_kda950_bwd_plan(
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
         return pb.add_record(rec_bytes)
+
+    # Slots mirror forward, then dFa, dFb, dGa, dGb, dXf, dXg, dFmid and dGmid.
+    # Branch 0 is F (decay), branch 1 is G (output).
+    def gate_a_backward(branch: int, ready: int) -> None:
+        a = gate_start + 1 + 2 * branch
+        da = a + 6
+        dx, dmid = gate_start + 11 + branch, gate_start + 13 + branch
+        pb.gate_gemm((dmid, gate_start, da), 128, low_rank_hidden, seq_len, "TN", dep=ready)
+        pb.gate_gemm((dmid, a, dx), seq_len, low_rank_hidden, 128, "NN")
+
+    def gate_backward(branch: int, grad: int, ready: int, *, defer_a: bool = False) -> None:
+        b = gate_start + 2 + 2 * branch
+        db = b + 6
+        mid, dmid = gate_start + 5 + branch, gate_start + 13 + branch
+        mid_ready = EVENT_INVALID_ID if defer_a else pb.alloc_event(num_cubes)
+        pb.gate_gemm((grad, b, dmid), seq_len, 128, proj_dim, "NN", dep=ready, done=mid_ready)
+        pb.gate_gemm((grad, mid, db), proj_dim, 128, seq_len, "TN")
+        if not defer_a:
+            gate_a_backward(branch, mid_ready)
 
     # Wave B0a/B0b: Optional fused BF16 OutProjBwd on AIC
     ev_do_norm = EVENT_INVALID_ID
@@ -1477,16 +1552,15 @@ def build_kda950_bwd_plan(
 
     if is_recompute:
         # In recompute mode with fused g_proj, dX_g can overlap with Wave R0 (ShortConvSilu) on idle AICs!
-        if fuse_g_proj:
+        if low_rank_hidden or fuse_g_proj:
             ev_norm_done = pb.alloc_event(num_vecs)
             pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_NORM_GRAD,
-                record_offset=rn_bwd_off,
-                vec_begin=0,
-                vec_count=num_vecs,
-                dep_event=ev_do_norm,
-                trig_event=ev_norm_done,
+                task_type=TaskType.TASK_KDA_NORM_GRAD, record_offset=rn_bwd_off,
+                vec_begin=0, vec_count=num_vecs, dep_event=ev_do_norm, trig_event=ev_norm_done,
             )
+        if low_rank_hidden:
+            gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_norm_done, defer_a=is_cp)
+        elif fuse_g_proj:
             _, wg_slot, dxg_slot, _ = g_proj_slots
             dxg_til = pack_bf16_gemm_tiling(m=seq_len, n=g_proj_k_in, k=proj_dim, layout="NN", output_bytes=2)
             dxg_rec = pack_subtask_record(
@@ -1751,6 +1825,14 @@ def build_kda950_bwd_plan(
                     trig_event=EVENT_INVALID_ID,
                 )
                 return ev_mat
+
+            # During dHT exchange, finish G. In recompute the intervening MIX stages
+            # already joined every Cube that wrote dGmid alongside the short convolution.
+            if low_rank_hidden:
+                if is_recompute:
+                    gate_a_backward(1, ev_pre_unpack)
+                else:
+                    gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_pre_unpack)
 
             if use_direct_merge:
                 # CP <= 8 fast path: Zero-Copy Direct PreProcessBwd->commSend + 1-Hop Parallel Multi-Peer
@@ -2469,6 +2551,12 @@ def build_kda950_bwd_plan(
             dep_event=(ev_conv_bwd if fuse_param_pack and not short_suffix else ev_local_grads),
             trig_event=EVENT_INVALID_ID,
         )
+
+    # A6 produces the F derivative. Only single-device save still needs G here.
+    if low_rank_hidden:
+        if not is_recompute and not is_cp:
+            gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_a6)
+        gate_backward(0, BWD_BUF_DG_OUT, ev_a6)
 
     # Wave B4 (AIC, concurrent with AIV tail): optional fused pure-BF16 G Proj backward (dX_g + dW_g)
     if fuse_g_proj:
