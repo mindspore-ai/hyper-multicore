@@ -67,6 +67,7 @@ flowchart LR
 1. **外围统一 `BSND / TND` 零转置直连与共享 Arena 显存复用**
    - 外部投影与外围向量核天然为 token-major（`BSND/TND`），通过扩展上游 A1/A3/A4/A6 边界核支持 token-major Head-Group stride，消除 40 余次 `Transpose`、`ConcatD`、`ZerosLike`、`ViewCopy`、`Cast`、`Slice` 布局胶水算子。
    - 内部计算临时区统一采用每设备偏移-0 临时缓冲复用（ephemeral scratch），并在 Host 侧缓存 SliceSpec 与前反向 `saved_core_views`，显著压低峰值显存（降低 `2.5×–6.7×`）与 Host 调度开销。
+   - 变长序列的前反向计划按各自的文档切分生成。若核数、任务与事件容量、事件依赖和每个阶段的任务类型、记录偏移、工作核范围及触发条件全部相同，Host 可复用已序列化的只读工作队列。进程内最多保留 32 项。子任务记录、设备事件、通信代次和工作区仍按原有计划和流管理。
 
 2. **自研 950DT SIMD-Regbase 融合外围向量核（`kda950_outer_{fwd,bwd}.h`）**
    - 实机 Profiler 表明，上游独立 3×`CausalConv1dBwd` 占基线非 Linear 设备耗时的 **27.8%**，是最大单点瓶颈。

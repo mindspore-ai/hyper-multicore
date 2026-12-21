@@ -5,11 +5,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 import struct
+from typing import NamedTuple
 
 from hyper_multicore.scheduler.config import (
     ATOMIC_ADD_VALUE_LEN,
     EVENT_INVALID_ID,
+    EVENT_PAIR_FLAG,
     TaskAiCoreType,
     TaskType,
     align_event_capacity,
@@ -187,26 +190,102 @@ class Kda950FwdPlan:
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
+class _Stage(NamedTuple):
+    core: TaskAiCoreType
+    task: TaskType
+    offset: int
+    begin: int
+    count: int
+    dep: int
+    trigger: int
+
+
+@lru_cache(maxsize=32)
+def _compile_schedule(
+    num_cubes: int,
+    task_capacity: int,
+    event_capacity: int,
+    events: tuple[int | tuple[int, int], ...],
+    stages: tuple[_Stage, ...],
+) -> bytes:
+    """Expand and validate identical worker queues once across different document layouts.
+
+    The key describes every task and counter. Per-layout tiling, buffer slots, offsets
+    within tensors, and CP generations stay in each plan's separate subtask records.
+    """
+    num_vecs = 2 * num_cubes
+    cfg = allocate_runtime_config(
+        task_capacity=task_capacity, event_capacity=event_capacity, local_experts=0, num_workers=num_vecs,
+    )
+    cfg.protocol_version = 1
+    cfg.atomic_add_values[0] = 1
+    for index, event in enumerate(events, 1):
+        slot = index * ATOMIC_ADD_VALUE_LEN
+        if isinstance(event, tuple):
+            event_pair(cfg, slot, *event)
+        else:
+            cfg.all_event_num_triggers[slot] = event
+
+    cubes: list[list[int]] = [[] for _ in range(num_cubes)]
+    vecs: list[list[int]] = [[] for _ in range(num_vecs)]
+    task_id = 0
+
+    def emit(queue: list[int], stage: _Stage, logical_id: int) -> None:
+        nonlocal task_id
+        if task_id >= cfg.task_capacity:
+            raise RuntimeError(f"Task capacity {cfg.task_capacity} exceeded")
+        task = cfg.all_tasks[task_id]
+        task.task_type = int(stage.task)
+        task.task_aicore_type = int(stage.core)
+        task.tiling_data_position = 0
+        task.tiling_data_offset = stage.offset
+        task.task_index = task_id
+        task.extra_value_0 = logical_id
+        task.extra_value_1 = stage.count
+        task.dependent_event = stage.dep
+        task.trigger_event = stage.trigger
+        task.dependency_poll_interval_us = 0
+        queue.append(task_id)
+        task_id += 1
+
+    for stage in stages:
+        for local in range(stage.count):
+            worker = stage.begin + local
+            if stage.core == TaskAiCoreType.TASK_AICORE_VECTOR:
+                emit(vecs[worker], stage, local)
+            else:
+                emit(cubes[worker], stage, local)
+                if stage.core == TaskAiCoreType.TASK_AICORE_MIX:
+                    emit(vecs[2 * worker], stage, local)
+                    emit(vecs[2 * worker + 1], stage, local)
+
+    cube_indices = [tid for queue in cubes for tid in queue]
+    vector_indices = [tid for queue in vecs for tid in queue]
+    cfg.cube_task_indices[:len(cube_indices)] = cube_indices
+    cfg.vector_task_indices[:len(vector_indices)] = vector_indices
+    cfg.task_index_num[0] = len(cube_indices)
+    cfg.task_index_num[1] = len(vector_indices)
+    cfg.task_index_num[2] = 0
+    cfg.task_num = task_id
+    cfg.completion_event = len(events) * ATOMIC_ADD_VALUE_LEN
+    cfg.ready_event = 0
+    installed = install_worker_queues(
+        cfg, cubes, vecs, cube_ready_depth=0, vector_ready_depths=[0] * num_vecs,
+    )
+    return serialize_runtime_config(installed)
+
+
 class _PlanBuilder:
-    """Lightweight helper to construct AIMix-valid RuntimeConfigC graphs for HyperMegaKda950."""
+    """Collect the schedule separately from each layout's subtask records."""
 
     def __init__(self, num_cubes: int, max_tasks: int, max_events: int = 1024) -> None:
         self.num_cubes = int(num_cubes)
         self.num_vecs = 2 * self.num_cubes
         self.event_capacity = align_event_capacity(max_events)
-        self.cfg = allocate_runtime_config(
-            task_capacity=max_tasks,
-            event_capacity=self.event_capacity,
-            local_experts=0,
-            num_workers=self.num_vecs,
-        )
-        self.cfg.protocol_version = 1  # pull completion
-        self.cfg.atomic_add_values[0] = 1
-        self.cube_queues: list[list[int]] = [[] for _ in range(self.num_cubes)]
-        self.vec_queues: list[list[int]] = [[] for _ in range(self.num_vecs)]
+        self.task_capacity = max_tasks
         self.records: list[bytes] = []
-        self._next_task = 0
-        self._next_event = ATOMIC_ADD_VALUE_LEN  # reserve slot 0, one atomic update (8 int32 = 32 bytes) per event
+        self._stages: list[_Stage] = []
+        self._events: list[int | tuple[int, int]] = []
 
     def add_record(self, rec_bytes: bytes) -> int:
         if len(rec_bytes) != KDA950_SUBTASK_SLOT_BYTES:
@@ -215,48 +294,19 @@ class _PlanBuilder:
         self.records.append(rec_bytes)
         return offset
 
+    def _event_slot(self, event: int | tuple[int, int]) -> int:
+        # Reserve slot zero and leave a trailing atomic update (eight int32).
+        slot = (len(self._events) + 1) * ATOMIC_ADD_VALUE_LEN
+        if slot + 2 * ATOMIC_ADD_VALUE_LEN > self.event_capacity:
+            raise RuntimeError("Event capacity exceeded in MegaKDA schedule")
+        self._events.append(event)
+        return slot
+
     def alloc_event(self, trigger_count: int) -> int:
-        ev = self._next_event
-        self._next_event += ATOMIC_ADD_VALUE_LEN
-        if self._next_event + ATOMIC_ADD_VALUE_LEN > self.event_capacity:
-            raise RuntimeError("Event capacity exceeded in Kda950FwdPlan")
-        self.cfg.all_event_num_triggers[ev] = int(trigger_count)
-        return ev
+        return self._event_slot(int(trigger_count))
 
     def alloc_event_pair(self, first: int, second: int) -> int:
-        slot = self._next_event
-        self._next_event += ATOMIC_ADD_VALUE_LEN
-        if self._next_event + ATOMIC_ADD_VALUE_LEN > self.event_capacity:
-            raise RuntimeError("Event capacity exceeded in Kda950FwdPlan")
-        return event_pair(self.cfg, slot, first, second)
-
-    def _emit_task(
-        self,
-        *,
-        task_type: TaskType,
-        aicore_type: TaskAiCoreType,
-        record_offset: int,
-        logical_id: int,
-        logical_count: int,
-        dep_event: int,
-        trig_event: int,
-    ) -> int:
-        tid = self._next_task
-        self._next_task += 1
-        if tid >= self.cfg.task_capacity:
-            raise RuntimeError(f"Task capacity {self.cfg.task_capacity} exceeded")
-        t = self.cfg.all_tasks[tid]
-        t.task_type = int(task_type)
-        t.task_aicore_type = int(aicore_type)
-        t.tiling_data_position = 0
-        t.tiling_data_offset = int(record_offset)
-        t.task_index = tid
-        t.extra_value_0 = int(logical_id)
-        t.extra_value_1 = int(logical_count)
-        t.dependent_event = int(dep_event)
-        t.trigger_event = int(trig_event)
-        t.dependency_poll_interval_us = 0
-        return tid
+        return EVENT_PAIR_FLAG | self._event_slot((first, second))
 
     def add_mix_stage(
         self,
@@ -268,30 +318,9 @@ class _PlanBuilder:
         dep_event: int,
         trig_event: int,
     ) -> None:
-        """Emit 1:2 AIC+AIV MIX tasks across physical cores [cube_begin, cube_begin + cube_count)."""
-        for local_c in range(cube_count):
-            phys_c = cube_begin + local_c
-            c_tid = self._emit_task(
-                task_type=task_type,
-                aicore_type=TaskAiCoreType.TASK_AICORE_MIX,
-                record_offset=record_offset,
-                logical_id=local_c,
-                logical_count=cube_count,
-                dep_event=dep_event,
-                trig_event=trig_event,
-            )
-            self.cube_queues[phys_c].append(c_tid)
-            for sub in (0, 1):
-                v_tid = self._emit_task(
-                    task_type=task_type,
-                    aicore_type=TaskAiCoreType.TASK_AICORE_MIX,
-                    record_offset=record_offset,
-                    logical_id=local_c,
-                    logical_count=cube_count,
-                    dep_event=dep_event,
-                    trig_event=trig_event,
-                )
-                self.vec_queues[2 * phys_c + sub].append(v_tid)
+        self._stages.append(_Stage(
+            TaskAiCoreType.TASK_AICORE_MIX, task_type, record_offset, cube_begin, cube_count, dep_event, trig_event,
+        ))
 
     def gate_gemm(
         self, buffers: tuple[int, int, int], m: int, n: int, k: int, layout: str, *,
@@ -326,19 +355,9 @@ class _PlanBuilder:
         dep_event: int,
         trig_event: int,
     ) -> None:
-        """Emit pure-AIC tasks across physical cores [cube_begin, cube_begin + cube_count)."""
-        for local_c in range(cube_count):
-            phys_c = cube_begin + local_c
-            c_tid = self._emit_task(
-                task_type=task_type,
-                aicore_type=TaskAiCoreType.TASK_AICORE_CUBE,
-                record_offset=record_offset,
-                logical_id=local_c,
-                logical_count=cube_count,
-                dep_event=dep_event,
-                trig_event=trig_event,
-            )
-            self.cube_queues[phys_c].append(c_tid)
+        self._stages.append(_Stage(
+            TaskAiCoreType.TASK_AICORE_CUBE, task_type, record_offset, cube_begin, cube_count, dep_event, trig_event,
+        ))
 
     def add_vec_stage(
         self,
@@ -350,44 +369,16 @@ class _PlanBuilder:
         dep_event: int,
         trig_event: int,
     ) -> None:
-        """Emit pure-AIV tasks across physical vector lanes [vec_begin, vec_begin + vec_count)."""
-        for local_v in range(vec_count):
-            phys_v = vec_begin + local_v
-            v_tid = self._emit_task(
-                task_type=task_type,
-                aicore_type=TaskAiCoreType.TASK_AICORE_VECTOR,
-                record_offset=record_offset,
-                logical_id=local_v,
-                logical_count=vec_count,
-                dep_event=dep_event,
-                trig_event=trig_event,
-            )
-            self.vec_queues[phys_v].append(v_tid)
+        self._stages.append(_Stage(
+            TaskAiCoreType.TASK_AICORE_VECTOR, task_type, record_offset, vec_begin, vec_count, dep_event, trig_event,
+        ))
 
     def finalize(self) -> tuple[bytes, bytes]:
-        c_flat = [tid for q in self.cube_queues for tid in q]
-        v_flat = [tid for q in self.vec_queues for tid in q]
-        for idx, tid in enumerate(c_flat):
-            self.cfg.cube_task_indices[idx] = tid
-        for idx, tid in enumerate(v_flat):
-            self.cfg.vector_task_indices[idx] = tid
-        self.cfg.task_index_num[0] = len(c_flat)
-        self.cfg.task_index_num[1] = len(v_flat)
-        self.cfg.task_index_num[2] = 0
-        self.cfg.task_num = self._next_task
-
-        completion_ev = self.alloc_event(self.num_cubes + self.num_vecs)
-        self.cfg.completion_event = completion_ev
-        self.cfg.ready_event = 0
-
-        installed = install_worker_queues(
-            self.cfg,
-            self.cube_queues,
-            self.vec_queues,
-            cube_ready_depth=0,
-            vector_ready_depths=[0] * self.num_vecs,
+        self.alloc_event(self.num_cubes + self.num_vecs)  # completion event is always last
+        runtime = _compile_schedule(
+            self.num_cubes, self.task_capacity, self.event_capacity, tuple(self._events), tuple(self._stages),
         )
-        return serialize_runtime_config(installed), b"".join(self.records)
+        return runtime, b"".join(self.records)
 
 
 _FWD_PLAN_CACHE: OrderedDict[tuple, Kda950FwdPlan] = OrderedDict()
@@ -397,6 +388,7 @@ _FWD_PLAN_CACHE_LIMIT = 128
 def clear_fwd_plan_cache() -> None:
     """Clear cached 950DT forward schedule plans."""
     _FWD_PLAN_CACHE.clear()
+    _compile_schedule.cache_clear()
 
 
 @dataclass(frozen=True)
@@ -1426,6 +1418,7 @@ _BWD_PLAN_CACHE_LIMIT = 128
 def clear_bwd_plan_cache() -> None:
     """Clear cached 950DT backward schedule plans."""
     _BWD_PLAN_CACHE.clear()
+    _compile_schedule.cache_clear()
 
 
 def build_kda950_bwd_plan(
