@@ -16,11 +16,9 @@
 from typing import Any, TYPE_CHECKING
 import torch
 
-from ...hot_replica.checkpoint import ActivationReservation
-
 from ...route import PreparedTopKRoute, restore_topk_output
 
-from .autograd import _CheckpointedMegaMoeFunction, execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
+from .autograd import execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
 
 if TYPE_CHECKING:
     from .resources import BF16Resources
@@ -43,20 +41,10 @@ def forward(
     else:
         plan = route.forward_preparation[0]
     options = {} if binding is None else {"weight_binding": binding}
-    record = route.checkpoint_record
     if not torch.is_grad_enabled():
-        save = None
-        if record is not None and before_fc2 and hidden_flat.shape[0]:
-            save = _save_replay_activations(record, plan.spec, route, hidden_flat, topk_weights)
         output = _execute_mega_moe_without_autograd(
             topk_weights, *weights, route, plan, resources.workspace,
-            workspace_claimed=pull, save_activation=save, **options)
-    elif record is not None and record.allow_activation:
-        resources.placement.statistics["skipped_recomputes"] += 1
-        return _CheckpointedMegaMoeFunction.apply(
-            hidden_flat, *weights, route.metadata, plan, resources.workspace,
-            record.activation, topk_weights, binding,
-        ).reshape_as(hidden_states)
+            workspace_claimed=pull, **options)
     else:
         integrated_unpermute = pull or before_fc2
         output = execute_mega_moe_with_permutation(
@@ -72,36 +60,8 @@ def forward(
 
 def _replica_plan_options(binding, num_experts):
     """Match the plan to the execution slots and gradient return workers."""
-    options = {}
+    options = {"replica_pipeline": True, "reserve_merge_workers": True}
     route_experts = binding.placement.counts_by_source.shape[1]
     if route_experts != num_experts:
         options["route_experts"] = route_experts
-    if binding.fused:
-        options.update(replica_pipeline=True, reserve_merge_workers=binding.owns_returns)
     return options
-
-
-def _save_replay_activations(record, spec, route, hidden: torch.Tensor, probs: torch.Tensor):
-    """Reserve optional copies within the same per-device checkpoint budget."""
-    if spec.recompute.activation or spec.recompute.permute:
-        # Keep route/weight replay, but do not keep the stages explicitly dropped by the caller.
-        return None
-    rows, hidden_size = hidden.shape
-    required = (
-        (route.metadata.expert_capacity * (hidden_size + 3 * spec.intermediate_size) + 2 * rows * hidden_size)
-        * hidden.element_size() + rows * spec.top_k * (4 + probs.element_size())
-    )
-    reservation = ActivationReservation.reserve(hidden, required, spec.ep_group)
-    if reservation is None:
-        return None
-
-    def save(
-        output: torch.Tensor, dispatch: torch.Tensor, up: torch.Tensor,
-        activation: torch.Tensor, mapping: torch.Tensor,
-    ) -> None:
-        """Retain owned tensors beyond the forward workspace lease."""
-        record.inputs = hidden.detach(), probs.detach()
-        record.input_versions = hidden._version, probs._version  # pylint: disable=protected-access
-        record.activation = output.detach().clone(), dispatch, up, activation, mapping, reservation
-
-    return save

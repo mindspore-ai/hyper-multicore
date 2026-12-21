@@ -192,7 +192,7 @@ class MXPlacementResources(DevicePlacement):
             self._fused_topology = tuple(_upload_route_tensor(torch.tensor(t, dtype=torch.int32), hidden.device)
                                        for t in (nodes, edges))
         inputs, counts, copies = _fused_stores(hidden, spec.num_experts, peers, slots)
-        placement = _LoweredPlacement(None, counts, copies, slots, capacity, capacity, slots, None, None, metadata)
+        placement = _LoweredPlacement(counts, copies, slots, capacity, metadata)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         return MXBindings(placement, self.pool.prefetch, self.pool, planner_inputs=(*self._fused_topology, inputs))

@@ -341,7 +341,10 @@ class MegaMoeExperts(MulticoreModule):
         if bound is not None and hidden.shape[0] > bound:
             raise ValueError("MegaMoE input exceeds device_route_token_bound")
         _validate_topk_inputs(hidden, ids, probs)
-        if counts is not None:
+        # A bound exact replica invocation votes on count errors in its
+        # existing EP summary. The first binding still validates everything.
+        if counts is not None and not (spec["device_replica_planner"] and spec["route_mode"] == "exact"
+                                      and self._resource_group.resources is not None):
             _validate_supplied_counts(counts, self.num_experts, hidden.device)
 
     def _prepare_forward_inputs(

@@ -66,8 +66,6 @@ class MegaMoeRoutingOptions:
             object.__setattr__(self, "receive_factor", _capacity_factor("receive_factor", self.receive_factor))
             if self.token_bound is None and not isinstance(self.planner, HotReplicaPlanner):
                 raise ValueError("receive_factor requires token_bound or HotReplicaPlanner")
-        if isinstance(self.planner, HotReplicaPlanner) and self.planner.cross_node_cost not in (None, 1.0):
-            raise ValueError("Device HotReplica does not support cross_node_cost")
 
 
 def apply_routing_options(

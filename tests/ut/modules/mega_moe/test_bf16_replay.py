@@ -19,7 +19,6 @@ import pytest
 import torch
 
 from hyper_multicore import MegaMoeRecomputeOptions
-from hyper_multicore.modules.mega_moe.backends.bf16.execution import _save_replay_activations
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts, _build_task_values
 from hyper_multicore.modules.mega_moe.backends.bf16.replay import (
     _build_stage, _task_range, _worker_tasks, replay_images, save_replay_inputs,
@@ -96,11 +95,3 @@ def test_activation_replay_retains_only_needed_probability_rows(permute, pre):
     else:
         assert saved is None
     assert ctx.replay_capacity == 9
-
-
-@pytest.mark.parametrize("permute,activation", [(True, False), (False, True), (True, True)])
-def test_selective_replay_drops_optional_checkpoint_cache(permute, activation):
-    """A route replay must not retain tensors which were selected for recomputation."""
-    options = MegaMoeRecomputeOptions(permute=permute, activation=activation)
-    spec = SimpleNamespace(recompute=options)
-    assert _save_replay_activations(None, spec, None, None, None) is None

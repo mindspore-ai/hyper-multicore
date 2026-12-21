@@ -129,7 +129,6 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
                         [f"-DSHMEM_OPS_LIB={common / sdk['shmem_root'] / 'libhyper_multicore_shmem_ops.so'}",
                          f"-DHP_SHMEM_SOC_TYPE={sdk['sdk_soc_type']}"],
                         args, run, selected_env, identifier + "-" + backend)
-        planner = None
         replica_target = MANIFEST.HOT_REPLICA_BF16_TARGETS.get(backend)
         if replica_target is not None and replica_target[0] in args.soc_list.split(","):
             with run.commands.scope("HotReplica"):
@@ -147,10 +146,9 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
                      selected_env.get("LD_LIBRARY_PATH", "")])}
                 validate_elf(replica_output / "_hot_replica_shared_bridge.so", identity["host_arch"],
                              run.commands, link_env)
-                planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
                 paths[replica_target[1]] = MANIFEST.hot_replica_bf16_paths(identifier, backend)
         with run.commands.scope("Load"):
-            load_backend(python, payload, common, sdk, backend, run, selected_env, identifier, planner)
+            load_backend(python, payload, common, sdk, backend, run, selected_env, identifier)
         validate_elf(output / "hyper_multicore_shmem_torch.so", identity["host_arch"], run.commands, selected_env)
     record = {**identity, **paths, "id": identifier,
               "native_build_identity": {k: identity[k] for k in ("build_commit", "source_sha256", "build_fingerprint")}}
@@ -188,7 +186,7 @@ def compile_adapter(python: Path, work: Path, output: Path, kind: str, extra: li
 
 
 def load_backend(python: Path, payload: Path, common: Path, sdk: dict, backend: str,
-                 run: BuildContext, env: dict[str, str], identifier: str, planner: Path | None) -> None:
+                 run: BuildContext, env: dict[str, str], identifier: str) -> None:
     """Validate each dependency chain in a separate process without device initialization."""
     code = (
         "import ctypes,importlib.util,sys,torch,torch_npu; "
@@ -197,17 +195,11 @@ def load_backend(python: Path, payload: Path, common: Path, sdk: dict, backend: 
         "spec=importlib.util.spec_from_file_location('hyper_multicore_shmem_torch',sys.argv[5]); "
         "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
         "assert module._debug_state()['backend_soc_type']==sys.argv[6], 'SHMEM backend mismatch'\n"
-        "if sys.argv[7]:\n"
-        "    sys.path.insert(0, sys.argv[8])\n"
-        "    from pathlib import Path\n"
-        "    from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import load_replica_planner\n"
-        "    load_replica_planner(Path(sys.argv[7]))\n"
     )
     root = common / sdk["shmem_root"]
     run.commands([str(python), "-c", code, *[str(root / path) for path in MANIFEST.SHMEM_DEPENDENCIES],
                   str(payload / "libhyper_multicore_torch.so"),
-                  str(payload / "shmem" / backend / "hyper_multicore_shmem_torch.so"), sdk["sdk_soc_type"],
-                  str(planner) if planner is not None else "", str(ROOT)],
+                  str(payload / "shmem" / backend / "hyper_multicore_shmem_torch.so"), sdk["sdk_soc_type"]],
                  label=f"load-{identifier}-{backend}", env=env)
 
 
@@ -445,21 +437,6 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
     return common, sdks
 
 
-def build_shared_host_planner(
-    python: Path, host_arch: str, args: argparse.Namespace, run: BuildContext, common: Path,
-) -> None:
-    """Build the Python ABI extension once for the entire wheel."""
-    selected = set(args.soc_list.split(","))
-    if not any(soc in selected for soc, _ in MANIFEST.HOT_REPLICA_BF16_TARGETS.values()):
-        return
-    planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
-    env = adapter_environment(python, isolated=run.isolated)
-    run.commands([str(python), str(ROOT / HOT_REPLICA_BUILD_SCRIPT),
-                  "--phase", "planner", "--output-dir", str(planner.parent)],
-                 label="compile-shared-hot_replica-planner", env=env)
-    validate_elf(planner, host_arch, run.commands, env)
-
-
 def compiler_budgets(count: int, jobs: int) -> list[int]:
     """Use serial, two-slot or all-target scheduling without exceeding the compile budget."""
     workers = count if jobs >= 2 * count else (2 if jobs >= 4 else 1)
@@ -583,7 +560,6 @@ def build_adapters(
     identities: list[dict], common: Path, sdk: dict[str, dict], transaction: SourceGuard,
 ) -> tuple[list[Path], list[dict]]:
     """Compile framework variants within the shared job budget and preserve matrix order."""
-    build_shared_host_planner(pythons[0], identities[0]["host_arch"], args, run, common)
     count = len(identities)
     budgets = compiler_budgets(count, args.jobs) if args.all else [args.jobs]
     message(f"Adapter schedule: {len(budgets)} concurrent framework variants; "

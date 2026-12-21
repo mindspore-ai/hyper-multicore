@@ -23,19 +23,16 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_multicore import (
     HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRoutingOptions, MoonEPPlanner,
 )
 from hyper_multicore.experimental import MegaMoeTuningOptions
-from hyper_multicore.modules.mega_moe import invocation, module, route, resources as resource_module
-from hyper_multicore.modules.mega_moe.hot_replica import checkpoint as replay, device_route
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank, native, pipeline
-from hyper_multicore.modules.mega_moe.hot_replica.bf16 import resources as placement_module
+from hyper_multicore.modules.mega_moe import module, resources as resource_module
+from hyper_multicore.modules.mega_moe.hot_replica import device_route
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import native, pipeline
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ReplicaExecutionMode
-from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import ExpertWeightBinding, PlacementResources
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import ExpertWeightBinding
 
 
 @pytest.mark.parametrize(("precision", "mode", "planner", "ranks", "error", "message"), [
@@ -57,7 +54,7 @@ def test_unsupported_configuration_fails_before_binding(precision, mode, planner
 def test_bf16_transports_accept_the_same_placement_limits(mode):
     """Both transports bind explicit topology, receive and guest-slot settings."""
     with patch.object(module, "_resolve_ep_size", return_value=2):
-        planner = HotReplicaPlanner(replica_slots_per_rank=7, cross_node_cost=1.5)
+        planner = HotReplicaPlanner(replica_slots_per_rank=7)
         expert = MegaMoeExperts(
             hidden_size=128, intermediate_size=128, num_experts=16, top_k=2,
             tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, expert_placement=planner,
@@ -66,11 +63,8 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access
         assert spec["dispatch_mode"] == (mode or "push") and spec["hot_replica"]
-        limits = spec["replica_slots_per_rank"], spec["receive_percent"], spec["cross_node_cost"]
-        owner = SimpleNamespace(spec=MegaMoeSpec(128, 128, 128, 16, 2, None, 256, 2, None, 0, 24))
-        owner.placement = PlacementResources(owner, spec, False)
-        assert resource_module._MegaMoeExecutionResources.lifecycle_signature(owner)[1] == (False, *limits)
-        assert limits == (7, 102, 1.5)
+        assert spec["device_replica_planner"]
+        assert (spec["replica_slots_per_rank"], spec["receive_percent"]) == (7, 102)
     finally:
         expert.close()
 
@@ -258,7 +252,7 @@ def test_device_bands_probe_rejects_old_boolean_bridge():
     """Fail before publication on ranks without owner scratch as well as on owners."""
     spec = SimpleNamespace(precision="bf16", architecture=2201, transport_engine="mte", hidden_size=2560,
                            intermediate_size=768, local_experts=64, partial_weight_grad_dtype="float32", ep_size=8)
-    bridge = SimpleNamespace(replica_role_words=Mock(), replica_bands=Mock())
+    bridge = SimpleNamespace(replica_launch_version=2, replica_role_words=Mock(), replica_bands=Mock())
     with patch.object(resource_module, "load_bridge", return_value=bridge):
         with pytest.raises(RuntimeError, match="device BF16 replica execution"):
             resource_module._require_device_replica(spec, False, 4)
@@ -280,17 +274,17 @@ def test_device_bf16_requires_current_backend(arch, name):
         patch.object(resource_module, "load_replica_capabilities", return_value=capabilities) as load,
     ):
         with pytest.raises(RuntimeError, match="device placement"):
-            resource_module._require_bf16(tensor, dispatch_mode="pull", device=True)
-        load.assert_called_once_with(arch, host_planner=False)
+            resource_module._require_bf16(tensor, dispatch_mode="pull")
+        load.assert_called_once_with(arch)
         capabilities["bf16_device_placement"] = True
         if arch == 3510:
             with pytest.raises(RuntimeError, match="gradient return"):
-                resource_module._require_bf16(tensor, device=True)
+                resource_module._require_bf16(tensor)
             capabilities["bf16_replica_fp32_return"] = True
-        assert resource_module._require_bf16(tensor, dispatch_mode="pull", device=True) == (arch == 2201)
+        assert resource_module._require_bf16(tensor, dispatch_mode="pull") == (arch == 2201)
 
 
-def test_host_auto_and_explicit_balance_require_separate_resources():
+def test_auto_and_explicit_balance_require_separate_resources():
     """An explicit factor of one imposes a hard limit even when the planner is shared."""
     planner = HotReplicaPlanner()
     shape = {"hidden_size": 128, "intermediate_size": 128, "num_experts": 16, "top_k": 2}
@@ -320,7 +314,8 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
     selected = {"root": tmp_path, "variant": {"hot_replica": artifacts}, "build_info": build_info}
     architecture = {"npu_arch": 2201, "shmem_root": "shmem/lib/arch22"}
     if manifest_capabilities:
-        architecture["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": runtime_rows}
+        architecture["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": runtime_rows,
+                                        "bf16_device_placement": True}
         build_info.clear()
     selected["manifest"] = {"architectures": {"arch22": architecture}}
     native._selection.cache_clear()
@@ -331,6 +326,10 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
         patch.object(native, "validate_native_compatibility", return_value=selected),
         patch.object(resource_module._collective, "exchange", side_effect=lambda value, **_: [value, value]),
     ):
+        if not manifest_capabilities:
+            with pytest.raises(RuntimeError, match="device placement"):
+                resource_module.require_capability(tensor, None)
+            return
         assert resource_module.require_capability(tensor, None) == (True, (0, 0))
         expected = nullcontext() if runtime_rows else pytest.raises(RuntimeError, match="runtime-row GET support")
         with expected:
@@ -340,7 +339,6 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
 
 @pytest.mark.parametrize(("name", "arch", "message"), [
     ("Ascend910B2", 2201, "ascend910_93"),
-    ("Ascend950", 3510, "ascend910_93"),
     ("Ascend910_9391", 2201, "no arch22 BF16 HotReplica"),
 ])
 def test_placement_requires_a3_and_the_optional_native_artifacts(name, arch, message):
@@ -361,33 +359,15 @@ def test_placement_requires_a3_and_the_optional_native_artifacts(name, arch, mes
     assert manifest.called == name.startswith("Ascend910_93")
 
 
-def test_failed_weight_publication_releases_bank():
-    pool = Mock()
-    pool.prefetch.side_effect = RuntimeError("launch failed")
-    binding = ExpertWeightBinding(pool, SimpleNamespace(copies=object(), borrowed_capacity=1), "EOI")
-    with pytest.raises(RuntimeError, match="launch failed"):
-        binding.acquire((object(), object()))
-    pool.release.assert_called_once()
-
-
-def test_failed_split_publication_drains_streams_before_bank_release():
+def test_failed_device_publication_releases_bank():
     pool = Mock()
     pool.pipeline.begin.side_effect = RuntimeError("peer copy failed")
-    binding = ExpertWeightBinding(pool, Mock(), "EIO", execution_mode=ReplicaExecutionMode.FP32_BAND)
-    with patch.object(bank, "_ordered_transfers",
-               return_value=nullcontext()), pytest.raises(RuntimeError, match="peer copy failed"):
+    binding = ExpertWeightBinding(pool, Mock(), "EIO", device_role=Mock(), mode=ReplicaExecutionMode.FP32_BAND)
+    pool.access.return_value = nullcontext()
+    with pytest.raises(RuntimeError, match="peer copy failed"):
         binding.acquire((object(), object()))
-    assert [name for name, _, _ in pool.method_calls][-2:] == ["pipeline.complete", "release"]
+    pool.release.assert_called_once()
     assert pool.pipeline.resident is None
-
-
-def test_staged_binding_rejects_gradient_return():
-    """Staged weights are forward-only and cannot claim a backward lease."""
-    pool = Mock()
-    binding = ExpertWeightBinding(pool, Mock(), "EOI")
-    with pytest.raises(RuntimeError, match="requires a fused dW band protocol"):
-        binding.acquire((torch.empty(1),), backward=True)
-    pool.claim.assert_not_called()
 
 
 def test_device_binding_failure_joins_the_configuration_vote():
@@ -495,116 +475,6 @@ def test_configuration_mismatch_fails_before_optional_capability_collective():
     heap.assert_not_called()
 
 
-@pytest.mark.parametrize(("case", "error", "message"), [
-    ("reuse", None, ""),
-    ("changed_input", None, ""),
-    ("changed_version", None, ""),
-    ("dump_mismatch", None, ""),
-    ("changed_counts", RuntimeError, "original expert layout"),
-    ("bad_local_counts", ValueError, "tokens_per_expert"),
-    ("bad_peer_weight", ValueError, "expert weights"),
-])
-def test_checkpoint_vote(monkeypatch, case, error, message):
-    """Agree on reuse, or converge rank-local failures without preparing a new layout."""
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _device: "stream"), raising=False)
-    hidden, probs, ids = torch.ones(1, 4), torch.ones(1, 2), torch.tensor([[0, 1]], dtype=torch.int32)
-    counts = torch.ones(2, dtype=torch.int32)
-    spec = SimpleNamespace(ep_size=2, ep_group=object(), num_experts=2)
-    meta = route.PreparedTopKRoute(hidden, ids, counts, object())
-    tape = replay.ReplayCheckpoint(Mock(side_effect=(0, int(case == "changed_version"))))
-    owner = object()
-    with tape.scope(False):
-        record, _ = replay.route_record(owner)
-        invocation._record_checkpoint_route(meta, record, counts, ids, 15)
-        record.inputs, record.input_versions = (hidden, probs), (0, 0)
-        record.activation = object()
-    assert record.supplied_counts.data_ptr() != counts.data_ptr()
-
-    def _gather(out, flag, **_kwargs):
-        out.copy_(flag.expand_as(out))
-        if case == "dump_mismatch":
-            out[1] |= route._TENSOR_DUMP_MASK
-        if case == "bad_peer_weight":
-            out[1] = route._INVALID_WEIGHT_MASK
-
-    monkeypatch.setattr(replay.dist, "all_gather_into_tensor", _gather)
-    if case == "changed_input":
-        hidden.add_(1)
-    if case == "changed_counts":
-        counts.add_(1)
-    expected = nullcontext() if error is None else pytest.raises(error, match=message)
-    with tape.scope(True, non_reentrant=case == "changed_counts"), expected:
-        restored, _ = replay.route_record(owner)
-        ok = replay.agree_replay(restored, hidden, ids, probs,
-                                 counts[:1] if case == "bad_local_counts" else counts, spec, 15)
-        assert ok == (case in ("reuse", "changed_input"))
-        assert restored.allow_activation == (case == "reuse")
-
-
-def test_nonreentrant_checkpoint_context_can_replay_a_retained_graph():
-    """Reset the replay cursor for each retained backward through the same checkpoint."""
-    tape = replay.ReplayCheckpoint(lambda: 0)
-    owner = object()
-    phases = []
-
-    def layer(value: torch.Tensor) -> torch.Tensor:
-        """Record the checkpoint phase before returning the CPU result."""
-        record, is_replay = replay.route_record(owner)
-        assert record.owner is owner
-        phases.append(is_replay)
-        return value.square()
-
-    value = torch.tensor([2.0], device="cpu", requires_grad=True)
-    # An installed NPU backend can become the checkpoint fallback even for CPU inputs.
-    with patch.object(DefaultDeviceType, "get_device_type", return_value="cpu"):
-        result = checkpoint(layer, value, use_reentrant=False, context_fn=tape.contexts)
-        result.backward(retain_graph=True)
-        result.backward()
-    torch.testing.assert_close(value.grad, value.new_tensor([8.0]))
-    assert phases == [False, True, True] and not replay.is_checkpointing()
-
-
-@pytest.mark.parametrize("batch_experts", [False, True])
-def test_a3_wide_receive_limit_uses_the_same_plan_as_auto(batch_experts):
-    """Keep the same geometry across checkpoint phases, nonbinding caps and heap growth."""
-    spec = MegaMoeSpec(128, 4096, 1408, 8, 2, 1.25, 384, 2, None, 0, 24,
-                       expert_weight_layout="EOI", batch_experts=batch_experts, auto_tokens=True)
-    parent = SimpleNamespace(spec=spec, workspace=SimpleNamespace(capacity_floor=384))
-    tokens = 12288
-    hidden = torch.empty(1, spec.hidden_size, dtype=torch.bfloat16).expand(tokens, -1)
-    ids = torch.arange(2, dtype=torch.int32).expand(tokens, -1).contiguous()
-    counts = [tokens, tokens, 0, 0, 0, 0, 0, 0]
-    wire = torch.tensor([[0, tokens, 13, *counts]]*2, dtype=torch.int32)
-    snapshot = route.PlacementWireCache().read(wire, spec, None)
-
-    def _select(percent, checkpointing, mask):
-        planner = HotReplicaPlanner()
-        options = {"planner_key": (type(planner).__module__, type(planner).__qualname__),
-                   "receive_percent": percent}
-        resources = PlacementResources(parent, options, False, bf16_partials=True, rank_nodes=(0, 0))
-        with (
-            patch.object(resources, "bind", side_effect=lambda _, placement, **_kwargs: placement),
-            patch.object(placement_module, "is_checkpointing", return_value=checkpointing),
-        ):
-            placed = resources.select(hidden, ids, wire, snapshot.summary, snapshot.source_rows, None,
-                                      mask, planner=planner, snapshot=snapshot)
-            geometry = resources.bounded.geometry
-            with patch.object(parent.workspace, "capacity_floor", snapshot.summary.maximum):
-                grown = resources.select(hidden, ids, wire, snapshot.summary, snapshot.source_rows, None,
-                                          mask, planner=planner, snapshot=snapshot)
-            assert geometry is not None and resources.bounded.geometry is geometry
-            torch.testing.assert_close(grown.virtual_ids, placed.virtual_ids)
-            return placed
-    auto = _select(None, False, 13)
-    assert auto is not None
-    for percent, checkpointing, mask in ((None, True, 0), (200, False, 13), (200, True, 0)):
-        placed = _select(percent, checkpointing, mask)
-        assert placed is not None
-        assert (placed.receive_capacity, placed.borrowed_capacity) == (auto.receive_capacity, auto.borrowed_capacity)
-        for field in ("virtual_ids", "counts_by_source", "copies"):
-            torch.testing.assert_close(getattr(placed, field), getattr(auto, field))
-
-
 @pytest.mark.parametrize("dtype,partial,protocol", [
     (torch.bfloat16, False, 2), (torch.bfloat16, True, 3), (torch.float32, False, 4),
 ])
@@ -635,3 +505,22 @@ def test_replica_plan_ignores_heap_headroom(bound, expected):
     _, _, _, summary = device_route.DevicePlacement._plan_geometry(owner, planner, Mock(), False, False, Mock())
     assert summary.plan_tokens == expected
     assert summary.maximum == 2048
+
+
+@pytest.mark.parametrize("flag, tokens, exc, text", [
+    (1 << 6, 2, RuntimeError, "Tensor Dump"),
+    (1 << 9, 0, ValueError, "tokens_per_expert"),
+])
+def test_exact_geometry_preserves_participation_votes(flag, tokens, exc, text):
+    """A local error reaches every rank via the existing first exact-size summary."""
+    spec = SimpleNamespace(rank_id=0, ep_size=2, hidden_size=256, local_experts=1, auto_tokens=True, top_k=1)
+    gathered = torch.tensor([[0, 2, 0, 1, 1], [0, tokens, flag, tokens // 2, tokens // 2]], dtype=torch.int32)
+
+    def prepare(wire, *_args):
+        assert not wire[:, 2].any()
+        return (wire.clone(),)
+
+    planner = Mock(prepare=Mock(side_effect=prepare))
+    with pytest.raises(exc, match=text):
+        device_route._exact_geometry(planner, gathered, spec, False)
+    planner.prepare.assert_called_once()

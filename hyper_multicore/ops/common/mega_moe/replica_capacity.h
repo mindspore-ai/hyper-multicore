@@ -82,7 +82,7 @@ struct ReplicaCapacityPlan {
         const int32_t i = peer * slots + slot;
         // Merge adjacent chunks to avoid a second transfer of the same
         // expert. The next free slot is unchanged after merging.
-        if (slot && ids.GetValue(i - 1) == expert) {
+        if (slot && ids.GetValue(i - 1) == expert && begin.GetValue(i - 1) == last) {
             begin.SetValue(i - 1, cut);
             return slot;
         }

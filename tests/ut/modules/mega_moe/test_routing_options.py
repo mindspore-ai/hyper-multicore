@@ -77,41 +77,13 @@ def test_route_planner_value_semantics():
 
 def test_restore_experimental_planner_state():
     """Preserve settings saved before the public dataclass and round-trip them for an older reader."""
-    state = {"_cross_node_cost": 1.5, "_replica_slots_per_rank": 2, "_preserve_token_order": True}
+    state = {"_cross_node_cost": None, "_replica_slots_per_rank": 2, "_preserve_token_order": True}
     planner = HotReplicaPlanner.__new__(HotReplicaPlanner)
     planner.__setstate__(state)
-    assert planner == HotReplicaPlanner(replica_slots_per_rank=2, cross_node_cost=1.5, preserve_token_order=True)
-    assert planner.__reduce_ex__(4)[2] == state
-
-
-def test_copy_host_planner_extension():
-    """Host policies can add their own serialized state to the built-in planner."""
-
-    class HostPlanner(HotReplicaPlanner):
-        """Model a host-only planner with an extra policy setting."""
-
-        def __init__(self, policy: list[str]) -> None:
-            """Keep a mutable host policy to exercise deep copying."""
-            super().__init__(replica_slots_per_rank=1)
-            self.policy = policy
-
-    class SlottedPlanner(HostPlanner):
-        """Exercise the standard pair of instance attributes and slots."""
-
-        __slots__ = ("policy",)
-
-    assert deepcopy(HostPlanner(["plain"])).policy == ["plain"]
-    planner = SlottedPlanner(["local"])
-    other = SlottedPlanner(["remote"])
-    assert len({planner, other}) == 2
-    restored = deepcopy(planner)
-    assert restored.policy == planner.policy
-    assert restored.policy is not planner.policy
-    assert restored.replica_slots_per_rank == 1
-    legacy = object.__new__(SlottedPlanner)
-    legacy.__setstate__(({"_replica_slots_per_rank": 2}, {"policy": ["legacy"]}))
-    assert legacy.replica_slots_per_rank == 2
-    assert legacy.policy == ["legacy"]
+    assert planner == HotReplicaPlanner(replica_slots_per_rank=2, preserve_token_order=True)
+    assert deepcopy(planner) == planner
+    with pytest.raises(ValueError, match="cross_node_cost"):
+        planner.__setstate__({**state, "_cross_node_cost": 1.5})
 
 
 def test_receive_factor_is_normalized():
@@ -171,7 +143,7 @@ def test_route_exact_device(topology):
         assert spec["replica_bank"] == "dedicated"
     legacy = MegaMoeTuningOptions(expert_placement=routing.planner)
     with closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old:
-        assert not _spec(old)["device_replica_planner"]
+        assert _spec(old)["device_replica_planner"]
 
 
 def test_ordinary_routing_keeps_defaults(topology):
@@ -309,7 +281,7 @@ def test_explicit_order_enables_indexing_without_changing_wire_precision(topolog
                        numerics_options=numerics)
 
 
-@pytest.mark.parametrize("planner", [None, HotReplicaPlanner(cross_node_cost=1.0), MoonEPPlanner()])
+@pytest.mark.parametrize("planner", [None, HotReplicaPlanner(), MoonEPPlanner()])
 @pytest.mark.parametrize("bound", [None, 512])
 @pytest.mark.parametrize("preset", [None, "aiv_bound"])
 def test_wave_keeps_routing_semantics(topology, monkeypatch, planner, bound, preset):

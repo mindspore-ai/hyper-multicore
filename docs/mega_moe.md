@@ -136,7 +136,7 @@ FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unsha
 
 在多 rank EP 组中，可通过 `routing_options=MegaMoeRoutingOptions(planner=HotReplicaPlanner())` 启用内置设备规划。传入 `token_bound` 后按每卡最大输入 token 数预留空间。需要按 MoonEP 均衡策略放置时，选择 `MoonEPPlanner()` 并在 `MegaMoeNumericsOptions` 中指定 `apply_probs_before_fc2=True`。
 
-模型仍提供逻辑专家参数和原始路由。内置规划器支持 A3 和 Ascend 950 的 BF16，以及 Ascend 950 的 MXFP8。自定义 Host 策略与迁移示例见 [HotReplica 指南](hot_replica.md)。
+模型仍提供逻辑专家参数和原始路由。内置规划器支持 A3 和 Ascend 950 的 BF16，以及 Ascend 950 的 MXFP8。设备规划与迁移示例见 [HotReplica 指南](hot_replica.md)。
 
 ### 训练框架回调
 

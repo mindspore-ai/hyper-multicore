@@ -21,7 +21,6 @@ NPU runtime. The built-in planners now live at the package root. Explicit
 legacy imports resolve to the same classes for compatibility.
 """
 
-from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 from hyper_multicore.modules.mega_moe import routing as _routing
 
 from ._mega_moe import (
@@ -35,5 +34,4 @@ MoonEPPlanner = _routing.MoonEPPlanner
 __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
-    "BasePlanner", "ExpertPlacement", "PlacementRequest",
 ]

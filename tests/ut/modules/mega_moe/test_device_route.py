@@ -88,20 +88,18 @@ def test_exact_and_bounded_routes_keep_separate_selection(mode):
     assert bounded.called == (mode == "bounded_device")
 
 
-@pytest.mark.parametrize(('device', 'auto_tokens', 'workspace', 'placement', 'message'), [
-    ('cpu', True, object(), None, 'requires automatic NPU'),
-    ('npu', False, object(), None, 'requires automatic NPU'),
-    ('npu', True, None, None, 'requires automatic NPU'),
-    ('npu', True, object(), Mock(), 'does not support expert placement'),
+@pytest.mark.parametrize(('device', 'auto_tokens', 'workspace', 'message'), [
+    ('cpu', True, object(), 'requires automatic NPU'),
+    ('npu', False, object(), 'requires automatic NPU'),
+    ('npu', True, None, 'requires automatic NPU'),
 ])
-def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, placement, message):
+def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, message):
     """Reject unsupported inputs when device routing is enabled."""
     spec = replace(specification(), auto_tokens=auto_tokens, route_mode="bounded_device")
     tensor = SimpleNamespace(device=SimpleNamespace(type=device))
     with (patch.object(route, '_validate_topk_inputs'),
           pytest.raises(ValueError, match=message)):
-        route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace,
-                                 select_placement=placement)
+        route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace)
 
 
 @pytest.mark.parametrize('initial_tokens,ep,wave', [(0, 64, False), (4096, 64, True), (16512, 64, True),

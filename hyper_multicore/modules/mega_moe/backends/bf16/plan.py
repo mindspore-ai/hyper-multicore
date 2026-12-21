@@ -306,16 +306,18 @@ def _prepare_diagnostics(
         "rank": dist.get_rank() if dist.is_initialized() else spec.rank_id,
         **_mega_moe_owner_options(topology, num_cube_cores=spec.num_cube_cores),
     }
-    backward_options = {}
+    forward_options, backward_options = {}, {}
     if replica_pipeline:
         options.update(profile_extra_stages=REPLICA_TRACE_STAGES, profile_extra_aic_records_per_task=1)
-        # Per projection: reduce, longest ready wait, drain, publish and at
+        forward_options["profile_extra_aiv_records_per_worker"] = 2
+        # Per projection: weight publication, reduce, longest ready wait, drain, publish and at
         # most one ACK wait per guest. The physical width bounds guest slots.
-        backward_options["profile_extra_aiv_records_per_worker"] = 2 * (4 + spec.local_experts)
+        backward_options["profile_extra_aiv_records_per_worker"] = 2 * (5 + spec.local_experts)
     return (
         prepare_mega_kernel_diagnostics(
             forward_graph, forward_config,
-            parameter_count=PROBABILITY_POSITION_FORWARD + 1 if spec.apply_probs_before_fc2 else 16, **options),
+            parameter_count=PROBABILITY_POSITION_FORWARD + 1 if spec.apply_probs_before_fc2 else 16,
+            **options, **forward_options),
         prepare_mega_kernel_diagnostics(
             backward_graph, backward_config,
             parameter_count=PROBABILITY_POSITION_BACKWARD + 1 if spec.apply_probs_before_fc2 else 20,

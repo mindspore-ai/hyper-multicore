@@ -266,7 +266,7 @@ class BuildChecks(unittest.TestCase):
                     self.assertFalse((root / "build/native/.build.lock").exists())
 
     def _assert_replica_artifacts(self, commands, record, sdks, common):
-        """Check HotReplica common, adapter, and planner artifacts."""
+        """Check HotReplica common and adapter artifacts without a host planner."""
         replica_calls = [call for call in commands.calls if "--phase" in call
                          and any(str(value).endswith("/mega_moe/hot_replica/build.py") for value in call)]
         targets = {"arch22": ("ascend910_93", "hot_replica", "2201"),
@@ -276,10 +276,10 @@ class BuildChecks(unittest.TestCase):
         phases = [call[call.index("--phase") + 1] for call in replica_calls]
         self.assertEqual(phases.count("common"), len(expected))
         self.assertEqual(phases.count("adapter"), len(expected))
-        self.assertEqual(phases.count("planner"), bool(expected))
+        self.assertNotIn("planner", phases)
         for backend, (soc, key, arch) in expected:
             self.assertEqual(record[key]["soc"], soc)
-            self.assertEqual(record[key]["planner"], "host/_replica_host.so")
+            self.assertNotIn("planner", record[key])
             device = common / f"shmem/lib/{backend}/hot_replica"
             common_call = next(call for call in replica_calls if "--npu-arch" in call and str(device) in call)
             self.assertEqual(common_call[common_call.index("--npu-arch") + 1], arch)
@@ -334,7 +334,6 @@ class BuildChecks(unittest.TestCase):
                     self.assertFalse((common / "stale-selection").exists())
                 write(common / "stale-selection")
                 previous_common = common
-                BUILD.build_shared_host_planner(Path(sys.executable), identity["host_arch"], args, run, common)
                 _, record = BUILD.build_framework(Path(sys.executable), identity, common, sdks, args, run)
                 self._assert_framework_artifacts(commands, record, sdks, common)
                 if len(sdks) == 2:

@@ -22,7 +22,7 @@ experts = MegaMoeExperts(
 
 ## 支持范围
 
-两种内置规划器均通过 `MegaMoeRoutingOptions` 使用设备规划。自定义 Host 策略另见 [A3 BF16 自定义放置策略](#a3-bf16-自定义放置策略)。
+两种内置规划器均通过 `MegaMoeRoutingOptions` 使用设备规划。旧调优入口选择相同的设备执行器。
 
 | Eager 能力 | Atlas A3 BF16 | Ascend 950 BF16 | Ascend 950 MXFP8 |
 | --- | --- | --- | --- |
@@ -32,7 +32,6 @@ experts = MegaMoeExperts(
 | 权重梯度部分和 | BF16、FP32 | FP32 | FP32 |
 | 输入重放、激活重算 | 可独立启用 | 可独立启用 | 可独立启用 |
 | 融合本地共享专家及其重算 | — | — | 支持 |
-| 自定义 `BasePlanner` | Host 精确路径 | — | — |
 
 要求显式 EP 组，至少两个 rank。Atlas A2 不支持 HotReplica。三条路径都要求对应 SoC 的构建产物和 K64 容量修复算子。基础 MegaMoE 的形状、拓扑和激活约束仍适用。两种内置规划器默认使用 Push，也可以显式选择 `dispatch_mode="pull"`。
 
@@ -97,7 +96,7 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 
 ## 接口说明
 
-从 `hyper_multicore` 导入 `MegaMoeRoutingOptions`、`HotReplicaPlanner` 和 `MoonEPPlanner`。内置规划器的旧具名导入仍可用。`BasePlanner`、`PlacementRequest`、`ExpertPlacement` 和 `MegaMoeTuningOptions` 保留在 `hyper_multicore.experimental`。
+从 `hyper_multicore` 导入 `MegaMoeRoutingOptions`、`HotReplicaPlanner` 和 `MoonEPPlanner`。内置规划器的旧具名导入仍可用。调优选项 `MegaMoeTuningOptions` 仍从 `hyper_multicore.experimental` 导入。
 
 ### MegaMoeRoutingOptions
 
@@ -119,12 +118,11 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 
 ### HotReplicaPlanner
 
-`HotReplicaPlanner(*, replica_slots_per_rank=None, cross_node_cost=None, preserve_token_order=False)`
+`HotReplicaPlanner(*, replica_slots_per_rank=None, preserve_token_order=False)`
 
 | 参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
 | `replica_slots_per_rank` | `None` | 每卡借入槽上限，可选 1 到每卡原属专家数 L |
-| `cross_node_cost` | `None` | 设备规划只接受默认值或 1.0。旧 Host 策略可指定有限正数作为相对传输成本 |
 | `preserve_token_order` | `False` | 要求每个物理槽按来源 rank、源 token、Top-K 位置保序。只对允许分批调整行序的布局有影响 |
 
 所有 EP 成员使用相同的预算。`receive_factor` 至少为 1.0，步长为 0.01。设 P 为 EP 大小，T 为本轮全组按 Top-K 展开后的行数，B 为源 token 上界。
@@ -157,19 +155,6 @@ experts = MegaMoeExperts(
 - 有界模式可以显式指定不小于 1.0 的有限 `receive_factor`，硬限改为 `ceil(M × factor)`，不再补安全余量。倍率 1.0 可能不足以容纳均衡容差和切分取整。超过上限或预取边不可达时会报错。
 - 对照 PanGu 时还需保持对应版本的原生规划规则、初始权重、输入、概率、通信精度、激活参数和确定性设置一致。接口支持的 Top-K 范围不代表外部算子支持的范围，也不保证不同模型训练逐位一致。
 
-### A3 BF16 自定义放置策略
-
-使用 `MegaMoeTuningOptions(expert_placement=planner)` 配置自定义策略。继承 `BasePlanner` 实现 `plan(request)`，带参策略须覆写 `configuration_key()` 返回 EP 组一致的稳定字符串（不含 rank 局部或可变状态）。所有 rank 对同次请求须返回相同 `ExpertPlacement` 或同返 `None`。
-
-- `PlacementRequest`（只读 Host 数据）：`counts_by_source`（P×E 逻辑计数）、`maximum_received`、`total_rows`、`rank`、`hidden_size`、`intermediate_size`、`cube_cores`、`training`、`checkpointing`（checkpoint 首次无梯度前向按训练合同处理）、`ordinary_receive_capacity`（已提交普通 Push workspace 行数或 `None`，非硬上限）、`apply_probs_before_fc2`、`rank_nodes`（空 tuple 表示未提供拓扑）、`dispatch_mode`、`transport_engine`、`device_route_receive_factor`（默认 `None`）。
-- `ExpertPlacement`：`copies_by_rank`（P×G 副本槽到全局逻辑专家 ID，`-1` 为空槽，宽度一致）与 `dispatch_counts`（P×`P*(L+G)` 逐 source 配额，空槽须为 0）。例（EP=2, E=4, rank 1 放专家 0 副本将 12:2 调为 7:7）：
-
-```python
-ExpertPlacement(copies_by_rank=((-1,), (0,)), dispatch_counts=((3, 0, 0, 1, 0, 3), (4, 0, 0, 1, 0, 2)))
-```
-
-执行器校验逐 source 守恒、槽映射与 EP 全组一致性，并完成 token 映射；自定义 planner 不分配设备资源或执行通信。
-
 ## 训练与资源管理
 
 A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1 输出，或直写原属专家的两个 FP32 权重梯度目标。直写要求累加掩码为零，副本归并与原属梯度使用同一目标，提交回调排在归并之后。
@@ -183,28 +168,17 @@ A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1
 
 设备路径在首次预留时计入必需的副本缓冲区。无借入边的调用仍保留已分配的空间。需同时考虑全部工作区、共享专家、参与反传的层数和 SHMEM 堆上限。数值对照应固定计算精度及物理切分，切分本身可能改变浮点加法顺序。
 
-### A3 BF16 旧 Host 路径
+### 从 A3 BF16 旧接口迁移
 
-旧入口 `MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())` 在 BF16 精确模式默认走 Host，原有自定义策略也保留这条路径。有界模式、要求设备行序或选择 `MoonEPPlanner` 时使用设备规划。迁移到新接口时，BF16 内置规划器全部使用设备执行。
+使用 `MegaMoeRoutingOptions(planner=HotReplicaPlanner())`。原有的 `MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())` 也使用设备规划。已移除实验性的自定义 `BasePlanner`、`PlacementRequest`、`ExpertPlacement`、`cross_node_cost` 和 Host 重放包装器。整层重算可直接使用 PyTorch 的 `checkpoint`。需要复用物理映射的输入或激活重算请使用上面的 `MegaMoeRecomputeOptions`。
 
-仅在 Host 规划的可选副本布局超出堆预算或缺少相应梯度协议时，可回到原属布局。原属布局仍须满足接收硬限。强制布局或设备规划失败会报错。Host 规划的整层 checkpoint 可通过下列内部适配保留重算记录。
-
-```python
-from torch.utils.checkpoint import checkpoint
-from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
-
-replay = ReplayCheckpoint(parameter_version)  # 非重入：每次调用新建
-output = checkpoint(block, x, use_reentrant=False, context_fn=replay.contexts)
-output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=True)  # 重入
-```
-
-`parameter_version` 返回原属参数逻辑版本（相同版本表示参数未更新，不可简单用 FSDP 临时地址代替）。原前向与重算须保持有序 Top-K IDs、执行流、诊断模式及 `tokens_per_expert` 传参方式一致。非重入重算无法在 EP 组确认原布局时报错；重入模式未命中时可重新规划。权重/激活复用需满足各自版本与预算条件。
+启用规划器后，即使落位表为空也会绑定副本执行图。请在首次调用前预留足够的对称堆空间，并确认安装的执行桥和内核版本一致。资源不足或当前设备不支持所选协议时，执行器会报错。
 
 ## 诊断、验证与旧接口迁移
 
 每个 EP 成员都要满足 `token_bound`，包括动态变长、重算和仅部分 rank 有输入的调用。首次调用时，绑定阶段会先交换本地参数检查结果。正常执行期间，有界路由在设备上检查长度、容量和协议。若运行中触发设备断言，应保留首个失败 rank 的日志，修正上界或输入后重启全组。
 
-- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#a3-bf16-host-资源重算与诊断)。
-- 性能验证应在代表性负载预热后对比无 planner、planner 选原属、活跃副本三路径的完整前反向与 Host 规划开销。
+- 开启规划器时可以采集 [Profiler](diagnostics.md#采集任务时间线)。BF16 时间线包含投影权重发送、首用等待、分段归并及确认事件。当前副本执行图不支持前向 [Tensor Dump](diagnostics.md#采集张量快照)，已提交前向的 backward-only dump 会跳过并记录日志。
+- 预热后分别测量无规划器、空表和活跃副本三种情况的完整前反向时间。逐投影按首用等待评估暴露量，多条并发搬运的时间不能直接相加。
 - 使用旧 `MegaMoeTuningOptions(expert_placement=...)` 时，两种内置规划器在 MXFP8、UDMA、FC2 前加权下均可指定 Token Wave，即使 X 和 dY 都传 BF16。旧入口的 Wave 默认传 BF16，权重梯度部分和仍需显式指定 FP32。迁移到 `MegaMoeRoutingOptions` 时，若要沿用这些通信和归并设置，可同时选择 `preset=None`，或显式填写各方向精度和 `token_reduction`。
 - 旧独立 Native EP `HotReplica`、`plan_native()`、`source_token_bound`、顶层 `MegaMoePlacementOptions` 及 `MegaMoeExperts(expert_placement=...)` 已退役，内置规划器改用 `routing_options=MegaMoeRoutingOptions(planner=...)`。旧 `device_route_token_bound` 和 `device_route_receive_factor` 分别对应 `token_bound` 和 `receive_factor`。

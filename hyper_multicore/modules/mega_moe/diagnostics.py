@@ -48,6 +48,8 @@ REPLICA_TRACE_STAGES = {
     0x10109: "ReplicaDW2AckPublish",
     0x1010A: "ReplicaDW13GuestAckWait",
     0x1010B: "ReplicaDW2GuestAckWait",
+    0x1010C: "ReplicaW13WeightPut",
+    0x1010D: "ReplicaW2WeightPut",
 }
 
 @dataclass(frozen=True)

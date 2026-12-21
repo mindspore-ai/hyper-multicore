@@ -20,7 +20,6 @@ from typing import Any, TYPE_CHECKING
 
 from ..capacity import _capacity_factor
 from ..spec import MegaMoeSpec, _COMMUNICATION_SPLIT
-from .planner.api import BasePlanner
 from .planner.hot_replica import HotReplicaPlanner
 from .planner.moonep import MoonEPPlanner, moon_receive_rows
 from .planner.receive import receive_limit, receive_percent
@@ -53,15 +52,11 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
         "planner_key": None,
         "replica_bank": replica_bank,
         "replica_slots_per_rank": None,
-        "cross_node_cost": None,
         "receive_percent": None,
     }
     if planner is None:
         return options
-    if precision == "mxfp8":
-        if type(planner) not in (HotReplicaPlanner, MoonEPPlanner):
-            raise ValueError("MXFP8 HotReplica requires the built-in planner or MoonEPPlanner")
-    elif precision != "bf16":
+    if precision not in ("bf16", "mxfp8"):
         raise ValueError("HotReplica requires BF16 or MXFP8 precision")
     if ep_size <= 1:
         raise ValueError("HotReplica requires an explicit EP group with more than one rank")
@@ -79,28 +74,13 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     return options
 
 
-def _use_device_planner(tuning, precision, device):
-    """Keep legacy host plans for custom placement and exact BF16 without ordered bands."""
-    planner = tuning.expert_placement
-    if planner is None:
-        return False
-    if precision == "bf16" and tuning.route_mode == "bounded_device":
-        if type(planner) not in (HotReplicaPlanner, MoonEPPlanner):
-            raise ValueError("Bounded BF16 HotReplica requires HotReplicaPlanner or MoonEPPlanner")
-    if device or precision == "mxfp8" or tuning.route_mode == "bounded_device":
-        return True
-    if isinstance(planner, MoonEPPlanner):
-        return True
-    return type(planner) is HotReplicaPlanner and planner.preserve_token_order  # pylint: disable=unidiomatic-typecheck
-
-
 def resolve_replica_options(
-    tuning: MegaMoeTuningOptions, precision: str, ep_size: int, num_experts: int, *, device: bool, indexed: bool,
+    tuning: MegaMoeTuningOptions, precision: str, ep_size: int, num_experts: int, *, indexed: bool,
 ) -> dict[str, Any]:
     """Resolve the planner and verify its EP placement."""
     planner = tuning.expert_placement
-    if planner is not None and not isinstance(planner, (BasePlanner, MoonEPPlanner)):
-        raise TypeError("expert_placement must be a BasePlanner or MoonEPPlanner or None")
+    if planner is not None and type(planner) not in (HotReplicaPlanner, MoonEPPlanner):
+        raise TypeError("expert_placement must be a HotReplicaPlanner or MoonEPPlanner or None")
     if tuning.replica_bank not in ("shared", "dedicated"):
         raise ValueError("replica_bank must be shared or dedicated")
     if tuning.replica_bank == "dedicated" and planner is None:
@@ -116,7 +96,7 @@ def resolve_replica_options(
             raise ValueError("device_route_receive_factor requires HotReplicaPlanner or bounded_device MoonEPPlanner")
         factor = _capacity_factor("device_route_receive_factor", factor)
     placement_options["device_route_receive_factor"] = factor
-    placement_options["device_replica_planner"] = _use_device_planner(tuning, precision, device)
+    placement_options["device_replica_planner"] = planner is not None
     placement_options["ordered_replica"] = isinstance(planner, MoonEPPlanner)
     placement_options["indexed_moonep"] = indexed and placement_options["ordered_replica"]
     return placement_options
@@ -132,8 +112,6 @@ def _minimum_replica_percent(home, slots):
 
 def _resolve_hot_budget(spec, home):
     """Infer the device HotReplica slot count or live receive factor."""
-    if spec["cross_node_cost"] is not None:
-        raise ValueError("Device HotReplica does not support cross_node_cost")
     slots, percent = spec["replica_slots_per_rank"], spec["receive_percent"]
     if percent is None:
         percent = spec["receive_percent"] = 125 if slots is None else _minimum_replica_percent(home, slots)
@@ -146,7 +124,7 @@ def _resolve_hot_budget(spec, home):
     spec["device_route_receive_factor"] = percent / 100
 
 
-def resolve_replica_receive_bound(spec: dict[str, Any], planner: BasePlanner | MoonEPPlanner) -> None:
+def resolve_replica_receive_bound(spec: dict[str, Any], planner: HotReplicaPlanner | MoonEPPlanner) -> None:
     """Keep placement policy separate from the bounded workspace reservation."""
     home = spec["num_experts"] // spec["ep_size"]
     if isinstance(planner, HotReplicaPlanner):

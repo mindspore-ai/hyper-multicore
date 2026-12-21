@@ -1,50 +1,40 @@
 # HotReplica 设计
 
-HotReplica 根据逻辑路由计数在 Host 或设备上规划执行配额。MegaMoE 将其物化为物理执行槽，并把副本权重搬运、token 通信与梯度归并纳入同一执行流水。公开接口与支持范围见 [HotReplica](../hot_replica.md)。
+HotReplica 在设备上将逻辑路由计数转换为物理专家槽配额。MegaMoE 将副本权重搬运、token 通信与梯度归并纳入同一执行流水。公开接口和支持范围见 [HotReplica](../hot_replica.md)。
 
 ## 设计目标与整体结构
 
-规划器估计最繁忙 rank 的计算与接收负载，并计入权重复制和梯度归并的成本。自动模式可以保留原属布局。执行器保持逻辑专家、源 token、概率和参数归属不变，利用投影级就绪事件和分块 dW 通知掩盖通信。成本估计依赖形状和实际路由，部分负载仍可能变慢。
+两种规划器共享物理路由和后端执行协议。`HotReplicaPlanner` 在槽数和接收容量约束下减少峰值，允许保留原属布局。`MoonEPPlanner` 按原生顺序分配配额。两者都保留逻辑专家、源 token、概率与参数归属。
 
 新旧入口先在构造阶段解析成同一份执行配置。这里确定通信精度、归约顺序和调度方式，再按 EP 拓扑计算槽位与接收上界。保留是否显式要求融合的标记，用于区分工作空间不足时应报错还是改用独立设备规划。首次调用按输入所在设备绑定权重布局和梯度协议，所有成员确认成功后才发布共享资源。
 
 | 层次 | 输入 | 输出与职责 |
 | --- | --- | --- |
 | 路由统计 | 各 source 有序 Top-K 路由 | EP 组逻辑计数、接收峰值与拓扑约束。 |
-| Host Planner | 逻辑计数、形状、拓扑、成本与容量策略 | 不可变逻辑配额或保持原属（不持有设备资源）。 |
 | 设备规划器 | 设备端逻辑计数、借入槽预算、可达性与接收倍率 | 选择 K64 切点和副本边，生成物理计数与映射。 |
 | 放置物化 | 逻辑配额、实际路由 | 物理槽映射、逐 source 配额、虚拟专家 ID 与通信元数据。 |
 | MegaMoE 执行 | 物理路由、原属参数、资源约束 | 准入校验、绑定 workspace 与副本 bank、完成前反向与梯度归并。 |
 
 ```mermaid
 flowchart TD
-    A[EP 逻辑路由统计] -->|A3 BF16 旧入口或自定义策略| B[Host Planner]
-    A -->|A3 和 950 的 BF16 或 950 的 MXFP8| K[设备规划与物理计数校验]
-    K -->|有界| F
+    A[EP 逻辑路由统计] --> K[设备规划与物理计数校验]
+    K -->|有界| F[绑定副本并执行 MegaMoE]
     K -->|精确| L[按物理计数摘要准备空间] --> F
-    K -->|失败| I
-    B --> C{选择原属布局?}
-    C -->|是| H[普通 MegaMoE]
-    C -->|否| D[物化并验证物理路由]
-    D --> E{资源与协议校验通过?}
-    E -->|是| F[绑定副本并执行 MegaMoE]
-    E -->|否| G{布局可选且原属布局满足硬约束?}
-    G -->|是| H
-    G -->|否| I[报告错误]
+    K -->|失败| I[报告错误]
     F --> J[结果还原与梯度归并]
-    H --> J
 ```
 
-Host 规划的可选布局在副本缓冲或 workspace 分配超出堆预算，或训练所选 partial dW 缺少融合回传协议时，可以回到原属布局。
-回退后重新验证并准备原属 workspace。强制布局遇到上述失败时直接报错。无效输入、EP 配额不一致或不支持的设备也直接报错。
+未启用规划器时走普通 MegaMoE。启用后空表和活跃副本复用同一执行协议，避免把设备计数读回主机后切换执行器。资源准入失败时直接报告错误。
 
 ## 设备规划
 
-`MegaMoeRoutingOptions` 只描述策略、路由上界和传输格式。构造阶段将它与执行预设解析成资源规格，全组核对策略标识、槽数、倍率、精度和传输模式。首次绑定还需核对制品能力和可达性。Host 自定义策略的对象与设备规划输入分离。
+构造时将路由选项与执行预设解析为统一配置，全组校验策略、槽数、倍率、精度和传输模式。首次绑定还需核对制品版本和设备可达性。
 
 `DevicePlacement` 管理一次逻辑计数交换、设备落位、精确或有界的空间决策和物理元数据。每次前向生成一份物理计划，反向可直接使用它。设备规划器只长期持有拓扑与约束。权重发布和梯度归并使用按需租用的对称缓冲区，已经释放的租约不能充当重算快照。MXFP8 融合路径在核内执行同样的规划规则，独立缓存拓扑输入。
 
-内置 HotReplicaPlanner 按全组逻辑计数规划，每卡先尝试借入一个专家，同一原属卡可借出多个。整段 Push 可按来源交换和分段接收。容量不足时按来源顺序用多槽切分，内部切点按 64 行对齐。两条路径共享固定宽度执行图，空槽只占空间。传输前校验行数守恒、映射区间和各卡接收量。
+`HotReplicaPlanner` 按全组逻辑计数规划。A3 BF16 在有多个槽时先尝试把最重 rank 的热点专家后缀移到可达且最冷的 rank，目标为平均行数的 65/64 与接收上限的较小值。切分保留 64 行对齐的原属前缀，优先保护硬上限。借出卡不同时借入。若不能满足目标，丢弃临时结果并从原始计数重新匹配。
+
+通用匹配每卡先尝试借入一个专家，同一原属卡可借出多个。容量不足时按来源顺序用多槽切分，内部切点按 64 行对齐。空槽仅占空间。传输前校验行数守恒、映射区间和各卡接收量。
 
 多槽修复先按相同分块分配。若最后一个槽位只能装下同一专家的一段，规划器可将相邻的段合并，再按接收卡的实际余量放置。多卡同时超限时还会尝试只迁移超出目标的后缀，保留 K64 对齐的原属前缀。每次重试都从原始计数重建，保留先前已成功的方案及归约顺序。
 
@@ -108,23 +98,9 @@ Pull 在扩容后将逻辑排列写入共享源区，持有该区直到前向调
 
 因此当 M 达到阈值时预留 `M + 127H` 即可，否则预留 M。设备对本轮实际平均行数的两倍校验仍然成立，因为启用取整时平均行数至少为 `192H`。显式倍率只覆盖预留硬限，不参与匹配和切分，变长输入仍使用相同的落位规则。
 
-## A3 BF16 Host 放置模型与成本决策
+## BF16 副本通信与计算重叠
 
-- **逻辑与物理映射**：设 EP=P、总专家 E、每 rank 原属 L=E/P。每个逻辑专家有唯一 owner；guest 槽仅为临时物理执行位。对每个 source 与逻辑专家，分配到 owner 及 guest 槽的行数之和须等于 `C[s, e]`。槽上限、空槽零行、逐位置逻辑身份守恒与全组一致均为硬约束。
-- **成本模型**：内置 BF16 planner 将计算（训练按 18·H·I、前向按 6·H·I 换算）、固定启用开销与副本传输换算为等效 GEMM 行数：
-
-```text
-delta = (candidate_peak_rows - home_peak_rows) * compute_cost + setup_cost + transfer_cost
-transfer_cost = sum(max(owner_price * peak_sent, guest_price * peak_received) for each phase)
-```
-
-其中 `peak_sent`/`peak_received` 为乘以跨节点倍率后的副本边权峰值，系数来自既定 BF16 校准。自动策略先判断理想均衡能否偿付启用开销，再比较原属、单槽与多槽候选；显式 `device_route_receive_factor` 超限时优先满足硬上限，必要时触发容量修复搜索。
-
-- **搜索与物化**：内置策略依据原属峰值与拓扑边权构造离散水填目标及均值/硬上限候选，执行前缀搜索比较全组峰值与传输开销，代价相近时依次比较物理槽宽度、边权、移动数与峰值。配额依源本地性与固定顺序逐 source 生成；Native Host（C++）与 Python 保持一致规划语义。
-
-## A3 BF16 执行适配
-
-- **前向通算重叠**：原属与 guest 槽进入同一物理计划，原属权重立即可用，guest 的 W13 / W2 按消费顺序分别做投影级权重就绪等待，避免全局前置屏障。Push/Pull 仅改变分发方向，不改变权重与归属合同。
+A3 与 Ascend 950 的 BF16 后端共用核内预取。每次调用传入角色表、对称内存地址、投影大小与完成标志。设备握手后，偶数 AIV 按出边和条带分工，用双缓冲 MTE 搬运投影。前向优先 W13，反向优先 W2，与 MXFP8 使用相同的首用顺序。单条边的各条带完成后，组长发布本投影的就绪信号。原属槽直接读取本地权重，借入槽在首次读取对应投影时等待。各卡先发出接收许可，再等待对端许可。兼具借入和借出角色时，先完成自身发布，最后确认本卡借入已完成。
 
 ```mermaid
 flowchart LR
@@ -134,14 +110,9 @@ flowchart LR
     W1 --> W2[复制 W2] --> G2
 ```
 
-- **反向投影与梯度归并**：反向按 W2、W13 顺序准备权重（可复用已确认驻留或快照）。各物理槽对本槽 token 完成完整归约后按 band（输出矩阵分段，非未归约 split-K）写出 BF16 或 FP32 partial；owner 待所有 partial 就绪后以 FP32 固定顺序归并并写回参数梯度，再发 ACK 释放 guest 存储。训练态（含 checkpoint 首次无梯度前向）要求融合 dW band 协议，普通无梯度可执行 staged 预取。
+反向能复用当前绑定仍驻留的投影时省去搬运。其余情况重新发布权重。每个物理槽完成相应输出行的完整 TN 归约后发布一个梯度分段，原属卡在约定次序下累加部分和并向借入卡确认。空原属专家的初始化与 FP32 临时区按梯度协议处理。跨调用的驻留判断只对同一个绑定有效。
+
 - **A3 compact 反向调度**：Cube 按完整投影阶段执行。为 owner 预留梯度归并核后，按剩余 Vector 工作核数和每核可扫描深度检查队列覆盖范围。若无法覆盖全部任务，Vector 工作队列先排派发任务，避免对端等待的派发被依赖同一投影的激活或回传任务挡住。能覆盖时保留交错顺序。
-
-## A3 BF16 Host 资源、重算与诊断
-
-- **资源与生命周期**：提交前独立校验接收行数、物理堆预算与梯度协议；原属与副本共享 workspace，副本 bank 支持 shared/dedicated；执行租约维护 stream 顺序、代际计数与 SHMEM 堆重建重绑（通用机制见 [MegaMoE 设计](mega_moe_design.md#状态与资源生命周期)）。
-- **激活重算**：每次 checkpoint 持有独立记录，校验参数逻辑版本、有序路由与 EP 一致性；非重入须确认原布局，重入未命中可重规划。布局重放、权重复用与激活复用分层校验。
-- **诊断统计（`PlacementResources.statistics`，内部维护用）**：`invocations`（进入选择）、`placement_candidates`（进入绑定校验）、`heap_rejections` / `protocol_rejections`（堆/协议拒绝）、`placements` / `*_bindings`（实际提交前向及按模式计数）、`route_replays` / `route_replay_misses`、`skipped_recomputes`。Profiler 关注权重等待、梯度归并及 ACK；Dump 差异见 [分布式采集](../diagnostics.md#分布式采集)。
 
 ## 后端实现说明与源码索引
 
@@ -153,8 +124,7 @@ A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 parti
 | 放置策略与接收预算 | [config.py](../../hyper_multicore/modules/mega_moe/hot_replica/config.py) |
 | 跨精度设备落位与缓冲区 | [device_route.py](../../hyper_multicore/modules/mega_moe/hot_replica/device_route.py)、[pool.py](../../hyper_multicore/modules/mega_moe/hot_replica/pool.py) |
 | BF16 角色与重放 | [bf16_device.cpp](../../hyper_multicore/modules/mega_moe/hot_replica/csrc/bf16_device.cpp)、[replay.py](../../hyper_multicore/modules/mega_moe/backends/bf16/replay.py) |
-| 自定义策略 | [experimental](../../hyper_multicore/experimental/__init__.py)、[planner/api.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/api.py) |
-| 内置策略与 Native 搜索 | [planner/hot_replica.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/hot_replica.py)、[planner/receive.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/receive.py) |
+| 设备规划与降峰 | [replica_planning.h](../../hyper_multicore/ops/common/mega_moe/replica_planning.h)、[replica_balance.h](../../hyper_multicore/ops/common/mega_moe/replica_balance.h) |
 | 物化校验与资源准入 | [placement.py](../../hyper_multicore/modules/mega_moe/hot_replica/placement.py)、[bf16/resources.py](../../hyper_multicore/modules/mega_moe/hot_replica/bf16/resources.py) |
 | 投影就绪与梯度回传 | [bf16/pipeline.py](../../hyper_multicore/modules/mega_moe/hot_replica/bf16/pipeline.py)、[replica_gradient_bands.h](../../hyper_multicore/ops/common/mega_moe/replica_gradient_bands.h) |
-| 重算记录 | [checkpoint.py](../../hyper_multicore/modules/mega_moe/hot_replica/checkpoint.py) |
+| BF16 核内预取 | [bf16_replica_prefetch.h](../../hyper_multicore/ops/common/mega_moe/bf16_replica_prefetch.h) |

@@ -35,7 +35,7 @@ from hyper_multicore.diagnostics import dumper, profiler
 - **公开稳定 API** 包括 [MegaMoE](../docs/mega_moe.md) 的 `MegaMoeExperts`、`MegaMoeNumericsOptions`、`SwiGLUParameters`、`SiTUGLUParameters`，以及 [HotReplica](../docs/hot_replica.md) 的 `MegaMoeRoutingOptions`、`HotReplicaPlanner` 和 `MoonEPPlanner`。
 - **实验性框架扩展**：`MegaMoeExperts.forward` 的 `weight_grad_buffers` 和 `routed_up_offload` 由框架适配器按调用提供，协议可能变化。见[训练框架回调](../docs/mega_moe.md#训练框架回调)。
 - **公开入口（不承诺跨版本兼容）**：`MegaGate`、`MegaMhc`、`MegaMoeRecomputeOptions` 与诊断采集接口（`profiler`、`dumper`、`schedule`）。`MegaKernelDiagnostics` 用于组件接入诊断运行时，见[诊断设计](../docs/design/diagnostics_design.md#组件接入)。
-- **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions`、`MegaMoeSchedulerOptions`、`MegaMoePriorityOptions` 和自定义 Host 放置协议（`BasePlanner`、`PlacementRequest`、`ExpertPlacement`），字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
+- **公开实验 API**：`hyper_multicore.experimental` 中的 `MegaMoeTuningOptions`、`MegaMoeSchedulerOptions`、`MegaMoePriorityOptions`，字段与默认策略可能随版本调整，配置见[MegaMoE 调优配置](../docs/mega_moe.md#公开实验性调优配置)。
 
 ## 阅读源码
 

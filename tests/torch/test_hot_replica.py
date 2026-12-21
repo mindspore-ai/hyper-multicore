@@ -51,13 +51,12 @@ def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, la
     monkeypatch.setenv("HOT_REPLICA_DISPATCH_MODE", dispatch_mode)
     monkeypatch.setenv("HOT_REPLICA_WEIGHT_LAYOUT", layout)
     monkeypatch.setenv("HOT_REPLICA_SELECTIVE", str(int(selective)))
-    monkeypatch.setenv("HYPER_MULTICORE_HOT_REPLICA_CHECKPOINT_BYTES", str(2 << 30))
     _run(monkeypatch, tmp_path, "test_placement_checkpoint_and_close")
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
-    """Exercise non-reentrant layout reuse and all-rank input rejection on two A3 devices."""
+    """Exercise non-reentrant replanning and all-rank input rejection on two A3 devices."""
     _run(monkeypatch, tmp_path, "test_nonreentrant_checkpoint_replay")
 
 

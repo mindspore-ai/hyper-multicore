@@ -29,7 +29,7 @@
 #endif
 #include "common/mega_moe/task_options.h"
 #include "common/mega_moe/routing_probabilities.h"
-#include "common/mega_moe/replica_weight_ready.h"
+#include "common/mega_moe/bf16_replica_prefetch.h"
 #include "common/mega_moe/replica_gradient_bands.h"
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(__DAV_CUBE__)
@@ -67,6 +67,14 @@ class KernelWorker : public KernelWorkerBase<KernelWorker, VectorWorkerPolicy::L
     offsetof(GMMTilingData, mmTilingData) + offsetof(TCubeTiling, Ka));
   static constexpr int64_t GMM_MATMUL_K_FIELDS_BYTES =
     offsetof(TCubeTiling, singleCoreK) + sizeof(int32_t) - offsetof(TCubeTiling, Ka);
+
+  __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DeviceDiagnosticMode,
+                                      CycleTraceRecorder &) {
+    if (has_ready) this->WaitForDeviceReady(meta);
+#if HMC_BF16_REPLICA_ENABLED && !defined(__DAV_C220_CUBE__) && !defined(__DAV_CUBE__)
+    MulticoreMoE::prefetch::Run(replica_launch_, this->worker_id_, this->core_num, true, replica_trace_);
+#endif
+  }
 
   __aicore__ inline void RunBackward() {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510)

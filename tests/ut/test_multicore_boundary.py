@@ -41,18 +41,18 @@ import sys
 import hyper_multicore
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
+    HotReplicaPlanner, MegaMoeTuningOptions,
 )
 import hyper_multicore.experimental as experimental
 from hyper_multicore import MegaMoeRoutingOptions, MoonEPPlanner
 assert hyper_multicore.HotReplicaPlanner is HotReplicaPlanner
 assert MoonEPPlanner is experimental.MoonEPPlanner
 assert {"HotReplicaPlanner", "MoonEPPlanner", "MegaMoeRoutingOptions"}.isdisjoint(experimental.__all__)
-assert {"BasePlanner", "PlacementRequest", "ExpertPlacement"}.issubset(experimental.__all__)
+assert {"BasePlanner", "PlacementRequest", "ExpertPlacement"}.isdisjoint(experimental.__all__)
 assert MegaMoeRoutingOptions(planner=MoonEPPlanner()).token_bound is None
 assert not hasattr(hyper_multicore, 'BasePlanner')
-assert isinstance(HotReplicaPlanner(), BasePlanner)
-assert ExpertPlacement and PlacementRequest
+assert not hasattr(HotReplicaPlanner(), "plan")
+assert not hasattr(experimental, "ExpertPlacement")
 assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
 assert not hasattr(hyper_multicore, 'BasePlanner')

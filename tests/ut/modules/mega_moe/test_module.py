@@ -358,8 +358,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                 placed = torch.tensor([[0, n, HOME_PREFIX, n//2, 0, 0, n//2], [0, 0, HOME_PREFIX, 0, 0, 0, 0]])
                 split = torch.tensor([[0, n, 0, 3*n//4, 0, 0, n//4], [0, 0, 0, 0, 0, 0, 0]])
                 planner = Mock()
-                planner.prepare.return_value = (split,)
-                outputs, bands, summary = _exact_geometry(planner, gathered, (placed,), spec, True)
+                planner.prepare.side_effect = [(placed,), (split,)]
+                outputs, bands, summary = _exact_geometry(planner, gathered, spec, True)
                 self.assertEqual((bands, summary.plan_tokens, summary.maximum), (n <= 128, expected, peak))
                 self.assertIs(outputs[0], placed if bands else split)
                 self.assertEqual(gathered[0, 2].item(), HOME_PREFIX if bands else 0)

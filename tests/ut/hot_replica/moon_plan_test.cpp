@@ -6,6 +6,7 @@
 #include <vector>
 #include "mega_moe/guest_bands.h"
 #include "mega_moe/moon_ep_plan.h"
+#include "mega_moe/replica_balance.h"
 
 struct Array {
     int32_t *data;
@@ -120,7 +121,32 @@ static void CheckVariableTokens() {
     assert(retained[0] == 64 && begin == std::vector<int>({0, 192, 128, 64}));
 }
 
+static void CheckBandBalance() {
+    // Two tied owners need one transfer each. Neither may also be a guest.
+    int totals[] = {256, 256, 256, 256, 0, 0, 0, 0};
+    int retained[8]{}, loads[4]{}, used[4]{}, ids[8]{}, first[8]{}, last[8]{}, access[16]{};
+    hyper_multicore::moe_route::ReplicaBalance<Array> plan{
+        {retained}, {loads}, {used}, {{ids}, {first}, {last}, 4, 2, 2}};
+    assert(!plan.Build({totals}, {access}, 256));
+    std::fill_n(access, 16, 1);
+    assert(plan.Build({totals}, {access}, 256));
+    for (int i = 0; i < 4; ++i) {
+        assert(loads[i] == 256);
+        assert(ids[i] == -1);
+    }
+    // Splitting a single hot expert over both guests keeps adjacent K64 ranges.
+    int single[] = {768, 0, 256, 0, 0, 0, 0, 0};
+    assert(plan.Build({single}, {access}, 256));
+    assert(retained[0] == 256);
+    assert(ids[4] == 0 && first[4] == 512 && last[4] == 768);
+    assert(ids[6] == 0 && first[6] == 256 && last[6] == 512);
+    assert(!plan.Build({single}, {access}, 255));
+    assert(plan.Build({single}, {access}, 768));
+    for (int id : ids) assert(id == -1);
+}
+
 int main() {
+    CheckBandBalance();
     CheckVariableTokens();
     CheckFullReceiver();
     CheckExcessOnly();

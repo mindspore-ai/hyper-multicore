@@ -6,6 +6,7 @@
 #include "replica_validation.h"
 #include "guest_bands.h"
 #include "replica_cuts.h"
+#include "replica_balance.h"
 #include "moon_ep_plan.h"
 
 namespace hyper_multicore::moe_route {
@@ -240,6 +241,22 @@ __aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32
     Store(reduced, totals, 2);
 }
 
+// A3 BF16 returns partials in bands. Spend available guest slots on a
+// near-mean plan before the single-guest and mandatory repair paths.
+__aicore__ inline bool TryBalance(ReplicaCapacityPlan<LocalTensor<int32_t>> plan, LocalTensor<int32_t> totals,
+                                  LocalTensor<int32_t> access, LocalTensor<int32_t> logical,
+                                  LocalTensor<int32_t> loads, int64_t sum, int32_t limit) {
+#if defined(HMC_UTILITY_ARCH) && HMC_UTILITY_ARCH == 2201
+    if (plan.slots == 1 || sum == 0) return false;
+    ReplicaBalance<LocalTensor<int32_t>> balance{logical, loads, loads[Aligned(plan.peers)], plan};
+    const int64_t divisor = 64LL * plan.peers;
+    const int64_t target = (sum * 65 + divisor - 1) / divisor;
+    return balance.Build(totals, access, target < limit ? static_cast<int32_t>(target) : limit);
+#else
+    return false;
+#endif
+}
+
 template <bool Indexed = false>
 __aicore__ inline void DecideReplicaPlan(
     GM_ADDR node_ids, GM_ADDR mte_edges, GM_ADDR copy_table, GM_ADDR local_map,
@@ -286,8 +303,11 @@ __aicore__ inline void DecideReplicaPlan(
         return;
     }
     bool multi = false;
-    const auto limit = MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap,
-                                     receive_percent, multi);
+    const int32_t limit = ReplicaReceiveLimit(sum, peers, receive_percent, cap);
+    const bool balanced = TryBalance(plan, totals, access, logical, loads, sum, limit);
+    if (!balanced) {
+        MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap, receive_percent, multi);
+    }
     if (multi) {
         // Reuse the input row, transfer order and load scratch. All three
         // are dead after matching. No additional GM, UB or host decision.
@@ -302,7 +322,7 @@ __aicore__ inline void DecideReplicaPlan(
         if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
         for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
     } else {
-        if (!plan.Fit(totals, access, loads, logical, limit, cap, receive_percent)) AscendC::Trap();
+        if (!balanced && !plan.Fit(totals, access, loads, logical, limit, cap, receive_percent)) AscendC::Trap();
         // Suppress the narrow source-spreading pass. A negative keep
         // never denotes a valid K64 prefix.
         for (int32_t g = 0; g < peers; ++g) copies.SetValue(g, -1);

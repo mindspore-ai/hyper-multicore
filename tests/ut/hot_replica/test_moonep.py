@@ -131,7 +131,7 @@ def test_device_policy_on_host(tmp_path):
     """Run the same allocation code against tie, alignment and reachability cases."""
     base = Path("hyper_multicore/ops/common/mega_moe")
     for rel in ("contracts/moe_inline.h", "contracts/mx_row_wave.h", "guest_bands.h",
-                "replica_capacity.h", "moon_ep_plan.h"):
+                "replica_capacity.h", "replica_balance.h", "moon_ep_plan.h"):
         dest = tmp_path / base.name / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(native_source(base / rel, tmp_path).read_bytes())

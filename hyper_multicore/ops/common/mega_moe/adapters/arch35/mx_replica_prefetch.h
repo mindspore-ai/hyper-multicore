@@ -150,7 +150,7 @@ __aicore__ inline void SendMxProjections(const MxWeightBatch &batch, bool backwa
   const uint32_t sources[4] = {backward ? 11U : 5U, backward ? 29U : 23U,
                                backward ? 7U : 9U, backward ? 25U : 24U};
   for (uint32_t index = 0; index < 2; ++index) {
-    const uint32_t projection = backward ? 1 - index : index;
+    const uint32_t projection = MulticoreMoE::ReplicaProjection(backward, index);
     batch.Send(projection, sources);
   }
 }

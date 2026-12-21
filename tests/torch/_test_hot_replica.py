@@ -34,33 +34,25 @@ from hyper_multicore import (
 from hyper_multicore.torch import ops as multicore_ops
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
-from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
-)
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement
-from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
-from hyper_multicore.modules.mega_moe.hot_replica.planner.plan import ExpertReplicaConfig
-from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import as_placement
-from hyper_multicore.modules.mega_moe.hot_replica.planner.receive import select_replica_plan
 from tests.torch._test_mega_moe_device_route import _reject_route_readback
 from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 
 
-class SkewPlanner(BasePlanner):
-    """Replicate when peak load reaches 125% of average load."""
+@contextmanager
+def _capture_placements():
+    """Record the real device plan for assertions outside the measured invocation."""
+    original = DeviceBF16Placement.bind_device
+    placements = []
 
-    def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
-        """Choose a deterministic skew plan for the test routes."""
-        counts = request.counts_by_source
-        ranks, experts = len(counts), len(counts[0])
-        if request.total_rows == 0 or 4 * ranks * request.maximum_received < 5 * request.total_rows:
-            return None
-        target = (request.total_rows + ranks - 1) // ranks
-        plan = select_replica_plan(counts, ExpertReplicaConfig(experts, ranks, experts // ranks),
-                                   soft_target=target)
-        self.last_placement = None if plan is None else as_placement(plan)
-        return self.last_placement
+    def bind(self, placement, bands, moon):
+        placements.append(placement)
+        return original(self, placement, bands, moon)
+
+    with patch.object(DeviceBF16Placement, "bind_device", bind):
+        yield placements
 
 
 @contextmanager
@@ -199,7 +191,7 @@ def test_device_replica_training():
                     _compare(actual, reference, rtol=.02, atol=.002)
                 owner = op._resource_group.resources.placement  # pylint: disable=protected-access
                 assert owner.replica_slots_per_rank == 3
-                assert owner.pool.statistics["device_gradient_tables"] == len(batches) + 1
+                assert owner.pool.statistics["fused_gradient_returns"] == len(batches) + 1
                 assert owner.pool.statistics["device_publications"] >= len(batches)
         _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
 
@@ -499,13 +491,14 @@ def _check_replica_trace(trace, rank, copies_by_rank, home):
             _check_guest_weight_waits(events, projection, gmm, home)
             assert events["backward", f"ReplicaDW{projection}GuestAckWait"]
         else:
+            assert events["forward", f"ReplicaW{projection}WeightPut"]
             waiting = events["backward", f"ReplicaDW{projection}LongestBandReadyWait"]
             assert waiting and all(args["rank"] == rank and args["owner_id"] in physical_owners for args in waiting)
             assert events["backward", f"ReplicaDW{projection}AckPublish"]
 
 
 def _check_replica_dump(op, inputs, ids, upstream, result_dir, rank, reference):
-    """Reject active forward dumps, skip late captures, and retain ordinary capture."""
+    """Reject forward dumps even when the device plan is empty and skip late captures."""
     owner = op._resource_group.resources.placement  # pylint: disable=protected-access
     forward = dumper.DumpConfig(result_dir / "forward", ranks=0, directions="forward", roles="final_output")
     with (dumper.dump(forward) if rank == 0 else nullcontext()):
@@ -530,12 +523,9 @@ def _check_replica_dump(op, inputs, ids, upstream, result_dir, rank, reference):
     placements = owner.statistics["placements"]
     home_ids = ids - ids.shape[1] if rank == 0 else ids
     with dumper.dump(balanced) as capture:
-        _train(op, home_ids, inputs, upstream)
-    assert len(capture.last_manifest_paths) == (1 if rank == 0 else 0)
-    if rank == 0:
-        manifest = json.loads(capture.last_manifest_paths[0].read_text())
-        assert {call["direction"] for call in manifest["invocations"]} == {"forward", "backward"}
-    assert owner.statistics["placements"] == placements
+        with pytest.raises(RuntimeError, match="Active HotReplica does not support Tensor Dump"):
+            _train(op, home_ids, inputs, upstream)
+    assert not capture.last_manifest_paths and owner.statistics["placements"] == placements
 
 
 def test_placement_diagnostics():
@@ -551,26 +541,25 @@ def test_placement_diagnostics():
         inputs, upstream = (x, probs, w13, w2), torch.randn_like(x)
         numerics = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")
         for mode in ("push", "pull"):
-            planner = SkewPlanner()
+            planner = HotReplicaPlanner()
             with closing(_expert(hidden, intermediate, home, home, planner, numerics=numerics,
                                  dispatch_mode=mode)) as op:
                 reference = _train(op, ids, inputs, upstream)
                 _check_replica_dump(op, inputs, ids, upstream, result_dir / f"{mode}-dump", rank, reference)
-                with profiler.profile() as capture:
+                with _capture_placements() as placements, profiler.profile() as capture:
                     observed = _train(op, ids, inputs, upstream)
                 _compare(observed, reference)
                 trace = capture.export_chrome_trace(result_dir / f"{mode}-rank{rank}-trace.json")
-                _check_replica_trace(trace, rank, planner.last_placement.copies_by_rank, home)
+                _check_replica_trace(trace, rank, placements[0].copies.tolist(), home)
                 owner = op._resource_group.resources.placement  # pylint: disable=protected-access
                 assert owner.statistics["placements"] == owner.statistics["fp32_band_bindings"] == 4
         _receipt(rank)
 
 
-def _check_checkpoint_placement(op, dispatch_mode, layout, expected_skips):
+def _check_checkpoint_placement(op, dispatch_mode, layout):
     """Check the active protocol and keep the bank for the close assertion."""
     owner = op._resource_group.resources.placement  # pylint: disable=protected-access
-    assert owner.statistics["route_replays"] == 1
-    assert owner.statistics["skipped_recomputes"] == expected_skips
+    assert owner.statistics["invocations"] == owner.statistics["placements"] == 2
     assert owner.pool is not None, "The hot route must admit a replica"
     assert owner.pool.statistics["fused_gradient_returns"] == 1
     spec = owner.parent.spec
@@ -608,16 +597,14 @@ def test_placement_checkpoint_and_close():
             def _run(h, p, w13, w2):
                 return op(h, ids, p, expert_weights=(w13, w2))
 
-            wrapped = wrap_checkpoint(_run, lambda: 1, prepare_replay=True)
-            out = checkpoint(wrapped, *leaves, use_reentrant=True)
+            out = checkpoint(_run, *leaves, use_reentrant=True)
             out.backward(upstream)
             observed = tuple(t.detach().cpu() for t in (out, *(value.grad for value in leaves)))
             _compare(observed, reference, rtol=.02, atol=.002)
-            pool = _check_checkpoint_placement(op, dispatch_mode, layout, int(not selective))
+            pool = _check_checkpoint_placement(op, dispatch_mode, layout)
             del out
         assert pool.closed
-        _receipt(rank, dispatch_mode=dispatch_mode, layout=layout,
-                 route_replays=1, skipped_recomputes=int(not selective))
+        _receipt(rank, dispatch_mode=dispatch_mode, layout=layout, placements=2)
 
 
 def test_nonreentrant_checkpoint_replay():
@@ -634,24 +621,26 @@ def test_nonreentrant_checkpoint_replay():
         upstream = torch.randn_like(x)
         reference = None
         for supplied in (None, counts):
-            with closing(_expert(hidden, intermediate, 4, 2, SkewPlanner())) as op:
+            with closing(_expert(hidden, intermediate, 4, 2, HotReplicaPlanner())) as op:
                 def _run(h, p, w1, w2, *, expert=op, histogram=supplied):
                     return expert(h, ids, p, expert_weights=(w1, w2), tokens_per_expert=histogram)
 
                 leaves = tuple(t.detach().requires_grad_() for t in (x, probs, *weights))
-                tape = ReplayCheckpoint(lambda: 1)
-                out = checkpoint(_run, *leaves, use_reentrant=False, context_fn=tape.contexts)
+                out = checkpoint(_run, *leaves, use_reentrant=False)
                 observed = tuple(t.detach().cpu() for t in (out, *torch.autograd.grad(out, leaves, upstream)))
                 owner = op._resource_group.resources.placement  # pylint: disable=protected-access
-                assert owner.statistics["route_replays"] == 1 and owner.statistics["skipped_recomputes"] == 0
-                assert owner.statistics["placements"] >= 1 and owner.pool is not None
+                # Non-reentrant checkpoint may stop at its last saved tensor
+                # before record_submission. Check both plans and their actual
+                # weight bindings independently of the Python forward return.
+                assert owner.statistics["invocations"] == 2 and owner.pool is not None
+                assert owner.pool.statistics["device_publications"] >= 2
                 del out
                 if supplied is None:
                     reference = observed
                 else:
                     _compare(observed, reference)
                     _check_checkpoint_count_rejections(op, (x, probs, *weights), ids, counts, rank)
-        _receipt(rank, route_replays=2)
+        _receipt(rank, route_invocations_per_graph=2)
 
 
 def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
@@ -666,19 +655,42 @@ def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
         local_counts = counts[:-1] if rank == 1 and calls == 2 else counts
         return op(hidden, ids, probs, expert_weights=(w1, w2), tokens_per_expert=local_counts)
 
-    output = checkpoint(_run, *leaves, use_reentrant=False, context_fn=ReplayCheckpoint(lambda: 1).contexts)
+    output = checkpoint(_run, *leaves, use_reentrant=False)
     with pytest.raises(ValueError, match="tokens_per_expert"):
         torch.autograd.grad(output, leaves, torch.ones_like(output))
     assert calls == 2 and placement.statistics["invocations"] == before + 1
 
 
+def _shadow_ids(placement, ids, rank, home):
+    """Independently assign stable source occurrences to the measured physical counts."""
+    owners = placement.copies.tolist()
+    width = home + placement.borrowed_capacity
+    logical = ids.cpu().reshape(-1)
+    result = torch.full_like(logical, -1)
+    counts = placement.counts_by_source[rank].tolist()
+    for expert in logical.unique().tolist():
+        matching = torch.where(logical == expert)[0]
+        destinations = [expert // home * width + expert % home]
+        destinations.extend(peer * width + home + slot for peer, row in enumerate(owners)
+                            for slot, value in enumerate(row) if expert == value)
+        offset = 0
+        for dest in destinations:
+            size = counts[dest]
+            result[matching[offset:offset + size]] = dest
+            offset += size
+        assert offset == len(matching)
+    assert torch.all(result >= 0)
+    return result.reshape_as(ids).to(ids.device)
+
+
 def _check_split_weight_gradients(geometry, rank, inputs, ids, upstream, dtype, observed):
     """Run the same physical expert partition without HotReplica, then merge the local partials."""
     hidden, probs, *weights = inputs
-    ranks = len(geometry.owners)
+    owners = geometry.copies.tolist()
+    ranks = len(owners)
     home = weights[0].shape[0]
-    virtual_ids = geometry.lower(hidden, ids, None).virtual_ids
-    copies = geometry.owners[rank]
+    virtual_ids = _shadow_ids(geometry, ids, rank, home)
+    copies = owners[rank]
 
     def gather(tensor: torch.Tensor) -> list[torch.Tensor]:
         """Gather matching physical slot tensors from each EP rank."""
@@ -693,7 +705,8 @@ def _check_split_weight_gradients(geometry, rank, inputs, ids, upstream, dtype, 
                   for expert in copies]
         operands.append(torch.cat((weight.detach(), torch.stack(guests))).requires_grad_())
     numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype=dtype)
-    shadow = _expert(hidden.shape[1], weights[1].shape[1], home + geometry.width, ids.shape[1], numerics=numerics)
+    shadow = _expert(hidden.shape[1], weights[1].shape[1], home + geometry.borrowed_capacity,
+                     ids.shape[1], numerics=numerics)
     try:
         with capture_bf16_weight_grads() as observations:
             out = shadow(hidden, virtual_ids, probs, expert_weights=tuple(operands))
@@ -703,7 +716,7 @@ def _check_split_weight_gradients(geometry, rank, inputs, ids, upstream, dtype, 
             assert partial.dtype == (torch.bfloat16 if dtype is None else torch.float32)
             peers = gather(partial)
             merged = peers[rank][:home].float()
-            for peer, row in zip(peers, geometry.owners, strict=True):
+            for peer, row in zip(peers, owners, strict=True):
                 for slot, expert in enumerate(row):
                     if expert >= 0 and expert // home == rank:
                         merged[expert % home].add_(peer[home + slot].float())
@@ -717,19 +730,19 @@ def _wide_route_ids(tokens, home, top_k, rank, device):
     rows = torch.arange(tokens, dtype=torch.int32).unsqueeze(1)
     ids = (rows + torch.arange(top_k, dtype=torch.int32)) % home
     if rank == 1:
-        for expert in range(1, home):
-            start = home - top_k + expert if expert < top_k else 0
-            ids[expert * home + start, -start % home] = expert
+        # Shift one aligned block from expert 0 to expert 8. The eighth
+        # guest must split an expert without exceeding the exact limit.
+        ids[:64 * home:home, 0] = top_k
     return ids.to(device)
 
 
-def _check_wide_binding(op, rank, home, peak, dtype):
+def _check_wide_binding(op, geometry, rank, home, peak, dtype):
     """Require both the forced token split and the configured physical return protocol."""
     owner = op._resource_group.resources.placement  # pylint: disable=protected-access
-    geometry = owner.bounded.geometry
-    assert geometry.width == 8 and geometry.peak == peak
+    counts = geometry.counts_by_source.sum(0).view(2, -1)
+    assert geometry.borrowed_capacity == 8 and counts.sum(1).max().item() == peak
     if rank == 0:
-        assert any(geometry.owner_rows[expert] for expert in geometry.owners[1] if expert >= 0)
+        assert any(counts[0, expert] > 0 for expert in geometry.copies[1].tolist() if expert >= 0)
     protocol, records_per_expert = ("bf16_band", 2) if dtype is None else ("fp32_band", 3)
     assert owner.statistics["placements"] == owner.statistics[f"{protocol}_bindings"] == 1
     assert owner.pool.bank_experts == records_per_expert * home
@@ -738,7 +751,7 @@ def _check_wide_binding(op, rank, home, peak, dtype):
 
 
 def test_wide_placement_and_hard_receive_limit():
-    """Force eight guest slots, then reject an impossible seven-slot plan."""
+    """Force eight guest slots and an exact physical receive limit."""
     tokens, hidden, intermediate, home, top_k = 2048, 512, 256, 16, 8
     receipts = []
     with _ep() as (rank, device):
@@ -754,27 +767,24 @@ def test_wide_placement_and_hard_receive_limit():
         numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
         with closing(_expert(hidden, intermediate, home, top_k, numerics=numerics)) as ordinary:
             home_reference = tuple(t.detach().cpu() for t in _train(ordinary, ids, inputs, upstream))
-        for mode, (slots, dtype) in product(("push", "pull"), ((7, None), (8, None), (8, "float32"))):
-            planner = HotReplicaPlanner(replica_slots_per_rank=slots, cross_node_cost=1.5)
+        for mode, (slots, dtype) in product(("push", "pull"), ((8, None), (8, "float32"))):
+            planner = HotReplicaPlanner(replica_slots_per_rank=slots)
             numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype=dtype)
             with closing(_expert(hidden, intermediate, home, top_k, planner, numerics=numerics,
                                  device_route_receive_factor=1.0, dispatch_mode=mode,
                                  capacity_growth_factor=1.0, initial_capacity_factor=2.5)) as op:
-                if slots == 7:
-                    with pytest.raises(ValueError, match="receive limit"):
-                        op(x, ids, probs, expert_weights=weights)
-                    continue
-                received = tuple(t.detach().cpu() for t in _train(op, ids, inputs, upstream))
+                with _capture_placements() as placements:
+                    received = tuple(t.detach().cpu() for t in _train(op, ids, inputs, upstream))
                 _compare(received, home_reference, rtol=.02, atol=.002)
-                geometry, protocol = _check_wide_binding(op, rank, home, tokens * top_k, dtype)
+                geometry, protocol = _check_wide_binding(op, placements[0], rank, home, tokens * top_k, dtype)
                 if dtype not in references:
                     _check_split_weight_gradients(
                         geometry, rank, inputs, ids, upstream, dtype, received[-2:])
                     references[dtype] = received
                 else:
                     _compare(received, references[dtype])
-                receipts.append({"mode": mode, "protocol": protocol, "actual_slots": geometry.width,
-                                 "peak_rows": geometry.peak, "fused_returns": 1})
+                receipts.append({"mode": mode, "protocol": protocol, "actual_slots": geometry.borrowed_capacity,
+                                 "peak_rows": tokens * top_k, "fused_returns": 1})
         _receipt(rank, placements=receipts)
 
 
@@ -836,7 +846,7 @@ def test_multirank_weight_publication_and_gradient_return():
         assert dist.get_world_size() == 2
         ep_group = dist.new_group(ranks=(1, 0))
         rank, global_rank = dist.get_rank(ep_group), dist.get_rank()
-        planner = HotReplicaPlanner(replica_slots_per_rank=1, cross_node_cost=1.5)
+        planner = HotReplicaPlanner(replica_slots_per_rank=1)
         options = {"group": ep_group, "capacity_growth_factor": 1.0, "initial_capacity_factor": 2.5,
                    "numerics": MegaMoeNumericsOptions(apply_probs_before_fc2=True)}
         results = []
@@ -855,14 +865,15 @@ def test_multirank_weight_publication_and_gradient_return():
                 ids = torch.zeros((256, 1), dtype=torch.int32, device=device)
                 upstream = torch.randn((256, 512), generator=gen).to(device=device, dtype=torch.bfloat16)
                 inputs = (ids, (x, probs, *weights), upstream)
-                _compare(_train(replica, *inputs), _train(home, *inputs), rtol=.02, atol=.002)
+                with _capture_placements() as placements:
+                    _compare(_train(replica, *inputs), _train(home, *inputs), rtol=.02, atol=.002)
                 placement = replica._resource_group.resources.placement  # pylint: disable=protected-access
                 assert placement.pool is not None and placement.statistics["placements"]
-                owners = placement.bounded.geometry.owners
+                owners = tuple(map(tuple, placements[0].copies.tolist()))
                 assert owners == ((-1,), (0,)) and placement.pool.statistics.get("fused_gradient_returns", 0) > 0
                 shmem_rank, shmem_size = load_native_extension("_hot_replica_shared_bridge").runtime_state()
                 assert (shmem_rank, shmem_size) == (rank, 2), (rank, shmem_rank, shmem_size)
-                nodes = placement.rank_nodes
+                nodes = placement.nodes
                 results.append({
                     "ep_rank": rank, "global_rank": global_rank, "shmem_pe": shmem_rank, "world_size": shmem_size,
                     "rank_nodes": nodes, "guest_owners": owners, "remote_edge": nodes[0] != nodes[1],

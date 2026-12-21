@@ -26,7 +26,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from ..route import (
     PreparedTopKRoute, _RouteSummary, _INVALID_ROUTE_INPUT_MASK, _can_fuse_count, _upload_route_tensor,
     _dynamic_route_payload, _dynamic_summary, _permute_and_count, _permute_dynamic_pull,
-    _permute_topk_input, _start_dynamic_gather, _unpack_route_offsets,
+    _permute_topk_input, _route_counts_mask, _start_dynamic_gather, _unpack_route_offsets,
 )
 from ..spec import MegaMoeSpec, _route_plan_tokens
 from .pool import release_bank
@@ -76,13 +76,21 @@ class DeviceReplicaRoute:
         )
 
 
-def _exact_geometry(planner, gathered, outputs, spec, bands):
-    """Use actual source and destination peaks. Rerender split transfers without a home prefix."""
+def _exact_geometry(planner, gathered, spec, bands):
+    """Validate the original EP headers in the existing exact-size readback."""
+    # The bounded planner traps on inconsistent participation. Exact sizing
+    # instead reports the same Python error on every rank before any expert
+    # launch. Pass only geometry to the planner and keep the original votes.
+    headers = gathered[:, :3].clone()
+    gathered[:, 0].zero_()
+    gathered[:, 2].fill_(HOME_PREFIX if bands else 0)
+    outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
+    outputs[0][:, :3].copy_(headers)
     summary = _dynamic_summary(outputs[0], spec)
     if bands and summary.plan_tokens > spec.dispatch_split:
-        # All ranks have the same summary. Removing the prefix can change the physical cuts.
+        # The first summary has already validated all votes.
         bands = False
-        gathered[:, 2].bitwise_and_(~HOME_PREFIX)
+        gathered[:, 2].zero_()
         outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
         summary = _dynamic_summary(outputs[0], spec)
     return outputs, bands, summary
@@ -190,6 +198,8 @@ class DevicePlacement(ABC):
         """Overlap the logical count exchange with the non-indexed Push permutation."""
         spec, workspace = self.route_spec, self.parent.workspace
         indexed = spec.fuse_token_permute
+        if spec.route_mode == "exact":
+            mask = _route_counts_mask(supplied_counts, spec, flat_ids.device, mask)
         valid = hidden.shape[0] <= spec.max_local_num_tokens and not mask & _INVALID_ROUTE_INPUT_MASK
         permuted = None
         if (valid and not indexed and not mask & _SOURCE_FP8_PACKET_MASK
@@ -198,6 +208,10 @@ class DevicePlacement(ABC):
         counts, payload, invalid = _dynamic_route_payload(
             hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
         )
+        if invalid and spec.route_mode == "exact":
+            # Invalid input already carries an all-zero histogram. Advertise
+            # zero rows while retaining the error flag for the EP summary.
+            payload[1].zero_()
         workspace.wait_for_reuse(stream=stream)
         gathered, work = _start_dynamic_gather(payload, spec)
         try:
@@ -224,13 +238,13 @@ class DevicePlacement(ABC):
         """Resolve physical sizes on the device unless the caller requested exact sizing."""
         spec = self.route_spec
         active = self.parent.route_spec(spec.ep_size * planner.width)
-        outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
-        if invalid:
-            stream.synchronize()
-            raise RuntimeError("Input exceeds device route limits or has invalid MegaMoe route participation")
         if spec.route_mode == "exact":
-            outputs, bands, sizes = _exact_geometry(planner, gathered, outputs, active, bands)
+            outputs, bands, sizes = _exact_geometry(planner, gathered, active, bands)
         else:
+            outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
+            if invalid:
+                stream.synchronize()
+                raise RuntimeError("Input exceeds device route limits or has invalid MegaMoe route participation")
             tokens = _route_plan_tokens(spec.device_route_token_bound)
             sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
@@ -269,8 +283,7 @@ class DevicePlacement(ABC):
             offsets, sizes, active_spec, capacity, guest_bands=bands, home_prefix=bands)
         metadata = metadata.with_active_experts(False, tokens, plan_tokens)
         slots = copies.shape[1]
-        placement = _LoweredPlacement(None, virtual_wire[:, 3:], copies, slots, cap, capacity, slots,
-                                      copies_by_rank=None, owner_rows=None, route_metadata=metadata)
+        placement = _LoweredPlacement(virtual_wire[:, 3:], copies, slots, cap, metadata)
         records = order = layout = None
         if indexed:
             routed = hidden if pull else None

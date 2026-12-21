@@ -301,7 +301,7 @@ class ExpertOptions:
             tuning, scheduler, self.precision, self.shared_intermediate_size, indexed=self.indexed,
         )
         placement = resolve_replica_options(
-            tuning, self.precision, ep_size, num_experts, device=self.stable, indexed=self.indexed,
+            tuning, self.precision, ep_size, num_experts, indexed=self.indexed,
         )
         _validate_dispatch_options(tuning, self.indexed, self.numerics, self.recompute)
         spec = {

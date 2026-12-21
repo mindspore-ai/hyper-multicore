@@ -21,7 +21,6 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -32,7 +31,6 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.torch import ops as multicore_ops
 
-from .heap_manager import _HeapCapacityError
 from .spec import MegaMoeSpec, _align_capacity, _device_route_capacity, _route_plan_tokens
 from .workspace import indexed_route_words
 
@@ -123,8 +121,6 @@ class PreparedTopKRoute:
     metadata: RouteMetadata
     maximum_received_slots: int = 0
     weight_binding: Any = field(default=None, repr=False, compare=False)
-    checkpoint_record: Any = field(default=None, repr=False, compare=False)
-    tensor_dump: bool = False
     forward_preparation: Any = field(default=None, repr=False, compare=False)
     shared_tilings: Any = field(default=None, repr=False, compare=False)
     shared_weights: Any = field(default=None, repr=False, compare=False)
@@ -349,12 +345,6 @@ def _permute_and_count(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpe
     return (rows, inverse.reshape(-1).int().contiguous()), counts.int().contiguous()
 
 
-def _count_and_inverse(hidden: torch.Tensor, ids: torch.Tensor, spec: MegaMoeSpec):
-    """Use a single column to obtain routing metadata before placement."""
-    (_, inverse), counts = _permute_and_count(hidden.new_empty((hidden.shape[0], 1)), ids, spec)
-    return inverse, counts
-
-
 def _can_fuse_count(hidden: torch.Tensor, spec: MegaMoeSpec, supplied_counts) -> bool:
     return (hidden.device.type == "npu" and spec.dispatch_mode == "push" and
             supplied_counts is None and hidden.shape[0] > 0)
@@ -577,93 +567,23 @@ def _pack_host_route(
     )
 
 
-@dataclass
-class PlacementWire:
-    """Validated count exchange and lazily packed ordinary metadata."""
-
-    wire: np.ndarray
-    summary: _RouteSummary
-    source_rows: list[int]
-    stream: Any
-    metadata: RouteMetadata | None = None
-
-    def ordinary_metadata(self, spec: MegaMoeSpec, hidden: torch.Tensor) -> RouteMetadata:
-        """Build the home descriptors when placement selects the original route."""
-        if self.metadata is None:
-            metadata = _host_count_metadata(self.wire[:, 3:], spec, self.summary.capacity, hidden.device)
-            self.metadata = replace(metadata, local_num_tokens=hidden.shape[0], plan_tokens=self.summary.plan_tokens)
-        return self.metadata
-
-
-class PlacementWireCache:
-    """Own the replica route readback and metadata for one placement resource."""
-
-    @classmethod
-    def for_spec(cls, spec: MegaMoeSpec) -> PlacementWireCache | None:
-        """Use the cached host path for bounded, unbatched count exchanges."""
-        if spec.batch_experts or spec.ep_size * spec.num_experts > 16384:
-            return None
-        return cls()
-
-    def __init__(self) -> None:
-        """Allocate staging lazily when the first bounded route arrives."""
-        self.snapshot: PlacementWire | None = None
-        self.readback: tuple[torch.Tensor, Any] | None = None
-        self.lock = Lock()
-
-    def read(self, payload: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
-        """Reuse the snapshot for an identical count exchange on the same stream."""
-        with self.lock:
-            wire = self._read_host(payload, stream)
-            previous = self.snapshot
-            if previous is not None and previous.stream == stream and np.array_equal(previous.wire, wire):
-                return previous
-            counts = wire[:, 3:]
-            loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
-            start = spec.rank_id * spec.local_experts
-            active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
-            rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
-                                    counts.max(1), loads)).tolist()
-            summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
-            self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
-            return self.snapshot
-
-    def _read_host(self, payload: torch.Tensor, stream: Any) -> np.ndarray:
-        """Wait for the count exchange on its metadata stream before reading the host."""
-        if (stream is None or payload.device.type != "npu"
-                or payload.numel() * payload.element_size() > _PLACEMENT_WIRE_MAX_BYTES):
-            return payload.cpu().numpy()
-        staged = self.readback
-        if staged is None or staged[0].shape != payload.shape or staged[0].dtype != payload.dtype:
-            staged = (torch.empty(payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True),
-                      torch.npu.Event())
-            self.readback = staged
-        host, ready = staged
-        with torch.npu.stream(stream):
-            host.copy_(payload, non_blocking=True)
-        ready.record(stream)
-        ready.synchronize()
-        return host.numpy()
-
-    def clear(self) -> None:
-        """Release the route metadata and pinned staging with the placement owner."""
-        with self.lock:
-            self.snapshot = None
-            self.readback = None
-
-
 def _route_inputs(hidden_states, topk_ids, topk_weights, spec, tokens_per_expert, autograd_mask):
     """Make invalid logical counts visible to every dynamic EP participant."""
     _validate_topk_inputs(hidden_states, topk_ids, topk_weights)
     flat_ids = topk_ids.reshape(-1)
+    return flat_ids, _route_counts_mask(tokens_per_expert, spec, flat_ids.device, autograd_mask)
+
+
+def _route_counts_mask(tokens_per_expert, spec, device, autograd_mask):
+    """Carry malformed histograms through the same EP vote as the token counts."""
     if tokens_per_expert is not None:
         try:
-            _validate_supplied_counts(tokens_per_expert, spec.num_experts, flat_ids.device)
+            _validate_supplied_counts(tokens_per_expert, spec.num_experts, device)
         except (TypeError, ValueError):
             if not spec.dynamic_tokens or spec.ep_size == 1:
                 raise
             autograd_mask |= _INVALID_COUNTS_MASK
-    return flat_ids, autograd_mask
+    return autograd_mask
 
 
 def prepare_topk_route(
@@ -676,8 +596,6 @@ def prepare_topk_route(
     *,
     autograd_mask: int = 0,
     prepare_workspace: Callable[..., None] | None = None,
-    select_placement: Callable | None = None,
-    placement_wire_cache: PlacementWireCache | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
     size_launch_scratch: Callable[[int], int] | None = None,
@@ -694,8 +612,6 @@ def prepare_topk_route(
             requires a lease acquired by the caller or the automatic-capacity callback.
         autograd_mask: Gradient participation and tensor dump flags in dynamic mode.
         prepare_workspace: Capacity and lease callback.
-        select_placement: Optional callback to select and materialize a replica layout.
-        placement_wire_cache: Optional count readback cache owned by placement.
 
     Returns:
         Permuted tokens and exact native route metadata.
@@ -705,15 +621,12 @@ def prepare_topk_route(
     if spec.route_mode == "bounded_device" or spec.fuse_token_permute:
         if not spec.auto_tokens or workspace is None or hidden_states.device.type != "npu":
             raise ValueError("MegaMoE device routing requires automatic NPU workspace management")
-        if select_placement is not None:
-            raise ValueError("MegaMoE device routing does not support expert placement")
         return _prepare_device_metadata_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
                                       workspace, autograd_mask, prepare_workspace, prepare_execution,
                                       prepare_local, size_launch_scratch, probabilities=topk_weights)
     if spec.dynamic_tokens:
         return _prepare_dynamic_route(hidden_states, topk_ids, flat_ids, spec, tokens_per_expert,
-                                      workspace, autograd_mask, prepare_workspace, select_placement,
-                                      placement_wire_cache)
+                                      workspace, autograd_mask, prepare_workspace)
     permuted = None
     if _can_fuse_count(hidden_states, spec, tokens_per_expert):
         permuted, counts = _permute_and_count(hidden_states, topk_ids, spec)
@@ -765,7 +678,6 @@ def _validate_dynamic_sizes(rows: list[list[int]], spec: MegaMoeSpec) -> None:
 _INVALID_WEIGHT_MASK = 1 << 5
 _TENSOR_DUMP_MASK = 1 << 6
 _INVALID_COUNTS_MASK = 1 << 9
-_CHECKPOINT_MASK = 1 << 10
 _INVALID_TOPK_MASK = 1 << 11
 
 
@@ -804,8 +716,6 @@ def _validate_route_flags(rows: list[list[int]]) -> None:
         _reject_invalid_route_inputs([row[2] for row in rows])
         if any((row[2] ^ flags) & _TENSOR_DUMP_MASK for row in rows):
             raise RuntimeError("MegaMoe Tensor Dump mode differs across EP ranks")
-        if any((row[2] ^ flags) & _CHECKPOINT_MASK for row in rows):
-            raise RuntimeError("MegaMoe checkpoint context differs across EP ranks")
         if any((row[2] ^ flags) & _FRAMEWORK_CALLBACKS_MASK for row in rows):
             raise RuntimeError("MegaMoE framework callbacks differ across EP ranks")
         raise RuntimeError("MegaMoe autograd participation differs across EP ranks")
@@ -1110,7 +1020,7 @@ def _dynamic_header(
     values: tuple[int, int, int], dtype: torch.dtype, device: Any, workspace: MegaMoeWorkspace | None,
     *, stream: Any = None,
 ) -> torch.Tensor:
-    """Retain exact control values across checkpoint modes without changing the wire."""
+    """Encode route validation flags and the local source size."""
     key = (values, dtype, torch.device(device))
     cache = getattr(workspace, "route_header_cache", None)
     cached = cache.get(key) if isinstance(cache, OrderedDict) else None
@@ -1221,12 +1131,10 @@ def _prepare_dynamic_route(
     hidden_states: torch.Tensor, topk_ids: torch.Tensor, flat_ids: torch.Tensor, spec: MegaMoeSpec,
     supplied_counts: torch.Tensor | None, workspace: MegaMoeWorkspace | None, autograd_mask: int,
     prepare_workspace: Callable[..., None] | None = None,
-    select_placement: Callable | None = None,
-    placement_wire_cache: PlacementWireCache | None = None,
 ) -> PreparedTopKRoute:
     """Exchange variable-length metadata without adding a token-count collective."""
     if (spec.auto_tokens and hidden_states.device.type == "npu"
-            and workspace is not None and select_placement is None):
+            and workspace is not None):
         return _prepare_parallel_route(hidden_states, topk_ids, flat_ids, spec, supplied_counts,
                                        workspace, autograd_mask, prepare_workspace)
     # Invalid dynamic ranks must still enter the original collective before failing.
@@ -1235,24 +1143,17 @@ def _prepare_dynamic_route(
                     else tokens <= spec.max_local_num_tokens)
     route_stream = (torch.npu.current_stream(hidden_states.device)
                     if workspace is not None and hidden_states.device.type == "npu" else None)
-    permuted, inverse = None, None
+    permuted = None
     if within_limit and _can_fuse_count(hidden_states, spec, supplied_counts):
-        if select_placement is None:
-            permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
-        else:
-            inverse, supplied_counts = _count_and_inverse(hidden_states, topk_ids, spec)
+        permuted, supplied_counts = _permute_and_count(hidden_states, topk_ids, spec)
     counts, payload, invalid = _dynamic_route_payload(
         hidden_states, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream=route_stream)
     if workspace is not None and spec.dispatch_mode != "pull":
         workspace.wait_for_reuse(stream=route_stream)
     gathered, work = _start_dynamic_gather(payload, spec)
     # Ordinary storage remains valid if count agreement triggers a SHMEM restart.
-    if permuted is None and inverse is None:
+    if permuted is None:
         permuted = _stage_dynamic_permutation(hidden_states, topk_ids, spec, invalid, workspace)
-    if select_placement is not None:
-        return _prepare_placed_route(hidden_states, topk_ids, spec, workspace, permuted,
-                                     counts, gathered, work, route_stream, prepare_workspace,
-                                     select_placement, autograd_mask, placement_wire_cache, inverse=inverse)
     permuted, summary, host_rows, metadata, work = _resolve_dynamic_permutation(
         hidden_states, topk_ids, spec, workspace, permuted, invalid, route_stream,
         prepare_workspace, gathered, work)
@@ -1634,59 +1535,6 @@ def _collect_parallel_metadata(hidden, counts, gathered, work, spec, workspace, 
                 for expert in range(spec.rank_id * spec.local_experts, (spec.rank_id + 1) * spec.local_experts))
             metadata = metadata.with_active_experts(active, hidden.shape[0], summary[1], capacity=summary[0])
     return summary, host_rows, metadata, pending
-
-
-def _prepare_placed_route(hidden, ids, spec, workspace, permuted, counts, gathered,
-                          work, stream, prepare_workspace, select_placement, autograd_mask=0,
-                          placement_wire_cache=None, *, inverse=None):
-    """Select a per-call route between count validation and capacity commitment."""
-    if work is not None:
-        work.wait()
-    if permuted is not None:
-        inverse = permuted[1]
-    if placement_wire_cache is not None:
-        snapshot = placement_wire_cache.read(gathered, spec, stream)
-        summary = snapshot.summary
-        host_rows = None
-        metadata = None
-        selected = select_placement(hidden, ids, gathered, summary, snapshot.source_rows,
-                                    inverse, autograd_mask, snapshot=snapshot)
-    else:
-        source_rows = []
-        summary, host_rows, metadata = _read_cached_route(
-            gathered, spec, workspace, hidden.device, source_rows, stream=stream)
-        selected = select_placement(
-            hidden, ids, gathered, summary, source_rows, inverse, autograd_mask, host_rows=host_rows,
-        )
-    if selected is not None:
-        try:
-            prepare_workspace(summary.plan_tokens, selected.placement.receive_capacity, placed=True)
-        except _HeapCapacityError:
-            if selected.mandatory:
-                raise
-            selected = None
-    if selected is None:
-        if placement_wire_cache is not None:
-            metadata = snapshot.ordinary_metadata(spec, hidden)
-        prepare_workspace(summary.plan_tokens, summary.maximum)
-        permuted = _materialize_route_permutation(hidden, ids, spec, workspace, permuted)
-        return _finalize_dynamic_route(
-            permuted, counts, summary, host_rows, metadata, None, gathered, spec,
-            workspace, hidden.device, hidden.shape[0])
-    binding = selected
-    placement = binding.placement
-    table = placement.counts_by_source
-    virtual_spec = replace(spec, num_experts=table.shape[1])
-    virtual_counts = table[virtual_spec.rank_id].contiguous()
-    metadata = placement.route_metadata
-    virtual_table = gathered if metadata is not None else torch.cat((gathered[:, :3], table.to(gathered.dtype)), dim=1)
-    local_load = placement.local_receive_capacity
-    virtual_summary = _RouteSummary(max(1, local_load), summary.plan_tokens, placement.receive_capacity)
-    virtual_tokens = _materialize_route_permutation(hidden, placement.virtual_ids, virtual_spec, workspace)
-    route = _finalize_dynamic_route(
-        virtual_tokens, virtual_counts, virtual_summary, None, metadata, None, virtual_table,
-        virtual_spec, workspace, hidden.device, hidden.shape[0])
-    return replace(route, weight_binding=binding, tensor_dump=bool(autograd_mask & _TENSOR_DUMP_MASK))
 
 
 class _EmptyTopKOutput(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
