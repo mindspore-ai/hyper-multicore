@@ -61,14 +61,15 @@ def _route_participation_mask(
 class PreparedExpertInvocation:
     """A group-admitted physical Push route and its externally managed weights.
 
-    Counts are source-by-physical-expert INT32. Device counts come with
+    Counts are source-by-physical-expert INT32, or None for bounded indexed
+    MXFP8 Push with device-fused route metadata. Device counts come with
     one host summary per source. IDs are in the original token/choice order.
     The caller must agree on the route, input validity and autograd
     participation across the entire EP group.
     """
 
     virtual_ids: torch.Tensor
-    counts_by_source: torch.Tensor
+    counts_by_source: torch.Tensor | None
     weight_binding: Any
     # Accelerator-resident counts come with the already transferred validation rows.
     host_summary_rows: list[list[int]] | None = None

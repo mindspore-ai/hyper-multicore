@@ -941,22 +941,41 @@ class MegaMoeExperts(MulticoreModule):
             if shared_expert_weights is not None or callbacks:
                 raise ValueError("Prepared MegaMoE does not support shared experts or MXFP8 callbacks")
             spec = self._resource_group.specification
-            if spec["fuse_route_metadata"]:
+            if spec["fuse_route_metadata"] and (
+                    not isinstance(prepared, PreparedExpertInvocation) or prepared.counts_by_source is not None
+                    or prepared.host_summary_rows is not None or prepared.forward_preparation is not None
+                    or self.precision != "mxfp8" or spec["route_mode"] != "bounded_device"
+                    or spec["device_route_token_bound"] is None):
                 raise ValueError("Prepared MegaMoE requires fuse_route_metadata=False for external routing")
+            if not spec["fuse_route_metadata"] and prepared.counts_by_source is None:
+                raise ValueError("Prepared MegaMoE without fused metadata requires counts_by_source")
             if (spec["dispatch_mode"] != "push"
                     or (self.precision != "mxfp8" and spec["route_mode"] != "exact")
                     or (self.precision == "mxfp8" and not spec["fuse_token_permute"])
                     or self._planner is not None or tokens_per_expert is not None):
                 raise ValueError("Prepared MegaMoE requires exact BF16 Push or indexed MXFP8 Push without internal routing")
-            hidden_flat = hidden_states.reshape(-1, self.hidden_size)
-            if topk_weights.shape != prepared.virtual_ids.shape:
-                raise ValueError("Prepared MegaMoE scores must preserve source token/choice shape")
-            self._validate_tensors(hidden_flat, expert_weights, home_experts=prepared.weight_binding.home_experts)
+            try:
+                hidden_flat = hidden_states.reshape(-1, self.hidden_size)
+                if topk_weights.shape != prepared.virtual_ids.shape:
+                    raise ValueError("Prepared MegaMoE scores must preserve source token/choice shape")
+                if spec["fuse_route_metadata"]:
+                    _validate_topk_shapes(hidden_flat.shape[0], self.top_k, prepared.virtual_ids, topk_weights)
+                    self._validate_fused_route(hidden_flat, prepared.virtual_ids, topk_weights, None)
+                self._validate_tensors(hidden_flat, expert_weights, home_experts=prepared.weight_binding.home_experts)
+            except (ValueError, TypeError, RuntimeError) as error:
+                if spec["fuse_route_metadata"]:
+                    self._reject_fused_input(hidden_states, error)
+                raise
             if torch.npu.is_current_stream_capturing():
                 raise RuntimeError("Prepared MegaMoE requires eager execution")
             resources = self._get_execution_resources(hidden_flat)
-            route = (prepared.prepare(hidden_flat, resources, topk_weights)
-                     if self.precision == "mxfp8" else prepared.prepare(hidden_flat, resources))
+            if spec["fuse_route_metadata"]:
+                with prepare_expert_invocation(hidden_flat, prepared.virtual_ids, topk_weights, None,
+                                               expert_weights, resources) as fused:
+                    route = replace(fused, weight_binding=prepared.weight_binding)
+            else:
+                route = (prepared.prepare(hidden_flat, resources, topk_weights)
+                         if self.precision == "mxfp8" else prepared.prepare(hidden_flat, resources))
             return self._backend.forward(
                 self, hidden_states, hidden_flat, prepared.virtual_ids, topk_weights, expert_weights, resources, route,
                 managed=True,

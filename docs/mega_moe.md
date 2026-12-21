@@ -215,7 +215,12 @@ BF16 Push 和 indexed MXFP8 Push 支持通过 `prepared=PreparedExpertInvocation
 调用方负责在提交前对齐输入、错误状态和梯度参与。每个原始调用持有独立的 prepared 对象，重算可复用其
 离散路由，并使用本次输入重新做 token permutation。
 
-外部路由下，BF16 Push 保持 `exact`。indexed MXFP8 Push 可选 `bounded_device`，沿用外部已校验的
+如果外部框架只提供物理 ID 和权重绑定，可将 `counts_by_source=None`，由设备根据本次 ID 生成路由元数据。
+该模式仅支持 indexed MXFP8 Push，要求 `route_mode="bounded_device"`、`fuse_route_metadata=True`
+并配置统一的 `device_route_token_bound`。不能同时提供外部摘要或预制排列。框架须根据最坏物理路由选择
+`device_route_receive_factor`，并在重算时保留相同的物理 ID 和权重绑定。
+
+显式传入外部计数时，BF16 Push 保持 `exact`。indexed MXFP8 Push 可选 `bounded_device`，沿用外部已校验的
 物理计数，不再调用内置 planner 或额外收集计数。请显式设置 `fuse_route_metadata=False`。
 对于已均衡的物理路由，设置 `device_route_receive_factor=1.0`。`device_route_token_bound` 指定全组一致的单卡源 token
 上限，省略时采用已提交摘要的最大源长度。接收容量为该上限乘 Top-K 后向上对齐到 128 行。
