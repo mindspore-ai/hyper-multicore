@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any, Sequence
 
@@ -26,6 +26,7 @@ class _CpBuffers:
     recv: torch.Tensor
     stream: int
     policy: CpPolicy
+    halo_generations: dict[str, int] = field(default_factory=dict)
 
 
 class FsCpShmemPool:
@@ -51,6 +52,7 @@ class FsCpShmemPool:
         pool.recv.zero_()  # both directions, both banks, data signals and ACKs
         torch.npu.synchronize(pool.recv.device)
         shmem.host_barrier()
+        pool.halo_generations.clear()
         for direction in ("fwd", "bwd"):
             cls._gen_counters.pop((*key, direction), None)
 
@@ -68,6 +70,25 @@ class FsCpShmemPool:
             gen = cls._gen_counters.get(counter, 0) + 1
             yield gen
             cls._gen_counters[counter] = gen
+
+    @classmethod
+    @contextmanager
+    def submission(
+        cls, num_heads: int, group: Any, pool: _CpBuffers, direction: str,
+        subtasks: torch.Tensor, indices: torch.Tensor, halo_index: int | None,
+    ):
+        """Patch state and convolution epochs on the launch stream, committing both on success."""
+        with cls.generation(num_heads, group, pool, direction) as gen:
+            subtasks.index_fill_(0, indices, gen)
+            # Attention-only calls advance the state protocol but never send a halo
+            # or its ACK. Reusing their epoch here could wait forever for gen - 2.
+            if halo_index is not None:
+                halo_gen = pool.halo_generations.get(direction, 0) + 1
+                if halo_gen != gen:
+                    subtasks.index_fill_(0, indices.narrow(0, halo_index, 1), halo_gen)
+            yield
+            if halo_index is not None:
+                pool.halo_generations[direction] = halo_gen
 
     @classmethod
     def get_buffers(cls, num_heads: int, cp_group: Any, device: torch.device, policy: CpPolicy) -> _CpBuffers:

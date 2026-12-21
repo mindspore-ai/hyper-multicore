@@ -133,8 +133,9 @@ class MegaKdaChunk(_KdaRuntime):
             send, recv = program.cp_slots[:2]
             buffers[send], buffers[recv] = pool.send, pool.recv
             meta = self._get_launch_meta(program, buffers, device)
-            with FsCpShmemPool.generation(self.num_heads, self.cp_group, pool, direction) as gen:
-                tasks.index_fill_(0, indices, gen)
+            with FsCpShmemPool.submission(
+                self.num_heads, self.cp_group, pool, direction, tasks, indices, program.cp_halo_gen_index,
+            ):
                 mega_kda_950_op(buffers, rt, events, diag, meta)
 
     @_ordered_submission

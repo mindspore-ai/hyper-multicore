@@ -179,6 +179,8 @@ class Kda950FwdPlan:
     cp_slots: tuple[int, ...] = ()       # (comm_send, comm_recv, cp_conv_state, cp_hm, cp_scan_tmp_b, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
     cp_policy: CpPolicy = CpPolicy("local", "local")
+    # Position in cp_gen_record_indices, absent for attention-only plans.
+    cp_halo_gen_index: int | None = None
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -545,6 +547,7 @@ def build_kda950_fwd_plan(
     ci_slot = FWD_BUF_CHUNK_INDICES if is_varlen else KDA950_INVALID_BUF
     num_vecs = 2 * num_cubes
     cp_gen_records: list[int] = []
+    cp_halo_gen_index = None
 
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
@@ -633,6 +636,7 @@ def build_kda950_fwd_plan(
                 buf_indices=[FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V, cp_conv_s, cp_send_s, cp_recv_s],
                 tiling_bytes=halo_til,
             )
+            cp_halo_gen_index = len(cp_gen_records)
             halo_off = _add_cp_gen_record(halo_rec)
             ev_pre_conv = pb.alloc_event(vec_count)
             pb.add_vec_stage(
@@ -1319,6 +1323,7 @@ def build_kda950_fwd_plan(
         o_proj_slots=o_proj_slots,
         cp_slots=cp_slots,
         cp_gen_record_indices=tuple(cp_gen_records),
+        cp_halo_gen_index=cp_halo_gen_index,
     )
     _FWD_PLAN_CACHE[cache_key] = plan
     while len(_FWD_PLAN_CACHE) > _FWD_PLAN_CACHE_LIMIT:
@@ -1405,6 +1410,8 @@ class Kda950BwdPlan:
     cp_slots: tuple[int, ...] = () # (comm_send, comm_recv, cp_conv_state, cp_dhm, cp_scan_tmp_b, cp_dht, cp_h0)
     cp_gen_record_indices: tuple[int, ...] = ()
     cp_policy: CpPolicy = CpPolicy("local", "local")
+    # Position in cp_gen_record_indices, absent for attention-only plans.
+    cp_halo_gen_index: int | None = None
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -1548,6 +1555,7 @@ def build_kda950_bwd_plan(
     ci_slot = BWD_BUF_CHUNK_INDICES if is_varlen else KDA950_INVALID_BUF
     ws_bytes = 512
     cp_gen_records: list[int] = []
+    cp_halo_gen_index = None
 
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
@@ -2352,6 +2360,7 @@ def build_kda950_bwd_plan(
             g_proj_slots=g_proj_slots,
             cp_slots=cp_slots,
             cp_gen_record_indices=tuple(cp_gen_records),
+            cp_halo_gen_index=cp_halo_gen_index,
         )
         _BWD_PLAN_CACHE[cache_key] = plan
         while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:
@@ -2711,6 +2720,7 @@ def build_kda950_bwd_plan(
             ],
             tiling_bytes=halo_bwd_til,
         )
+        cp_halo_gen_index = len(cp_gen_records)
         halo_bwd_off = _add_cp_gen_record(halo_bwd_rec)
         pb.add_vec_stage(
             task_type=TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,

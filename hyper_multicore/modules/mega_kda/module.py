@@ -882,8 +882,9 @@ class MegaKda(_KdaRuntime):
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
-            with FsCpShmemPool.generation(num_heads, self.cp_group, pool, "fwd") as gen:
-                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+            with FsCpShmemPool.submission(
+                num_heads, self.cp_group, pool, "fwd", subtasks_i32, gen_idx_t, plan.cp_halo_gen_index,
+            ):
                 mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
         else:
             mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
@@ -1142,8 +1143,9 @@ class MegaKda(_KdaRuntime):
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
-            with FsCpShmemPool.generation(num_heads, self.cp_group, pool, "bwd") as gen:
-                subtasks_i32.index_fill_(0, gen_idx_t, gen)
+            with FsCpShmemPool.submission(
+                num_heads, self.cp_group, pool, "bwd", subtasks_i32, gen_idx_t, plan.cp_halo_gen_index,
+            ):
                 mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
         else:
             mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
