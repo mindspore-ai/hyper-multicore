@@ -126,7 +126,11 @@ class CpPolicy:
     parameters: str
 
 
-def select_cp_policy(cp_size: int, num_heads: int, num_vecs: int, cp_mode: str) -> CpPolicy:
+def select_cp_policy(
+    cp_size: int, num_heads: int, num_vecs: int, cp_mode: str, *, reduce_param_grads: bool = True,
+) -> CpPolicy:
+    if not isinstance(reduce_param_grads, bool):
+        raise TypeError("reduce_param_grads must be a bool")
     if cp_mode not in ("auto", "allgather", "prefix_sum"):
         raise ValueError(f"Unsupported cp_mode={cp_mode!r}, expected auto, allgather or prefix_sum")
     if cp_size == 1:
@@ -136,7 +140,9 @@ def select_cp_policy(cp_size: int, num_heads: int, num_vecs: int, cp_mode: str) 
         raise ValueError("cp_mode='allgather' requires CP <= 8 and at least one vector worker per rank")
     state = "allgather" if direct and cp_mode != "prefix_sum" else "prefix_sum"
     # Keep ACK indexing independent of sequence length, document cuts and pack fusion.
-    if direct and num_vecs >= 2 * cp_size:
+    if not reduce_param_grads:
+        parameters = "local"
+    elif direct and num_vecs >= 2 * cp_size:
         parameters = "allgather"
     else:
         parameters = "fused_butterfly" if num_heads <= 64 else "packed_butterfly"
@@ -383,6 +389,7 @@ def build_kda950_fwd_plan(
     o_proj_n_out: int = 0,
     cp_size: int = 1,
     cp_mode: str = "auto",
+    reduce_param_grads: bool = True,
     cp_rank: int = 0,
     has_in_prefix: bool = False,
     has_out_suffix: bool = False,
@@ -391,7 +398,9 @@ def build_kda950_fwd_plan(
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    policy = select_cp_policy(cp_size, num_heads, 2 * num_cubes, cp_mode)
+    policy = select_cp_policy(
+        cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
+    )
     # CP exchanges a single contiguous range of heads.
     eff_groups = 1 if is_cp else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
@@ -1312,6 +1321,7 @@ def build_kda950_bwd_plan(
     head_groups: int = 2,
     cp_size: int = 1,
     cp_mode: str = "auto",
+    reduce_param_grads: bool = True,
     cp_rank: int = 0,
     has_in_prefix: bool = False,
     has_out_suffix: bool = False,
@@ -1322,11 +1332,12 @@ def build_kda950_bwd_plan(
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
-    policy = select_cp_policy(cp_size, num_heads, 2 * num_cubes, cp_mode)
+    policy = select_cp_policy(
+        cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
+    )
     # CP exchanges a single contiguous range of heads.
     eff_groups = 1
     num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
-    num_param_rounds = cp_param_num_rounds(int(cp_size)) if is_cp else 0
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
     # Only a new, outgoing document shorter than the 4-tap convolution
     # starts with a zero state and fits in the short-suffix epilogue.
@@ -2262,13 +2273,13 @@ def build_kda950_bwd_plan(
             trig_event=ev_local_grads,
         )
 
-    # Wave B4.5 (CP only, pure AIV): Overlap Butterfly ParamAllReduce (first half AIVs) || ShortConv Halo Bwd (second half AIVs)
-    if is_cp:
-        cp_send_s, cp_recv_s, cp_conv_s = cp_slots[0], cp_slots[1], cp_slots[2]
+    # Wave B4.5: only the internal reduction reserves workers for parameter traffic.
+    # With local gradients the post-conv stage above writes all six outputs directly.
+    halo_vec_begin = 0
+    if policy.parameters != "local":
         param_vec_begin = 0
-        param_vec_count = num_vecs // 2 if num_vecs >= 2 else num_vecs
-        halo_vec_begin = param_vec_count if num_vecs >= 2 else 0
-        halo_vec_count = (num_vecs - halo_vec_begin) if num_vecs >= 2 else num_vecs
+        param_vec_count = num_vecs // 2
+        halo_vec_begin = param_vec_count
         param_bufs = [
             BWD_BUF_DW_CONV_Q, BWD_BUF_DW_CONV_K, BWD_BUF_DW_CONV_V,
             BWD_BUF_DA_LOG_OUT, BWD_BUF_DDT_BIAS_OUT, BWD_BUF_DO_NORM_W_OUT,
@@ -2282,7 +2293,7 @@ def build_kda950_bwd_plan(
             head_count=num_heads,
             seq_len=seq_len,
             seq_num=seq_num,
-            num_rounds=num_param_rounds,
+            num_rounds=cp_param_num_rounds(int(cp_size)),
             gen=1,
         )
         # The single-block convolution emits local gradients, not a packed send
@@ -2409,6 +2420,8 @@ def build_kda950_bwd_plan(
                 trig_event=EVENT_INVALID_ID,
             )
 
+    # Halo and short-suffix dbeta are sequence dependencies in both modes.
+    if is_cp:
         halo_bwd_til = pack_cp_shmem_tiling(
             cp_size=cp_size,
             cp_rank=cp_rank,
@@ -2452,7 +2465,7 @@ def build_kda950_bwd_plan(
             task_type=TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,
             record_offset=halo_bwd_off,
             vec_begin=halo_vec_begin,
-            vec_count=halo_vec_count,
+            vec_count=num_vecs - halo_vec_begin,
             dep_event=(ev_conv_bwd if fuse_param_pack and not short_suffix else ev_local_grads),
             trig_event=EVENT_INVALID_ID,
         )

@@ -76,7 +76,7 @@ flowchart LR
 3. **无 `SyncAll` Dual-QP UDMA SHMEM CP 与片上直通 MIX 状态归并（`kda950_cp_{shmem,merge}.h`）**
    - **`CP <= 8` 快速路径**：`PreProcess` 零拷贝直写 `commSend` → **1-hop 并行多对端 Dual-QP UDMA** 交换 → 自研 **Fixpipe Direct-`L0C→UB` MIX 状态归并核**（`kda950_cp_merge.h`，全程零 `SyncAll`，UB 内完成 FP32/BF16 物化与变长跨文档清零）；
    - **`CP = 16..128` 扩展路径**：**$O(\log \text{CP})$ 单 AIV Dual-QP UDMA 批量倍增前缀和/后缀和**（基于 CATLASS `BlockMmadTla` 矩阵乘合并 $M@B$ / $M@M$ 与无锁双缓冲远程写）；
-   - **反向参数归约与 Halo 并发**　CP≤8 且 AIV 数量足够时，六项内部参数梯度通过 Direct AllGather 按 rank 升序累加。多块卷积将参数打包融合到本地归约，单块卷积增加独立打包任务。两者使用相同的数据和 ACK 槽，避免序列长度切换时等待未写入的旧代次。其他配置按头数选择融合或分步的蝶形归约。
+   - **反向参数归约与 Halo 并发**　当 `reduce_param_grads=False` 时，保留卡内分块归约并写回本地梯度，跳过参数打包、通信和对应的 ACK。Halo 在本地梯度就绪后使用全部 AIV，保留短尾 dbeta 的依赖。启用内部参数归约时，CP≤8 且 AIV 数量足够时，六项内部参数梯度通过 Direct AllGather 按 rank 升序累加。多块卷积将参数打包融合到本地归约，单块卷积增加独立打包任务。两者使用相同的数据和 ACK 槽，避免序列长度切换时等待未写入的旧代次。其他配置按头数选择融合或分步的蝶形归约。
    - **反向边界与写回**　Halo 发送方按首段终点控制有效输入，接收方按末段起点限制梯度累加。预处理的补齐槽参与 AIC/AIV 握手，只有有效槽能写回。拆分行数为零时跳过对应向量操作和搬运。
 
 4. **AIMix 持久核轻量轮询协议与编译管线调优**

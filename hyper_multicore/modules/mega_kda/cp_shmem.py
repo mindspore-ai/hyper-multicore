@@ -81,7 +81,9 @@ class FsCpShmemPool:
                 if pool.recv.device != device or pool.stream != stream:
                     raise RuntimeError("Shared MegaKda CP buffers require one device and stream")
                 if pool.policy != policy:
-                    raise RuntimeError("Change cp_mode only after collectively calling FsCpShmemPool.release_all()")
+                    raise RuntimeError(
+                        "Change cp_mode or reduce_param_grads only after collectively calling FsCpShmemPool.release_all()"
+                    )
                 return pool
 
             # Exchange configuration only on allocation, never on the per-layer hot path.

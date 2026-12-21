@@ -274,10 +274,11 @@ class MegaKda(nn.Module):
     cu_seqlens. Pass an initialized group to infer its size and local rank,
     or supply both explicitly (a missing group then selects WORLD).
 
-    Backward sums the six module parameter gradients across CP. Gradients
-    of caller-owned G/O projection weights are local contributions, even
-    when fused. Reduce those once over CP in the caller. DP and loss scaling
-    remain the caller's responsibility.
+    By default backward sums the six module parameter gradients across CP.
+    Set reduce_param_grads=False when a framework such as FSDP already
+    reduces gradients over the entire CP group. Each rank then receives
+    local contributions for all parameters. Caller-owned G/O projection
+    gradients are always local, even when fused. Reduce each gradient once.
     """
 
     def __init__(
@@ -300,6 +301,7 @@ class MegaKda(nn.Module):
         cp_rank: int = 0,
         cp_group: Any = None,
         cp_mode: str = "auto",
+        reduce_param_grads: bool = True,
         share_pool: bool = True,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str | None = None,
@@ -349,8 +351,11 @@ class MegaKda(nn.Module):
         self.cp_rank = int(cp_rank)
         self.cp_group = cp_group
         self.cp_mode = cp_mode
+        self.reduce_param_grads = reduce_param_grads
         # Validate explicit mode requests even for CP1. Worker capacity is checked at planning.
-        select_cp_policy(self.cp_size, self.num_heads, self.cp_size, self.cp_mode)
+        select_cp_policy(
+            self.cp_size, self.num_heads, self.cp_size, self.cp_mode, reduce_param_grads=self.reduce_param_grads,
+        )
 
         factory = {"device": device, "dtype": dtype}
         hd = self.num_heads * self.head_dim
@@ -648,6 +653,7 @@ class MegaKda(nn.Module):
             o_proj_n_out=o_proj_n_out,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
+            reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
             has_out_suffix=has_out_suffix,
@@ -892,6 +898,7 @@ class MegaKda(nn.Module):
             head_groups=self.head_groups,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
+            reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
             has_out_suffix=has_out_suffix,
