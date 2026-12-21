@@ -1,0 +1,91 @@
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+index 0114467..a6db783 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+@@ -309,11 +309,12 @@ public:
+                                 AscendC::TPipe *pipe,
+                                 int64_t logicalCore = -1,
+                                 int64_t logicalCores = -1,
+-                                bool skipDh0Clear = false)
++                                bool skipDh0Clear = false, bool fp32Boundary = false)
+     {
+         logicalCore_ = logicalCore;
+         logicalCores_ = logicalCores;
+         skipDh0Clear_ = skipDh0Clear;
++        fp32Boundary_ = fp32Boundary;
+         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(q));
+         gateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(gate));
+         dvGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dv));
+@@ -872,7 +873,7 @@ public:
+                             const uint32_t elems = static_cast<uint32_t>(curRows * V_);
+                             AscendC::LocalTensor<float> stateFp32 =
+                                 stateBuf_[StateResidentSlot(headOffset)][rowOffset * V_];
+-                            CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
++                            StoreInitialGradient(stateFp32, dh0Base + rowOffset * V_, elems);
+                         }
+                         continue;
+                     }
+@@ -885,7 +886,7 @@ public:
+                                 stateBuf_[curStatePingPong_], stateBase + rowOffset * V_, elems);
+                             AscendC::LocalTensor<float> stateFp32 = stateBuf_[stateIdx];
+                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(stateMte2ToVEvent_[stateIdx]);
+-                            CopyOutFp32Rows(dh0Gm_, stateFp32, dh0Base + rowOffset * V_, elems);
++                            StoreInitialGradient(stateFp32, dh0Base + rowOffset * V_, elems);
+                             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(stateVToMte2Event_[stateIdx]);
+                             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stateMte3ToMte2Event_[stateIdx]);
+                         }
+@@ -1024,6 +1025,24 @@ private:
+         curOutputPingPong_ ^= 1U;
+     }
+-
++
++    __aicore__ inline void StoreInitialGradient(AscendC::LocalTensor<float> state, int64_t offset, uint32_t count)
++    {
++        if (!fp32Boundary_) {
++            CopyOutFp32Rows(dh0Gm_, state, offset, count);
++            return;
++        }
++        // The next document may overwrite a resident state immediately.
++        // Complete its DMA before returning the state tile to Vector.
++        const uint32_t slot = curOutputPingPong_;
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[slot]);
++        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[slot]);
++        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event_[slot]);
++        AscendC::DataCopy(dh0Gm_.template ReinterpretCast<float>()[offset], state, count);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[slot]);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[slot]);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent_[slot]);
++    }
++
+     // Load the terminal gradient into the internal fp32 [K, V] state.
+     __aicore__ inline void LoadDhtRows(AscendC::LocalTensor<float> dstTensor, int64_t stateBase,
+                                        int64_t rowOffset, int64_t rowCount)
+@@ -1031,6 +1050,20 @@ private:
+         if (!stateVFirst_) {
+             const uint32_t inputIdx = curQInputPingPong_;
+             const uint32_t elements = static_cast<uint32_t>(rowCount * V_);
++            if (fp32Boundary_) {
++                // The CP1 boundary owns an FP32 terminal gradient. Keep the q-slot
++                // credits balanced when bypassing the regular BF16 cast.
++                if (stateResident_) {
++                    // A resident state may still be read by the previous document.
++                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
++                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
++                }
++                auto terminal = dhtGm_.template ReinterpretCast<float>();
++                CopyInRows(terminal, dstTensor, stateBase + rowOffset * V_, elements);
++                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(qMte2ToVEvent_[inputIdx]);
++                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(qVToMte2Event_[inputIdx]);
++                return;
++            }
+             CopyInRows(dhtGm_, qInputBuf_[inputIdx], stateBase + rowOffset * V_, elements);
+             CastInputRows(dstTensor, qInputBuf_[inputIdx], elements, inputIdx);
+             AscendC::PipeBarrier<PIPE_V>();
+@@ -1255,6 +1288,7 @@ private:
+     int64_t isVariable_ = 0;
+     float scale_ = 1.0f;
+     bool hasDh0_ = false;
++    bool fp32Boundary_ = false;
+     bool hasDht_ = false;
+     bool stateVFirst_ = false;
+     bool stateResident_ = false;

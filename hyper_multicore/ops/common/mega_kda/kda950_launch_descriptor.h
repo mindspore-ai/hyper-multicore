@@ -9,7 +9,7 @@
 namespace MulticoreKda950 {
 
 constexpr uint32_t KDA950_LAUNCH_MAGIC = 0x4B443935U;  // "KD95"
-constexpr uint32_t KDA950_LAUNCH_VERSION = 2U;
+constexpr uint32_t KDA950_LAUNCH_VERSION = 3U;
 constexpr uint32_t KDA950_BUFFER_LIMIT = 80U;
 constexpr uint32_t KDA950_INVALID_BUF = 0xFFFFFFFFU;
 constexpr uint32_t KDA950_SUBTASK_SLOT_BYTES = 512U;
@@ -137,6 +137,8 @@ constexpr uint32_t KDA950_A4_FLAG_DO_TOKEN_MAJOR = 1U << 0;
 // Flag bits for TASK_KDA_FS_BWD_DHU (A5)
 constexpr uint32_t KDA950_A5_FLAG_DO_TOKEN_MAJOR = 1U << 0;
 constexpr uint32_t KDA950_A5_FLAG_SKIP_DH0_CLEAR = 1U << 1;  // bypasses L452 SyncAll<true>()
+
+constexpr uint32_t KDA950_A5_FLAG_FP32_BOUNDARY = 1U << 2;
 
 // Flag bits for TASK_KDA_FS_BWD_FINALIZE (A6)
 constexpr uint32_t KDA950_A6_FLAG_EXTERNAL_STEP = 1U << 0;

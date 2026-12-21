@@ -27,6 +27,7 @@ from .kda950_tiling import (
     KDA950_A3_FLAG_USE_AIV_MOVER,
     KDA950_A4_FLAG_DO_TOKEN_MAJOR,
     KDA950_A5_FLAG_DO_TOKEN_MAJOR,
+    KDA950_A5_FLAG_FP32_BOUNDARY,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
     KDA950_A6_FLAG_EXTERNAL_STEP,
     KDA950_BF16_GEMM_TILE_M64_N128,
@@ -2264,9 +2265,12 @@ def build_kda950_bwd_plan(
         num_cores=num_cubes,
     )
     ws_bytes = max(ws_bytes, a5_ws)
+    a5_flags = KDA950_A5_FLAG_DO_TOKEN_MAJOR | KDA950_A5_FLAG_SKIP_DH0_CLEAR
+    if cp_size == 1 and chunk is not None and (chunk.initial or chunk.final_grad):
+        a5_flags |= KDA950_A5_FLAG_FP32_BOUNDARY
     a5_rec = pack_subtask_record(
         kind=int(TaskType.TASK_KDA_FS_BWD_DHU),
-        flags=KDA950_A5_FLAG_DO_TOKEN_MAJOR | KDA950_A5_FLAG_SKIP_DH0_CLEAR,
+        flags=a5_flags,
         buf_indices=[
             BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
             BWD_BUF_GK, BWD_BUF_DV_LOCAL, a5_dht_slot,

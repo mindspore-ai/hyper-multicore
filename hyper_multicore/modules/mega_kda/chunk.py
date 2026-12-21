@@ -197,7 +197,7 @@ class MegaKdaChunk(_KdaRuntime):
         dg = torch.empty_like(g)
         db = q.new_empty(q.shape[:2], dtype=torch.float32)
         da, dbias = torch.empty_like(a), torch.empty_like(bias)
-        dh0 = None if h0 is None else torch.empty_like(h0, dtype=torch.bfloat16)
+        dh0 = None if h0 is None else torch.empty_like(h0)
         buffers = [pad] * plan.BWD_CORE_BUFFER_COUNT
         buffers[1:6] = [q, k, v, g, beta]
         buffers[10:12] = [a, bias]
@@ -210,7 +210,7 @@ class MegaKdaChunk(_KdaRuntime):
         if cp:
             buffers.extend((pad, pad, pad, dhm, tmp, dstate, pad if cp_initial is None else cp_initial))
         elif cfg.fold_beta or h0 is not None or dht is not None:
-            buffers.extend((pad if h0 is None else h0, pad if dht is None else dht.to(torch.bfloat16).contiguous(),
+            buffers.extend((pad if h0 is None else h0, pad if dht is None else dht.contiguous(),
                             pad if dh0 is None else dh0))
         if cfg.fold_beta:
             buffers[plan.BWD_BUF_BETA] = self._unit_beta(q.shape[0], self.num_heads, q.device)
@@ -223,7 +223,7 @@ class MegaKdaChunk(_KdaRuntime):
             db = db * value * (1 - value)
         if cfg.options.external_step:
             da = dbias = None
-        return dq, dk, dv, dg, db.to(beta.dtype), da, dbias, None if dh0 is None else dh0.float()
+        return dq, dk, dv, dg, db.to(beta.dtype), da, dbias, dh0
 
     def forward(
         self,
