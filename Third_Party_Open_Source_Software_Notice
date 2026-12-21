@@ -39,7 +39,7 @@ External runtime dependencies, not bundled as complete distributions:
   are recorded per adapter in build_info.json. Single-framework wheel metadata
   pins its actual Torch build; full-matrix wheels retain a general Torch
   dependency and select a branch-specific adapter at runtime.
-- NumPy (numpy>=1.26,<2): Python runtime dependency, provided separately.
+- NumPy (numpy>=1.26,<3): Python runtime dependency, provided separately.
 - CANN toolkit/ops, Ascend driver and system libraries: supplied by the runtime
   environment, separate from the locked CANN source repositories listed above.
 
