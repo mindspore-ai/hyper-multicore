@@ -1,4 +1,4 @@
-<!-- markdownlint-disable MD033 -->
+<!-- markdownlint-configure-file {"MD033":{"allowed_elements":["h1","picture","source","img","p","strong","a"]}} -->
 <h1 id="hypermulticore" align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/hypermulticore-dark.svg">
@@ -7,80 +7,171 @@
   </picture>
 </h1>
 
-<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
-<!-- markdownlint-enable MD033 -->
+<p align="center"><strong>English</strong> | <a href="README.zh.md">简体中文</a></p>
+<p align="center">
+  <a href="#installation">Installation</a> &emsp;·&emsp;
+  <a href="#quick-start">Quick Start</a> &emsp;·&emsp;
+  <a href="#documentation">Documentation</a> &emsp;·&emsp;
+  <a href="#technical-report">Paper</a> &emsp;·&emsp;
+  <a href="#citation">Citation</a>
+</p>
 
-HyperMulticore 是面向 Ascend NPU 的 megakernel 编程框架，用于将多个计算与通信操作组织到同一次
-kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel 启动，并为计算与通信重叠提供更细粒度的调度。
+## Introduction
 
-开发者可以通过计算图或任务组装描述执行过程，也可以通过 PyTorch 接口将已有组件接入模型。
-当前提供 MegaMoE、MegaGate、MegaMHC，以及任务时间线和张量快照诊断工具。
+HyperMultiCore is a MegaKernel programming framework for Ascend NPUs. It combines computation and communication
+in a single kernel launch so that different cores can work on different blocks of data concurrently.
 
-[Python 接口](hyper_multicore/README.md) · [构建与安装](docs/build.md) ·
-[系统架构](docs/architecture.md) · [模型接入](examples/README.md) · [开发入口](AGENTS.md)
+For example, in a mixture-of-experts (MoE) layer, an expert can start processing a block of tokens
+while other tokens are still in transit. HyperMultiCore provides PyTorch components for
+[expert routing](docs/mega_gate.md), [expert computation](docs/mega_moe.md) and
+[mixing four residual streams](docs/mega_mhc.md).
 
-## 主要能力
+---
 
-- **[MegaMoE](docs/mega_moe.md)**：专家并行的分发、专家计算和结果汇合，支持前向与反向。
-- **[MegaGate](docs/mega_gate.md)**：文本与视觉 token 的专家路由。
-- **[MegaMHC](docs/mega_mhc.md)**：四路残差流的混合与归一化。
-- **[诊断工具](docs/diagnostics.md)**：内部任务时间线与张量快照。
+## ⚙️ Core Design
 
-## 快速开始
+HyperMultiCore separates what each operator computes from when and where it runs.
 
-### 获取并安装
+- ⚡ **Faster MegaKernel development.** Build a new MegaKernel by composing compute and communication tasks,
+  or extend an existing one by modifying only the affected tasks and dependencies. HyperMultiCore handles scheduling
+  and synchronization across cores. The [development guide](AGENTS.md) helps developers and AI coding assistants
+  find reusable implementations, check interface requirements and select relevant tests.
 
-运行需要 Linux、Ascend NPU、Python ≥3.10，以及配套的 Torch/torch-npu、CANN 和驱动。
-先激活目标 Python 环境，安装[运行依赖](requirements.txt)，并准备与环境匹配的 wheel；
-只有源码时，先按[默认构建](docs/build.md#默认构建)生成 wheel。
+- 🎯 **Bitwise agreement after fusion.** HyperMultiCore can interleave matrix multiplications and activations across
+  data blocks while preserving the baseline’s arithmetic and rounding order within each block.
+  The [eight-NPU BF16 test](tests/torch/_test_mega_moe_native_bitwise.py) checks that MegaMoE matches `NativeExperts`
+  bit for bit on routed expert outputs, gradients and AdamW updates.
 
-在 Bash 中执行以下命令，将占位路径替换为实际路径。`--no-deps` 不会补装运行依赖：
+- 🧩 **Swappable components.** In [BF16 MegaMoE](docs/mega_moe.md#模型数学与数值语义), you can switch from SwiGLU to SiTUGLU
+  by passing `activation=SiTUGLUParameters(beta=4.0)` to `MegaMoeExperts`. This replaces the forward and backward
+  activation operators while reusing the same dispatch, matrix multiplication and combine operators.
+
+---
+
+## 📣 Latest News
+
+- **Dec 19, 2026** · [HotReplica](docs/hot_replica.md) dynamically balances the workload by replicating busy experts on NPUs with spare capacity.
+- **Nov 24, 2026** · MegaMoE helps [openPangu reach 51% MFU in low-precision training on Ascend 950 SuperPoDs](https://mp.weixin.qq.com/s/5i5cyaUayNmtfPwQL4skQw).
+- **Oct 30, 2026** · [MegaGate](docs/mega_gate.md) and [MegaMHC](docs/mega_mhc.md) support [DeepSeek-V4.1 multimodal training with 1M-token sequences](https://mp.weixin.qq.com/s/2BrZTKjLDkIWmnC3cDLTiQ). With MegaMoE, they [sped up continued training by 26.9%](https://www.mindspore.cn/version-updates/zh/2_11) on 64 NPUs.
+
+---
+
+<a id="installation"></a>
+
+## 🛠️ Installation
+
+Install HyperMultiCore from [PyPI](https://pypi.org/project/hyper-multicore/) in a Linux environment with an Ascend NPU
+and compatible versions of PyTorch, `torch-npu`, CANN and the driver.
+Activate your Python environment and run the following commands in Bash, replacing the CANN path with your own.
 
 ```bash
 source /path/to/cann/set_env.sh
-python -m pip install --no-deps "/path/to/hyper_multicore-<version>-<python>-<abi>-<platform>.whl"
+pip install hyper-multicore
 source "$(command -v hyper_multicore_set_env.bash)"
 ```
 
-在启动导入 Torch/torch-npu 的 Python 进程前完成激活。环境兼容、包来源和完整性检查见
-[安装与验证](docs/build.md#安装与验证)。
+Run both `source` commands in each new shell before importing PyTorch or `torch_npu`.
 
-### 运行双卡 MoE 示例
+To build from source, see the [build guide](docs/build.md#默认构建).
 
-[最小 MoE 示例](examples/mega_moe_minimal.py)需要两张可用 NPU 和可工作的 HCCL 环境。
-按[示例运行说明](examples/README.md#运行单层-moe-示例)将脚本放到源码仓外目录执行；设备编号 `0,1` 按实际环境调整：
+---
 
-```bash
-(
-    set -e
-    export ASCEND_RT_VISIBLE_DEVICES=0,1
-    python -m torch.distributed.run --standalone --nproc-per-node=2 mega_moe_minimal.py
-)
+<a id="quick-start"></a>
+
+## 🚀 Quick Start
+
+Keep your router, shared expert and trainable weights. Replace the layer’s `native_experts` method call
+with `MegaMoeExperts` to handle token dispatch, expert computation and result combination.
+
+This example uses BF16, unclipped SwiGLU and routing weights applied after the down projection.
+The layer owns the [local expert weights](docs/mega_moe.md#输入与权重) with gate and up packed together.
+Pass the initialized expert-parallel group (`ep_group`) and the global expert count (`num_experts`).
+
+```diff
+ import torch.nn as nn
++from hyper_multicore import MegaMoeExperts
+
+ class MoE(nn.Module):
+     def __init__(self, config, ep_group):
+         super().__init__()
+         ...
++        self.executor = MegaMoeExperts(
++            hidden_size=config.hidden_size,
++            intermediate_size=config.intermediate_size,
++            num_experts=config.num_experts,
++            top_k=config.top_k,
++            ep_group=ep_group,
++        )
+
+     def forward(self, x):
+         _, topk_weights, topk_ids = self.gate(x)
+-        routed = self.native_experts(x, topk_ids, topk_weights)
++        routed = self.executor(
++            x, topk_ids, topk_weights,
++            expert_weights=(self.gate_up_weight, self.down_weight),
++        )
+         return routed + self.shared_expert(x)
 ```
 
-示例运行前反向与通信并检查输出及梯度，成功时 rank 0 输出运行配置与耗时 JSON。
-完整的精度与性能测试见[测试指南](tests/README.md)。
+💡 For compatible layers that run in sequence, create one `MegaMoeExperts` at the model level and let each layer call it with its own `expert_weights`.
 
-单卡调用可从 [MegaGate](docs/mega_gate.md#基本用法) 或 [MegaMHC](docs/mega_mhc.md#基本用法) 开始。
+[Model integration and weight migration](examples/README.md#moe只替换路由专家执行) · [Two-NPU example](examples/README.md#运行单层-moe-示例)
 
-## 文档
+---
 
-| 需求 | 阅读位置 |
+<a id="documentation"></a>
+
+## 📖 Documentation
+
+Most guides are in Chinese.
+
+| Task | Guide |
 | --- | --- |
-| 选择公开接口与配置 | [Python 接口](hyper_multicore/README.md) |
-| 准备环境、构建和安装 | [构建指南](docs/build.md) |
-| 接入已有模型与保留参数 | [模型接入与示例](examples/README.md) |
-| 启用 MegaMoE 热点专家副本 | [HotReplica 指南](docs/hot_replica.md)、[设计](docs/design/hot_replica_design.md) |
-| 理解框架的职责与执行方式 | [系统架构](docs/architecture.md) |
-| 了解多核并行与通算融合 | [HyperMulticore 技术博客](docs/blog/hyper_multicore.md) |
-| 采集时间线与检查张量值 | [诊断指南](docs/diagnostics.md) |
-| 准备开发环境、运行测试与静态检查 | [测试指南](tests/README.md) |
+| Choose a PyTorch component | [Python APIs](hyper_multicore/README.md) · [MegaGate](docs/mega_gate.md) · [MegaMoE](docs/mega_moe.md) · [MegaMHC](docs/mega_mhc.md) |
+| Build and install a wheel | [Build guide](docs/build.md) |
+| Integrate components and reuse model weights | [Model integration and examples](examples/README.md) |
+| Share the load of busy experts across ranks | [HotReplica guide](docs/hot_replica.md) · [Design](docs/design/hot_replica_design.md) |
+| Understand multicore execution | [Architecture](docs/architecture.md) · [Technical blog](docs/blog/hyper_multicore.md) |
+| Inspect task timelines and tensor values | [Diagnostics](docs/diagnostics.md) |
+| Contribute changes and run checks | [Development guide](AGENTS.md) · [Tests and static checks](tests/README.md) |
 
-## 开发与贡献
+---
 
-修改实现前，请阅读[开发入口](AGENTS.md)，了解模块职责与开发约定。
-开发环境、测试执行和静态检查见[测试指南](tests/README.md)。
+<a id="technical-report"></a>
 
-## 许可证
+## 📄 Technical Reports
 
-本项目采用 [Apache License 2.0](LICENSE)。
+1. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+
+---
+
+## Acknowledgments
+
+We thank the following partners and projects for their contributions and support.
+
+- [Cheng Li’s Lab, University of Science and Technology of China (USTC)](https://ustc-mlsys.github.io)
+
+---
+
+## Citation
+
+If you use HyperMultiCore in your research, please cite the [HyperParallel-MoE paper](https://arxiv.org/pdf/2605.23764).
+
+```bibtex
+@misc{jin2026hyperparallelmoe,
+  title = {{HyperParallel-MoE}: Multi-Core Interleaved Scheduling for Fast {MoE} Training on {Ascend NPUs}},
+  author = {Zewen Jin and Congkun Ai and Guangpeng Zhang and Hanbo Zhang and Haoran Wang and
+            Shihan Xiao and Da Lei and Xuefeng Jin and Teng Su and Cheng Li},
+  year = {2026},
+  eprint = {2605.23764},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2605.23764}
+}
+```
+
+---
+
+## ⚖️ License
+
+[Apache License 2.0](LICENSE)
