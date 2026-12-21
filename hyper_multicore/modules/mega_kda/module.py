@@ -211,7 +211,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         proj_block_rows: int,
         *gate_weights: torch.Tensor,
     ) -> torch.Tensor:
-        (out, out_norm_t, g_out_saved, o_core_t, o_rstd_t, saved_core_arena, saved_core_views,
+        (out, out_norm_t, g_out_saved, o_core_t, o_rstd_t, saved_core_arena,
          cp_conv_state_saved, cp_h0_saved, g2d, mids) = (
             module._execute_fwd_950(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
@@ -230,7 +230,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         ctx.cu_seqlens_tuple = cu_seqlens_tuple
         ctx.save_mode_int = save_mode_int
         ctx.has_o_proj = (o_proj_weight is not None)
-        ctx.saved_core_views = saved_core_views
+        # Store only the arena through autograd so checkpoint/offload hooks can release its storage.
         ctx.save_for_backward(
             q2d, k2d, v2d, g2d, beta2d, g_out_saved,
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
@@ -249,8 +249,6 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
             cp_conv_state_saved, cp_h0_saved, *gates,
         ) = ctx.saved_tensors
-        saved_core_views = ctx.saved_core_views
-        ctx.saved_core_views = None
         grads = ctx.module._execute_bwd_950(
             d_out,
             q2d, k2d, v2d, g2d, beta2d, g_out_saved,
@@ -265,7 +263,6 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             out_norm_t=out_norm_t if ctx.has_o_proj else None,
             cp_conv_state_saved=cp_conv_state_saved,
             cp_h0_saved=cp_h0_saved,
-            saved_core_views=saved_core_views,
         )
         # Optional low-rank weights follow the four non-tensor arguments to apply().
         return (*grads[:15], None, None, None, None, *grads[15:])
@@ -599,7 +596,6 @@ class MegaKda(nn.Module):
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
-        torch.Tensor | None,
         torch.Tensor,
         tuple[torch.Tensor, ...],
     ]:
@@ -830,7 +826,6 @@ class MegaKda(nn.Module):
 
         out_norm_for_bwd = out2d if (need_grad and o_proj_weight is not None) else None
         saved_core_ret = core_arena if keep_core_for_bwd else None
-        saved_views_ret = tuple(cv) if keep_core_for_bwd else None
         return (
             (y_out_t if y_out_t is not None else out2d),
             out_norm_for_bwd,
@@ -838,7 +833,6 @@ class MegaKda(nn.Module):
             o_core_t,
             o_rstd_t,
             saved_core_ret,
-            saved_views_ret,
             cp_conv_state_saved,
             cp_h0_saved,
             g2d,
@@ -873,7 +867,6 @@ class MegaKda(nn.Module):
         out_norm_t: torch.Tensor | None = None,
         cp_conv_state_saved: torch.Tensor | None = None,
         cp_h0_saved: torch.Tensor | None = None,
-        saved_core_views: tuple[torch.Tensor, ...] | None = None,
         gates: Sequence[torch.Tensor] = (),
     ) -> tuple[torch.Tensor | None, ...]:
         device = q2d.device
@@ -986,8 +979,6 @@ class MegaKda(nn.Module):
         bv, recomp_cv_c, cp_dhm_c, cp_tmpb_c, cp_dht_c = cached_bviews
         if is_recompute:
             cv = recomp_cv_c
-        elif saved_core_views is not None:
-            cv = saved_core_views
         else:
             cv = [saved_core_arena[off:off + sz] for off, sz in core_slices]
 
