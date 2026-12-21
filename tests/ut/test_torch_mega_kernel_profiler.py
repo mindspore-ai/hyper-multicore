@@ -222,38 +222,39 @@ def test_annotation_failures_keep_base_trace_at_pending_limit():
     runtime = _FakeRuntime()
     profiler = torch_profiler.profile(detailed_task_names=True, max_pending_calls=1)
 
-    def capture_failed(granularity):
+    def _capture_failed(granularity):
         del granularity
         raise ValueError("missing Wave metadata")
 
-    def annotate_failed(granularity):
+    def _annotate_failed(granularity):
         del granularity
-        def annotate(trace):
+        def _annotate(trace):
             next(item for item in trace["traceEvents"] if item["ph"] == "X")["name"] = "Partial"
             raise ValueError("invalid Wave membership")
 
-        return annotate
+        return _annotate
 
-    def capture_succeeded(granularity):
+    def _capture_succeeded(granularity):
         assert granularity == "task"
 
-        def annotate(trace):
+        def _annotate(trace):
             event = next(item for item in trace["traceEvents"] if item["ph"] == "X")
             event["name"] += "_tile_6"
 
-        return annotate
+        return _annotate
 
     with (
         patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
         patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
         profiler,
     ):
-        for capture in (capture_failed, annotate_failed, capture_succeeded):
+        for capture in (_capture_failed, _annotate_failed, _capture_succeeded):
             call = profiler.acquire_call(runtime, None, "forward")
             call.capture_trace_annotation = capture
             call.complete()
         assert not runtime.parse_calls
 
+    assert call.capture_trace_annotation is None
     trace = profiler._last_trace
     assert trace["megaKernelCycleTrace"]["warnings"] == [
         "Invocation 0 trace annotation unavailable: missing Wave metadata",
@@ -746,3 +747,18 @@ def test_invalid_capture_mode_is_rejected():
 def test_capture_mode_is_preserved_by_session(mode):
     """Keep the selected mode throughout the session."""
     assert torch_profiler.profile(capture_mode=mode).capture_mode == mode
+
+
+def test_shared_execution_plan_per_window():
+    """Reuse a plan across invocations without overwriting per-call workload metadata."""
+    runtime = _FakeRuntime()
+    accumulator = torch_profiler._TraceAccumulator(1000)
+    for step in (1, 2):
+        invocation = torch_profiler._RawInvocation(runtime, b"1000", "forward", step, step, tags={})
+        trace = runtime.parse(b"1000", detailed_task_names=True)
+        trace["executionPlans"] = {"abc": {"version": 1}}
+        trace["megaKernelCycleTrace"].update(executionPlanId="abc", workload={"shared_rows": step})
+        accumulator.append(invocation, trace)
+    assert list(accumulator.execution_plans) == ["abc"]
+    assert [m["workload"]["shared_rows"] for m in accumulator.invocation_metadata] == [1, 2]
+    assert all(m["executionPlanId"] == "abc" for m in accumulator.invocation_metadata)

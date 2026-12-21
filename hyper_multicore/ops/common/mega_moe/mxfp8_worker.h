@@ -77,10 +77,24 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                           launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
 #endif
     if (!quantize && !launch->replay_ready && !launch->route_event) {
-      if (has_ready) WaitForDeviceReady(meta);
+      if (!has_ready) return;
+#ifdef __DAV_CUBE__
+      WaitForDeviceReady(meta);
+#else
+      // BF16 has no quantization stage. Timestamp only the leader's existing handshake.
+      ProfileDeviceReady(meta, true, isTaskProfileMode(mode) && worker_id_ == ReadyLeader(), recorder);
+#endif
       return;
     }
 #ifndef __DAV_CUBE__
+    PrepareVectorDispatch(meta, has_ready, quantize, mode, recorder);
+#endif
+  }
+
+#ifndef __DAV_CUBE__
+  __aicore__ inline void PrepareVectorDispatch(const ReadyHandshakeMeta &meta, bool has_ready, bool quantize,
+                                              DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
     const bool profile = isTaskProfileMode(mode) || mode == DeviceDiagnosticMode::WAVE_PROFILE;
     const bool math = worker_id_ % VECTOR_WORKER_STRIDE == 0;
 #ifdef HMC_MX_INDEXED_BACKWARD
@@ -94,10 +108,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (quantize && !launch->source_quant_event) AscendC::Trap();
     if (math && !launch->shared_x_event) return;
     PrepareDispatch(meta, has_ready, profile, recorder);
-#endif
   }
 
-#ifndef __DAV_CUBE__
   __aicore__ inline void PublishSharedRows(uint32_t event) { TriggerEvent(event); }
 
   __aicore__ inline void QuantizeDispatch(bool overlap_ready, bool profile, CycleTraceRecorder &recorder) {
