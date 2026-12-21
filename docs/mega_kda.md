@@ -2,7 +2,7 @@
 
 `MegaKda` 在 Ascend 950DT（`arch35 / DAV_3510`）上以单次 AIMix 持久核执行 Kimi Delta Attention（KDA）整段非 Linear 训练计算：将 Q/K/V 短卷积与 SiLU 激活、KDA 分块正反向递推、跨卡上下文并行（CP）状态交换与归并、输出 Gated-RMSNorm 及 Beta Sigmoid 反向统一组织在同一持久核内，外围保持 `BSND/TND`（token-major）零转置衔接。
 
-详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
+已有注意力层只需替换分块注意力时，可从[纯注意力入口](#只执行分块注意力)开始。详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
 
 硬件与软件要求为 Ascend 950DT（`arch35 / DAV_3510`），CANN 9.2.2，上游算子源码锁定 `flashserve/flash-linear-attention-npu`（分支 `v26.11.0`，Tag `v26.11.0-release`，版本 `26.11.0`，`commit: b2155d74d3e925c540c4b80d27e8d75846549214`）与 `cann/catlass`（`41bf90da65`）。
 
@@ -51,7 +51,7 @@ loss.backward()
 
 令 H 为头数，D 固定为 128，S 为本卡序列长度。输入都在同一 NPU 上。
 `q`、`k`、`v`、`g` 和 `g_out` 为 BF16，形状为 `[S, H*D]` 或 `[1, S, H*D]`。
-`beta` 的最后一维为 H，其他维度与 q 一致。非连续输入会在入队前连续化。
+默认 `beta_mode="scalar"`，`beta` 的最后一维为 H。构造 `MegaKda` 时指定 `beta_mode="channel"` 可启用逐通道 beta，最后一维为 H*D。两种模式的其他维度均与 q 一致，输入为 BF16 logits。逐通道模式支持双低秩 F/G 投影。非连续输入会在入队前连续化。
 S 必须为正，启用上下文并行时每个 rank 至少提供 3 个 token。
 可选的 `cu_seqlens` 为全局文档边界，严格递增，从 0 到 `S * cp_size`，所有 rank 传相同内容。
 
@@ -83,11 +83,56 @@ y = o_proj(y)
 
 两种模式下，调用方持有的 G/O 投影权重都返回本卡贡献，由调用方跨 CP 归约一次。状态交换和卷积边界通信始终按序列依赖执行。
 
+## 只执行分块注意力
+
+已经在外部完成卷积的模型可以用 `MegaKdaChunk`。它接受 Q、K、V、衰减门和 beta，返回注意力输出与可选终态。卷积、输出门、RMSNorm 和全部投影由调用方负责。模块自身没有可训练参数。前反向缓存由 autograd 管理，调用方无需传递其他算子的内部缓存。
+
+以下示例使用逐通道 beta、两个非空文档和一个空文档。输入和权重都保留梯度，终态可直接参与损失计算。
+
+```python
+import torch
+import torch_npu
+from hyper_multicore.modules.mega_kda import MegaKdaChunk
+
+device = torch.device("npu:0")
+torch.npu.set_device(device)
+T, H, D = 512, 32, 128
+chunk = MegaKdaChunk(H, device=device)
+q, k, v, g, beta = [
+    torch.randn(T, H, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    for _ in range(5)
+]
+a_log = torch.zeros(H, device=device, dtype=torch.float32, requires_grad=True)
+bias = torch.zeros(H * D, device=device, dtype=torch.float32, requires_grad=True)
+h0 = torch.zeros(3, H, D, D, device=device, dtype=torch.float32, requires_grad=True)
+out, ht = chunk(
+    q, k, v, g, beta, a_log=a_log, dt_bias=bias, scale=D ** -0.5,
+    layout="TND", cu_seqlens=(0, 191, 191, T), initial_state=h0,
+    return_output_final_state=True, enable_recompute=True,
+)
+(out.float().square().mean() + ht.square().mean()).backward()
+```
+
+| 项目 | 约定 |
+| --- | --- |
+| 布局 | Q、K、V 为同形状 BF16 张量。支持 `TND`、`NTD`、`BSND` 和 `BNSD`，其中 N 表示头数 H。优先使用 token 在前的布局。D 为 128，分块大小为 64。 |
+| 衰减门和 beta | `g` 与 Q 同形状。逐通道 beta 与 Q 同形状，标量 beta 省略末尾 D。支持 BF16 或 FP32。输入为预处理前的值时，内部执行 Q/K 归一化和 beta 的 sigmoid。 |
+| 参数与缩放 | 内部预处理需要 FP32 的 `a_log[H]`，可选 FP32 的 `dt_bias[H*D]` 或 `dt_bias[H,D]`。默认 `scale=1.0`，需要标准缩放时显式传入 `D ** -0.5`。 |
+| 门控选项 | `lower_bound` 默认为 -5，传入 `None` 使用 softplus。`allow_neg_eigval=True` 将有效 beta 乘 2。FP32 辅助输入、softplus 和标量 beta 的双倍模式使用外部预处理。 |
+| 外部预处理 | 传入 `fuse_preprocess_in_kernel=False` 时，调用方提供已归一化的 Q/K、逐步对数衰减量和有效标量 beta，省略 `a_log` 与 `dt_bias`。逐通道模式若在外部预处理，需先用 `sqrt(beta_eff + 1e-10)` 同时缩放 K 和 V，再传入全 1 的标量 beta。 |
+| 文档边界 | `cu_seqlens` 为从 0 到全局 token 数的非递减整数序列。可传 Python 序列或 CPU 整数张量。可选 `chunk_indices` 按文档号和文档内块号成对展平。多批次定长输入各自独立，传入边界时须先展平批次。 |
+| 初态与终态 | 单卡可提供 FP32 的 `initial_state[文档数,H,D,D]`。空文档的终态沿用初态，未提供初态时为零。默认返回 `(out, None)`。启用 `return_output_final_state` 后返回 FP32 终态。 |
+| 训练 | `enable_recompute=True` 为默认值，可设为 `False` 以保存中间结果。使用 `torch.no_grad()` 执行推理。参数梯度始终为本卡贡献，需由框架按训练拓扑统一归约。 |
+
+多卡调用时显式传入 `cp_size`、`cp_rank` 和 `cp_group`。每张卡持有一个等长的连续分片，批次为 1，所有卡传入相同的全局文档边界。状态由 CP 协议管理，此时不能传入初态或请求显式终态。纯注意力不需要卷积的三个历史 token，可以处理每卡仅 1 或 2 个 token 的分片。
+
+同组同头数的 `MegaKdaChunk` 与 `MegaKda` 可共用通信区。此时两者采用相同的状态通信策略，整层设置 `reduce_param_grads=False`，各 rank 的调用顺序保持一致。状态交换和卷积边界交换分别计数，跳过卷积的调用只推进状态交换。
+
 ## 通信策略
 
 在 HCCL 进程组初始化后创建 CP 模块。单机验证范围为 CP1、2、4、8。
 
-`cp_group` 选择进程组。只传进程组时自动推断大小与组内 rank。
+`MegaKda` 通过 `cp_group` 选择进程组。只传进程组时自动推断大小与组内 rank。
 显式传 `cp_size` 和 `cp_rank` 时，两者需要与实际组一致。多卡省略组时使用 WORLD。
 CP 大小为 1 到 128 之间的 2 的幂。CP1 不通信。
 `num_cube_cores` 可省略，显式值必须与设备实际启动核数一致。
