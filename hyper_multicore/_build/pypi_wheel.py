@@ -12,18 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Prepare a separate PyPI candidate from one completed, multi-framework Linux wheel."""
+"""Finish the multi-framework wheel in the build workspace before publication to dist/."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from email.parser import BytesParser
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
@@ -127,8 +126,8 @@ def validate_build(build: dict, version: str) -> None:
     """Require the full release matrix and one source identity across its adapters."""
     if build["build_mode"] != "all" or build["artifact_version"] != version or build["component_version"] != version:
         raise ValueError("Select a public multi-framework wheel built with bash build.sh --all")
-    if not re.fullmatch(r"[0-9a-f]{40}", build.get("build_commit") or ""):
-        raise ValueError("A full build commit is required")
+    if build["build_commit"] is not None and not re.fullmatch(r"[0-9a-f]{40}", build["build_commit"]):
+        raise ValueError("Invalid build commit")
     for record in build["variants"]:
         if any(record[key] != build[key] for key in ("build_commit", "python_abi", "host_arch", "source_sha256")):
             raise ValueError(f"Adapter identity mismatch: {record['id']}")
@@ -157,7 +156,7 @@ def check_description(data: bytes, commit: str) -> None:
     """Reject unprocessed relative links in a candidate, even if its platform tag is valid."""
     description = data.decode("utf-8").split("\n\n", 1)[1]
     if not description.strip() or description != package_description(description, commit, ROOT):
-        raise ValueError("Prepare the wheel with --pypi to resolve README links before publishing")
+        raise ValueError("Unresolved README links in the multi-framework wheel")
 
 
 def inspect_wheel(wheel: Path) -> tuple[Tag, dict]:
@@ -182,7 +181,7 @@ def inspect_wheel(wheel: Path) -> tuple[Tag, dict]:
         validate_platform(tag, meta["Requires-Python"], build)
         validate_payload(archive, names, build)
         if tag.platform.startswith(PLATFORM):
-            check_description(archive.read(metadata), build["build_commit"])
+            check_description(archive.read(metadata), build["build_commit"] or "master")
     return tag, build
 
 
@@ -204,55 +203,35 @@ def write_candidate(source: Path, repaired: Path, destination: Path, build: dict
                 raise ValueError(f"auditwheel modified a packaged file: {name}")
             if name == f"{info}/METADATA":
                 fields, description = data.decode("utf-8").split("\n\n", 1)
-                pinned = package_description(description, build["build_commit"], ROOT)
+                pinned = package_description(description, build["build_commit"] or "master", ROOT)
                 data = (fields + "\n\n" + pinned).encode("utf-8")
             result.writestr(member, data)
 
 
-def publish_pair(candidate: Path, destination: Path) -> None:
-    """Create the wheel last. Atomic hard links cannot overwrite a concurrent build."""
-    checksum = destination.with_suffix(".whl.sha256")
-    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
-    staged = candidate.with_suffix(".whl.sha256")
-    staged.write_text(f"{digest}  {destination.name}\n", encoding="utf-8")
-    os.link(staged, checksum)
-    try:
-        os.link(candidate, destination)
-    except OSError:
-        checksum.unlink()
-        raise
-
-
 def prepare_wheel(source: Path, output: Path) -> Path:
-    """Check an existing --all wheel and stage a candidate and checksum outside dist/."""
+    """Repair one staged wheel, keeping native resources and their loader paths intact."""
     tag, build = inspect_wheel(source)
     if tag.platform != f"linux_{build['host_arch']}":
-        raise ValueError(f"Expected an original Linux wheel: {source.name}")
-    directory = output / build["build_commit"] / "unified" / build["host_arch"]
-    directory.mkdir(parents=True, exist_ok=True)
-    destination = directory / source.name.replace("-linux_", f"-{PLATFORM}_")
-    checksum = destination.with_suffix(".whl.sha256")
-    if destination.exists() or checksum.exists():
-        raise FileExistsError(f"Move the previous candidate and checksum before preparing {destination}")
+        raise ValueError(f"Expected a native Linux wheel: {source.name}")
+    destination = output / source.name.replace("-linux_", f"-{PLATFORM}_")
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
-        staging = Path(temp)
-        repaired = staging / "repaired"
+        repaired = Path(temp)
         excludes = [arg for name in RUNTIME_LIBRARIES + BUNDLED_LIBRARIES for arg in ("--exclude", name)]
-        # Let auditwheel infer the policy from the wheel, including on a different host architecture.
-        subprocess.run(["auditwheel", "repair", "--plat", "auto", "--only-plat", *excludes,
-                        "--wheel-dir", str(repaired), str(source)], check=True)
+        # Infer the policy from the wheel, even when the host and target architectures differ.
+        subprocess.run([sys.executable, "-m", "auditwheel", "repair", "--plat", "auto", "--only-plat",
+                        *excludes, "--wheel-dir", str(repaired), str(source)], check=True)
         fixed = repaired / destination.name
         if not fixed.is_file():
             raise ValueError(f"Expected {destination.name}; check the build toolchain and glibc baseline")
-        candidate = staging / destination.name
-        write_candidate(source, fixed, candidate, build)
-        inspect_wheel(candidate)
-        subprocess.run(["twine", "check", "--strict", str(candidate)], check=True)
-        publish_pair(candidate, destination)
+        write_candidate(source, fixed, destination, build)
+        inspect_wheel(destination)
     return destination
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(prog="bash build.sh --pypi", description=__doc__)
-    parser.add_argument("wheel", type=Path, help="Original Linux wheel produced by bash build.sh --all")
-    print(prepare_wheel(parser.parse_args().wheel, ROOT / "build" / "pypi"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wheel", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    prepare_wheel(args.wheel, args.output)

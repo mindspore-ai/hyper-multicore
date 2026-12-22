@@ -5,8 +5,4 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [[ ${1:-} == --pypi ]]; then
-    shift
-    exec python "${PROJECT_ROOT}/hyper_multicore/_build/pypi_wheel.py" "$@"
-fi
 exec python "${PROJECT_ROOT}/hyper_multicore/_build/build_native.py" "$@"

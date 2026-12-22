@@ -148,23 +148,37 @@ class BuildChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             PYPI.validate_platform(tag, ">=3.12", build)
 
-    def test_pypi_candidate_and_checksum_are_not_overwritten(self):
-        """Keep an existing pair intact and remove the orphan checksum on collision."""
-        candidate = write(self.root / "stage/release.whl", "first")
-        destination = self.root / "release.whl"
-        checksum = destination.with_suffix(".whl.sha256")
-        PYPI.publish_pair(candidate, destination)
-        expected = hashlib.sha256(b"first").hexdigest() + "  release.whl\n"
-        self.assertEqual(checksum.read_text(encoding="utf-8"), expected)
-        other = write(self.root / "retry/release.whl", "other")
-        with self.assertRaises(FileExistsError):
-            PYPI.publish_pair(other, destination)
-        self.assertEqual(checksum.read_text(encoding="utf-8"), expected)
-        checksum.unlink()
-        with self.assertRaises(FileExistsError):
-            PYPI.publish_pair(other, destination)
-        self.assertFalse(checksum.exists())
-        self.assertEqual(destination.read_bytes(), b"first")
+    def test_wheel_tools_are_isolated_to_the_packaging_environment(self):
+        """Keep native-only builds and other adapters independent of wheel repair."""
+        config = ROOT / "hyper_multicore/_build/frameworks.lock.json"
+        native = FRAMEWORK.load_targets(config)
+        full = FRAMEWORK.load_targets(config, package_wheel=True)
+        self.assertEqual(native[1:], full[1:])
+        self.assertTrue(any(req.startswith("auditwheel==") for req in full[0]["build_requirements"]))
+        self.assertFalse(any(req.startswith("auditwheel") for req in native[0]["build_requirements"]))
+
+    def test_only_full_builds_repair_the_staged_wheel(self):
+        """Pass only the final wheel to integrity validation and the dist/ handoff."""
+        def commands(argv: list[str], *, label: str, env: dict) -> None:
+            """Model the two build stages in their respective private directories."""
+            self.assertIn("HYPER_MULTICORE_NATIVE_OUTPUT_ROOT", env)
+            if label == "package-wheel":
+                write(Path(argv[-1]) / "native.whl")
+            else:
+                self.assertEqual(label, "repair-wheel")
+                self.assertTrue(Path(argv[-2]).is_file())
+                write(Path(argv[-1]) / "repaired.whl")
+
+        for mode, name in (("all", "repaired.whl"), ("current", "native.whl")):
+            run = SimpleNamespace(commands=commands, events=[], isolated=mode == "all")
+            payload = self.root / mode / "payload"
+            info = {"build_mode": mode}
+            guard = SimpleNamespace(check_source=lambda: None)
+            with self.subTest(mode=mode), patch.object(BUILD, "validate_wheel") as validate:
+                wheel = BUILD.package_wheel(Path(sys.executable), run, payload, info, guard)
+                self.assertEqual(wheel.name, name)
+                self.assertEqual(list(payload.parent.rglob("*.whl")), [wheel])
+                validate.assert_called_once_with(wheel, payload, info)
 
     def test_pypi_rejects_unresolved_links_and_missing_backends(self):
         """A platform tag alone proves neither the description nor native resources are ready."""

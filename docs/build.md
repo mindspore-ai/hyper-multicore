@@ -8,7 +8,7 @@
 - [源码构建](#源码构建)
 - [安装与验证](#安装与验证)
 - [其他构建方式与参数](#其他构建方式与参数)
-- [准备 PyPI 候选包](#准备-pypi-候选包)和[手动发布](#手动发布到-pypi)
+- [全量 wheel 的检查与归档](#全量-wheel-的检查与归档)和[手动发布](#手动发布到-pypi)
 - [日志与失败恢复](#日志与失败恢复)
 - [制品与构建参考](#制品与构建参考)
 - [ascend950 MegaMoE 源码构建](#ascend950-megamoe-源码构建)
@@ -125,25 +125,23 @@ bash build.sh --all --jobs 24
 正式发布使用框架矩阵中 `reference_cann` 指定的单一配套 CANN 版本。每个 wheel 对应构建时的 Python 主次版本。
 开发构建使用当前激活的 CANN。全量构建会在它与参考版本不同时发出告警。
 
-### 准备 PyPI 候选包
+### 全量 wheel 的检查与归档
 
-先在对应的 Linux 构建环境运行 `bash build.sh --all`，也可以使用已归档且核对过构建记录和 SHA-256 的全量 wheel。
-日常构建的版本含本地标识，不能用于公开发布。以下命令一次处理一个原始 wheel，示例假定 `dist/` 下只有一个全量包。
+`bash build.sh --all` 在首个框架的隔离环境中安装打包工具并调用 auditwheel。
+构建器检查 ABI、构建记录、适配器、原生资源和平台标签，保持原生库的加载位置和内容不变。
+内嵌 README 的仓库链接固定到构建提交，无 Git 记录时回退到 `master`，正式发布必须能核对完整提交号。
+每个构建环境的 `dist/` 只接收最终的 `manylinux_2_34` wheel。日常构建仍使用带本地版本标识的单框架包。
+
+当前发布目标覆盖 CPython 3.10、3.11、3.12 与 aarch64、x86_64。按支持的组合分别构建，在源码目录外[安装验证](#安装与验证)。
+Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。平台标签只表达主机平台约束。
+
+在同一提交的 `unified/<arch>/` 下归档各个 wheel 及其同名 `.sha256` 文件。手动归档时可在各个构建环境生成校验文件。
 
 ```bash
-python -m pip install auditwheel==6.8.2 patchelf wheel==0.48.0 twine==7.0.0
-bash build.sh --pypi dist/*.whl
+(cd dist && for whl in hyper_multicore-*.whl; do sha256sum "$whl" > "$whl.sha256"; done)
 ```
 
-这个步骤不编译、不改变 `dist/` 或本地 native 资源，也不上传文件。它检查构建记录、适配器、ABI 和原生资源，
-由 auditwheel 分析平台，要求结果为 `manylinux_2_34`。原生库的加载位置和内容必须保持不变。
-Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。平台标签只表达主机平台约束，不代表任意 Linux 环境均可运行设备算子。
-
-候选包将内嵌 README 的仓库链接固定到构建提交，更新 WHEEL 和 RECORD。
-输出在 `build/pypi/<commit>/unified/<arch>/`，包含 wheel 和同名 `.sha256` 文件。
-在该目录执行 `sha256sum -c *.whl.sha256`。同名文件已存在时会停止，先核对并移走旧文件再重试。
-按 CPython 3.10、3.11、3.12 与 aarch64、x86_64 分别准备，在源码目录外[安装验证](#安装与验证)，
-将同次构建的候选包与校验文件一起归档。不要直接修改原包文件名。
+构建和校验不会上传文件。
 
 ### 手动发布到 PyPI
 
@@ -343,7 +341,7 @@ pybind11 头文件使用 Torch 提供的版本，无需独立安装 `pybind11` P
 
 默认 wheel 的版本号包含 TorchNpu 版本标识，例如 `0.5.0+pt.2.12.0`。
 特殊字符或过长框架版本标识使用可读前缀和摘要，原文保存在 `build_info.json`。
-全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-linux_aarch64.whl`。
+全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-manylinux_2_34_aarch64.whl`。
 Python ABI 和 CPU 架构由 wheel 标签约束。
 
 运行时按 Torch/TorchNpu 的 `X.Y.Z` 三段版本号、Python ABI、CPU 架构和 C++ ABI 唯一选择框架适配库。
@@ -402,6 +400,7 @@ python setup.py sdist
 
 [框架矩阵](../hyper_multicore/_build/frameworks.lock.json)中的 `torch_version` 和 `pta_build_version`
 指定 Torch/TorchNpu 配对版本，`build_requirements` 指定 venv 补充依赖。
+生成全量 wheel 时，首个环境另安装 `wheel_requirements` 中的打包工具。
 
 `indexes.dependencies_extra` 为框架下载及依赖安装配置额外索引。局部字段示例：
 
