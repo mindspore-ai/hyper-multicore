@@ -100,7 +100,7 @@ def test_device_policy_on_host(tmp_path):
     """Run the same allocation code against tie, alignment and reachability cases."""
     base = Path("hyper_multicore/ops/common/mega_moe")
     for rel in ("contracts/moe_inline.h", "contracts/mx_row_wave.h", "guest_bands.h",
-                "replica_capacity.h", "moon_ep_plan.h"):
+                "replica_capacity.h", "moon_ep_plan.h", "moon_device_plan.h"):
         dest = tmp_path / base.name / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(native_source(base / rel, tmp_path).read_bytes())
@@ -157,3 +157,26 @@ def test_independent_k64_planner(monkeypatch, k):
         plan.plan(counts.long(), 3)
     with pytest.raises(ValueError, match="rank"):
         plan.plan(counts, 8)
+
+
+@pytest.mark.parametrize("k", [1, 2, 6, 8])
+def test_external_moon_status(monkeypatch, k):
+    """An unsuccessful search must remain observable without a launch of route metadata."""
+    from hyper_multicore.experimental import MoonEPDevicePlanner
+    from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route
+
+    monkeypatch.setattr(mx_fixed_route, "device_ub_bytes", lambda _: 192 * 1024)
+    wire = torch.zeros(8, 35, dtype=torch.int32)
+    copies = torch.full((8, 2), -1, dtype=torch.int32)
+    submit = Mock(return_value=(wire, copies))
+    monkeypatch.setattr(mx_fixed_route.multicore_ops, "moonep_device_plan", submit)
+    planner = MoonEPDevicePlanner(2).bind_device(
+        ep_size=8, num_experts=16, top_k=k, hidden_size=5120, token_bound=4096,
+        receive_factor=1.3, device="cpu", rank_nodes=(42,) * 4 + (97,) * 4)
+    assert planner.requires_status_check(64)
+    assert not planner.requires_status_check(4096 * k)
+    result = planner.plan(torch.zeros((8, 16), dtype=torch.int32), 3)
+    assert result.status.item() == 0 and result.rank_loads.tolist() == [0] * 8
+    copies[0, 0] = -2
+    assert result.status.item() == 1
+    assert submit.call_args.args[-4:] == (k, 5120, 130, 2)

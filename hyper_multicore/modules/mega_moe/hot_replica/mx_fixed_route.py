@@ -99,14 +99,57 @@ class K64DevicePlanner:
 
     def plan(self, counts_by_source: torch.Tensor, rank: int) -> DevicePlacement:
         """Plan validated counts on the current stream. No host read or communication."""
+        packet = self._packet(counts_by_source, rank)
+        wire, copies, _, _ = self.route.prepare(packet, rank, self.hidden_size, False)
+        return DevicePlacement(wire[:, 3:], copies)
+
+    def _packet(self, counts, rank):
         spec = self.geometry
-        counts = counts_by_source
         if (type(rank) is not int or not 0 <= rank < spec.ep_size or counts.dtype != torch.int32
                 or counts.device != self.route.native_inputs[0].device
                 or counts.shape != (spec.ep_size, spec.ep_size * spec.local_experts)):
             raise ValueError("K64 requires a valid rank and INT32 [EP, experts] counts on the bound device")
         tokens = counts.sum(1, keepdim=True, dtype=torch.int32) // spec.top_k
         zeros = torch.zeros_like(tokens)
-        packet = torch.cat((zeros, tokens, zeros, counts), dim=1)
-        wire, copies, _, _ = self.route.prepare(packet, rank, self.hidden_size, False)
-        return DevicePlacement(wire[:, 3:], copies)
+        return torch.cat((zeros, tokens, zeros, counts), dim=1)
+
+
+@dataclass(frozen=True)
+class MoonDevicePlacement(DevicePlacement):
+    """The quotas are usable only when the scalar device status is zero."""
+
+    @property
+    def status(self):
+        return (self.copies_by_rank[0, 0] == -2).int()
+
+    @property
+    def rank_loads(self):
+        p = self.copies_by_rank.shape[0]
+        return self.dispatch_counts.reshape(p, p, -1).sum((0, 2), dtype=torch.int32)
+
+
+class ExternalMoonPlanner(K64DevicePlanner):
+    """Independent home-first planning with bounded source-order MXFP8 intervals."""
+
+    def __init__(self, peers, experts, top_k, hidden, bound, factor, slots, device, nodes, edges):
+        super().__init__(peers, experts, top_k, hidden, bound, factor, slots, device, nodes, edges)
+        self.full_access = not edges or all(all(row) for row in edges)
+
+    def requires_status_check(self, local_rows):
+        """Can a failed placement occur for any valid counts with this local extent?"""
+        spec = self.geometry
+        # Each receiving rank borrows from one donor. Rounding its <= home
+        # intervals down at both ends adds at most 63 rows per interval.
+        # Local rows alone lower-bound the global sum even with uneven inputs.
+        return (not self.full_access or self.route.slots < spec.local_experts or
+                local_rows * (self.route.receive_percent - 100) < 6300 * spec.local_experts * spec.ep_size)
+
+    def plan(self, counts_by_source, rank):
+        """Plan a validated, identical INT32 [EP, experts] histogram on each peer."""
+        packet = self._packet(counts_by_source, rank)
+        nodes, edges, ub, bound, top_k = self.route.native_inputs
+        wire, copies = multicore_ops.moonep_device_plan(
+            packet, nodes, edges, rank, ub, self.route.cap, bound, top_k, self.hidden_size,
+            self.route.receive_percent, self.route.slots,
+        )
+        return MoonDevicePlacement(wire[:, 3:], copies)

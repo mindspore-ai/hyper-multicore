@@ -1185,3 +1185,11 @@ def capacity_replica_route(
         payload, nodes, edges, rank, ub_bytes, max_receive_rows, max_source_tokens, top_k, hidden_size,
         receive_percent, slots, prefix, preserve_token_order,
     )
+
+
+def moonep_device_plan(payload, nodes, edges, rank, ub_bytes, cap, source_cap, top_k, hidden_size, percent, slots):
+    """Submit external placement without building MegaMoE execution metadata."""
+    _load_native()
+    return torch.ops.hyper_multicore.moonep_device_plan(
+        payload, nodes, edges, rank, ub_bytes, cap, source_cap, top_k, hidden_size, percent, slots, False, True,
+    )
