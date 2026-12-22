@@ -41,6 +41,7 @@ from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
 from ..mx_gradient import MXGradientPool
+from .agreement import signatures_agree
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -323,8 +324,11 @@ class PlacementResources:
         except Exception as error:  # pylint: disable=broad-exception-caught
             failure = error
         report = None if failure is None else _collective.failure_report(failure)
+        group = self.parent.spec.ep_group
+        if signatures_agree(signature, report, group=group, device=hidden.device):
+            return placement
         results = _collective.exchange(
-            (signature, report), group=self.parent.spec.ep_group, failure_prefix="HotReplica planner agreement",
+            (signature, report), group=group, failure_prefix="HotReplica planner agreement",
         )
         signatures, failures = zip(*results)
         if any(failures):
