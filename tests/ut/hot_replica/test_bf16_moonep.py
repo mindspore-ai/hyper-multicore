@@ -24,6 +24,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16 import selective
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _validated_plan
 from hyper_multicore.modules.mega_moe.hot_replica.placement import validate_quotas
 from hyper_multicore.modules.mega_moe.hot_replica.planner.bf16_moonep import _validate_arrays
+from hyper_multicore.modules.mega_moe.module import _placement_options
 
 
 def _request(counts):
@@ -160,3 +161,14 @@ def test_mismatched_module_and_early_exit():
         MergedOutput.capture(lambda: route() + route(), lambda: value)
     with pytest.raises(RuntimeError, match="during capture"):
         MergedOutput.capture(lambda: value, lambda: value)
+
+
+def test_planner_resource_contract():
+    """Reject unsupported geometry before acquiring a workspace or communicating."""
+    planner = BF16MoonEPPlanner()
+    options = _placement_options(planner, "shared", "bf16", 128, 128)
+    assert options["planner_key"][-1] == planner.configuration_key()
+    with pytest.raises(ValueError, match="one home expert"):
+        _placement_options(planner, "shared", "bf16", 2, 4)
+    with pytest.raises(ValueError, match="MXFP8"):
+        _placement_options(planner, "shared", "mxfp8", 128, 128)

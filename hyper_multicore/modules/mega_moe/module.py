@@ -41,6 +41,7 @@ from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .hot_replica.planner.api import BasePlanner
+from .hot_replica.planner.bf16_moonep import BF16MoonEPPlanner
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .hot_replica.planner.moonep import MoonEPPlanner, moon_receive_rows
 from .hot_replica.planner.receive import receive_limit, receive_percent
@@ -181,6 +182,8 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
         raise ValueError("HotReplica requires BF16 or MXFP8 precision")
     if ep_size <= 1:
         raise ValueError("HotReplica requires an explicit EP group with more than one rank")
+    if isinstance(planner, BF16MoonEPPlanner) and num_experts != ep_size:
+        raise ValueError("BF16MoonEPPlanner requires one home expert per EP rank")
     if isinstance(planner, HotReplicaPlanner):
         options.update(planner._resource_options(num_experts, ep_size))  # pylint: disable=protected-access
     elif isinstance(planner, MoonEPPlanner):
