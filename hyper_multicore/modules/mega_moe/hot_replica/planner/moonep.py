@@ -53,3 +53,21 @@ class MoonEPPlanner:
         width = spec["hidden_size"]
         if spec["top_k"] != 8 or not spec["apply_probs_before_fc2"] or width > 5120 or width % 64:
             raise ValueError("MoonEPPlanner requires Top8, FC2 preweighting and 64-aligned hidden_size <= 5120")
+
+
+@dataclass(frozen=True)
+class MoonEPDevicePlanner:
+    """Bind external MoonEP placement without model, transport or Top-K restrictions of the fused executor."""
+
+    replica_slots_per_rank: int | None = None
+
+    def bind_device(self, *, ep_size, num_experts, top_k, hidden_size, token_bound,
+                    receive_factor, device, rank_nodes=(), mte_edges=()):
+        """Bind once per topology. All peers must use the same node labels and allowed edges."""
+        from ..mx_fixed_route import ExternalMoonPlanner
+
+        slots = self.replica_slots_per_rank
+        if slots is not None and (type(slots) is not int or slots < 1):
+            raise ValueError("MoonEP requires a positive number of replica slots")
+        return ExternalMoonPlanner(ep_size, num_experts, top_k, hidden_size, token_bound,
+                                   receive_factor, slots, device, rank_nodes, mte_edges)

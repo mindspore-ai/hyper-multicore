@@ -692,3 +692,38 @@ scheduler = MegaMoeSchedulerOptions(
     priority=MegaMoePriorityOptions(shared={"forward": "up"}, routed=True),
 )
 ```
+
+### 外部 MoonEP 设备规划
+
+当训练框架负责副本权重和梯度通信时，可单独使用设备规划接口。每个 EP 组绑定一次，
+各卡按相同的 rank 顺序提交当前微批已校验的 INT32 路由计数。每个源的 token 数
+不得超过 `token_bound`，一个 token 的 Top-K 专家不得重复。
+
+```python
+from hyper_multicore.experimental import MoonEPDevicePlanner
+
+planner = MoonEPDevicePlanner(replica_slots_per_rank=1).bind_device(
+    ep_size=16, num_experts=16, top_k=6, hidden_size=5120,
+    token_bound=4096, receive_factor=1.3, device=device,
+    rank_nodes=(0,) * 8 + (1,) * 8,
+)
+placement = planner.plan(counts_by_source, rank)
+```
+
+`dispatch_counts` 按源卡、目标卡、物理槽位排列，后两维展平。每张卡的本地槽位在前。
+`copies_by_rank` 给出目标卡各副本槽位的逻辑专家编号，空位为 -1。
+`rank_loads` 是每张目标卡的接收行数。设备标量 `status` 为 0 时才能消费结果，
+为 1 表示本次搜索未找到可行方案，此时首个槽位标记为 -2，所有卡应在通信前拒绝该方案。
+可将状态并入已有的控制信息回读。若 `planner.requires_status_check(local_rows)` 返回
+False，则在约定输入范围内由全连接拓扑、完整副本预算和舍入余量保证可构造，
+其中 `local_rows` 是当前卡的 token 数乘以 Top-K。
+
+规划首先按实时组均值与系数计算向上取整的行数上限。优先通过单次迁移消除超载，
+比较候选迁移后的跨节点收发峰值与跨节点副本数，再在已有链路上平衡负载。
+负载上限满足后，用每卡总行数加上最长专家分片行数估计计算尾部。先调整已有副本
+的切分位置，再尝试配对尚未参与迁移的卡。只有在不提高当前跨节点单向收发峰值、
+且有机会缩短计算尾部时才新增副本。已配对的卡决定计算瓶颈后，停止增加副本。
+每份副本按等量计价，未建模实际链路带宽和融合梯度通信的其他流量。
+若贪心匹配失败，按供需重新分配，允许发送方转为接收方。所有内部切分保持 64 行对齐，
+因此严格均衡、有限槽位或受限拓扑下可能失败。规划不发起通信，也不要求 Top8。
+内置的有序 Top8 执行策略仍由 `MoonEPPlanner` 选择。
