@@ -17,8 +17,10 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+import torch
 
-from hyper_multicore.experimental import BF16MoonEPPlanner, PlacementRequest
+from hyper_multicore.experimental import BF16MoonEPPlanner, MergedOutput, PlacementRequest
+from hyper_multicore.modules.mega_moe.backends.bf16 import selective
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _validated_plan
 from hyper_multicore.modules.mega_moe.hot_replica.placement import validate_quotas
 from hyper_multicore.modules.mega_moe.hot_replica.planner.bf16_moonep import _validate_arrays
@@ -108,3 +110,53 @@ def test_subclasses_still_use_public_contract():
             return None
 
     assert _validated_plan(Custom(), _request([[8, 0], [0, 0]]), 1) is None
+
+
+@pytest.mark.parametrize("change", ["none", "counts", "rank", "policy"])
+def test_invocation_cache(change):
+    """An exact hit reuses only CPU metadata and consumes it once."""
+    request = _request([[8, 0], [2, 0]])
+    module = torch.nn.Identity()
+    value = torch.ones((2, 3), dtype=torch.bfloat16)
+    plans = []
+
+    def route():
+        plans.append(_validated_plan(policy, current, 1))
+        selective.bind_invocation(module)
+        if selective.current_replay() is not None:
+            return selective.replay_output(2, 3, value)
+        return value
+
+    policy, current = BF16MoonEPPlanner(), request
+    merged, record = MergedOutput.capture(route, lambda: value)
+    assert torch.equal(merged, 2 * value)
+    if change == "counts":
+        current = _request([[7, 0], [3, 0]])
+    if change == "rank":
+        current = replace(request, rank=1)
+    if change == "policy":
+        policy = BF16MoonEPPlanner(False)
+    assert record.replay(route, lambda: value).data_ptr() == merged.data_ptr()
+    assert (plans[0] is plans[1]) == (change == "none")
+    assert record.invocation is None
+    assert _validated_plan(policy, current, 1) is not plans[1]
+
+
+def test_mismatched_module_and_early_exit():
+    module = torch.nn.Identity()
+    value = torch.ones(1, dtype=torch.bfloat16)
+
+    def route():
+        selective.bind_invocation(module)
+        return value
+
+    _, record = MergedOutput.capture(route, lambda: value)
+    with pytest.raises(RuntimeError, match="captured MegaMoE module"):
+        record.replay(lambda: selective.bind_invocation(torch.nn.Identity()), lambda: value)
+    assert record.invocation is None and selective.current_replay() is None
+    with pytest.raises(RuntimeError, match="repeated"):
+        record.replay(route, lambda: value)
+    with pytest.raises(RuntimeError, match="single BF16"):
+        MergedOutput.capture(lambda: route() + route(), lambda: value)
+    with pytest.raises(RuntimeError, match="during capture"):
+        MergedOutput.capture(lambda: value, lambda: value)

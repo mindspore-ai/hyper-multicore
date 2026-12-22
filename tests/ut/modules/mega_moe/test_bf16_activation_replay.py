@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from hyper_multicore.experimental import MergedOutput
 from hyper_multicore.modules.mega_moe.backends.bf16 import resources, selective
@@ -74,8 +75,8 @@ def test_output_lifetime_check():
 
 def test_no_unweighted_or_pull_replay():
     """Unsupported routes must reject a selective plan before native dispatch."""
-    sample = selective.MergedOutput.record(torch.zeros((2, 8), dtype=torch.bfloat16))
     for spec in [replace(_config(), apply_probs_before_fc2=False), replace(_config(), dispatch_mode="pull")]:
+        sample = selective.MergedOutput.record(torch.zeros((2, 8), dtype=torch.bfloat16))
         with pytest.raises(ValueError, match="pre-FC2"):
             sample.replay(lambda: _build_runtime_artifacts(spec, activation_only=True), lambda: None)
         assert selective.current_replay() is None
@@ -117,6 +118,44 @@ def test_abort_or_unrestored_swap():
     with pytest.raises(LookupError, match="early stop"):
         record.replay(stop, lambda: output)
     assert selective.current_replay() is None
+    with pytest.raises(RuntimeError, match="repeated"):
+        record.replay(stop, lambda: output)
+    record = MergedOutput.record(output)
     output.untyped_storage().resize_(0)
     with pytest.raises(RuntimeError, match="restored"):
         record.replay(stop, lambda: output)
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+def test_non_reentrant_checkpoint(early_stop):
+    """Exercise PyTorch saved tensors and early-stop unwinding with a CPU stand-in."""
+    owner = torch.nn.Identity()
+    saved = []
+    calls = []
+
+    def block(x):
+        def routed():
+            selective.bind_invocation(owner)
+            calls.append(selective.current_replay() is not None)
+            y = x * x
+            if selective.current_replay() is not None:
+                return selective.replay_output(2, 4, y)
+            return y
+
+        def shared():
+            return x * (x + 1)
+
+        if saved:
+            return saved[0].replay(routed, shared)
+        output, record = MergedOutput.capture(routed, shared)
+        saved.append(record)
+        return output
+
+    value = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4).requires_grad_()
+    with set_checkpoint_early_stop(early_stop):
+        result = checkpoint(block, value, use_reentrant=False)
+    assert torch.equal(result, 2 * value.square() + value)
+    result.sum().backward()
+    assert torch.equal(value.grad, 4 * value + 1)
+    assert calls == [False, True]
+    assert saved[0].invocation is None and selective.current_replay() is None

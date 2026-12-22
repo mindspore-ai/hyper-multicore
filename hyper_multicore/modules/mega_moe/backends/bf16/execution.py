@@ -21,6 +21,7 @@ from ...hot_replica.checkpoint import ActivationReservation
 from ...route import PreparedTopKRoute, restore_topk_output
 
 from .autograd import _CheckpointedMegaMoeFunction, execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
+from .selective import bind_invocation
 
 if TYPE_CHECKING:
     from .resources import BF16Resources
@@ -33,7 +34,7 @@ def forward(
     route: PreparedTopKRoute,
 ) -> torch.Tensor:
     """Launch BF16 experts over the route prepared by the frontend."""
-    del module
+    bind_invocation(module)
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding

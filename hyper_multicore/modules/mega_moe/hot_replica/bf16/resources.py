@@ -26,6 +26,7 @@ import torch
 
 from hyper_multicore import _collective
 
+from hyper_multicore.modules.mega_moe.backends.bf16.selective import invocation_plan
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
 from hyper_multicore.modules.mega_moe.route import (
     PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
@@ -227,7 +228,10 @@ def _release_mega_bank(owner):
 def _validated_plan(planner: BasePlanner, request: PlacementRequest, slots: int) -> ExpertExecutionPlan | None:
     """Keep arbitrary planners and subclasses on the public quota contract."""
     if type(planner) is BF16MoonEPPlanner and slots == 1:  # pylint: disable=unidiomatic-typecheck
-        return planner.validated_plan(request)
+        # This frozen built-in reads only its alignment option and source counts.
+        # All device lowering, capacity checks and agreement stay outside the cache.
+        key = (planner.configuration_key(), slots, request.rank, request.counts_by_source)
+        return invocation_plan(key, lambda: planner.validated_plan(request))
     result = planner.plan(request)
     if result is None:
         return None
