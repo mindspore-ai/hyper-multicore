@@ -42,8 +42,8 @@ flowchart LR
     subgraph FWD["950DT 前向持久核（外围 BSND/TND 零转置，单次 Kernel 启动）"]
         F0["外部 BF16 Q/K/V/f/b/g Proj"] --> F1["ShortConv1d+SiLU + CP Halo<br/>纯 AIV (SIMD-Regbase)"]
         F1 --> F2["chunk_kda_fwd_prepare (A1)<br/>MIX 1:2 (BSND进, arch35 L0C→UB)"]
-        F2 --> F3["PreProcessFwd (A7) + SHMEM<br/>1-hop Dual-QP UDMA (CP<=8)<br/>或 O(log CP) 倍增前缀和"]
-        F3 --> F4["Direct-L0C→UB MIX Merge<br/>(零 SyncAll, UB 物化与变长清零)"]
+        F2 --> F3["PreProcessFwd (A7) + SHMEM<br/>按文档直接交换或倍增前缀和"]
+        F3 --> F4["同一文档内按顺序归并状态"]
         F4 --> F5["chunk_fwd_h (A2, USE_GK=1)<br/>MIX 1:2 (arch35 L0C→UB)"]
         F5 --> F6["chunk_kda_fwd_finalize (A3)<br/>纯 AIC (BSND/TND出)"]
         F6 --> F7["GatedRMSNorm<br/>纯 AIV (SIMD-Regbase)"]
@@ -54,7 +54,7 @@ flowchart LR
         B1["外部 BF16 OutProj dX/dW"] --> B2["GatedRMSNormBwd + NormWReduce<br/>纯 AIV (2-row 交错 SIMD-Regbase)"]
         B2 --> B3["[recompute 可选] bwd_recompute + fwd_h"]
         B3 --> B4["chunk_kda_bwd_prepare (A4)<br/>MIX 1:2 (BSND/TND进)"]
-        B4 --> B5["PreProcessBwd (A8) + SHMEM<br/>UDMA 交换 + Direct-L0C→UB Merge"]
+        B4 --> B5["PreProcessBwd (A8) + SHMEM<br/>按文档反向交换与归并"]
         B5 --> B6["dh0 Zero (AIV) + bwd_dhu (A5)<br/>MIX 1:2 (已剥离 SyncAll)"]
         B6 --> B7["chunk_kda_bwd_finalize (A6)<br/>MIX 1:2 (内置 L2Norm 反向, BSND出)"]
         B7 --> B8["ShortConvSiluBwd (23-reg FMA)<br/>∥ BetaSigmoidBwd<br/>∥ ParamAllGather(升序确定性) + ConvHaloBwd"]
@@ -75,8 +75,10 @@ flowchart LR
    - `ShortConvSiluBwd` 消除向量寄存器溢出（**29 → 23 regs**），模板特化 `<bool HAS_RESET>` 无分支 4 路交错 2-row FMA 循环，并采用 `HT=2, BT=56, N_TB=4` 密集 UB 分块（约 219.5 KiB）与向量化 `Gather` 归约 `dw`，短卷积反向实测提速 **`1.71×`**。
 
 3. **无 `SyncAll` Dual-QP UDMA SHMEM CP 与片上直通 MIX 状态归并（`kda950_cp_{shmem,merge}.h`）**
-   - **`CP <= 8` 快速路径**：`PreProcess` 零拷贝直写 `commSend` → **1-hop 并行多对端 Dual-QP UDMA** 交换 → 自研 **Fixpipe Direct-`L0C→UB` MIX 状态归并核**（`kda950_cp_merge.h`，全程零 `SyncAll`，UB 内完成 FP32/BF16 物化与变长跨文档清零）；
-   - **`CP = 16..128` 扩展路径**：**$O(\log \text{CP})$ 单 AIV Dual-QP UDMA 批量倍增前缀和/后缀和**（基于 CATLASS `BlockMmadTla` 矩阵乘合并 $M@B$ / $M@M$ 与无锁双缓冲远程写）；
+   - **文档范围**　Host 用全局文档边界求出穿过分片左右两端的文档及其实际 rank 范围。前向从左到右传递状态，反向从右到左。两端属于不同文档时，先发送本卡发起的文档状态，再接收并归并另一篇文档的状态。仅与本卡相关的文档跳过 A7/A8 和跨卡状态交换。
+   - **边界计算**　每段用仿射变换 `S_out = M @ S_in + B` 表示。前向首卡和反向末卡在对应方向的输入为零，A7/A8 只计算 B 并以连续 FP32 格式写入发送区。中间卡保留 M 和 B，末端只接收。归并时先读首个 B，再应用后续变换。
+   - **协议选择**　设一篇文档跨越 p 个 rank。`auto` 在 p 为 2 到 8 且 AIV 数量足够时直接交换，使用 Fixpipe 从 L0C 到 UB 归并。其余跨卡文档采用倍增扫描，在 O(log p) 轮内完成合并和最终一跳。倍增结果已包含文档起点后，后续传输仅需 B。状态交换使用文档内相对 rank，访问 SHMEM 前加回组内起始 rank。
+   - **接收区复用**　文档边界变化可能让一对 rank 连续多轮没有通信。各 rank 仍推进代次，接收方在有数据依赖的轮次开始时发布可写代次，发送方等到当前代次才写入。可写信号按方向、传输类型和 rank 距离区分。同一条流保证旧数据已消费完毕。
    - **反向参数归约与 Halo 并发**　当 `reduce_param_grads=False` 时，保留卡内分块归约并写回本地梯度，跳过参数打包、通信和对应的 ACK。Halo 在本地梯度就绪后使用全部 AIV，保留短尾 dbeta 的依赖。启用内部参数归约时，CP≤8 且 AIV 数量足够时，六项内部参数梯度通过 Direct AllGather 按 rank 升序累加。多块卷积将参数打包融合到本地归约，单块卷积增加独立打包任务。两者使用相同的数据和 ACK 槽，避免序列长度切换时等待未写入的旧代次。其他配置按头数选择融合或分步的蝶形归约。
    - **反向边界与写回**　Halo 发送方按首段终点控制有效输入，接收方按末段起点限制梯度累加。预处理的补齐槽参与 AIC/AIV 握手，只有有效槽能写回。拆分行数为零时跳过对应向量操作和搬运。
 
@@ -110,7 +112,7 @@ flowchart LR
 | **A4** | `chunk_kda_bwd_prepare` | MIX 1:2 | `a4_bwd_prepare_arch35_logical_core.patch`：逻辑核化、token-major `do` 输入 | 0 处 |
 | **A5** | `chunk_gated_delta_rule_bwd_dhu` | MIX 1:2 | `a5_bwd_dhu_arch35_logical_core.patch`：逻辑核化、剥离 `dh0` 清零与 `SyncAll`（改前置纯 AIV Zero Task） | **剥离 1 处** |
 | **A6** | `chunk_kda_bwd_finalize` | MIX 1:2 | `a6_bwd_finalize_arch35_logical_core.patch`：逻辑核化、剥离外壳 `SyncAll`、退出 credit 严格配平、FP32 `betaEff` | **剥离 1 处** |
-| **A7/A8** | `pre_process_{fwd,bwd}_kernel_merged` | MIX 1:2 | `a7/a8_pre_process_*_arch35_logical_core.patch`：逻辑核化、token-major `do`、`commSend` 零拷贝直写、洁净退出 | 0 处 |
+| **A7/A8** | `pre_process_{fwd,bwd}_kernel_merged` | MIX 1:2 | `a7/a8_pre_process_*_arch35_logical_core.patch`：逻辑核化、token-major `do`、`commSend` 零拷贝直写、洁净退出。`doc_source_state.patch` 在文档传递起点跳过 M 的计算与写回 | 0 处 |
 
 ---
 
