@@ -58,6 +58,7 @@ class _TraceAccumulator:
 
     global_anchor: int
     trace_events: list[dict[str, Any]] = field(default_factory=list)
+    execution_plans: dict[str, dict] = field(default_factory=dict)
     metadata_keys: set[tuple[Any, Any, Any]] = field(default_factory=set)
     dropped_count: int = 0
     record_count: int = 0
@@ -86,7 +87,8 @@ class _TraceAccumulator:
             "recordCount": metadata["recordCount"],
             "droppedRecordCount": metadata["droppedRecordCount"],
         }
-        for key in ('workerCapacities', 'profileBufferBytes'):
+        self.execution_plans.update(trace.get('executionPlans', {}))
+        for key in ('workerCapacities', 'profileBufferBytes', 'executionPlanId', 'workload'):
             if key in metadata:
                 invocation_metadata[key] = metadata[key]
         self.invocation_metadata.append(invocation_metadata)
@@ -150,6 +152,15 @@ class _ProfileCall(DiagnosticCall):
         self.tags: dict[str, str] = {}
         self.capture_trace_annotation: TraceAnnotationCapture | None = None
 
+    def capture_annotation(self, granularity: str) -> tuple[TraceAnnotator | None, str | None]:
+        """Snapshot optional metadata after synchronization, preserving the trace on failure."""
+        if self.capture_trace_annotation is None:
+            return None, None
+        try:
+            return self.capture_trace_annotation(granularity), None
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return None, f"Invocation {self.invocation_id} trace annotation unavailable: {error}"
+
     def complete(self) -> None:
         """Mark the direct-write profile buffer as complete after a successful launch."""
         if self.finished:
@@ -171,10 +182,12 @@ class _SkippedWaveCall(DiagnosticCall):
     """Record an ordinary launch's place in a sparse capture window."""
 
     def __init__(self, arguments: LaunchArguments, complete: Callable[[], None]) -> None:
+        """Keep only the callback needed to record the skipped launch."""
         super().__init__(arguments)
         self._record = complete
 
     def complete(self) -> None:
+        """Record the skipped invocation once, on successful completion."""
         if not self.finished:
             self._record()
             super().complete()
@@ -427,6 +440,8 @@ class ProfilerSession:
         cache: bool,
     ) -> None:
         """Return a completed buffer to the session pool or release its storage."""
+        # Drop device descriptor references even when the caller keeps the completed call.
+        call.capture_trace_annotation = None
         profile_buffer = call.diagnostic_buffer
         profile_buffer_key = call.profile_buffer_key
         if profile_buffer is None or profile_buffer_key is None:
@@ -464,12 +479,7 @@ class ProfilerSession:
             profile_buffer = call.diagnostic_buffer
             if keep and runtime is not None and profile_buffer is not None:
                 host_data = profile_buffer.cpu().numpy().tobytes()
-                annotation = warning = None
-                if call.capture_trace_annotation is not None:
-                    try:
-                        annotation = call.capture_trace_annotation(self._record_kind)
-                    except Exception as error:  # pylint: disable=broad-exception-caught
-                        warning = f"Invocation {call.invocation_id} trace annotation unavailable: {error}"
+                annotation, warning = call.capture_annotation(self._record_kind)
                 self._raw_invocations.append(
                     _RawInvocation(
                         runtime=runtime,
@@ -565,6 +575,7 @@ class ProfilerSession:
             key=lambda event: (event["ts"], event["pid"], event["tid"]),
         )
         return {
+            **({"executionPlans": accumulator.execution_plans} if accumulator.execution_plans else {}),
             "traceEvents": metadata_events + duration_events,
             "megaKernelCycleTrace": {
                 "schemaVersion": 1,

@@ -26,6 +26,10 @@ diagnostics/
 │   ├── call.py                  # 完整 LaunchArguments 与完成/取消边界
 │   ├── session.py               # DiagnosticSession 协议、进程互斥
 │   └── schedule.py              # DiagnosticAction、schedule
+├── simulator/                   # 离线消费任务计划和实测时长
+│   ├── engine.py、worker.py      # 事件时钟、队列选择和任务完成
+│   ├── communication/           # 跨 rank 完成计数、端点并发和对称回放
+│   └── metrics.py               # 时间区间运算、资源占用、任务间隔和阶段结束时间
 ├── profiler/
 │   ├── api.py                   # profiling session、buffer 池、pending、窗口
 │   ├── cycle_trace.py           # profiler 私有配置、容量、解析
@@ -41,6 +45,10 @@ diagnostics/
 依赖方向是 `profiler → common ← dumper`；公共层不导入具体工具或 MegaMoe。
 业务接入提供 owner 规则与动态 Tensor 视图 resolver；这些解释由对应 megakernel 的主机侧维护。
 通用 profiler 不认识 Expert、GMM 或 MoE 路由。
+
+离线模拟器独立于采集会话。Profiler 保存组件提供的执行计划和每次调用的负载，组件适配层读取这些数据，
+构造任务计划、队列和物理传输记录，再调用 `diagnostics.simulator`。通用模拟器不导入组件，也不解析具体算子。
+[MegaMoE 适配层](../../hyper_multicore/modules/mega_moe/simulation/)复用训练侧构图和编排，跨卡事件传播与对称折叠见[离线编排模拟器设计](schedule_simulator_design.md)，采集和复测见[使用手册](../schedule_simulator.md)。
 
 用户通过 `profiler.profile()` 和 `dumper.dump()` 创建 `ProfilerSession` 和 `DumperSession`。
 组件从 `hyper_multicore.diagnostics.dumper` 导入 `TaskDumpTensorView` 和 `TaskDumpTensorViewContext`，

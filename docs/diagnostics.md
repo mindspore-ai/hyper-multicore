@@ -4,7 +4,7 @@ HyperMulticore 提供 megakernel 内部任务时间线和张量快照采集。Pr
 计算通信重叠；tensor dump 用于检查调用边界或 task 执行前后的张量值。两类工具通过 Python context
 启用，只采集已接入诊断能力的调用，不会自动采集模型中的所有 Torch 算子或任意中间张量。
 
-使用前按[构建与安装](build.md)准备并激活与 Python 包匹配的 native payload。组件接入、采样与存储实现见
+在设备上采集前按[构建与安装](build.md)准备并激活与 Python 包匹配的 native payload。组件接入、采样与存储实现见
 [诊断设计](design/diagnostics_design.md)；组件的输入和数值约束仍由各自的特性指南说明。
 
 ## 选择诊断工具
@@ -14,10 +14,13 @@ HyperMulticore 提供 megakernel 内部任务时间线和张量快照采集。Pr
 | 哪些任务在等待，计算与通信是否重叠？ | Profiler | Chrome Trace JSON |
 | 一次 native 调用的输入输出是否异常？ | Kernel dump | 张量 `.pt` 文件和 manifest |
 | 哪个任务阶段开始产生数值偏差？ | Task dump | 按 task/worker 区分的快照和 manifest |
+| 调整编排后，计算与跨卡通信的重叠如何变化？ | [离线编排模拟](schedule_simulator.md) | 模拟时间线、分阶段耗时与候选编排统计 |
 | 内部任务如何对应外层 kernel？ | Trace 融合 | 合并后的时间线与对齐诊断 |
 
 Profiler 与 dump 在同一进程中互斥，需要分次采集，不能嵌套启用。Task 只支持组件已提供的安全端口，
 MXFP8 当前只支持 Profiler；具体范围见[支持范围与使用限制](#支持范围与使用限制)。
+
+跨机 EP 调优时，先在目标集群采集稳定窗口，再在 CPU 上比较编排。若专家布局固定且各 rank 的流量可按相对位置轮转，可以从一个 rank 的采样推演整个 EP 组。若要保留实测的各卡差异，需要同一窗口的完整 EP 组。具体选择见[适用场景](schedule_simulator.md#适用场景)和[EP32 调优示例](schedule_simulator.md#ep32-调优示例)。
 
 ## 采集任务时间线
 

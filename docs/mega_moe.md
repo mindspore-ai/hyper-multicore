@@ -3,6 +3,8 @@
 `MegaMoeExperts` 根据路由结果分发 token，执行专家计算并合并输出。它组织 Dispatch、专家计算和 Combine 的依赖，
 让通信与计算在数据就绪后交叠。调用方管理 Router、专家参数及优化器。
 
+固定专家放置的整专家 MXFP8 索引 Push 和 Pull 可选用[离线编排](schedule_simulator.md)，通过任务级 profiling 采集执行计划，用 `preset` 读取离线选定的 YAML。
+
 ## 用途与计算关系
 
 路由专家执行 FC1、门控激活和 FC2，调用结果恢复到原 token 顺序。每个 token 的输出汇合其 Top-K 个专家的贡献。
@@ -63,7 +65,7 @@ output = experts(
 | `top_k` | 必填 | 每个 token 选择的专家数 K。MXFP8 使用 FC2 前加权时，输出恢复要求 `top_k ≤ 512` |
 | `ep_group` | `None` | HCCL EP 组。独立单进程可省略。分布式多进程需显式传入 EP 组，包括单成员子组 |
 | `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"` |
-| `preset` | `"aiv_bound"` | [执行预设](#执行预设)。显式传入 `None` 时使用基础配置 |
+| `preset` | `"aiv_bound"` | [执行预设](#执行预设)。也可传入 YAML 路径，显式传入 `None` 时使用基础配置 |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
 | `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
 | `recompute_options` | `None` | 默认保存前向状态。MXFP8 可配置[选择性重算](#选择性重算) |
@@ -76,7 +78,9 @@ output = experts(
 
 `MegaMoeExperts(...)` 和 `MegaMoeExperts(..., preset="aiv_bound")` 等价。
 [预设文件](../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml)随 wheel 安装。
-每个进程在首个适用的执行器构造时读取一次。后续实例复用解析结果，前反向只使用已确定的配置。
+也可以传入同格式的 YAML 文件路径，如 `MegaMoeExperts(**options, preset="/shared/trial.yaml")`。
+每个进程按路径缓存首次构造时的解析结果，前反向不读文件。更新预设时使用新路径或重启进程。
+所有 EP 成员应读取同一份文件。Python 显式配置优先。自定义文件的缺省项从基础配置继承。
 文件按构造参数分组，`numerics_options` 管理归并顺序，`tuning_options` 管理通信和路由优化，
 `tuning_options.scheduler` 管理调度。表中的值为实例构造完成后的有效值，选项对象中可继承的字段以 `None` 表示未指定。
 
