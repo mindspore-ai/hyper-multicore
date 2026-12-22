@@ -58,6 +58,7 @@ from .kda950_tiling import (
     KDA950_CP_FLAG_PARAM_REDUCE,
     KDA950_CP_FLAG_PARAM_UNPACK,
     KDA950_CP_FLAG_STATE_READY,
+    KDA950_CP_FLAG_B_ONLY,
     KDA950_CP_FLAG_SHIFT_MAT,
     KDA950_CP_FLAG_UDMA_SCAN,
     KDA950_CP_FLAG_VARLEN,
@@ -445,8 +446,8 @@ class _StateRoute(NamedTuple):
         return 0 if self.direct else cp_scan_num_rounds(self.size)
 
     @property
-    def writes_interleaved(self) -> bool:
-        return self.direct and self.position > 0
+    def b_only(self) -> bool:
+        return self.position == 0
 
 
 def _state_routes(
@@ -512,7 +513,11 @@ class _StateExchange:
         )
 
     def summary_slot(self) -> int:
-        return self.slots[0] if self.routes[0].writes_interleaved else self.slots[3]
+        route = self.routes[0]
+        return self.slots[0] if route.direct or route.b_only else self.slots[3]
+
+    def summary_flags(self) -> int:
+        return KDA950_CP_FLAG_B_ONLY if self.routes[0].b_only else 0
 
     def emit(self, dep: int, flags: int, workspace: int, *, offset: int = 0, tail: bool = False) -> int:
         send, recv, _, hm, tmp, state = self.slots[:6]
@@ -531,7 +536,7 @@ class _StateExchange:
 
         for route in self.routes:
             pos, last = route.position, route.size - 1
-            if pos < last and not route.writes_interleaved:
+            if 0 < pos < last and not route.direct:
                 dep = vector(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE, 0, [hm, send], pb.num_vecs)
             if route.direct:
                 dep = vector(put, KDA950_CP_FLAG_DIRECT_AG, pair, route.size)
@@ -908,7 +913,7 @@ def build_kda950_fwd_plan(
                 pp_hm_dst = exchange.summary_slot()
                 pp_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_TRANSITION),
-                    flags=gate_flags,
+                    flags=gate_flags | exchange.summary_flags(),
                     buf_indices=[FWD_BUF_KG, FWD_BUF_W, FWD_BUF_U, FWD_BUF_GK, pp_hm_dst, FWD_BUF_WORKSPACE],
                     extra_u64=[group_ws_off],
                     tiling_bytes=pp_til,
@@ -1692,7 +1697,7 @@ def build_kda950_bwd_plan(
                 pp_bwd_dst = exchange.summary_slot()
                 pp_bwd_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_BWD_INIT),
-                    flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR,
+                    flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR | exchange.summary_flags(),
                     buf_indices=[
                         BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
                         BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,

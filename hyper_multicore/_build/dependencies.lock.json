@@ -467,6 +467,14 @@
             ]
           },
           {
+            "path": "hyper_multicore/ops/patches/kda_arch35/doc_source_state.patch",
+            "sha256": "383fc73c95be569a0ddf15e60024a96747a8e348b277ac64943f62ccfde57136",
+            "purpose": "Skip transition products and emit compact FP32 increments at CP document boundaries",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
             "path": "hyper_multicore/ops/patches/kda_arch35/a1_compensated_scan.patch",
             "sha256": "c64078d1b471be91b2a2520a06208242086e0d7302c0ce8c178c119f7943710a",
             "purpose": "Apply compensated FP32 summation to the per-feature natural log gate prefix",

@@ -1,0 +1,224 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+index d71aefe..b415dd3 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+@@ -305,12 +305,15 @@ public:
+                     } else {
+                         CDHP_AIC_WAIT(sub, CdhpFlag(CDHP_FLAG_STATE_READY, win ^ 1u));
+                     }
++                    // Keep the B operand stride and complete K reduction. Skip the
++                    // second N tile when no incoming gradient needs propagation.
++                    const uint32_t width = this->tiling_.bOnly ? vDim : vDim + kDim;
+                     if (this->StateToUb()) {
+                         // Same two 128-column tiles and K order as the GM path. STATE_READY from both
+                         // AIVs releases the previous UB results before the next pair of Fixpipe stores.
+                         RunGemm<BlockState, float, true>(resource, layoutCol2MK, layoutRow2MkVK, layoutKzVK,
+                                                          this->AOperAtAiv(sub, win), this->BOperAtAiv(sub, win),
+-                                                         nullptr, kDim, vDim + kDim, twoM + kDim);
++                                                         nullptr, kDim, width, twoM + kDim);
+                     } else if (this->MergeZp()) {
+                         // v20：B = [do; -dv; dH_bf | P_bf]（行主序 [2M+K, V+K]，行 0..2M 的右侧 K 列全 0）
+                         //   ⇒ 一次 MMAD 同时产出 inc（AB + Z）与 ZP = (-T1)@P_bf，C = [K, V+K]。
+@@ -318,7 +321,7 @@ public:
+                         //   靠上面的 STATE_READY（P 链的可见性已包含在内）保证可见。
+                         RunGemm<BlockColRow, float>(resource, layoutCol2MK, layoutRow2MkVK, layoutKzVK,
+                                                     this->AOperAtAiv(sub, win), this->BOperAtAiv(sub, win),
+-                                                    this->AbAtAiv(sub, win), kDim, vDim + kDim, twoM + kDim);
++                                                    this->AbAtAiv(sub, win), kDim, width, twoM + kDim);
+                     } else {
+                         //   A = [Q̄s|W|(-T1)ᵀ]（列主序 [K, 2M+K]）、B = [do; -dv; dH_bf]（行主序 [2M+K, V]）
+                         //   ⇒ 一次 MMAD 得到 AB + Z；B 的第三段 dH_bf 由 AIV 在同一个 window 的 bOper 里写，
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+index 0268620..512d06b 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+@@ -943,7 +943,7 @@ private:
+                            this->BOperAt(window) + static_cast<uint64_t>(2U * mDim + r0) * bStride * sizeof(DT) +
+                                static_cast<uint64_t>(EC0()) * sizeof(DT),
+                            tileRows, ECols(), bStride);
+-            if (isFirstChunk) {
++            if (isFirstChunk && !this->tiling_.bOnly) {
+                 // 初值 P = I：本 chunk 的 Cube 要读的 P 操作数就是这个单位阵。
+                 // 注意这里只写 PBf（模型 dtype）；fp32 的 P_prev 由 StageState 首 chunk 内联生成，
+                 // 因此 PAt 的 fp32 平面只在 StageState 里写、且只被"下一轮 StageState"读一次 ⇒
+@@ -988,6 +988,7 @@ private:
+             // FP32 multiply/add and round only when storing the next Cube operands.
+             auto inc = stateIncrements_.Get<float>();
+             CDHP_V3AccumVF(UbPtr(dhState), UbPtr(inc), UbPtr(decayF), 0, kDim, ECols());
++            if (this->tiling_.bOnly) return;
+             if (isFirstChunk) {
+                 CDHP_InitIdentityVF(UbPtr(pState), PR0(), PRows(), kDim);
+             }
+@@ -1009,7 +1010,7 @@ private:
+             IssueLoadPlaneTile(incF, this->AbAt(window), r0, EC0(), tileRows, ECols(), this->AbRowStride(),
+                                CDHP_EV_LOAD1);
+             // Keep both loads in flight when this AIV owns the P tile.
+-            const bool ownsP = r0 >= PR0() && r0 < PR0() + PRows();
++            const bool ownsP = !this->tiling_.bOnly && r0 >= PR0() && r0 < PR0() + PRows();
+             if (ownsP) {
+                 IssueLoadPlaneTile(zpF, this->ZpAt(window), r0, this->ZpCol0(), tileRows, kDim,
+                                    this->ZpRowStride(), CDHP_EV_LOAD3);
+@@ -1049,7 +1050,7 @@ private:
+     {
+         const uint32_t kDim = static_cast<uint32_t>(this->tiling_.K);
+         const uint32_t vDim = static_cast<uint32_t>(this->tiling_.V);
+-        const uint32_t rowStride = vDim + kDim;
++        const uint32_t rowStride = this->tiling_.bOnly ? vDim : vDim + kDim;
+         // E 面与 P 面：末值都在 UB 常驻状态（dhStateF32_ / pStateF32_）里，不必再经 GM workspace 往返。
+         // 源由 V（VF 累加）写，搬出前建立 V→MTE3 顺序。
+         LocalTensor<float> dhState = dhStateF32_.Get<float>();
+@@ -1070,7 +1071,7 @@ private:
+             AscendC::DataCopyPad(dhmGm_[static_cast<uint64_t>(hv * kDim + r0) * rowStride + EC0()], f, dhParams);
+             PipeBarrier<PIPE_MTE3>();
+             // P 面只写本 AIV 负责的 K 行（未拆分时就是整段）
+-            if (r0 >= PR0() && r0 < PR0() + PRows()) {
++            if (!this->tiling_.bOnly && r0 >= PR0() && r0 < PR0() + PRows()) {
+                 LocalTensor<float> fp = pState[static_cast<uint32_t>(r0 - PR0()) * kDim];
+                 AscendC::DataCopyExtParams pParams{static_cast<uint16_t>(tileRows),
+                                                    static_cast<uint32_t>(kDim * sizeof(float)), 0,
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_struct.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_struct.h
+index cc902d3..0c6a582 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_struct.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_struct.h
+@@ -77,6 +77,7 @@ struct PreProcessBwdKernelMergedTilingData {
+     // 打开时 B 操作数变成 [do; -dv; dH_bf | P_bf]（行主序 [2M+K, V+K]），C 平面变成 [K, V+K]（inc | ZP），
+     // 于是每 chunk 链上的 AIC MMAD 从 2 次（ABZ + ZP）降到 1 次。
+     uint64_t mergeZp;
++    bool bOnly = false;  // Zero incoming state at a document endpoint.
+     uint64_t aivPerBlock;  // 1：A2/A3（MIX_AIC_1_1）；2：A5（MIX_AIC_1_2，一个 block 的两个 AIV 各承包一个 head）
+     // 用户 workspace 规划（相对 user workspace 起始的字节偏移）
+     uint64_t slotNum;
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+index 80c1735..1a38dc5 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+@@ -177,9 +177,11 @@ public:
+             CrossCoreWaitFlag<0x4, PIPE_FIX>(
+                 static_cast<uint16_t>(kFlagDhFree + PPFM_SUBFLAG_STRIDE));
+ #if PPFM_T2_CV
+-            CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagT2Free));
+-            CrossCoreWaitFlag<0x4, PIPE_FIX>(
+-                static_cast<uint16_t>(kFlagT2Free + PPFM_SUBFLAG_STRIDE));
++            if (!ctx_.bOnly) {
++                CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagT2Free));
++                CrossCoreWaitFlag<0x4, PIPE_FIX>(
++                    static_cast<uint16_t>(kFlagT2Free + PPFM_SUBFLAG_STRIDE));
++            }
+ #endif
+ #endif
+         }
+@@ -258,8 +260,10 @@ private:
+ #if PPFM_T1_FIXPIPE_BF16
+         // fixpipe 直接把 T1 量化成 bf16 落 t1Bf_（mm4 的 B 操作数），AIV 侧不再往返
+         // A（=W）复用 mm1 已经搬进 L1 的那一份，省一次 16 KiB 的 GM→L1
+-        RunTiledNT(wTile, mBf_, t1Bf_, CV_BT, static_cast<uint32_t>(cb_), CV_K,
+-                   /*toUb=*/false, /*keepA=*/true);
++        if (!ctx_.bOnly) {
++            RunTiledNT(wTile, mBf_, t1Bf_, CV_BT, static_cast<uint32_t>(cb_), CV_K,
++                       /*toUb=*/false, /*keepA=*/true);
++        }
+ #else
+         RunTiledNT(wTile, mBf_, t1F_, CV_BT, static_cast<uint32_t>(cb_), CV_K,
+                    /*toUb=*/false, /*keepA=*/true);
+@@ -349,8 +353,10 @@ private:
+         RunMmadNTF32(kwF_, mF_, t2Buf, CV_K, static_cast<uint32_t>(cb_), CV_K);
+ #elif PPFM_T2_CV
+         // T2 直落 UB 槽（单槽）
+-        RunTiledTAUb(lIn, t1Bf_, CV_K, static_cast<uint32_t>(cb_), CV_BT,
+-                     UB_T2_CV, static_cast<uint16_t>(kFlagT2Free));
++        if (!ctx_.bOnly) {
++            RunTiledTAUb(lIn, t1Bf_, CV_K, static_cast<uint32_t>(cb_), CV_BT,
++                         UB_T2_CV, static_cast<uint16_t>(kFlagT2Free));
++        }
+ #else
+         RunMmadTA(lIn, t1Bf_, t2Buf, CV_K, static_cast<uint32_t>(cb_), CV_BT);
+ #endif
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+index 19ca583..03516b6 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+@@ -420,10 +420,8 @@ private:
+         PipeBarrier<PIPE_ALL>();
+     }
+
+-    __aicore__ inline void ProcessChain(int64_t n, int64_t hv, int64_t bos, int64_t len)
++    __aicore__ inline void InitState()
+     {
+-        curN_ = n;
+-        const auto *t = ctx_.tiling;
+         // ---- prologue：h = 0（950）----
+         Duplicate(row0F_, 0.0f, cb_);
+         Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
+@@ -457,6 +455,7 @@ private:
+             PipeBarrier<PIPE_ALL>();
+         }
+ #endif
++        if (ctx_.bOnly) return;
+         // m 初值 = I
+         // 950：**逐行纯向量构造**（ArithProgression + |k-r| 造对角，省下 64 KiB UB）。
+         // 注意： 不要用 row0F_.SetValue(r,1) 这类"标量写 UB + 向量写同一块 UB"的组合：
+@@ -518,6 +517,13 @@ private:
+             PipeBarrier<PIPE_ALL>();
+         }
+ #endif
++    }
++
++    __aicore__ inline void ProcessChain(int64_t n, int64_t hv, int64_t bos, int64_t len)
++    {
++        curN_ = n;
++        const auto *t = ctx_.tiling;
++        InitState();
+         // 临时诊断（当前不启用）：给 AIC 即将写的 C 缓冲预置哨兵。
+         //   vTmpF_ = 7.0、t1F_ = 5.0 ⇒ 若 AIC 的 fixpipe 正常覆盖，chunk0 的结果不受影响；
+         //   若结果里出现 7/5 量级的残留，说明 AIC→AIV 的 C 落点/可见性有问题。
+@@ -540,7 +546,9 @@ private:
+         // 各等一次。
+         CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagDhFree));
+ #if PPFM_T2_CV
+-        CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagT2Free));
++        if (!ctx_.bOnly) {
++            CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagT2Free));
++        }
+ #endif
+ #endif
+         StageChunk(n, hv, bos, (len < CV_BT) ? len : CV_BT, 0);
+@@ -602,6 +610,19 @@ private:
+         }
+         // 最后一个 chunk 的状态更新（此时 decayF_ 就是它的 decay，dH/T2 也已落地）
+         ApplyStateUpdates(false, nt - 1);
++#if PPFM_H_UB
++        if (ctx_.bOnly) {
++            // The source has zero incoming state. Emit B directly as contiguous
++            // [H,K,V], including the per-core column offset on small head counts.
++            const int64_t row = (n * t->Hv + hv) * CV_K + subIdx_ * H_UB_ROWS;
++            DataCopyParams params{static_cast<uint16_t>(H_UB_ROWS), static_cast<uint16_t>(cb_ / 8),
++                                  0, static_cast<uint16_t>((CV_V - cb_) / 8)};
++            PipeBarrier<PIPE_ALL>();
++            DataCopy(hmGm_[row * CV_V + colBase_], hUb_, params);
++            PipeBarrier<PIPE_ALL>();
++            return;
++        }
++#endif
+         // ---- epilogue：写 hm ----
+         const int64_t hmBase = ((n * t->Hv + hv) * CV_K) * (CV_V + CV_K);
+ #if PPFM_H_UB
+@@ -1214,6 +1235,7 @@ private:
+         CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagDhFree));
+ #endif
+         PipeBarrier<PIPE_ALL>();
++        if (ctx_.bOnly) return;
+ #if PPFM_T2_CV
+         // T2 也在本子核的 UB bank 里（单槽，同样 SPLIT_M 连续半区）⇒ 本相位必须
+         // 用与 h 相位一致的**连续半区**行分配（逐行 elementwise，数值等价）。
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+index 28585f6..7e2aec4 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+@@ -783,6 +783,7 @@ struct PpFwdCtx {
+     int64_t logicalCore = -1;
+     int64_t bosOverride = -1;
+     int64_t eosOverride = -1;
++    bool bOnly = false;
+ };
+
+ // =====================================================================================

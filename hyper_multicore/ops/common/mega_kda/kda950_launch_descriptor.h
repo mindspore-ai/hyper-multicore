@@ -229,6 +229,7 @@ constexpr uint32_t KDA950_CP_FLAG_PARAM_DIRECT_AG = 1U << 20;
 constexpr uint32_t KDA950_CP_FLAG_PARAM_DIRECT_SUM = 1U << 21;
 constexpr uint32_t KDA950_CP_FLAG_PARAM_DIRECT_ACK = 1U << 22;
 constexpr uint32_t KDA950_CP_FLAG_STATE_READY = 1U << 23;
+constexpr uint32_t KDA950_CP_FLAG_B_ONLY = 1U << 24;
 
 #ifdef __NPU_ARCH__
 __aicore__ inline

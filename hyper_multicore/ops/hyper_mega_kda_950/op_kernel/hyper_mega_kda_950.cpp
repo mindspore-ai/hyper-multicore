@@ -964,9 +964,9 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     ctx.v = ctx.u;
     ctx.cu = nullptr;
     GM_ADDR hmBase = BufPtr(rec.buf_idx[4]);
-    ctx.hm = (hmBase != nullptr && t.headOffset > 0U)
-                 ? (hmBase + static_cast<uint64_t>(t.headOffset) * 128ULL * 256ULL * sizeof(float))
-                 : hmBase;
+    ctx.bOnly = (rec.flags & KDA950_CP_FLAG_B_ONLY) != 0U;
+    if (ctx.bOnly) hmBase += ComputeKda950CpCommLayout(t.totalHeads).sendBOff;
+    ctx.hm = hmBase + static_cast<uint64_t>(t.headOffset) * 128ULL * (ctx.bOnly ? 128ULL : 256ULL) * sizeof(float);
     GM_ADDR wsBase = BufPtr(rec.buf_idx[5]);
     ctx.ws = (wsBase != nullptr) ? (wsBase + rec.extra_u64[0]) : nullptr;
     ctx.tiling = &til;
@@ -1049,6 +1049,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     til.groupHeads = groupHeads;
     til.halfSplit = halfSplit ? 1ULL : 0ULL;
     til.mergeZp = MZ;
+    til.bOnly = (rec.flags & KDA950_CP_FLAG_B_ONLY) != 0U;
     til.aivPerBlock = aivPerBlock;
 
     uint64_t off = 0ULL;
@@ -1094,9 +1095,9 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     GM_ADDR dvPtr = OffsetHeadMajorPtr(BufPtr(rec.buf_idx[4]), t.headOffset, t.seqLen, 128ULL, sizeof(bfloat16_t));
     GM_ADDR gkPtr = OffsetHeadMajorPtr(BufPtr(rec.buf_idx[5]), t.headOffset, t.seqLen, 128ULL, sizeof(float));
     GM_ADDR dhmBase = BufPtr(rec.buf_idx[6]);
-    GM_ADDR dhmPtr = (dhmBase != nullptr && t.headOffset > 0U)
-        ? (dhmBase + static_cast<uint64_t>(t.headOffset) * 128ULL * 256ULL * sizeof(float))
-        : dhmBase;
+    if (til.bOnly) dhmBase += ComputeKda950CpCommLayout(t.totalHeads).sendBOff;
+    GM_ADDR dhmPtr = dhmBase + static_cast<uint64_t>(t.headOffset) * 128ULL *
+        (til.bOnly ? 128ULL : 256ULL) * sizeof(float);
     GM_ADDR wsBase = BufPtr(rec.buf_idx[7]);
     GM_ADDR wsPtr = (wsBase != nullptr) ? (wsBase + rec.extra_u64[0]) : nullptr;
 
