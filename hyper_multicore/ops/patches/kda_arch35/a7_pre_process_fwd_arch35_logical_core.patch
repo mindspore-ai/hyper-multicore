@@ -1,0 +1,74 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+index 9880a20..80c1735 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+@@ -114,7 +114,7 @@ public:
+     __aicore__ inline void Run()
+     {
+         const auto *t = ctx_.tiling;
+-        const int64_t coreIdx = static_cast<int64_t>(GetBlockIdx());
++        const int64_t coreIdx = (ctx_.logicalCore >= 0) ? ctx_.logicalCore : static_cast<int64_t>(GetBlockIdx());
+         // P5：列块切分（与 AIV 侧同一套解码；cb_/colBase_ 见 PpFwdVector::Run）
+         splitNum_ = (t->colSplit > 0) ? static_cast<int32_t>(t->colSplit) : 1;
+         cb_ = static_cast<int32_t>(CV_V) / splitNum_;
+@@ -160,8 +160,8 @@ public:
+             const int64_t n = pos_.n;
+             cb_ = pos_.cb;          // GetChunkInfo 已算好列窗（§4.4 ⑤）
+             colBase_ = pos_.colBase;
+-            const int64_t bos = cuGm_.GetValue(n);
+-            const int64_t eos = cuGm_.GetValue(n + 1);
++            const int64_t bos = (ctx_.bosOverride >= 0) ? ctx_.bosOverride : cuGm_.GetValue(n);
++            const int64_t eos = (ctx_.eosOverride >= 0) ? ctx_.eosOverride : cuGm_.GetValue(n + 1);
+             const int64_t len = eos - bos;
+             const int64_t nt = (len + CV_BT - 1) / CV_BT;
+             for (int64_t c = 0; c < nt; ++c) {
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+index 0f0c687..b977fa7 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+@@ -233,7 +233,7 @@ public:
+ 
+         // AIV 子核在 MIX 下拿到的是 AIV 编号：换算回 AIC 编号（两个子核做同一份工作，
+         // 但**必须切分工作**，否则两个子核互相覆盖；flag 计数天然平衡）。
+-        const int64_t coreIdx = static_cast<int64_t>(GetBlockIdx()) / GetSubBlockNum();
++        const int64_t coreIdx = (ctx_.logicalCore >= 0) ? ctx_.logicalCore : (static_cast<int64_t>(GetBlockIdx()) / GetSubBlockNum());
+         subIdx_ = static_cast<int32_t>(GetSubBlockIdx());
+         subNum_ = static_cast<int32_t>(GetSubBlockNum());
+         if (subNum_ <= 0) {
+@@ -336,9 +336,11 @@ public:
+             const int64_t n = pos_.n;
+             cb_ = pos_.cb;          // GetChunkInfo 已算好列窗（§4.4 ⑤）
+             colBase_ = pos_.colBase;
+-            const int64_t bos = cuGm_.GetValue(n);
+-            const int64_t eos = cuGm_.GetValue(n + 1);
++            const int64_t bos = (ctx_.bosOverride >= 0) ? ctx_.bosOverride : cuGm_.GetValue(n);
++            const int64_t eos = (ctx_.eosOverride >= 0) ? ctx_.eosOverride : cuGm_.GetValue(n + 1);
+             ProcessChain(n, hv, bos, eos - bos);
+         }
++        PipeBarrier<PIPE_ALL>();
++        pipe_.Destroy();
+     }
+ 
+@@ -738,7 +740,7 @@ private:
+         row0F_.SetValue(9, static_cast<float>(bos));
+         row0F_.SetValue(10, static_cast<float>(len));
+         row0F_.SetValue(11, static_cast<float>(nt));
+-        row0F_.SetValue(12, static_cast<float>(GetBlockIdx()));
++        row0F_.SetValue(12, static_cast<float>((ctx_.logicalCore >= 0) ? ctx_.logicalCore : static_cast<int64_t>(GetBlockIdx())));
+         row0F_.SetValue(13, static_cast<float>(GetSubBlockNum()));
+         // 各阶段中间量抽样：bf16 一律走"向量 Cast 转 fp32"（标量 bf16 转换不可靠）
+         ProbeBf16(kGm_, 20);            // 输入 k（第 0 行前 2 个）
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+index 35186c3..28585f6 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+@@ -780,6 +780,9 @@ struct PpFwdCtx {
+     GM_ADDR hm = nullptr;
+     GM_ADDR ws = nullptr;
+     const PreProcessFwdKernelMergedTilingData *tiling = nullptr;
++    int64_t logicalCore = -1;
++    int64_t bosOverride = -1;
++    int64_t eosOverride = -1;
+ };
+ 
+ // =====================================================================================

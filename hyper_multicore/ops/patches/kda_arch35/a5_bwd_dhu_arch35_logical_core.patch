@@ -1,0 +1,110 @@
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
+index 94e272a..0f4ebd3 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_cube.h
+@@ -46,8 +46,12 @@ public:
+     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR w, GM_ADDR dO, GM_ADDR dh, GM_ADDR dv2,
+                                 GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR workspace,
+                                 const ChunkGatedDeltaRuleBwdDhuTilingData *__restrict tilingData,
+-                                bool doTokenMajor = false)
++                                bool doTokenMajor = false,
++                                int64_t logicalCore = -1,
++                                int64_t logicalCores = -1)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
+         q_ = q;
+         k_ = k;
+         w_ = w;
+@@ -123,8 +127,8 @@ public:
+             resource.ubBuf.template GetBufferByByte<DT>(cvStrideBytes)};
+         InitPipeFlags();
+ 
+-        const int64_t blockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+-        const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
++        const int64_t blockIdx = logicalCore_ >= 0 ? logicalCore_ : static_cast<int64_t>(AscendC::GetBlockIdx());
++        const int64_t blockNum = logicalCores_ > 0 ? logicalCores_ : static_cast<int64_t>(AscendC::GetBlockNum());
+ 
+         for (int64_t taskIdx = blockIdx; taskIdx < taskNum_; taskIdx += blockNum) {
+             const int64_t seqIdx = taskIdx / headWindowNum_;
+@@ -1063,6 +1067,8 @@ private:
+     int64_t cachedKResidentBase_ = 0;
+     uint32_t cachedKResidentSlot_ = 0;
+     bool doTokenMajor_ = false;
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
+ };
+ 
+ } // namespace GDN
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_struct.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_struct.h
+index 867a233..66318cd 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_struct.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_struct.h
+@@ -17,7 +17,7 @@
+ 
+ #include <cstdint>
+ 
+-#ifndef TORCH_MODE
++#if !defined(TORCH_MODE) && !defined(HMC_EMBEDDED_FLA_KERNEL)
+ #include "ascendc/host_api/tiling/template_argument.h"
+ #endif
+ 
+@@ -27,7 +27,7 @@ namespace GDN {
+ #define TPL_FP16 20
+ #define TPL_FP32 30
+ 
+-#ifndef TORCH_MODE
++#if !defined(TORCH_MODE) && !defined(HMC_EMBEDDED_FLA_KERNEL)
+ ASCENDC_TPL_ARGS_DECL(ChunkGatedDeltaRuleBwdDhu,
+     ASCENDC_TPL_DTYPE_DECL(D_T_Q, TPL_BF16,
+         TPL_FP16),
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+index 89db617..0114467 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+@@ -306,8 +306,14 @@ public:
+                                 GM_ADDR cuSeqlens, GM_ADDR chunkIndices, GM_ADDR dh,
+                                 GM_ADDR dh0, GM_ADDR dv2, GM_ADDR workspace,
+                                 const ChunkGatedDeltaRuleBwdDhuTilingData *__restrict tilingData,
+-                                AscendC::TPipe *pipe)
++                                AscendC::TPipe *pipe,
++                                int64_t logicalCore = -1,
++                                int64_t logicalCores = -1,
++                                bool skipDh0Clear = false)
+     {
++        logicalCore_ = logicalCore;
++        logicalCores_ = logicalCores;
++        skipDh0Clear_ = skipDh0Clear;
+         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(q));
+         gateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ GT *>(gate));
+         dvGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(dv));
+@@ -424,7 +430,7 @@ public:
+             l1Buffer[qgL1ScratchOffset + 2 * matrixTileBytes].template ReinterpretCast<DT>(),
+             l1Buffer[qgL1ScratchOffset + 3 * matrixTileBytes].template ReinterpretCast<DT>()};
+ 
+-        if (hasDh0_) {
++        if (hasDh0_ && !skipDh0Clear_) {
+             const int64_t vecBlockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+             if (vecBlockIdx >= 0 && vecBlockIdx < dh0ClearCoreNum_) {
+                 int64_t clearOffset = vecBlockIdx * dh0ClearElemsPerCore_;
+@@ -452,8 +458,8 @@ public:
+             AscendC::SyncAll<true>();
+         }
+ 
+-        const int64_t coreIdx = static_cast<int64_t>(AscendC::GetBlockIdx() / subBlockNum_);
+-        const int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
++        const int64_t coreIdx = logicalCore_ >= 0 ? logicalCore_ : static_cast<int64_t>(AscendC::GetBlockIdx() / subBlockNum_);
++        const int64_t blockNum = logicalCores_ > 0 ? logicalCores_ : static_cast<int64_t>(AscendC::GetBlockNum());
+ 
+         for (int64_t taskIdx = coreIdx; taskIdx < taskNum_; taskIdx += blockNum) {
+             const int64_t seqIdx = taskIdx / headWindowNum_;
+@@ -1260,6 +1266,9 @@ private:
+     int64_t dvStateWorkspaceOffset_ = 0;
+     int64_t termQWorkspaceOffset_ = 0;
+     int64_t termWWorkspaceOffset_ = 0;
++    int64_t logicalCore_ = -1;
++    int64_t logicalCores_ = -1;
++    bool skipDh0Clear_ = false;
+ };
+ 
+ } // namespace GDN

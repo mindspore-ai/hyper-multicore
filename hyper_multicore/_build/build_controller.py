@@ -412,6 +412,8 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
     env.update(HP_OPS_NN_SOURCE=prepared["ops_nn_source"],
                HP_OPS_TRANSFORMER_SOURCE=prepared["ops_transformer_source"],
                HP_OPS_TENSOR_SOURCE=prepared.get("ops_tensor_source", ""),
+               HP_FLA_NPU_SOURCE=prepared.get("fla_npu_source", ""),
+               HP_CATLASS_SOURCE=prepared.get("catlass_source", ""),
                HP_VENDOR_HOST_IDENTITY=prepared["host_input_identity"])
     build_vendors(command, prepared["pending"], args.jobs, run, env)
     if "arch35" in sdks:

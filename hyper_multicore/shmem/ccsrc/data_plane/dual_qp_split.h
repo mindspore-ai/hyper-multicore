@@ -10,10 +10,12 @@
 #endif
 namespace hyper_multicore::shmem::data_plane {
 inline constexpr uint32_t kUdmaBatchBytes = 1U << 28;
+enum class DualQpSplit { ThreeToOne, Equal };
 
-/** First stripe of one at-most256MiB batch; exact tail is owned by QP1. */
-HP_SHMEM_STRIPE_INLINE uint32_t dual_qp_first_bytes(uint32_t bytes) {
-  const uint64_t aligned = ((static_cast<uint64_t>(bytes) * 3 + 2047) / 2048) * 512;
+/** Round QP0's share up to 512 bytes. QP1 owns the exact remainder. */
+HP_SHMEM_STRIPE_INLINE uint32_t dual_qp_first_bytes(uint32_t bytes, DualQpSplit split = DualQpSplit::ThreeToOne) {
+  const uint32_t quarters = split == DualQpSplit::Equal ? 2U : 3U;
+  const uint64_t aligned = ((static_cast<uint64_t>(bytes) * quarters + 2047) / 2048) * 512;
   return aligned < bytes ? static_cast<uint32_t>(aligned) : bytes;
 }
 }  // namespace hyper_multicore::shmem::data_plane

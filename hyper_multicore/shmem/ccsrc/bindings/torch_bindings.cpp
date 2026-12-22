@@ -645,6 +645,22 @@ void WaitSignal(const at::Tensor &signal, int64_t value, const py::object &compa
   cann::host::wait_signal_on_stream(reinterpret_cast<uintptr_t>(signal.data_ptr()), compare_op, signal_value, stream);
 }
 
+void QueryMtePeers(const at::Tensor &status) {
+  constexpr std::string_view operation = "query_mte_peers";
+  ValidateContiguousNpuTensor(status, "status");
+  if (status.numel() != 1 || status.scalar_type() != at::kInt) {
+    throw std::runtime_error("peer access status requires one int32");
+  }
+  const auto rank = UnwrapRuntime(Runtime::Instance().RootRank(), operation);
+  const auto size = UnwrapRuntime(Runtime::Instance().RootSize(), operation);
+  const auto stream = PrepareTensorStream(status.device(), operation);
+  const auto result = ShmemKernel::query_mte_peers(reinterpret_cast<aclrtStream>(stream.native_handle),
+                                                   status.data_ptr(), rank, size);
+  if (result != ACL_SUCCESS) {
+    throw std::runtime_error("peer access query failed, ACL error " + std::to_string(result));
+  }
+}
+
 void AllGather(const at::Tensor &output, const at::Tensor &input) {
   constexpr std::string_view kOperation = "all_gather";
 
@@ -795,6 +811,7 @@ PYBIND11_MODULE(hyper_multicore_shmem_torch, module) {
   module.def("_initialize", &bindings::Initialize, py::arg("root_rank"), py::arg("root_size"),
              py::arg("unique_id") = py::bytes(), py::arg("heap_size_bytes") = 0);
   module.def("_empty", &bindings::Empty, py::arg("shape"), py::arg("dtype"), py::arg("alignment") = std::nullopt);
+  module.def("_query_mte_peers", &bindings::QueryMtePeers);
   module.def("_free", &bindings::Free, py::arg("tensor"));
   module.def("_barrier", &bindings::Barrier, py::kw_only(), py::arg("blocking") = true);
   module.def("_put", &bindings::Put, py::arg("remote_dst"), py::arg("local_src"), py::arg("target_pe"),

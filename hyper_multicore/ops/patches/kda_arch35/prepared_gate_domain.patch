@@ -1,0 +1,283 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+index 64215e4..4345698 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+@@ -327,7 +327,7 @@ public:
+                                 bool doTokenMajor = false,
+                                 uint32_t doHeadOffset = 0U,
+                                 uint32_t doTotalHeads = 0U,
+-                                bool deferQScale = false)
++                                bool deferQScale = false, bool naturalGk = false)
+     {
+         this->InitTilingData(tiling, logicalCore);
+         this->SetUserWorkspace(userWs);
+@@ -345,6 +345,7 @@ public:
+         // The transition matrix is independent of scale. Restore E once, after the scan.
+         deferQScale_ = deferQScale && tiling.useGateGk && !tiling.useGateG && scale_ > 0.0f;
+         doTokenMajor_ = doTokenMajor;
++        gateScale_ = naturalGk ? 1.0F : CDHP_LN2;
+         doHeadOffset_ = doHeadOffset;
+         doTotalHeads_ = (doTotalHeads > 0U) ? doTotalHeads : static_cast<uint32_t>(tiling.Hv);
+     }
+@@ -775,7 +776,7 @@ private:
+                 AscendC::Cast(decayF, gkLast, AscendC::RoundMode::CAST_NONE, kDim);
+                 PipeBarrier<PIPE_V>();
+             }
+-            AscendC::Muls(decayF, decayF, CDHP_LN2, kDim);
++            AscendC::Muls(decayF, decayF, gateScale_, kDim);
+             PipeBarrier<PIPE_V>();
+             AscendC::Exp(decayF, decayF, kDim);
+             PipeBarrier<PIPE_V>();
+@@ -1093,6 +1094,7 @@ private:
+     float scale_ = 1.0f;
+     bool deferQScale_ = false;
+     bool doTokenMajor_ = false;
++    float gateScale_ = CDHP_LN2;
+     uint32_t doHeadOffset_ = 0U;
+     uint32_t doTotalHeads_ = 0U;
+ };
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+index 467da75..19ca583 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+@@ -217,7 +217,8 @@ __aicore__ inline __ubuf__ float *RowScalePtr(LocalTensor<float> &t, int32_t row
+
+ class PpFwdVector {
+ public:
+-    __aicore__ inline PpFwdVector(const PpFwdCtx &ctx) : ctx_(ctx) {}
++    __aicore__ inline PpFwdVector(const PpFwdCtx &ctx, bool naturalGk = false)
++        : ctx_(ctx), gateScale_(naturalGk ? 1.0F : 0.6931471805599453F) {}
+
+     __aicore__ inline void Run()
+     {
+@@ -377,7 +378,7 @@ private:
+
+     __aicore__ inline float Exp2Scalar(float x)
+     {
+-        expScratch_.SetValue(0, x * 0.6931471805599453f);
++        expScratch_.SetValue(0, x * gateScale_);
+         PipeBarrier<PIPE_ALL>();
+         Exp(expScratch_, expScratch_, CV_LANES);
+         PipeBarrier<PIPE_ALL>();
+@@ -406,7 +407,7 @@ private:
+             DataCopy(row0F_, gkGm_[(hv * ctx_.tiling->T + tGlobal) * CV_K], CV_K);
+             AIV_SET_MTE2_V();
+             AIV_WAIT_MTE2_V();
+-            Muls(row0F_, row0F_, 0.6931471805599453f, CV_K);
++            Muls(row0F_, row0F_, gateScale_, CV_K);
+             PipeBarrier<PIPE_V>();
+             Exp(decayF_, row0F_, CV_K);
+ #else
+@@ -1348,6 +1349,7 @@ private:
+     }
+
+     const PpFwdCtx &ctx_;
++    const float gateScale_;
+     TPipe pipe_;
+     TBuf<TPosition::VECCALC> ubBuf_;
+     LocalTensor<bfloat16_t> row0Bf_;
+diff --git a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+index c4d64d5..da0d977 100644
+--- a/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
++++ b/fla/ops/ascendc/gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_vector.h
+@@ -581,8 +581,10 @@ public:
+                             static_cast<uint32_t>(K_));
+                         CastGateInputRows(gateFactor, gateInputBuf_[gateIdx], static_cast<uint32_t>(K_), gateIdx);
+                         AscendC::PipeBarrier<PIPE_V>();
+-                        AscendC::Muls(gateFactor, gateFactor, LN2, static_cast<uint32_t>(K_));
+-                        AscendC::PipeBarrier<PIPE_V>();
++                        if (tiling_->useExp2 != 0) {
++                            AscendC::Muls(gateFactor, gateFactor, LN2, static_cast<uint32_t>(K_));
++                            AscendC::PipeBarrier<PIPE_V>();
++                        }
+                         AscendC::Exp(gateFactor, gateFactor, static_cast<uint32_t>(K_));
+                         AscendC::PipeBarrier<PIPE_V>();
+                     }
+diff --git a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
+index 5f6a188..582dc8b 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
++++ b/fla/ops/ascendc/kda/chunk_kda_bwd_finalize/op_kernel/arch35/chunk_kda_bwd_finalize_vector.h
+@@ -102,6 +102,7 @@ __simd_vf__ inline void FinalizeStage5TailVF(
+ }
+
+ __simd_vf__ inline void FinalizeStage0VF(
++    float gateScale,
+     __ubuf__ bfloat16_t *kENd, __ubuf__ bfloat16_t *lowNd, __ubuf__ float *rH,
+     __ubuf__ bfloat16_t *k, __ubuf__ float *gk,
+     __ubuf__ bfloat16_t *h, __ubuf__ bfloat16_t *dh,
+@@ -130,8 +131,8 @@ __simd_vf__ inline void FinalizeStage0VF(
+     for (uint16_t row = 0; row < validRows; ++row) {
+         const uint32_t rowOffset = static_cast<uint32_t>(row) * KDA_FINALIZE_DIM;
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, gk + rowOffset);
+-        Muls(e0, g0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(e1, g1, KDA_FINALIZE_LN2, fpMask);
++        Muls(e0, g0, gateScale, fpMask);
++        Muls(e1, g1, gateScale, fpMask);
+         Exp(e0, e0, fpMask);
+         Exp(e1, e1, fpMask);
+
+@@ -310,6 +311,7 @@ __simd_vf__ inline void FinalizeStage2VF(
+ // slot in the original row order; the rH term is added by the last band only.
+ template <typename BetaT>
+ __simd_vf__ inline void FinalizeStage3VF(
++    float gateScale,
+     __ubuf__ float *dkState, __ubuf__ float *dvb,
+     __ubuf__ bfloat16_t *dv, __ubuf__ float *gateState, __ubuf__ float *dbV,
+     __ubuf__ float *dqRaw, __ubuf__ float *gk,
+@@ -342,8 +344,8 @@ __simd_vf__ inline void FinalizeStage3VF(
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(g0, g1, gk + rowOffset);
+         Sub(decay0, last0, g0, fpMask);
+         Sub(decay1, last1, g1, fpMask);
+-        Muls(decay0, decay0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(decay1, decay1, KDA_FINALIZE_LN2, fpMask);
++        Muls(decay0, decay0, gateScale, fpMask);
++        Muls(decay1, decay1, gateScale, fpMask);
+         Exp(decay0, decay0, fpMask);
+         Exp(decay1, decay1, fpMask);
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+@@ -399,8 +401,8 @@ __simd_vf__ inline void FinalizeStage3VF(
+         RegTensor<float> dq1;
+         RegTensor<float> exp0;
+         RegTensor<float> exp1;
+-        Muls(exp0, g0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(exp1, g1, KDA_FINALIZE_LN2, fpMask);
++        Muls(exp0, g0, gateScale, fpMask);
++        Muls(exp1, g1, gateScale, fpMask);
+         Exp(exp0, exp0, fpMask);
+         Exp(exp1, exp1, fpMask);
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(dq0, dq1, dqRaw + rowOffset);
+@@ -421,8 +423,8 @@ __simd_vf__ inline void FinalizeStage3VF(
+         RegTensor<float> lastExp1;
+         RegTensor<float> rh0;
+         RegTensor<float> rh1;
+-        Muls(lastExp0, last0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(lastExp1, last1, KDA_FINALIZE_LN2, fpMask);
++        Muls(lastExp0, last0, gateScale, fpMask);
++        Muls(lastExp1, last1, gateScale, fpMask);
+         Exp(lastExp0, lastExp0, fpMask);
+         Exp(lastExp1, lastExp1, fpMask);
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(rh0, rh1, rH);
+@@ -442,6 +444,7 @@ __simd_vf__ inline void FinalizeStage3VF(
+ // chunk's global last row.
+ template <typename BetaT>
+ __simd_vf__ inline void FinalizeStage4VF(
++    float gateScale,
+     __ubuf__ float *dkState, __ubuf__ float *dqBase,
+     __ubuf__ float *dKgbRaw, __ubuf__ float *dg, __ubuf__ float *g,
+     __ubuf__ bfloat16_t *q,
+@@ -473,8 +476,8 @@ __simd_vf__ inline void FinalizeStage4VF(
+             dkg0, dkg1, dKgbRaw + rowOffset);
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+             exp0, exp1, g + rowOffset);
+-        Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(exp1, exp1, KDA_FINALIZE_LN2, fpMask);
++        Muls(exp0, exp0, gateScale, fpMask);
++        Muls(exp1, exp1, gateScale, fpMask);
+         Exp(exp0, exp0, fpMask);
+         Exp(exp1, exp1, fpMask);
+
+@@ -556,6 +559,7 @@ __simd_vf__ inline void FinalizeStage4VF(
+
+ template <typename BetaT>
+ __simd_vf__ inline void FinalizeStage5VF(
++    float gateScale,
+     __ubuf__ FinalizeLocalType *dAkkNd, __ubuf__ FinalizeLocalType *kNegNd,
+     __ubuf__ FinalizeLocalType *qPosNd, __ubuf__ FinalizeLocalType *bkPosNd,
+     __ubuf__ float *dAqkOut, __ubuf__ float *dAqk, __ubuf__ float *diagonal,
+@@ -612,8 +616,8 @@ __simd_vf__ inline void FinalizeStage5VF(
+         if (row < rowEnd) {
+             Sub(kNeg0, center0, e0, fpMask);
+             Sub(kNeg1, center1, e1, fpMask);
+-            Muls(kNeg0, kNeg0, KDA_FINALIZE_LN2, fpMask);
+-            Muls(kNeg1, kNeg1, KDA_FINALIZE_LN2, fpMask);
++            Muls(kNeg0, kNeg0, gateScale, fpMask);
++            Muls(kNeg1, kNeg1, gateScale, fpMask);
+             Exp(kNeg0, kNeg0, fpMask);
+             Exp(kNeg1, kNeg1, fpMask);
+             Mul(kNeg0, kNeg0, k0, fpMask);
+@@ -623,8 +627,8 @@ __simd_vf__ inline void FinalizeStage5VF(
+         if (row >= rowBegin) {
+             Sub(e0, e0, center0, fpMask);
+             Sub(e1, e1, center1, fpMask);
+-            Muls(e0, e0, KDA_FINALIZE_LN2, fpMask);
+-            Muls(e1, e1, KDA_FINALIZE_LN2, fpMask);
++            Muls(e0, e0, gateScale, fpMask);
++            Muls(e1, e1, gateScale, fpMask);
+             Exp(e0, e0, fpMask);
+             Exp(e1, e1, fpMask);
+             RegTensor<bfloat16_t> qBf;
+@@ -655,6 +659,7 @@ __simd_vf__ inline void FinalizeStage5VF(
+ // dg_base in FP32 for the later K and gate stages.  The band factor is
+ // computed once and retained in the band-local scratch for Stage9.
+ __simd_vf__ inline void FinalizeStage7VF(
++    float gateScale,
+     __ubuf__ bfloat16_t *dqOut, __ubuf__ float *dgBase,
+     __ubuf__ float *dqLocalRaw, __ubuf__ float *dqBase,
+     __ubuf__ float *g, __ubuf__ float *center, __ubuf__ bfloat16_t *q,
+@@ -681,8 +686,8 @@ __simd_vf__ inline void FinalizeStage7VF(
+         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(exp0, exp1, g + offset);
+         Sub(exp0, exp0, center0, fpMask);
+         Sub(exp1, exp1, center1, fpMask);
+-        Muls(exp0, exp0, KDA_FINALIZE_LN2, fpMask);
+-        Muls(exp1, exp1, KDA_FINALIZE_LN2, fpMask);
++        Muls(exp0, exp0, gateScale, fpMask);
++        Muls(exp1, exp1, gateScale, fpMask);
+         Exp(exp0, exp0, fpMask);
+         Exp(exp1, exp1, fpMask);
+         StoreAlign<float, StoreDist::DIST_INTLV_B32>(bandExp + offset, exp0, exp1, fpMask);
+@@ -1107,6 +1112,7 @@ public:
+         cuSeqlens_ = cuSeqlens;
+         chunkIndices_ = chunkIndices;
+         tiling_ = tiling;
++        gateScale_ = tiling->useExp2 ? KDA_FINALIZE_LN2 : 1.0F;
+         pipe_ = pipe;
+         subBlockNum_ = AscendC::GetSubBlockNum();
+         if (subBlockNum_ == 0U) {
+@@ -1445,6 +1451,7 @@ private:
+         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         FinalizeStage0VF(
++            gateScale_,
+             reinterpret_cast<__ubuf__ bfloat16_t *>(kENd.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ bfloat16_t *>(lowNd.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(rH.GetPhyAddr()),
+@@ -1586,6 +1593,7 @@ private:
+             reinterpret_cast<__ubuf__ float *>(center.GetPhyAddr()),
+             rowEnd - rowBegin);
+         FinalizeStage5VF(
++            gateScale_,
+             reinterpret_cast<__ubuf__ FinalizeLocalType *>(dAkkNd.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ FinalizeLocalType *>(kNegNd.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ FinalizeLocalType *>(qPosNd.GetPhyAddr()),
+@@ -1681,6 +1689,7 @@ private:
+         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         FinalizeStage3VF(
++            gateScale_,
+             reinterpret_cast<__ubuf__ float *>(dkState.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ bfloat16_t *>(dv.GetPhyAddr()),
+@@ -1711,6 +1720,7 @@ private:
+         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         FinalizeStage4VF(
++            gateScale_,
+             reinterpret_cast<__ubuf__ float *>(dkState.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(dqRaw.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(dvb.GetPhyAddr()),
+@@ -1784,6 +1794,7 @@ private:
+             KDA_FINALIZE_DQ_LOCAL_READY_BASE + slot);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToV_[slot]);
+         FinalizeStage7VF(
++            gateScale_,
+             reinterpret_cast<__ubuf__ bfloat16_t *>(dqOut.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(dg[offset].GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(result.GetPhyAddr()),
+@@ -1882,6 +1893,7 @@ private:
+     int64_t logicalCore_ = -1;
+     int64_t logicalCores_ = -1;
+     bool externalStep_ = false;
++    float gateScale_ = KDA_FINALIZE_LN2;
+ };
+
+ } // namespace KDA

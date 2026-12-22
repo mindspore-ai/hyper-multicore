@@ -20,6 +20,7 @@ import re
 import base64
 import csv
 import ctypes
+import errno
 from email.parser import BytesParser
 import io
 import os
@@ -51,16 +52,27 @@ def publish_wheel(source: Path, destination: Path) -> None:
 
 
 def exchange_directories(first: Path, second: Path) -> None:
-    """Exchange Linux directory entries without a missing-payload interval."""
+    """Exchange Linux directory entries without a missing-payload interval, with fallback on FS lacking RENAME_EXCHANGE."""
     library = ctypes.CDLL(None, use_errno=True)
     rename = getattr(library, "renameat2", None)
-    if rename is None:
-        raise RuntimeError("Atomic native payload publication requires Linux renameat2")
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    rename.restype = ctypes.c_int
-    if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
+    if rename is not None:
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) == 0:  # AT_FDCWD, RENAME_EXCHANGE
+            return
         error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(second))
+        if error not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise OSError(error, os.strerror(error), str(second))
+    # Fallback for filesystems (e.g. distributed FS) that do not support RENAME_EXCHANGE.
+    backup = Path(tempfile.mkdtemp(dir=second.parent, prefix=f".{second.name}.old."))
+    backup.rmdir()
+    os.rename(second, backup)
+    try:
+        os.rename(first, second)
+    except BaseException:
+        os.rename(backup, second)
+        raise
+    os.rename(backup, first)
 
 
 def publish_payload(candidate: Path, selected: Path) -> None:

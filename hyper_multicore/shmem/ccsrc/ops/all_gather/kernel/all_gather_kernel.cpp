@@ -28,6 +28,28 @@ using hyper_multicore::shmem::data_plane::make_chunk_plan;
 using hyper_multicore::shmem::data_plane::partition_work;
 namespace mte_rma = hyper_multicore::shmem::data_plane::mte_rma;
 
+// Read local capability bits only. No peer traffic before all ranks agree.
+__global__ __aicore__ void peer_access_kernel(GM_ADDR output, int32_t rank, int32_t size) {
+  namespace device = hyper_multicore::shmem::cann::device;
+  AscendC::GlobalTensor<int32_t> status;
+  status.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(output), 1);
+  int32_t missing = -1;
+  for (int32_t peer = 0; peer < size; ++peer) {
+    uint64_t address = 0, bytes = 0;
+    if (peer != rank && !device::query_mte_resources(peer, address, bytes)) {
+      missing = peer;
+      break;
+    }
+  }
+  status.SetValue(0, missing);
+  AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                    AscendC::DcciDst::CACHELINE_OUT>(status);
+}
+
+void launch_peer_access(void *stream, uint8_t *output, int32_t rank, int32_t size) {
+  peer_access_kernel<<<1, nullptr, stream>>>(output, rank, size);
+}
+
 class AllGatherKernel {
  public:
   __aicore__ inline void Init(GM_ADDR output, GM_ADDR input, uint64_t local_bytes, int32_t root_rank,

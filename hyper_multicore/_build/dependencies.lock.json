@@ -351,6 +351,135 @@
           }
         ],
         "upgrade_policy": "preserve task-local numerical and resource contracts; verify BF16 and MX independently"
+      },
+      "flash_linear_attention_npu": {
+        "version": "v26.11.0-release",
+        "repository": "https://github.com/flashserve/flash-linear-attention-npu.git",
+        "fetch_ref": "v26.11.0-release",
+        "tag_object": "b2155d74d3e925c540c4b80d27e8d75846549214",
+        "commit": "b2155d74d3e925c540c4b80d27e8d75846549214",
+        "tree": "ed441b115df81fd9235c3d9eee9c27655a0d8d1d",
+        "git_archive_tar_sha256": "af19f863f8d4c93c5ace43f535f6841f0b300cc08fe516098d1993f2f3dbd151",
+        "resolution": "exact upstream release tag; only arch35 KDA/GDN/Conv1d op_kernel subtrees are exported and patched in isolation",
+        "patches": [
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a1_fwd_prepare_arch35_logical_core.patch",
+            "sha256": "f61386d4768198bf8502d97eb4b5cebacb356425322e5a980aad38493b045980",
+            "purpose": "add logicalCoreId and token-major input head-group stride support to arch35 chunk_kda_fwd_prepare cube and vector",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a1_prepare_scores.patch",
+            "sha256": "977864c0769492fea2d844b393cde47675f2e6922dd6a3be6fc15ffe5382cedd",
+            "purpose": "Use FP32 scores and single-round Qg scaling on channel and external paths",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a2_fwd_h_arch35_logical_core.patch",
+            "sha256": "8bf3b226db889af21e3a94602cf739fa449443715bab2f026c570cd45f424637",
+            "purpose": "add logicalCoreId, logicalCoreNum, and head-group state stride support to arch35 chunk_fwd_h cube and vector",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a3_fwd_finalize_arch35_logical_core.patch",
+            "sha256": "7e46451b186ec1ec87dce0db730fbd1d05853c31f11d84d960c4925aa708ca50",
+            "purpose": "add logicalCoreId and head-group state/output stride support to arch35 chunk_kda_fwd_finalize cube and vector",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a4_bwd_prepare_arch35_logical_core.patch",
+            "sha256": "1fdd2b6e9f8224401b4d1ecdb585afc9e1b8c43c9193887477e1aa69cb4c4e23",
+            "purpose": "add logicalCore/logicalCores binding to arch35 chunk_kda_bwd_prepare cube and vector",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a5_bwd_dhu_arch35_logical_core.patch",
+            "sha256": "c5c8ac82139da5112f34a91a55495fa08e2f8509a1429e345c05b6486bce8dd9",
+            "purpose": "add logicalCore/logicalCores, skipDh0Clear (bypass SyncAll), and embedded guard to arch35 chunk_gated_delta_rule_bwd_dhu",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a5_boundary_fp32.patch",
+            "sha256": "ad3a0da551407faac4c9a7567db1142ef6a2206b6ae9cbbc5c74574e78af75c0",
+            "purpose": "Preserve explicit CP1 terminal and initial state gradients in FP32",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a5_fp32_products.patch",
+            "sha256": "e4c95845b408182bd1a72cb28f9bac6ea8de6a0ba96f59af52ecfad304e715b5",
+            "purpose": "Keep A5 recurrent products in FP32 through the CV handoff and the state update",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a6_bwd_finalize_arch35_logical_core.patch",
+            "sha256": "59a6ea1c47eaf5766fa70a6a899721e89bcc673b1cd6ef7371d3fb6966a247d6",
+            "purpose": "add logicalCore/logicalCores, exit CrossCore credit drain (TASK_L1_FREE + ZB_FREE), logical Stage12 vector binding, and FP32 external-step gradients to arch35 chunk_kda_bwd_finalize",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a7_pre_process_fwd_arch35_logical_core.patch",
+            "sha256": "9cc4455bc00d305ce6370960120ff2e3b035722d5f4742ebc257fbe7a672c622",
+            "purpose": "add logicalCore and bosOverride/eosOverride support to arch35 pre_process_fwd_kernel_merged",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a8_pre_process_bwd_arch35_logical_core.patch",
+            "sha256": "bd723fc1957d1b2868a83e087e5d39d250c7ff1e7cdd06af0e4b5d00c326877b",
+            "purpose": "add logicalCore, FP32 gk support, deferred state scaling for short CP boundaries, zero-transpose token-major d_o, clean-exit event drain and guarded padding for arch35 pre_process_bwd_kernel_merged",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/prepared_gate_domain.patch",
+            "sha256": "dd4410ba18095ab630b3d76907a032c632eb0c1e05960bfc7adfcd5ea0a39602",
+            "purpose": "Use natural-log gate scans for prepared Q/K throughout backward and CP boundary summaries",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a1_compensated_scan.patch",
+            "sha256": "c64078d1b471be91b2a2520a06208242086e0d7302c0ce8c178c119f7943710a",
+            "purpose": "Apply compensated FP32 summation to the per-feature natural log gate prefix",
+            "architectures": [
+              "arch35"
+            ]
+          }
+        ],
+        "upgrade_policy": "preserve arch35 task-local logical core binding and 0-SyncAll clean-exit contracts"
+      },
+      "catlass": {
+        "version": "41bf90da65",
+        "repository": "https://gitcode.com/cann/catlass.git",
+        "fetch_ref": "41bf90da655bba3c66d0acd7e00abe33960ecfd6",
+        "tag_object": null,
+        "commit": "41bf90da655bba3c66d0acd7e00abe33960ecfd6",
+        "tree": "9caf097756785f7781c3f964f6b9200111e81a00",
+        "git_archive_tar_sha256": "624096a3230a2ddd0f8d28b70bf483560af68c5eb6e767f9eea9a3e93a195d8f",
+        "resolution": "header-only CATLASS/TLA revision pinned by flash-linear-attention-npu v26.11.0-release; only include/ is exported",
+        "patches": [],
+        "upgrade_policy": "track the catlass revision pinned by flash_linear_attention_npu"
       }
     }
   }

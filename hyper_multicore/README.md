@@ -8,6 +8,8 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | 使用需求 | 主要入口 | 特性文档 |
 | --- | --- | --- |
 | 计算 token 的专家路由 | `MegaGate` | [MegaGate](../docs/mega_gate.md) |
+| 训练融合 KDA 与上下文并行 | `MegaKda` | [MegaKda](../docs/mega_kda.md) |
+| 分块注意力、逐通道 beta 与显式状态 | `MegaKdaChunk` | [纯注意力入口](../docs/mega_kda.md#只执行分块注意力) |
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
 | 动态放置热点专家副本 | `HotReplicaPlanner`、`MoonEPPlanner` | [HotReplica](../docs/hot_replica.md) |

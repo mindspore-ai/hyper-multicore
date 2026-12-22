@@ -1,0 +1,112 @@
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
+index c55d8a9..978800f 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_cube.h
+@@ -16,6 +16,8 @@
+ #include "../chunk_kda_fwd_prepare_struct.h"
+ #include "../chunk_kda_fwd_prepare_utils.h"
+-
++
++#include "common/mega_kda/kda950_chunk_scores.h"
++
+ namespace KdaPrepare::Arch35 {
+-
++
+ constexpr AscendC::FixpipeConfig kFixpipeRowMajorUb = {
+@@ -234,6 +236,10 @@ private:
+     __aicore__ inline void StageC2(const ChunkRange &chunk,
+                                    uint32_t localHead)
+     {
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            ChannelScore::Scores(resource_, args_, workgroup_, localHead, chunk.validRows);
++            return;
++        }
+         const uint64_t slot = WorkspaceSlotBase(
+             workgroup_, localHead, Workspace::kArch35WorkgroupStride);
+         const uint32_t lane = L1::kHeadLane[localHead];
+diff --git a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+index d73fc42..83d5abc 100644
+--- a/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
++++ b/fla/ops/ascendc/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h
+@@ -18,6 +18,8 @@
+ #include "../chunk_kda_fwd_prepare_struct.h"
+ #include "../chunk_kda_fwd_prepare_utils.h"
+-
++
++#include "common/mega_kda/kda950_chunk_scores.h"
++
+ namespace KdaPrepare::Arch35 {
+-
++
+ namespace Detail {
+@@ -750,40 +752,50 @@ __simd_vf__ inline void StageV6Vf(
+         Mul(kPosLow, kLow, posLow, mask);
+         Mul(kPosHigh, kHigh, posHigh, mask);
+         Store128FromFp32(qg + row * 128, qLow, qHigh);
++        // Retain the original Qg for backward. Scale the live FP32 registers
++        // for A3 before the single BF16 conversion, with no extra GM traffic.
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            Muls(qLow, qLow, scale, mask);
++            Muls(qHigh, qHigh, scale, mask);
++            Store128FromFp32(qgScaled + row * 128, qLow, qHigh);
++        }
+         // 第一次舍入先落到最终 kBetaG 物理区，第二阶段再回读 FP32。
+         Store128FromFp32(kBetaG + row * 128, kPosLow, kPosHigh);
+-
++
+         Sub(lastLow, lastLow, gateLow, mask);
+         Sub(lastHigh, lastHigh, gateHigh, mask);
+         ExpPair<CompilePolicy::useExp2>(lastLow, lastHigh, lower, upper);
+         Mul(kLow, kLow, lastLow, mask);
+         Mul(kHigh, kHigh, lastHigh, mask);
+         Store128FromFp32(kg + row * 128, kLow, kHigh);
+     }
+-
++
+     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+-
++
+-    // 第二阶段统一完成 beta 和 scale。qg、K_beta_g 仍从 BF16 中间量
+-    // 回读，因此数值舍入顺序与原实现一致。
++    // Keep the scalar, internally normalized path on its original rounding order.
+     for (uint16_t row = 0; row < validRows; ++row) {
+         RegTensor<float> qLow;
+         RegTensor<float> qHigh;
+         RegTensor<float> kLow;
+         RegTensor<float> kHigh;
+         RegTensor<float> vLow;
+         RegTensor<float> vHigh;
+         RegTensor<float> beta;
+         LoadAlign<float, LoadDist::DIST_BRC_B32>(beta, betaEff + row);
+-        Load128AsFp32(qLow, qHigh, qg + row * 128);
++        if constexpr (CompilePolicy::normMode != QkNormMode::Identity) {
++            Load128AsFp32(qLow, qHigh, qg + row * 128);
++        }
+         Load128AsFp32(kLow, kHigh, kBetaG + row * 128);
+         Load128AsFp32(vLow, vHigh, v + row * 128);
+         Mul(kLow, kLow, beta, mask);
+         Mul(kHigh, kHigh, beta, mask);
+         Mul(vLow, vLow, beta, mask);
+         Mul(vHigh, vHigh, beta, mask);
+-        Muls(qLow, qLow, scale, mask);
+-        Muls(qHigh, qHigh, scale, mask);
+-        Store128FromFp32(qgScaled + row * 128, qLow, qHigh);
++        if constexpr (CompilePolicy::normMode != QkNormMode::Identity) {
++            Muls(qLow, qLow, scale, mask);
++            Muls(qHigh, qHigh, scale, mask);
++            Store128FromFp32(qgScaled + row * 128, qLow, qHigh);
++        }
+         Store128FromFp32(kBetaG + row * 128, kLow, kHigh);
+         Store128FromFp32(vBeta + row * 128, vLow, vHigh);
+     }
+@@ -1232,6 +1244,10 @@ private:
+                                     uint32_t localHead,
+                                     uint32_t localSlot)
+     {
++        if constexpr (CompilePolicy::normMode == QkNormMode::Identity) {
++            ChannelScore::Prepare(resource_, args_, workgroup_, localHead, localSlot, chunk.validRows);
++            return;
++        }
+         const uint8_t mutex = static_cast<uint8_t>(localSlot); // slot0=0，slot1=1
+         const uint32_t computeSlot = Arch35Ub::kComputeSlotBase[localSlot];
+         const uint32_t state = Arch35Ub::kStateBase[localSlot];

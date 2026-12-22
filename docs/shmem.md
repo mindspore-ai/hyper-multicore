@@ -205,6 +205,7 @@ NPU为当前设备。所有Root rank必须按一致顺序关闭，再销毁HCCL 
 调用方仍应在`free`后丢弃原Tensor及全部view。既定模式是首次使用时分配、关闭时释放，不支持高频分配释放循环。
 
 ### 3.2 同步与集合操作
+- `shmem.require_mte_peers(device)` 在本卡读取 Root 各远端 PE 的 MTE 可达性。调用方需在发起跨卡写入前汇合所有 rank 的检查结果，确保链路不满足时全组退出。
 
 - `shmem.barrier(blocking=True)`：在当前NPU stream上入队world barrier。默认在返回前同步当前stream；
   `blocking=False`只保证入队，后续依赖操作必须提交到同一stream。全world按一致顺序调用阻塞Barrier，可以在

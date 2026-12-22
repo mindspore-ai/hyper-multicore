@@ -24,6 +24,7 @@ kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel �
 - **[MegaMoE](docs/mega_moe.md)**：专家并行的分发、专家计算和结果汇合，支持前向与反向。
 - **[MegaGate](docs/mega_gate.md)**：文本与视觉 token 的专家路由。
 - **[MegaMHC](docs/mega_mhc.md)**：四路残差流的混合与归一化。
+- **[MegaKDA](docs/mega_kda.md)**：Ascend 950DT Kimi Delta Attention 整段训练融合与无 `SyncAll` SHMEM 上下文并行。
 - **[诊断工具](docs/diagnostics.md)**：内部任务时间线与张量快照。
 
 ## 快速开始
@@ -71,6 +72,7 @@ source "$(command -v hyper_multicore_set_env.bash)"
 | 准备环境、构建和安装 | [构建指南](docs/build.md) |
 | 接入已有模型与保留参数 | [模型接入与示例](examples/README.md) |
 | 启用 MegaMoE 热点专家副本 | [HotReplica 指南](docs/hot_replica.md)、[设计](docs/design/hot_replica_design.md) |
+| 接入 Ascend 950DT MegaKDA | [MegaKDA 指南](docs/mega_kda.md)、[设计](docs/design/mega_kda_design.md) |
 | 理解框架的职责与执行方式 | [系统架构](docs/architecture.md) |
 | 了解多核并行与通算融合 | [HyperMulticore 技术博客](docs/blog/hyper_multicore.md) |
 | 采集时间线与检查张量值 | [诊断指南](docs/diagnostics.md) |

@@ -18,7 +18,7 @@ from collections.abc import Collection, Sequence
 import ctypes
 import struct
 
-from .config import RuntimeConfigC
+from .config import RuntimeConfigC, TaskAiCoreType
 
 WAIT_HEAD = 0
 RESCAN_WINDOW = 1
@@ -80,6 +80,13 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
         raise ValueError("One ready lookahead is required for each vector worker")
     if candidate_depths and len(candidate_depths) != len(cubes) + len(vectors):
         raise ValueError("One candidate depth is required for each worker")
+    validate_mix_pairing(
+        cfg, cubes, vectors,
+        cube_ready_depth=cube_ready_depth,
+        vector_ready_depths=depths,
+        candidate_tasks=candidate_tasks,
+        fifo_candidates=fifo_candidates,
+    )
     result = type(cfg)()
     ctypes.memmove(ctypes.addressof(result), ctypes.addressof(cfg), ctypes.sizeof(cfg))
     result.__dict__.update(cfg.__dict__)
@@ -126,7 +133,7 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
             or sum(record.end - fifo for record, fifo in zip(records, fifo_begins)) != len(fifo_candidates)):
         raise ValueError("Worker queues must cover every candidate task exactly once")
     priority_depths = ()
-    if candidate_tasks and (fifo_candidates or any(depth != 1 for depth in candidate_depths)):
+    if fifo_candidates or (candidate_tasks and any(depth != 1 for depth in candidate_depths)):
         priority_depths = candidate_depths or (1,) * len(records)
     return _attach(result, records, splits, priority_depths, fifo_begins if fifo_candidates else ())
 
@@ -201,3 +208,59 @@ def serialize_worker_queues(cfg: RuntimeConfigC) -> bytes:
             raise ValueError("Candidate FIFO must be within the candidate queue")
         data += struct.pack(f"<{len(fifo_begins)}I", *fifo_begins)
     return data
+
+
+def validate_mix_pairing(
+    cfg: RuntimeConfigC,
+    cubes: Sequence[Sequence[int]],
+    vectors: Sequence[Sequence[int]],
+    *,
+    cube_ready_depth: int = 0,
+    vector_ready_depths: Sequence[int] | None = None,
+    candidate_tasks: Collection[int] = (),
+    fifo_candidates: Collection[int] = (),
+) -> None:
+    """Enforce 1 AIC + 2 AIV co-scheduling invariants for TASK_AICORE_MIX tasks."""
+    num_cubes = len(cubes)
+    if len(vectors) != 2 * num_cubes:
+        raise ValueError("MIX pairing requires 2 vector queues per physical AI Core")
+    v_depths = [0] * len(vectors) if vector_ready_depths is None else list(vector_ready_depths)
+    oob_pools = set(candidate_tasks) | set(fifo_candidates)
+
+    def _mix_signature(task_id: int):
+        desc = cfg.all_tasks[task_id]
+        return (
+            int(desc.task_type),
+            int(desc.tiling_data_position),
+            int(desc.tiling_data_offset),
+            int(desc.extra_value_0),
+            int(desc.extra_value_1),
+            int(desc.dependent_event),
+            int(desc.trigger_event),
+        )
+
+    def _is_mix(task_id: int) -> bool:
+        return int(cfg.all_tasks[task_id].task_aicore_type) == int(TaskAiCoreType.TASK_AICORE_MIX)
+
+    for core in range(num_cubes):
+        c_mix = [tid for tid in cubes[core] if _is_mix(tid)]
+        v0_mix = [tid for tid in vectors[2 * core] if _is_mix(tid)]
+        v1_mix = [tid for tid in vectors[2 * core + 1] if _is_mix(tid)]
+        if not (c_mix or v0_mix or v1_mix):
+            continue
+        if cube_ready_depth != 0 or v_depths[2 * core] != 0 or v_depths[2 * core + 1] != 0:
+            raise ValueError(
+                f"TASK_AICORE_MIX on core {core} requires strict FIFO (ready_depth=0) on AIC and both AIV lanes"
+            )
+        if any(tid in oob_pools for tid in (*c_mix, *v0_mix, *v1_mix)):
+            raise ValueError(
+                f"TASK_AICORE_MIX on core {core} cannot be placed in out-of-order candidate/fifo pools"
+            )
+        c_sig = [_mix_signature(tid) for tid in c_mix]
+        v0_sig = [_mix_signature(tid) for tid in v0_mix]
+        v1_sig = [_mix_signature(tid) for tid in v1_mix]
+        if c_sig != v0_sig or c_sig != v1_sig:
+            raise ValueError(
+                f"TASK_AICORE_MIX pairing mismatch on physical core {core}: "
+                f"AIC={c_sig}, AIV0={v0_sig}, AIV1={v1_sig}"
+            )
