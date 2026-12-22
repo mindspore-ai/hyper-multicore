@@ -561,7 +561,10 @@ class Kda950CpMergeVector {
 
   __aicore__ inline void LoadHeFp32(int64_t srcRank, uint64_t h) {
     using namespace AscendC;
-    CopyStridedToUb(fp32Buf_.Get<float>(), srcRank, h, 0U);
+    // The first contributing rank has a zero input, so it sends tightly
+    // packed B only. Other ranks retain the interleaved [B | M] layout.
+    const uint64_t base = AgHmHeadOffset(srcRank, hv_, 0ULL) + h * kKvElems;
+    DataCopy(fp32Buf_.Get<float>(), agHmTensor_[base], kKvElems);
     SetFlag<HardEvent::MTE2_V>(mte2ToV_);
     WaitFlag<HardEvent::MTE2_V>(mte2ToV_);
   }

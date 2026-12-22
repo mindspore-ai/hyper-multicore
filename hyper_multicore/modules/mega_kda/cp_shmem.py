@@ -3,6 +3,7 @@
 """Built-in SHMEM symmetric buffer pool and global->local varlen slicing for CP PrefixSum."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import RLock
@@ -75,11 +76,12 @@ class FsCpShmemPool:
     @contextmanager
     def submission(
         cls, num_heads: int, group: Any, pool: _CpBuffers, direction: str,
-        subtasks: torch.Tensor, indices: torch.Tensor, halo_index: int | None,
+        subtasks: torch.Tensor, indices: torch.Tensor | None, halo_index: int | None,
     ):
         """Patch state and convolution epochs on the launch stream, committing both on success."""
         with cls.generation(num_heads, group, pool, direction) as gen:
-            subtasks.index_fill_(0, indices, gen)
+            if indices is not None:
+                subtasks.index_fill_(0, indices, gen)
             # Attention-only calls advance the state protocol but never send a halo
             # or its ACK. Reusing their epoch here could wait forever for gen - 2.
             if halo_index is not None:
@@ -175,6 +177,20 @@ class FsCpShmemPool:
             for group in list(cls._acquired_groups):
                 shmem.release()
                 cls._acquired_groups.remove(group)
+
+
+def state_document_spans(cu: Sequence[int] | None, length: int, rank: int) -> tuple[tuple[int, int], ...] | None:
+    """Half-open rank spans for documents crossing either edge of a validated local slice."""
+    if cu is None:
+        return None
+    spans = []
+    for edge in (rank * length, (rank + 1) * length):
+        i = bisect_left(cu, edge)
+        if cu[i] != edge:
+            span = (cu[i - 1] // length, (cu[i] - 1) // length + 1)
+            if not spans or spans[-1] != span:
+                spans.append(span)
+    return tuple(spans)
 
 
 def slice_global_cu_seqlens(

@@ -14,7 +14,7 @@ import torch.distributed as dist
 from hyper_multicore.torch.ops import mega_kda_950 as mega_kda_950_op
 
 from . import plan_950 as plan
-from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens
+from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens, state_document_spans
 from .kda950_tiling import build_chunk_indices
 from .module import (
     _KdaRuntime,
@@ -31,6 +31,7 @@ class _Geometry:
     prefix: bool
     suffix: bool
     reset: bool
+    spans: tuple[tuple[int, int], ...] | None
     scale: float
     lower: float
     epsilon: float
@@ -110,7 +111,7 @@ class MegaKdaChunk(_KdaRuntime):
             total_chunks=count, seq_num=n, seq_chunk_counts=counts, is_varlen=cfg.bounds is not None,
             scale=cfg.scale, lower_bound=cfg.lower, qk_norm_eps=cfg.epsilon, rms_norm_eps=1e-5,
             cp_size=self.cp_size, cp_rank=self.cp_rank, cp_mode=self.cp_mode,
-            has_in_prefix=cfg.prefix, has_out_suffix=cfg.suffix, zero_trans=cfg.reset,
+            state_spans=cfg.spans, has_in_prefix=cfg.prefix, has_out_suffix=cfg.suffix, zero_trans=cfg.reset,
             last_seg_start=cfg.bounds[-2] if cfg.bounds else 0, reduce_param_grads=False, chunk=cfg.options, fold_beta=cfg.fold_beta,
         )
         specs, size = _slice_saved_core_specs(tokens, heads, count)
@@ -369,7 +370,8 @@ class MegaKdaChunk(_KdaRuntime):
         train = torch.is_grad_enabled() and any(x is not None and x.requires_grad for x in operands)
         options = plan.ChunkOptions(initial=initial is not None, final=return_output_final_state, external_step=external)
         multiplier = (2 if allow_neg_eigval else 1) if channel else 0
-        cfg = _Geometry(local, prefix, suffix, reset, scale, -5.0 if external else lower_bound, epsilon,
+        spans = state_document_spans(cu, tokens, self.cp_rank) if self.cp_size > 1 else None
+        cfg = _Geometry(local, prefix, suffix, reset, spans, scale, -5.0 if external else lower_bound, epsilon,
                         options, multiplier, train and enable_recompute, train and not enable_recompute)
         out, final = _Chunk.apply(*operands, self, cfg)
         if final is not None and keep is not None:

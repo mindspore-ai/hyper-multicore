@@ -1126,10 +1126,6 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     const bool hasOutSuffix = (rec.flags & KDA950_CP_FLAG_HAS_OUT_SUFFIX) != 0U;
     const bool hasActive = isBwd ? hasInPrefix : hasOutSuffix;
     const bool zeroTrans = (rec.flags & KDA950_CP_FLAG_ZERO_TRANS) != 0U;
-    if ((rec.flags & KDA950_CP_FLAG_DIRECT_MASK_HM) != 0U) {
-      RunKda950CpDirectMaskHmAiv(BufPtr(rec.buf_idx[0]), t, hasActive, zeroTrans, logicalWorker, logicalWorkers);
-      return;
-    }
     if ((rec.flags & KDA950_CP_RESERVED_FLAGS) != 0U) {
       AscendC::Trap();
       return;
@@ -1179,13 +1175,15 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     const bool isFinalShift = (rec.flags & KDA950_CP_FLAG_FINAL_SHIFT) != 0U;
     const bool hasInPrefix = (rec.flags & KDA950_CP_FLAG_HAS_IN_PREFIX) != 0U;
     const bool hasOutSuffix = (rec.flags & KDA950_CP_FLAG_HAS_OUT_SUFFIX) != 0U;
-    if ((rec.flags & KDA950_CP_FLAG_DIRECT_AG) != 0U) {
-      RunKda950CpDirectAllGatherAiv(
-          BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), t, isBwd, logicalWorker, logicalWorkers);
+    const uint32_t peerBase = static_cast<uint32_t>(rec.extra_u64[1]);
+    if ((rec.flags & KDA950_CP_FLAG_STATE_READY) != 0U) {
+      RunKda950CpStateReadyAiv(BufPtr(rec.buf_idx[1]), t, peerBase, isBwd,
+                               (rec.flags & KDA950_CP_FLAG_DIRECT_AG) != 0U, logicalWorker, logicalWorkers);
       return;
     }
-    if ((rec.flags & KDA950_CP_FLAG_DIRECT_AG_ACK) != 0U) {
-      RunKda950CpDirectAllGatherAckAiv(BufPtr(rec.buf_idx[1]), t, isBwd, logicalWorker);
+    if ((rec.flags & KDA950_CP_FLAG_DIRECT_AG) != 0U) {
+      RunKda950CpDirectAllGatherAiv(
+          BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), t, peerBase, isBwd, logicalWorker, logicalWorkers);
       return;
     }
     if ((rec.flags & KDA950_CP_FLAG_SHIFT_MAT) != 0U) {
@@ -1194,14 +1192,10 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
           t, isBwd, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
       return;
     }
-    if ((rec.flags & KDA950_CP_FLAG_SHIFT_ACK) != 0U) {
-      RunKda950CpShiftAckAiv(BufPtr(rec.buf_idx[1]), t, isBwd, logicalWorker);
-      return;
-    }
     if ((rec.flags & KDA950_CP_FLAG_UDMA_SCAN) != 0U) {
       RunKda950CpUdmaScanPutWaitAiv(
           BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]),
-          t, isBwd, isFinalShift, logicalWorker, logicalWorkers);
+          t, peerBase, isBwd, isFinalShift, logicalWorker, logicalWorkers);
       return;
     }
     AscendC::Trap();

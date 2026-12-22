@@ -44,8 +44,6 @@ from .kda950_tiling import (
     KDA950_CONVBWD_FLAG_PACK_CP_PARAM,
     KDA950_CONVBWD_FLAG_VARLEN,
     KDA950_CP_FLAG_DIRECT_AG,
-    KDA950_CP_FLAG_DIRECT_AG_ACK,
-    KDA950_CP_FLAG_DIRECT_MASK_HM,
     KDA950_CP_FLAG_DIRECT_MERGE,
     KDA950_CP_FLAG_DO_TOKEN_MAJOR,
     KDA950_CP_FLAG_FINAL_SHIFT,
@@ -59,7 +57,7 @@ from .kda950_tiling import (
     KDA950_CP_FLAG_PARAM_PACK,
     KDA950_CP_FLAG_PARAM_REDUCE,
     KDA950_CP_FLAG_PARAM_UNPACK,
-    KDA950_CP_FLAG_SHIFT_ACK,
+    KDA950_CP_FLAG_STATE_READY,
     KDA950_CP_FLAG_SHIFT_MAT,
     KDA950_CP_FLAG_UDMA_SCAN,
     KDA950_CP_FLAG_VARLEN,
@@ -420,6 +418,157 @@ def _fold_beta(
     return done
 
 
+def _pool_policy(size: int, heads: int, vecs: int, mode: str, reduce: bool) -> CpPolicy:
+    policy = select_cp_policy(size, heads, vecs, mode, reduce_param_grads=reduce)
+    # The pool signature must agree across ranks even when adjacent documents
+    # choose different protocols. It must also distinguish forced scan from auto.
+    if mode == "auto" and policy.state == "prefix_sum":
+        return CpPolicy("document", policy.parameters)
+    return policy
+
+
+class _StateRoute(NamedTuple):
+    """A contiguous document interval in CP-group coordinates."""
+
+    base: int
+    size: int
+    rank: int
+    direct: bool
+    backward: bool
+
+    @property
+    def position(self) -> int:
+        return self.size - 1 - self.rank if self.backward else self.rank
+
+    @property
+    def rounds(self) -> int:
+        return 0 if self.direct else cp_scan_num_rounds(self.size)
+
+    @property
+    def writes_interleaved(self) -> bool:
+        return self.direct and self.position > 0
+
+
+def _state_routes(
+    spans: tuple[tuple[int, int], ...] | None, size: int, rank: int, mode: str, vecs: int, *, backward: bool,
+) -> tuple[_StateRoute, ...]:
+    if size == 1:
+        return ()
+    # At a document cut this rank is both a source and a sink. Post the
+    # outgoing document first. Only the incoming document writes H0/dHT.
+    domains = ((0, size),) if spans is None else spans
+    routes = []
+    for lo, hi in (domains if backward else reversed(domains)):
+        if not 0 <= lo <= rank < hi <= size or hi - lo < 2:
+            raise ValueError("Invalid CP document interval")
+        direct = mode != "prefix_sum" and hi - lo <= min(8, vecs)
+        routes.append(_StateRoute(lo, hi - lo, rank - lo, direct, backward))
+    return tuple(routes)
+
+
+@dataclass
+class _StateExchange:
+    """Lower the same document protocol for forward and reverse scans."""
+
+    pb: _PlanBuilder
+    generations: list[int]
+    routes: tuple[_StateRoute, ...]
+    slots: tuple[int, ...]
+    heads: int
+    length: int
+    sequences: int
+
+    def _record(
+        self, route: _StateRoute, task: TaskType, flags: int, buffers: list[int], *,
+        step: int = 0, ws_offset: int = 0,
+    ) -> int:
+        tile = pack_cp_shmem_tiling(
+            cp_size=route.size, cp_rank=route.rank, total_heads=self.heads,
+            head_offset=0, head_count=self.heads, seq_len=self.length, seq_num=self.sequences,
+            round_idx=step, num_rounds=route.rounds,
+        )
+        self.generations.append(len(self.pb.records))
+        return self.pb.add_record(pack_subtask_record(
+            kind=int(task), flags=flags | (KDA950_CP_FLAG_IS_BWD if route.backward else 0),
+            buf_indices=buffers, # State records keep document-local rank/size, plus the physical rank base.
+            tiling_bytes=tile, extra_u64=[ws_offset, route.base],
+        ))
+
+    def grant_receives(self) -> None:
+        # A sparse edge can be idle for any number of generations. Publish
+        # this generation's credits before any peer can block on a send.
+        if not self.routes or self.routes[-1].position == 0:
+            return
+        route = self.routes[-1]
+        flags = KDA950_CP_FLAG_STATE_READY
+        if route.direct:
+            flags |= KDA950_CP_FLAG_DIRECT_AG
+        task = TaskType.TASK_KDA_FS_CP_SCAN_PUT
+        record = self._record(route, task, flags, list(self.slots[:2]))
+        count = route.position if route.direct else route.rounds + 1
+        self.pb.add_vec_stage(
+            task_type=task, record_offset=record, vec_begin=0, vec_count=min(self.pb.num_vecs, count),
+            dep_event=EVENT_INVALID_ID, trig_event=EVENT_INVALID_ID,
+        )
+
+    def summary_slot(self) -> int:
+        return self.slots[0] if self.routes[0].writes_interleaved else self.slots[3]
+
+    def emit(self, dep: int, flags: int, workspace: int, *, offset: int = 0, tail: bool = False) -> int:
+        send, recv, _, hm, tmp, state = self.slots[:6]
+        pair = [send, recv]
+        suffix = tmp if tail else KDA950_INVALID_BUF
+        pb = self.pb
+        put = TaskType.TASK_KDA_FS_CP_SCAN_PUT
+        cube = TaskType.TASK_KDA_FS_CP_SCAN_CUBE
+
+        def vector(task: TaskType, bits: int, buffers: list[int], workers: int, step: int = 0) -> int:
+            rec = self._record(route, task, flags | bits, buffers, step=step)
+            done = pb.alloc_event(workers)
+            pb.add_vec_stage(task_type=task, record_offset=rec, vec_begin=0, vec_count=workers,
+                             dep_event=dep, trig_event=done)
+            return done
+
+        for route in self.routes:
+            pos, last = route.position, route.size - 1
+            if pos < last and not route.writes_interleaved:
+                dep = vector(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE, 0, [hm, send], pb.num_vecs)
+            if route.direct:
+                dep = vector(put, KDA950_CP_FLAG_DIRECT_AG, pair, route.size)
+                if pos:
+                    rec = self._record(route, cube, flags | KDA950_CP_FLAG_DIRECT_MERGE,
+                                       [recv, workspace, state, suffix], ws_offset=offset)
+                    done = pb.alloc_event(3 * pb.num_cubes)
+                    pb.add_mix_stage(task_type=cube, record_offset=rec, cube_begin=0, cube_count=pb.num_cubes,
+                                     dep_event=dep, trig_event=done)
+                    dep = done
+                continue
+
+            # The source posts all distances and the final shift together.
+            scan = KDA950_CP_FLAG_UDMA_SCAN
+            if pos == 0 and route.rounds:
+                dep = vector(put, scan, pair, 1)
+                continue
+            if pos < last:
+                for step in range(route.rounds):
+                    distance = 1 << step
+                    if pos + distance >= last and pos < distance:
+                        continue
+                    dep = vector(put, scan, pair, 1, step)
+                    if pos >= distance:
+                        rec = self._record(route, cube, flags, [send, recv, tmp], step=step)
+                        done = pb.alloc_event(pb.num_cubes)
+                        pb.add_cube_stage(task_type=cube, record_offset=rec, cube_begin=0, cube_count=pb.num_cubes,
+                                          dep_event=dep, trig_event=done)
+                        dep = done
+                        dep = vector(TaskType.TASK_KDA_FS_CP_SCAN_SYNC, scan, [send, recv, tmp], pb.num_vecs, step)
+            dep = vector(put, scan | KDA950_CP_FLAG_FINAL_SHIFT, pair, 1)
+            if pos:
+                dep = vector(put, KDA950_CP_FLAG_SHIFT_MAT, [send, recv, state, suffix], pb.num_vecs)
+        return dep
+
+
+
 def build_kda950_fwd_plan(
     *,
     num_cubes: int,
@@ -443,6 +592,7 @@ def build_kda950_fwd_plan(
     o_proj_n_out: int = 0,
     cp_size: int = 1,
     cp_mode: str = "auto",
+    state_spans: tuple[tuple[int, int], ...] | None = None,
     reduce_param_grads: bool = True,
     cp_rank: int = 0,
     has_in_prefix: bool = False,
@@ -464,14 +614,13 @@ def build_kda950_fwd_plan(
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
         if is_cp and (chunk.initial or chunk.final or chunk.final_grad):
             raise ValueError("Explicit boundary states require CP1")
-    policy = select_cp_policy(
-        cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
-    )
+    policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     if chunk is not None:
         store_final_state = chunk.final
     # CP exchanges a single contiguous range of heads.
     eff_groups = 1 if is_cp or fold_beta else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
-    num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
+    routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=False)
+    num_scan_rounds = max((r.rounds for r in routes), default=0)
     cache_key = (
         chunk,
         fold_beta,
@@ -496,6 +645,7 @@ def build_kda950_fwd_plan(
         int(o_proj_n_out),
         int(cp_size),
         policy,
+        routes,
         int(cp_rank),
         bool(has_in_prefix) if is_cp else False,
         bool(has_out_suffix) if is_cp else False,
@@ -543,6 +693,8 @@ def build_kda950_fwd_plan(
     num_vecs = 2 * num_cubes
     cp_gen_records: list[int] = []
     cp_halo_gen_index = None
+    exchange = _StateExchange(pb, cp_gen_records, routes, cp_slots, num_heads, seq_len, seq_num)
+    exchange.grant_receives()
 
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
@@ -734,14 +886,13 @@ def build_kda950_fwd_plan(
             trig_event=ev_a1,
         )
 
-        # 2.5 (CP only). Zero-SyncAll Doubling PrefixSum (Head-Group sliced, native FP32 Cube GEMM)
+        # 2.5. Compute the outgoing document summary and recover the incoming state.
         ev_pre_a2 = ev_a1
         a2_use_init = chunk is not None and chunk.initial
         a2_init_slot = FWD_CORE_BUFFER_COUNT if a2_use_init else KDA950_INVALID_BUF
         final_slot = FWD_CORE_BUFFER_COUNT + 1 if chunk is not None and chunk.final else KDA950_INVALID_BUF
         if is_cp:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
-            use_direct_merge = policy.state == "allgather"
             ev_pre_unpack = ev_a1
             if has_out_suffix:
                 pp_til, pp_ws = pack_cp_pre_process_fwd_tiling(
@@ -754,7 +905,7 @@ def build_kda950_fwd_plan(
                     num_cores=cube_count,
                 )
                 group_ws_max = max(group_ws_max, pp_ws)
-                pp_hm_dst = cp_send_s if use_direct_merge else cp_hm_s
+                pp_hm_dst = exchange.summary_slot()
                 pp_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_TRANSITION),
                     flags=gate_flags,
@@ -779,355 +930,14 @@ def build_kda950_fwd_plan(
                 | (KDA950_CP_FLAG_HAS_OUT_SUFFIX if has_out_suffix else 0)
                 | (KDA950_CP_FLAG_ZERO_TRANS if zero_trans else 0)
             )
-            is_source_only = (cp_rank == 0)
-            is_sink_only = (cp_rank + 1 == cp_size)
-
-            def _emit_fwd_shift_mat_ack(dep_ev: int) -> int:
-                s_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=num_scan_rounds, gen=1,
-                )
-                mat_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=base_cp_flags | KDA950_CP_FLAG_SHIFT_MAT,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                    tiling_bytes=s_til,
-                )
-                mat_off = _add_cp_gen_record(mat_rec)
-                ev_mat = pb.alloc_event(vec_count)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=mat_off,
-                    vec_begin=vec_begin,
-                    vec_count=vec_count,
-                    dep_event=dep_ev,
-                    trig_event=ev_mat,
-                )
-                ack_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=base_cp_flags | KDA950_CP_FLAG_SHIFT_ACK,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                    tiling_bytes=s_til,
-                )
-                ack_off = _add_cp_gen_record(ack_rec)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=ack_off,
-                    vec_begin=0,
-                    vec_count=1,
-                    dep_event=ev_mat,
-                    trig_event=EVENT_INVALID_ID,
-                )
-                return ev_mat
-
             # While AIV exchanges states, Cube expands G. A3 completion joins all Cube queues.
             if low_rank_hidden:
                 pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT",
                              dep=ev_pre_unpack)
 
-            if use_direct_merge:
-                # CP <= 8 fast path: Zero-Copy Direct PreProcess->commSend + 1-Hop Parallel Multi-Peer
-                # Dual-QP UDMA Lower-Triangular Exchange + Arch35 Direct-L0C-to-UB MergeMix!
-                ag_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=0, head_count=num_heads,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=0, gen=1,
-                )
-                ev_pre_ag = ev_pre_unpack
-                need_mask = (cp_rank + 1 < cp_size) and ((not has_out_suffix) or (zero_trans and cp_rank > 0))
-                if need_mask:
-                    mask_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                        flags=base_cp_flags | KDA950_CP_FLAG_DIRECT_MASK_HM,
-                        buf_indices=[cp_send_s],
-                        tiling_bytes=ag_til,
-                    )
-                    mask_off = _add_cp_gen_record(mask_rec)
-                    ev_pre_ag = pb.alloc_event(vec_count)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                        record_offset=mask_off,
-                        vec_begin=vec_begin,
-                        vec_count=vec_count,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_pre_ag,
-                    )
-                ag_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=base_cp_flags | KDA950_CP_FLAG_DIRECT_AG,
-                    buf_indices=[cp_send_s, cp_recv_s],
-                    tiling_bytes=ag_til,
-                )
-                ag_off = _add_cp_gen_record(ag_rec)
-                if is_source_only:
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ag_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_pre_ag,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_pre_a2 = ev_pre_ag
-                else:
-                    ev_ag = pb.alloc_event(int(cp_size))
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ag_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_pre_ag,
-                        trig_event=ev_ag,
-                    )
-                    ev_post_merge = ev_ag
-                    if has_in_prefix:
-                        group_ws_max = max(group_ws_max, 3 * num_heads * 128 * 128 * 4)
-                        merge_rec = pack_subtask_record(
-                            kind=int(TaskType.TASK_KDA_FS_CP_SCAN_CUBE),
-                            flags=base_cp_flags | KDA950_CP_FLAG_DIRECT_MERGE,
-                            buf_indices=[cp_recv_s, FWD_BUF_WORKSPACE, cp_h0_s],
-                            extra_u64=[group_ws_off],
-                            tiling_bytes=ag_til,
-                        )
-                        merge_off = _add_cp_gen_record(merge_rec)
-                        ev_post_merge = pb.alloc_event(3 * cube_count)
-                        pb.add_mix_stage(
-                            task_type=TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                            record_offset=merge_off,
-                            cube_begin=cube_begin,
-                            cube_count=cube_count,
-                            dep_event=ev_ag,
-                            trig_event=ev_post_merge,
-                        )
-                    ack_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=base_cp_flags | KDA950_CP_FLAG_DIRECT_AG_ACK,
-                        buf_indices=[cp_send_s, cp_recv_s],
-                        tiling_bytes=ag_til,
-                    )
-                    ack_off = _add_cp_gen_record(ack_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ack_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_post_merge,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_pre_a2 = ev_post_merge
-            elif num_scan_rounds == 0:
-                # CP == 2: single-AIV Dual-QP UDMA direct 1-hop shift
-                shift_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=0, gen=1,
-                )
-                if is_source_only:
-                    unp_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                        flags=base_cp_flags,
-                        buf_indices=[cp_hm_s, cp_send_s],
-                        tiling_bytes=shift_til,
-                    )
-                    unp_off = _add_cp_gen_record(unp_rec)
-                    ev_unp = pb.alloc_event(vec_count)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                        record_offset=unp_off,
-                        vec_begin=vec_begin,
-                        vec_count=vec_count,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_unp,
-                    )
-                    put_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=base_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                        tiling_bytes=shift_til,
-                    )
-                    put_off = _add_cp_gen_record(put_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=put_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_unp,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_pre_a2 = ev_unp
-                else:
-                    wait_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=base_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                        tiling_bytes=shift_til,
-                    )
-                    wait_off = _add_cp_gen_record(wait_rec)
-                    ev_shift = pb.alloc_event(1)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=wait_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_shift,
-                    )
-                    ev_pre_a2 = _emit_fwd_shift_mat_ack(ev_shift)
-            elif is_sink_only:
-                # Sink-only rank (rank cpSize-1 fwd): skip Unpack & rounds; single-AIV UDMA ShiftWait -> 64-AIV Mat -> Ack
-                shift_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num,
-                    round_idx=num_scan_rounds - 1, num_rounds=num_scan_rounds, gen=1,
-                )
-                wait_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=base_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                    tiling_bytes=shift_til,
-                )
-                wait_off = _add_cp_gen_record(wait_rec)
-                ev_shift = pb.alloc_event(1)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=wait_off,
-                    vec_begin=0,
-                    vec_count=1,
-                    dep_event=ev_pre_unpack,
-                    trig_event=ev_shift,
-                )
-                ev_pre_a2 = _emit_fwd_shift_mat_ack(ev_shift)
-            else:
-                # Non-sink ranks: 64-AIV half-head UnpackSummary -> Dual-QP UDMA bulk doubling scan
-                unp_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, round_idx=0, num_rounds=num_scan_rounds, gen=1,
-                )
-                unp_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                    flags=base_cp_flags,
-                    buf_indices=[cp_hm_s, cp_send_s],
-                    tiling_bytes=unp_til,
-                )
-                unp_off = _add_cp_gen_record(unp_rec)
-                ev_scan_cur = pb.alloc_event(vec_count)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                    record_offset=unp_off,
-                    vec_begin=vec_begin,
-                    vec_count=vec_count,
-                    dep_event=ev_pre_unpack,
-                    trig_event=ev_scan_cur,
-                )
-                if is_source_only:
-                    # Rank 0: parallel multi-peer Dual-QP UDMA broadcast across all rounds + FinalShift on AIV 0!
-                    bcast_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=base_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                        tiling_bytes=unp_til,
-                    )
-                    bcast_off = _add_cp_gen_record(bcast_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=bcast_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_scan_cur,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_pre_a2 = ev_scan_cur
-                else:
-                    for r in range(num_scan_rounds):
-                        dist = 1 << r
-                        can_send_r = (cp_rank + dist + 1 < cp_size)
-                        can_recv_r = (cp_rank >= dist) and (cp_rank + 1 < cp_size)
-                        if not (can_send_r or can_recv_r):
-                            continue
-                        r_til = pack_cp_shmem_tiling(
-                            cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                            head_offset=head_offset, head_count=head_count,
-                            seq_len=seq_len, seq_num=seq_num,
-                            round_idx=r, num_rounds=num_scan_rounds, gen=1,
-                        )
-                        put_rec = pack_subtask_record(
-                            kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                            flags=base_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                            buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                            tiling_bytes=r_til,
-                        )
-                        put_off = _add_cp_gen_record(put_rec)
-                        ev_put_r = pb.alloc_event(1)
-                        pb.add_vec_stage(
-                            task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                            record_offset=put_off,
-                            vec_begin=0,
-                            vec_count=1,
-                            dep_event=ev_scan_cur,
-                            trig_event=ev_put_r,
-                        )
-                        ev_scan_cur = ev_put_r
-                        if can_recv_r:
-                            cube_rec = pack_subtask_record(
-                                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_CUBE),
-                                flags=base_cp_flags,
-                                buf_indices=[cp_send_s, cp_recv_s, cp_tmpb_s],
-                                tiling_bytes=r_til,
-                            )
-                            cube_off = _add_cp_gen_record(cube_rec)
-                            ev_cube_r = pb.alloc_event(cube_count)
-                            pb.add_cube_stage(
-                                task_type=TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                                record_offset=cube_off,
-                                cube_begin=cube_begin,
-                                cube_count=cube_count,
-                                dep_event=ev_scan_cur,
-                                trig_event=ev_cube_r,
-                            )
-                            acc_rec = pack_subtask_record(
-                                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_SYNC),
-                                flags=base_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                                buf_indices=[cp_send_s, cp_recv_s, cp_tmpb_s],
-                                tiling_bytes=r_til,
-                            )
-                            acc_off = _add_cp_gen_record(acc_rec)
-                            ev_acc_r = pb.alloc_event(vec_count)
-                            pb.add_vec_stage(
-                                task_type=TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                                record_offset=acc_off,
-                                vec_begin=vec_begin,
-                                vec_count=vec_count,
-                                dep_event=ev_cube_r,
-                                trig_event=ev_acc_r,
-                            )
-                            ev_scan_cur = ev_acc_r
-                    # Final 1-hop shift Put+Wait (1 AIV) -> Materialize (64 AIVs) -> ShiftAck (1 AIV)
-                    shift_til = pack_cp_shmem_tiling(
-                        cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                        head_offset=head_offset, head_count=head_count,
-                        seq_len=seq_len, seq_num=seq_num,
-                        round_idx=num_scan_rounds - 1, num_rounds=num_scan_rounds, gen=1,
-                    )
-                    shift_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=base_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_h0_s],
-                        tiling_bytes=shift_til,
-                    )
-                    shift_off = _add_cp_gen_record(shift_rec)
-                    ev_shift = pb.alloc_event(1)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=shift_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_scan_cur,
-                        trig_event=ev_shift,
-                    )
-                    ev_pre_a2 = _emit_fwd_shift_mat_ack(ev_shift)
+            if routes and routes[-1].direct and has_in_prefix:
+                group_ws_max = max(group_ws_max, 3 * num_heads * 128 * 128 * 4)
+            ev_pre_a2 = exchange.emit(ev_pre_unpack, base_cp_flags, FWD_BUF_WORKSPACE, offset=group_ws_off)
             if cp_rank > 0 and has_in_prefix:
                 a2_use_init = True
                 a2_init_slot = cp_h0_s
@@ -1441,6 +1251,7 @@ def build_kda950_bwd_plan(
     head_groups: int = 2,
     cp_size: int = 1,
     cp_mode: str = "auto",
+    state_spans: tuple[tuple[int, int], ...] | None = None,
     reduce_param_grads: bool = True,
     cp_rank: int = 0,
     has_in_prefix: bool = False,
@@ -1464,12 +1275,11 @@ def build_kda950_bwd_plan(
             raise ValueError("Chunk attention requires external projections and rank-local parameter gradients")
         if is_cp and (chunk.initial or chunk.final or chunk.final_grad):
             raise ValueError("Explicit boundary states require CP1")
-    policy = select_cp_policy(
-        cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads=reduce_param_grads,
-    )
+    policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     # CP exchanges a single contiguous range of heads.
     eff_groups = 1
-    num_scan_rounds = cp_scan_num_rounds(int(cp_size)) if is_cp else 0
+    routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=True)
+    num_scan_rounds = max((r.rounds for r in routes), default=0)
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
     # Only a new, outgoing document shorter than the 4-tap convolution
     # starts with a zero state and fits in the short-suffix epilogue.
@@ -1500,6 +1310,7 @@ def build_kda950_bwd_plan(
         int(eff_groups),
         int(cp_size),
         policy,
+        routes,
         int(cp_rank),
         bool(has_in_prefix) if is_cp else False,
         bool(has_out_suffix) if is_cp else False,
@@ -1553,6 +1364,8 @@ def build_kda950_bwd_plan(
     ws_bytes = 512
     cp_gen_records: list[int] = []
     cp_halo_gen_index = None
+    exchange = _StateExchange(pb, cp_gen_records, routes, cp_slots, num_heads, seq_len, seq_num)
+    exchange.grant_receives()
 
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
@@ -1862,7 +1675,6 @@ def build_kda950_bwd_plan(
         for cube_begin, cube_count, head_offset, head_count in bwd_group_specs:
             vec_begin = 2 * cube_begin
             vec_count = 2 * cube_count
-            use_direct_merge = policy.state == "allgather"
             ev_pre_unpack = ev_a4
             if has_in_prefix:
                 pp_bwd_til, pp_bwd_ws = pack_cp_pre_process_bwd_tiling(
@@ -1877,7 +1689,7 @@ def build_kda950_bwd_plan(
                 )
                 pp_bwd_off_ws = pp_ws_cursor
                 pp_ws_cursor = align_up(pp_ws_cursor + pp_bwd_ws, 512)
-                pp_bwd_dst = cp_send_s if use_direct_merge else cp_dhm_s
+                pp_bwd_dst = exchange.summary_slot()
                 pp_bwd_rec = pack_subtask_record(
                     kind=int(TaskType.TASK_KDA_FS_CP_BWD_INIT),
                     flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR,
@@ -1899,50 +1711,6 @@ def build_kda950_bwd_plan(
                     trig_event=ev_pre_unpack,
                 )
 
-            is_bwd_source_only = (cp_rank + 1 == cp_size)
-            is_bwd_sink_only = (cp_rank == 0)
-
-            def _emit_bwd_shift_mat_ack(dep_ev: int) -> int:
-                s_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=num_scan_rounds, gen=1,
-                )
-                mat_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=bwd_cp_flags | KDA950_CP_FLAG_SHIFT_MAT,
-                    # Last scan GEMM has consumed tmpB. Retain the FP32 tail until Halo backward.
-                    buf_indices=[cp_send_s, cp_recv_s, cp_dht_s,
-                                 cp_tmpb_s if short_suffix else KDA950_INVALID_BUF],
-                    tiling_bytes=s_til,
-                )
-                mat_off = _add_cp_gen_record(mat_rec)
-                ev_mat = pb.alloc_event(vec_count)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=mat_off,
-                    vec_begin=vec_begin,
-                    vec_count=vec_count,
-                    dep_event=dep_ev,
-                    trig_event=ev_mat,
-                )
-                ack_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=bwd_cp_flags | KDA950_CP_FLAG_SHIFT_ACK,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                    tiling_bytes=s_til,
-                )
-                ack_off = _add_cp_gen_record(ack_rec)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=ack_off,
-                    vec_begin=0,
-                    vec_count=1,
-                    dep_event=ev_mat,
-                    trig_event=EVENT_INVALID_ID,
-                )
-                return ev_mat
-
             # During dHT exchange, finish G. In recompute the intervening MIX stages
             # already joined every Cube that wrote dGmid alongside the short convolution.
             if low_rank_hidden:
@@ -1951,307 +1719,9 @@ def build_kda950_bwd_plan(
                 else:
                     gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_pre_unpack)
 
-            if use_direct_merge:
-                # CP <= 8 fast path: Zero-Copy Direct PreProcessBwd->commSend + 1-Hop Parallel Multi-Peer
-                # Dual-QP UDMA Upper-Triangular Exchange + Arch35 Direct-L0C-to-UB MergeMix!
-                ag_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=0, head_count=num_heads,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=0, gen=1,
-                )
-                ev_pre_ag = ev_pre_unpack
-                need_mask = (cp_rank > 0) and ((not has_in_prefix) or (zero_trans and cp_rank + 1 < cp_size))
-                if need_mask:
-                    mask_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_DIRECT_MASK_HM,
-                        buf_indices=[cp_send_s],
-                        tiling_bytes=ag_til,
-                    )
-                    mask_off = _add_cp_gen_record(mask_rec)
-                    ev_pre_ag = pb.alloc_event(vec_count)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                        record_offset=mask_off,
-                        vec_begin=vec_begin,
-                        vec_count=vec_count,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_pre_ag,
-                    )
-                ag_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=bwd_cp_flags | KDA950_CP_FLAG_DIRECT_AG,
-                    buf_indices=[cp_send_s, cp_recv_s],
-                    tiling_bytes=ag_til,
-                )
-                ag_off = _add_cp_gen_record(ag_rec)
-                if is_bwd_source_only:
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ag_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_pre_ag,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_dht_g = ev_pre_ag
-                else:
-                    ev_ag = pb.alloc_event(int(cp_size))
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ag_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_pre_ag,
-                        trig_event=ev_ag,
-                    )
-                    ev_post_merge = ev_ag
-                    if has_out_suffix:
-                        ws_bytes = max(ws_bytes, 3 * num_heads * 128 * 128 * 4)
-                        merge_rec = pack_subtask_record(
-                            kind=int(TaskType.TASK_KDA_FS_CP_SCAN_CUBE),
-                            flags=bwd_cp_flags | KDA950_CP_FLAG_DIRECT_MERGE,
-                            # Direct merge leaves the doubling scan's FP32 temporary free.
-                            buf_indices=[cp_recv_s, BWD_BUF_WORKSPACE, cp_dht_s,
-                                         cp_tmpb_s if short_suffix else KDA950_INVALID_BUF],
-                            extra_u64=[0],
-                            tiling_bytes=ag_til,
-                        )
-                        merge_off = _add_cp_gen_record(merge_rec)
-                        ev_post_merge = pb.alloc_event(3 * cube_count)
-                        pb.add_mix_stage(
-                            task_type=TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                            record_offset=merge_off,
-                            cube_begin=cube_begin,
-                            cube_count=cube_count,
-                            dep_event=ev_ag,
-                            trig_event=ev_post_merge,
-                        )
-                    ack_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_DIRECT_AG_ACK,
-                        buf_indices=[cp_send_s, cp_recv_s],
-                        tiling_bytes=ag_til,
-                    )
-                    ack_off = _add_cp_gen_record(ack_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=ack_off,
-                        vec_begin=0,
-                        vec_count=int(cp_size),
-                        dep_event=ev_post_merge,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_dht_g = ev_post_merge
-            elif num_scan_rounds == 0:
-                shift_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, num_rounds=0, gen=1,
-                )
-                if is_bwd_source_only:
-                    unp_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                        flags=bwd_cp_flags,
-                        buf_indices=[cp_dhm_s, cp_send_s],
-                        tiling_bytes=shift_til,
-                    )
-                    unp_off = _add_cp_gen_record(unp_rec)
-                    ev_unp = pb.alloc_event(vec_count)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                        record_offset=unp_off,
-                        vec_begin=vec_begin,
-                        vec_count=vec_count,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_unp,
-                    )
-                    put_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                        tiling_bytes=shift_til,
-                    )
-                    put_off = _add_cp_gen_record(put_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=put_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_unp,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_dht_g = ev_unp
-                else:
-                    wait_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                        tiling_bytes=shift_til,
-                    )
-                    wait_off = _add_cp_gen_record(wait_rec)
-                    ev_shift = pb.alloc_event(1)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=wait_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_pre_unpack,
-                        trig_event=ev_shift,
-                    )
-                    ev_dht_g = _emit_bwd_shift_mat_ack(ev_shift)
-            elif is_bwd_sink_only:
-                # Rank 0 in BWD only receives FinalShift from Rank 1 -> skip Unpack & intermediate rounds
-                shift_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num,
-                    round_idx=num_scan_rounds - 1, num_rounds=num_scan_rounds, gen=1,
-                )
-                wait_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                    flags=bwd_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                    buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                    tiling_bytes=shift_til,
-                )
-                wait_off = _add_cp_gen_record(wait_rec)
-                ev_shift = pb.alloc_event(1)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                    record_offset=wait_off,
-                    vec_begin=0,
-                    vec_count=1,
-                    dep_event=ev_pre_unpack,
-                    trig_event=ev_shift,
-                )
-                ev_dht_g = _emit_bwd_shift_mat_ack(ev_shift)
-            else:
-                unp_til = pack_cp_shmem_tiling(
-                    cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                    head_offset=head_offset, head_count=head_count,
-                    seq_len=seq_len, seq_num=seq_num, round_idx=0, num_rounds=num_scan_rounds, gen=1,
-                )
-                unp_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE),
-                    flags=bwd_cp_flags,
-                    buf_indices=[cp_dhm_s, cp_send_s],
-                    tiling_bytes=unp_til,
-                )
-                unp_off = _add_cp_gen_record(unp_rec)
-                ev_scan_cur = pb.alloc_event(vec_count)
-                pb.add_vec_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_SCAN_UPDATE,
-                    record_offset=unp_off,
-                    vec_begin=vec_begin,
-                    vec_count=vec_count,
-                    dep_event=ev_pre_unpack,
-                    trig_event=ev_scan_cur,
-                )
-                if is_bwd_source_only:
-                    # Rank cpSize-1: parallel multi-peer Dual-QP UDMA broadcast across all rounds + FinalShift on AIV 0!
-                    bcast_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                        tiling_bytes=unp_til,
-                    )
-                    bcast_off = _add_cp_gen_record(bcast_rec)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=bcast_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_scan_cur,
-                        trig_event=EVENT_INVALID_ID,
-                    )
-                    ev_dht_g = ev_scan_cur
-                else:
-                    for r in range(num_scan_rounds):
-                        dist = 1 << r
-                        can_send_r = (cp_rank > dist)
-                        can_recv_r = (cp_rank > 0) and (cp_rank + dist < cp_size)
-                        if not (can_send_r or can_recv_r):
-                            continue
-                        r_til = pack_cp_shmem_tiling(
-                            cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                            head_offset=head_offset, head_count=head_count,
-                            seq_len=seq_len, seq_num=seq_num,
-                            round_idx=r, num_rounds=num_scan_rounds, gen=1,
-                        )
-                        put_rec = pack_subtask_record(
-                            kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                            flags=bwd_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                            buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                            tiling_bytes=r_til,
-                        )
-                        put_off = _add_cp_gen_record(put_rec)
-                        ev_put_r = pb.alloc_event(1)
-                        pb.add_vec_stage(
-                            task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                            record_offset=put_off,
-                            vec_begin=0,
-                            vec_count=1,
-                            dep_event=ev_scan_cur,
-                            trig_event=ev_put_r,
-                        )
-                        ev_scan_cur = ev_put_r
-                        if can_recv_r:
-                            cube_rec = pack_subtask_record(
-                                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_CUBE),
-                                flags=bwd_cp_flags,
-                                buf_indices=[cp_send_s, cp_recv_s, cp_tmpb_s],
-                                tiling_bytes=r_til,
-                            )
-                            cube_off = _add_cp_gen_record(cube_rec)
-                            ev_cube_r = pb.alloc_event(cube_count)
-                            pb.add_cube_stage(
-                                task_type=TaskType.TASK_KDA_FS_CP_SCAN_CUBE,
-                                record_offset=cube_off,
-                                cube_begin=cube_begin,
-                                cube_count=cube_count,
-                                dep_event=ev_scan_cur,
-                                trig_event=ev_cube_r,
-                            )
-                            acc_rec = pack_subtask_record(
-                                kind=int(TaskType.TASK_KDA_FS_CP_SCAN_SYNC),
-                                flags=bwd_cp_flags | KDA950_CP_FLAG_UDMA_SCAN,
-                                buf_indices=[cp_send_s, cp_recv_s, cp_tmpb_s],
-                                tiling_bytes=r_til,
-                            )
-                            acc_off = _add_cp_gen_record(acc_rec)
-                            ev_acc_r = pb.alloc_event(vec_count)
-                            pb.add_vec_stage(
-                                task_type=TaskType.TASK_KDA_FS_CP_SCAN_SYNC,
-                                record_offset=acc_off,
-                                vec_begin=vec_begin,
-                                vec_count=vec_count,
-                                dep_event=ev_cube_r,
-                                trig_event=ev_acc_r,
-                            )
-                            ev_scan_cur = ev_acc_r
-                    shift_til = pack_cp_shmem_tiling(
-                        cp_size=cp_size, cp_rank=cp_rank, total_heads=num_heads,
-                        head_offset=head_offset, head_count=head_count,
-                        seq_len=seq_len, seq_num=seq_num,
-                        round_idx=num_scan_rounds - 1, num_rounds=num_scan_rounds, gen=1,
-                    )
-                    shift_rec = pack_subtask_record(
-                        kind=int(TaskType.TASK_KDA_FS_CP_SCAN_PUT),
-                        flags=bwd_cp_flags | KDA950_CP_FLAG_FINAL_SHIFT | KDA950_CP_FLAG_UDMA_SCAN,
-                        buf_indices=[cp_send_s, cp_recv_s, cp_dht_s],
-                        tiling_bytes=shift_til,
-                    )
-                    shift_off = _add_cp_gen_record(shift_rec)
-                    ev_shift = pb.alloc_event(1)
-                    pb.add_vec_stage(
-                        task_type=TaskType.TASK_KDA_FS_CP_SCAN_PUT,
-                        record_offset=shift_off,
-                        vec_begin=0,
-                        vec_count=1,
-                        dep_event=ev_scan_cur,
-                        trig_event=ev_shift,
-                    )
-                    ev_dht_g = _emit_bwd_shift_mat_ack(ev_shift)
+            if routes and routes[-1].direct and has_out_suffix:
+                ws_bytes = max(ws_bytes, 3 * num_heads * 128 * 128 * 4)
+            ev_dht_g = exchange.emit(ev_pre_unpack, bwd_cp_flags, BWD_BUF_WORKSPACE, tail=short_suffix)
             dht_done_events.append(ev_dht_g)
 
         ws_bytes = max(ws_bytes, pp_ws_cursor)

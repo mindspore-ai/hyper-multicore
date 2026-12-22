@@ -18,7 +18,7 @@ import torch.nn as nn
 
 from hyper_multicore.torch.ops import mega_kda_950 as mega_kda_950_op
 
-from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens
+from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens, state_document_spans
 from .kda950_tiling import (
     CP_SHMEM_GEN_RECORD_OFFSET,
     KDA950_SUBTASK_SLOT_BYTES,
@@ -742,6 +742,7 @@ class MegaKda(_KdaRuntime):
             o_proj_n_out=o_proj_n_out,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
+            state_spans=state_document_spans(cu_seqlens_tuple, seq_len, self.cp_rank) if is_cp else None,
             reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
@@ -996,6 +997,7 @@ class MegaKda(_KdaRuntime):
             head_groups=self.head_groups,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
+            state_spans=state_document_spans(cu_seqlens_tuple, seq_len, self.cp_rank) if is_cp else None,
             reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,

@@ -160,7 +160,9 @@ __aicore__ __attribute__((noinline)) void RunKda950CpScanGemmCube(
   if (!canRecv) {
     return;
   }
-  const bool needM = (t.roundIdx + 1U) < t.numRounds;
+  // Once a partial prefix covers the source it has no further left input.
+  const uint32_t position = isBwd ? t.cpSize - 1U - t.cpRank : t.cpRank;
+  const bool needM = position >= 2U * dist;
 
   const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
   const uint64_t bankOff = CpRecvBankBase(cl, isBwd, t.gen);
@@ -641,15 +643,13 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUnpackSummaryAiv(
       hmMGm.SetGlobalBuffer(hmBase + hmHeadOff + static_cast<uint64_t>(r0) * (2U * D) + D,
                             static_cast<uint64_t>(HALF_R) * (2U * D));
       DataCopy(tileM, hmMGm, stridedRead);
-    } else {
-      Duplicate(tileM, 0.0f, HALF_MAT);
     }
     PipeBarrier<PIPE_ALL>();
     GlobalTensor<float> sbGm, smGm;
     sbGm.SetGlobalBuffer(sendB + hHalfOff, HALF_MAT);
     smGm.SetGlobalBuffer(sendM0 + hHalfOff, HALF_MAT);
     DataCopy(sbGm, tileB, HALF_MAT);
-    DataCopy(smGm, tileM, HALF_MAT);
+    if (!zeroTrans) DataCopy(smGm, tileM, HALF_MAT);
     PipeBarrier<PIPE_ALL>();
   }
   pipe.Destroy();
@@ -732,10 +732,38 @@ __aicore__ inline void CpMaterializeHalfState950(
   }
 }
 
+// Receiver-issued credits are per distance, not per document-local rank.
+// A credit is posted on the ordered launch stream after all previous readers
+// finish. Neither a skipped generation nor a changed document base can let
+// a future writer overwrite an outstanding receive. Scan and direct credits
+// use distinct lanes. There are at least two lanes per distance even at H=1.
+__aicore__ inline void RunKda950CpStateReadyAiv(
+    GM_ADDR commRecv, const Kda950CpShmemTiling &t, uint32_t peerBase, bool isBwd, bool direct,
+    uint32_t worker, uint32_t workers) {
+  namespace tp = hyper_multicore::shmem::data_plane;
+  const uint32_t position = isBwd ? t.cpSize - 1U - t.cpRank : t.cpRank;
+  const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
+  const uint32_t count = direct ? position : t.numRounds + 1U;
+  for (uint32_t i = worker; i < count; i += workers) {
+    const bool shift = !direct && i == t.numRounds;
+    const uint32_t dist = direct ? i + 1U : (shift ? 1U : (1U << i));
+    if (position < dist || (!direct && !shift && position + 1U == t.cpSize)) continue;
+    const uint32_t slot = shift ? CpSigShiftAck(t.totalHeads, 0U) :
+        CpSigScanAck(t.totalHeads, i, direct ? 1U : 0U);
+    const uint32_t peer = peerBase + (isBwd ? t.cpRank + dist : t.cpRank - dist);
+    tp::signal_set(CpSigPtr950(commRecv, cl, isBwd, slot), static_cast<int32_t>(t.gen), static_cast<int32_t>(peer));
+  }
+}
+
+__aicore__ inline void CpWaitForStateCredit(__gm__ int32_t *credit, int32_t gen) {
+  namespace tp = hyper_multicore::shmem::data_plane;
+  tp::signal_wait(credit, tp::CompareOp::GreaterEqual, gen);
+}
+
 // One worker owns the scan QPs. Source ranks pipeline sends to distinct peers.
 __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
     GM_ADDR commSend, GM_ADDR commRecv,
-    const Kda950CpShmemTiling &t, bool isBwd, bool isFinalShift,
+    const Kda950CpShmemTiling &t, uint32_t peerBase, bool isBwd, bool isFinalShift,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
   using namespace AscendC;
   namespace tp = hyper_multicore::shmem::data_plane;
@@ -758,21 +786,19 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
   puts.Init(pipe);
   const bool source = isBwd ? t.cpRank + 1U == t.cpSize : t.cpRank == 0U;
   if (!isFinalShift && t.numRounds > 0U && t.roundIdx == 0U && source) {
-    auto sendM = commSend + cl.sendM0Off + headByteOff;
     for (uint32_t r = 0U; r < t.numRounds; ++r) {
       const uint32_t dist = 1U << r;
       if (dist + 1U >= t.cpSize) continue;
-      const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - dist : dist);
-      CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, r, 0U)), gen);
+      const int32_t peer = static_cast<int32_t>(peerBase + (isBwd ? t.cpRank - dist : dist));
+      CpWaitForStateCredit(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, r, 0U)), gen);
       auto recvM = commRecv + bankOff + cl.bankRoundsOff + r * 2ULL * cl.matBytes + headByteOff;
       auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, r, 0U));
-      puts.Post(r, peer, signal, gen, recvM + cl.matBytes, sendB, groupBytes,
-                recvM, sendM, r + 1U < t.numRounds ? groupBytes : 0U);
+      puts.Post(r, peer, signal, gen, recvM + cl.matBytes, sendB, groupBytes);
     }
     // Round zero and the final shift share a peer. Drain only its QPs before reuse.
     puts.Complete(0U);
-    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
-    const int32_t peer = static_cast<int32_t>(isBwd ? t.cpRank - 1U : 1U);
+    CpWaitForStateCredit(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
+    const int32_t peer = static_cast<int32_t>(peerBase + (isBwd ? t.cpRank - 1U : 1U));
     puts.Post(0U, peer, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
               gen, recvShiftB, sendB, groupBytes);
     for (uint32_t r = 1U; r < t.numRounds; ++r) puts.Complete(r);
@@ -786,7 +812,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
     const bool canSend = isBwd ? (t.cpRank > dist) : (t.cpRank + dist + 1U < t.cpSize);
     const bool canRecv = isBwd ? (t.cpRank > 0U && t.cpRank + dist < t.cpSize)
                                : (t.cpRank >= dist && t.cpRank + 1U < t.cpSize);
-    const bool needM = (t.roundIdx + 1U) < t.numRounds;
+    const uint32_t position = isBwd ? t.cpSize - 1U - t.cpRank : t.cpRank;
+    const bool needM = position >= dist;
     const uint64_t rOff = bankOff + cl.bankRoundsOff + static_cast<uint64_t>(t.roundIdx) * 2ULL * cl.matBytes;
     const uint32_t mParity = CpRankMParity(t.cpSize, t.cpRank, t.roundIdx, isBwd);
     __gm__ uint8_t *curM = reinterpret_cast<__gm__ uint8_t *>(
@@ -795,8 +822,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
     __gm__ uint8_t *recvB = reinterpret_cast<__gm__ uint8_t *>(commRecv + rOff + cl.matBytes + headByteOff);
 
     if (canSend) {
-      const int32_t dstPeer = static_cast<int32_t>(isBwd ? (t.cpRank - dist) : (t.cpRank + dist));
-      CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)), gen);
+      const int32_t dstPeer = static_cast<int32_t>(peerBase + (isBwd ? (t.cpRank - dist) : (t.cpRank + dist)));
+      CpWaitForStateCredit(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)), gen);
       auto signal = CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.roundIdx, 0U));
       puts.Post(0U, dstPeer, signal, gen, recvB, sendB, groupBytes, recvM, curM, needM ? groupBytes : 0U);
       puts.Complete(0U);
@@ -812,9 +839,9 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanPutWaitAiv(
   // FinalShift Put+Wait (single AIV 0)
   const bool canSendShift = isBwd ? (t.cpRank > 0U) : (t.cpRank + 1U < t.cpSize);
   const bool canRecvShift = isBwd ? (t.cpRank + 1U < t.cpSize) : (t.cpRank > 0U);
-  const int32_t peerSend = static_cast<int32_t>(isBwd ? (t.cpRank - 1U) : (t.cpRank + 1U));
+  const int32_t peerSend = static_cast<int32_t>(peerBase + (isBwd ? (t.cpRank - 1U) : (t.cpRank + 1U)));
   if (canSendShift) {
-    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
+    CpWaitForStateCredit(CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)), gen);
     puts.Post(0U, peerSend, CpSigPtr950(commRecv, cl, isBwd, CpSigShiftData(t.totalHeads, 0U)),
               gen, recvShiftB, sendB, groupBytes);
     puts.Complete(0U);
@@ -860,80 +887,12 @@ __aicore__ __attribute__((noinline)) void RunKda950CpShiftMaterializeAiv(
   pipe.Destroy();
 }
 
-// 4d. Single-AIV ShiftAck release after all 64 AIVs finish RunKda950CpShiftMaterializeAiv.
-__aicore__ __attribute__((noinline)) void RunKda950CpShiftAckAiv(
-    GM_ADDR commRecv, const Kda950CpShmemTiling &t, bool isBwd, uint32_t logicalWorker) {
-  if (logicalWorker != 0U || t.cpSize <= 1U) {
-    return;
-  }
-  const bool canRecvShift = isBwd ? (t.cpRank + 1U < t.cpSize) : (t.cpRank > 0U);
-  if (!canRecvShift) {
-    return;
-  }
-  const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
-  const int32_t peerRecv = static_cast<int32_t>(isBwd ? (t.cpRank + 1U) : (t.cpRank - 1U));
-  hyper_multicore::shmem::data_plane::signal_set(
-      CpSigPtr950(commRecv, cl, isBwd, CpSigShiftAck(t.totalHeads, 0U)),
-      static_cast<int32_t>(t.gen), peerRecv);
-}
-
-// 4e. 64-AIV Varlen Masking of commSend[0..2*matBytes] ([H, 128, 256] FP32) for CP <= 8 Direct-AG:
-//   - !hasActive: zeros full B+M (cols 0..255)
-//   - hasActive && zeroTrans: zeros only M half (cols 128..255), leaving B untouched
-__aicore__ __attribute__((noinline)) void RunKda950CpDirectMaskHmAiv(
-    GM_ADDR commSend, const Kda950CpShmemTiling &t, bool hasActive, bool zeroTrans,
-    uint32_t logicalWorker, uint32_t logicalWorkers) {
-  using namespace AscendC;
-  if (logicalWorkers == 0U || logicalWorker >= logicalWorkers || t.totalHeads == 0U) {
-    return;
-  }
-  if (hasActive && !zeroTrans) {
-    return;
-  }
-  constexpr uint32_t D = 128U;
-  constexpr uint32_t HALF_R = 64U;
-  constexpr uint32_t HALF_MAT = HALF_R * D;  // 8192 floats = 32 KiB
-  const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
-  __gm__ float *sendHm = reinterpret_cast<__gm__ float *>(commSend + cl.sendM0Off);
-
-  TPipe pipe;
-  TBuf<TPosition::VECCALC> buf;
-  pipe.InitBuffer(buf, HALF_MAT * sizeof(float));
-  auto zBuf = buf.Get<float>();
-  Duplicate(zBuf, 0.0f, HALF_MAT);
-  PipeBarrier<PIPE_ALL>();
-
-  const DataCopyParams stridedWriteHalf{
-      static_cast<uint16_t>(HALF_R),
-      static_cast<uint16_t>((D * sizeof(float)) / 32U),
-      0U,
-      static_cast<uint16_t>((D * sizeof(float)) / 32U)};
-
-  const uint32_t numWork = 2U * t.totalHeads;
-  for (uint32_t wi = logicalWorker; wi < numWork; wi += logicalWorkers) {
-    const uint32_t h = wi >> 1U;
-    const uint32_t half = wi & 1U;
-    const uint32_t r0 = half * HALF_R;
-    const uint64_t rowBase = (static_cast<uint64_t>(h) * D + r0) * (2U * D);
-    if (!hasActive) {
-      GlobalTensor<float> bGm;
-      bGm.SetGlobalBuffer(sendHm + rowBase, static_cast<uint64_t>(HALF_R) * (2U * D));
-      DataCopy(bGm, zBuf, stridedWriteHalf);
-    }
-    GlobalTensor<float> mGm;
-    mGm.SetGlobalBuffer(sendHm + rowBase + D, static_cast<uint64_t>(HALF_R) * (2U * D));
-    DataCopy(mGm, zBuf, stridedWriteHalf);
-    PipeBarrier<PIPE_ALL>();
-  }
-  pipe.Destroy();
-}
-
 // 4f. 1-Hop Parallel Multi-Peer Dual-QP UDMA Lower-Triangular Exchange (CP <= 8, vec_count == cpSize).
 // AIV p (0..cpSize-1) exclusively owns peer p's Dual-QP UDMA (QP0+QP1):
 //   - FWD: AIV p > cpRank sends hm to peer p (slot cpRank); AIV p < cpRank waits on peer p concurrently.
 //   - BWD: AIV p < cpRank sends dhm to peer p (slot cpRank); AIV p > cpRank waits on peer p concurrently.
 __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
-    GM_ADDR commSend, GM_ADDR commRecv, const Kda950CpShmemTiling &t, bool isBwd,
+    GM_ADDR commSend, GM_ADDR commRecv, const Kda950CpShmemTiling &t, uint32_t peerBase, bool isBwd,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
   using namespace AscendC;
   namespace tp = hyper_multicore::shmem::data_plane;
@@ -954,12 +913,15 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
 
   const bool isSendPeer = isBwd ? (p < t.cpRank) : (p > t.cpRank);
   if (isSendPeer) {
-    const int32_t dstPeer = static_cast<int32_t>(p);
-    CpWaitForBank950(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, p, 0U)), gen);
+    const int32_t dstPeer = static_cast<int32_t>(peerBase + p);
+    const uint32_t distance = isBwd ? t.cpRank - p : p - t.cpRank;
+    CpWaitForStateCredit(CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, distance - 1U, 1U)), gen);
+    const bool source = isBwd ? t.cpRank + 1U == t.cpSize : t.cpRank == 0U;
+    if (source) sendHm = commSend + cl.sendBOff;
     __gm__ uint8_t *dstSlot = agHmBase + static_cast<uint64_t>(t.cpRank) * hmBytes;
     // Both queues must complete before signaling. Each half is already 512-byte aligned.
     tp::put_then_signal<tp::DualQpSplit::Equal>(
-        dstSlot, sendHm, hmBytes, dstPeer,
+        dstSlot, sendHm, source ? static_cast<uint32_t>(cl.matBytes) : hmBytes, dstPeer,
         CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, t.cpRank, 0U)), gen);
   } else {
     tp::signal_wait(CpSigPtr950(commRecv, cl, isBwd, CpSigScanData(t.totalHeads, p, 0U)),
@@ -967,24 +929,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
   }
 }
 
-// 4g. 1-Hop Multi-Peer Ack release after Kda950CpDirectMergeMix finishes reading agHmBase.
-__aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAckAiv(
-    GM_ADDR commRecv, const Kda950CpShmemTiling &t, bool isBwd, uint32_t logicalWorker) {
-  if (logicalWorker >= t.cpSize || t.cpSize <= 1U || t.cpSize > KDA950_CP_MAX_SCAN_ROUNDS) {
-    return;
-  }
-  const uint32_t p = logicalWorker;
-  const bool isRecvPeer = isBwd ? (p > t.cpRank) : (p < t.cpRank);
-  if (!isRecvPeer) {
-    return;
-  }
-  const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
-  hyper_multicore::shmem::data_plane::signal_set(
-      CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.cpRank, 0U)),
-      static_cast<int32_t>(t.gen), static_cast<int32_t>(p));
-}
-
-// 5c. 64-AIV Half-Head ScanAccum for UDMA Scan: immediate single-signal ScanAck(r, 0) + 32 KiB half-head Add.
+// Accumulate the local increment after the Cube has consumed the remote prefix.
 __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanAccumAiv(
     GM_ADDR commSend, GM_ADDR commRecv, GM_ADDR cpScanTmpB,
     const Kda950CpShmemTiling &t, bool isBwd,
@@ -1001,13 +946,6 @@ __aicore__ __attribute__((noinline)) void RunKda950CpUdmaScanAccumAiv(
     return;
   }
   const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
-  if (logicalWorker == 0U) {
-    // Cube GEMM (ScanGemmCube) already finished reading recvM(r)/recvB(r) before this stage started.
-    const int32_t srcPeer = static_cast<int32_t>(isBwd ? (t.cpRank + dist) : (t.cpRank - dist));
-    hyper_multicore::shmem::data_plane::signal_set(
-        CpSigPtr950(commRecv, cl, isBwd, CpSigScanAck(t.totalHeads, t.roundIdx, 0U)),
-        static_cast<int32_t>(t.gen), srcPeer);
-  }
   constexpr uint32_t D = 128U;
   constexpr uint64_t MAT = static_cast<uint64_t>(D) * D;
   constexpr uint32_t HALF_MAT = 64U * D;  // 8192 floats = 32 KiB
