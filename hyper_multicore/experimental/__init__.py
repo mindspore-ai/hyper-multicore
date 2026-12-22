@@ -20,6 +20,7 @@ Importing tuning options does not load the MegaMoe executor or initialize an
 NPU runtime.
 """
 
+from hyper_multicore.modules.mega_moe.backends.bf16.selective import MergedOutput
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
 from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPPlanner
@@ -32,5 +33,5 @@ from ._mega_moe import (
 __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
-    "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "MoonEPPlanner",
+    "MergedOutput", "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "MoonEPPlanner",
 ]

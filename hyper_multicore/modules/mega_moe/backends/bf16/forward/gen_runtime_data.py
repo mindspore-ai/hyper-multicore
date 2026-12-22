@@ -114,17 +114,29 @@ def build_config_for_rank(graph: ComputeGraph, tsv: TaskSplitValue, rank_id: int
     tsv.rank_id = rank_id   # C++ forward never sets rank_id; all ranks use default 0
 
     # Fill tasks in topological order
-    for op in graph.topological_sort():
+    ordered = graph.topological_sort()
+    for op in ordered:
         op.fill_config.fill(cfg, op, tsv)
 
     # task_num_all = sum of all op tasks (no +1 for terminate)
-    task_num_all = sum(op.task_num for op in graph.topological_sort())
+    task_num_all = sum(op.task_num for op in ordered)
 
     dispatch_op = graph.get_op("dispatch")
     activation_op = graph.get_op("activation")
-    combine_op  = graph.get_op("combine")
-    add_terminate(cfg, tsv, combine_op.task_num // tsv.ep * tsv.ep)
-    revise_task_queue(cfg, tsv, dispatch_op.task_num, activation_op.task_num, combine_op.task_num)
+    if ordered[-1] is activation_op:
+        # No down-projection consumes per-expert activation credits. The terminal
+        # event must instead wait for every activation, including empty tiles.
+        remaining = activation_op.task_num
+        for idx in range(task_num_all - remaining, task_num_all):
+            cfg.all_tasks[idx].trigger_event = tsv.all_event_num
+        tsv.pre_pre_event_num = tsv.all_event_num - 1
+        tsv.pre_event_num = tsv.all_event_num
+        add_terminate(cfg, tsv, remaining)
+        combine_tasks = 0
+    else:
+        combine_tasks = graph.get_op("combine").task_num
+        add_terminate(cfg, tsv, combine_tasks // tsv.ep * tsv.ep)
+    revise_task_queue(cfg, tsv, dispatch_op.task_num, activation_op.task_num, combine_tasks)
     add_dynamic_data(cfg, tsv, dynamic_input_position=6)
 
     cfg.task_num = task_num_all

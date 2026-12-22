@@ -42,6 +42,10 @@ def forward(
         plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     else:
         plan = route.forward_preparation[0]
+    if getattr(plan, "activation_only", False) and (
+        not torch.is_grad_enabled() or route.checkpoint_record is not None
+    ):
+        raise RuntimeError("Selective replay requires a non-reentrant checkpoint without another replay tape")
     options = {} if binding is None else {"weight_binding": binding}
     record = route.checkpoint_record
     if not torch.is_grad_enabled():
