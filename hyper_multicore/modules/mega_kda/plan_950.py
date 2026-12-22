@@ -467,12 +467,18 @@ def _state_routes(
     return tuple(routes)
 
 
-def _summary_batches(heads: int, cubes: int) -> tuple[tuple[int, int], ...]:
-    # Each batch uses all MIX workers. With one head per MIX, A8 can
-    # split the head across both AIVs and keep its state on chip.
-    if heads == 64 and cubes == 32:
-        return ((0, 32), (32, 32))
-    return ((0, heads),)
+def _summary_batches(heads: int, cubes: int) -> tuple[tuple[int, int, int], ...]:
+    """Return (head offset, head count, MIX workers) for each sequential batch."""
+    if heads <= 0 or cubes <= 0:
+        raise ValueError("CP summaries require positive head and Cube counts")
+    if heads <= cubes:
+        # Preserve native single-batch tiling, including A7 column splitting.
+        return ((0, heads, cubes),)
+    batches = []
+    for offset in range(0, heads, cubes):
+        width = min(cubes, heads - offset)
+        batches.append((offset, width, width))
+    return tuple(batches)
 
 
 @dataclass
@@ -520,12 +526,12 @@ class _StateExchange:
             dep_event=EVENT_INVALID_ID, trig_event=EVENT_INVALID_ID,
         )
 
-    def add_summary(self, task: TaskType, record: bytes, ready: int) -> int:
+    def add_summary(self, task: TaskType, record: bytes, ready: int, workers: int) -> int:
         # Batches share scratch. Only the final event releases the full-head exchange.
-        done = self.pb.alloc_event(3 * self.pb.num_cubes)
+        done = self.pb.alloc_event(3 * workers)
         self.pb.add_mix_stage(
             task_type=task, record_offset=self.pb.add_record(record),
-            cube_begin=0, cube_count=self.pb.num_cubes, dep_event=ready, trig_event=done,
+            cube_begin=0, cube_count=workers, dep_event=ready, trig_event=done,
         )
         return done
 
@@ -917,7 +923,7 @@ def build_kda950_fwd_plan(
         if is_cp:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
             ev_pre_unpack = ev_a1
-            for start, width in (summary_batches if has_out_suffix else ()):
+            for start, width, workers in (summary_batches if has_out_suffix else ()):
                 pp_til, pp_ws = pack_cp_pre_process_fwd_tiling(
                     head_offset=start,
                     head_count=width,
@@ -925,7 +931,7 @@ def build_kda950_fwd_plan(
                     seq_len=seq_len,
                     bos=last_seg_start,
                     eos=seq_len,
-                    num_cores=cube_count,
+                    num_cores=workers,
                 )
                 group_ws_max = max(group_ws_max, pp_ws)
                 pp_hm_dst = exchange.summary_slot()
@@ -936,7 +942,7 @@ def build_kda950_fwd_plan(
                     extra_u64=[group_ws_off],
                     tiling_bytes=pp_til,
                 )
-                ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_TRANSITION, pp_rec, ev_pre_unpack)
+                ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_TRANSITION, pp_rec, ev_pre_unpack, workers)
 
             base_cp_flags = (
                 (KDA950_CP_FLAG_VARLEN if is_varlen else 0)
@@ -1674,7 +1680,7 @@ def build_kda950_bwd_plan(
             | (KDA950_CP_FLAG_ZERO_TRANS if zero_trans else 0)
         )
         ev_pre_unpack = ev_a4
-        for start, width in (summary_batches if has_in_prefix else ()):
+        for start, width, workers in (summary_batches if has_in_prefix else ()):
             pp_bwd_til, pp_bwd_ws = pack_cp_pre_process_bwd_tiling(
                 head_offset=start,
                 head_count=width,
@@ -1682,7 +1688,7 @@ def build_kda950_bwd_plan(
                 seq_len=seq_len,
                 bos=0,
                 eos=eff_first_seg_end,
-                num_cores=num_cubes,
+                num_cores=workers,
                 scale=scale,
             )
             ws_bytes = max(ws_bytes, pp_bwd_ws)
@@ -1697,7 +1703,7 @@ def build_kda950_bwd_plan(
                 extra_u64=[0, int(short_prefix)],
                 tiling_bytes=pp_bwd_til,
             )
-            ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_BWD_INIT, pp_bwd_rec, ev_pre_unpack)
+            ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_BWD_INIT, pp_bwd_rec, ev_pre_unpack, workers)
 
         # During dHT exchange, finish G. In recompute the intervening MIX stages
         # already joined every Cube that wrote dGmid alongside the short convolution.
