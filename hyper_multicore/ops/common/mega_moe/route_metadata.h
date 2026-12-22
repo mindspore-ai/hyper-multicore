@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#include <type_traits>
 #include "kernel_operator.h"
 #include "route_validation.h"
 #include "contracts/mx_token_wave.h"
@@ -160,6 +161,30 @@ __aicore__ inline int64_t FullSourcePrefix(const MetadataLayout& layout, Metadat
     return prefix;
 }
 
+// Indexed replicas keep the logical sort order. A physical segment can
+// start partway through a logical expert. Reuse out before widening to i64.
+struct IndexedRouteValidation : BoundedRouteValidation {
+    GM_ADDR starts;
+    __aicore__ inline void Resolve(const MetadataLayout& layout, MetadataScratch& scratch,
+                                   int32_t source, int64_t base, int64_t total) const {
+        if (!starts) return;
+        const bool own = source == layout.rank;
+        const int32_t first = own ? 0 : layout.rank * layout.local;
+        const int32_t width = own ? layout.e : layout.local;
+        const int32_t pitch = (layout.e + 15) / 16 * 16;
+        auto narrow = scratch.out.ReinterpretCast<int32_t>();
+        Load(narrow, starts + (static_cast<int64_t>(source) * pitch + first) * sizeof(int32_t), width);
+        for (int32_t j = width - 1; j >= 0; --j) {
+            const int64_t start = narrow.GetValue(j);
+            const int32_t n = scratch.counts.GetValue(base + layout.header + first + j);
+            if (start < 0 || start + n > total) AscendC::Trap();
+            if (own) scratch.out.SetValue(j, start);
+            const int32_t group = first + j - layout.rank * layout.local;
+            if (group >= 0 && group < layout.local) scratch.groups.SetValue(group, start);
+        }
+    }
+};
+
 template <bool Summarize, typename Validation>
 __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, MetadataScratch& scratch,
     GM_ADDR input, GM_ADDR offsets, GM_ADDR sizes, GM_ADDR summary,
@@ -206,6 +231,9 @@ __aicore__ inline void BuildSourceMetadata(const MetadataLayout& layout, Metadat
             prefix += SumCounts(counts, base + header, 1, first + local, e, validation);
         }
         validation.SourceTotal(prefix);
+        if constexpr (std::is_same_v<Validation, IndexedRouteValidation>) {
+            validation.Resolve(layout, scratch, source, base, prefix);
+        }
         if constexpr (Summarize) {
             StoreSourceSummary(layout, counts, groups, summary, source, base, prefix, minimum, maximum);
             for (int32_t j = 0; j < local; ++j) groups.SetValue(j, out.GetValue(rank * local + j));
@@ -281,8 +309,16 @@ __aicore__ inline void BuildDestinationMetadata(const MetadataLayout& layout, Me
             }
             if (wave_destinations != nullptr) {
                 auto entry = wave_destinations + dest * local + j;
+#if __NPU_ARCH__ == 2201
+                // A3 bypass stores address only the first 32 bytes of each 128-byte line.
+                auto pair = groups[Aligned(local)].ReinterpretCast<uint32_t>();
+                pair.SetValue(0, prefix);
+                pair.SetValue(1, tile_prefix);
+                Store(reinterpret_cast<GM_ADDR>(entry), pair, 2);
+#else
                 AscendC::WriteGmByPassDCache(&entry->row_begin, static_cast<uint32_t>(prefix));
                 AscendC::WriteGmByPassDCache(&entry->tile_begin, tile_prefix);
+#endif
                 tile_prefix += source_prefix / compute_rows + (source_prefix % compute_rows != 0);
             }
             prefix += source_prefix;
@@ -314,7 +350,11 @@ __aicore__ inline void BuildMetadata(GM_ADDR input, GM_ADDR offsets, GM_ADDR siz
     int32_t compute_rows = 0, int32_t block = GetBlockIdx(), int32_t blocks = GetBlockNum()) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> buffer;
+#if __NPU_ARCH__ == 2201
+    pipe.InitBuffer(buffer, bytes + (wave_destinations ? 32 : 0));
+#else
     pipe.InitBuffer(buffer, bytes);
+#endif
     auto memory = buffer.Get<int32_t>();
     const int64_t span = (p - 1) * row_stride + e + header;
     const int32_t local = e / p;

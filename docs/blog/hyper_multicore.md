@@ -179,7 +179,7 @@ HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行�
 接口、平台与执行机制按 HyperMulticore `master` 的 `d1149472` 核对；文中任务时间线为机制示意。
 
 1. <a name="ref1"></a>[HyperMulticore 系统架构](../architecture.md)、[Python 接口与稳定性](../../hyper_multicore/README.md)。
-2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)。
+2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../hyper_multicore/modules/mega_moe/indexed/graph.py)。
 3. <a name="ref3"></a>[通信与队列调度](../design/mega_moe_design.md#队列与通信进展)、[RATR 任务重排](../../hyper_multicore/scheduler/scheduler.py)、[通信 Worker 队列](../../hyper_multicore/modules/mega_moe/transport.py)、[任务压缩与专家批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
 4. <a name="ref4"></a>[BF16 反向设计](../design/mega_moe_design.md#bf16-反向)、[FC2 前加权的反向计算](../mega_moe.md#fc2-前加权的反向计算)。
 5. <a name="ref5"></a>[训练接入与权重迁移](../../examples/README.md#moe只替换路由专家执行)、[双卡前反向示例](../../examples/mega_moe_minimal.py)、[MXFP8 权重约定](../mega_moe.md#mxfp8-权重约定)、[资源共享与关闭](../mega_moe.md#资源共享与关闭)。

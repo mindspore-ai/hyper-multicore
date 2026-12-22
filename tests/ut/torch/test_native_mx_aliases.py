@@ -21,7 +21,7 @@ import subprocess
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _MXFP8_ABI_VERSION
+from hyper_multicore.modules.mega_moe.indexed.launch import _MXFP8_ABI_VERSION
 from tests.common.native_sources import MXFP8_DESCRIPTOR_STUB, native_source, torch_link_flags
 
 

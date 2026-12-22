@@ -71,8 +71,8 @@ def _run_mxfp8(monkeypatch, tmp_path, worker, case, *, cards, timeout):
     run_multicore_case(worker, case, num_proc=cards, timeout=timeout)
     unsupported = [result.with_suffix(f".unsupported-{rank}").is_file() for rank in range(cards)]
     if all(unsupported):
-        pytest.skip("MXFP8 device test requires NPU_ARCH=3510")
-    assert not any(unsupported), "MXFP8 ranks must use the same supported architecture"
+        pytest.skip(f"No supported device for {case}")
+    assert not any(unsupported), "All ranks must use the same supported architecture"
     assert len(json.loads(result.read_text(encoding="utf-8"))["ranks"]) == cards
 
 
@@ -89,6 +89,35 @@ def test_mxfp8_replica_training(monkeypatch, tmp_path):
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
     _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_replica_training', cards=8, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+def test_bf16_replica_indexed(monkeypatch, tmp_path):
+    """Compare indexed BF16 replay with saved inputs on Atlas A3 and Ascend950."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_bf16_replica_indexed', cards=4, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+def test_mxfp8_replica_indexed(monkeypatch, tmp_path):
+    """Compare physical transfers on equally sized Push and Pull plans."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_replica_indexed', cards=4, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+@pytest.mark.parametrize("worker_case", ["test_shared_replica_replay", "test_shared_replica_wave"])
+def test_shared_replica_replay(monkeypatch, tmp_path, worker_case):
+    """Exercise the stable replica interface and shared experts on four devices."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8")
+    worker = str(Path(__file__).with_name("_test_replica_routing.py"))
+    _run_mxfp8(monkeypatch, tmp_path, worker, worker_case, cards=4, timeout=600)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",

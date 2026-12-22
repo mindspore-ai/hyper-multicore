@@ -315,7 +315,7 @@ class KernelWorkerBase {
     if (!IsActiveVectorWorker()) {
       return;
     }
-    if (this->worker_id_ == ReadyLeader()) {
+    if (this->worker_id_ == static_cast<Derived *>(this)->ReadyLeader()) {
       InvocationProtocol::Publish(*static_cast<Derived *>(this), meta, false);
     }
     WaitForReadyEvent(meta.ready_event);

@@ -231,6 +231,7 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
     """
     target = source_root / "arch35"
     shutil.copytree(ops_tensor / "include" / "blaze", target / "include" / "blaze")
+    shutil.copy2(ops_nn / "activation/swi_glu/op_kernel/swi_glu_bf16.hpp", target)
     shutil.copytree(ops_nn / "activation/swi_glu_grad/op_kernel/arch35", target / "swi_glu_grad/arch35")
     shutil.copytree(ops_nn / _KERNEL_INCLUDES, target / "swi_glu_grad" / "inc")
     for operator in (_MX_QUANT, _MX_QUANT_TAIL_AXIS, _MX_ANTI_QUANT, _MX_DENSE_SWIGLU_GRAD):
@@ -378,7 +379,7 @@ def _compose_hyper_multicore_ops(
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")
             continue
         if operator_name in ("hyper_mega_moe_mxfp8", "hyper_mega_moe_mxfp8_grad"):
-            # Share host ABI; MX device code is registered only for arch35.
+            # Indexed entries use the common ABI and select compute adapters at compile time.
             continue
         if operator_name == "hyper_mega_gate_grad":
             shutil.copytree(_MULTICORE_OPS / "runtime", operator_root / "op_kernel" / "runtime")

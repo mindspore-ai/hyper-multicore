@@ -25,6 +25,22 @@ MegaMoE 将专家分发、计算和结果恢复结合起来，使不同专家或
 索引传输和双队列选项。绑定前的 workspace 容量估算只用于预留。精确与有界路由共用真实计数和容量验证，
 索引描述在本轮路由及资源准备完成后发布。
 
+## 索引执行器与 BF16 常规执行器
+
+[执行入口](../../hyper_multicore/modules/mega_moe/backends/__init__.py)保留两种选择。
+常规 BF16 和紧凑调度使用 `backends/bf16/`，包括 SiTUGLU、SwiGLU 裁剪和 FC2 后加权。
+启用索引 BF16 或使用 MXFP8 时，七阶段任务图由 `indexed/` 构建。HotReplica 复用同一张图的物理落位、权重就绪和梯度回传依赖。
+
+| 决策 | 负责模块 | 不变量 |
+| --- | --- | --- |
+| 重放与调度 | [execution.py](../../hyper_multicore/modules/mega_moe/execution.py)、[indexed/](../../hyper_multicore/modules/mega_moe/indexed/) | 每次反向只选保存、独立重放、专家任务重放或分片重放中的一种 |
+| 存储与数值 | [formats/](../../hyper_multicore/modules/mega_moe/formats/) | 区分矩阵和通信载荷，保留稠密 dY 至 dW2 完成，按规划器指定的顺序归约 dX |
+| 设备与通信 | [capabilities.py](../../hyper_multicore/modules/mega_moe/capabilities.py)、[transport.py](../../hyper_multicore/modules/mega_moe/transport.py) | 先核对架构、传输和格式，再构建队列。MTE 不申请 UDMA 队列或中转区 |
+
+设备侧由 [ArchTraits](../../hyper_multicore/ops/common/mega_moe/adapters/arch_traits.h) 绑定路由索引、行收发、副本梯度归并和计算原语。
+[FormatTraits](../../hyper_multicore/ops/common/mega_moe/formats/format_traits.h) 规定编译期的元素宽度和缩放因子。
+A3 只实例化 BF16 计算。保留原有 CANN 与 Torch 算子名，加载时由 [launch.py](../../hyper_multicore/modules/mega_moe/indexed/launch.py) 检查 ABI 和所需扩展。
+
 ## 分布式计算与数据流
 
 EP 子组内部交换各自的 CANN bootstrap ID，建立对应的通信域，不使用共享 WORLD rendezvous 端口。
@@ -97,15 +113,15 @@ MXFP8 在专家计算前准备输入量化数据。显式选择低精度分发�
 SwiGLU 任务从描述符读取 SiLU 前裁剪阈值，并按专家起点写入行向、列向数据及 scale。
 
 这一后端仍使用公共的路由、传输与结果恢复机制；量化步骤、task 划分和 native 算子 buffer-list 由
-[MXFP8 graph](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)、
-[execution](../../hyper_multicore/modules/mega_moe/backends/mxfp8/execution.py)及
-[权重绑定](../../hyper_multicore/modules/mega_moe/backends/mxfp8/weights.py)独立维护。
+[MXFP8 graph](../../hyper_multicore/modules/mega_moe/indexed/graph.py)、
+[execution](../../hyper_multicore/modules/mega_moe/indexed/execution.py)及
+[权重绑定](../../hyper_multicore/modules/mega_moe/indexed/weights.py)独立维护。
 路由专家和共享专家在路由校验前解析本次前向所需的物理权重视图。自动微分将原始权重根作为显式输入，
 仅保留根绑定，反向和共享 FC1 重算从当前根重新解析对应的物理轴，允许 FSDP 在两阶段之间重建存储。
 
-普通 MXFP8 索引 Push 和 HotReplica 索引 Push 共用执行器。副本路径按调用绑定落位表，
+普通 MXFP8 与 HotReplica 的索引 Push、Pull 共用执行器。副本路径按调用绑定落位表，
 在预取和梯度回传期间借用工作区，不在共享缓存中保留本次的参数存储。
-反向可在同一份任务图中附带[精简队列](../../hyper_multicore/modules/mega_moe/backends/mxfp8/indexed_queues.py)。
+反向可在同一份任务图中附带[精简队列](../../hyper_multicore/modules/mega_moe/indexed/indexed_queues.py)。
 设备按全组落位表判断是否全部未借槽，或仅用到每卡最后一个借槽。存在对应队列时，所有核一同切换任务列表和事件触发次数。
 其他情况使用完整队列。各视图保留相同的物理槽位跨度和张量地址。
 
@@ -137,7 +153,7 @@ BF16 dump 的支持范围由其端口与视图适配决定，具体采集方法�
 
 MXFP8 训练集成层通过内部标签接口 `mx_profile_scope(layer=..., phase=...)` 标记层及
 `forward`、`recompute`、`backward` 阶段。重计算仍执行正向算子，因此需要这些标签补充调用方向信息。
-该接口由 [MXFP8 后端诊断实现](../../hyper_multicore/modules/mega_moe/backends/mxfp8/diagnostics.py)提供，
+该接口由 [MXFP8 后端诊断实现](../../hyper_multicore/modules/mega_moe/indexed/diagnostics.py)提供，
 不属于公共采集入口；普通用户通过 Profiler context 采集，step、micro 和采样 rank 的选择由训练集成层负责。
 
 ## 任务生成与设备调度
@@ -186,7 +202,7 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
+副本 Pull 的实际行数处理与融合任务约束见 [BF16 权重与重放](hot_replica_design.md#bf16-权重与重放) 和 [MXFP8 执行](hot_replica_design.md#mxfp8-执行)。
 
 `NPU_ARCH=3510` 的 BF16 与 MXFP8 共用队列编排策略，各自生成数学任务。UDMA 传输为每个远端 peer 固定一个
 通信 worker，并按 FIFO 提交。MTE Pull 可以让多个 worker 并行读取同一远端的不同分片。
@@ -321,7 +337,7 @@ MXFP8 的 FC2 前加权路径在 `SwigluGradQuant` 内计算概率梯度。
 BF16 使用组件的张量参数布局，MXFP8 还使用量化/GMM 描述符和展开后的 buffer-list。
 两种路径分别将当前权重、激活、通信存储和数学参数绑定到自身 CANN 算子入口；共享执行配置格式并不统一这些参数位置。
 完整调用签名见[PyTorch 接口](../../hyper_multicore/torch/ops.py)与
-[MXFP8 launch](../../hyper_multicore/modules/mega_moe/backends/mxfp8/launch.py)。
+[MXFP8 launch](../../hyper_multicore/modules/mega_moe/indexed/launch.py)。
 
 ## 状态与资源生命周期
 

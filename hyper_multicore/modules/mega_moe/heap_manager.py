@@ -30,8 +30,8 @@ import torch
 from hyper_multicore import _collective, shmem
 from hyper_multicore.shmem import _lifecycle
 
+from .capacity import _DEFAULT_CAPACITY_FACTOR
 from .spec import (
-    _DEFAULT_CAPACITY_FACTOR,
     MegaMoeSpec,
     _align_capacity,
     _grow_receive_capacity,

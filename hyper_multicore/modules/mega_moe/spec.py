@@ -28,6 +28,10 @@ import torch.distributed as dist
 from hyper_multicore._core_spec import get_device_core_spec
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
+from .capabilities import indexed_features
+from .capacity import _DEFAULT_CAPACITY_FACTOR
+from .execution import uses_staged_graph
+from .formats import operands
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
 
@@ -36,7 +40,6 @@ if TYPE_CHECKING:
 
 
 _COMMUNICATION_SPLIT = 128
-_DEFAULT_CAPACITY_FACTOR = 1.25
 
 
 class SharedForwardStage(str, Enum):
@@ -64,17 +67,33 @@ class SharedBackwardStage(str, Enum):
 _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 
+def is_indexed_bf16(spec) -> bool:
+    """Older MX graph plans without an explicit precision use packed operands."""
+    return getattr(spec, "fuse_token_permute", False) and not operands(spec).uses_scales
+
+
 def expert_event_layout(
     num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
-    *, shared_events: int = _SHARED_EXPERT_EVENTS,
+    *, shared_events: int = _SHARED_EXPERT_EVENTS, indexed: bool = False,
 ) -> tuple[int, int]:
     """Return the capacity and the shared event cursor for either direction."""
+    return _event_layout(num_experts, ep_size, shared_intermediate_size, shared_events,
+                         staged=uses_staged_graph(precision, indexed))
+
+
+def staged_event_layout(spec: MegaMoeSpec, *, shared_events: int = _SHARED_EXPERT_EVENTS) -> tuple[int, int]:
+    """Use the staged graph's event layout for both packed and dense operands."""
+    return _event_layout(spec.num_experts, spec.ep_size, spec.shared_intermediate_size, shared_events, staged=True)
+
+
+def _event_layout(num_experts, ep_size, shared_intermediate_size, shared_events, *, staged):
+    """Reserve counters using the stages materialized by the selected graph."""
     if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size:
         raise ValueError("num_experts must be positive and divisible by ep_size")
-    compute_stages = 7 if precision == 'mxfp8' else 3
+    compute_stages = 7 if staged else 3
     # Route and compute events, followed by termination and separate ready/completion atomic writes.
     routed_slots = num_experts + compute_stages * (num_experts // ep_size) + 4 + 2 * ATOMIC_ADD_VALUE_LEN
-    if precision == 'mxfp8':
+    if staged:
         # A fused input replay has an independent Dispatch counter per expert.
         # Keep this geometry identical in forward, replay and backward launches.
         # Banded replica Push reuses four local banks for waves and needs
@@ -142,7 +161,7 @@ class MegaMoeSpec:
     backward_dispatch_dtype: str = "bf16"
     input_replay_dtype: str = "bf16"
     fuse_token_unpermute: bool = False
-    reduction_cores: int = 0  # FP32 reduction segments. One preserves serial Top8, zero uses the default kernel.
+    reduction_cores: int = 0  # FP32 reduction segments. One preserves serial Top-K, zero uses the default kernel.
     prioritize_routed: bool = False
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
@@ -190,6 +209,11 @@ def _device_route_capacity(spec: MegaMoeSpec, tokens: int) -> int:
         raise ValueError(f"Device routing receive capacity exceeds int32 element offsets: "
                          f"{rows} rows x {spec.hidden_size} hidden elements")
     return rows
+
+
+def _route_plan_tokens(tokens: int) -> int:
+    """Compile a nonempty tile for the logical source envelope, independent of heap headroom."""
+    return max(_COMMUNICATION_SPLIT, _align_capacity(tokens))
 
 
 def _align_capacity(capacity: int) -> int:
@@ -245,35 +269,6 @@ def _grow_source_capacity(current: int, required: int, factor: float, hidden_siz
     return _align_capacity(max(required, math.ceil(min(limit, current * factor))))
 
 
-def _capacity_factor(name: str, value: float | None, default: float = _DEFAULT_CAPACITY_FACTOR) -> float:
-    """Normalize an optional capacity multiplier before binding EP resources."""
-    if value is None:
-        return default
-    try:
-        valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
-        valid = valid_type and math.isfinite(value) and value >= 1.0
-    except OverflowError:
-        valid = False
-    if not valid:
-        raise ValueError(f"{name} must be a finite number at least 1.0, got {value!r}")
-    return float(value)
-
-
-def _resolve_capacity_factors(
-    dispatch_mode: str,
-    initial_capacity_factor: float | None,
-    capacity_growth_factor: float | None,
-) -> tuple[float, float]:
-    """Resolve factors for the initial directional buffer and dynamic growth."""
-    if dispatch_mode not in ("push", "pull"):
-        raise ValueError("dispatch_mode must be push or pull")
-    initial_default = 1.0 if dispatch_mode == "pull" else _DEFAULT_CAPACITY_FACTOR
-    return (
-        _capacity_factor("initial_capacity_factor", initial_capacity_factor, initial_default),
-        _capacity_factor("capacity_growth_factor", capacity_growth_factor),
-    )
-
-
 def _bind_ep_rank(ep_group, ep_size: int) -> int:
     """Validate the live EP process group and return the local rank."""
     if dist.is_initialized():
@@ -299,8 +294,6 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
     """Validate architecture-dependent activation, transport and scheduler choices."""
     forward_schedule = specification.get("forward_schedule")
     backward_schedule = specification.get("backward_schedule")
-    if architecture != 3510 and (forward_schedule is not None or backward_schedule is not None):
-        raise ValueError("MegaMoE phase schedule overrides require NPU_ARCH=3510")
     activation = specification["activation_parameters"]
     if isinstance(activation, SiTUGLUParameters):
         if architecture not in (2201, 3510):
@@ -309,6 +302,14 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
         if specification["intermediate_size"] % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
     transport_engine = specification.get("transport_engine", "mte")
+    if (architecture == 2201 and transport_engine is None and specification.get("precision") == "bf16"
+            and specification.get("fuse_token_permute")):
+        # Size the 910C indexed bank for mapped peers before SHMEM is acquired.
+        transport_engine = "mte"
+    indexed = specification.get("fuse_token_permute") and indexed_features(
+        architecture, transport_engine, specification.get("precision"))
+    if architecture != 3510 and not indexed and (forward_schedule is not None or backward_schedule is not None):
+        raise ValueError("MegaMoE phase schedule overrides require NPU_ARCH=3510 or indexed BF16 on 910C")
     if transport_engine == "udma" and architecture != 3510:
         raise ValueError("UDMA expert transport requires NPU_ARCH=3510")
 
@@ -320,10 +321,21 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
 
 
 def _reduction_segments(specification, core_spec):
-    """Use one FP32 segment across all routes for ordered Top8, regardless of token count."""
+    """Use one FP32 segment across all routes for ordered Top-K, regardless of token count."""
     if specification.get("indexed_moonep"):
         return 1
     return core_spec.num_vector_cores if specification.get("token_reduction") == "expert_order_fp32" else 0
+
+
+def _bind_partial_gradient_dtype(specification, architecture, max_receive_rows):
+    """Check platform support before selecting the physical gradient accumulator."""
+    bf16_device = specification.get("precision") == "bf16" and specification.get("device_replica_planner")
+    if max_receive_rows is not None and architecture != 3510 and not (bf16_device and architecture == 2201):
+        raise ValueError("Bounded device routing requires Ascend950")
+    partial_dtype = specification.get("partial_weight_grad_dtype")
+    if bf16_device and architecture == 3510 and partial_dtype is None:
+        partial_dtype = "float32"
+    return partial_dtype
 
 
 def bind_mega_moe_spec(
@@ -364,8 +376,7 @@ def bind_mega_moe_spec(
     top_k = specification["top_k"]
     dispatch_mode = specification.get("dispatch_mode", "push")
     max_receive_rows = specification.get("max_receive_rows")
-    if max_receive_rows is not None and architecture != 3510:
-        raise ValueError("Bounded device routing requires Ascend950")
+    partial_dtype = _bind_partial_gradient_dtype(specification, architecture, max_receive_rows)
     return MegaMoeSpec(
         local_num_tokens=local_num_tokens,
         hidden_size=specification["hidden_size"],
@@ -381,7 +392,7 @@ def bind_mega_moe_spec(
         indexed_moonep=specification.get("indexed_moonep", False),
         reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
-        partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
+        partial_weight_grad_dtype=partial_dtype,
         dispatch_mode=dispatch_mode,
         expert_weight_layout=specification.get("expert_weight_layout", "EIO"),
         capacity_growth_factor=specification.get("capacity_growth_factor", _DEFAULT_CAPACITY_FACTOR),

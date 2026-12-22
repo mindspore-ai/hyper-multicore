@@ -40,9 +40,10 @@ class TestMegaMoeDiagnostics(unittest.TestCase):
         mode = RuntimeConfigC.diagnostic_mode.offset
         profiler[mode] = 1
         pipeline = ReplicaPipeline(SimpleNamespace(device=ordinary.device))
-        extended = pipeline.runtime(ordinary, SimpleNamespace(launch=tuple(range(9))))
+        extended = pipeline.runtime(ordinary, SimpleNamespace(launch=tuple(range(9)), publication=(10, 11, 12, 13)))
         self.assertEqual(extended[RuntimeConfigC.extension_offset.offset].item(), 64)
-        self.assertEqual(extended[RuntimeConfigC.extension_version.offset].item(), 1)
+        self.assertEqual(extended[RuntimeConfigC.extension_version.offset].item(), 2)
+        self.assertEqual(extended.numel(), 64 + 112)
         self.assertEqual(ordinary.count_nonzero().item(), 0)
         expected = extended.clone()
         expected[mode] = 1

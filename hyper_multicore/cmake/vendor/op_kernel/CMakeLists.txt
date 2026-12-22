@@ -77,18 +77,25 @@ npu_op_kernel_sources(ascendc_kernels
 )
 
 
-if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
-    npu_op_kernel_sources(ascendc_kernels
-        OP_TYPE HyperMegaMoeMxfp8
-        KERNEL_DIR ./hyper_mega_moe_mxfp8/op_kernel
-        KERNEL_FILE hyper_mega_moe_mxfp8.cpp
-        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
-    npu_op_kernel_sources(ascendc_kernels
-        OP_TYPE HyperMegaMoeMxfp8Grad
-        KERNEL_DIR ./hyper_mega_moe_mxfp8_grad/op_kernel
-        KERNEL_FILE hyper_mega_moe_mxfp8_grad.cpp
-        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+# Both indexed entries retain the public op names. Only the dense BF16
+# specialization and the assembled vector kernels are needed on arch22.
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b")
+    foreach(op IN ITEMS HyperMegaMoeMxfp8 HyperMegaMoeMxfp8Grad)
+        npu_op_kernel_options(ascendc_kernels ${op} OPTIONS
+            -DHMC_INDEXED_ARCH22=1
+            -I${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe_grad/op_kernel)
+    endforeach()
 endif()
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HyperMegaMoeMxfp8
+    KERNEL_DIR ./hyper_mega_moe_mxfp8/op_kernel
+    KERNEL_FILE hyper_mega_moe_mxfp8.cpp
+    SOC_SERIES ${ASCEND_COMPUTE_UNIT})
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HyperMegaMoeMxfp8Grad
+    KERNEL_DIR ./hyper_mega_moe_mxfp8_grad/op_kernel
+    KERNEL_FILE hyper_mega_moe_mxfp8_grad.cpp
+    SOC_SERIES ${ASCEND_COMPUTE_UNIT})
 
 npu_op_package_add(${package_name}
     LIBRARY ascendc_kernels

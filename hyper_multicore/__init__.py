@@ -14,27 +14,35 @@
 # ============================================================================
 """Torch-only Multicore business APIs and generic diagnostic integration."""
 
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters,
 )
 from hyper_multicore.modules.mega_moe.recompute import MegaMoeRecomputeOptions
-from hyper_multicore.diagnostics import (
-    MegaKernelDiagnostics, prepare_mega_kernel_diagnostics, validate_mega_kernel_diagnostic_contract,
-)
 
 if TYPE_CHECKING:
+    from hyper_multicore.diagnostics import (
+        MegaKernelDiagnostics, prepare_mega_kernel_diagnostics, validate_mega_kernel_diagnostic_contract,
+    )
     from hyper_multicore.modules.mega_gate.module import MegaGate
     from hyper_multicore.modules.mega_mhc.module import MegaMhc
     from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
+    from hyper_multicore.modules.mega_moe.routing import HotReplicaPlanner, MegaMoeRoutingOptions, MoonEPPlanner
 
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+    "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
     "MegaKernelDiagnostics",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
+
+
+def __dir__() -> list[str]:  # pylint: disable=invalid-name
+    """Expose public entry points without loading their execution dependencies."""
+    return sorted(set(globals()).union(__all__, {"diagnostics"}))
 
 
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
@@ -51,6 +59,13 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules.mega_moe.module import (  # pylint: disable=import-outside-toplevel
             MegaMoeExperts as value,
         )
+    elif name in ("MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner"):
+        from hyper_multicore.modules.mega_moe import routing  # pylint: disable=import-outside-toplevel
+        value = getattr(routing, name)
+    elif name in ("diagnostics", "MegaKernelDiagnostics", "prepare_mega_kernel_diagnostics",
+                  "validate_mega_kernel_diagnostic_contract"):
+        diagnostics = import_module(".diagnostics", __name__)
+        value = diagnostics if name == "diagnostics" else getattr(diagnostics, name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value

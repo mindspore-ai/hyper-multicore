@@ -6,6 +6,7 @@
 #include <vector>
 #include "mega_moe/guest_bands.h"
 #include "mega_moe/moon_ep_plan.h"
+#include "mega_moe/replica_balance.h"
 
 struct Array {
     int32_t *data;
@@ -49,7 +50,106 @@ static void CheckOrderedBands(std::vector<int> counts) {
     }
 }
 
+using hyper_multicore::moe_route::ReplicaPacking;
+
+static void CheckFullReceiver() {
+    // EP4, top-1, 4096 tokens per source, all requests to expert 0.
+    // The default 1.25 receive factor permits two 2560-row pieces per guest.
+    std::vector<int> totals{16384, 0, 0, 0}, access(16, 1), loads(4), retained(4);
+    std::vector<int> ids(4), begin(4), end(4);
+    hyper_multicore::moe_route::ReplicaCapacityPlan<Array> plan{
+        {ids.data()}, {begin.data()}, {end.data()}, 4, 1, 1};
+    auto repair = [&](ReplicaPacking pack, int cap = 5120) {
+        return plan.Repair({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, cap, pack);
+    };
+    assert(!repair(ReplicaPacking::Chunk));
+    assert(repair(ReplicaPacking::Fill));
+    assert(retained[0] == 3584 && ids == std::vector<int>({-1, 0, 0, 0}));
+    assert(begin == std::vector<int>({0, 11264, 6144, 3584}));
+    assert(end == std::vector<int>({0, 16384, 11264, 6144}));
+    access[3] = 0;
+    assert(!repair(ReplicaPacking::Fill));
+    // Two distinct experts still need two slots even if the receiver has space.
+    access[3] = 1;
+    totals = {7680, 7680, 5120, 0};
+    assert(!repair(ReplicaPacking::Fill));
+    // A 40-row nominal slice can still send a full K64 group into 80 free rows.
+    totals = {256, 0, 0, 0};
+    assert(!repair(ReplicaPacking::Chunk, 80) && repair(ReplicaPacking::Fill, 80));
+    assert(retained[0] == 64 && begin == std::vector<int>({0, 192, 128, 64}));
+    assert(!repair(ReplicaPacking::Fill, 63));
+}
+
+static void CheckExcessOnly() {
+    // EP8 with top-4 distributed over nine experts. Exporting whole
+    // chunks from four donors would exhaust the two-slot receivers.
+    std::vector<int> totals(16), access(64, 1), loads(8), retained(16);
+    std::fill_n(totals.begin(), 8, 3641);
+    totals[8] = 3640;
+    std::vector<int> ids(16), begin(16), end(16);
+    hyper_multicore::moe_route::ReplicaCapacityPlan<Array> plan{
+        {ids.data()}, {begin.data()}, {end.data()}, 8, 2, 2};
+    auto repair = [&](ReplicaPacking mode) {
+        return plan.Repair({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, 5120, mode);
+    };
+    assert(!repair(ReplicaPacking::Chunk) && !repair(ReplicaPacking::Fill));
+    assert(repair(ReplicaPacking::Excess));
+    for (int e = 0; e < 8; e += 2) {
+        assert(retained[e] == 1472 && retained[e + 1] == 3641);
+    }
+    assert(ids == std::vector<int>({-1, -1, -1, -1, -1, -1, -1, -1, 0, -1, 0, 2, 4, 6, -1, -1}));
+    assert(begin[8] == 2176 && end[8] == 3641 && begin[10] == 1472 && end[10] == 2176);
+}
+
+static void CheckVariableTokens() {
+    // 32 active tokens per source. At factor 1.25 the live limit is 40,
+    // which cannot accommodate one K64 block. Spare workspace is optional.
+    std::vector<int> totals{128, 0, 0, 0}, access(16, 1), loads(4), retained(4);
+    std::vector<int> ids(4), begin(4), end(4);
+    hyper_multicore::moe_route::ReplicaCapacityPlan<Array> plan{
+        {ids.data()}, {begin.data()}, {end.data()}, 4, 1, 1};
+    auto fit = [&](int cap) {
+        return plan.Fit({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, 40, cap, 125);
+    };
+    assert(!fit(40) && !fit(63));
+    assert(fit(64) && retained[0] == 64 && ids == std::vector<int>({-1, 0, -1, -1}));
+    assert(fit(4096) && retained == totals && ids == std::vector<int>(4, -1));
+    assert(!fit(40));
+    // If packing already fits the live target, do not use the larger cap.
+    totals[0] = 256;
+    assert(plan.Fit({totals.data()}, {access.data()}, {loads.data()}, {retained.data()}, 80, 4096, 125));
+    assert(retained[0] == 64 && begin == std::vector<int>({0, 192, 128, 64}));
+}
+
+static void CheckBandBalance() {
+    // Two tied owners need one transfer each. Neither may also be a guest.
+    int totals[] = {256, 256, 256, 256, 0, 0, 0, 0};
+    int retained[8]{}, loads[4]{}, used[4]{}, ids[8]{}, first[8]{}, last[8]{}, access[16]{};
+    hyper_multicore::moe_route::ReplicaBalance<Array> plan{
+        {retained}, {loads}, {used}, {{ids}, {first}, {last}, 4, 2, 2}};
+    assert(!plan.Build({totals}, {access}, 256));
+    std::fill_n(access, 16, 1);
+    assert(plan.Build({totals}, {access}, 256));
+    for (int i = 0; i < 4; ++i) {
+        assert(loads[i] == 256);
+        assert(ids[i] == -1);
+    }
+    // Splitting a single hot expert over both guests keeps adjacent K64 ranges.
+    int single[] = {768, 0, 256, 0, 0, 0, 0, 0};
+    assert(plan.Build({single}, {access}, 256));
+    assert(retained[0] == 256);
+    assert(ids[4] == 0 && first[4] == 512 && last[4] == 768);
+    assert(ids[6] == 0 && first[6] == 256 && last[6] == 512);
+    assert(!plan.Build({single}, {access}, 255));
+    assert(plan.Build({single}, {access}, 768));
+    for (int id : ids) assert(id == -1);
+}
+
 int main() {
+    CheckBandBalance();
+    CheckVariableTokens();
+    CheckFullReceiver();
+    CheckExcessOnly();
     CheckOrderedBands({0, 0, 0});
     CheckOrderedBands({1, 0, 63});
     CheckOrderedBands({1389, 0, 2082, 649});

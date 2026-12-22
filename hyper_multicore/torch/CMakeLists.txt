@@ -65,6 +65,10 @@ if(NOT HP_MULTICORE_NPU_ARCHS)
     message(FATAL_ERROR "HP_MULTICORE_NPU_ARCHS must come from the build SoC selection")
 endif()
 set(UTILITY_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/utilities.asc")
+file(GLOB utility_traits CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/formats/*.h"
+    "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch_traits.h"
+    "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch*/arch_traits.h")
 set(UTILITY_OBJECTS)
 foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
     if(NOT utility_arch MATCHES "^(2201|3510)$")
@@ -77,13 +81,14 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
         if(NOT EXISTS "${HP_ROUTE_SORT_HEADERS}/moe_init_routing_v2")
             message(FATAL_ERROR "Missing assembled Ascend950 route sort headers")
         endif()
-        list(APPEND route_sort_options -DHMC_MX_INDEXED_ROUTE=1
+        list(APPEND route_sort_options
             "-I${HP_ROUTE_SORT_HEADERS}" "-I${HP_ROUTE_SORT_HEADERS}/shared/common/include")
         file(GLOB_RECURSE route_sort_dependencies CONFIGURE_DEPENDS "${HP_ROUTE_SORT_HEADERS}/*.h")
         list(APPEND route_sort_dependencies
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/expert_order.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h")
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h")
+    else()
+        list(APPEND route_sort_dependencies
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch22/route_indices.h")
     endif()
     add_custom_command(OUTPUT "${utility_object}"
         COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}" --cce-auto-sync=off
@@ -95,13 +100,16 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
             "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
             ${route_sort_options}
-        DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
+        DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies} ${utility_traits}
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/expert_order.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_validation.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/guest_bands.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_cuts.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/ordered_route_sum.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/mx_top8.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"

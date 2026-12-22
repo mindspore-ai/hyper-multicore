@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Launch the HotReplica device regressions."""
+import json
 from pathlib import Path
 
 import pytest
@@ -41,19 +42,21 @@ def test_compact_replica_backward(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-@pytest.mark.parametrize(("dispatch_mode", "layout"),
-                         [("push", "EIO"), ("push", "EOI"), ("pull", "EIO"), ("pull", "EOI")])
-def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, layout):
+@pytest.mark.parametrize(("dispatch_mode", "layout", "selective"), [
+    ("push", "EIO", False), ("push", "EOI", False), ("pull", "EIO", False), ("pull", "EOI", False),
+    ("push", "EOI", True), ("pull", "EIO", True),
+])
+def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, layout, selective):
     """Run the checkpoint and bank cleanup regression for one transport and weight layout."""
     monkeypatch.setenv("HOT_REPLICA_DISPATCH_MODE", dispatch_mode)
     monkeypatch.setenv("HOT_REPLICA_WEIGHT_LAYOUT", layout)
-    monkeypatch.setenv("HYPER_MULTICORE_HOT_REPLICA_CHECKPOINT_BYTES", str(2 << 30))
+    monkeypatch.setenv("HOT_REPLICA_SELECTIVE", str(int(selective)))
     _run(monkeypatch, tmp_path, "test_placement_checkpoint_and_close")
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
-    """Exercise non-reentrant layout reuse and all-rank input rejection on two A3 devices."""
+    """Exercise non-reentrant replanning and all-rank input rejection on two A3 devices."""
     _run(monkeypatch, tmp_path, "test_nonreentrant_checkpoint_replay")
 
 
@@ -74,3 +77,18 @@ def test_placement_diagnostics(monkeypatch, tmp_path):
 def test_placement_edge_cases(monkeypatch, tmp_path, ranks):
     """Exercise both layouts, probability positions, splits and graph lifetimes."""
     _run(monkeypatch, tmp_path / "edge-results", "test_placement_edge_cases", ranks=ranks, timeout=600, edge=True)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="unessential")
+@pytest.mark.parametrize("dispatch", ["push", "pull"])
+@pytest.mark.parametrize("case,ranks", [("test_device_replica_training", 4), ("test_bf16_variable_repair", 4),
+                                         ("test_device_replica_checkpoint", 2), ("test_bf16_moon_roles", 4),
+                                         ("test_bf16_replica_replay", 2), ("test_bf16_interleaved_replay", 4)])
+def test_bf16_device_placement(monkeypatch, tmp_path, dispatch, case, ranks):
+    """Verify backward mappings on real devices, including the empty-source case."""
+    monkeypatch.setenv("HOT_REPLICA_DISPATCH_MODE", dispatch)
+    _run(monkeypatch, tmp_path, case, ranks=ranks)
+    receipts = [json.loads((tmp_path / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(ranks)]
+    assert [row["rank"] for row in receipts] == list(range(ranks))
+    assert all(row["dispatch"] == dispatch for row in receipts)
+    assert len({row["arch"] for row in receipts}) == 1
