@@ -467,6 +467,14 @@ def _state_routes(
     return tuple(routes)
 
 
+def _summary_batches(heads: int, cubes: int) -> tuple[tuple[int, int], ...]:
+    # Each batch uses all MIX workers. With one head per MIX, A8 can
+    # split the head across both AIVs and keep its state on chip.
+    if heads == 64 and cubes == 32:
+        return ((0, 32), (32, 32))
+    return ((0, heads),)
+
+
 @dataclass
 class _StateExchange:
     """Lower the same document protocol for forward and reverse scans."""
@@ -511,6 +519,15 @@ class _StateExchange:
             task_type=task, record_offset=record, vec_begin=0, vec_count=min(self.pb.num_vecs, count),
             dep_event=EVENT_INVALID_ID, trig_event=EVENT_INVALID_ID,
         )
+
+    def add_summary(self, task: TaskType, record: bytes, ready: int) -> int:
+        # Batches share scratch. Only the final event releases the full-head exchange.
+        done = self.pb.alloc_event(3 * self.pb.num_cubes)
+        self.pb.add_mix_stage(
+            task_type=task, record_offset=self.pb.add_record(record),
+            cube_begin=0, cube_count=self.pb.num_cubes, dep_event=ready, trig_event=done,
+        )
+        return done
 
     def summary_slot(self) -> int:
         route = self.routes[0]
@@ -1281,8 +1298,6 @@ def build_kda950_bwd_plan(
         if is_cp and (chunk.initial or chunk.final or chunk.final_grad):
             raise ValueError("Explicit boundary states require CP1")
     policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
-    # CP exchanges a single contiguous range of heads.
-    eff_groups = 1
     routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=True)
     num_scan_rounds = max((r.rounds for r in routes), default=0)
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
@@ -1312,7 +1327,6 @@ def build_kda950_bwd_plan(
         int(o_proj_n_out),
         int(g_proj_k_in),
         int(low_rank_hidden),
-        int(eff_groups),
         int(cp_size),
         policy,
         routes,
@@ -1354,7 +1368,8 @@ def build_kda950_bwd_plan(
         next_buf += 7
 
     num_vecs = 2 * num_cubes
-    n_cp_stages = (10 + 3 * num_scan_rounds) if is_cp else 0
+    summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
+    n_cp_stages = (9 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
     raw_beta_slot = next_buf + (3 if chunk and not is_cp else 0)
     est_tasks = (num_cubes * 3) * (10 + (3 if is_recompute else 0) + n_cp_stages) + 128
     if fold_beta:
@@ -1659,17 +1674,6 @@ def build_kda950_bwd_plan(
     a5_dh0_slot = BWD_CORE_BUFFER_COUNT + 2 if initial_grad else KDA950_INVALID_BUF
     if is_cp:
         cp_send_s, cp_recv_s, cp_conv_s, cp_dhm_s, cp_tmpb_s, cp_dht_s, _ = cp_slots
-        bwd_group_specs: list[tuple[int, int, int, int]] = []
-        if eff_groups == 1:
-            bwd_group_specs.append((0, num_cubes, 0, num_heads))
-        else:
-            c0 = num_cubes // 2
-            h0 = num_heads // 2
-            bwd_group_specs.append((0, c0, 0, h0))
-            bwd_group_specs.append((c0, num_cubes - c0, h0, num_heads - h0))
-
-        pp_ws_cursor = 0
-        dht_done_events: list[int] = []
         bwd_cp_flags = (
             KDA950_CP_FLAG_IS_BWD
             | (KDA950_CP_FLAG_VARLEN if is_varlen else 0)
@@ -1677,64 +1681,43 @@ def build_kda950_bwd_plan(
             | (KDA950_CP_FLAG_HAS_OUT_SUFFIX if has_out_suffix else 0)
             | (KDA950_CP_FLAG_ZERO_TRANS if zero_trans else 0)
         )
-        for cube_begin, cube_count, head_offset, head_count in bwd_group_specs:
-            vec_begin = 2 * cube_begin
-            vec_count = 2 * cube_count
-            ev_pre_unpack = ev_a4
-            if has_in_prefix:
-                pp_bwd_til, pp_bwd_ws = pack_cp_pre_process_bwd_tiling(
-                    head_offset=head_offset,
-                    head_count=head_count,
-                    total_heads=num_heads,
-                    seq_len=seq_len,
-                    bos=0,
-                    eos=eff_first_seg_end,
-                    num_cores=cube_count,
-                    scale=scale,
-                )
-                pp_bwd_off_ws = pp_ws_cursor
-                pp_ws_cursor = align_up(pp_ws_cursor + pp_bwd_ws, 512)
-                pp_bwd_dst = exchange.summary_slot()
-                pp_bwd_rec = pack_subtask_record(
-                    kind=int(TaskType.TASK_KDA_FS_CP_BWD_INIT),
-                    flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR | exchange.summary_flags(),
-                    buf_indices=[
-                        BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
-                        BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,
-                    ],
-                    extra_u64=[pp_bwd_off_ws, int(short_prefix)],
-                    tiling_bytes=pp_bwd_til,
-                )
-                pp_bwd_rec_off = pb.add_record(pp_bwd_rec)
-                ev_pre_unpack = pb.alloc_event(3 * cube_count)
-                pb.add_mix_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_BWD_INIT,
-                    record_offset=pp_bwd_rec_off,
-                    cube_begin=cube_begin,
-                    cube_count=cube_count,
-                    dep_event=ev_a4,
-                    trig_event=ev_pre_unpack,
-                )
+        ev_pre_unpack = ev_a4
+        for start, width in (summary_batches if has_in_prefix else ()):
+            pp_bwd_til, pp_bwd_ws = pack_cp_pre_process_bwd_tiling(
+                head_offset=start,
+                head_count=width,
+                total_heads=num_heads,
+                seq_len=seq_len,
+                bos=0,
+                eos=eff_first_seg_end,
+                num_cores=num_cubes,
+                scale=scale,
+            )
+            ws_bytes = max(ws_bytes, pp_bwd_ws)
+            pp_bwd_dst = exchange.summary_slot()
+            pp_bwd_rec = pack_subtask_record(
+                kind=int(TaskType.TASK_KDA_FS_CP_BWD_INIT),
+                flags=gate_flags | KDA950_CP_FLAG_DO_TOKEN_MAJOR | exchange.summary_flags(),
+                buf_indices=[
+                    BWD_BUF_QG, BWD_BUF_KG, BWD_BUF_W, BWD_BUF_D_O_CORE,
+                    BWD_BUF_DV_LOCAL, BWD_BUF_GK, pp_bwd_dst, BWD_BUF_WORKSPACE,
+                ],
+                extra_u64=[0, int(short_prefix)],
+                tiling_bytes=pp_bwd_til,
+            )
+            ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_BWD_INIT, pp_bwd_rec, ev_pre_unpack)
 
-            # During dHT exchange, finish G. In recompute the intervening MIX stages
-            # already joined every Cube that wrote dGmid alongside the short convolution.
-            if low_rank_hidden:
-                if is_recompute:
-                    gate_a_backward(1, ev_pre_unpack)
-                else:
-                    gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_pre_unpack)
+        # During dHT exchange, finish G. In recompute the intervening MIX stages
+        # already joined every Cube that wrote dGmid alongside the short convolution.
+        if low_rank_hidden:
+            if is_recompute:
+                gate_a_backward(1, ev_pre_unpack)
+            else:
+                gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_pre_unpack)
 
-            if routes and routes[-1].direct and has_out_suffix:
-                ws_bytes = max(ws_bytes, 3 * num_heads * 128 * 128 * 4)
-            ev_dht_g = exchange.emit(ev_pre_unpack, bwd_cp_flags, BWD_BUF_WORKSPACE, tail=short_suffix)
-            dht_done_events.append(ev_dht_g)
-
-        ws_bytes = max(ws_bytes, pp_ws_cursor)
-        ev_pre_a5 = (
-            dht_done_events[0]
-            if len(dht_done_events) == 1
-            else pb.alloc_event_pair(dht_done_events[0], dht_done_events[1])
-        )
+        if routes and routes[-1].direct and has_out_suffix:
+            ws_bytes = max(ws_bytes, 3 * num_heads * 128 * 128 * 4)
+        ev_pre_a5 = exchange.emit(ev_pre_unpack, bwd_cp_flags, BWD_BUF_WORKSPACE, tail=short_suffix)
         if (cp_rank + 1 < cp_size) and has_out_suffix:
             a5_dht_slot = cp_dht_s
 
