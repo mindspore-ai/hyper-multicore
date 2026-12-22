@@ -24,6 +24,7 @@
 | `hyper_multicore/diagnostics/`：修改诊断实现或接入组件 | 查[诊断设计](docs/design/diagnostics_design.md)中的调用、存储与接入机制；采集行为变化时同时核对[诊断指南](docs/diagnostics.md) |
 | `examples/`：修改模型替换、参数迁移或训练示例 | 查[模型接入指南](examples/README.md)及对应特性指南，核对参数归属、状态传递和训练条件 |
 | `tests/`、`docs/` | 测试查[用例选择](tests/README.md#选择和执行用例)及[新增用例](tests/README.md#添加或扩展用例)；文档归属见[文档规则](.agent/rules/documentation.md#事实与维护位置)。测试、文档和示例不作为生产依赖 |
+| README 性能亮点 | 使用 [readme-performance 技能](.agent/skills/readme-performance/SKILL.md)更新数据、导出并核对中英文性能图 |
 
 `.agent/rules/` 规定开发约束；系统架构和设计文档解释当前机制与职责；特性指南描述当前接口行为、使用条件和限制。
 

@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Training performance · HyperMultiCore</title>
+<!--
+  Open performance.html for English or performance.html#zh for Chinese.
+  Edit the ratios and load measurements below, then run ../scripts/render.py.
+-->
+<script>
+  const metrics = {
+    // Ratios to Native in display order. Native itself is always 1.
+    components: [1.501, 1.215, 1.365],  // MegaMoE, MegaGate, MegaMHC
+    deepSeek: [1.1834, 1.2691],        // MegaMoE, all three components
+    panGu: [1.129518, 1.191330],       // MegaMoE, MegaMoE + HotReplica
+
+    // Mean Native CV (%), then tokens/s per NPU for Native, MoonEP and HotReplica.
+    // Each row covers a three-percentage-point interval starting at 0%.
+    load: [
+      [ 2.866159, 4903.431764, 4847.719741, 5255.717967],
+      [ 4.052486, 4805.950019, 4781.160669, 5230.233074],
+      [ 7.165924, 4821.565204, 4824.101664, 5297.442242],
+      [10.273237, 4780.857893, 4801.566135, 5376.245291],
+      [13.272648, 4627.529621, 4828.978587, 5277.585402],
+      [16.118809, 4510.889017, 4785.885377, 5240.867507],
+      [19.493645, 4365.108968, 4776.838862, 5300.807221],
+      [22.320647, 4305.290957, 4718.112640, 5238.354062]
+    ]
+  };
+</script>
+<style>
+  * {box-sizing:border-box}
+  :root {
+    color-scheme: light dark;
+    --ink:light-dark(#142b48,#eff5ff);
+    --muted:light-dark(#4e637c,#acbed7);
+    --line:light-dark(#dee7f2,#30435c);
+    --dash:light-dark(#93a6bd,#7086a2);
+    --canvas:light-dark(#fff,#0d1626);
+    --surface:light-dark(#f1f5fa,#080f1e);
+    --reference:light-dark(#596f8d,#b4c8e1);
+    --moon:light-dark(#89677c,#c7adbd);
+    --middle:light-dark(#2555bd,#93b8ff);
+    --last:light-dark(#007765,#55e4c8);
+    --native-bar:linear-gradient(#a0b4cd,#c2d1e3);
+    --mega-bar:linear-gradient(#3265ce,#5894ee);
+    --all-bar:linear-gradient(#008677,#16b6a2);
+  }
+  @media (prefers-color-scheme:dark) {
+    :root {--native-bar:linear-gradient(#879dbb,#5d7291);--mega-bar:linear-gradient(#669cff,#3766ba);
+           --all-bar:linear-gradient(#32c6ac,#097f7d)}
+  }
+  body {margin:0;padding:24px;background:var(--surface);font-family:"DejaVu Sans",Arial,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink)}
+  figure {max-width:1080px;margin:12px auto;background:var(--canvas);padding:28px 32px;border-radius:18px;font-variant-numeric:tabular-nums}
+  figure:not(:target) [lang="zh-CN"], figure:target [lang="en"] {display:none}
+  a {color:inherit;text-decoration:none}
+  a:hover {text-decoration:underline}
+  figcaption {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px 20px;margin:0 0 22px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+  h1,h2,p {margin:0}
+  h1 {font-size:23px;letter-spacing:-.65px;line-height:1.25}
+  figcaption p {font-size:14px;color:var(--muted)}
+  .panels {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:44px;container-type:inline-size}
+  .panels+.panels {border-top:1px solid var(--line);margin-top:20px;padding-top:20px}
+  /* Keep a common baseline and leave room for labels above the tallest bar. */
+  section {position:relative;--axis:clamp(30px,3.8cqw,40px);--unit:min(56%,calc(84.5% / var(--peak,1)))}
+  section+section:before {position:absolute;content:"";left:-22px;top:0;bottom:0;border-left:1px solid var(--line)}
+  h2 {font-size:clamp(16px,2cqw,20px);line-height:1.35;letter-spacing:-.5px;font-weight:650}
+  h2 small {color:var(--muted);font-weight:500;font-size:.8em;letter-spacing:0;white-space:nowrap}
+  section p {font-size:clamp(12px,1.47cqw,15px);line-height:1.5;color:var(--muted);margin-top:4px}
+  .note {margin-top:14px;font-size:clamp(13px,1.46cqw,15px);line-height:1.5;text-wrap:pretty}
+  .plot,.labels {display:grid;grid-template-columns:repeat(3,1fr);margin-left:var(--axis)}
+  .plot,.trend {height:clamp(180px,19.8cqw,204px);margin-top:10px}
+  .plot {position:relative;border-bottom:1px solid var(--dash);align-items:end}
+  .tick {position:absolute;inset-inline:0;border-top:1px solid var(--line)}
+  .tick span {position:absolute;right:100%;transform:translateY(-55%);line-height:1;padding-right:clamp(4px,.7cqw,8px);
+              font-size:clamp(10px,1.2cqw,12px);color:var(--muted)}
+  .tick.base {bottom:var(--unit);border-top:1px dashed var(--dash)}
+  .tick.base span {font-weight:600;color:var(--ink)}
+  .tick.half {bottom:calc(var(--unit) / 2)}
+  .tick.zero {bottom:0;border:none}
+  .bar {position:relative;justify-self:center;width:min(60%,86px);height:calc(var(--ratio) * var(--unit));
+        background:var(--native-bar);color:var(--reference);border-radius:6px 6px 0 0}
+  .mega {background:var(--mega-bar);color:var(--middle)}
+  .all {background:var(--all-bar);color:var(--last)}
+  .bar strong {position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);
+               font-size:clamp(16px,1.9cqw,20px);letter-spacing:-.45px;white-space:nowrap;line-height:1.1}
+  .labels {text-align:center;padding-top:12px;font-size:clamp(13px,1.5cqw,15px);line-height:1.38;font-weight:600}
+  .labels span {display:block;font-size:clamp(12px,1.38cqw,14px);font-weight:500;color:var(--muted)}
+  .trend {display:flex;flex-direction:column;gap:10px}
+  .legend {display:flex;justify-content:space-between;font-size:clamp(12px,1.38cqw,14px);font-weight:600}
+  .legend span:before {content:"";display:inline-block;vertical-align:middle;width:1em;border-top:3px solid;margin-right:4px}
+  .native {color:var(--reference)}
+  .moon {color:var(--moon)}
+  .legend .moon:before {border-top-style:dashed}
+  .hot {color:var(--last)}
+  .curve {position:relative;flex:1;margin:5em 12px 0 var(--axis);font-size:clamp(12px,1.38cqw,14px)}
+  .gains {position:absolute;bottom:100%;padding:0 9px .8em 0;border-right:1px dashed var(--last);
+          text-align:right;line-height:1.4;color:var(--muted);white-space:nowrap}
+  .gains b {color:var(--last)}
+  @container (min-width:840px) {
+    .curve {margin-top:3.6em}
+    .gains>b {display:block}
+    .gains div {display:inline-block}
+    .gains div+div {margin-left:16px}
+  }
+  .curve svg {position:absolute;width:100%;height:100%;overflow:visible}
+  .curve polyline {fill:none;stroke:currentColor;stroke-width:3;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .axes {display:flow-root}
+  .scale {display:flex;justify-content:space-between;margin:8px 12px 0 var(--axis);color:var(--muted);font-size:12px}
+  .scale span {width:0;display:flex;justify-content:center}
+  .xlabel {text-align:center;margin:6px 0 0 var(--axis);font-size:clamp(11px,1.32cqw,14px);font-weight:600;color:var(--ink)}
+  @media(min-width:721px) {
+    /* Share the heading, subtitle, chart, labels and note rows within each pair. */
+    section {display:grid;grid-row:span 5;grid-template-rows:subgrid}
+  }
+  @media(max-width:950px) {
+    body {padding:10px}figure {padding:22px 20px}
+    .panels {column-gap:28px}section+section:before {left:-14px}
+  }
+  @media(max-width:720px) {
+    body {padding:0}figure {padding:20px 14px;margin:0;border-radius:0}
+    .panels {grid-template-columns:1fr;gap:22px}
+    h2 {font-size:18px}section p {font-size:clamp(11px,3.2cqw,14px)}
+    .labels {font-size:clamp(11px,3.4cqw,14px)}
+    .labels span {font-size:clamp(10px,3.1cqw,13px)}
+    .bar strong {font-size:clamp(14px,4.3cqw,20px)}
+    section+section:before {display:none}
+    section+section {border-top:1px solid var(--line);padding-top:20px}
+    figcaption {margin-bottom:18px}h1{font-size:20px}figcaption p{font-size:12px}
+    .note {font-size:14px}
+  }
+</style>
+</head>
+<body>
+<figure id="zh" aria-labelledby="title">
+  <figcaption>
+    <h1 id="title"><span lang="en">Training performance</span><span lang="zh-CN">训练性能</span></h1>
+    <p lang="en">Bar charts use Native as the baseline (1×)</p>
+    <p lang="zh-CN">柱状图以原生实现（Native）为基线，记为 1×</p>
+  </figcaption>
+  <div class="panels">
+    <section>
+      <h2><a href="../../../../docs/blog/hyper_multicore.md#51-模块收益">DeepSeek-V4.1</a> <small lang="en">· Component speedups</small><small lang="zh-CN">· 组件加速比</small></h2>
+      <p lang="en">Forward + backward · Full recomputation</p>
+      <p lang="zh-CN">前向与反向合计 · 完整重计算</p>
+      <div class="plot components" role="img">
+        <div class="tick base"><span>1×</span></div><div class="tick half"><span>0.5×</span></div><div class="tick zero"><span>0</span></div>
+        <div class="bar mega"></div>
+        <div class="bar mega"></div>
+        <div class="bar mega"></div>
+      </div>
+      <div class="labels">
+        <div>MegaMoE<span lang="en">128 dies</span><span lang="zh-CN">128 个 die</span></div>
+        <div>MegaGate<span lang="en">1 NPU</span><span lang="zh-CN">单卡</span></div>
+        <div>MegaMHC<span lang="en">128 dies</span><span lang="zh-CN">128 个 die</span></div>
+      </div>
+      <p class="note" lang="en">We measured each component against its native counterpart across the model’s first eight layers.</p>
+      <p class="note" lang="zh-CN">在模型前 8 层中，分别比较各组件与对应原生实现的前反向总耗时。</p>
+    </section>
+    <section>
+      <h2><a href="https://www.mindspore.cn/technology-blogs/zh/2026-11-17-2">DeepSeek-V4.1-Flash</a> <small lang="en">· End-to-end throughput</small><small lang="zh-CN">· 整网吞吐量</small></h2>
+      <p lang="en">Atlas 800T A3 · 128 dies · 1M tokens</p>
+      <p lang="zh-CN">Atlas 800T A3 · 128 个 die · 1M 序列</p>
+      <div class="plot" id="deepseek" role="img">
+        <div class="tick base"><span>1×</span></div><div class="tick half"><span>0.5×</span></div><div class="tick zero"><span>0</span></div>
+        <div class="bar"></div>
+        <div class="bar mega"></div>
+        <div class="bar all"></div>
+      </div>
+      <div class="labels"><div>Native</div><div>MegaMoE</div><div>MegaMoE<span>+ MegaGate</span><span>+ MegaMHC</span></div></div>
+      <p class="note" lang="en">The multimodal model kept all layers at ¼ width with ⅓ of the routed experts.</p>
+      <p class="note" lang="zh-CN">多模态训练保留全部层数，模型宽度缩至原来的 1/4，路由专家数量缩至原来的 1/3。</p>
+    </section>
+  </div>
+  <div class="panels">
+    <section>
+      <h2>PanGu 16K <small lang="en">· End-to-end throughput</small><small lang="zh-CN">· 整网吞吐量</small></h2>
+      <p lang="en">Ascend 950 · 256 NPUs · Natural routing</p>
+      <p lang="zh-CN">昇腾 950 · 256 卡 · 自然路由</p>
+      <div class="plot" id="pangu" role="img">
+        <div class="tick base"><span>1×</span></div><div class="tick half"><span>0.5×</span></div><div class="tick zero"><span>0</span></div>
+        <div class="bar"></div>
+        <div class="bar mega"></div>
+        <div class="bar all"></div>
+      </div>
+      <div class="labels"><div>Native</div><div>MegaMoE</div><div>MegaMoE<span>+ HotReplica</span></div></div>
+      <p class="note" lang="en">Throughput covers steps 31–50 with a global batch size of 256.</p>
+      <p class="note" lang="zh-CN">全局批量为 256，按第 31–50 步的总 token 数和总耗时计算吞吐量。</p>
+    </section>
+    <section>
+      <h2>PanGu 16K <small lang="en">· Load imbalance</small><small lang="zh-CN">· 负载不均衡</small></h2>
+      <p lang="en">Ascend 950 · 64 NPUs · tokens/s per NPU</p>
+      <p lang="zh-CN">昇腾 950 · 64 卡 · 单卡吞吐量（tokens/s）</p>
+      <div class="trend">
+        <div class="legend"><span class="native">Native</span><span class="moon">MoonEP</span><span class="hot">HotReplica</span></div>
+        <div class="curve">
+          <div class="gains">
+            <b lang="en">HotReplica at 21–24% CV</b>
+            <b lang="zh-CN">HotReplica · CV 21–24%</b>
+            <div><span lang="en">vs Native</span><span lang="zh-CN">相比 Native</span> <b></b></div>
+            <div><span lang="en">vs MoonEP</span><span lang="zh-CN">相比 MoonEP</span> <b></b></div>
+          </div>
+          <div class="tick" style="bottom:100%"><span>5.5k</span></div>
+          <div class="tick" style="bottom:66.667%"><span>5k</span></div>
+          <div class="tick" style="bottom:33.333%"><span>4.5k</span></div>
+          <div class="tick" style="bottom:0"><span>4k</span></div>
+          <svg viewBox="0 4000 24 1500" preserveAspectRatio="none" role="img" aria-labelledby="load-title load-desc">
+            <title id="load-title">PanGu 16K throughput by routing load imbalance on 64 Ascend 950 NPUs</title>
+            <desc id="load-desc">Steps 9–140 are grouped by the coefficient of variation of Native's routed token counts
+              per NPU, averaged across expert parallel groups. MegaMoE with HotReplica leads in all eight ranges.
+              The 21–24% range covers four steps.</desc>
+            <g transform="translate(0 9500) scale(1 -1)">
+              <path stroke="var(--last)" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+              <polyline class="native"/>
+              <polyline class="moon" stroke-dasharray="6 5"/>
+              <polyline class="hot"/>
+            </g>
+          </svg>
+        </div>
+      </div>
+      <div class="axes">
+        <div class="scale"><span>0%</span><span>6%</span><span>12%</span><span>18%</span><span>24%</span></div>
+        <p class="xlabel" lang="en">Native load imbalance (CV)</p>
+        <p class="xlabel" lang="zh-CN">Native 负载变异系数（CV）</p>
+      </div>
+      <p class="note" lang="en">On a 13-layer model with natural routing, HotReplica led in all eight CV ranges over steps 9–140.</p>
+      <p class="note" lang="zh-CN">13 层模型采用自然路由。按 CV 对第 9–140 步分组，HotReplica 在 8 个区间的吞吐量均领先。</p>
+    </section>
+  </div>
+</figure>
+<script>
+  function gain(ratio) {
+    return (ratio >= 1 ? "+" : "") + ((ratio - 1) * 100).toFixed(2) + "%";
+  }
+
+  function drawBars(selector, ratios) {
+    const plot = document.querySelector(selector);
+    const bars = plot.querySelectorAll(".bar");
+    const labels = plot.nextElementSibling.children;
+    const components = plot.classList.contains("components");
+    if (ratios.length !== bars.length || ratios.some(r => !Number.isFinite(r) || r <= 0)) {
+      throw new Error("Expected one positive ratio per bar in " + selector);
+    }
+    const descriptions = ratios.map((ratio, i) => {
+      const value = components ? ratio.toFixed(3) + "×" : (i === 0 ? "1.00×" : gain(ratio));
+      bars[i].style.setProperty("--ratio", ratio);
+      bars[i].appendChild(document.createElement("strong")).textContent = value;
+      const name = components ? labels[i].firstChild.textContent : labels[i].innerText.replaceAll("\n", " ");
+      return name + " " + value;
+    });
+    plot.setAttribute("aria-label", descriptions.join(", "));
+  }
+
+  function drawCurve(rows) {
+    const svg = document.querySelector(".curve svg");
+    const {width, y, height} = svg.viewBox.baseVal;
+    const lines = svg.querySelectorAll("polyline");
+    if (rows.length !== width / 3 || rows.some(([cv, ...values], i) =>
+      !Number.isFinite(cv) || Math.floor(cv / 3) !== i || values.length !== lines.length ||
+      values.some(v => !Number.isFinite(v) || v < y || v > y + height))) {
+      throw new Error("Check the CV bins and the throughput axis against the load measurements");
+    }
+    lines.forEach((line, i) => {
+      const points = rows.map(row => row[0].toFixed(3) + "," + row[i + 1].toFixed(1));
+      line.setAttribute("points", points.join(" "));
+    });
+    const [cv, native, moon, hot] = rows.at(-1);
+    const gains = document.querySelector(".gains");
+    gains.style.right = (100 - cv * 100 / width).toFixed(2) + "%";
+    svg.querySelector("path").setAttribute("d", "M" + cv.toFixed(3) + " " + (y + height) + "V" + hot.toFixed(1));
+    gains.querySelectorAll(":scope > div > b").forEach((label, i) => {
+      label.textContent = gain(hot / [native, moon][i]);
+    });
+  }
+
+  const peak = Math.max(1, ...metrics.components, ...metrics.deepSeek, ...metrics.panGu);
+  document.querySelector("figure").style.setProperty("--peak", peak);
+  drawBars(".components", metrics.components);
+  drawBars("#deepseek", [1, ...metrics.deepSeek]);
+  drawBars("#pangu", [1, ...metrics.panGu]);
+  drawCurve(metrics.load);
+</script>
+</body>
+</html>

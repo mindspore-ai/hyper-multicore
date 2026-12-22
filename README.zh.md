@@ -9,6 +9,7 @@
 
 <p align="center"><a href="README.md">English</a> | <strong>简体中文</strong></p>
 <p align="center">
+  <a href="#performance">性能亮点</a> &emsp;·&emsp;
   <a href="#安装">安装</a> &emsp;·&emsp;
   <a href="#快速开始">快速开始</a> &emsp;·&emsp;
   <a href="#文档">文档</a> &emsp;·&emsp;
@@ -18,10 +19,19 @@
 
 ## 简介
 
-HyperMultiCore 是面向昇腾 NPU 的 MegaKernel 编程框架。它将计算与通信组织到一次 kernel 启动中，让不同的核可以同时处理不同的数据块。
+HyperMultiCore 是面向昇腾 NPU 的 MegaKernel 编程框架。它将计算和通信融合到同一个内核中，让不同的核可以同时处理不同的数据块。
 
-以混合专家（MoE）层为例，专家可以先处理已经到达的 token，与其余 token 的传输并行。
-HyperMultiCore 提供可直接接入 PyTorch 模型的组件，支持[专家路由](docs/mega_gate.md)、[专家计算](docs/mega_moe.md)和[四路残差流混合](docs/mega_mhc.md)。
+以混合专家（MoE）层为例，一批 token 到达后，专家即可开始计算，无需等待其余 token 传输完毕。
+
+---
+
+## 🧩 支持的 MegaKernel
+
+| MegaKernel | PyTorch 接口 | 功能 | Atlas A3 系列产品 | Ascend 950PR 和 950DT 系列产品 |
+| --- | --- | --- | :---: | :---: |
+| [MegaGate](docs/mega_gate.md) | `MegaGate` | 为每个 token 选择 Top-K 专家并计算路由权重。 | ✅ | ✅ |
+| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | 分发 token，执行选中专家的计算并合并输出。 | ✅ | ✅ |
+| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | 混合四路残差流，并对混合结果执行 RMSNorm。 | ✅ | ✅ |
 
 ---
 
@@ -37,11 +47,19 @@ HyperMultiCore 将算子的计算逻辑与跨核调度分开。
 
 ---
 
+<a id="performance"></a>
+
+## 📊 性能亮点
+
+![DeepSeek-V4.1-Flash 启用 MegaMoE 后吞吐量提升 18.34%，启用三个组件后提升 26.91%。单独测试中，MegaMoE、MegaGate、MegaMHC 的前反向合计加速比分别为 1.501×、1.215×、1.365×。PanGu 16K 在 256 卡上启用 MegaMoE 后吞吐量提升 12.95%，再启用 HotReplica 后总提升为 19.13%。64 卡对照中，HotReplica 在全部 8 个负载不均衡区间均领先于 Native 和 MoonEP。](docs/images/performance.zh.png)
+
+---
+
 ## 📣 最新消息
 
 - **2026 年 12 月 19 日** · [HotReplica](docs/hot_replica.md) 根据路由负载，在空闲 NPU 上动态复制热点专家，分担 token 计算。
-- **2026 年 11 月 24 日** · MegaMoE 助力 [openPangu 低精训练，在昇腾 950 超节点上达到 51% MFU](https://mp.weixin.qq.com/s/5i5cyaUayNmtfPwQL4skQw)。
-- **2026 年 10 月 30 日** · 发布 [MegaGate](docs/mega_gate.md) 和 [MegaMHC](docs/mega_mhc.md)，支持 [DeepSeek-V4.1 多模态 1M 长序列训练](https://mp.weixin.qq.com/s/2BrZTKjLDkIWmnC3cDLTiQ)。与 MegaMoE 联合启用后，64 卡[整网续训性能提升 26.9%](https://www.mindspore.cn/version-updates/zh/2_11)。
+- **2026 年 11 月 24 日** · openPangu 在低精度训练中启用 MegaMoE 后，在昇腾 950 超节点上的[模型 FLOPs 利用率（MFU）达到 51%](https://mp.weixin.qq.com/s/5i5cyaUayNmtfPwQL4skQw)。
+- **2026 年 10 月 30 日** · 发布 [MegaGate](docs/mega_gate.md) 和 [MegaMHC](docs/mega_mhc.md)，支持 [DeepSeek-V4.1 多模态 1M 长序列训练](https://mp.weixin.qq.com/s/2BrZTKjLDkIWmnC3cDLTiQ)。在 64 卡上同时启用 MegaMoE、MegaGate 和 MegaMHC，[训练吞吐量提升 26.9%](https://www.mindspore.cn/version-updates/zh/2_11)。
 
 ---
 
@@ -49,15 +67,18 @@ HyperMultiCore 将算子的计算逻辑与跨核调度分开。
 
 ## 🛠️ 安装
 
-在配备昇腾 NPU 的 Linux 环境中，先准备相互兼容的 PyTorch、`torch-npu`、CANN 和驱动。
-激活 Python 环境后，在 Bash 中执行以下命令，从 [PyPI](https://pypi.org/project/hyper-multicore/) 安装 HyperMultiCore。请将 CANN 路径替换为实际路径。
+在配备昇腾 NPU 的 Linux 环境中，准备 Python 3.10 及以上版本，以及相互兼容的 PyTorch、`torch-npu`、CANN 和驱动。
+在 [PyPI](https://pypi.org/project/hyper-multicore/#files) 确认有匹配 Python 版本和平台的 wheel。
+激活 Python 环境后，在 Bash 中执行以下命令安装 HyperMultiCore。请将 CANN 路径替换为实际路径。
 
 ```bash
 source /path/to/cann/set_env.sh
 pip install hyper-multicore
 source "$(command -v hyper_multicore_set_env.bash)"
+hyper_multicore_build_info
 ```
 
+最后一条命令检查安装包的完整性，并显示构建和运行环境信息。
 每次打开新终端，请在导入 PyTorch 或 `torch_npu` 前执行上述两条 `source` 命令。
 
 源码构建请参考[构建指南](docs/build.md#默认构建)。
@@ -68,9 +89,62 @@ source "$(command -v hyper_multicore_set_env.bash)"
 
 ## 🚀 快速开始
 
-保留原有的路由器、共享专家和可训练权重。将 MoE 层中对 `native_experts` 方法的调用替换为 `MegaMoeExperts`，由它完成 token 分发、专家计算和结果合并。
+### 单卡运行 MegaGate
 
-本例使用 BF16 和不截断的 SwiGLU，在下投影后乘路由权重。MoE 层持有[本地专家权重](docs/mega_moe.md#输入与权重)，其中 gate 和 up 已合并存储。
+为 128 个 token 各选出 4 个专家。输出依次是全部 33 个专家的 logits、路由权重和选中的专家编号。
+
+```python
+import torch
+import torch_npu
+
+from hyper_multicore import MegaGate
+
+device = torch.device("npu:0")
+gate = MegaGate(
+    hidden_size=128,
+    num_experts=33,
+    top_k=4,
+    scoring_func="sqrtsoftplus",
+    routed_scaling_factor=1.0,
+).to(device=device, dtype=torch.bfloat16)
+hidden_states = torch.randn(2, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+logits, routing_weights, expert_indices = gate(hidden_states)
+print(logits.shape, routing_weights.shape, expert_indices.shape)
+# torch.Size([128, 33]) torch.Size([128, 4]) torch.Size([128, 4])
+```
+
+### 双卡运行 MegaMoE
+
+需要两张可用的 NPU 和正常工作的 HCCL 环境。wheel 不包含[示例脚本](examples/mega_moe_minimal.py)。
+如果从 PyPI 安装，以下命令会在临时目录中下载并运行同版本的脚本，确保 Python 导入已安装的包。请按需调整设备编号。
+
+```bash
+(
+    set -e
+    cd "$(mktemp -d)"
+    version=$(python -c 'from importlib.metadata import version; print(version("hyper-multicore").split("+")[0])')
+    repo=mindspore-ai/hyper-multicore
+    curl -fLO "https://raw.githubusercontent.com/$repo/v$version/examples/mega_moe_minimal.py"
+    ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 mega_moe_minimal.py
+)
+```
+
+脚本检查输出是否有限、梯度是否存在。成功时，rank 0 打印的 JSON 除以下字段外，还包含 `rank_max_fwd_bwd_ms`、`median_ms` 和 `build_info`。计时仅用于诊断。
+
+```json
+{
+  "world_size": 2,
+  "shape": {"tokens": 128, "hidden_size": 512, "intermediate_size": 128, "experts": 8, "top_k": 2, "warmup": 0, "iterations": 1},
+  "performance_acceptance": false
+}
+```
+
+### 在已有模型中接入 MegaMoE
+
+保留原有的路由器、共享专家和可训练权重。将 MoE 层中对 `native_experts` 的调用替换为 `MegaMoeExperts`，由它分发 token、执行选中专家的计算并合并各专家的输出。
+
+本例使用 BF16 和不截断的 SwiGLU，用路由权重对下投影的输出加权。MoE 层持有[本地专家权重](docs/mega_moe.md#输入与权重)，其中 gate 和 up 两个投影的权重存储在同一个张量中。
 传入已初始化的专家并行组 `ep_group` 和全局专家数 `num_experts`。
 
 ```diff
@@ -101,7 +175,7 @@ source "$(command -v hyper_multicore_set_env.bash)"
 
 💡 多层接入时，由模型创建一个 `MegaMoeExperts`，配置兼容且串行执行的各层共用该实例，并在调用时传入各自的 `expert_weights`。
 
-[模型接入与权重迁移](examples/README.md#moe只替换路由专家执行) · [双卡运行示例](examples/README.md#运行单层-moe-示例)
+[模型接入与权重迁移](examples/README.md#moe只替换路由专家执行)
 
 ---
 
@@ -125,15 +199,13 @@ source "$(command -v hyper_multicore_set_env.bash)"
 
 ## 📄 技术报告
 
-1. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+[1] Z. Jin et al., “HyperParallel-MoE: Multi-core interleaved scheduling for fast MoE training on Ascend NPUs,” 2026, arXiv:2605.23764 (<https://arxiv.org/abs/2605.23764>).
 
 ---
 
 ## 致谢
 
-感谢以下合作伙伴与项目对 HyperMultiCore 的贡献和支持。
-
-- [中国科学技术大学李诚实验室](https://ustc-mlsys.github.io)
+感谢 [USTC-MLSys Lab](https://ustc-mlsys.github.io) 对 HyperMultiCore 的贡献和支持。
 
 ---
 
