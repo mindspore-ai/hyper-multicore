@@ -1,0 +1,77 @@
+{
+  "title": "MoonEP 从设备规划到专家梯度归并",
+  "steps": [
+    {
+      "file": "hyper_multicore/modules/mega_moe/hot_replica/planner/moonep.py",
+      "line": 59,
+      "title": "从 16 个专家到 32 个执行位置",
+      "description": "先看规划入口。8 卡每卡有 2 个原专家和 2 个临时位置。这里传入 16 个逻辑专家，创建 MegaMoE 时才传 32 个物理位置。同文件上方的 Top8 校验属于另一个入口。\n\nHyperParallel 对应位置见 [megamoe_execution.py L222](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L222)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/hot_replica/mx_fixed_route.py",
+      "line": 147,
+      "title": "规划器收到什么",
+      "description": "输入是各来源对逻辑专家的计数。输出的两张表分别回答每张卡放哪些副本、每个来源给每个位置发多少行。注意去掉了三列协议头。\n\nHyperParallel 对应位置见 [bounded.py L272](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L272)。"
+    },
+    {
+      "file": "hyper_multicore/torch/csrc/mega_moe_utilities.cpp",
+      "line": 827,
+      "title": "设备侧从哪里进入",
+      "description": "跟随注册项的模板参数，看独立规划怎样跳过完整 token 元数据生成。副本权重仍由外层训练框架传输。\n\nHyperParallel 对应位置见 [bounded.py L279](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L279)。"
+    },
+    {
+      "file": "hyper_multicore/ops/common/mega_moe/replica_planning.h",
+      "line": 293,
+      "title": "选中独立策略",
+      "description": "找到 kExternalMoon 的分支。它与原有策略复用设备存储，接下来进入独立的 Build。\n\nHyperParallel 对应位置见 [bounded.py L279](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L279)。"
+    },
+    {
+      "file": "hyper_multicore/ops/common/mega_moe/moon_device_plan.h",
+      "line": 250,
+      "title": "先处理超额，再尝试重新匹配",
+      "description": "Shed 优先消除最忙卡的超额并控制跨机峰值，Balance 尝试重新分配。两者都失败时首个位置写入 -2，普通空位是 -1。\n\nHyperParallel 对应位置见 [bounded.py L279](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L279)。"
+    },
+    {
+      "file": "hyper_multicore/ops/common/mega_moe/moon_device_plan.h",
+      "line": 36,
+      "title": "为什么同样的总行数也可能一快一慢",
+      "description": "一个很长的专家会拖慢整张卡。Transfer 用总行数加最长专家行数估算压力，调整已有副本配额，再对齐内部切点。\n\nHyperParallel 对应位置见 [bounded.py L279](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L279)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/spec.py",
+      "line": 177,
+      "title": "区分分配上限和空间预留",
+      "description": "4096 个 token、Top-6、倍率 1.3，满批规划最多 31949 行。128 行对齐后缓冲可留 32000 行。多出的空间不增加规划预算。\n\nHyperParallel 对应位置见 [megamoe_execution.py L245](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L245)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/invocation.py",
+      "line": 61,
+      "title": "把计划交给计算引擎",
+      "description": "虚拟 ID 在这里表示物理执行位置。设备融合路由允许省去计数表，显式计数路径才需要往下读 prepare。\n\nHyperParallel 对应位置见 [megamoe_execution.py L279](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L279)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/module.py",
+      "line": 864,
+      "title": "为什么还要传原始参数",
+      "description": "原参数负责连接自动求导图，prepared 提供执行位置和权重接口。这样临时副本无需注册成新的模型参数。\n\nHyperParallel 对应位置见 [megamoe_execution.py L364](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L364)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/backends/mxfp8/autograd.py",
+      "line": 193,
+      "title": "前向借权重，反向交梯度",
+      "description": "acquire 取出这次调用需要的权重布局，finally 中 release。向下看 backward，它把物理梯度交还给外层归并。\n\nHyperParallel 对应位置见 [megamoe_execution.py L424](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L424)。"
+    },
+    {
+      "file": "hyper_multicore/modules/mega_moe/backends/mxfp8/execution.py",
+      "line": 890,
+      "title": "空专家和旧梯度",
+      "description": "检查预清零的全部条件。直接累加模式中已有梯度必须保留。\n\nHyperParallel 对应位置见 [megamoe_execution.py L364](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/megamoe_execution.py#L364)。"
+    },
+    {
+      "file": "tests/ut/hot_replica/moon_plan_test.cpp",
+      "line": 98,
+      "title": "用测试核对结果",
+      "description": "最后看多种 EP 规模和热点输入。回到训练框架时，检查同一逻辑专家在所有物理位置的行数之和，以及归并后得到的原参数梯度。\n\nHyperParallel 对应位置见 [bounded.py L377](https://github.com/yaoyifanx/hyper-parallel/blob/6407b92ca345a6033dc96aef0bf2185be81468a7/hyper_parallel/distributed/expert_parallel/moonep/routing/bounded.py#L377)。"
+    }
+  ]
+}
