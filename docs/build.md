@@ -8,6 +8,7 @@
 - [源码构建](#源码构建)
 - [安装与验证](#安装与验证)
 - [其他构建方式与参数](#其他构建方式与参数)
+- [准备 PyPI 候选包](#准备-pypi-候选包)和[手动发布](#手动发布到-pypi)
 - [日志与失败恢复](#日志与失败恢复)
 - [制品与构建参考](#制品与构建参考)
 - [ascend950 MegaMoE 源码构建](#ascend950-megamoe-源码构建)
@@ -123,6 +124,50 @@ bash build.sh --all --jobs 24
 
 正式发布使用框架矩阵中 `reference_cann` 指定的单一配套 CANN 版本。每个 wheel 对应构建时的 Python 主次版本。
 开发构建使用当前激活的 CANN。全量构建会在它与参考版本不同时发出告警。
+
+### 准备 PyPI 候选包
+
+先在对应的 Linux 构建环境运行 `bash build.sh --all`，也可以使用已归档且核对过构建记录和 SHA-256 的全量 wheel。
+日常构建的版本含本地标识，不能用于公开发布。以下命令一次处理一个原始 wheel，示例假定 `dist/` 下只有一个全量包。
+
+```bash
+python -m pip install auditwheel==6.8.2 patchelf wheel==0.48.0 twine==7.0.0
+bash build.sh --pypi dist/*.whl
+```
+
+这个步骤不编译、不改变 `dist/` 或本地 native 资源，也不上传文件。它检查构建记录、适配器、ABI 和原生资源，
+由 auditwheel 分析平台，要求结果为 `manylinux_2_34`。原生库的加载位置和内容必须保持不变。
+Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。平台标签只表达主机平台约束，不代表任意 Linux 环境均可运行设备算子。
+
+候选包将内嵌 README 的仓库链接固定到构建提交，更新 WHEEL 和 RECORD。
+输出在 `build/pypi/<commit>/unified/<arch>/`，包含 wheel 和同名 `.sha256` 文件。
+在该目录执行 `sha256sum -c *.whl.sha256`。同名文件已存在时会停止，先核对并移走旧文件再重试。
+按 CPython 3.10、3.11、3.12 与 aarch64、x86_64 分别准备，在源码目录外[安装验证](#安装与验证)，
+将同次构建的候选包与校验文件一起归档。不要直接修改原包文件名。
+
+### 手动发布到 PyPI
+
+管理员先保护 `master` 的发布脚本和工作流，为 GitHub 的 `pypi` 环境设置必需审批人、限制部署来源为 `master`、禁用管理员绕过。
+在 [PyPI 项目设置](https://pypi.org/manage/project/hyper-multicore/settings/publishing/) 添加 GitHub Trusted Publisher，
+指定仓库 `mindspore-ai/hyper-multicore`、工作流 `publish-pypi.yml` 和环境 `pypi`。无需保存 PyPI 令牌。
+
+在主仓 **Actions → Publish selected wheels to PyPI → Run workflow** 选择 `master`，先保留默认勾选的 `dry_run`。
+推送、合并和打标签都不会触发发布。
+
+| 输入 | 填写方式 |
+| --- | --- |
+| `source_ref` | 源码完整的 40 位提交号，或指向该提交的 `v版本号` 标签 |
+| `version` | 包内尚未在 PyPI 使用的公开版本，不含 `v` |
+| `build_url` | `https://repo.mindspore.cn/mindspore-ai/hyper-multicore/version/YYYYMM/YYYYMMDD/<build>_<commit>_newest/unified/`，可省略 `_newest` |
+| `wheels` | 用空格或逗号分隔准确文件名，不带目录或通配符。示例为 `hyper_multicore-VERSION-cp311-cp311-manylinux_2_34_aarch64.whl`，替换 VERSION 为实际版本 |
+
+1. 对照归档的构建和测试记录，核对摘要中的提交号、SoC、CANN 版本和各文件的 SHA-256。
+   预览按选定源码核对源码摘要、依赖锁及框架矩阵，不申请发布凭据。
+   实际 CANN 与参考版本不同时允许本地准备和预览，正式发布会被拦截。
+2. 正式发布时发起一次新运行，选齐该版本计划发布的全部文件并取消勾选 `dry_run`。审批人核对本次摘要后批准 `pypi` 部署。
+3. 检查 `verify` 任务对公开文件、摘要、发布者、签名和离线安装的核验结果。[发布证明](https://docs.pypi.org/attestations/producing-attestations/)标识发布工作流，仍需保留构建记录以追溯源码。
+
+发布步骤仅使用本次审批的文件，旧运行重跑不能发布。已有版本会被拦截。若上传中断，先核查 PyPI 实际文件，工作流不会自动补传或回滚。
 
 ### SoC 选择
 

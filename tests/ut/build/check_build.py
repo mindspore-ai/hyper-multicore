@@ -47,6 +47,7 @@ sys.modules[SPEC.name] = BOOTSTRAP
 SPEC.loader.exec_module(BOOTSTRAP)
 BUILD = BOOTSTRAP.load_module("build_controller")
 PUBLICATION = BOOTSTRAP.load_module("build_publication")
+PYPI = BOOTSTRAP.load_module("pypi_wheel")
 FRAMEWORK = BOOTSTRAP.load_module("framework_environments")
 VENDOR = BOOTSTRAP.load_module("vendor_cache")
 WORKSPACE = BOOTSTRAP.load_module("build_workspace")
@@ -109,6 +110,82 @@ class BuildChecks(unittest.TestCase):
         self.root = Path(self.resources.enter_context(
             tempfile.TemporaryDirectory(prefix="hyper-multicore-build-check-")))
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
+
+    def test_package_description_resolves_readme_links(self):
+        """Keep links usable outside the checkout without editing the source README."""
+        readme = (
+            "[English](README.en.md) [构建](./docs/build.md#默认构建) ![diagram](docs/diagram.svg)\n"
+            '<source srcset="small.png 1x, ./large.png 2x"><a href="docs">Docs</a>\n'
+            '![Logo][brand] [More][guide]\n\n[brand]: logo.svg\n[guide]: docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        )
+        (self.root / "docs").mkdir()
+        source = write(self.root / "README.md", readme)
+        commit = "a" * 40
+        description = PYPI.package_description(readme, commit, self.root)
+        repo = f"https://github.com/mindspore-ai/hyper-multicore/blob/{commit}"
+        raw = f"https://raw.githubusercontent.com/mindspore-ai/hyper-multicore/{commit}"
+        tree = f"https://github.com/mindspore-ai/hyper-multicore/tree/{commit}"
+        self.assertEqual(description, (
+            f"[English]({repo}/README.en.md) [构建]({repo}/docs/build.md#默认构建) ![diagram]({raw}/docs/diagram.svg)\n"
+            f'<source srcset="{raw}/small.png 1x, {raw}/large.png 2x"><a href="{tree}/docs">Docs</a>\n'
+            f'![Logo][brand] [More][guide]\n\n[brand]: {raw}/logo.svg\n[guide]: {repo}/docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        ))
+        self.assertEqual(source.read_text(encoding="utf-8"), readme)
+
+    def test_pypi_rejects_mislabeled_native_wheels(self):
+        """Match the release ABI, Python requirement and CPU to the native build."""
+        build = {"python_abi": "cp311", "host_arch": "aarch64"}
+        tag = PYPI.Tag("cp311", "cp311", "manylinux_2_34_aarch64")
+        PYPI.validate_platform(tag, ">=3.10", build)
+        for wrong in (PYPI.Tag("cp311", "cp310", tag.platform), PYPI.Tag("cp311", "cp311", "linux_x86_64")):
+            with self.subTest(tag=wrong), self.assertRaises(ValueError):
+                PYPI.validate_platform(wrong, ">=3.10", build)
+        with self.assertRaises(ValueError):
+            PYPI.validate_platform(tag, ">=3.12", build)
+
+    def test_pypi_candidate_and_checksum_are_not_overwritten(self):
+        """Keep an existing pair intact and remove the orphan checksum on collision."""
+        candidate = write(self.root / "stage/release.whl", "first")
+        destination = self.root / "release.whl"
+        checksum = destination.with_suffix(".whl.sha256")
+        PYPI.publish_pair(candidate, destination)
+        expected = hashlib.sha256(b"first").hexdigest() + "  release.whl\n"
+        self.assertEqual(checksum.read_text(encoding="utf-8"), expected)
+        other = write(self.root / "retry/release.whl", "other")
+        with self.assertRaises(FileExistsError):
+            PYPI.publish_pair(other, destination)
+        self.assertEqual(checksum.read_text(encoding="utf-8"), expected)
+        checksum.unlink()
+        with self.assertRaises(FileExistsError):
+            PYPI.publish_pair(other, destination)
+        self.assertFalse(checksum.exists())
+        self.assertEqual(destination.read_bytes(), b"first")
+
+    def test_pypi_rejects_unresolved_links_and_missing_backends(self):
+        """A platform tag alone proves neither the description nor native resources are ready."""
+        with self.assertRaises(ValueError):
+            PYPI.check_description(b"Name: hyper-multicore\n\n![Logo](docs/logo.svg)", "a" * 40)
+        wheel = self.root / "incomplete.whl"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("hyper_multicore/adapters/manifest.json", json.dumps({
+                "schema_version": 2, "python_abi": "cp311", "host_arch": "aarch64",
+                "architectures": {}, "variants": [],
+            }))
+        with zipfile.ZipFile(wheel) as archive, self.assertRaises(ValueError):
+            PYPI.validate_payload(archive, archive.namelist(), {"host_arch": "aarch64"})
+
+    def test_pypi_keeps_local_wheel_and_rejects_unpublishable_version(self):
+        """A current-framework build must never be retagged as a public release."""
+        original = write(self.root / "dist/hyper_multicore-0.5.0+pt.2.10.0-cp311-cp311-linux_aarch64.whl")
+        output = self.root / "candidates"
+        with self.assertRaises(ValueError):
+            PYPI.prepare_wheel(original, output)
+        self.assertEqual(original.read_text(encoding="utf-8"), "fixture")
+        self.assertFalse(output.exists())
 
     def test_assembled_vendor_keeps_transitive_transport_headers(self):
         """Device transport includes must resolve inside the isolated vendor source tree."""
