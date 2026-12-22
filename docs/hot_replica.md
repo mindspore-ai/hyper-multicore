@@ -135,6 +135,11 @@ experts = MegaMoeExperts(
 - 规划器按来源顺序分配连续区间。输出和 dX 按八个选择的顺序做 FP32 累加，最后转为 BF16。额外槽位会增加显存占用。策略细节见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
 - 逐位对照还需要相同的原生规划规则、初始权重、输入、路由概率、激活参数和确定性设置。不同模型、训练配置和运行时版本应分别验证。
 
+### BF16MoonEPPlanner
+
+在 Atlas A3 系列产品上，每个 EP rank 持有一个原属专家时可通过 `BF16MoonEPPlanner` 启用主机规划。
+该策略支持精确均衡和 64 行边界，使用 BF16 自定义规划接口。示例和重算限制见 [B77 路由与重算](b77_bf16_megamoe.md)。
+
 ### 与 MegaMoE 配置的关系
 
 | 配置 | 含义 |
