@@ -3,7 +3,7 @@
 """Ascend 950DT (arch35) MegaKda PyTorch nn.Module (zero-transpose BSND/TND, pure BF16, AIMix megakernel)."""
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from functools import lru_cache, wraps
 import math
@@ -272,6 +272,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         cu_seqlens_tuple: tuple[int, ...] | None,
         save_mode_int: int,
         proj_block_rows: int,
+        history: torch.Tensor | None,
         *gate_weights: torch.Tensor,
     ) -> torch.Tensor:
         (out, out_norm_t, g_out_saved, o_core_t, o_rstd_t, saved_core_arena,
@@ -286,6 +287,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
                 o_proj_weight=o_proj_weight,
                 proj_block_rows=proj_block_rows,
                 need_grad=True,
+                history=history,
                 gate_weights=gate_weights,
             )
         )
@@ -299,7 +301,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved, *gate_weights, *mids,
+            cp_conv_state_saved, cp_h0_saved, history, *gate_weights, *mids,
         )
         return out
 
@@ -310,7 +312,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved, *gates,
+            cp_conv_state_saved, cp_h0_saved, history, *gates,
         ) = ctx.saved_tensors
         grads = ctx.module._execute_bwd_950(
             d_out,
@@ -321,13 +323,14 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             save_mode_int=ctx.save_mode_int,
             hidden_states2d=hidden_states2d,
             g_proj_weight=g_proj_weight,
+            history=history,
             gates=gates,
             o_proj_weight=o_proj_weight if ctx.has_o_proj else None,
             out_norm_t=out_norm_t if ctx.has_o_proj else None,
             cp_conv_state_saved=cp_conv_state_saved,
             cp_h0_saved=cp_h0_saved,
         )
-        # Optional low-rank weights follow the four non-tensor arguments to apply().
+        # The history gradient and optional gate gradients follow four non-tensor arguments.
         return (*grads[:15], None, None, None, None, *grads[15:])
 
 
@@ -552,7 +555,7 @@ class MegaKda(_KdaRuntime):
             self.o_norm_weight.fill_(1.0)
 
     def _normalize_cu_seqlens(
-        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int
+        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int, *, allow_empty: bool = False
     ) -> tuple[int, ...] | None:
         if cu_seqlens is None:
             return None
@@ -563,15 +566,49 @@ class MegaKda(_KdaRuntime):
         except TypeError as exc:
             raise ValueError("cu_seqlens must be a 1D sequence of integers") from exc
         expected = seq_len * self.cp_size
-        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(a >= b for a, b in zip(cu, cu[1:])):
-            raise ValueError(f"Expected strictly increasing cu_seqlens [0, ..., {expected}], got {cu}")
+        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(
+            a > b or (a == b and not allow_empty) for a, b in zip(cu, cu[1:])
+        ):
+            order = "nondecreasing" if allow_empty else "strictly increasing"
+            raise ValueError(f"Expected {order} cu_seqlens [0, ..., {expected}], got {cu}")
         return cu
+
+    def _conv_history(
+        self, state: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        cu: tuple[int, ...], q: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Select local documents, keeping autograd connected to each global input."""
+        n, width = len(cu) - 1, self.num_heads * self.head_dim
+        length = q.shape[0]
+        begin = length * self.cp_rank
+        first = bisect_right(cu, begin) - 1 if length else 0
+        last = bisect_left(cu, begin + length) if length else n
+
+        def local(tensor: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
+            if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32
+                    or tensor.device != q.device or tensor.layout != torch.strided or tensor.shape != shape):
+                raise ValueError(f"initial_state must be FP32 with shape {shape} on {q.device}")
+            return tensor[first:last]
+
+        if isinstance(state, tuple):
+            if len(state) != 3:
+                raise ValueError("initial_state requires three convolution histories (Q, K, V)")
+            history = torch.stack([local(t, (n, 4, width)) for t in state], dim=1)
+        else:
+            history = local(state, (n, 3, 4, width))
+        # The attention kernels require strictly increasing boundaries. Empty
+        # documents have no convolution rows and receive zero gradient.
+        if length and any(a == b for a, b in zip(cu, cu[1:])):
+            live = [i - first for i in range(first, last) if cu[i] != cu[i + 1]]
+            if len(live) != last - first:
+                keep = torch.tensor(live, dtype=torch.int64, device=q.device)
+                history = history.index_select(0, keep)
+            cu = tuple(dict.fromkeys(cu))
+        return history.contiguous(), cu
 
     def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
         seq = q.shape[-2]
-        if seq <= 0:
-            raise ValueError("q sequence length must be positive")
         hd = self.num_heads * self.head_dim
         shape = (*q.shape[:-1], hd)
         device = q.device
@@ -644,6 +681,7 @@ class MegaKda(_KdaRuntime):
         o_proj_weight: torch.Tensor | None = None,
         proj_block_rows: int = 1024,
         need_grad: bool = False,
+        history: torch.Tensor | None = None,
         gate_weights: tuple[torch.Tensor, ...] = (),
     ) -> tuple[
         torch.Tensor,
@@ -719,7 +757,13 @@ class MegaKda(_KdaRuntime):
             o_proj_extra_bufs = [wo, y_out_t]
 
         fold_beta = int(self.beta_mode == "channel")
+        conv_history = None
+        if history is not None:
+            boundary = self.cp_rank * seq_len
+            first = bisect_right(cu_seqlens_tuple, boundary) - 1
+            conv_history = min(3, boundary - cu_seqlens_tuple[first])
         plan = build_kda950_fwd_plan(
+            conv_history=conv_history,
             fold_beta=fold_beta,
             num_cubes=num_cubes,
             num_heads=num_heads,
@@ -880,6 +924,8 @@ class MegaKda(_KdaRuntime):
         ]
         if fold_beta:
             buffers.append(beta2d.contiguous())
+        if history is not None:
+            buffers.append(history)
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
@@ -933,6 +979,7 @@ class MegaKda(_KdaRuntime):
         out_norm_t: torch.Tensor | None = None,
         cp_conv_state_saved: torch.Tensor | None = None,
         cp_h0_saved: torch.Tensor | None = None,
+        history: torch.Tensor | None = None,
         gates: Sequence[torch.Tensor] = (),
     ) -> tuple[torch.Tensor | None, ...]:
         device = q2d.device
@@ -977,6 +1024,7 @@ class MegaKda(_KdaRuntime):
             prefix_history = boundary - cu_seqlens_tuple[bisect_left(cu_seqlens_tuple, boundary) - 1]
         fold_beta = int(self.beta_mode == "channel")
         plan = build_kda950_bwd_plan(
+            conv_history=min(prefix_history, 3) if history is not None else None,
             fold_beta=fold_beta,
             prefix_history=prefix_history,
             num_cubes=num_cubes,
@@ -1142,6 +1190,12 @@ class MegaKda(_KdaRuntime):
         ]
         if fold_beta:
             buffers.append(beta2d.contiguous())
+        # The stateful task replaces its private prefix with the input
+        # gradient. Keep the saved history intact for repeated backward.
+        d_history = None
+        if history is not None:
+            d_history = history.clone()
+            buffers.append(d_history)
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
@@ -1172,6 +1226,7 @@ class MegaKda(_KdaRuntime):
             d_x_g,
             d_w_g,
             d_w_o,
+            d_history,
             *gate_grads,
         )
 
@@ -1191,9 +1246,12 @@ class MegaKda(_KdaRuntime):
         o_proj_weight: torch.Tensor | None = None,
         proj_block_rows: int = 1024,
         low_rank_gate_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        initial_state: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if q.ndim not in (2, 3):
             raise ValueError("q must have shape [S, H*D] or [1, S, H*D]")
+        if q.shape[-2] == 0 and initial_state is None:
+            raise ValueError("q sequence length must be positive")
         params = (
             self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
             self.A_log, self.dt_bias, self.o_norm_weight,
@@ -1214,23 +1272,27 @@ class MegaKda(_KdaRuntime):
             q2d, k2d, v2d, g2d, beta2d, g_out2d = q, k, v, g, beta, g_out
             hs2d = hidden_states.squeeze(0) if (hidden_states is not None and hidden_states.ndim == 3) else hidden_states
         seq_len = int(q2d.shape[0])
-        cu_tuple = self._normalize_cu_seqlens(cu_seqlens, seq_len)
-        need_grad = torch.is_grad_enabled() and any(
-            t is not None and t.requires_grad
-            for t in (
-                q2d, k2d, v2d, g2d, beta2d, g_out2d, hs2d,
-                *params,
-                g_proj_weight, o_proj_weight, *gate_weights,
-            )
-        )
+        cu_tuple = self._normalize_cu_seqlens(cu_seqlens, seq_len, allow_empty=initial_state is not None)
+        history = None
+        if initial_state is not None:
+            bounds = cu_tuple if cu_tuple is not None else (0, seq_len * self.cp_size)
+            history, cu_tuple = self._conv_history(initial_state, bounds, q2d)
+        sources = (q2d, k2d, v2d, g2d, beta2d, g_out2d, hs2d, *params,
+                   g_proj_weight, o_proj_weight, history, *gate_weights)
+        need_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in sources)
         mode_int = resolve_save_mode(save_mode if save_mode is not None else self.save_mode, need_grad=need_grad)
+        if not seq_len:
+            # All documents are empty. Preserve zero gradients even for a NaN padding row.
+            width = o_proj_weight.shape[0] if o_proj_weight is not None else q.shape[-1]
+            zero = sum(t.reshape(-1)[:0].sum().to(q.dtype) for t in sources if t is not None)
+            return q.new_empty((*q.shape[:-1], width)) + zero
 
         if need_grad:
             out2d = _MegaKda950AutogradFn.apply(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 *params,
                 hs2d, g_proj_weight, o_proj_weight,
-                self, cu_tuple, mode_int, int(proj_block_rows), *gate_weights,
+                self, cu_tuple, mode_int, int(proj_block_rows), history, *gate_weights,
             )
         else:
             out2d, *_ = self._execute_fwd_950(
@@ -1243,6 +1305,7 @@ class MegaKda(_KdaRuntime):
                 o_proj_weight=o_proj_weight,
                 proj_block_rows=int(proj_block_rows),
                 need_grad=False,
+                history=history,
                 gate_weights=gate_weights,
             )
         return out2d.unsqueeze(0) if is_3d else out2d

@@ -597,6 +597,18 @@ class _StateExchange:
 
 
 
+def _conv_history_slot(
+    slot: int, conv_history: int | None, is_varlen: bool, has_in_prefix: bool, chunk: ChunkOptions | None,
+) -> int:
+    # None keeps the ordinary kernel. Otherwise 0..3 rows come from the
+    # previous CP rank and the other rows come from external FP32 history.
+    if conv_history is None:
+        return KDA950_INVALID_BUF
+    if chunk is not None or not is_varlen or not 0 <= conv_history <= 3 or bool(conv_history) != has_in_prefix:
+        raise ValueError("External convolution history needs document boundaries and a valid CP prefix")
+    return slot
+
+
 def build_kda950_fwd_plan(
     *,
     num_cubes: int,
@@ -629,6 +641,7 @@ def build_kda950_fwd_plan(
     last_seg_start: int = 0,
     chunk: ChunkOptions | None = None,
     fold_beta: int = 0,
+    conv_history: int | None = None,
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
@@ -651,6 +664,7 @@ def build_kda950_fwd_plan(
     num_scan_rounds = max((r.rounds for r in routes), default=0)
     cache_key = (
         chunk,
+        conv_history,
         fold_beta,
         int(num_cubes),
         int(num_heads),
@@ -710,6 +724,7 @@ def build_kda950_fwd_plan(
         next_buf += 6
 
     raw_beta_slot = next_buf + (2 if chunk and not is_cp else 0)
+    history_slot = _conv_history_slot(raw_beta_slot + int(bool(fold_beta)), conv_history, is_varlen, has_in_prefix, chunk)
     n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
     summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
     n_cp_stages = (7 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
@@ -844,8 +859,9 @@ def build_kda950_fwd_plan(
                     FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V,
                     FWD_BUF_W_CONV_Q, FWD_BUF_W_CONV_K, FWD_BUF_W_CONV_V,
                     cu_slot, conv_state_slot, KDA950_INVALID_BUF,
-                    FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV,
+                    FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV, history_slot,
                 ],
+                extra_u64=[0, 0, 0, 0, 0, conv_history or 0],
                 tiling_bytes=sc_til,
             )
             sc_off = pb.add_record(sc_rec)
@@ -1282,6 +1298,7 @@ def build_kda950_bwd_plan(
     prefix_history: int = 0,
     chunk: ChunkOptions | None = None,
     fold_beta: int = 0,
+    conv_history: int | None = None,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
@@ -1299,15 +1316,20 @@ def build_kda950_bwd_plan(
     routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=True)
     num_scan_rounds = max((r.rounds for r in routes), default=0)
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
-    # Only a new, outgoing document shorter than the 4-tap convolution
-    # starts with a zero state and fits in the short-suffix epilogue.
+    # The short-suffix epilogue reconstructs K/V with a zero convolution
+    # history. External states always use the ordinary KDA derivative.
     short_suffix = (
-        not fold_beta and not chunk and is_cp and is_varlen and has_out_suffix and cp_rank + 1 < cp_size
+        conv_history is None and not fold_beta and not chunk and is_cp and is_varlen
+        and has_out_suffix and cp_rank + 1 < cp_size
         and (last_seg_start > 0 or not has_in_prefix) and 0 < seq_len - last_seg_start <= 3
     )
-    short_prefix = not chunk and not fold_beta and is_cp and is_varlen and has_in_prefix and 0 < prefix_history <= 3
+    short_prefix = (
+        conv_history is None and not chunk and not fold_beta and is_cp and is_varlen
+        and has_in_prefix and 0 < prefix_history <= 3
+    )
     cache_key = (
         chunk,
+        conv_history,
         fold_beta,
         int(num_cubes),
         int(num_heads),
@@ -1369,6 +1391,7 @@ def build_kda950_bwd_plan(
     summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
     n_cp_stages = (9 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
     raw_beta_slot = next_buf + (3 if chunk and not is_cp else 0)
+    history_slot = _conv_history_slot(raw_beta_slot + int(bool(fold_beta)), conv_history, is_varlen, has_in_prefix, chunk)
     est_tasks = (num_cubes * 3) * (10 + (3 if is_recompute else 0) + n_cp_stages) + 128
     if fold_beta:
         est_tasks += 3 * num_vecs
@@ -1493,8 +1516,9 @@ def build_kda950_bwd_plan(
                 BWD_BUF_Q, BWD_BUF_K, BWD_BUF_V,
                 BWD_BUF_W_CONV_Q, BWD_BUF_W_CONV_K, BWD_BUF_W_CONV_V,
                 cu_slot, r0_conv_state, KDA950_INVALID_BUF,
-                *dest,
+                *dest, history_slot,
             ],
+            extra_u64=[0, 0, 0, 0, 0, conv_history or 0],
             tiling_bytes=sc_til,
         )
         sc_off = pb.add_record(sc_rec)
@@ -1851,7 +1875,10 @@ def build_kda950_bwd_plan(
     # Varlen uses HT=4, BT=28 -> N_TB=8 gives 3*(H/4)*8 = 192 tasks (exact 3 tasks/AIV across 64 AIVs).
     # dwPartial aliases dead BWD_BUF_DQ_RAW (size H*S*128*4B >> N_TB*12*H*128*4B for S >= 96).
     dense_wide_conv = (not is_varlen) and (num_heads % 2 == 0)
-    if dense_wide_conv and seq_len >= 512 and num_heads >= 16:
+    if conv_history is not None:
+        # One owner writes dHistory and all four weight gradients for a head.
+        conv_bwd_ntb = 1
+    elif dense_wide_conv and seq_len >= 512 and num_heads >= 16:
         conv_bwd_ntb = 4
     elif (not dense_wide_conv) and seq_len >= 512 and num_heads >= 16 and (num_heads % 4 == 0):
         conv_bwd_ntb = 8
@@ -1973,9 +2000,9 @@ def build_kda950_bwd_plan(
                 BWD_BUF_D_O_NORM_W_PART, BWD_BUF_DO_NORM_W_OUT,
                 BWD_BUF_WORKSPACE, BWD_BUF_DA_LOG_OUT, BWD_BUF_DDT_BIAS_OUT,
                 KDA950_INVALID_BUF,
-                conv_bwd_state_slot,  # 25: cpConvStateIn
+                conv_bwd_state_slot, history_slot,
             ],
-            extra_u64=[0, total_chunks, gate_part_off, dt_bias_part_off, num_vecs],
+            extra_u64=[0, total_chunks, gate_part_off, dt_bias_part_off, num_vecs, conv_history or 0],
             tiling_bytes=conv_bwd_til,
         )
         conv_bwd_off = pb.add_record(conv_bwd_rec)
@@ -2172,7 +2199,7 @@ def build_kda950_bwd_plan(
                 cp_conv_s,
                 BWD_BUF_DQ_OUT, BWD_BUF_DK_OUT, BWD_BUF_DV_OUT,
                 cp_send_s, cp_recv_s,
-                *beta_bufs,
+                *(beta_bufs or [KDA950_INVALID_BUF] * 7), history_slot,
             ],
             tiling_bytes=halo_bwd_til,
         )

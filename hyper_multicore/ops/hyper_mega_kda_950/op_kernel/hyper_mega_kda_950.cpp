@@ -35,6 +35,7 @@
 #else
 #include "common/mega_kda/kda950_outer_fwd.h"
 #include "common/mega_kda/kda950_outer_bwd.h"
+#include "common/mega_kda/kda950_conv_state.h"
 #include "common/mega_kda/kda950_beta_fold.h"
 #include "arch35/fla_npu/kda/chunk_kda_fwd_prepare/op_kernel/arch35/chunk_kda_fwd_prepare_vec.h"
 #endif
@@ -254,6 +255,17 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     return this->input_list[idx];
   }
 
+#ifndef __DAV_CUBE__
+  template <bool BWD>
+  __aicore__ inline void RunStateConv(const Kda950SubtaskRecord &rec, const Kda950ShortConvTiling &t,
+                                      uint32_t worker, uint32_t workers) {
+    constexpr uint32_t slots = BWD ? 27U : 13U;
+    GM_ADDR inputs[slots];
+    for (uint32_t i = 0; i < slots; ++i) inputs[i] = BufPtr(rec.buf_idx[i]);
+    RunKda950StateConvAiv<BWD>(inputs, rec, t, worker, workers);
+  }
+#endif
+
   __aicore__ __attribute__((noinline)) void RunShortConvSilu(const Kda950SubtaskRecord &rec,
                                                              uint32_t logicalWorker, uint32_t logicalWorkers) {
 #ifndef __DAV_CUBE__
@@ -262,6 +274,10 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     const bool isVarLen = (rec.flags & KDA950_SHORTCONV_FLAG_VARLEN) != 0U;
     const bool hasConvState = (rec.flags & KDA950_SHORTCONV_FLAG_HAS_CONV_STATE) != 0U;
     const bool storeFinalConv = (rec.flags & KDA950_SHORTCONV_FLAG_STORE_FINAL_CONV) != 0U;
+    if (rec.buf_idx[12] != KDA950_INVALID_BUF) {
+      RunStateConv<false>(rec, t, logicalWorker, logicalWorkers);
+      return;
+    }
     RunKda950ShortConvSiluAiv(
         BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
         BufPtr(rec.buf_idx[3]), BufPtr(rec.buf_idx[4]), BufPtr(rec.buf_idx[5]),
@@ -574,16 +590,20 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     const bool isVarLen = (rec.flags & KDA950_CONVBWD_FLAG_VARLEN) != 0U;
     const bool hasConvState = (rec.flags & KDA950_CONVBWD_FLAG_HAS_CONV_STATE) != 0U;
     const uint32_t numTokenBlocks = (t.reserved[0] > 1U) ? t.reserved[0] : 1U;
-    RunKda950ShortConvSiluBwdAiv(
-        BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
-        BufPtr(rec.buf_idx[3]), BufPtr(rec.buf_idx[4]), BufPtr(rec.buf_idx[5]),
-        BufPtr(rec.buf_idx[6]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
-        BufPtr(rec.buf_idx[9]),
-        BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]), BufPtr(rec.buf_idx[12]),
-        BufPtr(rec.buf_idx[13]), BufPtr(rec.buf_idx[14]), BufPtr(rec.buf_idx[15]),
-        BufPtr(rec.buf_idx[24]), BufPtr(rec.buf_idx[25]), hasConvState,
-        t.headOffset, t.headCount, t.totalHeads, t.seqLen, t.seqNum, isVarLen,
-        numTokenBlocks, logicalWorker, logicalWorkers);
+    if (rec.buf_idx[26] != KDA950_INVALID_BUF) {
+      RunStateConv<true>(rec, t, logicalWorker, logicalWorkers);
+    } else {
+      RunKda950ShortConvSiluBwdAiv(
+          BufPtr(rec.buf_idx[0]), BufPtr(rec.buf_idx[1]), BufPtr(rec.buf_idx[2]),
+          BufPtr(rec.buf_idx[3]), BufPtr(rec.buf_idx[4]), BufPtr(rec.buf_idx[5]),
+          BufPtr(rec.buf_idx[6]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
+          BufPtr(rec.buf_idx[9]),
+          BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]), BufPtr(rec.buf_idx[12]),
+          BufPtr(rec.buf_idx[13]), BufPtr(rec.buf_idx[14]), BufPtr(rec.buf_idx[15]),
+          BufPtr(rec.buf_idx[24]), BufPtr(rec.buf_idx[25]), hasConvState,
+          t.headOffset, t.headCount, t.totalHeads, t.seqLen, t.seqNum, isVarLen,
+          numTokenBlocks, logicalWorker, logicalWorkers);
+    }
 
     if ((rec.flags & KDA950_CONVBWD_FLAG_FUSE_BETA_BWD) != 0U) {
       RunKda950BetaSigmoidBwdAiv(
@@ -910,7 +930,7 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
         BufPtr(rec.buf_idx[9]),
         BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]), BufPtr(rec.buf_idx[12]),
         BufPtr(rec.buf_idx[13]), BufPtr(rec.buf_idx[14]),
-        t, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
+        BufPtr(rec.buf_idx[22]), t, hasInPrefix, hasOutSuffix, logicalWorker, logicalWorkers);
     if (rec.buf_idx[15] != KDA950_INVALID_BUF) {
       float normEps;
       UnpackTiling(rec.tiling_bytes + sizeof(t), normEps);

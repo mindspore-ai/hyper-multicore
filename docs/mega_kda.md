@@ -52,8 +52,8 @@ loss.backward()
 令 H 为头数，D 固定为 128，S 为本卡序列长度。输入都在同一 NPU 上。
 `q`、`k`、`v`、`g` 和 `g_out` 为 BF16，形状为 `[S, H*D]` 或 `[1, S, H*D]`。
 默认 `beta_mode="scalar"`，`beta` 的最后一维为 H。构造 `MegaKda` 时指定 `beta_mode="channel"` 可启用逐通道 beta，最后一维为 H*D。两种模式的其他维度均与 q 一致，输入为 BF16 logits。逐通道模式支持双低秩 F/G 投影。非连续输入会在入队前连续化。
-S 必须为正，启用上下文并行时每个 rank 至少提供 3 个 token。
-可选的 `cu_seqlens` 为全局文档边界，严格递增，从 0 到 `S * cp_size`，所有 rank 传相同内容。
+默认要求 S 为正，启用上下文并行时每个 rank 至少提供 3 个 token。若传入卷积初态且所有文档均为空，允许 S 为 0，返回空输出，反向梯度均为零。
+可选的 `cu_seqlens` 为全局文档边界，从 0 到 `S * cp_size`，所有 rank 传相同内容。默认要求严格递增。传入卷积初态时允许相邻边界相同，表示空文档。
 
 三个深度卷积权重各有 `H*D` 行、4 个抽头，可保留单例输入通道。
 归一化权重为 `[D]`。这些权重均使用 BF16。
@@ -65,6 +65,25 @@ S 必须为正，启用上下文并行时每个 rank 至少提供 3 个 token。
 后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
 可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
 训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
+
+**可选的 Q/K/V 卷积初态**
+
+`MegaKda.forward(initial_state=...)` 接受三元组 `(q_history, k_history, v_history)`。每个张量与输入同设备，使用 FP32，形状为 `[N, 4, H*128]`。也可沿第 1 维堆叠成一个 `[N, 3, 4, H*128]` 的张量。N 是全局文档数，包括空文档。省略 `cu_seqlens` 时 N 为 1。
+
+每篇文档的第 0 行为占位行，算子仅读取第 1～3 行。三行依次对应卷积之前的三个原始 token，从旧到新。初态只参与卷积，`MegaKdaChunk` 的注意力矩阵初态使用独立接口。
+
+```python
+# 两篇文档，Q/K/V 的最后一维均为 H*128
+states = tuple(torch.zeros(2, 4, H * 128, dtype=torch.float32, device=q_p.device,
+                           requires_grad=True) for _ in range(3))
+bounds = (0, 64, S * core.cp_size)
+y = core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=bounds, initial_state=states)
+d_initial_state = torch.autograd.grad(y, states, grad_outputs=torch.ones_like(y))
+```
+
+使用 `loss.backward()` 时可从三个叶张量的 `.grad` 取得相同形状的 FP32 梯度。占位行和空文档梯度均为零。需要零初态处的梯度时，请显式传入可求导的零张量。省略 `initial_state` 会沿用现有卷积路径。带初态时，前向按 FP32 累加，反向按参考卷积约定先将激活前的值舍入到 BF16，再以 FP32 计算 SiLU 导数。
+
+CP 模式下所有 rank 传入相同的全局初态。文档跨卡时，后续卡优先使用前卡真实 token 补齐窗口。若前卡只有 1 或 2 个该文档的 token，仍从显式初态补足余下位置。反向通过现有 Halo 将跨卡贡献返回，只有包含文档起点的 rank 保留该文档的初态梯度。需要在每个 rank 获取全部文档的梯度时，由调用方对这些梯度做一次 CP 组求和。`reduce_param_grads` 只控制参数梯度。
 
 **双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。Q/K/V、beta 与 O 保留在外部。
 

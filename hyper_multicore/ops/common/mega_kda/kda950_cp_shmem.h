@@ -361,7 +361,7 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
     GM_ADDR cpConvStateInAddr,
     GM_ADDR dqOutAddr, GM_ADDR dkOutAddr, GM_ADDR dvOutAddr,
     GM_ADDR commSend, GM_ADDR commRecv,
-    const Kda950CpShmemTiling &t, bool hasInPrefix, bool hasOutSuffix,
+    GM_ADDR historyGrad, const Kda950CpShmemTiling &t, bool hasInPrefix, bool hasOutSuffix,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
   using namespace AscendC;
   namespace tp = hyper_multicore::shmem::data_plane;
@@ -422,7 +422,24 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
         }
         PipeBarrier<PIPE_ALL>();
 
-        if (hasInPrefix && cpConvStateInAddr != nullptr && validLead > 0U) {
+        if (hasInPrefix && historyGrad != nullptr) {
+          // The stateful backward already computed the derivative of its
+          // three incoming rows. Transfer ownership to the previous rank.
+          const uint32_t width = t.totalHeads * D;
+          GlobalTensor<float> dh;
+          dh.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(historyGrad) + h * D);
+          Duplicate(t0, 0.0f, D);
+          PipeBarrier<PIPE_ALL>();
+          for (uint32_t w = 0; w < 3U; ++w) {
+            for (uint32_t i = 0; i < 3U; ++i) {
+              const uint32_t off = (w * 4U + 1U + i) * width;
+              DataCopy(outFp[(w * 3U + i) * D], dh[off], D);
+              PipeBarrier<PIPE_ALL>();
+              DataCopy(dh[off], t0, D);
+            }
+          }
+          PipeBarrier<PIPE_ALL>();
+        } else if (hasInPrefix && cpConvStateInAddr != nullptr && validLead > 0U) {
           for (uint32_t which = 0U; which < 3U; ++which) {
             // Load weights [128, 4] BF16 -> wTap[4, 128] FP32
             GlobalTensor<bfloat16_t> wGm;
@@ -580,6 +597,19 @@ __aicore__ __attribute__((noinline)) void RunKda950CpConvHaloBwdAiv(
               Cast(curBf[k * D], curFp[k * D], RoundMode::CAST_RINT, D);
               PipeBarrier<PIPE_ALL>();
               DataCopy(dGm, curBf[k * D], D);
+              PipeBarrier<PIPE_ALL>();
+            } else if (historyGrad != nullptr) {
+              // A one- or two-token suffix used history on both ranks.
+              const uint32_t tap = 1U + t.seqLen - t.lastSegStart + k;
+              const uint64_t doc = t.seqNum - 1U;
+              const uint64_t off = (((doc * 3U + which) * 4U + tap) * t.totalHeads + h) * D;
+              GlobalTensor<float> dh;
+              dh.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(historyGrad) + off, D);
+              DataCopy(curFp, dh, D);
+              PipeBarrier<PIPE_ALL>();
+              Add(curFp, curFp, rFp[(which * 3U + k) * D], D);
+              PipeBarrier<PIPE_ALL>();
+              DataCopy(dh, curFp, D);
               PipeBarrier<PIPE_ALL>();
             }
           }
