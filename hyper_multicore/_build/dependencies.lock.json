@@ -460,8 +460,8 @@
           },
           {
             "path": "hyper_multicore/ops/patches/kda_arch35/a8_bwd_state_transfer.patch",
-            "sha256": "1674fa7531c229cb6bff6b64a7db95d2d6178f2e504a9ae0cee3ae29f28f639a",
-            "purpose": "Load only the owned ZP rows during split-head backward CP state updates",
+            "sha256": "92d0dd9b05efc00bf6c91a8758f179f327b20774825a423ceda481387c1436d8",
+            "purpose": "Send split-head A8 FP32 increments directly to each owning AIV with CATLASS Fixpipe",
             "architectures": [
               "arch35"
             ]

@@ -1,8 +1,185 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+index bcf0afc..d71aefe 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+@@ -85,6 +85,36 @@ constexpr uint32_t CDHP_AIC_EV_MTE1_MTE2 = 6;  // MTE1（L1→L0）已读完 L1
+ // 用核内事件表达（每个 window 一个 id，set/wait 严格交替），不再占用核间 flag。
+ constexpr uint32_t CDHP_AIC_EV_FIX_MTE2 = 0;
+
++// The two output tiles share a CATLASS block (including its L0C ping-pong).
++// The first splits dH along V, the second splits P along K rows.
++struct CdhpStateTile {
++    bool isP;
++};
++
++template <class Base>
++struct CdhpStateCopy : Base {
++    template <class Dst>
++    struct CopyL0CToDst {
++        template <class Src>
++        __aicore__ inline void operator()(const Dst &tile, const Src &src, uint8_t unitFlag = 0)
++        {
++            using namespace Catlass::Gemm::Tile;
++            using Arch = Catlass::Arch::Ascend950;
++            LocalTensor<float> data(TPosition::VECCALC, tile.isP ? CDHP_STATE_HALF_BYTES : 0U,
++                                    CDHP_STATE_HALF_BYTES / sizeof(float));
++            // Fixpipe takes the full source shape and the per-AIV destination stride.
++            auto dims = tla::MakeShape(CDHP_CUBE_TILE_M, CDHP_CUBE_TILE_N);
++            auto stride = tla::MakeStride(tile.isP ? 128L : 64L, tla::Int<1>{});
++            auto dst = tla::MakeTensor(data, tla::MakeLayout(dims, stride, dims), Catlass::Arch::PositionUB{});
++            if (tile.isP) {
++                CopyL0CToUBTla<Arch, Src, decltype(dst), CopyL0CToUBMode::SPLIT_M>{}(dst, src, unitFlag);
++            } else {
++                CopyL0CToUBTla<Arch, Src, decltype(dst), CopyL0CToUBMode::SPLIT_N>{}(dst, src, unitFlag);
++            }
++        }
++    };
++};
++
+ template <typename DT>
+ class PreProcessBwdKernelMergedCube : public PreProcessBwdKernelMergedBase<DT, DT> {
+ public:
+@@ -132,6 +162,9 @@ public:
+             Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShape, L0TileShape, DT, DT, DT, void,
+                                                TileCopyColRowBf16>;
+
++        using BlockState = Catlass::Gemm::Block::BlockMmadTla<
++            DispatchPolicy, L1TileShape, L0TileShape, DT, DT, float, void, CdhpStateCopy<TileCopyColRow>>;
++
+         Catlass::Arch::Resource<ArchTag> resource;
+
+         const uint32_t kDim = static_cast<uint32_t>(this->tiling_.K);
+@@ -272,7 +305,13 @@ public:
+                     } else {
+                         CDHP_AIC_WAIT(sub, CdhpFlag(CDHP_FLAG_STATE_READY, win ^ 1u));
+                     }
+-                    if (this->MergeZp()) {
++                    if (this->StateToUb()) {
++                        // Same two 128-column tiles and K order as the GM path. STATE_READY from both
++                        // AIVs releases the previous UB results before the next pair of Fixpipe stores.
++                        RunGemm<BlockState, float, true>(resource, layoutCol2MK, layoutRow2MkVK, layoutKzVK,
++                                                         this->AOperAtAiv(sub, win), this->BOperAtAiv(sub, win),
++                                                         nullptr, kDim, vDim + kDim, twoM + kDim);
++                    } else if (this->MergeZp()) {
+                         // v20：B = [do; -dv; dH_bf | P_bf]（行主序 [2M+K, V+K]，行 0..2M 的右侧 K 列全 0）
+                         //   ⇒ 一次 MMAD 同时产出 inc（AB + Z）与 ZP = (-T1)@P_bf，C = [K, V+K]。
+                         //   dH_bf 与 P_bf 都由 AIV 在**同一个 window** 的 bOper 里写（P_bf 写在第四段），
+@@ -319,7 +358,7 @@ public:
+ private:
+     // 与仓内 chunk_bwd_dv_local_cube.h 一致：BlockMmad 在每次调用时构造（复用同一 resource）
+     // CElem：输出平面的元素类型（float = FP32 中间平面，DT = 直接落模型 dtype）
+-    template <typename Block, typename CElem, typename Resource, typename LayoutA, typename LayoutB,
++    template <typename Block, typename CElem, bool ToUb = false, typename Resource, typename LayoutA, typename LayoutB,
+               typename LayoutC>
+     __aicore__ inline void RunGemm(Resource &resource, LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GM_ADDR a,
+                                    GM_ADDR b, GM_ADDR c, uint32_t m, uint32_t n, uint32_t k)
+@@ -339,19 +378,26 @@ private:
+         AscendC::GlobalTensor<CElem> gC;
+         gA.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(a));
+         gB.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(b));
+-        gC.SetGlobalBuffer(reinterpret_cast<__gm__ CElem *>(c));
++        if constexpr (!ToUb) {
++            gC.SetGlobalBuffer(reinterpret_cast<__gm__ CElem *>(c));
++        }
+         for (uint32_t m0 = 0; m0 < m; m0 += CDHP_CUBE_TILE_M) {
+             const uint32_t mTile = (m - m0 < CDHP_CUBE_TILE_M) ? (m - m0) : CDHP_CUBE_TILE_M;
+             for (uint32_t n0 = 0; n0 < n; n0 += CDHP_CUBE_TILE_N) {
+                 const uint32_t nTile = (n - n0 < CDHP_CUBE_TILE_N) ? (n - n0) : CDHP_CUBE_TILE_N;
+                 auto tensorA = tla::MakeTensor(gA, layoutA, Catlass::Arch::PositionGM{});
+                 auto tensorB = tla::MakeTensor(gB, layoutB, Catlass::Arch::PositionGM{});
+-                auto tensorC = tla::MakeTensor(gC, layoutC, Catlass::Arch::PositionGM{});
+                 auto blockA = GetTile(tensorA, tla::MakeCoord(m0, 0), tla::MakeShape(mTile, k));
+                 auto blockB = GetTile(tensorB, tla::MakeCoord(0, n0), tla::MakeShape(k, nTile));
+-                auto blockC = GetTile(tensorC, tla::MakeCoord(m0, n0), tla::MakeShape(mTile, nTile));
+                 Catlass::GemmCoord shape{mTile, nTile, k};
+-                block(blockA, blockB, blockC, shape);
++                if constexpr (ToUb) {
++                    CdhpStateTile dst{n0 != 0U};
++                    block(blockA, blockB, dst, shape);
++                } else {
++                    auto tensorC = tla::MakeTensor(gC, layoutC, Catlass::Arch::PositionGM{});
++                    auto blockC = GetTile(tensorC, tla::MakeCoord(m0, n0), tla::MakeShape(mTile, nTile));
++                    block(blockA, blockB, blockC, shape);
++                }
+             }
+         }
+     }
 diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
-index 4345698..137e7ca 100644
+index 4345698..0268620 100644
 --- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
 +++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
-@@ -997,20 +997,22 @@ private:
+@@ -353,6 +353,11 @@ public:
+     __aicore__ inline void InitBuffer(TPipe *pipe)
+     {
+         pipe_ = pipe;
++        // First allocation matches the Cube Fixpipe offsets. Each split AIV holds half the
++        // two rolling states, freeing exactly the space for the two FP32 increments.
++        if (this->StateToUb()) {
++            pipe_->InitBuffer(stateIncrements_, 2U * CDHP_STATE_HALF_BYTES);
++        }
+         pipe_->InitBuffer(s0F32_, CDHP_SCRATCH_ELEMS * sizeof(float));
+         pipe_->InitBuffer(s1F32_, CDHP_SCRATCH_ELEMS * sizeof(float));
+         pipe_->InitBuffer(s2F32_, CDHP_SCRATCH_ELEMS * sizeof(float));
+@@ -367,11 +372,8 @@ public:
+         pipe_->InitBuffer(gDT_, 256 * sizeof(DT));
+         pipe_->InitBuffer(gF32_, 256 * sizeof(float));
+         pipe_->InitBuffer(decayF32_, 256 * sizeof(float));
+-        // v5（参考 ChunkFwdH）：dH 的 rolling state 常驻 UB（K=V=128 → 64 KiB），
+-        // 每 chunk 只把模型 dtype 操作数写回 GM，不再每 chunk 经 GM workspace 读写 fp32 状态。
+-        pipe_->InitBuffer(dhStateF32_, 128u * 128u * sizeof(float));
+-    // v11：P 的 fp32 状态同样常驻 UB（K=K=128 → 64 KiB），不再走 PAt GM 平面往返
+-    pipe_->InitBuffer(pStateF32_, 128u * 128u * sizeof(float));
++        pipe_->InitBuffer(dhStateF32_, this->tiling_.K * ECols() * sizeof(float));
++        pipe_->InitBuffer(pStateF32_, PRows() * this->tiling_.K * sizeof(float));
+         for (uint32_t s = 0; s < CDHP_UB_SLOT_NUM; ++s) {
+             SetFlag<HardEvent::V_MTE2>(s);    // 搬入槽 credit 预置
+             SetFlag<HardEvent::MTE3_V>(s);    // 搬出槽 credit 预置
+@@ -863,7 +865,7 @@ private:
+         // v5：dH 的状态常驻 UB（dhStateF32_），这里只把它清零（初值 0）；
+         // P 的初值（单位阵）在首 chunk 的 StageStateStore 里内联生成并落 GM 平面。
+         LocalTensor<float> dhState = dhStateF32_.Get<float>();
+-        Duplicate(dhState, 0.0f, kDim * vDim);
++        Duplicate(dhState, 0.0f, kDim * ECols());
+         PipeBarrier<PIPE_V>();
+         // v18（照 arch22 的 v14 平移过来）：两份操作数平面（aOper / bOper）与 slot 里的 -K̄ 在**每个 head
+         // 开始时**整体清 0（一个 head 只做一轮，代价可忽略）。之后 StageV0 只写有效行：一个 head 里第一个
+@@ -978,17 +980,26 @@ private:
+         SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+         WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+         PipeBarrier<PIPE_V>();
+-        // v12：E 链与 P 链**按 tile 合并成一趟**，并把三条链上平面（AB / Z / ZP）一次性排进 MTE2：
+-        //   * 改造前：先把 AB/Z 两个平面按 32 行 tile 成对下发、等到齐后做 dH 的 VF；P 链的 ZP 是
+-        //     另一个循环，它的搬运完全排在 dH 的 VF 之后 ⇒ P 链的 ZP 载入与 dH 的 VF 串行、无法重叠；
+-        //   * 改造后：每个 tile 先下发 3 笔（AB/Z/ZP）再统一等，两个 VF 共用同一份已到齐的操作数，
+-        //     MTE2 队列深度从 2 提到 3，且 P 链不再等前一个循环收尾。
+-        // 第三个 fp32 缓冲复用 V0 的 do 平面（s3F32_）：StageState 与 StageV0 在同一轮里**串行**，
+-        // 且 StageV0 排在 StageState 之后，因此这块 UB 在 StageState 期间是空闲的，不需要新增 UB。
+-        // 三条链的常驻状态（dH / P fp32）都在 UB 里，模型 dtype 操作数在 StageStateStore / 本 Stage
+-        // 统一落盘；首 chunk 的 P_prev = I 由 CDHP_InitIdentityVF 内联生成。
++        // Z_READY waits on MTE2. The MTE2 -> V event above also orders the UB consumers.
+         LocalTensor<float> dhState = dhStateF32_.Get<float>();
+         LocalTensor<float> pState = pStateF32_.Get<float>();
++        if (this->StateToUb()) {
++            // Both complete half-planes are already resident. Keep the same per-element
++            // FP32 multiply/add and round only when storing the next Cube operands.
++            auto inc = stateIncrements_.Get<float>();
++            CDHP_V3AccumVF(UbPtr(dhState), UbPtr(inc), UbPtr(decayF), 0, kDim, ECols());
++            if (isFirstChunk) {
++                CDHP_InitIdentityVF(UbPtr(pState), PR0(), PRows(), kDim);
++            }
++            CDHP_V3AccumVF(UbPtr(pState), UbPtr(inc) + CDHP_STATE_HALF_BYTES / sizeof(float),
++                           UbPtr(decayF), PR0(), PRows(), kDim);
++            const uint32_t stride = this->PBfRowStride();
++            for (uint32_t row = 0; row < PRows(); row += CDHP_VEC_TILE) {
++                auto dst = this->PBfAt(window ^ 1U) + static_cast<uint64_t>(PR0() + row) * stride * sizeof(DT);
++                StoreTileModel(pState[row * kDim], dst, CDHP_VEC_TILE, kDim, stride);
++            }
++            return;
++        }
+         for (uint32_t r0 = 0; r0 < kDim; r0 += CDHP_VEC_TILE) {
+             const uint32_t tileRows = MinV(CDHP_VEC_TILE, kDim - r0);
+             // v13：Cube 已经把 AB + Z 一次算成一份 [K,V] FP32（inc），这里只读一份而不是两份
+@@ -997,20 +1008,22 @@ private:
              // v19：E 链只读自己那一半 V 列（UB 内是紧凑 tile）；v20：合并 ZP 后平面行距是 V+K。
              IssueLoadPlaneTile(incF, this->AbAt(window), r0, EC0(), tileRows, ECols(), this->AbRowStride(),
                                 CDHP_EV_LOAD1);
@@ -33,3 +210,37 @@ index 4345698..137e7ca 100644
                  const uint32_t pLocal = r0 - PR0();
                  // P_new = decayK ⊙ P_old + ZP；首 chunk 的 P_old = I 内联生成
                  if (isFirstChunk) {
+@@ -1070,6 +1083,7 @@ private:
+
+     AscendC::TPipe *pipe_ = nullptr;
+     uint32_t ubSlot_ = 0;   // model dtype 暂存区双槽轮转（槽号同时用作该槽的事件 id）
++    AscendC::TBuf<AscendC::TPosition::VECCALC> stateIncrements_;
+     AscendC::TBuf<AscendC::TPosition::VECCALC> s0F32_;
+     AscendC::TBuf<AscendC::TPosition::VECCALC> s1F32_;
+     AscendC::TBuf<AscendC::TPosition::VECCALC> s2F32_;
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
+index 452e6ac..460c7cd 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/pre_process_bwd_kernel_merged_common.h
+@@ -27,6 +27,9 @@ using namespace AscendC;
+
+ namespace CP {
+
++// One 128x64 FP32 dH increment followed by one 64x128 FP32 P increment per AIV.
++constexpr uint32_t CDHP_STATE_HALF_BYTES = 128U * 64U * sizeof(float);
++
+ // 本核（工作组）在一次 launch 内负责的任务集合。
+ // 分核规则来自 stage 合同 §5：
+ //   - splitMode == BY_HEAD：仅按 head 连续分核，本核遍历该 head 的全部列 tile；
+@@ -108,6 +111,11 @@ public:
+         return subBlockIdx_;
+     }
+
++    __aicore__ inline bool StateToUb() const
++    {
++        return HalfSplit() && MergeZp() && tiling_.K == 128 && tiling_.V == 128;
++    }
++
+     __aicore__ inline bool HalfSplit() const
+     {
+         return halfSplit_ != 0;
