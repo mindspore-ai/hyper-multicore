@@ -1,0 +1,35 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+index 4345698..137e7ca 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+@@ -997,20 +997,22 @@ private:
+             // v19：E 链只读自己那一半 V 列（UB 内是紧凑 tile）；v20：合并 ZP 后平面行距是 V+K。
+             IssueLoadPlaneTile(incF, this->AbAt(window), r0, EC0(), tileRows, ECols(), this->AbRowStride(),
+                                CDHP_EV_LOAD1);
+-            // 注意：ZP 的搬运必须和 inc **成对提前下发**（分属两个循环会让 MTE2 队列重新变浅，
+-            // 实测掉 ~5%）。未拆分时每个 tile 都要用；拆分时只有属于本半区的 tile 才用它，多取的那两笔
+-            // 只是白读一次（后续可以在 halfSplit 打开时再优化成按需下发）。
+-            // v20：ZP 与 inc 共平面（列 V 起、行距 V+K）；未合并时仍是独立的 [K,K] 平面（列 0、行距 K）。
+-            IssueLoadPlaneTile(zpF, this->ZpAt(window), r0, this->ZpCol0(), tileRows, kDim, this->ZpRowStride(),
+-                               CDHP_EV_LOAD3);
++            // Keep both loads in flight when this AIV owns the P tile.
++            const bool ownsP = r0 >= PR0() && r0 < PR0() + PRows();
++            if (ownsP) {
++                IssueLoadPlaneTile(zpF, this->ZpAt(window), r0, this->ZpCol0(), tileRows, kDim,
++                                   this->ZpRowStride(), CDHP_EV_LOAD3);
++            }
+             WaitPlaneLoad(CDHP_EV_LOAD1);
+-            WaitPlaneLoad(CDHP_EV_LOAD3);
++            if (ownsP) {
++                WaitPlaneLoad(CDHP_EV_LOAD3);
++            }
+             // dH_new = decayK ⊙ dH_old + (AB + Z)：单项累加，直接复用 P 链的 V3Accum
+             CDHP_V3AccumVF(UbPtr(dhState) + static_cast<uint64_t>(r0) * ECols(), UbPtr(incF), UbPtr(decayF),
+                            static_cast<uint16_t>(r0), static_cast<uint16_t>(tileRows),
+                            static_cast<uint16_t>(ECols()));
+             // P 链只处理本 AIV 负责的 K 行（[PR0, PR0+PRows)），未拆分时就是整段。
+-            if (r0 >= PR0() && r0 < PR0() + PRows()) {
++            if (ownsP) {
+                 const uint32_t pLocal = r0 - PR0();
+                 // P_new = decayK ⊙ P_old + ZP；首 chunk 的 P_old = I 内联生成
+                 if (isFirstChunk) {

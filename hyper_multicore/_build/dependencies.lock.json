@@ -459,6 +459,14 @@
             ]
           },
           {
+            "path": "hyper_multicore/ops/patches/kda_arch35/a8_bwd_state_transfer.patch",
+            "sha256": "1674fa7531c229cb6bff6b64a7db95d2d6178f2e504a9ae0cee3ae29f28f639a",
+            "purpose": "Load only the owned ZP rows during split-head backward CP state updates",
+            "architectures": [
+              "arch35"
+            ]
+          },
+          {
             "path": "hyper_multicore/ops/patches/kda_arch35/a1_compensated_scan.patch",
             "sha256": "c64078d1b471be91b2a2520a06208242086e0d7302c0ce8c178c119f7943710a",
             "purpose": "Apply compensated FP32 summation to the per-feature natural log gate prefix",
