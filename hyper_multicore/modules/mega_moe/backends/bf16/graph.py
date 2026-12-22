@@ -13,14 +13,13 @@
 # limitations under the License.
 """FX operators for BF16 push MegaMoE with explicit per-forward tensors."""
 
-from itertools import count
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
 
 import torch
 from torch import Tensor
 
+from ..graph import executor_handle, resolve_executor
 from .autograd import (
     _SavedBackwardState, _backward_with_state, _execute_mega_moe_without_autograd, _native_weight_operand,
 )
@@ -32,26 +31,10 @@ if TYPE_CHECKING:
 # pylint: disable=protected-access
 
 
-_next_id = count()
-_executors = WeakValueDictionary()
-
-
-def register_executor(executor: "MegaMoeExperts") -> tuple[int, Tensor]:
-    """Register an executor and return its ID and CPU tensor handle."""
-    # A tensor input lets blocks share a compiled graph across different executors.
-    executor_id = next(_next_id)
-    _executors[executor_id] = executor
-    return executor_id, torch.tensor(executor_id, dtype=torch.int64, device="cpu")
-
-
 def forward_fx(executor: "MegaMoeExperts", x: Tensor, ids: Tensor, probs: Tensor,
                weights: tuple[Tensor, Tensor]) -> Tensor:
     """Return the model output, leaving all training state to autograd."""
-    if torch.compiler.is_compiling():
-        handle = executor._fx_handle
-    else:
-        # A symbolic make_fx trace creates its own fake tensor from the ID.
-        handle = torch.scalar_tensor(executor._fx_id, dtype=torch.int64, device="cpu")
+    handle = executor_handle(executor)
     output, _ = _forward(
         x, ids, probs, *weights, handle, executor.num_experts, executor.intermediate_size,
     )
@@ -65,7 +48,7 @@ def _forward(
 ) -> tuple[Tensor, list[Tensor]]:
     """Run routed experts and return the output and saved backward state."""
     del experts, intermediate  # The fake implementation uses these shape hints.
-    executor = _executors[handle.item()]
+    executor = resolve_executor(handle)
     if executor.precision != "bf16" or not executor.apply_probs_before_fc2 or executor._planner is not None:
         raise ValueError("MegaMoE FX requires BF16 without expert placement and with pre-FC2 router weights")
 
@@ -120,7 +103,7 @@ def _backward(
     """Compute gradients using activations and routing state from the forward op."""
     dispatch, up, activation, mapping, groups, *offsets, schedule = state
     plan_tokens = int(schedule[0])
-    executor = _executors[handle.item()]
+    executor = resolve_executor(handle)
     hidden = dy.reshape(-1, executor.hidden_size)
     resources = executor._get_execution_resources(hidden)
     plan = resources.plan_for_tokens(plan_tokens, hidden.device)

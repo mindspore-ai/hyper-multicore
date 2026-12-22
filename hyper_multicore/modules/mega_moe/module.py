@@ -36,7 +36,7 @@ from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningO
 from ..module import MulticoreModule
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
-from .backends.bf16.graph import register_executor as _register_fx_executor
+from .backends.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
@@ -123,6 +123,43 @@ def _validate_expert_options(precision, numerics_options, tuning_options):
     return numerics, tuning
 
 
+def _shared_preparations(resources, shared_tilings, hidden_flat):
+    """Bind shared buffer preparation to the applicable routing phase."""
+    prepare_execution = None
+    prepare_local = None
+    # A replica graph needs the physical slot count selected by prepare_route.
+    if shared_tilings is not None and not resources.spec.device_replica_planner:
+        bounded = resources.spec.route_mode == "bounded_device"
+        indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
+        if bounded or indexed_pull:
+            prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
+        if bounded:
+            prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+    return prepare_execution, prepare_local
+
+
+def _execution_precision(precision, shared_intermediate_size):
+    """Block FP8 changes routed weight storage while retaining the MX schedule."""
+    if precision != "block_fp8":
+        return precision
+    if shared_intermediate_size is not None:
+        raise ValueError("Block FP8 currently supports routed experts only")
+    return "mxfp8"
+
+
+def _resolve_token_reduction(numerics, tuning, defaults):
+    """Choose the reduction order compatible with the placement planner."""
+    if isinstance(tuning.expert_placement, MoonEPPlanner):
+        if numerics.token_reduction not in (None, "default"):
+            raise ValueError("MoonEPPlanner requires Top8 slot order, not expert_order_fp32")
+        numerics = replace(numerics, token_reduction="default")
+    elif numerics.token_reduction is None:
+        numerics = replace(numerics, token_reduction=defaults.numerics_options.token_reduction)
+    if numerics.token_reduction not in ("default", "expert_order_fp32"):
+        raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
+    return numerics
+
+
 def _resolve_expert_options(precision, activation, numerics_options, tuning_options, preset, recompute, *, shared):
     """Validate options that bind numerical semantics and scheduling for the module."""
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
@@ -139,14 +176,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         indexed = indexed and _supports_indexed_replica(tuning)
         if tuning_options.device_route_receive_factor is None:
             tuning = replace(tuning, device_route_receive_factor=None)
-    if isinstance(tuning.expert_placement, MoonEPPlanner):
-        if numerics.token_reduction not in (None, "default"):
-            raise ValueError("MoonEPPlanner requires Top8 slot order, not expert_order_fp32")
-        numerics = replace(numerics, token_reduction="default")
-    elif numerics.token_reduction is None:
-        numerics = replace(numerics, token_reduction=defaults.numerics_options.token_reduction)
-    if numerics.token_reduction not in ("default", "expert_order_fp32"):
-        raise ValueError('token_reduction must be "default" or "expert_order_fp32"')
+    numerics = _resolve_token_reduction(numerics, tuning, defaults)
     scheduler = validate_schedule_options(
         tuning.scheduler, defaults=defaults.tuning_options.scheduler, shared=shared,
         replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
@@ -492,7 +522,7 @@ class MegaMoeExperts(MulticoreModule):
                 Disjoint PP/DP groups bootstrap independently. Only one ordered EP membership
                 can be active in SHMEM per process. Its size determines the local expert count.
                 May be omitted for a standalone single-rank process.
-            precision: ``"bf16"`` for standard weights or ``"mxfp8"`` for external MX roots.
+            precision: ``"bf16"`` for standard weights or ``"mxfp8"`` / ``"block_fp8"`` for external MX roots.
             activation: Immutable algorithm parameters. None selects ordinary SwiGLU.
                 SiTUGLUParameters requires an arch22 or arch35 BF16 backend.
             numerics_options: Probability placement, token reduction and partial-gradient precision.
@@ -507,6 +537,8 @@ class MegaMoeExperts(MulticoreModule):
         Numerical choices and tuning options are fixed for this instance.
         Construct another executor to change them.
         """
+        self._weight_precision = precision
+        precision = _execution_precision(precision, shared_intermediate_size)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,
@@ -577,7 +609,7 @@ class MegaMoeExperts(MulticoreModule):
     @property
     def precision(self) -> str:
         """Return the precision fixed by this executor's resource configuration."""
-        return self._resource_group.specification["precision"]
+        return self._weight_precision
 
     @property
     def activation(self) -> SwiGLUParameters | SiTUGLUParameters:
@@ -721,7 +753,7 @@ class MegaMoeExperts(MulticoreModule):
             shape1, shape2 = tuple(weight1.shape), tuple(weight2.shape)
         except (AttributeError, TypeError, ValueError) as error:
             raise _InvalidExpertWeights("expert_weights must contain two tensors") from error
-        if self.precision == "mxfp8":
+        if self.precision in ("mxfp8", "block_fp8"):
             try:
                 prepared = self._backend.prepare_weights(self, expert_weights, hidden_states)
                 if self._planner is not None and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
@@ -858,9 +890,9 @@ class MegaMoeExperts(MulticoreModule):
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
-        if weight_grad_buffers is not None and self.precision != "mxfp8":
+        if weight_grad_buffers is not None and self.precision == "bf16":
             raise ValueError("Weight gradient destinations require MXFP8 MegaMoE")
-        if routed_up_offload is not None and self.precision != "mxfp8":
+        if routed_up_offload is not None and self.precision == "bf16":
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
@@ -886,11 +918,16 @@ class MegaMoeExperts(MulticoreModule):
         *,
         expert_weights: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        """Run BF16 experts through FX-capturable forward and backward operators.
+        """Run BF16 or Block FP8 experts through FX operators. Block FP8 accepts BF16 EIO weights.
 
         Requires pre-FC2 router weights and no expert placement. Keep this executor
         alive for every replay of the captured graph in the current process.
         """
+        if self.precision == "block_fp8":
+            # Keep the NPU runtime out of CPU-only imports of the public executor.
+            from .backends.mxfp8.fx import forward_fx as block_forward_fx  # pylint: disable=import-outside-toplevel
+
+            return block_forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
         return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
 
     def _reject_fused_input(self, hidden: torch.Tensor, error: Exception) -> None:
@@ -934,16 +971,7 @@ class MegaMoeExperts(MulticoreModule):
                     self._reject_fused_input(hidden_flat, error)
                     raise
                 tiling_error = error
-        prepare_execution = None
-        prepare_local = None
-        # A replica graph needs the physical slot count selected by prepare_route.
-        if shared_tilings is not None and not resources.spec.device_replica_planner:
-            bounded = resources.spec.route_mode == "bounded_device"
-            indexed_pull = resources.spec.fuse_token_permute and resources.spec.dispatch_mode == "pull"
-            if bounded or indexed_pull:
-                prepare_execution = partial(resources.prepare_forward, shared_tilings=shared_tilings)
-            if bounded:
-                prepare_local = partial(resources.prepare_bounded_shared, hidden_flat, shared_tilings)
+        prepare_execution, prepare_local = _shared_preparations(resources, shared_tilings, hidden_flat)
         if framework_callbacks:
             shared["framework_callbacks"] = framework_callbacks
         with prepare_expert_invocation(

@@ -329,8 +329,9 @@ def prepare_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.T
                     hidden: torch.Tensor) -> MXFP8ForwardWeights:
     """Resolve both routed forward axes once, before collective error agreement."""
     e, h, width = module.local_experts, module.hidden_size, module.intermediate_size
-    first = MXFP8ExpertWeightBinding(weights[0], (e, h, 2 * width))
-    second = MXFP8ExpertWeightBinding(weights[1], (e, width, h))
+    block_fp8 = getattr(module, "precision", "mxfp8") == "block_fp8"
+    first = MXFP8ExpertWeightBinding(weights[0], (e, h, 2 * width), block_fp8=block_fp8)
+    second = MXFP8ExpertWeightBinding(weights[1], (e, width, h), block_fp8=block_fp8)
     return _forward_weights(first, second, hidden)
 
 
