@@ -158,7 +158,7 @@ Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。�
 | --- | --- |
 | `source_ref` | 源码完整的 40 位提交号，或指向该提交的 `v版本号` 标签 |
 | `version` | 包内尚未在 PyPI 使用的公开版本，不含 `v` |
-| `build_url` | `https://repo.mindspore.cn/mindspore-ai/hyper-multicore/version/YYYYMM/YYYYMMDD/<build>_<commit>_newest/unified/`，可省略 `_newest` |
+| `build_url` | 从[构建归档](https://repo.mindspore.cn/mindspore-ai/hyper-multicore/version/)复制所选构建的 `unified/` 目录完整地址。相对路径为 `YYYYMM/YYYYMMDD/<build>_<commit>_newest/unified/`，可省略 `_newest` 后缀。 |
 | `wheels` | 用空格或逗号分隔准确文件名，不带目录或通配符。示例为 `hyper_multicore-VERSION-cp311-cp311-manylinux_2_34_aarch64.whl`，替换 VERSION 为实际版本 |
 
 1. 对照归档的构建和测试记录，核对摘要中的提交号、SoC、CANN 版本和各文件的 SHA-256。

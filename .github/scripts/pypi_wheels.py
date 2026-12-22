@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from packaging.utils import parse_wheel_filename
@@ -36,6 +37,7 @@ from pypi_wheel import PLATFORM, inspect_wheel
 PROJECT = "hyper-multicore"
 REPOSITORY = f"mindspore-ai/{PROJECT}"
 BUILD_ROOT = f"https://repo.mindspore.cn/mindspore-ai/{PROJECT}/version/"
+PYPI_ORIGIN = "https://pypi.org"
 DIST = Path("dist")
 SOURCE = Path("release-source")
 
@@ -145,7 +147,7 @@ def _summary(manifest: dict, blocked: list, issues: list, build: dict) -> None:
 
 def _publication_issues(version: str, blocked: list, build: dict) -> list[str]:
     """Show release blockers in previews and fail closed when requesting approval."""
-    index = requests.get(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=30, allow_redirects=False)
+    index = requests.get(f"{PYPI_ORIGIN}/pypi/{PROJECT}/{version}/json", timeout=30, allow_redirects=False)
     if index.status_code not in (200, 404):
         raise ValueError(f"Unexpected PyPI response {index.status_code}")
     issues = []
@@ -210,7 +212,7 @@ def _published_json(url: str, file_count: int = 0) -> dict:
 
 
 def _verify_signature(wheel: Path, version: str) -> None:
-    provenance = _published_json(f"https://pypi.org/integrity/{PROJECT}/{version}/{wheel.name}/provenance")
+    provenance = _published_json(f"{PYPI_ORIGIN}/integrity/{PROJECT}/{version}/{wheel.name}/provenance")
     expected = {"kind": "GitHub", "repository": REPOSITORY, "workflow": "publish-pypi.yml", "environment": "pypi"}
     bundles = provenance["attestation_bundles"]
     if not bundles or any(not b["attestations"] or not expected.items() <= b["publisher"].items() for b in bundles):
@@ -227,7 +229,7 @@ def _verify() -> None:
     """Compare the public release to the approved bytes and check each wheel without importing it."""
     version = os.environ["VERSION"]
     expected = json.loads(os.environ["MANIFEST"])
-    release = _published_json(f"https://pypi.org/pypi/{PROJECT}/{version}/json", len(expected))
+    release = _published_json(f"{PYPI_ORIGIN}/pypi/{PROJECT}/{version}/json", len(expected))
     files = {entry["filename"]: entry for entry in release["urls"]}
     if not expected or files.keys() != expected.keys():
         raise ValueError("PyPI file list differs from the approved list")
@@ -236,7 +238,8 @@ def _verify() -> None:
         entry = files[name]
         if entry["yanked"] or entry["digests"]["sha256"] != digest:
             raise ValueError(f"Unexpected PyPI record for {name}")
-        if not entry["url"].startswith("https://files.pythonhosted.org/"):
+        url = urlsplit(entry["url"])
+        if url.scheme != "https" or url.netloc != "files.pythonhosted.org" or not url.path:
             raise ValueError(f"Unexpected download location for {name}")
         wheel = DIST / name
         _download(entry["url"], wheel, digest)

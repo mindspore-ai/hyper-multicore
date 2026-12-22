@@ -124,9 +124,10 @@ class BuildChecks(unittest.TestCase):
         source = write(self.root / "README.md", readme)
         commit = "a" * 40
         description = PYPI.package_description(readme, commit, self.root)
-        repo = f"https://github.com/mindspore-ai/hyper-multicore/blob/{commit}"
-        raw = f"https://raw.githubusercontent.com/mindspore-ai/hyper-multicore/{commit}"
-        tree = f"https://github.com/mindspore-ai/hyper-multicore/tree/{commit}"
+        project = "mindspore-ai/hyper-multicore"
+        repo = f"https://github.com/{project}/blob/{commit}"
+        raw = f"https://raw.githubusercontent.com/{project}/{commit}"
+        tree = f"https://github.com/{project}/tree/{commit}"
         self.assertEqual(description, (
             f"[English]({repo}/README.en.md) [构建]({repo}/docs/build.md#默认构建) ![diagram]({raw}/docs/diagram.svg)\n"
             f'<source srcset="{raw}/small.png 1x, {raw}/large.png 2x"><a href="{tree}/docs">Docs</a>\n'
