@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .api import BasePlanner, ExpertPlacement, PlacementRequest
+from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 
 _BLOCK = 64
 
@@ -47,7 +48,7 @@ def _match(totals: np.ndarray, *, slack: int, fill: bool) -> np.ndarray | None:
     return quotas
 
 
-def _place(source: np.ndarray, *, aligned: bool) -> ExpertPlacement | None:
+def _place(source: np.ndarray, *, aligned: bool) -> tuple[np.ndarray, np.ndarray] | None:
     """Intersect each guest interval with source-major ranges of its logical expert."""
     ranks = len(source)
     totals = source.sum(axis=0)
@@ -81,7 +82,7 @@ def _place(source: np.ndarray, *, aligned: bool) -> ExpertPlacement | None:
     dispatch[:, 2 * dst + 1] = borrowed
     # One hot expert may serve several receivers.
     np.subtract.at(dispatch.T, 2 * expert, borrowed.T)
-    return ExpertPlacement(tuple((int(e),) for e in guests), dispatch.tolist())
+    return guests, dispatch
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,18 @@ class BF16MoonEPPlanner(BasePlanner):
         return f"align_to_64={self.align_to_64}"
 
     def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
+        arrays = self._arrays(request)
+        if arrays is None:
+            return None
+        guests, dispatch = arrays
+        return ExpertPlacement(tuple((int(e),) for e in guests), dispatch.tolist())
+
+    def validated_plan(self, request: PlacementRequest) -> ExpertExecutionPlan | None:
+        """Build the immutable executor plan directly from checked host arrays."""
+        arrays = self._arrays(request)
+        return None if arrays is None else _validate_arrays(request, *arrays)
+
+    def _arrays(self, request: PlacementRequest) -> tuple[np.ndarray, np.ndarray] | None:
         source = np.asarray(request.counts_by_source)
         ranks = len(request.counts_by_source)
         if not ranks or source.shape != (ranks, ranks):
@@ -117,3 +130,30 @@ class BF16MoonEPPlanner(BasePlanner):
             if placement is not None:
                 return placement
         return _place(source, aligned=False)
+
+
+def _validate_arrays(
+    request: PlacementRequest, guests: np.ndarray, dispatch: np.ndarray,
+) -> ExpertExecutionPlan | None:
+    """Reconstruct each source before publishing any single-guest quotas."""
+    ranks = len(request.counts_by_source)
+    if (guests.shape != (ranks,) or dispatch.shape != (ranks, 2 * ranks)
+            or guests.dtype != np.int64 or dispatch.dtype != np.int64):
+        raise ValueError("Invalid MoonEP quota array shape or dtype")
+    if ((guests < -1) | (guests >= ranks) | (guests == np.arange(ranks))).any():
+        raise ValueError("Invalid MoonEP guest ownership")
+    if dispatch.min() < 0 or dispatch.max() > 2**31 - 1:
+        raise ValueError("Invalid MoonEP physical quota")
+    assigned = dispatch[:, 1::2]
+    valid = guests >= 0
+    if assigned[:, ~valid].any() or dispatch.reshape(ranks, ranks, 2).sum(axis=(0, 2)).max() > 2**31 - 1:
+        raise ValueError("Invalid MoonEP empty slot or destination load")
+    restored = dispatch[:, ::2].copy()
+    np.add.at(restored.T, guests[valid], assigned[:, valid].T)
+    if not np.array_equal(restored, request.counts_by_source):
+        raise ValueError("MoonEP quotas must conserve each source and logical expert")
+    active = np.where(assigned.any(axis=0), guests, -1)
+    if not (active >= 0).any():
+        return None
+    return ExpertExecutionPlan(ExpertReplicaConfig(ranks, ranks, 1), request.counts_by_source,
+                               tuple(enumerate(active.tolist())), dispatch.tolist())

@@ -19,7 +19,9 @@ import numpy as np
 import pytest
 
 from hyper_multicore.experimental import BF16MoonEPPlanner, PlacementRequest
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _validated_plan
 from hyper_multicore.modules.mega_moe.hot_replica.placement import validate_quotas
+from hyper_multicore.modules.mega_moe.hot_replica.planner.bf16_moonep import _validate_arrays
 
 
 def _request(counts):
@@ -41,6 +43,7 @@ def test_conservation(size, aligned):
     assert policy.plan(replace(request, rank=size - 1)) == placement
     plan = validate_quotas(placement, request, slots=1)
     assert plan is not None
+    assert _validated_plan(policy, request, 1) == plan
     assert sum(plan.destination_loads) == request.total_rows
     if not aligned:
         assert max(plan.destination_loads) - min(plan.destination_loads) <= 1
@@ -79,3 +82,29 @@ def test_shape_and_count_guards():
             planner.plan(_request([[0, n], [2, 0]]))
     with pytest.raises(TypeError, match="bool"):
         BF16MoonEPPlanner(1)
+
+
+def test_array_validation():
+    """Equal aggregate sums cannot hide a wrong source, empty slot or owner."""
+    request = _request([[6, 0], [2, 0]])
+    guests = np.array([-1, 0], dtype=np.int64)
+    dispatch = np.array([[4, 0, 0, 2], [0, 0, 0, 2]], dtype=np.int64)
+    assert _validate_arrays(request, guests, dispatch) is not None
+    with pytest.raises(ValueError, match="ownership"):
+        _validate_arrays(request, guests[::-1], dispatch)
+    with pytest.raises(ValueError, match="dtype"):
+        _validate_arrays(request, guests, dispatch.astype(np.float32))
+    with pytest.raises(ValueError, match="conserve"):
+        _validate_arrays(request, guests, dispatch[::-1])
+    with pytest.raises(ValueError, match="empty slot"):
+        _validate_arrays(request, guests, dispatch[:, [0, 3, 2, 1]])
+    with pytest.raises(ValueError, match="physical quota"):
+        _validate_arrays(request, guests, -dispatch)
+
+
+def test_subclasses_still_use_public_contract():
+    class Custom(BF16MoonEPPlanner):
+        def plan(self, request):
+            return None
+
+    assert _validated_plan(Custom(), _request([[8, 0], [0, 0]]), 1) is None
