@@ -705,7 +705,8 @@ def build_kda950_fwd_plan(
 
     raw_beta_slot = next_buf + (2 if chunk and not is_cp else 0)
     n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
-    n_cp_stages = (8 + 3 * num_scan_rounds) if is_cp else 0
+    summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
+    n_cp_stages = (7 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
     est_tasks = (num_cubes * 3) * (6 + n_proj_stages + n_cp_stages) + 128
     est_events = (16 + n_proj_stages * 3 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
     pb = _PlanBuilder(num_cubes=num_cubes, max_tasks=est_tasks, max_events=max(2048, est_events))
@@ -916,10 +917,10 @@ def build_kda950_fwd_plan(
         if is_cp:
             cp_send_s, cp_recv_s, cp_conv_s, cp_hm_s, cp_tmpb_s, cp_h0_s = cp_slots
             ev_pre_unpack = ev_a1
-            if has_out_suffix:
+            for start, width in (summary_batches if has_out_suffix else ()):
                 pp_til, pp_ws = pack_cp_pre_process_fwd_tiling(
-                    head_offset=head_offset,
-                    head_count=head_count,
+                    head_offset=start,
+                    head_count=width,
                     total_heads=num_heads,
                     seq_len=seq_len,
                     bos=last_seg_start,
@@ -935,16 +936,7 @@ def build_kda950_fwd_plan(
                     extra_u64=[group_ws_off],
                     tiling_bytes=pp_til,
                 )
-                pp_off = pb.add_record(pp_rec)
-                ev_pre_unpack = pb.alloc_event(3 * cube_count)
-                pb.add_mix_stage(
-                    task_type=TaskType.TASK_KDA_FS_CP_TRANSITION,
-                    record_offset=pp_off,
-                    cube_begin=cube_begin,
-                    cube_count=cube_count,
-                    dep_event=ev_a1,
-                    trig_event=ev_pre_unpack,
-                )
+                ev_pre_unpack = exchange.add_summary(TaskType.TASK_KDA_FS_CP_TRANSITION, pp_rec, ev_pre_unpack)
 
             base_cp_flags = (
                 (KDA950_CP_FLAG_VARLEN if is_varlen else 0)
