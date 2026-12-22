@@ -309,7 +309,7 @@ def test_shared_row_quantization_keeps_the_original_dispatch_version(monkeypatch
 
 
 @pytest.mark.parametrize("name", ["before_fc2", "row_quant_input", "source_packet", "packet_row_offsets",
-                                  "packet_empty_credits", "indexed_moonep"])
+                                  "packet_empty_credits", "indexed_moonep", "replica_shared_qp"])
 def test_capability_rechecks_only_failures(monkeypatch, name):
     """A missing feature must not cache a failure or eagerly probe other ops."""
     require = _require_mxfp8_capability

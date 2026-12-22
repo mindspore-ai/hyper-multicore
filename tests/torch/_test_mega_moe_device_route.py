@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters, shmem
 from hyper_multicore.experimental import (
     CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
@@ -588,6 +588,8 @@ def test_mxfp8_replica_training():
                     policy = MegaMoeRecomputeOptions(activation=replay, permute=replay)
                     with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=policy)) as replica:
                         _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bound)
+                        expected_qps = int(os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8"))
+                        assert shmem.debug_state()["config"]["udma_qp_count"] == expected_qps
                     modes.append((dispatch, mode, replay))
     shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
                    for shape in ((2 * width, h), (h, width)))
@@ -626,7 +628,7 @@ def _check_indexed_moon(options, tuning, x, dy, roots, shared):
     options = dict(options, top_k=8, recompute_options=MegaMoeRecomputeOptions(
         permute=True, activation=True, shared="full"))
     tuning = replace(tuning, expert_placement=MoonEPPlanner(), device_route_receive_factor=None,
-                     forward_dispatch_dtype="mxfp8", device_route_token_bound=512, fuse_route_metadata=True)
+                     forward_dispatch_dtype=None, device_route_token_bound=512, fuse_route_metadata=None)
     experts = options["num_experts"]
     rank, world = dist.get_rank(), dist.get_world_size()
     balanced = _balanced_ids(256, 8, world, experts, rank)

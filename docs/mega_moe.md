@@ -99,9 +99,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
-使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 BF16 前向通信时使用基础配置。
-
-使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，默认保留 BF16 训练通信。显式指定 `forward_dispatch_dtype="mxfp8"` 可在有界 Push 下使用索引执行器，输出和 dX 始终按 Top8 选择顺序归约。
+使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 或 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 `forward_dispatch_dtype="bf16"` 时使用基础配置。MoonEPPlanner 的输出和 dX 始终按 Top8 选择顺序归约。
 `priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。

@@ -54,8 +54,12 @@ class TestTaskContracts(unittest.TestCase):
         self.assertEqual(record, pack_mx_gradient_return(*args, 8))
         self.assertEqual(struct.unpack("<55Q", record)[16:], args[3] + (1, 2, 3, 4) * 8)
         self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 58))
-        with self.assertRaisesRegex(ValueError, "four unowned"):
-            pack_mx_gradient_return(*args, 4)
+        for count, qps in ((2, (1, 1, 1, 1)), (4, (1, 2, 3, 1))):
+            packet = pack_mx_gradient_return(*args, count)
+            self.assertEqual(struct.unpack("<55Q", packet)[16:], args[3] + qps * 8)
+        for count in (1, 3, 6):
+            with self.assertRaisesRegex(ValueError, "QP"):
+                pack_mx_gradient_return(*args, count)
 
     @staticmethod
     def spec(mode: str = "push", weighted: bool = True) -> MegaMoeSpec:

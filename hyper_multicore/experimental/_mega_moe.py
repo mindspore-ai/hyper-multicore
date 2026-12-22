@@ -195,10 +195,10 @@ class MegaMoeTuningOptions:
             allocation. Only bounded_device requires a source token ceiling.
             For MXFP8 HotReplicaPlanner set device_route_receive_factor to infer the guest slots
             per rank, or replica_slots_per_rank to infer the multiplier.
-            Setting both fixes both budgets. With HotReplicaPlanner, UDMA and FC2
-            pre-weighting, bounded whole-expert MXFP8 inherits indexed Push from
-            aiv_bound. MoonEPPlanner retains BF16 by default. Request "mxfp8"
-            forward Dispatch to use bounded indexed Push with ordered Top8 reduction.
+            Setting both fixes both budgets. With UDMA and FC2 pre-weighting, both
+            planners inherit indexed MXFP8 Push from aiv_bound for bounded whole-expert
+            execution. MoonEPPlanner preserves ordered Top8 reduction. Explicitly set
+            forward_dispatch_dtype="bf16" for comparisons with BF16 communication.
             Explicit Pull or BF16 forward payloads keep the replica queues.
         replica_bank: "shared" leases one compatible bank across serial layers.
             "dedicated" reserves a separate bank for this executor's resource group.

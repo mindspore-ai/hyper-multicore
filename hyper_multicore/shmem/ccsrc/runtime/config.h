@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -53,8 +54,9 @@ struct Config {
 /**
  * @brief Load and validate the HYPER_MULTICORE_SHMEM_* Runtime variables.
  *
+ * @param default_udma_qp_count Per-root fallback for arch35 mte_udma when no QP count is configured.
  * @return A normalized Config, or ErrorCode::InvalidConfig for an invalid environment value.
  */
-Result<Config> LoadConfigFromEnvironment();
+Result<Config> LoadConfigFromEnvironment(std::optional<uint32_t> default_udma_qp_count = std::nullopt);
 
 }  // namespace hyper_multicore::shmem::runtime

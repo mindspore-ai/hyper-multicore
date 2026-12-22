@@ -1,6 +1,14 @@
-# HyperMulticore
+<!-- markdownlint-disable MD033 -->
+<h1 id="hypermulticore" align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hypermulticore-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hypermulticore-light.svg">
+    <img src="docs/images/hypermulticore-light.svg" alt="HyperMultiCore" width="477">
+  </picture>
+</h1>
 
-简体中文 | [English](README.en.md)
+<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
+<!-- markdownlint-enable MD033 -->
 
 HyperMulticore 是面向 Ascend NPU 的 megakernel 编程框架，用于将多个计算与通信操作组织到同一次
 kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel 启动，并为计算与通信重叠提供更细粒度的调度。
