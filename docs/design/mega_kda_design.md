@@ -112,7 +112,9 @@ flowchart LR
 | **A4** | `chunk_kda_bwd_prepare` | MIX 1:2 | `a4_bwd_prepare_arch35_logical_core.patch`：逻辑核化、token-major `do` 输入 | 0 处 |
 | **A5** | `chunk_gated_delta_rule_bwd_dhu` | MIX 1:2 | `a5_bwd_dhu_arch35_logical_core.patch`：逻辑核化、剥离 `dh0` 清零与 `SyncAll`（改前置纯 AIV Zero Task） | **剥离 1 处** |
 | **A6** | `chunk_kda_bwd_finalize` | MIX 1:2 | `a6_bwd_finalize_arch35_logical_core.patch`：逻辑核化、剥离外壳 `SyncAll`、退出 credit 严格配平、FP32 `betaEff` | **剥离 1 处** |
-| **A7/A8** | `pre_process_{fwd,bwd}_kernel_merged` | MIX 1:2 | `a7/a8_pre_process_*_arch35_logical_core.patch`：逻辑核化、token-major `do`、`commSend` 零拷贝直写、洁净退出。`doc_source_state.patch` 在文档传递起点跳过 M 的计算与写回 | 0 处 |
+| **A7/A8** | `pre_process_{fwd,bwd}_kernel_merged` | MIX 1:2 | `a7/a8_pre_process_*_arch35_logical_core.patch`：逻辑核化、token-major `do`、`commSend` 零拷贝直写、洁净退出。`doc_source_state.patch` 在文档传递起点跳过 M 的计算与写回。`hm_l1.patch` 让 T1 在 L1 内交接并重叠状态写回和预取 | 0 处 |
+
+A7 和 A8 仍在原来的位置将 T1 从 FP32 舍入为 BF16。A7 先发布 H，Cube 读取 W、H 并预取 K 时，两个 AIV 用独立的 UB 暂存区回写 M。第一个块和只计算 B 的路径沿用一次通知。A8 在两个 AIV 分担一个头、K 和 V 均为 128、块长为 64 的 BF16 路径复用同一份 W，按原来的两个 128 维分块依次累加。两个窗口各保留一份衰减向量，当前状态写回后即可通知 Cube，同时准备后续块的输入。工作区布局、跨卡数据格式及通信顺序保持不变。
 
 ---
 

@@ -1,0 +1,526 @@
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+index b415dd3..114faa1 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_cube.h
+@@ -230,6 +230,10 @@ public:
+         //   * Z_READY 由 AIC 给两个 sub 各 set 一次。
+         const bool half = this->HalfSplit();
+         const uint32_t subCount = half ? 1U : aivs;
++        if (this->StateToUb() && mDim == CHUNK && rounds == 1U && std::is_same_v<DT, bfloat16_t>) {
++            ProcessResident(resource, chunkNum);
++            return;
++        }
+         for (uint32_t r = 0; r < rounds; ++r) {
+             const uint32_t hBegin = r * aivs;
+             const uint32_t hEnd = (hBegin + aivs < activeHeads) ? (hBegin + aivs) : activeHeads;
+@@ -359,6 +363,160 @@ public:
+     }
+
+ private:
++    // D=128, chunk=64, two AIVs per head. Each L1 slot starts at 64 KiB.
++    // QW is loaded once as [128,128] column-major A. The same NZ bytes
++    // also expose W as the bottom 64 rows of a row-major B operand.
++    // Slots 3..6 also identify independent MTE2 -> MTE1 events.
++    enum L1Slot : uint32_t { NEG_K, QW, T1, B_TOP = 3, B_STATE, P_TOP, P_STATE };
++    static constexpr uint32_t DIM = 128;
++    static constexpr uint32_t CHUNK = 64;
++    static constexpr uint32_t SLOT_BYTES = 64 * 1024;
++    static constexpr uint32_t L0_BYTES = DIM * DIM * sizeof(DT);
++    static constexpr AscendC::FixpipeConfig T1_NZ = {AscendC::CO2Layout::NZ, false};
++    using Arch = Catlass::Arch::Ascend950;
++    using Row = Catlass::layout::RowMajor;
++    using Col = Catlass::layout::ColumnMajor;
++    using Copy = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, DT, Col, DT, Row, float, Row>;
++    using Mmad = Catlass::Gemm::Tile::TileMmadTla<Arch, DT, typename Copy::LayoutTagL1A>;
++    using Res = Catlass::Arch::Resource<Arch>;
++
++    template <typename Layout>
++    __aicore__ inline auto L1(Res &res, uint32_t slot)
++    {
++        return tla::MakeTensor(res.l1Buf.template GetBufferByByte<DT>(slot * SLOT_BYTES),
++                               tla::MakeLayout<DT, Layout>(DIM, DIM), Catlass::Arch::PositionL1{});
++    }
++
++    template <typename Layout>
++    __aicore__ inline auto Global(GM_ADDR addr, uint32_t rows, uint32_t cols)
++    {
++        GlobalTensor<DT> gm;
++        gm.SetGlobalBuffer(reinterpret_cast<__gm__ DT *>(addr));
++        return tla::MakeTensor(gm, tla::MakeLayout<DT, Layout>(rows, cols), Catlass::Arch::PositionGM{});
++    }
++
++    template <class Tile>
++    __aicore__ inline void LoadA(Res &res, const Tile &src, uint32_t slot)
++    {
++        auto dst = L1<typename Copy::LayoutTagL1A>(res, slot);
++        typename Copy::template CopyGmToL1A<Tile>{}(dst, src);
++    }
++
++    template <class Tile>
++    __aicore__ inline void LoadB(Res &res, const Tile &src, uint32_t slot)
++    {
++        auto dst = L1<typename Copy::LayoutTagL1B>(res, slot);
++        typename Copy::template CopyGmToL1B<Tile>{}(dst, src);
++        SetFlag<HardEvent::MTE2_MTE1>(slot);
++    }
++
++    template <bool First>
++    __aicore__ inline void Product(Res &res, uint32_t a, uint32_t b, uint32_t n, bool init)
++    {
++        constexpr uint32_t k = First ? CHUNK : DIM;
++        const uint32_t half = init ? 0U : 1U;
++        auto l0A = tla::MakeTensor(res.l0ABuf.template GetBufferByByte<DT>(half * L0_BYTES),
++            tla::MakeLayout<DT, typename Copy::LayoutTagL0A>(DIM, k), Catlass::Arch::PositionL0A{});
++        auto l0B = tla::MakeTensor(res.l0BBuf.template GetBufferByByte<DT>(half * L0_BYTES),
++            tla::MakeLayout<DT, typename Copy::LayoutTagL0B>(k, DIM), Catlass::Arch::PositionL0B{});
++        auto l0C = tla::MakeTensor(res.l0CBuf.template GetBufferByByte<float>(n * SLOT_BYTES),
++            tla::MakeLayoutL0C(DIM, DIM), Catlass::Arch::PositionL0C{});
++        if constexpr (First) {
++            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
++        } else if (n == 0 && !init) {
++            WaitFlag<HardEvent::FIX_MTE1>(EVENT_ID0);
++        }
++        if (n == 0) {
++            auto lhs = L1<typename Copy::LayoutTagL1A>(res, a);
++            typename Copy::CopyL1ToL0A{}(l0A, tla::GetTile(lhs, tla::MakeCoord(0, 0), tla::MakeShape(DIM, k)));
++        }
++        if constexpr (!First) {
++            WaitFlag<HardEvent::MTE2_MTE1>(b);
++        }
++        auto rhs = L1<typename Copy::LayoutTagL1B>(res, b);
++        typename Copy::CopyL1ToL0B{}(l0B, tla::GetTile(rhs, tla::MakeCoord(First ? CHUNK : 0U, 0),
++                                                       tla::MakeShape(k, DIM)));
++        SetFlag<HardEvent::MTE1_M>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
++        if constexpr (!First) {
++            if (n == 0 && init) {
++                WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
++            }
++        }
++        Mmad{}(l0C, l0A, l0B, init, 0);
++        SetFlag<HardEvent::M_MTE1>(half);
++        if constexpr (First) {
++            SetFlag<HardEvent::M_FIX>(EVENT_ID0);
++            WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
++            AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params{};
++            params.mSize = DIM;
++            params.nSize = DIM;
++            params.srcStride = DIM;
++            params.dstStride = DIM * 16U;
++            params.quantPre = QuantMode_t::F322BF16;
++            auto dst = res.l1Buf.template GetBufferByByte<DT>(T1 * SLOT_BYTES);
++            auto src = res.l0CBuf.template GetBufferByByte<float>(0);
++            AscendC::Fixpipe<DT, float, T1_NZ>(dst, src, params);
++            SetFlag<HardEvent::FIX_MTE1>(EVENT_ID0);
++            SetFlag<HardEvent::FIX_M>(EVENT_ID0);
++        } else if (!init) {
++            SetFlag<HardEvent::M_FIX>(EVENT_ID0);
++            WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
++            typename CdhpStateCopy<Copy>::template CopyL0CToDst<CdhpStateTile>{}(CdhpStateTile{n != 0U}, l0C);
++        }
++    }
++
++    __aicore__ inline void ProcessResident(Res &res, uint32_t chunks)
++    {
++        const bool both = !this->tiling_.bOnly;
++        for (uint32_t c = chunks; c > 0; --c) {
++            const uint32_t win = (c - 1U) & 1U;
++            const uint32_t slot = this->SlotOfWindowAiv(0, win);
++            auto k = Global<Col>(this->SlotAt(slot, this->SlotQBytes() + this->SlotWBytes()), DIM, CHUNK);
++            auto qw = Global<Col>(this->AOperAtAiv(0, win), DIM, DIM);
++            auto b = Global<Row>(this->BOperAtAiv(0, win), 2 * DIM, 2 * DIM);
++            for (uint32_t i = 0; i < this->AivPerBlock(); ++i) {
++                CDHP_AIC_WAIT(i, CdhpFlag(CDHP_FLAG_V0_READY, win));
++            }
++            LoadA(res, tla::GetTile(k, tla::MakeCoord(0, 0), tla::MakeShape(DIM, CHUNK)), NEG_K);
++            LoadA(res, tla::GetTile(qw, tla::MakeCoord(0, 0), tla::MakeShape(DIM, DIM)), QW);
++            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
++            LoadB(res, tla::GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(DIM, DIM)), B_TOP);
++            if (both) {
++                LoadB(res, tla::GetTile(b, tla::MakeCoord(0, DIM), tla::MakeShape(DIM, DIM)), P_TOP);
++            }
++            Product<true>(res, NEG_K, QW, 0, true);
++            for (uint32_t i = 0; i < this->AivPerBlock(); ++i) {
++                CDHP_AIC_WAIT(i, CdhpFlag(CDHP_FLAG_STATE_READY, win ^ 1U));
++            }
++            LoadB(res, tla::GetTile(b, tla::MakeCoord(DIM, 0), tla::MakeShape(DIM, DIM)), B_STATE);
++            if (both) {
++                LoadB(res, tla::GetTile(b, tla::MakeCoord(DIM, DIM), tla::MakeShape(DIM, DIM)), P_STATE);
++            }
++
++            // Keep both halves of A live in L0A. Accumulate K=128+128
++            // in exactly the same order as the original state GEMM.
++            WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
++            Product<false>(res, QW, B_TOP, 0, true);
++            Product<false>(res, T1, B_STATE, 0, false);
++            if (both) {
++                WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
++                Product<false>(res, QW, P_TOP, 1, true);
++                WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
++                Product<false>(res, T1, P_STATE, 1, false);
++            }
++            WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
++            WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
++            SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
++            WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
++            SetFlag<HardEvent::FIX_M>(EVENT_ID0);
++            WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
++            for (uint32_t i = 0; i < this->AivPerBlock(); ++i) {
++                CDHP_AIC_SET(i, CdhpFlag(CDHP_FLAG_Z_READY, win));
++            }
++        }
++    }
++
+     // 与仓内 chunk_bwd_dv_local_cube.h 一致：BlockMmad 在每次调用时构造（复用同一 resource）
+     // CElem：输出平面的元素类型（float = FP32 中间平面，DT = 直接落模型 dtype）
+     template <typename Block, typename CElem, bool ToUb = false, typename Resource, typename LayoutA, typename LayoutB,
+diff --git a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+index 512d06b..618c72f 100644
+--- a/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_bwd_kernel_merged/op_kernel/arch35/pre_process_bwd_kernel_merged_vector.h
+@@ -481,10 +481,17 @@ public:
+                 const uint32_t win = chunkIdx & 1u;
+                 // 链上准备：把"本 chunk 之前的"状态（首 chunk 即初值 0 / I）写成模型 dtype 操作数，
+                 // 并通知 Cube 可以开始 Z/ZP（STATE_READY 现在按 chunk 置位，取代原来的初值一次性置位）
+-                StageStateStore(win, c == 0);
++                if (c == 0 || !this->StateToUb()) {
++                    StageStateStore(win, c == 0);
++                }
+                 // 链上：等 Cube 的 Z/ZP，做 dH/P 的向量累加
+                 CDHP_AIV_WAIT(CdhpFlag(CDHP_FLAG_Z_READY, win));
+                 StageState(chunkIdx, win, c == 0);
++                // Release the next state before staging Q/K/W for c+2. The
++                // two windows are disjoint, and Z_READY guards reuse of win.
++                if (this->StateToUb() && c + 1U < chunkNum) {
++                    StageStateStore(win ^ 1U, false);
++                }
+                 // 链外：继续备 c+2 的 slot（同 window 的上一位消费者已让出）
+                 if (c + 2 < chunkNum) {
+                     const uint32_t nextIdx = chunkIdx - 2;
+@@ -727,7 +734,7 @@ private:
+         GM_ADDR slotDecay = this->SlotAt(slot, this->SlotDecayOffset());
+
+         LocalTensor<float> gF = gF32_.Get<float>();
+-        LocalTensor<float> decayF = decayF32_.Get<float>();
++        LocalTensor<float> decayF = decayF32_.Get<float>()[this->StateToUb() ? window * kDim : 0U];
+         __ubuf__ float *gateFirst = nullptr;
+         if (useG != 0) {
+             GuardScratchRewrite();
+@@ -845,7 +852,10 @@ private:
+             StoreTileModel(dvF, slotNegDv + static_cast<uint64_t>(r0) * bStride * sizeof(DT), validRows, vDim,
+                            bStride);
+         }
+-        StoreScalarF32(decayF, slotDecay, kDim);
++        // The existing 256-float UB buffer holds two 128-element decay vectors.
++        if (!this->StateToUb()) {
++            StoreScalarF32(decayF, slotDecay, kDim);
++        }
+     }
+
+     // 初始状态：dH = 0、P = I 落到对应 parity 的 FP32 平面
+@@ -974,9 +984,11 @@ private:
+     {
+         const uint32_t kDim = static_cast<uint32_t>(this->tiling_.K);
+         const uint32_t vDim = static_cast<uint32_t>(this->tiling_.V);
+-        LocalTensor<float> decayF = decayF32_.Get<float>();
+-        // V0 领先，UB 里的 decayF32_ 存活期不覆盖本 Stage → 从本 window 的 slot 重新载入 decayK
+-        LoadPlaneF32(decayF, this->SlotAtWindow(window, this->SlotDecayOffset()), 0, 1, kDim);
++        LocalTensor<float> decayF = decayF32_.Get<float>()[this->StateToUb() ? window * kDim : 0U];
++        if (!this->StateToUb()) {
++            LoadPlaneF32(decayF, this->SlotAtWindow(window, this->SlotDecayOffset()), 0, 1, kDim);
++        }
++        // Keep the MTE2 -> V edge after Z_READY even for UB-resident decay.
+         SetFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+         WaitFlag<HardEvent::MTE2_V>(CDHP_EV_MTE2_V);
+         PipeBarrier<PIPE_V>();
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+index 1a38dc5..dba3a59 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_cube.h
+@@ -188,6 +188,19 @@ public:
+     }
+
+ private:
++    // One 64 KiB aligned L1 slot per live operand. The BF16 Fixpipe
++    // destination uses the same NZ row pitch as the CATLASS L1 B tile.
++    static constexpr uint32_t L1_M = 128 * 1024;
++    static constexpr uint32_t L1_T1 = 192 * 1024;
++    static constexpr uint32_t L1_K = 256 * 1024;
++    static constexpr AscendC::FixpipeConfig T1_NZ = {AscendC::CO2Layout::NZ, false};
++
++    __aicore__ inline bool ReuseK() const
++    {
++        return PPFM_L1_CHAIN && PPFM_KDA_LEFT_ALIAS && !PPFM_AIC_DIRECT_INPUTS &&
++               ctx_.tiling->gateMode != PPFM_GATE_USE_G;
++    }
++
+     __aicore__ inline void ProcessChunk(int64_t c, int64_t hv, int64_t t0, int64_t rows)
+     {
+         // dH / T2 双缓冲：本 chunk 写到自己那一份（不用拷贝，直接分支）
+@@ -204,7 +217,9 @@ private:
+             directW ? wIn_[(hv * tt->T + t0) * CV_K] : wBf_;
+         // ① vTmp[BT,V] = W_c[BT,K] @ bf16(h)[K,V]
+         // inputs 与 state 已合并为同一次通知
+-        AicWaitFromAiv(kFlagInputs);
++        // From the second chunk the AIVs publish H first and M next.
++        const bool earlyH = PPFM_L1_CHAIN && c > 0 && !ctx_.bOnly;
++        AicWaitFromAiv(earlyH ? kFlagState : kFlagInputs);
+         // 注意： 读别的核（AIV）刚写过的 GM 之前必须让本核的 cache 失效：h/m 每 chunk 都被
+         //    AIV 重写，若 AIC 命中自己缓存的旧行，mm1/mm3 就会拿到过期的 h/m
+         //    （实测表现为概率性的 h 半边大面积错、m 只是略偏，且随调度时好时坏）。
+@@ -227,7 +242,7 @@ private:
+ #endif
+ #if PPFM_TILE_MMAD
+         RunTiledNT(wTile, hBf_, vTmpF_, CV_BT, static_cast<uint32_t>(cb_), CV_K,
+-                    /*toUb=*/(PPFM_VTMP_UB != 0));   // 按宏选择 A2 UB 落点
++                    /*toUb=*/(PPFM_VTMP_UB != 0), false, c);   // 按宏选择 A2 UB 落点
+ #else
+         RunMmadNT(wTile, hBf_, vTmpF_, CV_BT, static_cast<uint32_t>(cb_), CV_K);
+ #endif
+@@ -427,11 +442,11 @@ private:
+     template <class CT>
+     __aicore__ inline void RunTiledNT(GlobalTensor<bfloat16_t> &gmA, GlobalTensor<bfloat16_t> &gmB,
+                                       GlobalTensor<CT> &gmC, uint32_t m, uint32_t n, uint32_t k,
+-                                      bool toUb = false, bool keepA = false)
++                                      bool toUb = false, bool keepA = false, int64_t chunk = 0)
+     {
+         Catlass::Arch::Resource<MmArchTag> res;
+         auto l1A = res.l1Buf.template GetBufferByByte<bfloat16_t>(TILED_L1_A_OFF);
+-        auto l1B = res.l1Buf.template GetBufferByByte<bfloat16_t>(TILED_L1_B_OFF);
++        auto l1B = res.l1Buf.template GetBufferByByte<bfloat16_t>(keepA && PPFM_L1_CHAIN ? L1_M : TILED_L1_B_OFF);
+         auto l0A = res.l0ABuf.template GetBufferByByte<bfloat16_t>(0);
+         auto l0B = res.l0BBuf.template GetBufferByByte<bfloat16_t>(0);
+         auto l0C = res.l0CBuf.template GetBufferByByte<float>(0);
+@@ -457,11 +472,38 @@ private:
+         // mm1 与 mm3 的 A 操作数都是同一个 `W`（同 shape、同 L1 槽）⇒ 第二次不必重搬。
+         if (!keepA) {
+             copyG2LA(tL1A, bA);
++            copyG2LB(tL1B, bB);
++            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
++            // Prefetch K from the staged window while M is being stored.
++            if (ReuseK()) {
++                auto &gmK = (chunk & 1) ? kBf1_ : kBf_;
++                auto src = tla::MakeTensor(gmK[0], tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(k, m),
++                                           Catlass::Arch::PositionGM{});
++                auto block = GetTile(src, tla::MakeCoord(0, 0), tla::MakeShape(k, m));
++                auto dst = tla::MakeTensor(res.l1Buf.template GetBufferByByte<bfloat16_t>(L1_K),
++                    tla::MakeLayout<bfloat16_t, typename MmTileCopyTA::LayoutTagL1A>(TILED_L1_CAP_M, TILED_L1_CAP_K),
++                    Catlass::Arch::PositionL1{});
++                typename MmTileCopyTA::template CopyGmToL1A<decltype(block)>{}(dst, block);
++            }
++            if (PPFM_L1_CHAIN && !ctx_.bOnly) {
++                if (chunk > 0) {
++                    CrossCoreWaitFlag<0x4, PIPE_MTE2>(kFlagInputs);
++                    CrossCoreWaitFlag<0x4, PIPE_MTE2>(kFlagInputs + PPFM_SUBFLAG_STRIDE);
++                }
++                auto mGm = tla::MakeTensor(mBf_[0], tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n),
++                                           Catlass::Arch::PositionGM{});
++                auto mL1 = tla::MakeTensor(res.l1Buf.template GetBufferByByte<bfloat16_t>(L1_M),
++                    tla::MakeLayout<bfloat16_t, typename MmTileCopyNT::LayoutTagL1B>(TILED_L1_CAP_K, TILED_L1_CAP_N),
++                    Catlass::Arch::PositionL1{});
++                copyG2LB(mL1, GetTile(mGm, tla::MakeCoord(0, 0), tla::MakeShape(k, n)));
++                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
++            }
+         }
+-        copyG2LB(tL1B, bB);
+-        // 跨流水必须用事件对（chunk_fwd_h_cube.h 的写法），PIPE_ALL 不保证 MTE1/M/FIX 次序
+-        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+-        WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
++        if (keepA && !PPFM_L1_CHAIN) {
++            copyG2LB(tL1B, bB);
++            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
++        }
++        WaitFlag<HardEvent::MTE2_MTE1>(keepA && PPFM_L1_CHAIN ? EVENT_ID4 : EVENT_ID0);
+
+         auto tL0A = tla::MakeTensor(
+             l0A, tla::MakeLayout<bfloat16_t, typename MmTileCopyNT::LayoutTagL0A>(m, k),
+@@ -471,14 +513,21 @@ private:
+             Catlass::Arch::PositionL0B{});
+         typename MmTileCopyNT::CopyL1ToL0A copyL2L0A;
+         typename MmTileCopyNT::CopyL1ToL0B copyL2L0B;
+-        copyL2L0A(tL0A, GetTile(tL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k)));
++        if (!keepA) {
++            copyL2L0A(tL0A, GetTile(tL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k)));
++        }
+         copyL2L0B(tL0B, GetTile(tL1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n)));
++        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+         SetFlag<HardEvent::MTE1_M>(EVENT_ID1);
+         WaitFlag<HardEvent::MTE1_M>(EVENT_ID1);
+
+         auto tL0C = tla::MakeTensor(l0C, tla::MakeLayoutL0C(m, n), Catlass::Arch::PositionL0C{});
+         MmTileMmadNT mmad;
+         mmad(tL0C, tL0A, tL0B, m, n, k);
++        // Protect L0A/B reuse independently of Fixpipe's L0C credit.
++        SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
++        WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+         SetFlag<HardEvent::M_FIX>(EVENT_ID2);
+         WaitFlag<HardEvent::M_FIX>(EVENT_ID2);
+
+@@ -508,15 +557,22 @@ private:
+                 //    批处理变体，l0Batch=0 ⇒ fixpipe 一个块都不搬，C 恒为初值 0。
+                 copyC(bC, tL0C, static_cast<uint8_t>(0));
+             }
++        } else if constexpr (PPFM_L1_CHAIN) {
++            auto t1 = res.l1Buf.template GetBufferByByte<bfloat16_t>(L1_T1);
++            AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params{};
++            params.mSize = m;
++            params.nSize = n;
++            params.srcStride = m;
++            params.dstStride = TILED_L1_CAP_K * 16U;
++            params.quantPre = QuantMode_t::F322BF16;
++            AscendC::Fixpipe<bfloat16_t, float, T1_NZ>(t1, l0C, params);
++            SetFlag<HardEvent::FIX_MTE1>(EVENT_ID0);
+         } else {
+-            // bf16 C（PPFM_T1_FIXPIPE_BF16）：fixpipe 直接把 fp32 的 C 量化成 bf16 落 GM，
+-            // AIV 侧不再需要"读回 fp32 → Cast → 写 bf16"。
+             MmCopyL0CToGm<decltype(bC)> copyC;
+             copyC(bC, tL0C, static_cast<uint8_t>(0));
+         }
+         SetFlag<HardEvent::FIX_M>(EVENT_ID3);
+         WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+-        PipeBarrier<PIPE_ALL>();
+     }
+
+     // A 列主（A 在 GM 上是 [k,m] 列主，逻辑 [m,k]）
+@@ -590,8 +646,9 @@ private:
+                                         uint16_t freeFlag)
+     {
+         Catlass::Arch::Resource<MmArchTag> res;
+-        auto l1A = res.l1Buf.template GetBufferByByte<bfloat16_t>(TILED_L1_A_OFF);
+-        auto l1B = res.l1Buf.template GetBufferByByte<bfloat16_t>(TILED_L1_B_OFF);
++        const bool useT1 = PPFM_L1_CHAIN && freeFlag == kFlagT2Free;
++        auto l1A = res.l1Buf.template GetBufferByByte<bfloat16_t>(L1_K);
++        auto l1B = res.l1Buf.template GetBufferByByte<bfloat16_t>(useT1 ? L1_T1 : TILED_L1_B_OFF);
+         auto l0A = res.l0ABuf.template GetBufferByByte<bfloat16_t>(0);
+         auto l0B = res.l0BBuf.template GetBufferByByte<bfloat16_t>(0);
+         auto l0C = res.l0CBuf.template GetBufferByByte<float>(0);
+@@ -611,8 +668,13 @@ private:
+             Catlass::Arch::PositionL1{});
+         typename MmTileCopyTA::template CopyGmToL1A<decltype(bA)> copyG2LA;
+         typename MmTileCopyTA::template CopyGmToL1B<decltype(bB)> copyG2LB;
+-        copyG2LA(tL1A, bA);
+-        copyG2LB(tL1B, bB);
++        // In KDA, left == K. Keep the first load live until both products finish.
++        if (!ReuseK()) {
++            copyG2LA(tL1A, bA);
++        }
++        if (!useT1) {
++            copyG2LB(tL1B, bB);
++        }
+         SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+         WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+
+@@ -624,14 +686,24 @@ private:
+             Catlass::Arch::PositionL0B{});
+         typename MmTileCopyTA::CopyL1ToL0A copyL2L0A;
+         typename MmTileCopyTA::CopyL1ToL0B copyL2L0B;
+-        copyL2L0A(tL0A, GetTile(tL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k)));
++        if (useT1 || ctx_.bOnly || !ReuseK()) {
++            copyL2L0A(tL0A, GetTile(tL1A, tla::MakeCoord(0, 0), tla::MakeShape(m, k)));
++        }
++        if (useT1) {
++            WaitFlag<HardEvent::FIX_MTE1>(EVENT_ID0);
++        }
+         copyL2L0B(tL0B, GetTile(tL1B, tla::MakeCoord(0, 0), tla::MakeShape(k, n)));
++        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+         SetFlag<HardEvent::MTE1_M>(EVENT_ID1);
+         WaitFlag<HardEvent::MTE1_M>(EVENT_ID1);
+
+         auto tL0C = tla::MakeTensor(l0C, tla::MakeLayoutL0C(m, n), Catlass::Arch::PositionL0C{});
+         MmTileMmadTA mmad;
+         mmad(tL0C, tL0A, tL0B, m, n, k);
++        // Protect L0A/B reuse independently of Fixpipe's L0C credit.
++        SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
++        WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+         SetFlag<HardEvent::M_FIX>(EVENT_ID2);
+         WaitFlag<HardEvent::M_FIX>(EVENT_ID2);
+
+@@ -648,7 +720,6 @@ private:
+
+         SetFlag<HardEvent::FIX_M>(EVENT_ID3);
+         WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+-        PipeBarrier<PIPE_ALL>();
+     }
+
+ #if PPFM_M_CHAIN_FP32
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+index 03516b6..85bf6a5 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/arch35/pre_process_fwd_kernel_merged_vector.h
+@@ -563,7 +563,7 @@ private:
+                 // dH/T2(c-1) 已在上一轮末尾等到；decayPrevF_ 此时是 decay(c-1)
+                 ApplyStateUpdates(true, c - 1);
+             }
+-            // staging 产物 + 本 chunk 状态一次通知（原来分 kFlagInputs / kFlagState 两次）
++            // The first chunk and B-only need one notification. Otherwise this releases M.
+             AivSetToAic(kFlagInputs);
+             UpdateVNew(hv, t0, rows);
+             if (c + 1 < nt) {
+@@ -1234,8 +1234,17 @@ private:
+         // 归还本代 dH 的槽（PIPE_V：保证上面所有读该槽的 V 运算都已发射完）
+         CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagDhFree));
+ #endif
+-        PipeBarrier<PIPE_ALL>();
+-        if (ctx_.bOnly) return;
++        if (ctx_.bOnly) {
++            PipeBarrier<PIPE_ALL>();
++            return;
++        }
++        if constexpr (PPFM_L1_CHAIN) {
++            if (usePrevDecay) {
++                AivSetToAic(kFlagState);
++            }
++        } else {
++            PipeBarrier<PIPE_ALL>();
++        }
+ #if PPFM_T2_CV
+         // T2 也在本子核的 UB bank 里（单槽，同样 SPLIT_M 连续半区）⇒ 本相位必须
+         // 用与 h 相位一致的**连续半区**行分配（逐行 elementwise，数值等价）。
+@@ -1276,9 +1285,17 @@ private:
+             }
+ #else
+ #endif  // PPFM_STATE_FUSE
+-            AIV_SET_MTE3_V();
+-            AIV_WAIT_MTE3_V();
+-            Cast(stateBlkBf_, mUb_[lo * cb_], RoundMode::CAST_RINT, RB * cb_);
++            // The fp32 scratch is unused in this UB-resident state path.
++            // Cast M independently of the H store in stateBlkBf_.
++            static_assert(!PPFM_L1_CHAIN || UB_EXT_F - UB_STATE_F >= RB * CV_V * sizeof(bfloat16_t));
++            auto mStore = stateBlkBf_;
++            if constexpr (PPFM_L1_CHAIN) {
++                mStore = stateBlkF_.ReinterpretCast<bfloat16_t>();
++            } else {
++                AIV_SET_MTE3_V();
++                AIV_WAIT_MTE3_V();
++            }
++            Cast(mStore, mUb_[lo * cb_], RoundMode::CAST_RINT, RB * cb_);
+             AIV_SET_V_MTE3();
+             AIV_WAIT_V_MTE3();
+ #if PPFM_M_CHAIN_FP32
+@@ -1289,7 +1306,7 @@ private:
+             // 表现为 NT≥3 后 m 逐 chunk 漂移）。
+             DataCopy(mF32_[rb * cb_], mUb_[lo * cb_], RB * cb_);
+ #endif
+-            DataCopy(mBf_[rb * cb_], stateBlkBf_, RB * cb_);
++            DataCopy(mBf_[rb * cb_], mStore, RB * cb_);
+ #else
+             AIV_SET_MTE3_MTE2();
+             AIV_WAIT_MTE3_MTE2();
+diff --git a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+index 7e2aec4..c585a62 100644
+--- a/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
++++ b/fla/ops/ascendc/cp/pre_process_fwd_kernel_merged/op_kernel/pre_process_fwd_kernel_merged_common.h
+@@ -572,6 +572,11 @@ constexpr int32_t TILED_L1_B_F32_OFF = 192 * 1024;
+ //   见 ），按 subIdx_ 切两份是纯冗余。`PPFM_UB_SHARE=1`（默认）改为单份布局，省 ~39 KiB；
+ //   置 0 可改用历史两份布局。
+ //   仍然"按段（off）分区"共享的：kBlk/wBlk/vBlk/scr（两个子核用不同 off，互不相交）。
++// This path pairs the two AIV state notifications with the Cube's
++// two BF16 state loads. Other tilings retain the original GM handoff.
++constexpr bool PPFM_L1_CHAIN = PPFM_ARCH_IS_950 && PPFM_TILE_MMAD && PPFM_T1_FIXPIPE_BF16 &&
++    PPFM_H_UB && PPFM_M_UB && PPFM_DH_CV && PPFM_T2_CV && !PPFM_M_CHAIN_FP32;
++
+ constexpr int32_t PPFM_SUB = 2;      // AIV 子核数（UB 共享）
+ constexpr int32_t PPFM_SEG = 16;     // left / v_new 的段长（行）
+ constexpr int32_t PPFM_RB = 32;      // 状态更新的行块（行）16->32，
