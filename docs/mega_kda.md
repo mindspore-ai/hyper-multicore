@@ -2,7 +2,7 @@
 
 `MegaKda` 在 Ascend 950DT（`arch35 / DAV_3510`）上以单次 AIMix 持久核执行 Kimi Delta Attention（KDA）整段非 Linear 训练计算：将 Q/K/V 短卷积与 SiLU 激活、KDA 分块正反向递推、跨卡上下文并行（CP）状态交换与归并、输出 Gated-RMSNorm 及 Beta Sigmoid 反向统一组织在同一持久核内，外围保持 `BSND/TND`（token-major）零转置衔接。
 
-已有注意力层只需替换分块注意力时，可从[纯注意力入口](#只执行分块注意力)开始。详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
+已有注意力层只需替换分块注意力时，可从[纯注意力入口](#只执行分块注意力)开始。保留模型原有短卷积时，见[外置卷积接入整网训练](#外置卷积接入整网训练)。详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
 
 硬件与软件要求为 Ascend 950DT（`arch35 / DAV_3510`），CANN 9.2.2，上游算子源码锁定 `flashserve/flash-linear-attention-npu`（分支 `v26.11.0`，Tag `v26.11.0-release`，版本 `26.11.0`，`commit: b2155d74d3e925c540c4b80d27e8d75846549214`）与 `cann/catlass`（`41bf90da65`）。
 
@@ -146,6 +146,83 @@ out, ht = chunk(
 多卡调用时显式传入 `cp_size`、`cp_rank` 和 `cp_group`。每张卡持有一个等长的连续分片，批次为 1，所有卡传入相同的全局文档边界。状态由 CP 协议管理，此时不能传入初态或请求显式终态。纯注意力不需要卷积的三个历史 token，可以处理每卡仅 1 或 2 个 token 的分片。
 
 同组同头数的 `MegaKdaChunk` 与 `MegaKda` 可共用通信区。此时两者采用相同的状态通信策略，整层设置 `reduce_param_grads=False`，各 rank 的调用顺序保持一致。状态交换和卷积边界交换分别计数，跳过卷积的调用只推进状态交换。
+
+### 外置卷积接入整网训练
+
+用 `MegaKdaChunk` 替换原有分块注意力及其 CP 状态交换。模型保留 Q/K/V 投影、因果卷积与 SiLU、F/G 和 beta 投影、Gated RMSNorm 及 O 投影。F 产生传给注意力的衰减门 `g`，G 产生传给 `o_norm` 的输出门。两路不能互换。
+
+以下以 MindSpeed-MM 的 FSDP 训练路径中使用的 `KimiDeltaAttention` 为例。现有 `kda_implementation="megakda"` 调用含卷积的 `MegaKda`。要使用示例中的 `kda_implementation="megakda_chunk"`，需先在框架侧新增这个选项和对应的调用分支。
+
+1. 在 `mindspeed_mm/fsdp/models/kimi_k3/__init__.py` 的 `kda_implementation` 校验中加入 `megakda_chunk`。在同目录 `modeling_kimi_linear.py` 的 `KimiDeltaAttention.forward` 中，先分派这个分支，再处理原有状态 CP 和 Ulysses 分支。MLA 保持原路径。
+2. 选定本地 NPU 并初始化并行组后，每层调用一次 `init_chunk(self, group)`。CP1 传 `None`，多卡传 `ps.get_cp_group()`。按组内 rank 顺序连续等分 token，每卡保留全部头。使用 `cp_mode="auto"` 时由模块选择[状态通信策略](#通信策略)，无需再调用 `allgather_chunk_kda` 或做 Ulysses 换轴。
+3. 在新分支中直接返回 `forward_chunk(self, hidden_states, kwargs.get("cu_seqlens"))`。变长训练需将全局文档边界透传到该参数。示例使用无 padding 的 BF16 训练输入 `[1, S, hidden_size]`，Q/K/V 头数相同，D 为 128，卷积核宽度为 4。外置卷积选用 `causal_conv1d_implementation="ascendc"`，不走单步解码和推理缓存路径。
+
+```python
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from hyper_multicore.modules.mega_kda import MegaKdaChunk, slice_global_cu_seqlens
+from mindspeed_mm.fsdp.ops.kda.allgather_cp import convolution_halo
+
+
+def init_chunk(layer, group):
+    layer.kda_chunk = MegaKdaChunk(
+        layer.num_heads, cp_group=group, cp_mode="auto",
+        cp_size=dist.get_world_size(group) if group is not None else 1,
+        cp_rank=dist.get_rank(group) if group is not None else 0,
+    )
+
+
+def convolve_qkv(layer, x, cu_seqlens):
+    chunk = layer.kda_chunk
+    local_cu, continues, _, _ = slice_global_cu_seqlens(
+        cu_seqlens, seq_local=x.size(1), cp_size=chunk.cp_size, cp_rank=chunk.cp_rank,
+    )
+    qkv = [proj(x) for proj in (layer.q_proj, layer.k_proj, layer.v_proj)]
+    prefix = 0
+    if chunk.cp_size > 1:
+        prefix = layer.conv_size - 1
+        # 只发送末篇文档的投影值，历史不足时在左侧补零。
+        count = prefix if local_cu is None else min(prefix, local_cu[-1] - local_cu[-2])
+        tail = torch.cat([p[:, -count:] for p in qkv], dim=-1)
+        halo = convolution_halo(F.pad(tail, (0, 0, prefix - count, 0)), chunk.cp_group, prefix)
+        if not continues:
+            halo = halo * 0  # 新文档清空历史，保留集体通信的反向路径
+        qkv = [torch.cat((h, p), dim=1) for h, p in zip(halo.chunk(3, dim=-1), qkv)]
+        if local_cu is not None:
+            local_cu = [0] + [end + prefix for end in local_cu[1:]]
+
+    result = []
+    for p, conv in zip(qkv, (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)):
+        y, _ = conv(x=p, cu_seqlens=local_cu, output_layout="BNSD")
+        result.append(y[:, :, prefix:, :].transpose(1, 2).contiguous())
+    return result
+
+
+def forward_chunk(layer, x, cu_seqlens=None, *, recompute=True):
+    q, k, v = convolve_qkv(layer, x, cu_seqlens)
+    g = layer.f_b_proj(layer.f_a_proj(x)).reshape_as(q)
+    beta = layer.b_proj(x)
+    out, _ = layer.kda_chunk(
+        q, k, v, g, beta, a_log=layer.A_log.float(), dt_bias=layer.dt_bias.float(),
+        layout="BSND", cu_seqlens=cu_seqlens, scale=layer.head_dim ** -0.5,
+        lower_bound=layer.gate_lower_bound, fuse_preprocess_in_kernel=True,
+        enable_recompute=recompute,
+    )
+    go = layer.g_proj(x) if layer.use_full_rank_gate else layer.g_b_proj(layer.g_a_proj(x))
+    out = layer.o_norm(out, go.reshape_as(out))
+    return layer.o_proj(out.flatten(2))
+```
+
+**多卡卷积使用本地边界，注意力使用全局边界**。定长单文档传 `None`。变长时在数据准备阶段生成全局 `cu_seqlens`，各层复用同一份 CPU 元数据。示例中的卷积分片函数要求边界严格递增，含空文档时先去掉重复边界。多卡单跳卷积要求每卡至少 3 个 token。所有 rank 都要参与卷积历史交换，反向由 `convolution_halo` 把梯度送回投影所在的 rank。
+
+例如 CP2、每卡 8 个 token，全局边界为 `(0, 6, 11, 16)`。rank 1 的本地边界为 `(0, 3, 8)`。前一张卡只有 2 个 token 属于跨卡文档，因此卷积历史为一个零向量和全局下标 6、7 的投影。拼接后卷积使用 `(0, 6, 11)`。裁掉 3 个前缀输出后，传给 `MegaKdaChunk` 的仍是原始全局边界 `(0, 6, 11, 16)`。
+
+**训练与验证**。外置卷积已包含 SiLU。示例将卷积输出整理为 `[1, S, H, 128]`，传入未经激活的 F 和 beta 投影，避免重复做 Q/K 归一化、衰减门变换或 beta sigmoid。变长输入也可使用这里的 `BSND` 布局。
+
+- 模型继续持有所有参数，`A_log` 和 `dt_bias` 保留 FP32。两者的梯度是本卡贡献。FSDP 归约组覆盖 CP 时由框架统一归约一次，跳过整层兼容路径的 `_CpSumForFsdp` 和额外的 CP 求和。
+- 先用 CP1 对齐原实现的输出、输入梯度与参数梯度，再用 CP8 检查定长、文档跨卡和文档恰好在卡间结束的场景。固定权重、输入和上游梯度，重点核对分片开头 3 个 token 的输出及前卡尾部梯度。分别验证 `recompute=False`（save）和 `True`（recompute），最后核对整网 loss。
+- 所有 rank 完成反向后，在销毁进程组前按[资源与退出](#资源与退出)调用 `FsCpShmemPool.release_all()`。
 
 ## 通信策略
 
