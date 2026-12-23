@@ -1482,9 +1482,14 @@ __aicore__ inline void ValidateIndexedReplicaLaunch(const __gm__ MulticoreMx::Mx
   if (launch->replica_operands) {
     constexpr uint32_t port = Backward ? MulticoreMx::kIndexedBackwardWeightPort :
                                         MulticoreMx::kIndexedForwardWeightPort;
+    // Forward appends the optional planner, the unpermute pair and the dtype-specific Push tail.
+    const uint32_t minimum = Backward ?
+        MulticoreMx::kIndexedBackwardReturnPort + 1 + MulticoreMx::BackwardIndexedOperands(launch->version) :
+        port + 1 + (launch->route_event ? 3 + MulticoreMx::ROUTE_OPERANDS : 0) + 2 +
+            MulticoreMx::ForwardIndexedOperands(launch->version);
     if (!indexed || !MulticoreMx::IsIndexedPush(launch->version) || launch->cube_count < 4 ||
         launch->replica_operands >= launch->experts / launch->ep ||
-        operands < (Backward ? 47U : (launch->route_event ? 50U : 40U)) ||
+        operands < minimum ||
         launch->buffer_bytes[port] != sizeof(MulticoreMx::MxWeightReady)) AscendC::Trap();
   }
 }

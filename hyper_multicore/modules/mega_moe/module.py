@@ -97,11 +97,12 @@ def _resolve_activation_parameters(
     return activation_parameters
 
 
-def _supports_indexed_replica(tuning):
-    """Both device planners inherit indexed Push while retaining their own reduction order."""
-    return (isinstance(tuning.expert_placement, (HotReplicaPlanner, MoonEPPlanner))
-            and tuning.route_mode == "bounded_device" and tuning.dispatch_mode in (None, "push")
-            and tuning.forward_dispatch_dtype in (None, "mxfp8"))
+def _supports_indexed_dispatch(precision, numerics, tuning, transport):
+    """Replica Push can build shared indices for either direction on bounded device routes."""
+    if precision != "mxfp8" or not numerics.apply_probs_before_fc2 or transport == "mte":
+        return False
+    return tuning.expert_placement is None or (
+        tuning.route_mode == "bounded_device" and tuning.dispatch_mode in (None, "push"))
 
 
 def _validate_expert_options(precision, numerics_options, tuning_options):
@@ -125,16 +126,15 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     """Validate options that bind numerical semantics and scheduling for the module."""
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
     transport = requested_transport()
-    indexed = precision == "mxfp8" and numerics.apply_probs_before_fc2 and transport != "mte"
+    indexed = _supports_indexed_dispatch(precision, numerics, tuning, transport)
     replica = tuning.expert_placement is not None
-    if replica and not _supports_indexed_replica(tuning):
-        indexed = False
+    use_preset = indexed and (not replica or tuning.forward_dispatch_dtype in (None, "mxfp8"))
     wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
-    defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave)
+    defaults = resolve_preset(preset, indexed=use_preset, whole_expert=not wave)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica:
-        # preset=None and Token Wave inherit BF16 unless the caller explicitly requests MXFP8.
-        indexed = indexed and _supports_indexed_replica(tuning)
+        # Both phases share the records created by indexed Push, even when X travels in BF16.
+        indexed = indexed and "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype)
         if tuning_options.device_route_receive_factor is None:
             tuning = replace(tuning, device_route_receive_factor=None)
     if isinstance(tuning.expert_placement, MoonEPPlanner):
@@ -217,7 +217,7 @@ def _resolve_shared_schedule(tuning, scheduler, precision, shared_intermediate_s
     return compute_split, shared_compute_split, shared_stage_endpoints
 
 
-def _resolve_replica_options(tuning, precision, ep_group, num_experts):
+def _resolve_replica_options(tuning, precision, ep_group, num_experts, indexed):
     """Resolve the planner and verify its EP placement."""
     planner = tuning.expert_placement
     if planner is not None and not isinstance(planner, (BasePlanner, MoonEPPlanner)):
@@ -226,7 +226,7 @@ def _resolve_replica_options(tuning, precision, ep_group, num_experts):
         raise ValueError("replica_bank must be shared or dedicated")
     if tuning.replica_bank == "dedicated" and planner is None:
         raise ValueError("A dedicated replica bank requires expert_placement")
-    if planner is not None and tuning.fuse_route_metadata and not _supports_indexed_replica(tuning):
+    if planner is not None and tuning.fuse_route_metadata and not indexed:
         raise ValueError("HotReplica uses its own route metadata")
     ep_size = _resolve_ep_size(ep_group)
     placement_options = _placement_options(planner, tuning.replica_bank, precision, ep_size, num_experts)
@@ -513,7 +513,8 @@ class MegaMoeExperts(MulticoreModule):
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, precision, shared_intermediate_size,
         )
-        planner, ep_size, placement_options = _resolve_replica_options(tuning, precision, ep_group, num_experts)
+        planner, ep_size, placement_options = _resolve_replica_options(
+            tuning, precision, ep_group, num_experts, indexed)
         _validate_dispatch_options(tuning, indexed, numerics, recompute)
         if compute_split is not None:
             _validate_wave_transport(tuning, recompute)
