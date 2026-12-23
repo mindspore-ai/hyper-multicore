@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import atexit
 import functools
-import logging
 import sys
 from collections.abc import Callable
 from typing import Any, Optional
@@ -27,8 +26,6 @@ import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
 
 from . import _collective
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def unwinding_device_trap() -> bool:
@@ -73,22 +70,25 @@ class _Cleanup:
         self.callback: Optional[Callable[[], None]] = None
         self.dependencies: set[Any] = set()
         self.installed = False
+        self.terminating = False
         self.root_group: Any = None
+
+    def skip_cleanup(self) -> bool:
+        """Keep ownership local once communication is unsafe."""
+        if not self.terminating and unwinding_device_trap():
+            self.terminating = True
+        return self.terminating
 
     def close(self) -> None:
         """Keep both the callback and communication available if release fails."""
-        if self.callback is not None:
+        if self.callback is not None and not self.skip_cleanup():
             self.callback()
             self.callback = None
             self.dependencies.clear()
 
     def at_exit(self) -> None:
-        """Best-effort cleanup before torch_npu closes its device runtime."""
-        try:
-            self.close()
-        # Exit must continue through the framework's own device cleanup on failure.
-        except Exception:  # pylint: disable=broad-exception-caught
-            _LOGGER.exception("Automatic multicore cleanup failed during process exit")
+        """Interpreter exit has no peer participation guarantee."""
+        self.terminating = True
 
     def install(self) -> None:
         """Intercept the backend boundary, including previously imported destroy aliases."""
@@ -124,6 +124,26 @@ class _Cleanup:
 _CLEANUP = _Cleanup()
 
 
+def mark_process_terminating() -> None:
+    """Disable collective module cleanup for a worker that must exit.
+
+    Call before any group teardown on an unrecoverable failure. This local,
+    irreversible operation neither releases resources nor signals other ranks.
+    """
+    _CLEANUP.terminating = True
+
+
+def skip_cleanup() -> bool:
+    """Check for a terminal worker at an explicit module cleanup boundary."""
+    return _CLEANUP.skip_cleanup()
+
+
+def require_running() -> None:
+    """Reject further use of resources left for process teardown."""
+    if _CLEANUP.terminating:
+        raise RuntimeError("Multicore process is terminating; execution requires a process restart")
+
+
 def register(callback: Callable[[], None], root_group: Any) -> None:
     """Register native owners without changing the user's process-group API.
 
@@ -131,6 +151,7 @@ def register(callback: Callable[[], None], root_group: Any) -> None:
         callback: Collective release operation; failures must preserve ownership.
         root_group: SHMEM Root dependency and lifecycle metadata group.
     """
+    require_running()
     _CLEANUP.install()
     _CLEANUP.root_group = root_group
     _CLEANUP.callback = callback

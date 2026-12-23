@@ -160,19 +160,18 @@ SHMEM阶段使用acquire时的Root收敛物理结果。distributed未初始化�
 
 ### 2.2 引用生命周期
 
-SHMEM通过配对接口管理进程内唯一Runtime：
+所有 Root 成员均能正常参与关闭时，SHMEM 通过配对接口管理进程内唯一 Runtime。
 
 ```python
 from hyper_multicore import shmem
 
 shmem.acquire()  # 首个引用初始化Runtime
-try:
-    ...
-finally:
-    shmem.release()  # 最后一个引用关闭Runtime
+...
+shmem.release()  # 最后一个引用关闭Runtime
 ```
 
-- 每次成功`acquire()`必须对应一次`release()`。
+- 正常运行时每次成功`acquire()`必须对应一次`release()`。
+- 单个进程异常终止时，跳过底层集体释放，按[模块退出约定](mega_moe.md#资源共享与关闭)处理。
 - 首个引用解析Root并初始化Native Runtime；后续等价Root只增加引用，不重复初始化。
 - 非最后一个`release()`只减少引用。最后一个引用负责关闭Runtime。
 - `root_members()`返回Root的Torch global ranks，不能把该结果当作CANN PE编号。

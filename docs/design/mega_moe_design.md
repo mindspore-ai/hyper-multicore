@@ -442,7 +442,10 @@ MegaMoE 接收专家放置策略给出的逻辑配额，校验逻辑专家身份
 
 自动清理适配在首次绑定时安装：拦截 Torch `ProcessGroup.shutdown`（旧版本使用
 `distributed_c10d._shutdown_backend`），在 WORLD 或 SHMEM Root 被关闭前先回收资源。
-另注册先于 torch_npu 退出钩子的 `atexit` 清理，不从 signal handler 中执行 collective。
+解释器退出时各 rank 未必能同时参与，`atexit` 仅设置进程终止标记，不再调用清理回调。
+框架确认进程无法继续时，应在销毁组之前调用 `mark_process_terminating()`。
+标记后保留资源所有权，跳过模块与后端钩子的集体释放，仍转发 Torch 原始 shutdown。
+不得从 signal handler 中执行 collective。
 
 模块 GC 仅登记使用权释放，不执行 collective；下一个资源组
 首次 forward 时，所有 SHMEM Root rank 一起核对资源表，只复用各 rank 都无成员且无待反向图的兼容

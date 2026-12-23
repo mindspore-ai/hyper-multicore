@@ -124,7 +124,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     workspace = SimpleNamespace(routed_slots=0, source_buffer=None, dispatch_indices=None,
                                 route_preparation_stream=Mock(), wait_for_reuse=Mock())
 
-    def reserve(rows, capacity):
+    def _reserve(rows, capacity):
         del capacity
         slots = rows * top_k
         if workspace.routed_slots < slots:
@@ -133,7 +133,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
             workspace.dispatch_indices = torch.zeros(index_words, dtype=torch.int32)
             workspace.routed_slots = slots
 
-    reserve(initial_tokens, None)
+    _reserve(initial_tokens, None)
     expected_sort_words = 6 * ((flat_ids.numel() + 7) // 8 * 8)
     expected_end = 8 * ((flat_ids.numel() + 7) // 8 * 8) + 3 * ep
     submitted_indices = []
@@ -164,7 +164,7 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     monkeypatch.setattr(route, '_permute_dynamic_pull', Mock(side_effect=AssertionError('external Permute')))
     monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, _: recorded_tensors.append(tensor))
     monkeypatch.setattr(route, 'device_ub_bytes', lambda _: 256 * 1024)
-    result = _prepare_device_metadata_route(hidden, ids, flat_ids, spec, None, workspace, 15, reserve,
+    result = _prepare_device_metadata_route(hidden, ids, flat_ids, spec, None, workspace, 15, _reserve,
                                     size_launch_scratch=(lambda _: 256) if wave else None,
                                     probabilities=probabilities)
     assert result.indexed_dispatch
@@ -447,6 +447,17 @@ def test_fused_route_rejected_binding_reports_local_error(monkeypatch, fault, re
         assert exchange.call_args.args[0][-1] == ("ValueError", str(error.value))
     finally:
         model.close()
+
+
+def test_terminating_worker_skips_bound_route_rejection(monkeypatch):
+    """Invalid inputs can reach the peer rejection protocol before normal resource binding."""
+    resources = Mock()
+    with (closing(_route_module(monkeypatch, 2, 8)) as model,
+          patch.object(model._resource_group, "resources", resources),  # pylint: disable=protected-access
+          patch("hyper_multicore._automatic._CLEANUP.terminating", True),
+          pytest.raises(RuntimeError, match="terminating")):
+        model(torch.empty(3, 512), torch.zeros(3, 1, dtype=torch.int32), torch.ones(3, 2), expert_weights=())
+    resources.reject_fused_route.assert_not_called()
 
 
 def test_fused_route_rejects_hidden_shape_only_with_known_envelope():

@@ -27,7 +27,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from hyper_multicore import shmem
+from hyper_multicore import _automatic, shmem
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation,
 )
@@ -894,6 +894,7 @@ class MegaMoeExperts(MulticoreModule):
 
     def _reject_fused_input(self, hidden: torch.Tensor, error: Exception) -> None:
         """Join exactly one protocol for a rank-local validation failure."""
+        _automatic.require_running()
         group = self._resource_group
         if self.ep_size == 1:
             return
