@@ -37,9 +37,12 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records
-from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import MXGradientStorage, pack_mx_gradient_return
+from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
+    MXGradientStorage, pack_mx_gradient_return, replica_qp_count,
+)
 from hyper_multicore.modules.mega_moe.transport import bind_runtime_transport
 from hyper_multicore.modules.mega_moe.module import _check_indexed_scratch
+from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
@@ -70,11 +73,16 @@ def _replica_layer(tuning, *, preweight=True, reduction=None, **kwargs):
             **kwargs)
 
 
+@pytest.mark.parametrize("planner,reduction", [
+    (HotReplicaPlanner(), "expert_order_fp32"), (MoonEPPlanner(), "default"),
+])
 @pytest.mark.parametrize("mode,replay", [(None, True), ("push", False)])
-def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
+def test_replica_inherits_indexed_push(monkeypatch: pytest.MonkeyPatch, mode: str | None, replay: bool,
+                                       planner: HotReplicaPlanner | MoonEPPlanner, reduction: str) -> None:
     """Omitted communication options should match the explicitly tuned EP32 executor."""
-    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
-    tuning = _replica_options(dispatch_mode=mode)
+    monkeypatch.delenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", raising=False)
+    monkeypatch.delenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", raising=False)
+    tuning = _replica_options(dispatch_mode=mode, expert_placement=planner)
     manual = replace(tuning, dispatch_mode="push", forward_dispatch_dtype="mxfp8", fuse_route_metadata=True,
                      backward_dispatch_dtype="bf16", input_replay_dtype="bf16")
     policy = MegaMoeRecomputeOptions(permute=replay, activation=True)
@@ -84,7 +92,8 @@ def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
         closing(_replica_layer(tuning, recompute_options=policy, preset=None)) as base,
     ):
         assert implicit.specification == explicit.specification
-        assert implicit.token_reduction == "expert_order_fp32"
+        assert implicit.token_reduction == reduction
+        assert implicit.specification["fuse_route_metadata"]
         assert implicit.specification["fuse_token_permute"] and implicit.specification["fuse_token_unpermute"]
         MegaMoeExperts.share_execution_resources([implicit, explicit])
         assert base.specification["forward_dispatch_dtype"] == "bf16"
@@ -94,7 +103,9 @@ def test_replica_inherits_indexed_push(monkeypatch, mode, replay):
 @pytest.mark.parametrize("options,preweight,engine", [
     ({"forward_dispatch_dtype": "bf16"}, True, "mte_udma"),
     ({"dispatch_mode": "pull"}, True, "mte_udma"),
-    ({"expert_placement": MoonEPPlanner()}, True, "mte_udma"),
+    ({"expert_placement": MoonEPPlanner(), "forward_dispatch_dtype": "bf16"}, True, "mte_udma"),
+    ({"expert_placement": MoonEPPlanner(), "dispatch_mode": "pull"}, True, "mte_udma"),
+    ({"expert_placement": MoonEPPlanner(), "route_mode": "exact", "device_route_token_bound": None}, True, "mte_udma"),
     ({"route_mode": "exact", "device_route_token_bound": None}, True, "mte_udma"),
     ({}, False, "mte_udma"),
     ({}, True, "mte"),
@@ -335,9 +346,42 @@ def _check_weight_join(backward, experts, ready):
     assert visited == set(weight_credits)
 
 
-@pytest.mark.parametrize("queues,dual", [(5, False), (8, True), (16, True), (32, True)])
-def test_indexed_replica_qp_partition(queues, dual):
-    """The four FP32 readers never use a token queue, including the five-QP case."""
+def test_replica_qp_agreement_uses_the_managed_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit eight and an unset peer agree, but explicit two must fail before initialization."""
+    group = object()
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.spec = SimpleNamespace(ep_size=2, ep_group=group, expert_weight_layout="EIO", architecture=3510)
+    specs = ({}, {"device_replica_planner": True})
+    reports = []
+
+    def exchange(output: list, report: tuple, **_kwargs: object) -> None:
+        """Keep one peer on its initial configuration as the local override changes."""
+        reports.append(report)
+        output[:] = [reports[0], report]
+
+    name = "HYPER_MULTICORE_SHMEM_UDMA_QP_NUM"
+    agree = resources._agree_distributed_configuration  # pylint: disable=protected-access
+    with patch.object(spec_module.dist, "all_gather_object", side_effect=exchange):
+        monkeypatch.delenv(name, raising=False)
+        assert agree(specs, True, None)
+        monkeypatch.setenv(name, "8")
+        assert agree(specs, True, None)
+        monkeypatch.setenv(name, "2")
+        with pytest.raises(ValueError, match="configurations differ"):
+            agree(specs, True, None)
+
+
+@pytest.mark.parametrize("engine,queues", [("mte", 2), ("mte_udma", 1), ("mte_udma", 3)])
+def test_replica_requires_dedicated_queue(engine: str, queues: int) -> None:
+    """A replica must not post on the token queue or use an unsupported SHMEM configuration."""
+    with pytest.raises(ValueError, match="mte_udma"):
+        replica_qp_count({"data_engine": engine, "udma_qp_count": queues})
+
+
+@pytest.mark.parametrize("queues,dual", [(2, False), (4, False), (5, False), (8, True), (16, True), (32, True)])
+def test_indexed_replica_qp_partition(queues: int, dual: bool) -> None:
+    """Every logical stripe belongs to one reader and never uses a token queue."""
+    assert replica_qp_count({"data_engine": "mte_udma", "udma_qp_count": queues}) == queues
     spec = MegaMoeSpec(128, 512, 128, 48, 2, None, 2048, 8, None, 0, 32,
                        precision='mxfp8', architecture=3510, dispatch_mode='push', transport_engine='udma',
                        fuse_token_permute=True, fuse_token_unpermute=True, forward_dispatch_dtype='mxfp8',
@@ -350,7 +394,10 @@ def test_indexed_replica_qp_partition(queues, dual):
     storage = MXGradientStorage(64, 128, 192, 256, 320, 384, 512)
     blob = pack_mx_gradient_return(placement, 0, 6, (1,) * 7, 1024, storage, 1, queues, indexed=True)
     qps = struct.unpack('<32Q', blob[-256:])
-    assert qps == tuple(range(1 + dual, 5 + dual)) * 8
+    lanes = min(4, queues - 1)
+    for lane in range(lanes):
+        assert set(qps[:4][lane::lanes]) == {1 + dual + lane}
+    assert qps == qps[:4] * 8
     assert max(qps) < queues
 
 

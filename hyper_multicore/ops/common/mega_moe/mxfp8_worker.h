@@ -201,7 +201,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     JoinRoute(event + 5);
     plan.OffsetsFor(local, lane, lanes);
     JoinRoute(event + 6);
-    // Four independent QPs. No guest may read an unpublished weight.
+    // Each sender publishes all its weight stripes before the guest can consume them.
     if (plan.active) MulticoreMx::PrefetchMxReplicaWeights(input_list, launch, 2 * owner);
   }
 
@@ -1612,7 +1612,7 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
     worker.Process();
   }
 #if defined(HMC_MX_INDEXED_BACKWARD) && !defined(__DAV_CUBE__)
-  // The indexed worker has drained its token queues. The four replica queues stay disjoint.
+  // The indexed worker has drained its token queues. Replica queues stay disjoint.
   if (!home_only && launch->replica_operands) {
     MulticoreRuntime::MxReplicaWorker reader;
     reader.Init(AscendC::GetBlockIdx(), runtime, inputs);

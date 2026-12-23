@@ -98,12 +98,10 @@ def _resolve_activation_parameters(
 
 
 def _supports_indexed_replica(tuning):
-    """MoonEP retains the BF16 baseline unless MXFP8 Push is explicitly requested."""
-    if tuning.route_mode != "bounded_device" or tuning.dispatch_mode not in (None, "push"):
-        return False
-    if isinstance(tuning.expert_placement, MoonEPPlanner):
-        return tuning.forward_dispatch_dtype == "mxfp8"
-    return isinstance(tuning.expert_placement, HotReplicaPlanner) and tuning.forward_dispatch_dtype in (None, "mxfp8")
+    """Both device planners inherit indexed Push while retaining their own reduction order."""
+    return (isinstance(tuning.expert_placement, (HotReplicaPlanner, MoonEPPlanner))
+            and tuning.route_mode == "bounded_device" and tuning.dispatch_mode in (None, "push")
+            and tuning.forward_dispatch_dtype in (None, "mxfp8"))
 
 
 def _validate_expert_options(precision, numerics_options, tuning_options):
