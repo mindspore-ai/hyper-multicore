@@ -74,6 +74,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mega_moe_mxfp8_packet_empty_credits() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_indexed_replica_dual_qp() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_indexed_moonep() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_indexed_replica_bf16() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_indexed_replica() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_replica_shared() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_before_fc2() -> bool", []() { return true; });

@@ -123,6 +123,41 @@ def test_replica_keeps_base_transport(monkeypatch, options, preweight, engine):
         assert not layer.specification["fuse_token_permute"] and not layer.specification["fuse_route_metadata"]
 
 
+@pytest.mark.parametrize("planner,forward,preset", [
+    (HotReplicaPlanner(), "bf16", "aiv_bound"),
+    (HotReplicaPlanner(), None, None),
+    (MoonEPPlanner(), "bf16", "aiv_bound"),
+    (MoonEPPlanner(), None, None),
+])
+@pytest.mark.parametrize("fusion", [None, True, False])
+def test_replica_mxfp8_dy_keeps_bf16_forward(monkeypatch, planner, forward, preset, fusion):
+    """Changing only dY must preserve X, input replay and the original reduction order."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = _replica_options(expert_placement=planner, forward_dispatch_dtype=forward,
+                              backward_dispatch_dtype="mxfp8", fuse_route_metadata=fusion)
+    policy = MegaMoeRecomputeOptions(permute=True)
+    with closing(_replica_layer(tuning, preset=preset, recompute_options=policy)) as layer:
+        spec = layer.specification
+        assert spec["dispatch_mode"] == "push" and spec["fuse_token_permute"] and spec["fuse_token_unpermute"]
+        assert spec["forward_dispatch_dtype"] == spec["input_replay_dtype"] == "bf16"
+        assert spec["backward_dispatch_dtype"] == "mxfp8" and spec["fuse_backward_epilogue"]
+        assert spec["fuse_route_metadata"] is (fusion is True)
+        assert spec["indexed_moonep"] is isinstance(planner, MoonEPPlanner)
+        assert layer.token_reduction == "default"
+
+
+@pytest.mark.parametrize("options", [
+    {"dispatch_mode": "pull"},
+    {"route_mode": "exact", "device_route_token_bound": None},
+])
+def test_replica_mxfp8_dy_requires_bounded_push(monkeypatch, options):
+    """The separate replica queues still carry BF16 gradients."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = _replica_options(forward_dispatch_dtype="bf16", backward_dispatch_dtype="mxfp8", **options)
+    with pytest.raises(ValueError, match="MXFP8 backward Dispatch"):
+        _replica_layer(tuning)
+
+
 @pytest.mark.parametrize("fusion", [None, True, False])
 @pytest.mark.parametrize("dy,replay", [("bf16", "bf16"), ("bf16", "mxfp8"), ("mxfp8", "bf16"), ("mxfp8", "mxfp8")])
 def test_moon_indexed_push(monkeypatch, fusion, dy, replay):
