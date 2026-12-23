@@ -1,0 +1,11 @@
+--- a/src/device/gm2gm/engine/shmem_device_udma.hpp
++++ b/src/device/gm2gm/engine/shmem_device_udma.hpp
+@@ -31,7 +31,7 @@
+ #define ACLSHMEM_RELAY_SUPPORTED 0
+ #endif
+
+-constexpr uint32_t MAX_RETRY_TIMES = 1000000;
++constexpr uint32_t MAX_RETRY_TIMES = 4000000000U;
+ constexpr uint32_t ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD = 10;
+
+ struct aclshmemi_udma_addr_ctx_t {

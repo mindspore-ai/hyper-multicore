@@ -21,6 +21,8 @@ __all__ = [
     "release",
 ]
 
+import json
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -171,12 +173,14 @@ def _subgroup_unique_id(
     payload = [None, None]
     root_error = None
     if rank == 0:
+        _log_init_stage("get_unique_id", rank, ranks)
         # Relay every vendor bootstrap failure so peers cannot wait indefinitely for a root ID.
         try:
             payload[0] = native._get_unique_id()  # pylint: disable=protected-access
         except Exception as error:  # pylint: disable=broad-exception-caught
             root_error = error
             payload[1] = _collective.failure_report(error, message=_exception_summary(error))
+    _log_init_stage("broadcast_unique_id", rank, ranks)
     try:
         dist.broadcast_object_list(payload, src=ranks[0], group=group)
     except Exception as error:
@@ -232,6 +236,28 @@ def acquire(root_group: ProcessGroup | None = None, *, heap_size_bytes: int | No
     _acquire(root_group, heap_size_bytes=heap_size_bytes)
 
 
+def _log_init_stage(stage: str, pe: int, ranks: tuple[int, ...] | None) -> None:
+    """Identify the last initialization stage reached without relying on a working communicator."""
+    if not ranks or os.getenv("SHMEM_LOG_LEVEL") not in ("INFO", "DEBUG"):
+        return
+    record: dict[str, Any] = {
+        "stage": stage,
+        "time_ns": time.time_ns(),
+        "worker": os.getenv("VC_TASK_INDEX"),
+        "host_ip": os.getenv("MA_CURRENT_HOST_IP"),
+        "pid": os.getpid(),
+        "global_rank": ranks[pe],
+        "pe": pe,
+        "root_global_rank": ranks[0],
+    }
+    if pe == 0 and stage in ("root_barrier", "restart_bootstrap"):
+        record["root_ranks"] = ranks
+    try:
+        os.write(2, b"HMC_SHMEM_INIT " + json.dumps(record, separators=(",", ":")).encode() + b"\n")
+    except OSError:
+        pass  # A closed stderr must not prevent the process from joining the group.
+
+
 def _acquire(
     root_group: ProcessGroup | None, *, heap_size_bytes: int | None, default_udma_qp_count: int | None = None,
 ) -> None:
@@ -263,7 +289,9 @@ def _acquire(
         if uses_distributed:
             root_rank, root_ranks = _describe_root(selected_group, dist)
             root_size = len(root_ranks)
+            _log_init_stage("root_barrier", root_rank, root_ranks)
             dist.barrier(group=selected_group)
+            _log_init_stage("load_native", root_rank, root_ranks)
         else:
             root_rank, root_size = 0, 1
             root_ranks = None
@@ -273,13 +301,16 @@ def _acquire(
         if heap_size_bytes is not None:
             unique_id = (_subgroup_unique_id(native, dist, selected_group, root_rank, root_ranks)
                          if uses_distributed else b"")
+            _log_init_stage("native_initialize", root_rank, root_ranks)
             native._initialize(  # pylint: disable=protected-access
                 root_rank, root_size, unique_id, heap_size_bytes, default_udma_qp_count,
             )
         elif uses_distributed and root_ranks != tuple(range(dist.get_world_size())):
             unique_id = _subgroup_unique_id(native, dist, selected_group, root_rank, root_ranks)
+            _log_init_stage("native_initialize", root_rank, root_ranks)
             native._initialize(root_rank, root_size, unique_id)  # pylint: disable=protected-access
         else:
+            _log_init_stage("native_initialize", root_rank, root_ranks)
             native._initialize(root_rank, root_size)  # pylint: disable=protected-access
         _root_group = selected_group
         _root_uses_distributed = uses_distributed
@@ -568,6 +599,7 @@ def _restart(
             current_stage = "Bootstrap"
             started = time.perf_counter()
             rank = int(dist.get_rank(_root_group)) if _root_uses_distributed else 0
+            _log_init_stage("restart_bootstrap", rank, _root_ranks)
             unique_id = (_subgroup_unique_id(
                 native,
                 dist,
@@ -581,6 +613,7 @@ def _restart(
 
             def initialize() -> None:
                 """Initialize the target Heap and verify the frozen device."""
+                _log_init_stage("native_initialize", rank, _root_ranks)
                 native._initialize(  # pylint: disable=protected-access
                     rank,
                     _root_size,
