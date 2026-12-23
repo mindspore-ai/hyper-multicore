@@ -65,7 +65,7 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 
 需要保留原有 BF16 通信和归并顺序时，给 `MegaMoeExperts` 传入 `preset=None`，或在上例的 `MegaMoeTuningOptions` 中设置 `forward_dispatch_dtype="bf16"`。显式设置 `dispatch_mode="pull"` 时，目标卡读取源端排好的 BF16 行。
 
-前向按逻辑 ID 生成索引，整专家执行默认在同一个核内交换计数、规划 K64 切分并生成物理偏移。每个来源只需对逻辑 ID 排序一次。前反向共用落位和索引，调用方无需判断路由是否均衡。全组无副本时没有权重或梯度跨卡传输，仍会进行规划、维护借入槽和完成事件。
+前向按逻辑 ID 生成索引。启用元数据融合时，整专家执行在同一个核内交换计数、规划 K64 切分并生成物理偏移。每个来源只需对逻辑 ID 排序一次。前反向共用落位和索引，调用方无需判断路由是否均衡。全组无副本时没有权重或梯度跨卡传输，仍会进行规划、维护借入槽和完成事件。
 
 设置 `fuse_route_metadata=False` 时先独立完成设备规划，再发射索引 Push。Token Wave 使用此方式，需显式设置 `forward_dispatch_dtype="mxfp8"` 并开启输入重放。给定形状的规划临时空间超过核内预算时，默认自动使用独立设备路径，显式要求融合会报错。
 
@@ -77,7 +77,10 @@ EP48 时上例每卡有 6 个原属专家，默认接收倍率 1.25，每卡预�
 | --- | --- | --- | --- |
 | `HotReplicaPlanner` 有界索引 Push | MXFP8（预设默认） | BF16 或 MXFP8 | BF16 或 MXFP8 |
 | `MoonEPPlanner` 有界索引 Push | MXFP8（预设默认） | BF16 或 MXFP8 | BF16 或 MXFP8 |
-| 两种规划器的 BF16 前向、精确路由或 Pull | BF16 | BF16 | BF16 |
+| 两种规划器的有界索引 Push，整专家调度 | BF16 | MXFP8 | BF16 |
+| 两种规划器的非索引 Push 或 Pull | BF16 | BF16 | BF16 |
+
+只压缩反向 dY 时，在上例中设置 `forward_dispatch_dtype="bf16"` 和 `backward_dispatch_dtype="mxfp8"`。两种规划器都沿用 BF16 前向的默认归约顺序和独立设备规划，可显式设置 `fuse_route_metadata=True` 融合规划。
 
 两种规划器都支持[选择性重算](#训练与资源管理)。仅 `permute=True` 时重放输入。改用 MXFP8 传输 dY 或重放 X 会分别影响 dW2 或 dW1 的量化输入。关闭梯度记录时，非索引 Push 可在源端将 X 及其 scale 打包为 MXFP8，此优化与上表的训练通信选项独立。
 
@@ -140,7 +143,7 @@ experts = MegaMoeExperts(
 - 所有 EP rank 选用相同策略。要求 MXFP8、Top8、FC2 前乘、FP32 权重梯度，以及 64 对齐且不超过 5120 的隐藏维度。
 - Push 和 Pull 均支持。每卡保留与原属专家数相同的借入槽，保留空槽位置。倍率不改变专家选择、借槽、行序或归约顺序。
 - 上例显式指定 BF16，以便和使用 BF16 通信的 PanGu 对照。使用 UDMA 时，去掉 `forward_dispatch_dtype="bf16"` 即采用默认的 MXFP8 索引 Push。通信精度变化可能影响逐位对齐。
-- 整专家索引调度下，`aiv_bound` 默认融合路由元数据。设置 `fuse_route_metadata=False` 可改用独立设备规划。两条路径都按原始 Top8 顺序归约，不接受 `token_reduction="expert_order_fp32"`。
+- 前向传输 MXFP8 且使用整专家调度时，`aiv_bound` 默认融合路由元数据。设置 `fuse_route_metadata=False` 可改用独立设备规划。两条路径都按原始 Top8 顺序归约，不接受 `token_reduction="expert_order_fp32"`。
 - 有界模式默认根据源上界、Top-K 和原属专家数自动预留。记 `M = device_route_token_bound × top_k`，每卡原属专家数为 L。若 `M < 192 × L` 则预留 M 行，否则预留 `M + 127 × L` 行。上例每卡上限为 33530 行，工作区再按计算块对齐。推导见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
 - 显式设置 `device_route_receive_factor` 时，有界接收硬限改为 `ceil(M × factor)`，不额外补齐安全余量。倍率须为不小于 1.0 的有限数。1.0 可能不足以容纳均衡容差和切分取整。超过上限或预取边不可达时会报错。
 - 切换到 `route_mode="exact"` 时，省略源上界和接收倍率，按实际落位准备工作区。

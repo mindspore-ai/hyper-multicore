@@ -53,6 +53,7 @@ _MX_CAPABILITIES = {
     "indexed_replica_dual_qp": "dual-QP indexed HotReplica Push",
     "replica_shared_qp": "HotReplica with 2 or 4 UDMA QPs (rebuild the Ascend 950 wheel)",
     "indexed_replica": "indexed HotReplica Push",
+    "indexed_replica_bf16": "indexed HotReplica Push with BF16 forward Dispatch",
     "replica_shared": "fused shared experts on the replica worker",
     "before_fc2": "before-FC2 probability weighting",
     "replica_column_replay": "column-only HotReplica replay",
