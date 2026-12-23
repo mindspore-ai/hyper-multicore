@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 from torch import Tensor, ones
 from torch.autograd import Function
 
+import hyper_multicore as hmc
 from hyper_multicore import _automatic, _collective
 from hyper_multicore.modules import module as module_api
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _release_completed_graph
@@ -59,6 +60,7 @@ class TestLifecycle(unittest.TestCase):
         self.manager = module_api._MulticoreResourceManager()
         self.register = _automatic.register
         for patcher in (
+            patch.object(_automatic, "_CLEANUP", _automatic._Cleanup()),
             patch.object(module_api, "_RESOURCE_MANAGER", self.manager),
             patch.object(module_api.dist, "is_initialized", return_value=False),
             patch.object(_automatic, "register"),
@@ -103,6 +105,53 @@ class TestLifecycle(unittest.TestCase):
         resources.close.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "process restart"):
             self._bind()
+
+    def test_exit_never_invokes_pending_cleanup(self):
+        """Interpreter exit is local even when no explicit close was attempted."""
+        cleanup = _automatic._CLEANUP
+        callback = Mock()
+        cleanup.callback = callback
+        cleanup.at_exit()
+        cleanup.at_exit()
+        cleanup.close()
+        callback.assert_not_called()
+        self.assertIs(cleanup.callback, callback)
+
+    def test_fatal_exit_retains_resources_and_rejects_reuse(self):
+        """No collective, ownership transfer or new binding is safe after a fatal failure."""
+        member, resources = self._bind()
+        release = Mock()
+        self.manager.runtime_release = release
+        with patch.object(self.manager, "_exchange") as exchange:
+            hmc.mark_process_terminating()
+            hmc.mark_process_terminating()
+            member.close()
+            self.manager.close_groups()
+            with self.assertRaisesRegex(RuntimeError, "terminating"):
+                member._get_execution_resources(None)
+            with self.assertRaisesRegex(RuntimeError, "terminating"):
+                MegaMoeWorkspace(shared=False).claim()
+            with self.assertRaisesRegex(RuntimeError, "terminating"):
+                self.register(self.manager.close_groups, object())
+            exchange.assert_not_called()
+        resources.close.assert_not_called()
+        release.assert_not_called()
+        self.assertFalse(member._resource_closed)
+        self.assertTrue(member._resource_finalizer.alive)
+        self.assertIs(member._resource_group.resources, resources)
+
+    def test_termination_forwards_shutdown_only_to_backend(self):
+        """A worker's finally block can destroy its group without another HMC collective."""
+        shutdown = Mock(return_value="done")
+        backend = type("Backend", (), {"shutdown": shutdown})
+        group = backend()
+        callback = Mock()
+        with patch.object(_automatic.c10d, "ProcessGroup", backend), patch.object(_automatic.atexit, "register"):
+            self.register(callback, group)
+            hmc.mark_process_terminating()
+            self.assertEqual(group.shutdown(), "done")
+            shutdown.assert_called_once_with(group)
+        callback.assert_not_called()
 
     def test_failed_close_retains_handles_for_retry(self):
         """Failed explicit close keeps its finalizer, handles and retry path."""

@@ -26,7 +26,7 @@ from typing import Any
 
 import torch
 
-from hyper_multicore import _collective, shmem
+from hyper_multicore import _automatic, _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
     event_workspace_bytes,
@@ -572,6 +572,7 @@ class MegaMoeWorkspace:
 
     def claim(self, *, stream: Any = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
+        _automatic.require_running()
         with self._access(), self.lock:
             if self.closing:
                 raise RuntimeError("cannot claim a closing MegaMoe workspace.")

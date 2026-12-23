@@ -64,7 +64,6 @@ class _MulticoreResourceManager:
         self._groups: dict[int, _ExecutionResourceGroup] = {}
         self.runtime_release: Optional[Callable[[], None]] = None
         self._runtime_released = False
-        self.device_failed = False
 
     def recycle(self, target: _ExecutionResourceGroup, binding: Any, signature: Any,
                 *, error: Exception | None = None) -> None:
@@ -172,10 +171,7 @@ class _MulticoreResourceManager:
         Args:
             groups: Selected groups, or all registered groups for automatic cleanup.
         """
-        # A device trap also invalidates the communicator used by release. Keep
-        # ownership until process exit and never retry that collective at atexit.
-        if self.device_failed or _automatic.unwinding_device_trap():
-            self.device_failed = True
+        if _automatic.skip_cleanup():
             return
         groups = list(self._groups.values() if groups is None else groups)
         bound = self._bound_groups(groups)
@@ -364,8 +360,7 @@ class MulticoreModule(torch.nn.Module):
 
     def _get_execution_resources(self, tensor: Any) -> Any:
         """Create or return resources bound to ``tensor`` device and dtype."""
-        if _RESOURCE_MANAGER.device_failed:
-            raise RuntimeError("NPU device trap requires a process restart")
+        _automatic.require_running()
         if self._resource_closed or self._resource_group.closed:
             raise RuntimeError("cannot execute a closed multicore module.")
         if self._resource_group.closing:
@@ -430,11 +425,12 @@ class MulticoreModule(torch.nn.Module):
     def close(self) -> None:
         """Release this member, closing shared resources only after the last member.
 
-        Call in the same order on all WORLD ranks after the last backward.
+        Call in the same order on all SHMEM root ranks after the last backward.
+        A worker marked for termination retains its resources until process exit.
         Recoverable failures retain ownership for retry; partially closed modules
         cannot execute again. Native communication failures may require restart.
         """
-        if self._resource_closed:
+        if self._resource_closed or _automatic.skip_cleanup():
             return
         group = self._resource_group
         if group.resources is not None and group.members == {self._resource_member_token}:

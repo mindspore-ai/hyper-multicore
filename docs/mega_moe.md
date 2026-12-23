@@ -408,19 +408,46 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 执行器支持 non-reentrant checkpoint 和 `retain_graph=True`。
 MXFP8 反向失败后，须重新执行 forward，再对新输出求梯度。
 
-通常由运行时在 EP 组销毁或进程正常退出时回收资源。需要提前释放时调用 `close()`，
-共享资源在最后一个成员关闭后释放。关闭前完成在途调用及待执行的反向，各 EP 成员同序关闭。
-直接销毁底层通信域前应显式关闭。通信堆配置与关闭约定见 [SHMEM 指南](shmem.md)。
-
-例如模型已组装好多个配置与权重布局相同的串行专家层，可在首次执行前统一调用：
+对配置与权重布局相同的串行专家层，可在首次执行前统一设置资源共享。
 
 ```python
 MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in model.layers)
 ```
 
 混合 dense/MoE 或不同配置的模型应分组选取兼容执行器。GC 时机不一致或仍持有反向图会延后回收。
+
+#### 正常关闭
+
+正常结束时，先完成在途调用和待执行的反向。所有 SHMEM Root 成员按相同顺序调用
+`close()`，共享资源在最后一个成员关闭后释放。使用 PyTorch 的进程组销毁接口时，
+HMC 也会在销毁已登记的 Root 或 WORLD 前执行协调清理。直接销毁底层通信域前须显式关闭。
+Python 退出钩子不执行集体清理。通信堆配置与关闭约定见 [SHMEM 指南](shmem.md)。
+
 显式关闭失败时保留句柄可供安全重试，部分关闭的模块须保持停用。对称内存部分释放状态不一致或运行时关闭失败时，
 按 [SHMEM 指南](shmem.md)重建作业环境。
+
+#### 异常退出
+
+训练框架确定当前进程因不可恢复的错误必须退出时，在任何清理代码运行前调用
+`hyper_multicore.mark_process_terminating()`。该标记仅对本进程生效，可重复调用且不可撤销。
+标记后模块关闭和进程组销毁钩子跳过 HMC 集体清理，资源保留至进程退出，不能再执行模型。
+可恢复错误应先在训练循环内处理。以下代码放在训练进程最外层，`train()` 内部不得提前销毁通信组。
+
+```python
+import torch.distributed as dist
+from hyper_multicore import mark_process_terminating
+
+try:
+    train()
+    dist.destroy_process_group()
+except BaseException:
+    mark_process_terminating()
+    raise
+```
+
+该接口不会通知其他 rank、取消已下发的通信或改变框架自身的销毁行为。
+若有额外的 `finally` 或 `atexit` 清理逻辑，必须在其运行前标记终止。
+已确认无法协调退出时，不要再调用底层 `shmem.release()`。
 
 ### 模型接入
 

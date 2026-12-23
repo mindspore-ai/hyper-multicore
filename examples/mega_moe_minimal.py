@@ -49,7 +49,9 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
     import torch  # pylint: disable=import-outside-toplevel
     import torch.distributed as dist  # pylint: disable=import-outside-toplevel
     import torch_npu  # noqa: F401  # pylint: disable=import-outside-toplevel,unused-import
-    from hyper_multicore import MegaMoeExperts, shmem  # pylint: disable=import-outside-toplevel
+    from hyper_multicore import (  # pylint: disable=import-outside-toplevel
+        MegaMoeExperts, mark_process_terminating, shmem,
+    )
     from hyper_multicore._loader import get_multicore_paths  # pylint: disable=import-outside-toplevel
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -60,9 +62,8 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
         raise ValueError("experts must be divisible by world size")
     device = torch.device("npu", local_rank)
     torch.manual_seed(2026)
-    layer = None
-    shmem.acquire()
     try:
+        shmem.acquire()
         layer = MegaMoeExperts(
             hidden_size=args.hidden_size, intermediate_size=args.intermediate_size,
             num_experts=args.experts, top_k=args.top_k, ep_group=dist.group.WORLD,
@@ -106,11 +107,12 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
             if args.result:
                 args.result.parent.mkdir(parents=True, exist_ok=True)
                 args.result.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    finally:
-        if layer is not None:
-            layer.close()
+        layer.close()
         shmem.release()
         dist.destroy_process_group()
+    except BaseException:
+        mark_process_terminating()
+        raise
 
 
 if __name__ == "__main__":

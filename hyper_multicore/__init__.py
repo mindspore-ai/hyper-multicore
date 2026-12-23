@@ -16,6 +16,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from hyper_multicore._automatic import mark_process_terminating
 from hyper_multicore.modules.mega_moe.numerics import (
     MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters,
 )
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
-    "MegaKernelDiagnostics",
+    "MegaKernelDiagnostics", "mark_process_terminating",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
 
