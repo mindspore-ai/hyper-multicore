@@ -301,7 +301,7 @@ def prepare_frameworks(args: argparse.Namespace, run: BuildContext) -> tuple[lis
     """Only matrix mode selects exact pairs; local builds use the caller's environment."""
     run.isolated = args.all
     config = ROOT / "hyper_multicore/_build/frameworks.lock.json"
-    targets = FRAMEWORK.load_targets(config) if args.all else []
+    targets = FRAMEWORK.load_targets(config, package_wheel=not args.native_only) if args.all else []
     base = Path(sys.executable).absolute()
     mode = f"full framework matrix: {len(targets)} targets" if args.all else "locally installed framework"
     message(f"Building {mode}; Python cp{sys.version_info.major}{sys.version_info.minor}, "
@@ -675,12 +675,27 @@ def package_wheel(python: Path, run: BuildContext, payload: Path, info: dict, tr
         label="package-wheel",
         env=env,
     )
-    wheels = list(wheel_dir.glob("*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError("Expected exactly one native wheel")
+    if info["build_mode"] == "all":
+        native = single_wheel(wheel_dir)
+        wheel_dir = payload.parent / "manylinux"
+        run.commands(
+            [str(python), str(ROOT / "hyper_multicore/_build/pypi_wheel.py"), str(native), str(wheel_dir)],
+            label="repair-wheel",
+            env=env,
+        )
+        native.unlink()
+    wheel = single_wheel(wheel_dir)
     with measured(run.events, "wheel-integrity-validation"):
-        validate_wheel(wheels[0], payload, info)
+        validate_wheel(wheel, payload, info)
     transaction.check_source()
+    return wheel
+
+
+def single_wheel(directory: Path) -> Path:
+    """Select the one file produced by a build step in its private staging directory."""
+    wheels = list(directory.glob("*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError(f"Expected exactly one wheel in {directory}")
     return wheels[0]
 
 

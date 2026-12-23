@@ -42,7 +42,7 @@ def digest_json(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def load_targets(path: Path) -> list[dict]:
+def load_targets(path: Path, *, package_wheel: bool = False) -> list[dict]:
     """Read version pairs independently of the current interpreter's wheel tags."""
     version_type = import_module("packaging.version").Version
 
@@ -68,6 +68,9 @@ def load_targets(path: Path) -> list[dict]:
         or len({t["pta_release"] for t in targets}) != len(targets)
     ):
         raise ValueError("Empty or duplicate framework targets")
+    if package_wheel:
+        # Only the first matrix environment runs bdist_wheel and auditwheel.
+        targets[0]["build_requirements"] = [*config["build_requirements"], *config["wheel_requirements"]]
     for target in targets:
         validate_target(target)
     return targets

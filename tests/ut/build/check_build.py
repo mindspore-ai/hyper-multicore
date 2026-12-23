@@ -47,6 +47,7 @@ sys.modules[SPEC.name] = BOOTSTRAP
 SPEC.loader.exec_module(BOOTSTRAP)
 BUILD = BOOTSTRAP.load_module("build_controller")
 PUBLICATION = BOOTSTRAP.load_module("build_publication")
+PYPI = BOOTSTRAP.load_module("pypi_wheel")
 FRAMEWORK = BOOTSTRAP.load_module("framework_environments")
 VENDOR = BOOTSTRAP.load_module("vendor_cache")
 WORKSPACE = BOOTSTRAP.load_module("build_workspace")
@@ -109,6 +110,97 @@ class BuildChecks(unittest.TestCase):
         self.root = Path(self.resources.enter_context(
             tempfile.TemporaryDirectory(prefix="hyper-multicore-build-check-")))
         self.resources.enter_context(patch.dict(os.environ, HYPER_MULTICORE_VENV_PATH=str(self.root / "envs")))
+
+    def test_package_description_resolves_readme_links(self):
+        """Keep links usable outside the checkout without editing the source README."""
+        readme = (
+            "[English](README.en.md) [构建](./docs/build.md#默认构建) ![diagram](docs/diagram.svg)\n"
+            '<source srcset="small.png 1x, ./large.png 2x"><a href="docs">Docs</a>\n'
+            '![Logo][brand] [More][guide]\n\n[brand]: logo.svg\n[guide]: docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        )
+        (self.root / "docs").mkdir()
+        source = write(self.root / "README.md", readme)
+        commit = "a" * 40
+        description = PYPI.package_description(readme, commit, self.root)
+        project = "mindspore-ai/hyper-multicore"
+        repo = f"https://github.com/{project}/blob/{commit}"
+        raw = f"https://raw.githubusercontent.com/{project}/{commit}"
+        tree = f"https://github.com/{project}/tree/{commit}"
+        self.assertEqual(description, (
+            f"[English]({repo}/README.en.md) [构建]({repo}/docs/build.md#默认构建) ![diagram]({raw}/docs/diagram.svg)\n"
+            f'<source srcset="{raw}/small.png 1x, {raw}/large.png 2x"><a href="{tree}/docs">Docs</a>\n'
+            f'![Logo][brand] [More][guide]\n\n[brand]: {raw}/logo.svg\n[guide]: {repo}/docs/start.md\n'
+            '[Home](#home) [URL](https://example.org/) `[sample](local.md)`\n'
+            '```md\n[Example](local.md)\n```\n'
+        ))
+        self.assertEqual(source.read_text(encoding="utf-8"), readme)
+
+    def test_pypi_rejects_mislabeled_native_wheels(self):
+        """Match the release ABI, Python requirement and CPU to the native build."""
+        build = {"python_abi": "cp311", "host_arch": "aarch64"}
+        tag = PYPI.Tag("cp311", "cp311", "manylinux_2_34_aarch64")
+        PYPI.validate_platform(tag, ">=3.10", build)
+        for wrong in (PYPI.Tag("cp311", "cp310", tag.platform), PYPI.Tag("cp311", "cp311", "linux_x86_64")):
+            with self.subTest(tag=wrong), self.assertRaises(ValueError):
+                PYPI.validate_platform(wrong, ">=3.10", build)
+        with self.assertRaises(ValueError):
+            PYPI.validate_platform(tag, ">=3.12", build)
+
+    def test_wheel_tools_are_isolated_to_the_packaging_environment(self):
+        """Keep native-only builds and other adapters independent of wheel repair."""
+        config = ROOT / "hyper_multicore/_build/frameworks.lock.json"
+        native = FRAMEWORK.load_targets(config)
+        full = FRAMEWORK.load_targets(config, package_wheel=True)
+        self.assertEqual(native[1:], full[1:])
+        self.assertTrue(any(req.startswith("auditwheel==") for req in full[0]["build_requirements"]))
+        self.assertFalse(any(req.startswith("auditwheel") for req in native[0]["build_requirements"]))
+
+    def test_only_full_builds_repair_the_staged_wheel(self):
+        """Pass only the final wheel to integrity validation and the dist/ handoff."""
+        def commands(argv: list[str], *, label: str, env: dict) -> None:
+            """Model the two build stages in their respective private directories."""
+            self.assertIn("HYPER_MULTICORE_NATIVE_OUTPUT_ROOT", env)
+            if label == "package-wheel":
+                write(Path(argv[-1]) / "native.whl")
+            else:
+                self.assertEqual(label, "repair-wheel")
+                self.assertTrue(Path(argv[-2]).is_file())
+                write(Path(argv[-1]) / "repaired.whl")
+
+        for mode, name in (("all", "repaired.whl"), ("current", "native.whl")):
+            run = SimpleNamespace(commands=commands, events=[], isolated=mode == "all")
+            payload = self.root / mode / "payload"
+            info = {"build_mode": mode}
+            guard = SimpleNamespace(check_source=lambda: None)
+            with self.subTest(mode=mode), patch.object(BUILD, "validate_wheel") as validate:
+                wheel = BUILD.package_wheel(Path(sys.executable), run, payload, info, guard)
+                self.assertEqual(wheel.name, name)
+                self.assertEqual(list(payload.parent.rglob("*.whl")), [wheel])
+                validate.assert_called_once_with(wheel, payload, info)
+
+    def test_pypi_rejects_unresolved_links_and_missing_backends(self):
+        """A platform tag alone proves neither the description nor native resources are ready."""
+        with self.assertRaises(ValueError):
+            PYPI.check_description(b"Name: hyper-multicore\n\n![Logo](docs/logo.svg)", "a" * 40)
+        wheel = self.root / "incomplete.whl"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("hyper_multicore/adapters/manifest.json", json.dumps({
+                "schema_version": 2, "python_abi": "cp311", "host_arch": "aarch64",
+                "architectures": {}, "variants": [],
+            }))
+        with zipfile.ZipFile(wheel) as archive, self.assertRaises(ValueError):
+            PYPI.validate_payload(archive, archive.namelist(), {"host_arch": "aarch64"})
+
+    def test_pypi_keeps_local_wheel_and_rejects_unpublishable_version(self):
+        """A current-framework build must never be retagged as a public release."""
+        original = write(self.root / "dist/hyper_multicore-0.5.0+pt.2.10.0-cp311-cp311-linux_aarch64.whl")
+        output = self.root / "candidates"
+        with self.assertRaises(ValueError):
+            PYPI.prepare_wheel(original, output)
+        self.assertEqual(original.read_text(encoding="utf-8"), "fixture")
+        self.assertFalse(output.exists())
 
     def test_assembled_vendor_keeps_transitive_transport_headers(self):
         """Device transport includes must resolve inside the isolated vendor source tree."""
