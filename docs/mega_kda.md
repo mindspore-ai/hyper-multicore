@@ -155,7 +155,21 @@ out, ht = chunk(
 
 1. 在 `mindspeed_mm/fsdp/models/kimi_k3/__init__.py` 的 `kda_implementation` 校验中加入 `megakda_chunk`。在同目录 `modeling_kimi_linear.py` 的 `KimiDeltaAttention.forward` 中，先分派这个分支，再处理原有状态 CP 和 Ulysses 分支。MLA 保持原路径。
 2. 选定本地 NPU 并初始化并行组后，每层调用一次 `init_chunk(self, group)`。CP1 传 `None`，多卡传 `ps.get_cp_group()`。按组内 rank 顺序连续等分 token，每卡保留全部头。使用 `cp_mode="auto"` 时由模块选择[状态通信策略](#通信策略)，无需再调用 `allgather_chunk_kda` 或做 Ulysses 换轴。
-3. 在新分支中直接返回 `forward_chunk(self, hidden_states, kwargs.get("cu_seqlens"))`。变长训练需将全局文档边界透传到该参数。示例使用无 padding 的 BF16 训练输入 `[1, S, hidden_size]`，Q/K/V 头数相同，D 为 128，卷积核宽度为 4。外置卷积选用 `causal_conv1d_implementation="ascendc"`，不走单步解码和推理缓存路径。
+3. 在新分支中调用下方的 `forward_chunk(self, hidden_states, bounds)`。示例使用无 padding 的 BF16 训练输入 `[1, S, hidden_size]`，Q/K/V 头数相同，D 为 128，卷积核宽度为 4。外置卷积选用 `causal_conv1d_implementation="ascendc"`，不走单步解码和推理缓存路径。
+
+**先确认变长边界的参数名**。MindSpeed-MM 的 `test/kimi-k3-fg-overlap` 分支在切分序列前从全局 `position_ids` 生成 `cu_seq_lens_q`，此时 `cu_seqlens` 可能为 `None`。仅读取后者会把多篇文档当作一篇，短卷积和注意力状态都会越过文档边界。可以用下面的函数取出全局边界，再把返回值作为 `bounds` 传给 `forward_chunk`。
+
+```python
+def kda_bounds(kwargs):
+    bounds = kwargs.get("cu_seqlens")
+    if bounds is None:
+        bounds = kwargs.get("cu_seq_lens_q")
+    return bounds
+```
+
+KDA 自注意力的 Q、K 应使用相同边界。定长单文档的 `(0, S * cp_size)` 可简化为 `None`。若训练数据已经打包，却未收到任一参数，应先修复上游透传。验证变长训练时，在每层首次前向和重算中核对边界与原始文档长度一致，仅比较 loss 可能遗漏跨文档污染。
+
+下面沿用模型已有的投影、短卷积和输出归一化模块。
 
 ```python
 import torch
