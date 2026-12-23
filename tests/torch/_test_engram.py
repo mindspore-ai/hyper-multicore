@@ -55,6 +55,17 @@ def test_engram_forward_backward() -> None:
     """Compare native output and all input gradients against the eager reference."""
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     device = torch.device("npu", torch.npu.current_device())
+    # For aligned hidden and key vectors the two RMSNorm gradient terms nearly cancel.
+    for dtype in (torch.bfloat16, torch.float16):
+        hidden = torch.ones((1, 1, 1, 64), device=device, dtype=dtype)
+        key_value = torch.ones((1, 1, 128), device=device, dtype=dtype)
+        weight = torch.ones((1, 64), device=device, dtype=torch.float32)
+        upstream = torch.ones_like(hidden)
+        expected = run_engram(hidden, key_value, weight, upstream, native=False)
+        actual = run_engram(hidden, key_value, weight, upstream, native=True)
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=1e-6)
+        torch.testing.assert_close(actual[2][..., :64], expected[2][..., :64], rtol=0, atol=1e-6)
+
     for hidden_size in (4096, 4100):
         torch.manual_seed(42)
         hidden = torch.randn((1, 32, 2, hidden_size), device=device, dtype=torch.bfloat16)

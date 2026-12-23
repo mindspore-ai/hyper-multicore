@@ -112,13 +112,13 @@ class HyperMegaEngramGradKernel {
         Muls(product, product, gradRaw, count);
         Add(product, product, upstream32, count);
         Muls(reduction, first, gradRstdX * rstdX * rstdX * rstdX / data->hiddenSize, count);
-        Add(product, product, reduction, count);
+        Sub(product, product, reduction, count);
         Cast(hidden, product, AscendC::RoundMode::CAST_RINT, count);
         Store(gradHiddenGm[hOffset], hidden, count);
         Mul(product, weight, first, count);
         Muls(product, product, gradRaw, count);
         Muls(reduction, second, gradRstdK * rstdK * rstdK * rstdK / data->hiddenSize, count);
-        Add(product, product, reduction, count);
+        Sub(product, product, reduction, count);
         Store(gradKvGm[kOffset], product, count);
         Muls(upstream32, upstream32, gate, count);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
