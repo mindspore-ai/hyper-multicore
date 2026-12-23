@@ -422,6 +422,84 @@ ACL逻辑设备编号，不表示机器上的物理卡号。HP初始化失败汇
 `SHMEM_LOG_LEVEL=DEBUG`时，
 `shmem.empty`额外记录直接调用点，可结合`allocation_base`定位泄漏来源。
 
+### 6.1 保存 UDMA CQ 异常和初始化原始记录
+
+在 ModelArts 上，每个 worker 在启动本地训练进程前执行一次以下命令。
+
+```bash
+export SHMEM_LOG_LEVEL=INFO
+export SHMEM_LOG_TO_STDOUT=0
+
+if SHMEM_LOG_PATH=$(mktemp -d "${MA_LOG_DIR:?}/shmem.XXXXXXXX"); then
+    export SHMEM_LOG_PATH
+else
+    unset SHMEM_LOG_PATH
+fi
+```
+
+`MA_LOG_DIR` 是平台注入的本地日志目录。`mktemp -d` 将模板末尾的 8 个 `X` 替换为随机字符并创建
+私有目录。同一次启动的各进程共享目录，按 PID 分文件。重启时重新执行命令会创建新目录。
+`${MA_LOG_DIR:?}` 要求变量已设置且非空，避免误在根目录创建文件夹。
+目录创建失败时清除 `SHMEM_LOG_PATH`，由 SHMEM 使用默认文件目录。这时平台可能无法归档日志。
+
+若原生日志目录校验、打开或写文件失败，SHMEM 保留文件错误提示，停止向该文件写入。
+当前失败记录和该进程后续记录可能丢失，不会转发到 stdout。请保留 worker 的 stderr 和日志目录，
+限制对其中主机地址和进程信息的访问。
+
+**初始化记录**
+
+INFO 或 DEBUG 下，分布式 SHMEM 在每个初始化阶段开始前向 stderr 写入 `HMC_SHMEM_INIT`。
+首次初始化依次记录 `root_barrier`、`load_native` 和 `native_initialize`。使用 UID 建组时，
+进入原生初始化前，PE 0 先记录 `get_unique_id`，全组各自记录 `broadcast_unique_id`。
+重建时从 `restart_bootstrap` 开始记录 UID 和原生初始化。共享运行时的后续 acquire 不重复输出。
+
+按 worker、PID 和时间关联 `aclshmem_<pid>_*.log`。对照 PE 0 首条记录的 `root_ranks`，
+检查哪些 rank 尚未到达屏障，再比较各 rank 最后进入的阶段。若 PE 0 获取 UID 失败，
+仍会进入广播以传递错误，需同时检查原始异常。
+以原生日志中的 `init success` 和 HMC 的 `Initialize|Complete` 判断相应阶段是否完成。
+
+[初始化补丁](../hyper_multicore/shmem/_build/patches/cann_shmem_init_dfx.patch)
+记录 bootstrap、配置存储、TCP 握手收包、堆初始化、UDMA 建链和最终同步等阶段。
+TCP 握手按连接记录，断线重连可能再次触发。若 HCOMM 建链失败或等待超时，用异常中的
+`index` 查找同一进程本次建链的 `Create HCOMM channel success`，获取 peer、slot 和 QP。
+通道创建成功仅表示已发起连接，最终状态以 `WaitHcommChannelReady` 的返回结果为准。
+`HYPER_MULTICORE_SHMEM_TIMEOUT_SEC` 默认 120 秒，HMC 将其传给 `shm_init_timeout`、
+`shm_create_timeout` 和 `control_operation_timeout`。当前锁定的 SHMEM v1.8.0 在 UID 模式下
+将 config store 的两个超时重设为 120 秒，TCP 握手另设 1800 秒的套接字接收超时。
+这些数值不构成统一的端到端时限。补丁仅增加记录，保留原超时和重试配置。
+
+**训练期间的 INFO 频率**
+
+HMC 原生适配层在初始化完成和关闭完成时各记录一次 INFO。内存分配、释放可能调用
+主机端控制屏障。[集合通信日志补丁](../hyper_multicore/shmem/_build/patches/cann_shmem_collective_logs.patch)
+对控制屏障、AllGather、UID 意外消息队列和 TCP 分段接收，每个进程的各日志位置仅首次触发时
+输出 INFO。删除重复的屏障入口和
+默认 stream 选择提示。超时和错误路径保留原有错误日志。正常的设备侧数据传输和 CQ 轮询不输出 INFO。
+
+**CQ 记录**
+
+[CQ 映射补丁](../hyper_multicore/shmem/_build/patches/cann_shmem_cq_info.patch)
+在 UDMA 初始化时以 INFO 级别记录每个 slot、QP 的 `CQCtx.cqn`、`buf_addr`、`cqe_size`、
+`depth`、`state_addr`、`db_mode` 和 `db_addr`。WQ 和远端内存详情仍使用 DEBUG 级别。
+每次构建队列映射时输出 `slot_count × qp_num` 条 CQ 记录，直连 EP32、QP8 时每个进程为 256 条。
+排查时只匹配同一进程、同一次初始化的地址。直连模式下，slot 对应组内 PE，
+可按本次启动的 `root_ranks` 顺序查找对端全局 rank。日志包含设备地址，分享前请脱敏。
+
+[UDMA 补丁](../hyper_multicore/shmem/_build/patches/cann_shmem_udma_dfx.patch)
+保留 SHMEM 原有的 `trap()` 和返回值，仅在设备调试构建中增加异常打印。
+CQ 超时或 CQE 错误时打印 slot、QP、当前 tail 和目标 idx。
+超时还会打印重试次数、读取时的 owner、SQ 头尾和 CQE 计数。CQE 错误保留原有的 CQE 转储。
+
+[UDMA 重试补丁](../hyper_multicore/shmem/_build/patches/cann_shmem_udma_retry.patch)
+将 AIV UDMA 共享的 `MAX_RETRY_TIMES` 从 `1,000,000` 提高到 `4,000,000,000`。
+每个 CQE 的 owner 轮询独立计数，覆盖发送队列空间回收、聚合提交前检查和 `quiet` 等路径。
+`atomic_set`、`atomic_swap`、`atomic_and`、`atomic_or`、`atomic_xor` 以及后三者的 `fetch` 版本
+也用该值限制外层 CAS 重试次数。一次原子重试内部还可能等待多个 CQE。
+每轮轮询涉及缓存维护，实际等待时间取决于设备和负载，无法据此保证 4 秒超时。
+
+Host 侧的 `SHMEM_LOG_LEVEL=INFO` 无法打开设备调试打印。普通构建无法从 Trap 直接读取对端 PE 或 QP。
+初始化映射只能说明队列归属，判断故障原因还需结合双方日志。
+
 ## 7. 安全边界
 
 Subgroup UID bootstrap使用未加密的Host socket。相互独立的group使用独立的rendezvous分配；共享固定的

@@ -1,0 +1,107 @@
+--- a/src/host/init/shmem_init.cpp
++++ b/src/host/init/shmem_init.cpp
+@@ -1262,4 +1262,8 @@
+
+     // init bootstrap
++    SHM_LOG_INFO("init bootstrap enter pe=" << attributes->my_pe << " size=" << attributes->n_pes
++        << " shm_init_timeout=" << attributes->option_attr.shm_init_timeout
++        << " shm_create_timeout=" << attributes->option_attr.shm_create_timeout
++        << " control_operation_timeout=" << attributes->option_attr.control_operation_timeout);
+     ACLSHMEM_CHECK_RET(aclshmemi_bootstrap_init(bootstrap_flags, attributes));
+     bootstrap_initialized = true;
+@@ -1308,8 +1312,10 @@
+     shm::transport::UdmaQpConfig udma_qp_config_for_entity = g_udma_qp_config;
+     udma_qp_config_for_entity.sharedJettyEnabled = shared_jetty_effective;
++    SHM_LOG_INFO("init bind_entity enter pe=" << attributes->my_pe);
+     ACLSHMEM_CHECK_RET(init_manager->bind_aclshmem_entity(
+         attributes, &g_state, &g_boot_handle, std::move(user_buffer_heap_input), udma_qp_config_for_entity,
+         g_rdma_qp_config.qpNum, g_sdma_qp_config.qpNum));
+     entity_bound = true;
++    SHM_LOG_INFO("init device_state enter pe=" << attributes->my_pe);
+     ACLSHMEM_CHECK_RET(init_manager->init_device_state());
+     device_state_initialized = true;
+@@ -1317,4 +1323,5 @@
+         shm::utils::make_scope_guard(static_cast<void*>(nullptr), [](void*) { aclshmemi_exception_report_finalize(); });
+     ACLSHMEM_CHECK_RET(aclshmemi_exception_report_apply_deferred_config(attributes->option_attr.data_op_engine_type));
++    SHM_LOG_INFO("init reserve_heap enter pe=" << attributes->my_pe << " bytes=" << attributes->local_mem_size);
+     int32_t reserve_status = init_manager->reserve_heap();
+     if (use_user_buffer_heap) {
+@@ -1324,5 +1331,7 @@
+     }
+     heap_reserved = true;
++    SHM_LOG_INFO("init setup_heap enter pe=" << attributes->my_pe);
+     ACLSHMEM_CHECK_RET(init_manager->setup_heap());
++    SHM_LOG_INFO("init setup_heap returned pe=" << attributes->my_pe);
+
+     // shmem submodules init
+@@ -1346,5 +1355,7 @@
+         "Current instance profiling context does not exist.", ACLSHMEM_INNER_ERROR);
+     ACLSHMEM_CHECK_RET(prof_util_init(&current_context->second->host_profs, &g_state));
++    SHM_LOG_INFO("init update_device_state enter pe=" << attributes->my_pe);
+     ACLSHMEM_CHECK_RET(update_device_state());
++    SHM_LOG_INFO("init final barrier enter pe=" << attributes->my_pe);
+     ACLSHMEM_CHECK_RET(aclshmemi_control_barrier_all());
+     SHM_LOG_INFO("The ACLSHMEM pe: " << aclshmem_my_pe() << " init success.");
+--- a/src/host/bootstrap/shmemi_bootstrap_config_store.cpp
++++ b/src/host/bootstrap/shmemi_bootstrap_config_store.cpp
+@@ -339,4 +339,6 @@
+
+     /* Init Config Store */
++    SHM_LOG_INFO("config_store enter pe=" << handle->mype << " timeout_s=" << handle->timeOut
++        << " control_s=" << handle->timeControlOut);
+     status = init_config_store(handle);
+     if (status != ACLSHMEM_SUCCESS) {
+--- a/src/host/bootstrap/config_store/acc_links/csrc/acc_tcp_listener.cpp
++++ b/src/host/bootstrap/config_store/acc_links/csrc/acc_tcp_listener.cpp
+@@ -305,4 +305,6 @@
+     /* receive header */
+     AccConnReq req;
++    LOG_INFO("handshake header recv enter fd=" << fd << " peer=" << ipPort
++        << " recv_timeout_s=" << ACC_LINK_RECV_TIMEOUT);
+     auto received = ::recv(fd, &req, sizeof(req), 0);
+     if (received != sizeof(req)) {
+--- a/src/host/bootstrap/config_store/acc_links/csrc/acc_tcp_server_default.cpp
++++ b/src/host/bootstrap/config_store/acc_links/csrc/acc_tcp_server_default.cpp
+@@ -721,4 +721,6 @@
+
+     // tmpLink作为智能指针 异常分支返回时会自动析构释放资源
++    LOG_INFO("handshake response recv enter rank=" << connReq.rankId << " fd=" << tmpFD << " peer=" << ipAndPort
++        << " recv_timeout_s=" << ACC_LINK_RECV_TIMEOUT);
+     if (LinkReceive(tmpLink, ipAndPort) != ACC_OK) {
+         return ACC_ERROR;
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -182,5 +182,10 @@
+     SHM_LOG_ERROR(
+         "Wait hcomm UDMA channel ready timeout, channelNum = "
+         << channel_num << ", pollIntervalMs = " << CHANNEL_STATUS_POLL_INTERVAL_MS
+         << ", pollTimeoutMs = " << CHANNEL_STATUS_POLL_TIMEOUT_MS << ", elapsedMs = " << elapsed_ms);
++    for (uint32_t idx = 0; idx < channel_num; ++idx) {
++        if (statuses[idx] != HCOMM_CHANNEL_STATUS_READY) {
++            SHM_LOG_ERROR("Hcomm UDMA channel not ready, index = " << idx << ", status = " << statuses[idx]);
++        }
++    }
+     return ACLSHMEM_TIMEOUT_ERROR;
+@@ -383,5 +388,7 @@
+     peer_routes_.clear();
+     all_local_routes_.clear();
++    SHM_LOG_INFO("PrepareOpenDevice enter rank=" << rank_id_ << " size=" << rank_count_);
+     const Result prepare_result = PrepareOpenDevice(device_id, rank_count_);
++    SHM_LOG_INFO("PrepareOpenDevice returned rank=" << rank_id_ << " rc=" << prepare_result);
+     if (prepare_result != ACLSHMEM_SUCCESS) {
+         SHM_LOG_ERROR("PrepareOpenDevice failed, result = " << prepare_result);
+@@ -1629,4 +1636,5 @@
+             "Create HCOMM channel success: rank="
+             << rank_id_ << ", peer=" << dst_pe << ", slot=" << slot << ", qp=" << qp_idx
++            << ", index=" << (state.handles.size() - 1)
+             << ", channelHandle=" << channel_handles[local_qp_idx] << ", channelName="
+             << (channel_names[local_qp_idx] == nullptr ? "<anonymous>" : channel_names[local_qp_idx]));
+@@ -1762,5 +1770,8 @@
+     // HcommChannelCreate is non-blocking; wait for every channel to finish connecting before the
+     // data plane consumes them.
++    SHM_LOG_INFO("WaitHcommChannelReady enter rank=" << rank_id_ << " count=" << channel_handles_.size()
++        << " poll_timeout_ms=" << CHANNEL_STATUS_POLL_TIMEOUT_MS);
+     auto status_ret = WaitHcommChannelReady(channel_handles_);
++    SHM_LOG_INFO("WaitHcommChannelReady returned rank=" << rank_id_ << " rc=" << status_ret);
+     if (status_ret != ACLSHMEM_SUCCESS) {
+         SHM_LOG_ERROR("Check hcomm UDMA channel status failed, ret = " << status_ret);

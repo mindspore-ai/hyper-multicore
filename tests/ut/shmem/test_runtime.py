@@ -14,6 +14,8 @@
 # ============================================================================
 """Unit tests for the private SHMEM reference-counted lifecycle."""
 
+import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -121,6 +123,80 @@ class TestRuntimeLifecycle(unittest.TestCase):
         _lifecycle._acquire(None, heap_size_bytes=128, default_udma_qp_count=8)
         self.native._initialize.assert_called_with(0, 1, b"", 128, 8)
         _lifecycle.release()
+
+    def _init_records(self, log: Mock) -> list[dict]:
+        """Decode the HMC records written to worker stderr."""
+        records = []
+        for entry in log.call_args_list:
+            fd, line = entry.args
+            self.assertEqual(fd, 2)
+            self.assertTrue(line.startswith(b"HMC_SHMEM_INIT "))
+            records.append(json.loads(line.split(b" ", 1)[1]))
+        return records
+
+    def test_initialization_logs_rank_mapping_once_for_shared_runtime(self) -> None:
+        """Only the first consumer logs the mapping, even for a reordered group."""
+        self.dist.get_world_size.return_value = 12
+        self.dist.get_process_group_ranks.return_value = [8, 3]
+        with (
+            patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "INFO", "VC_TASK_INDEX": "4"}),
+            patch.object(os, "write") as log,
+        ):
+            _lifecycle.acquire(self.world)
+            _lifecycle.acquire(self.world)
+            _lifecycle.release()
+            _lifecycle.release()
+        records = self._init_records(log)
+        self.assertEqual([r["stage"] for r in records], [
+            "root_barrier", "load_native", "get_unique_id", "broadcast_unique_id", "native_initialize",
+        ])
+        self.assertFalse(any("root_ranks" in r for r in records[1:]))
+        record = records[0]
+        self.assertEqual(record["root_ranks"], [8, 3])
+        self.assertEqual((record["pe"], record["global_rank"], record["worker"]), (0, 8, "4"))
+        self.assertNotIn("udma_qp_count", record)
+        self.assertNotIn("group-bootstrap", str(records))
+
+    def test_failed_native_init_preserves_non_root_mapping(self) -> None:
+        """A non-root PE writes only its own mapping before a possible native failure."""
+        self.dist.get_rank.return_value = 1
+        self.native._initialize.side_effect = RuntimeError("initialize failed")
+        with patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "INFO"}), patch.object(os, "write") as log:
+            with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                _lifecycle.acquire(self.world)
+        records = self._init_records(log)
+        self.assertEqual(records[-1]["stage"], "native_initialize")
+        for record in records:
+            self.assertEqual((record["pe"], record["global_rank"]), (1, 1))
+            self.assertNotIn("root_ranks", record)
+
+    def test_init_logs_stage_before_bootstrap_can_block(self) -> None:
+        """Each blocking call must see its stage on stderr before it starts."""
+        with patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "INFO"}), patch.object(os, "write") as log:
+            def get_uid() -> bytes:
+                """The root must log UID creation before calling into CANN."""
+                self.assertEqual(self._init_records(log)[-1]["stage"], "get_unique_id")
+                return b"uid"
+
+            self.dist.barrier.side_effect = lambda **_: self.assertEqual(
+                self._init_records(log)[-1]["stage"], "root_barrier")
+            self.native._get_unique_id.side_effect = get_uid
+            self.dist.broadcast_object_list.side_effect = lambda *_, **_kw: self.assertEqual(
+                self._init_records(log)[-1]["stage"], "broadcast_unique_id")
+            _lifecycle.acquire(self.world, heap_size_bytes=128)
+            _lifecycle.release()
+
+    def test_rank_mapping_respects_log_level_and_tolerates_closed_stderr(self) -> None:
+        """Diagnostics must not change initialization or shutdown."""
+        with patch.object(os, "write", side_effect=OSError) as log:
+            with patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "WARN"}):
+                _lifecycle.acquire(self.world)
+                _lifecycle.release()
+                log.assert_not_called()
+            with patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "DEBUG"}):
+                _lifecycle.acquire(self.world)
+                _lifecycle.release()
+                log.assert_called()
 
     def test_equivalent_process_group_shares_runtime(self) -> None:
         """Count a distinct ProcessGroup object describing the same complete WORLD."""
@@ -450,6 +526,8 @@ class TestRuntimeLifecycle(unittest.TestCase):
         with (
             patch("hyper_multicore.shmem._api.free", side_effect=free),
             patch("hyper_multicore.shmem._api.empty", side_effect=lambda *_a, **_k: replacement),
+            patch.dict(os.environ, {"SHMEM_LOG_LEVEL": "INFO"}),
+            patch.object(os, "write") as log,
             patch.object(_lifecycle.time, "perf_counter", side_effect=lambda: clock[0]),
             patch.object(
                 _lifecycle,
@@ -463,6 +541,11 @@ class TestRuntimeLifecycle(unittest.TestCase):
                 preflight_hook=lambda: ("layout", 1),
             )
 
+        records = self._init_records(log)
+        self.assertEqual([r["stage"] for r in records], [
+            "restart_bootstrap", "get_unique_id", "broadcast_unique_id", "native_initialize",
+        ])
+        self.assertEqual(records[0]["root_ranks"], [0, 1])
         self.assertEqual(
             operations,
             ["quiesce", "free", "validate", "finalize", "bootstrap", "initialize"],

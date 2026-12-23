@@ -285,7 +285,7 @@
         "commit": "ed07fa687d1ca30e636b5a86e1e6ceba82d88535",
         "tree": "4de052f7d50cecf19da4dbbc89102879aba69b05",
         "git_archive_tar_sha256": "6216bf7f2281627d5e792d9b329d033883f528d2a524155b89ea2aa0c151da96",
-        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging and aligned allocation fixes",
+        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging, aligned allocation fixes and initialization/UDMA CQ diagnostics",
         "patches": [
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_runtime_symbols.patch",
@@ -302,6 +302,36 @@
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_aligned_alloc.patch",
             "sha256": "a3ce0840d2e6ce0c0e79b6fcb2bfb991fbeec128fbb2706684984e7770452699",
             "purpose": "remove the selected free range from both indexes before splitting an aligned allocation"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_udma_dfx.patch",
+            "sha256": "d7bd180cface7f3519d007232208b62b7c624ad99a2ed5e2344a0f26b9b298dc",
+            "purpose": "include UDMA slot, QP and queue fields in device debug logs on CQ timeout or CQE error"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_udma_retry.patch",
+            "sha256": "fd35fc5b47d0ad69f49279ffff0b055d17b3566d535733062cdb0ae0a8b22e16",
+            "purpose": "raise the shared AIV UDMA retry limit for CQE owner polling and atomic CAS loops to 4000000000"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_init_dfx.patch",
+            "sha256": "5bfd75ac37934d46026c8748b503b35c8eef967d1d006d89fd474ba3ef0bff6f",
+            "purpose": "log initialization stages, requested and internal timeout fields, TCP handshake and UDMA channel calls"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_collective_logs.patch",
+            "sha256": "73789f9827fa6bea14591d1a2b253f9c5b860cb34ba56e69ffd9f1974aaf5230",
+            "purpose": "log the first control collective and partial TCP receive per site at INFO and suppress redundant stream messages"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_cq_info.patch",
+            "sha256": "af3b002cc8ac0a476052ae6e9a85c13aee29d8c4e26d10113cde1484eed12e86",
+            "purpose": "log the UDMA CQ context for each slot and QP at INFO during initialization"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_log_file.patch",
+            "sha256": "e615771c6b36e45315a25eb7ddaa7d6ed5baa057ae8a2ee9fd4220d2b2d2051d",
+            "purpose": "stop repeated file operations after a sink failure without redirecting SHMEM records to stdout"
           }
         ],
         "packaging_policy": {
