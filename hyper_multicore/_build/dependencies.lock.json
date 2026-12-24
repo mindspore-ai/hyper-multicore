@@ -138,6 +138,14 @@
                 "architectures": [
                   "arch35"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/situ_mx_quant.patch",
+                "sha256": "e06c4a538d3276808b33d6d8f7a07a36cfa0e99b3d960d79af05723915e1602c",
+                "purpose": "Fuse SiTUGLU and its gradient in the MXFP8 GroupQuant vector stages before BF16 rounding",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
@@ -185,6 +193,28 @@
               "arch35"
             ],
             "resolution": "Arch35 routed SwiGLU dual-axis backward with batched probability gradient reduction"
+          },
+          "mxfp8_situ": {
+            "commit": "35afc2e0765cae82596e6856358f6b63d8db16d7",
+            "version": "35afc2e076",
+            "tag_object": null,
+            "fetch_ref": "35afc2e0765cae82596e6856358f6b63d8db16d7",
+            "tree": "e67041cb70c893ce7fda7ea2087a688847924d9c",
+            "git_archive_tar_sha256": "2ab7d937afc7af917da5bac188034ab69d2ab57db0a6b505b746426bd9acadcc",
+            "architectures": [
+              "arch35"
+            ],
+            "resolution": "Grouped SiTUGLU register math for MXFP8 until GroupQuant supports the activation natively",
+            "patches": [
+              {
+                "path": "hyper_multicore/ops/patches/situ_group_registers.patch",
+                "sha256": "436f527fc71cbe8be2e85c134b3fd594b9700fe455e32cafb379da8c352943b8",
+                "purpose": "Expose the register inputs and outputs before standalone group loads, weighting and stores",
+                "architectures": [
+                  "arch35"
+                ]
+              }
+            ]
           }
         }
       },
@@ -233,7 +263,9 @@
                 "path": "hyper_multicore/ops/patches/moe_unpermute_expert_order.patch",
                 "sha256": "9d36131c2030f819c1f220bbfced8b392283553e3c53df5fc90acc6bd1d0c018",
                 "purpose": "Preserve segmented FP32 addition order in the full-load token reduction",
-                "architectures": ["arch35"]
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "architectures": [

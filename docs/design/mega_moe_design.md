@@ -31,7 +31,7 @@ EP 子组内部交换各自的 CANN bootstrap ID，建立对应的通信域，�
 这使 PP/DP 下的独立 EP 子组能够分别初始化；同一进程的活动 SHMEM 成员仍受特性指南中的 EP 绑定约定约束。
 
 Router 在源 rank 上为每个 token 选择全局专家编号。分发把输入行交给专家所在的 owner rank，
-owner 使用本地专家权重执行 FC1、SwiGLU 和 FC2，再把结果送回源 rank 恢复 token 输出。
+owner 使用本地专家权重执行 FC1、激活函数（SwiGLU 或 SiTUGLU）和 FC2，再把结果送回源 rank 恢复 token 输出。
 路由准备得到实际接收计数与映射，使源 token 数、owner 接收行数和返回顺序能够分别处理。
 
 Push 由源 rank 发起 PUT，Pull 由 owner 发起 GET；两者的 combine 都使用 PUT。
@@ -44,13 +44,13 @@ AIV 执行传输及激活任务，AIC 执行 grouped matmul。不同专家或数
 ### BF16 反向
 
 以下沿用[前向计算关系](../mega_moe.md#用途与计算关系)中的符号和 EIO 权重表达，记专家输出梯度为 dY。
-下面以不在 SwiGLU 内额外施加概率的链式求导为骨架：
+下表以 FC2 前未加权的情况为例，ActivationBackward 表示所选激活函数的反向计算。
 
 | 阶段 | 数学关系 | 主要依赖 |
 | --- | --- | --- |
 | act_grad | dA = dY · W2ᵀ | 分发后的 dY 与当前 W2 |
 | w2_grad | dW2 = Aᵀ · dY | 保存的 A 与分发后的 dY |
-| swiglu_grad | dU = SwiGLUBackward(dA, U) | dA 与保存的激活输入 |
+| 激活反向 | dU = ActivationBackward(dA, U) | dA 与保存的激活输入 |
 | gate_grad | dX = dU · W1ᵀ | dU 与当前 W1 |
 | w1_grad | dW1 = Xᵀ · dU | 保存或恢复的 X 与 dU |
 | combine | 返回 dX，恢复输入梯度的 token 顺序 | gate_grad 的输出 |
@@ -70,7 +70,7 @@ combine 需要 dX。实际并行度还取决于任务填充、任务依赖事件
 BF16 worker 使用对应的上游激活内核。SiTUGLU 前反向任务通过各自的激活 tiling 读取两个 FP32 参数，动态尾块只调整任务内的实际行数。
 EP 配置一致性检查比较激活参数，反向保留对应前向的 plan。
 
-BF16 的 plan 将实际 H/I 传给 GMM 与 SwiGLU tiling 准备逻辑。
+BF16 的 plan 将实际 H/I 传给 GMM 与所选激活的 tiling 准备逻辑。
 当前[前向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/tiling_tables.py)和
 [反向 tiling](../../hyper_multicore/modules/mega_moe/backends/bf16/backward/tiling_tables.py)
 按任务分块选择模板并填入尺寸；在 `NPU_ARCH=3510` 上，计算适配器还会解释实际 GMM 问题与 SwiGLUGrad 参数，具体支持的尺寸范围因架构而异。
@@ -89,6 +89,25 @@ BF16 前向的任务图由组件生成。FC2 前概率加权的反向需要恢�
 实现见[概率数学 helper](../../hyper_multicore/ops/common/mega_moe/routing_probabilities.h)。
 
 ### MXFP8 计算与保存
+
+[MXFP8 激活模块](../../hyper_multicore/modules/mega_moe/backends/mxfp8/activation.py) 统一校验激活配置并生成量化任务参数。
+构造专家时先检查配置，避免为无效参数分配资源。普通专家和 HotReplica 构图时使用相同的转换逻辑，
+路由专家的激活重算沿用前向的参数。融合共享专家仅支持 SwiGLU。
+
+常规 MXFP8 的激活量化、重算和梯度量化共用 64 字节的 v4 量化描述符。
+原有任务 145、146 分别执行前向和反向。beta 为正时，在 GroupQuant 的寄存器计算中执行 SiTUGLU，
+零值选择 SwiGLU。两种激活复用尾块、行列量化和概率梯度归约逻辑。普通量化任务的激活参数均为零。
+`probability_position` 和 `origin_position` 各占一个字节，仍要求端口编号小于 64。
+HotReplica 独立调度的概率跨度和行分段编号各自只需要 32 位。保留原 SwiGLU 的 v2–v5 字节布局，
+SiTUGLU 使用 v6–v9，将两个 FP32 参数分别写入原本为零的高 32 位。两种记录都占 64 字节。
+通用任务描述和队列协议保持不变。普通专家和 HotReplica 均在资源初始化时检查 MXFP8 适配器 ABI（35）。
+调度沿用 `swiglu_quant` 和 `swiglu_grad_quant`。选择 SiTUGLU 时，Profiler 分别显示
+`SiTUGLUQuant` 和 `SiTUGLUGradQuant`。
+
+锁定版本的双轴 GroupQuant 只提供 SwiGLU。独立的分组 SiTUGLU 算子会自行读写缓冲区并处理路由权重，
+无法直接接入双轴量化。构建时在隔离目录中为 ops-nn 的 `situ_glu_group` 和 `situ_glu_group_grad`
+增加寄存器入口，复用其激活和导数计算。GroupQuant 仍负责路由加权、概率梯度归约和量化。
+上游双轴 GroupQuant 支持相同的 SiTUGLU 参数和舍入顺序后，即可移除这层适配。
 
 MXFP8 在专家计算前准备输入量化数据。显式选择低精度分发时，通信同时携带数据和 scale。GMM 通过相应描述符消费这些数据。
 模型提供当前权重 root 的前向列布局和反向行布局；反向重新解析当前物理存储，不能依赖之前的临时权重 view。
@@ -186,7 +205,7 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
   但与 Compact 的 Vector 就绪扫描兼容。
 
 实现见[任务压缩与批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
-副本 Pull 的实际行数处理与融合任务约束见 [HotReplica 设计](hot_replica_design.md#megamoe-执行适配)。
+副本 Pull 的有效行数切分和各后端的传输方式见 [HotReplica 后端实现说明](hot_replica_design.md#后端实现说明与源码索引)。
 
 `NPU_ARCH=3510` 的 BF16 与 MXFP8 共用队列编排策略，各自生成数学任务。UDMA 传输为每个远端 peer 固定一个
 通信 worker，并按 FIFO 提交。MTE Pull 可以让多个 worker 并行读取同一远端的不同分片。
@@ -197,7 +216,7 @@ Atlas A2/A3系列产品的 BF16 路径支持三项任务粒度优化，前两项
 资源共享和 EP 一致性检查比较解析后的配置。前反向均无需读取 YAML。
 
 整专家 MXFP8 反向启用 `comm_aiv_work_sharing="swiglu_grad_quant"` 时，
-后端选择后半组本地专家的 SwiGLU 梯度量化分片进行借核，保留原通信归属和顺序。
+后端选择后半组本地专家的激活梯度量化分片进行借核，保留原通信归属和顺序。
 后半组的大小按本地专家总数除以二向下取整。
 配对依据最终任务图和物理核拓扑。每个专家有两倍于 Cube 核数的梯度分片，计算 AIV0 将后半组专家的
 上半区分片交给同核 AIV1。AIV1 保留入口就绪的 dY 和 X Dispatch 前缀，主窗口设为 1。
@@ -209,7 +228,7 @@ Combine 等其余任务保持 FIFO 顺序。若任一配对不满足上述条件
 两项可独立配置，普通整专家与 Token Wave 按各自的就绪规则组织候选任务。
 
 整专家 MXFP8 反向启用路由优先时，`early_replay_quant_experts` 指定提前调度的本地路由专家数。
-对选中的专家，每个计算 AIV 在本队列该专家的最后一个 SwiGLU 梯度量化分片后插入 X 列量化，
+对选中的专家，每个计算 AIV 在本队列该专家的最后一个激活梯度量化分片后插入 X 列量化，
 其余专家的列量化保留在候选队列。主队列按任务数扩展就绪查看范围，最大为 256。
 X 列量化仍需等待输入就绪，dW1 仍需等待列量化完成。
 

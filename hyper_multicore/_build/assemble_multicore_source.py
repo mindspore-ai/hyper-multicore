@@ -50,6 +50,7 @@ _KERNEL_INCLUDES = "common/inc/op_kernel"
 _MX_QUANT = "dynamic_mx_quant_with_dual_axis"
 _MX_QUANT_TAIL_AXIS = "dynamic_mx_quant"
 _MX_ANTI_QUANT = "anti_mx_quant"
+_MX_SITU_OPS = ("situ_glu_group", "situ_glu_group_grad")
 _MX_SWIGLU = "swiglu_group_quant_with_dual_axis"
 _MX_SWIGLU_GRAD = "swiglu_backward_group_quant_with_dual_axis"
 _MX_DENSE_SWIGLU_GRAD = "swiglu_backward_mx_quant_with_dual_axis"
@@ -197,20 +198,26 @@ def main() -> int:
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
         nn_mxfp8 = nn_revisions["mxfp8"]
         swiglu_grad = nn_revisions["mxfp8_swiglu_grad"]
-        mxfp8_copy = _prepare_mxfp8_sources(ops_nn_source, work_dir / "adapter-inputs", nn_mxfp8, swiglu_grad)
+        situ_group = nn_revisions["mxfp8_situ"]
+        mxfp8_copy = _prepare_mxfp8_sources(
+            ops_nn_source, work_dir / "adapter-inputs", nn_mxfp8, swiglu_grad, situ_group
+        )
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_swiglu_grad": swiglu_grad,
-            "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
+            "ops_nn_mxfp8_situ": situ_group, "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
 
 
-def _prepare_mxfp8_sources(source: Path, inputs: Path, mxfp8: dict[str, Any], swiglu_grad: dict[str, Any]) -> Path:
-    """Combine both locked ops-nn revisions before applying their shared worker and tile-order patches."""
+def _prepare_mxfp8_sources(
+    source: Path, inputs: Path, mxfp8: dict[str, Any], swiglu_grad: dict[str, Any], situ_group: dict[str, Any]
+) -> Path:
+    """Assemble the dual-axis workers and the grouped SiTUGLU register helpers."""
     verify_git_dependency(mxfp8, source, dependency_name="ops_nn.mxfp8")
     verify_git_dependency(swiglu_grad, source, dependency_name="ops_nn.mxfp8_swiglu_grad")
+    verify_git_dependency(situ_group, source, dependency_name="ops_nn.mxfp8_situ")
     target = inputs / "ops-nn-mxfp8"
     grad_source = inputs / "ops-nn-swiglu-grad"
     grad_path = f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35"
@@ -218,6 +225,14 @@ def _prepare_mxfp8_sources(source: Path, inputs: Path, mxfp8: dict[str, Any], sw
     _export_git_tree(source, grad_source, swiglu_grad["commit"], (grad_path,))
     shutil.copytree(grad_source / grad_path, target / grad_path)
     _apply_locked_adapters(target, mxfp8, architecture="arch35")
+
+    situ_source = inputs / "ops-nn-situ-group"
+    headers = tuple(f"activation/{name}/op_kernel/arch35/{name}_kernel.h" for name in _MX_SITU_OPS)
+    _export_git_tree(source, situ_source, situ_group["commit"], headers)
+    _apply_locked_adapters(situ_source, situ_group, architecture="arch35")
+    for header in headers:
+        (target / header).parent.mkdir(parents=True)
+        shutil.copy2(situ_source / header, target / header)
     return target
 
 
@@ -236,7 +251,7 @@ def _compose_arch35_sources(source_root: Path, ops_nn: Path, mxfp8: Path, ops_te
     for operator in (_MX_QUANT, _MX_QUANT_TAIL_AXIS, _MX_ANTI_QUANT, _MX_DENSE_SWIGLU_GRAD):
         shutil.copytree(mxfp8 / "quant" / operator / "op_kernel/arch35", target / operator / "arch35")
         shutil.copytree(mxfp8 / _KERNEL_INCLUDES, target / operator / "inc")
-    for operator in (_MX_SWIGLU, _MX_SWIGLU_GRAD):
+    for operator in (_MX_SWIGLU, _MX_SWIGLU_GRAD, *_MX_SITU_OPS):
         shutil.copytree(mxfp8 / "activation" / operator / "op_kernel/arch35", target / operator / "arch35")
     bmm = target / "quant_batch_matmul_v3"
     bmm.mkdir()

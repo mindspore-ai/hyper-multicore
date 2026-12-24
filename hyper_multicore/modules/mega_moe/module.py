@@ -28,9 +28,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore import shmem
-from hyper_multicore.modules.mega_moe.numerics import (
-    MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation,
-)
+from hyper_multicore.modules.mega_moe.numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 from ..module import MulticoreModule
@@ -88,12 +86,17 @@ def _validate_precision_schedule(precision, scheduler):
 
 
 def _resolve_activation_parameters(
-    activation: SwiGLUParameters | SiTUGLUParameters | None,
+    precision: str, activation: SwiGLUParameters | SiTUGLUParameters | None, *, shared: bool,
 ) -> SwiGLUParameters | SiTUGLUParameters:
-    """Resolve the default and validate the selected activation type."""
+    """Resolve the default and reject unsupported activations before creating resources."""
     activation_parameters = SwiGLUParameters() if activation is None else activation
     if not isinstance(activation_parameters, (SwiGLUParameters, SiTUGLUParameters)):
         raise TypeError("activation must be SwiGLUParameters, SiTUGLUParameters or None")
+    if precision == "mxfp8":
+        # Keep MX quantization tasks out of BF16-only models.
+        # pylint: disable-next=import-outside-toplevel
+        from .backends.mxfp8.activation import prepare_activation
+        prepare_activation(activation_parameters, shared=shared)
     return activation_parameters
 
 
@@ -180,9 +183,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
     )
     _validate_precision_schedule(precision, scheduler)
-    activation_parameters = _resolve_activation_parameters(activation)
-    if precision == "mxfp8":
-        validate_mxfp8_activation(activation_parameters)
+    activation_parameters = _resolve_activation_parameters(precision, activation, shared=shared)
     return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 
@@ -522,7 +523,9 @@ class MegaMoeExperts(MulticoreModule):
                 May be omitted for a standalone single-rank process.
             precision: ``"bf16"`` for standard weights or ``"mxfp8"`` / ``"block_fp8"`` for external MX roots.
             activation: Immutable algorithm parameters. None selects ordinary SwiGLU.
-                SiTUGLUParameters requires an arch22 or arch35 BF16 backend.
+                SiTUGLUParameters supports BF16 on arch22 and arch35 with an intermediate
+                size divisible by 16. MXFP8 SiTUGLU requires arch35, both sizes divisible
+                by 64 and no fused shared expert.
             numerics_options: Probability placement, token reduction and partial-gradient precision.
                 None uses after-FC2 probability weighting and native partial dW.
             tuning_options: Public experimental tuning controls, imported from
