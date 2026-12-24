@@ -274,6 +274,19 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 
 SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
 
+### MoonEP 的确定性路由概率梯度
+
+在 Ascend 950 MXFP8 非索引 MoonEPPlanner 路径上，使用 FP32 SwiGLU、FC2 前加权且
+`torch.are_deterministic_algorithms_enabled()` 为真时，反向按原生 PyTorch 参考实现计算每条路由的概率梯度
+`dP = torch.sum(dA.float() * A_origin, dim=-1)`。其中 dA 是乘概率之后的激活所收到的梯度，
+A_origin 是乘概率之前的 FP32 激活。按本卡实际接收行数归约，排除容量填充。
+超过 131072 行时按 32768 行分块，与参考实现保持一致。
+
+所有 EP rank 须使用相同的确定性设置。该路径会读回各 rank 的收发长度，使用额外的 FP32 临时张量，
+多卡时增加一次 AllToAll，将 dP 和对应的源行号发回原卡。该路径适用于动态图逐位对照。
+关闭确定性时直接使用融合核的 dP。两种路径都按 Top8 顺序归并 Y 和 dX。
+该设置不改变 Indexed 路径及下述 `token_reduction` 的选择规则。
+
 ### 按专家顺序归并
 
 当参考实现按逻辑专家 ID 稳定排序、在 FC2 前加权，前向用确定性 FP32 `scatter_add_` 恢复输出，
