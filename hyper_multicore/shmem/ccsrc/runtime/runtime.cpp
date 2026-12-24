@@ -45,6 +45,18 @@ const char *DataEngineName(DataEngine engine) {
   return "unknown";
 }
 
+Status ValidateTransport(const Config &config) {
+  const bool uses_udma = config.data_engine == DataEngine::MteUdma;
+  if (!uses_udma && config.data_engine != DataEngine::Mte) {
+    return MakeError(ErrorCode::InvalidConfig, "Unsupported SHMEM data engine");
+  }
+  if (!IsValidUdmaQpCount(config.udma_qp_count) ||
+      (!uses_udma && (config.udma_qp_count != 1 || config.udma_local_mesh))) {
+    return MakeError(ErrorCode::InvalidConfig, "Runtime requires a valid QP count. Mesh and multiple QPs require UDMA");
+  }
+  return {};
+}
+
 DfxPhase PhaseForDeviceStatus(const Status &status) {
   return status.error_code == ErrorCode::CannError || status.error_code == ErrorCode::Timeout ? DfxPhase::CannCall
                                                                                               : DfxPhase::Validation;
@@ -108,7 +120,7 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
                                   config.data_engine,
                                   effective_bootstrap_endpoint,
                                   unique_id, config.udma_qp_count, config.udma_local_mesh};
-  HP_SM_LOG_DEBUG(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr enter");
+  HP_SM_LOG_INFO(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr enter");
   const Status initialize_status = cann::host::initialize(options);
   if (initialize_status.error_code != ErrorCode::Ok) {
     Status failure = initialize_status;
@@ -120,7 +132,13 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
     }
     return FailInitialization(DfxPhase::CannCall, root.root_rank, failure, __FILE__, __LINE__);
   }
-  HP_SM_LOG_DEBUG(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr ok");
+  HP_SM_LOG_INFO(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr ok");
+
+  // Register only for UDMA. Finalize clears the SDK callback, including on heap restart.
+  if (config.data_engine != DataEngine::MteUdma || config.exception_report == ExceptionReport::Off ||
+      !cann::host::enable_exception_report(config.exception_report)) {
+    config_->exception_report = ExceptionReport::Off;
+  }
 
   latest_failure_.reset();
   leaked_allocations_.clear();
@@ -131,6 +149,33 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
                  DataEngineName(config.data_engine), unique_id.empty() ? "endpoint" : "unique_id",
                  static_cast<int>(effective_bootstrap_endpoint.size()), effective_bootstrap_endpoint.data());
   return Status{};
+}
+
+void Runtime::ReportException() noexcept {
+  // An error path must not wait behind another dump or a thread tearing down this heap.
+  try {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock()) ReportExceptionLocked();
+  } catch (...) {
+    // Preserve the original failure even if locking fails.
+  }
+}
+
+void Runtime::ReportExceptionLocked() noexcept {
+  if (state_ != State::Ready || config_->exception_report == ExceptionReport::Off) return;
+  try {
+    // INFO reads the cached Host fields even when the device is no longer accessible.
+    if (config_->exception_report == ExceptionReport::Debug &&
+        ValidateCurrentDeviceLocked().error_code != ErrorCode::Ok) {
+      return;
+    }
+    // The SDK consumes successful snapshots. A failed DEBUG dump stays pending,
+    // so suppress retries from nested handlers until the next initialization.
+    if (cann::host::report_exception()) return;
+  } catch (...) {
+    // Do not replace the original error during fault handling.
+  }
+  config_->exception_report = ExceptionReport::Off;
 }
 
 Result<int32_t> Runtime::RootRank() const {
@@ -326,6 +371,7 @@ Status Runtime::Shutdown() {
     return error;
   }
 
+  ReportExceptionLocked();
   HP_SM_LOG_DEBUG(root_rank, "Shutdown", "CannCall", "aclshmem_finalize enter");
   const Status finalize_status = cann::host::finalize();
   if (finalize_status.error_code != ErrorCode::Ok) {
@@ -354,13 +400,8 @@ Status Runtime::ValidateInitialInput(const RootWorldInfo &root, const Config &co
                      "root_rank must be in [0, root_size) and root_size must be positive, but got root_rank=" +
                        std::to_string(root.root_rank) + ", root_size=" + std::to_string(root.root_size));
   }
-  if (!IsValidUdmaQpCount(config.udma_qp_count) ||
-      ((config.udma_qp_count != 1 || config.udma_local_mesh) && config.data_engine != DataEngine::MteUdma) ||
-      config.heap_size_bytes == 0 || config.timeout_seconds == 0 ||
-      (config.data_engine != DataEngine::Mte && config.data_engine != DataEngine::MteUdma)) {
-    return MakeError(ErrorCode::InvalidConfig,
-                     "Runtime Config requires positive heap/timeout values and a supported "
-                     "MTE or MTE/UDMA engine with a valid QP count (mesh and multiple QPs require MTE/UDMA)");
+  if (config.heap_size_bytes == 0 || config.timeout_seconds == 0) {
+    return MakeError(ErrorCode::InvalidConfig, "Runtime heap size and timeout must be positive");
   }
   if (config.bootstrap_endpoint_base.empty() || config.bootstrap_endpoint_base.size() > kMaxBootstrapEndpointBytes) {
     return MakeError(ErrorCode::InvalidConfig, "bootstrap_endpoint_base must contain between 1 and " +
@@ -373,7 +414,7 @@ Status Runtime::ValidateInitialInput(const RootWorldInfo &root, const Config &co
                        std::to_string(kMaxBootstrapEndpointBytes) +
                        " bytes, but got size=" + std::to_string(effective_bootstrap_endpoint.size()));
   }
-  return Status{};
+  return ValidateTransport(config);
 }
 
 Status Runtime::ValidateCurrentDeviceLocked() const {

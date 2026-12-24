@@ -106,6 +106,16 @@ class TestLifecycle(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "process restart"):
             self._bind()
 
+    def test_terminal_report_is_local_and_idempotent(self):
+        """A trap and an explicit worker failure share one terminal notification."""
+        with patch.object(_automatic, "_report_exception") as report:
+            try:
+                raise RuntimeError("NPU function error: device error type 3, error code is 507015")
+            except RuntimeError:
+                self.assertTrue(_automatic.skip_cleanup())
+            hmc.mark_process_terminating()
+            report.assert_called_once_with()
+
     def test_exit_never_invokes_pending_cleanup(self):
         """Interpreter exit is local even when no explicit close was attempted."""
         cleanup = _automatic._CLEANUP
@@ -373,6 +383,18 @@ class TestLifecycle(unittest.TestCase):
             replacement, _ = self._bind()
         self.assertIsNot(replacement._resource_group.resources, resources)
         resources.close.assert_not_called()
+
+    def test_dependent_group_reports_before_resource_teardown(self):
+        """Older workers reach group shutdown without an explicit termination marker."""
+        events = []
+        backend = type("Backend", (), {"shutdown": Mock(side_effect=lambda *_: events.append("backend"))})
+        group = backend()
+        with patch.object(_automatic.c10d, "ProcessGroup", backend), patch.object(
+                _automatic.atexit, "register"), patch.object(
+                _automatic, "_report_exception", side_effect=lambda: events.append("report")):
+            self.register(lambda: events.append("release"), group)
+            group.shutdown()
+        self.assertEqual(events, ["report", "release", "backend"])
 
     def test_backend_hook_orders_cleanup_and_preserves_retry(self):
         """Backend interception covers aliases, unrelated groups, exit and release errors."""

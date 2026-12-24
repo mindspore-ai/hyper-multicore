@@ -24,6 +24,31 @@ void check(bool condition, const char *message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+void test_exception_report_configuration() {
+  using hyper_multicore::shmem::runtime::ExceptionReport;
+  constexpr auto *key = "SHMEM_EXCEPTION_REPORT";
+  const struct {
+    const char *level;
+    ExceptionReport expected;
+  } cases[] = {{nullptr, ExceptionReport::Debug}, {"OFF", ExceptionReport::Off},
+               {"INFO", ExceptionReport::Info}, {"DEBUG", ExceptionReport::Debug}};
+  setenv("SHMEM_LOG_LEVEL", "ERROR", 1);
+  for (const auto &entry : cases) {
+    unsetenv(key);
+    if (entry.level != nullptr) setenv(key, entry.level, 1);
+    const auto config = LoadConfigFromEnvironment();
+    check(config.ok() && config.value().exception_report == entry.expected, "wrong exception report level");
+  }
+  for (const auto *invalid : {"", "debug", "WARN"}) {
+    setenv(key, invalid, 1);
+    const auto result = LoadConfigFromEnvironment();
+    check(!result.ok() && result.error().error_code == ErrorCode::InvalidConfig &&
+          result.error().message.find(key) != std::string::npos, "invalid exception report level accepted");
+  }
+  unsetenv(key);
+  unsetenv("SHMEM_LOG_LEVEL");
+}
+
 void test_data_engine_configuration() {
 #ifdef HP_SHMEM_ASCEND950
   constexpr auto default_engine = DataEngine::MteUdma;
@@ -107,6 +132,8 @@ int main() {
   unsetenv("HYPER_MULTICORE_SHMEM_TIMEOUT_SEC");
   unsetenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT");
   try {
+    unsetenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE");
+    test_exception_report_configuration();
     test_data_engine_configuration();
     test_udma_qp_configuration();
     test_udma_local_route();

@@ -55,6 +55,7 @@ using runtime::DfxOperation;
 using runtime::DfxPhase;
 using runtime::DfxSnapshot;
 using runtime::ErrorCode;
+using runtime::ExceptionReport;
 using runtime::Result;
 using runtime::RootWorldInfo;
 using runtime::Runtime;
@@ -101,6 +102,12 @@ std::string_view ToString(State state) {
 
 std::string_view ToString(DataEngine engine) {
   return engine == DataEngine::Mte ? "mte" : (engine == DataEngine::MteUdma ? "mte_udma" : "Unknown");
+}
+
+std::string_view ToString(ExceptionReport level) {
+  if (level == ExceptionReport::Debug) return "DEBUG";
+  if (level == ExceptionReport::Info) return "INFO";
+  return "OFF";
 }
 
 std::string_view ToString(DfxOperation operation) {
@@ -733,6 +740,7 @@ py::object ConfigObject(const std::optional<Config> &config) {
   result["heap_size_bytes"] = config->heap_size_bytes;
   result["timeout_seconds"] = config->timeout_seconds;
   result["data_engine"] = ToString(config->data_engine);
+  result["exception_report"] = ToString(config->exception_report);
   result["udma_qp_count"] = config->udma_qp_count;
   result["udma_local_route"] = config->udma_local_mesh ? "mesh" : "auto";
   result["bootstrap_endpoint_base"] = config->bootstrap_endpoint_base;
@@ -809,7 +817,10 @@ PYBIND11_MODULE(hyper_multicore_shmem_torch, module) {
   module.def("_all_gather", &bindings::AllGather, py::arg("output"), py::arg("input"));
   module.def("_log_debug", &bindings::log_debug, py::arg("message"));
   module.def("_debug_state", &bindings::DebugState);
+  module.def("_report_exception", [] { bindings::Runtime::Instance().ReportException(); },
+             py::call_guard<py::gil_scoped_release>());
   module.def("_validate_shutdown", &bindings::ValidateShutdown);
   module.def("_shutdown",
-             [] { bindings::RequireOk(bindings::Runtime::Instance().Shutdown(), bindings::DfxOperation::Shutdown); });
+             [] { bindings::RequireOk(bindings::Runtime::Instance().Shutdown(), bindings::DfxOperation::Shutdown); },
+             py::call_guard<py::gil_scoped_release>());
 }

@@ -21,6 +21,7 @@
 namespace hyper_multicore::shmem::runtime {
 
 inline constexpr std::string_view kHeapSizeEnv = "HYPER_MULTICORE_SHMEM_HEAP_SIZE";
+inline constexpr std::string_view kExceptionReportEnv = "SHMEM_EXCEPTION_REPORT";
 inline constexpr std::string_view kTimeoutEnv = "HYPER_MULTICORE_SHMEM_TIMEOUT_SEC";
 inline constexpr std::string_view kDataEngineEnv = "HYPER_MULTICORE_SHMEM_DATA_ENGINE";
 inline constexpr std::string_view kUdmaLocalRouteEnv = "HYPER_MULTICORE_SHMEM_UDMA_LOCAL_ROUTE";
@@ -38,8 +39,12 @@ enum class DataEngine : uint8_t {
   MteUdma,
 };
 
-inline bool IsValidUdmaQpCount(uint32_t count) { return count == 1 || count == 2 || count == 4 ||
-    count == 5 || count == 8 || count == 16 || count == 32; }
+inline bool IsValidUdmaQpCount(uint32_t count) {
+  return count == 1 || count == 2 || count == 4 || count == 5 || count == 8 || count == 16 || count == 32;
+}
+
+/** @brief How much to collect on a fault, independent of SHMEM log filtering. */
+enum class ExceptionReport : uint8_t { Off, Info, Debug };
 
 /** @brief Validated, framework-independent Runtime configuration. */
 struct Config {
@@ -49,10 +54,11 @@ struct Config {
   std::string bootstrap_endpoint_base;
   uint32_t udma_qp_count{1U};
   bool udma_local_mesh{false};
+  ExceptionReport exception_report{ExceptionReport::Debug};
 };
 
 /**
- * @brief Load and validate the HYPER_MULTICORE_SHMEM_* Runtime variables.
+ * @brief Load HYPER_MULTICORE_SHMEM_* and SHMEM_EXCEPTION_REPORT for one Runtime lifecycle.
  *
  * @param default_udma_qp_count Per-root fallback for arch35 mte_udma when no QP count is configured.
  * @return A normalized Config, or ErrorCode::InvalidConfig for an invalid environment value.

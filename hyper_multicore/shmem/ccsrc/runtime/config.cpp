@@ -29,6 +29,7 @@ constexpr std::string_view kTcpScheme = "tcp://";
 struct ConfigInput {
   std::optional<std::string> heap_size;
   std::optional<std::string> timeout;
+  std::optional<std::string> exception_report;
   std::optional<std::string> data_engine;
   std::optional<std::string> udma_qp_count;
   std::optional<std::string> udma_local_route;
@@ -100,6 +101,32 @@ Result<DataEngine> ParseDataEngine(const ConfigInput &input) {
   return Result<DataEngine>::Success(engine == "mte_udma" ? DataEngine::MteUdma : DataEngine::Mte);
 }
 
+Status ParseUdmaOptions(const ConfigInput &input, std::optional<uint32_t> default_udma_qp_count, Config &config) {
+  const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
+  config.udma_qp_count = multi_qp ? default_udma_qp_count.value_or(2U) : 1U;
+  if (input.udma_qp_count.has_value()) {
+    auto qp_count = ParsePositiveUnsigned<uint32_t>(*input.udma_qp_count, kUdmaQpNumEnv);
+    if (!qp_count.ok()) {
+      return qp_count.error();
+    }
+    config.udma_qp_count = qp_count.value();
+  }
+  if (!IsValidUdmaQpCount(config.udma_qp_count) || (!multi_qp && config.udma_qp_count != 1)) {
+    return InvalidConfig(std::string(kUdmaQpNumEnv) +
+                         " must be 1, 2, 4, 5, 8, 16 or 32. Multiple QPs require arch35 mte_udma");
+  }
+
+  if (input.udma_local_route.has_value()) {
+    const auto &route = *input.udma_local_route;
+    if (route != "auto" && (route != "mesh" || !multi_qp)) {
+      return InvalidConfig(std::string(kUdmaLocalRouteEnv) +
+                           " must be auto or mesh (mesh requires Ascend 950 mte_udma)");
+    }
+    config.udma_local_mesh = route == "mesh";
+  }
+  return {};
+}
+
 Result<Config> ParseConfig(const ConfigInput &input, std::optional<uint32_t> default_udma_qp_count) {
   Config config{};
 
@@ -123,32 +150,26 @@ Result<Config> ParseConfig(const ConfigInput &input, std::optional<uint32_t> def
     config.timeout_seconds = kDefaultTimeoutSeconds;
   }
 
+  if (input.exception_report.has_value()) {
+    const auto &level = *input.exception_report;
+    if (level == "OFF") {
+      config.exception_report = ExceptionReport::Off;
+    } else if (level == "INFO") {
+      config.exception_report = ExceptionReport::Info;
+    } else if (level != "DEBUG") {
+      return Result<Config>::Failure(
+        InvalidConfig(std::string(kExceptionReportEnv) + " must be OFF, INFO or DEBUG, but got '" + level + "'"));
+    }
+  }
+
   auto engine = ParseDataEngine(input);
   if (!engine.ok()) {
     return Result<Config>::Failure(engine.error());
   }
   config.data_engine = engine.value();
-  const bool multi_qp = kBackendNpuArch == kArch35NpuArch && config.data_engine == DataEngine::MteUdma;
-  config.udma_qp_count = multi_qp ? default_udma_qp_count.value_or(2U) : 1U;
-  if (input.udma_qp_count.has_value()) {
-    auto qp_count = ParsePositiveUnsigned<uint32_t>(*input.udma_qp_count, kUdmaQpNumEnv);
-    if (!qp_count.ok()) {
-      return Result<Config>::Failure(qp_count.error());
-    }
-    config.udma_qp_count = qp_count.value();
-  }
-  if (!IsValidUdmaQpCount(config.udma_qp_count) || (!multi_qp && config.udma_qp_count != 1)) {
-    return Result<Config>::Failure(InvalidConfig(std::string(kUdmaQpNumEnv) +
-                                  " must be 1, 2, 4, 5, 8, 16 or 32. Multiple QPs require arch35 mte_udma"));
-  }
-
-  if (input.udma_local_route.has_value()) {
-    const auto &route = *input.udma_local_route;
-    if (route != "auto" && (route != "mesh" || !multi_qp)) {
-      return Result<Config>::Failure(InvalidConfig(std::string(kUdmaLocalRouteEnv) +
-                                    " must be auto or mesh (mesh requires Ascend 950 mte_udma)"));
-    }
-    config.udma_local_mesh = route == "mesh";
+  const auto udma_status = ParseUdmaOptions(input, default_udma_qp_count, config);
+  if (udma_status.error_code != ErrorCode::Ok) {
+    return Result<Config>::Failure(udma_status);
   }
 
   const std::string_view endpoint = input.bootstrap_endpoint_base.has_value()
@@ -169,6 +190,7 @@ Result<Config> LoadConfigFromEnvironment(std::optional<uint32_t> default_udma_qp
   ConfigInput input;
   input.heap_size = ReadEnvironment(kHeapSizeEnv);
   input.timeout = ReadEnvironment(kTimeoutEnv);
+  input.exception_report = ReadEnvironment(kExceptionReportEnv);
   input.udma_local_route = ReadEnvironment(kUdmaLocalRouteEnv);
   input.udma_qp_count = ReadEnvironment(kUdmaQpNumEnv);
   input.data_engine = ReadEnvironment(kDataEngineEnv);

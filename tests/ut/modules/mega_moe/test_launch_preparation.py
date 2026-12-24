@@ -40,6 +40,25 @@ def specification() -> MegaMoeSpec:
                        num_cube_cores=32,precision='mxfp8',architecture=3510)
 
 
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_launch_reports_only_on_submission_error(monkeypatch, direction):
+    """Failed submissions preserve the original fault. Healthy launches skip reporting."""
+    primary = Mock()
+    report = Mock()
+    monkeypatch.setattr(launch, "require_mxfp8_backend", lambda: None)
+    monkeypatch.setattr(launch, "_report_exception", report)
+    ops = SimpleNamespace(mega_moe_mxfp8=primary, mega_moe_mxfp8_grad=primary)
+    monkeypatch.setattr(torch.ops, "hyper_multicore", ops)
+    submit = partial(launch.launch_mxfp8_experts, [], None, None, None, None, direction=direction)
+    submit()
+    report.assert_not_called()
+    primary.side_effect = RuntimeError("device error 507015")
+    with pytest.raises(RuntimeError) as caught:
+        submit()
+    assert caught.value is primary.side_effect
+    report.assert_called_once_with()
+
+
 def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
     """Reuse cached bounds only for matching storage sizes."""
     cache=OrderedDict()
@@ -222,7 +241,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     diagnostic = torch.empty(64, dtype=torch.uint8)
 
     @contextmanager
-    def diagnostic_call(parameters, **_):
+    def _diagnostic_call(parameters, **_):
         # Profile metadata has independent storage but identical ABI byte bounds.
         assert parameters[-4] is normal
         yield SimpleNamespace(runtime_config_tensor=profiled, event_counters=events,
@@ -232,18 +251,18 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
                               host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan(),
                                                    shared_buffer_names=(), replica_replay=False),
-                              diagnostics=SimpleNamespace(launch=diagnostic_call))
+                              diagnostics=SimpleNamespace(launch=_diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)
     enabled = False
     calls = []
 
-    def submit(buffers, config, counters, trace, descriptor, **_):
+    def _submit(buffers, config, counters, trace, descriptor, **_):
         assert counters is events
         calls.append((buffers[0], config, trace, descriptor))
 
     monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: enabled)
-    monkeypatch.setattr(execution, 'launch_mxfp8_experts', submit)
+    monkeypatch.setattr(execution, 'launch_mxfp8_experts', _submit)
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
     first, fresh, larger = torch.empty(64), torch.ones(64), torch.empty(65)
     arguments = {"direction": direction, "indexed_dispatch": indexed, "unpermute_event": unpermute}

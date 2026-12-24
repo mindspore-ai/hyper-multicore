@@ -32,6 +32,7 @@ import torch
 
 from hyper_multicore import _collective, shmem
 from hyper_multicore.shmem import _lifecycle
+from hyper_multicore.shmem._runtime import _synchronize_or_report
 
 from hyper_multicore.modules.mega_moe.workspace import agree_symmetric_teardown
 
@@ -319,7 +320,7 @@ class SharedExpertPool:
         if self.in_use or self.graphs:
             raise RuntimeError("Cannot close HotReplica banks while a call or graph owns them")
         if self.used:
-            self.completion_event.synchronize()
+            _synchronize_or_report(self.completion_event)
 
     def close(self) -> None:
         """Converge local stream errors before peers enter the SHMEM barrier."""
