@@ -88,8 +88,14 @@ class TestActivation(TestCase):
         self.addCleanup(experts.close)
         self.assertEqual(experts.activation, activation)
 
-        with self.assertRaisesRegex(ValueError, "clamp only before SiLU"):
-            MegaMoeExperts(**options, activation=replace(activation, clamp_after_silu=True))
+        post_silu = replace(activation, clamp_after_silu=True)
+        with patch.object(multicore_module, '_RESOURCE_MANAGER') as manager:
+            with self.assertRaisesRegex(ValueError, "clamp only before SiLU"):
+                MegaMoeExperts(**options, activation=post_silu)
+            manager.create_group.assert_not_called()
+        bf16 = MegaMoeExperts(**{**options, "precision": "bf16"}, activation=post_silu)
+        self.addCleanup(bf16.close)
+        self.assertEqual(bf16.activation, post_silu)
         weighted = MegaMoeExperts(**options, activation=activation,
                                   numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True))
         self.addCleanup(weighted.close)
@@ -109,15 +115,22 @@ class TestActivation(TestCase):
         self.assertIs(first._resource_group, compatible._resource_group)  # pylint: disable=protected-access
         self.assertIsNot(first._resource_group, incompatible._resource_group)  # pylint: disable=protected-access
 
-    def test_situglu_is_bound_to_bf16(self):
-        """Preserve SiTUGLU parameters and reject MXFP8 before registration."""
+    def test_situglu_is_bound_to_both_precisions(self):
+        """Both executors retain the same parameters and reject unsafe MX bounds early."""
         activation = SiTUGLUParameters(beta=3.0)
         experts = MegaMoeExperts(**{**_EXPERT_OPTIONS, 'intermediate_size': 16}, activation=activation)
         self.addCleanup(experts.close)
         self.assertEqual(experts.activation, activation)
+        mx = MegaMoeExperts(**_EXPERT_OPTIONS, precision='mxfp8', activation=activation)
+        self.addCleanup(mx.close)
+        self.assertEqual(mx.activation, activation)
         with patch.object(multicore_module, '_RESOURCE_MANAGER') as manager:
-            with self.assertRaisesRegex(ValueError, 'MXFP8 requires SwiGLU'):
-                MegaMoeExperts(**_EXPERT_OPTIONS, precision='mxfp8', activation=activation)
+            with self.assertRaisesRegex(ValueError, 'SiTUGLU does not support fused shared experts'):
+                MegaMoeExperts(**_EXPERT_OPTIONS, precision='mxfp8', activation=activation,
+                               shared_intermediate_size=128)
+            with self.assertRaisesRegex(ValueError, 'linear_beta and its reciprocal'):
+                MegaMoeExperts(**_EXPERT_OPTIONS, precision='mxfp8',
+                               activation=replace(activation, linear_beta=1e-40))
             manager.create_group.assert_not_called()
 
     def test_situglu_binds_on_arch22_and_arch35(self):

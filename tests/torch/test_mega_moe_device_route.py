@@ -84,14 +84,24 @@ def test_mxfp8_bounded_training(monkeypatch, tmp_path):
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
           essential_mark="unessential")
-@pytest.mark.parametrize("qps", [None, "2", "4"], ids=["default", "qp2", "qp4"])
-def test_mxfp8_replica_training(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, qps: str | None) -> None:
+@pytest.mark.parametrize(
+    ("worker_case", "qps"),
+    [
+        pytest.param("test_mxfp8_replica_training", None, id="default"),
+        pytest.param("test_mxfp8_replica_training", "2", id="qp2"),
+        pytest.param("test_mxfp8_replica_training", "4", id="qp4"),
+        pytest.param("test_mxfp8_replica_situglu", None, id="situglu"),
+    ],
+)
+def test_mxfp8_replica_training(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_case: str, qps: str | None,
+) -> None:
     """Exercise real replicas with the ordinary MXFP8 worker as a reference."""
     monkeypatch.delenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", raising=False)
     monkeypatch.delenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", raising=False)
     if qps is not None:
         monkeypatch.setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", qps)
-    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_replica_training', cards=8, timeout=600)
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, worker_case, cards=8, timeout=600)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
@@ -104,6 +114,24 @@ def test_repeated_metadata_launches():
           essential_mark="unessential")
 def test_mxfp8_selective_recompute(monkeypatch, tmp_path):
     _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_selective_recompute', cards=2, timeout=900)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="onecard",
+          essential_mark="unessential")
+def test_mxfp8_swiglu_clamp_gradient(monkeypatch, tmp_path):
+    """Check that saturated SwiGLU inputs have zero gradient."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    worker = str(Path(__file__).with_name('_test_mega_moe_mxfp8_bitwise.py'))
+    _run_mxfp8(monkeypatch, tmp_path, worker, 'test_mxfp8_swiglu_clamp_gradient', cards=1, timeout=900)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="onecard",
+          essential_mark="unessential")
+def test_mxfp8_situglu(monkeypatch, tmp_path):
+    """Check activation values and gradients against a separate autograd reference."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    worker = str(Path(__file__).with_name('_test_mega_moe_mxfp8_bitwise.py'))
+    _run_mxfp8(monkeypatch, tmp_path, worker, 'test_mxfp8_situglu', cards=1, timeout=900)
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
