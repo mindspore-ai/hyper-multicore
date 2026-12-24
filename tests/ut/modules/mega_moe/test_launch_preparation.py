@@ -420,13 +420,16 @@ def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch
         ("exact", "push", True, None, 1, 1),
         ("exact", "push", True, None, 511, 511),
         ("exact", "push", True, None, 8192, 8192),
-        ("exact", "push", False, None, 511, 8192),
+        ("exact", "push", False, None, 1, 1),
+        ("exact", "push", False, None, 511, 511),
+        ("exact", "push", False, 256, 511, 8192),
+        ("bounded_device", "push", False, None, 511, 8192),
         ("exact", "push", True, 256, 511, 8192),
         ("bounded_device", "push", True, None, 511, 8192),
         ("exact", "pull", True, None, 511, 8192),
     ],
 )
-def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, indexed, split, local_rows, expected):
+def test_exact_push_sizes_private_buffers_independently(mode, dispatch, indexed, split, local_rows, expected):
     """Keep cached transport bounds even on a rank with a single local placeholder row."""
     route = SimpleNamespace(forward_preparation=None, indexed_dispatch=indexed,
                             metadata=SimpleNamespace(expert_capacity=local_rows, plan_tokens=256))
@@ -443,3 +446,35 @@ def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, 
                                                        retain_backward=True)
     prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
     assert result == (plan, prepare.return_value, None, 0)
+
+
+def test_exact_push_reuses_transport_across_changing_local_rows():
+    """Ordinary Push keeps the receive buffer but saves only each invocation's local rows."""
+    spec = replace(specification(), local_num_tokens=256, hidden_size=64, intermediate_size=128, receive_capacity=1024)
+    shared = torch.empty((1024, 64), dtype=torch.bfloat16)
+    workspace = SimpleNamespace(expert_buffer=shared, expert_capacity=1024)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=True)))
+    resources = SimpleNamespace(workspace=workspace, plan_for_capacity=Mock(return_value=plan))
+    executor = execution.MXFP8Execution(resources)
+    saved = []
+    counts = (513, 1, 129)
+    for count in counts:
+        route = SimpleNamespace(indexed_dispatch=False, forward_preparation=None,
+                                metadata=SimpleNamespace(expert_capacity=count, plan_tokens=256))
+        # pylint: disable=protected-access
+        _, buffers, _, _ = executor._prepare_forward_plan(
+            route, resources, spec, workspace.expert_capacity, shared[:256], True)
+        assert buffers.dispatch is shared
+        assert buffers.up.shape == (count, 256) and buffers.down.shape == (count, 64)
+        saved.append(buffers)
+
+    for count, buffers in zip(counts, saved):
+        gradients = execution._prepare_backward_buffers(
+            workspace, spec, buffers.up.shape[0], shared[:256], buffers.x[2:], (*buffers.activation[2:], None))
+        assert gradients.dx.shape == (count, 64) and gradients.da.shape == (count, 128)
+        for operands, width in ((buffers.x, 64), (buffers.activation, 128), (gradients.dy, 64), (gradients.du, 256)):
+            row, row_scale, column, column_scale = operands
+            assert row.shape == column.shape == (count, width)
+            assert row_scale.shape == (count, width // 64, 2)
+            assert column_scale.shape == ((count + 63) // 64 + spec.local_experts, width, 2)
+    assert all(call.args[0] == 1024 for call in resources.plan_for_capacity.call_args_list)
