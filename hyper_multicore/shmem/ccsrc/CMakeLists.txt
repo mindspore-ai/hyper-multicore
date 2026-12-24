@@ -124,6 +124,19 @@ if(BUILD_TESTING)
     add_test(NAME shmem_config
         COMMAND hyper_multicore_shmem_native_config_test)
 
+    if(HP_SHMEM_SOC_TYPE STREQUAL "Ascend950")
+        add_executable(hyper_multicore_shmem_native_exception_report_test
+            ${multicore_test_root}/shmem/cpp/native_exception_report_test.cpp)
+        target_include_directories(hyper_multicore_shmem_native_exception_report_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(hyper_multicore_shmem_native_exception_report_test PRIVATE
+            hyper_multicore_shmem_runtime)
+        hp_enable_compile_hardening(hyper_multicore_shmem_native_exception_report_test)
+        add_test(NAME shmem_exception_report
+            COMMAND hyper_multicore_shmem_native_exception_report_test)
+        set_tests_properties(shmem_exception_report PROPERTIES TIMEOUT 10)
+    endif()
+
     add_executable(hyper_multicore_shmem_native_log_test
         ${multicore_test_root}/shmem/cpp/native_log_test.cpp
         runtime/log.cpp

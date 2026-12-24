@@ -99,7 +99,8 @@ def debug_state() -> dict[str, object]:
     This query does not require an acquired Runtime reference. ``reference_count`` is the number of successful
     process-local ``shmem.acquire()`` calls not yet paired with ``shmem.release()``; ranks may report different values.
     While the Runtime is Ready, ``config`` carries the effective Runtime configuration (``heap_size_bytes``,
-    ``timeout_seconds``, ``data_engine``, ``bootstrap_endpoint_base``). Heap usage is projected from requested bytes:
+    ``timeout_seconds``, ``data_engine``, ``exception_report``, ``bootstrap_endpoint_base``). The effective report
+    mode is OFF if registration failed or the engine lacks UDMA. Heap usage is projected from requested bytes:
     ``allocated_bytes`` sums the requested sizes of all active Allocations, ``remaining_bytes`` is
     ``heap_size_bytes - allocated_bytes``, and ``active_allocations`` lists every active Allocation as
     ``{"allocation_id", "allocation_base", "allocation_bytes"}`` ordered by identity. Compare a Tensor's

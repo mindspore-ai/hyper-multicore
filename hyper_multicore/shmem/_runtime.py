@@ -18,6 +18,8 @@ from __future__ import annotations
 
 __all__ = [
     "_load_native",
+    "_report_exception",
+    "_synchronize_or_report",
     "_torch_modules",
 ]
 
@@ -77,6 +79,25 @@ def _load_native() -> Any:
                         f"[HYPER-MULTICORE-SHMEM-LOAD-FAILED] path={path} {native_context()}: {error}"
                     ) from error
     return _native
+
+
+def _report_exception() -> None:
+    """Report locally without loading a backend or replacing the original training error."""
+    if _native is None or sys.is_finalizing():
+        return
+    try:
+        _native._report_exception()  # pylint: disable=protected-access
+    except Exception:  # pylint: disable=broad-exception-caught
+        return
+
+
+def _synchronize_or_report(target: Any, *args: Any) -> None:
+    """Preserve a local sync failure before teardown proceeds to peer coordination."""
+    try:
+        target.synchronize(*args)
+    except RuntimeError:
+        _report_exception()
+        raise
 
 
 def _torch_modules() -> tuple[Any, Any]:

@@ -50,6 +50,12 @@ runtime::Result<std::string> get_unique_id();
  */
 runtime::Status initialize(const InitOptions &options);
 
+/** @brief Register SHMEM's process-wide callback on the active device, if supported. */
+bool enable_exception_report(runtime::ExceptionReport level) noexcept;
+
+/** @brief Drain a pending snapshot while SHMEM and its streams are still valid. */
+bool report_exception();
+
 /** @brief Finalize the initialized process-local CANN SHMEM Runtime. */
 runtime::Status finalize();
 

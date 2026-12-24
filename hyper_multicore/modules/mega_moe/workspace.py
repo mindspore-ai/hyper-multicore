@@ -33,6 +33,7 @@ from hyper_multicore.scheduler.config import (
 )
 from hyper_multicore.shmem import _lifecycle
 from hyper_multicore.shmem._lifecycle import _AllocationSpec
+from hyper_multicore.shmem._runtime import _synchronize_or_report
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
 from .spec import MegaMoeSpec, _initial_receive_capacity, expert_event_layout, token_wave_tile_capacity
@@ -668,7 +669,7 @@ class MegaMoeWorkspace:
             self.closing = True
             return
         _collective.collective_call(
-            lambda: None if empty else torch.npu.synchronize(self.device),
+            lambda: None if empty else _synchronize_or_report(torch.npu, self.device),
             stage="MegaMoe workspace synchronization",
             group=root_group,
         )

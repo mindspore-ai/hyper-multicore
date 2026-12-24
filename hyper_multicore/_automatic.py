@@ -26,6 +26,7 @@ import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
 
 from . import _collective
+from .shmem._runtime import _report_exception
 
 
 def unwinding_device_trap() -> bool:
@@ -73,15 +74,23 @@ class _Cleanup:
         self.terminating = False
         self.root_group: Any = None
 
+    def terminate(self) -> None:
+        """Mark the worker before attempting any local diagnostics."""
+        if not self.terminating:
+            self.terminating = True
+            _report_exception()
+
     def skip_cleanup(self) -> bool:
         """Keep ownership local once communication is unsafe."""
         if not self.terminating and unwinding_device_trap():
-            self.terminating = True
+            self.terminate()
         return self.terminating
 
     def close(self) -> None:
         """Keep both the callback and communication available if release fails."""
         if self.callback is not None and not self.skip_cleanup():
+            # Older workers may only reach this boundary after an asynchronous fault.
+            _report_exception()
             self.callback()
             self.callback = None
             self.dependencies.clear()
@@ -130,7 +139,7 @@ def mark_process_terminating() -> None:
     Call before any group teardown on an unrecoverable failure. This local,
     irreversible operation neither releases resources nor signals other ranks.
     """
-    _CLEANUP.terminating = True
+    _CLEANUP.terminate()
 
 
 def skip_cleanup() -> bool:

@@ -47,6 +47,9 @@ class Runtime final {
   Status Initialize(const RootWorldInfo &root, const Config &config, std::string_view effective_bootstrap_endpoint,
                     std::string_view unique_id = {});
 
+  /** @brief Best-effort local diagnostics. Never replace a synchronization failure or race finalize. */
+  void ReportException() noexcept;
+
   /** @brief Locally return the CANN Root WORLD rank while Ready, without CANN access or DFX updates. */
   Result<int32_t> RootRank() const;
 
@@ -126,6 +129,8 @@ class Runtime final {
   void RecordFailure(DfxOperation operation, DfxPhase phase, int32_t root_rank, const Status &error, const char *file,
                      int line);
   Status FailInitialization(DfxPhase phase, int32_t root_rank, const Status &error, const char *file, int line);
+
+  void ReportExceptionLocked() noexcept;
 
   mutable std::mutex mutex_;
   State state_{State::Uninitialized};

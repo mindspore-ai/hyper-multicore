@@ -445,6 +445,8 @@ except BaseException:
     raise
 ```
 
+首次标记时，HMC 会尝试输出待处理的[本地 UDMA 故障快照](shmem.md#62-udma-故障上报)。
+若快恢期间需要避免诊断代码访问设备，可在启动前设置 `SHMEM_EXCEPTION_REPORT=INFO`。
 该接口不会通知其他 rank、取消已下发的通信或改变框架自身的销毁行为。
 若有额外的 `finally` 或 `atexit` 清理逻辑，必须在其运行前标记终止。
 已确认无法协调退出时，不要再调用底层 `shmem.release()`。

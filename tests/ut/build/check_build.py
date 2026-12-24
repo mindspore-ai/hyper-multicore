@@ -444,8 +444,7 @@ while not Path(sys.argv[1]).exists():
         self.assertEqual(raw.count("SDK_PROGRESS"), 1)
         self.assertEqual(raw.count("machine_value"), 1)
 
-    def test_activation_checks_backends_without_exporting_sdk_search_paths(self):
-        """Activation requires all packaged SDKs while only the vendor enters global lookup."""
+    def _activation_fixture(self):
         payload = self.root / "payload"
         script = write(payload / "lib/set_env.bash", (ROOT / "hyper_multicore/set_env.bash").read_text())
         op_api = write(payload / "lib/vendors/hyper_multicore_nn/op_api/lib/libcust_opapi.so")
@@ -454,14 +453,44 @@ while not Path(sys.argv[1]).exists():
             for name in ("libhyper_multicore_shmem_ops.so", "shmem/libhyper_multicore_shmem.so"):
                 write(payload / backend["shmem_root"] / name)
         write(payload / "adapters/manifest.json", json.dumps({"schema_version": 2, "architectures": backends}))
+        return payload, script, op_api
+
+    def test_activation_checks_backends_without_exporting_sdk_search_paths(self):
+        """Activation requires all packaged SDKs while only the vendor enters global lookup."""
+        payload, script, op_api = self._activation_fixture()
         command = ["bash", "-euc", 'source "$1"; printf "%s\\n" "$LD_LIBRARY_PATH"', "activation", str(script)]
-        environment = {**os.environ, "LD_LIBRARY_PATH": "/existing"}
+        environment = {**os.environ, "LD_LIBRARY_PATH": "/existing", "MA_LOG_DIR": "", "ASCEND_PROCESS_LOG_PATH": ""}
         result = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.strip(), str(op_api.parent) + ":/existing")
         (payload / "shmem/lib/arch35/shmem/libhyper_multicore_shmem.so").unlink()
         result = subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("HP-NATIVE-PAYLOAD-MISSING", result.stderr)
+
+    def test_activation_selects_shmem_log_directory(self):
+        """ModelArts workers get private directories without overriding user or SDK defaults."""
+        _, script, _ = self._activation_fixture()
+        logs = self.root / "worker logs"
+        process = logs / "process_log/worker-1"
+        roots = {"ASCEND_PROCESS_LOG_PATH": str(process), "MA_LOG_DIR": str(logs)}
+
+        def activate(**settings):
+            env = {"PATH": os.environ["PATH"], "RANK": "7", **settings}
+            command = 'source "$1"; source "$1"; printenv SHMEM_LOG_PATH || true'
+            return subprocess.check_output(["bash", "-euc", command, "activation", str(script)], env=env,
+                                           text=True, stderr=subprocess.PIPE).strip()
+
+        self.assertEqual(activate(), "")
+        self.assertEqual(activate(**roots, SHMEM_LOG_PATH="/custom"), "/custom")
+        self.assertEqual(activate(**roots, SHMEM_LOG_TO_STDOUT="1"), "")
+        self.assertFalse(logs.exists())
+        workers = {Path(activate(**roots)) for _ in range(2)}
+        self.assertEqual(len(workers), 2)
+        self.assertEqual(workers, set(process.glob("shmem.*")))
+        self.assertTrue(all(path.is_dir() for path in workers))
+        self.assertEqual(Path(activate(MA_LOG_DIR=str(logs))).parent, logs)
+        self.assertEqual(Path(activate(ASCEND_PROCESS_LOG_PATH=str(script), MA_LOG_DIR=str(logs))).parent, logs)
+        self.assertEqual(activate(MA_LOG_DIR=str(script)), "")
 
     def _sdk_fixture(self, directory):
         """Use real locked Git objects and recording tools in an isolated SDK project."""

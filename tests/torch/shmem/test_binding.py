@@ -264,6 +264,7 @@ def test_binding_barrier_stream_ordering(monkeypatch) -> None:
 )
 def test_binding_init_timeout_injection(monkeypatch) -> None:
     """Inject an unreachable bootstrap endpoint and a 1s timeout; expect a prompt error."""
+    monkeypatch.setenv("SHMEM_LOG_LEVEL", "ERROR")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_TIMEOUT_SEC", "1")
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_BOOTSTRAP_ENDPOINT", "tcp://192.0.2.1:8662")
     monkeypatch.setenv("SHMEM_LOG_TO_STDOUT", "1")
@@ -279,8 +280,9 @@ def test_binding_init_timeout_injection(monkeypatch) -> None:
 def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None:
     """CANN and HP DEBUG logs share a file, and default ERROR filters lower levels."""
     monkeypatch.delenv("SHMEM_LOG_TO_STDOUT", raising=False)
+    # CANN SHMEM rejects group- or world-writable log directories, including under umask 0002.
     debug_path = tmp_path / "debug"
-    debug_path.mkdir()
+    debug_path.mkdir(mode=0o700)
     monkeypatch.setenv("SHMEM_LOG_LEVEL", "DEBUG")
     monkeypatch.setenv("SHMEM_LOG_PATH", str(debug_path))
     _set_unique_bootstrap_endpoint(monkeypatch)
@@ -291,13 +293,15 @@ def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None
     debug_contents = [path.read_text(encoding="utf-8") for path in debug_files]
     debug_lines = "\n".join(debug_contents).splitlines()
     assert any(" debug " in line and "[HYPER_MULTICORE_SHMEM " in line for line in debug_lines), debug_contents
-    assert any(" info " in line and "[HYPER_MULTICORE_SHMEM " in line for line in debug_lines), debug_contents
+    for event in ("enter", "ok"):
+        message = f"[Initialize|CannCall] aclshmemx_init_attr {event}"
+        assert any(" info " in line and message in line for line in debug_lines), debug_contents
     assert any(
         "[SHM_SHMEM " in content and "[HYPER_MULTICORE_SHMEM " in content for content in debug_contents
     ), debug_contents
 
     default_path = tmp_path / "default"
-    default_path.mkdir()
+    default_path.mkdir(mode=0o700)
     monkeypatch.delenv("SHMEM_LOG_LEVEL")
     monkeypatch.setenv("SHMEM_LOG_PATH", str(default_path))
     _set_unique_bootstrap_endpoint(monkeypatch)

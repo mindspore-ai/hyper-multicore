@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "cann/log.h"
+#include "host/utils/shmem_host_exception.h"
 #include "shmem.h"
 
 
@@ -201,6 +202,34 @@ int32_t CannCompareOp(CompareOp comparison) {
   return ACLSHMEM_CMP_EQ;
 }
 
+runtime::Status ConfigureUdma(const InitOptions &options) {
+  const int32_t qp_status = aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, options.udma_qp_count);
+  if (qp_status != ACLSHMEM_SUCCESS) {
+    return CannFailure("aclshmemx_set_qp_num", qp_status);
+  }
+  uint32_t actual_qps = 0;
+  const int32_t get_status = aclshmemx_get_qp_num(ACLSHMEM_DATA_OP_UDMA, &actual_qps);
+  if (get_status != ACLSHMEM_SUCCESS) {
+    return CannFailure("aclshmemx_get_qp_num", get_status);
+  }
+  if (actual_qps != options.udma_qp_count) {
+    return InvalidArgument("UDMA QP count does not match the requested configuration");
+  }
+#ifdef HP_SHMEM_ASCEND950
+  // Apply on every initialization, including adaptive heap restarts. The
+  // SDK keeps CLOS routing for peers outside the local layer-0 domain.
+  if (options.udma_local_mesh) {
+    for (uint32_t qp = 0; qp < actual_qps; ++qp) {
+      const auto status = aclshmemx_set_qp_net_layer(ACLSHMEM_DATA_OP_UDMA, qp, ACLSHMEM_NET_LAYER_0);
+      if (status != ACLSHMEM_SUCCESS) {
+        return CannFailure("aclshmemx_set_qp_net_layer", status);
+      }
+    }
+  }
+#endif
+  return Success();
+}
+
 }  // namespace
 
 runtime::Result<std::string> get_unique_id() {
@@ -245,30 +274,10 @@ runtime::Status initialize(const InitOptions &options) {
   }
 
   if (options.data_engine == runtime::DataEngine::MteUdma) {
-    const int32_t qp_status = aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, options.udma_qp_count);
-    if (qp_status != ACLSHMEM_SUCCESS) {
-      return CannFailure("aclshmemx_set_qp_num", qp_status);
+    const auto status = ConfigureUdma(options);
+    if (status.error_code != runtime::ErrorCode::Ok) {
+      return status;
     }
-    uint32_t actual_qps = 0;
-    const int32_t get_status = aclshmemx_get_qp_num(ACLSHMEM_DATA_OP_UDMA, &actual_qps);
-    if (get_status != ACLSHMEM_SUCCESS) {
-      return CannFailure("aclshmemx_get_qp_num", get_status);
-    }
-    if (actual_qps != options.udma_qp_count) {
-      return InvalidArgument("UDMA QP count does not match the requested configuration");
-    }
-#ifdef HP_SHMEM_ASCEND950
-    // Apply on every initialization, including adaptive heap restarts. The
-    // SDK keeps CLOS routing for peers outside the local layer-0 domain.
-    if (options.udma_local_mesh) {
-      for (uint32_t qp = 0; qp < actual_qps; ++qp) {
-        const auto status = aclshmemx_set_qp_net_layer(ACLSHMEM_DATA_OP_UDMA, qp, ACLSHMEM_NET_LAYER_0);
-        if (status != ACLSHMEM_SUCCESS) {
-          return CannFailure("aclshmemx_set_qp_net_layer", status);
-        }
-      }
-    }
-#endif
   }
 
   aclshmemx_init_attr_t attributes{};
@@ -310,6 +319,19 @@ runtime::Status initialize(const InitOptions &options) {
   return init_status == ACLSHMEM_SUCCESS ? Success()
                                          : initialization_failure(options, init_status, memory, init_detail);
 }
+
+bool enable_exception_report(runtime::ExceptionReport level) noexcept {
+  try {
+    // Older Runtime versions may lack the callback symbol. The SDK logs registration failures.
+    const auto mode = level == runtime::ExceptionReport::Debug ? ACLSHMEMX_EXCEPTION_REPORT_DEBUG
+                                                              : ACLSHMEMX_EXCEPTION_REPORT_INFO;
+    return aclshmemx_enable_exception_report(nullptr, mode) == ACLSHMEM_SUCCESS;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool report_exception() { return aclshmemx_report_exception() == ACLSHMEM_SUCCESS; }
 
 runtime::Status finalize() {
   log::ErrorCapture capture;
