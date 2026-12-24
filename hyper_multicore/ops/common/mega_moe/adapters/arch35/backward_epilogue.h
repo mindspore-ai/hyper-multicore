@@ -48,7 +48,7 @@ __aicore__ inline bool GatherGradient(const Task &task, GM_ADDR *buffers, GM_ADD
     return false;
   }
   if (task.num_inputs == 3) {
-    Restore::Gather<true>(input, buffers[mapping], buffers[task.inputs[2].input_position], buffers[output], range);
+    Restore::Gather<true>(input, buffers[mapping], SharedGradient(task, buffers), buffers[output], range);
   } else {
     Restore::Gather<false>(input, buffers[mapping], nullptr, buffers[output], range);
   }
@@ -62,19 +62,15 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const auto mapping = task.inputs[1].input_position;
   const auto output = task.outputs[0].input_position;
   const uint64_t hidden = launch->hidden, top_k = task.task_split_value;
-  const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
-  if (top_k == 0 || routes % top_k != 0 ||
-      launch->buffer_bytes[output] != routes / top_k * hidden * sizeof(bfloat16_t)) AscendC::Trap();
-  const uint64_t rows = routes / top_k, worker = task.task_index, workers = task.task_split_num;
-  const uint64_t chunk = rows / workers, remainder = rows % workers;
-  const uint64_t length = chunk + (worker < remainder);
-  if (length == 0) return;
-  const uint64_t first = worker * chunk + (worker < remainder ? worker : remainder);
+  const auto part = PartitionGradient<uint64_t>(task, launch);
+  if (part.length == 0) return;
+  const uint64_t first = part.first, length = part.length;
+  const uint64_t routes = part.routes;
   auto input = buffers[task.inputs[0].input_position];
   if (launch->reduction_span) {
 #ifdef HMC_MX_INDEXED_BACKWARD
     // Restore tasks can run on any AIV. Partition by logical task, never by physical core.
-    UnpermuteTokensExpertOrder(input, buffers[mapping], buffers[output], rows, hidden, top_k,
+    UnpermuteTokensExpertOrder(input, buffers[mapping], buffers[output], part.rows, hidden, top_k,
                               launch->unpermute_ub_bytes, first, length, launch->reduction_span);
 #else
     AscendC::Trap();
@@ -88,14 +84,15 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
       if (GatherGradient(task, buffers, input, mapping, output, range, full)) return;
     } else {
 #endif
-      RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
+      RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes,
+                       task.task_index, part.chunk, part.remainder);
 #ifdef HMC_MX_INDEXED_BACKWARD
     }
 #endif
   }
   if (task.num_inputs == 3) {
     const uint64_t begin = first * hidden;
-    TransformGradient<bfloat16_t>(buffers[output], buffers[output], buffers[task.inputs[2].input_position],
+    TransformGradient<bfloat16_t>(buffers[output], buffers[output], SharedGradient(task, buffers),
                                  begin, begin + length * hidden);
   }
 }

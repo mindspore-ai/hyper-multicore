@@ -20,7 +20,9 @@
 #include "common/mega_moe/contracts/mx_quant_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/probability_workspace.h"
-#include "common/mega_moe/adapters/arch35/swiglu/indexed_bf16.h"
+#include "swi_glu_bf16.hpp"
+#include "common/mega_moe/adapters/arch35/swiglu/bf16_grad_worker.h"
+#include "common/mega_moe/routing_probabilities.h"
 #define HYPER_MULTICORE_MX_LOGICAL_VECTOR
 #ifndef TPL_SCALE_ALG_0
 #define TPL_SCALE_ALG_0 0

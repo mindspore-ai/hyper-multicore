@@ -2,13 +2,36 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared execution decisions. These functions never load a device or a kernel."""
 from enum import Enum, auto
+from typing import TYPE_CHECKING
 
-from .formats import format_profile
+if TYPE_CHECKING:
+    from hyper_multicore.scheduler.graph import ComputeGraph
+    from .spec import MegaMoeSpec
 
 
-def uses_staged_graph(precision, indexed):
-    """The seven-stage graph has separate input, activation and replay dependencies."""
-    return indexed or format_profile(precision).uses_scales
+def task_ranges(graph: "ComputeGraph") -> dict[str, range]:
+    """Index logical stages in the order in which the task builder emitted them."""
+    offset, ranges = 0, {}
+    for op in graph.topological_sort():
+        ranges[op.name] = range(offset, offset + op.task_num)
+        offset += op.task_num
+    return ranges
+
+
+def select_graph(precision: str, indexed: bool, has_planner: bool) -> str:
+    """Resolve the worker family at the configuration boundary."""
+    if precision == "bf16" and not indexed:
+        return "classic"
+    if precision == "mxfp8" and has_planner and not indexed:
+        return "packed_replica"
+    return "staged"
+
+
+def uses_staged_graph(graph_kind: str) -> bool:
+    """Both staged workers use seven event stages, even with contiguous rows."""
+    if graph_kind not in ("classic", "staged", "packed_replica"):
+        raise ValueError(f"Unknown MegaMoE graph kind {graph_kind!r}")
+    return graph_kind != "classic"
 
 
 class InputReplay(Enum):
@@ -20,7 +43,7 @@ class InputReplay(Enum):
     WAVE = auto()
 
 
-def input_replay(spec):
+def input_replay(spec: "MegaMoeSpec") -> InputReplay:
     """Resolve once from row ownership and dependencies, independent of matrix format."""
     if not spec.recompute.permute:
         return InputReplay.SAVED

@@ -12,15 +12,12 @@ class IndexedFeatures:
 
     mapped: bool
     scaled_dispatch: bool
-    top8: bool
-    wave: bool
-    shared: bool
 
 
 _INDEXED = {
-    (2201, "mte", BF16.name): IndexedFeatures(True, False, False, True, True),
-    (3510, "udma", BF16.name): IndexedFeatures(False, False, True, True, True),
-    (3510, "udma", MXFP8.name): IndexedFeatures(False, True, True, True, True),
+    (2201, "mte", BF16.name): IndexedFeatures(True, False),
+    (3510, "udma", BF16.name): IndexedFeatures(False, False),
+    (3510, "udma", MXFP8.name): IndexedFeatures(False, True),
 }
 
 
@@ -40,10 +37,6 @@ def require_indexed_features(spec):
     if not features.scaled_dispatch and MXFP8.name in (
             spec.forward_dispatch_dtype, spec.backward_dispatch_dtype, spec.input_replay_dtype):
         raise ValueError("indexed_bf16 requires BF16 Dispatch and replay")
-    if spec.compute_split is not None and not features.wave:
-        raise ValueError("token_wave requires a capable indexed transport")
-    if spec.shared_intermediate_size and not features.shared:
-        raise ValueError("The indexed transport lacks shared expert support")
     return features
 
 

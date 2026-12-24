@@ -30,7 +30,7 @@ from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .capabilities import indexed_features
 from .capacity import _DEFAULT_CAPACITY_FACTOR
-from .execution import uses_staged_graph
+from .execution import select_graph, uses_staged_graph
 from .formats import operands
 from .numerics import SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
@@ -73,12 +73,12 @@ def is_indexed_bf16(spec) -> bool:
 
 
 def expert_event_layout(
-    num_experts: int, ep_size: int, precision: str = 'bf16', shared_intermediate_size: int | None = None,
-    *, shared_events: int = _SHARED_EXPERT_EVENTS, indexed: bool = False,
+    num_experts: int, ep_size: int, graph_kind: str = 'classic', shared_intermediate_size: int | None = None,
+    *, shared_events: int = _SHARED_EXPERT_EVENTS,
 ) -> tuple[int, int]:
     """Return the capacity and the shared event cursor for either direction."""
     return _event_layout(num_experts, ep_size, shared_intermediate_size, shared_events,
-                         staged=uses_staged_graph(precision, indexed))
+                         staged=uses_staged_graph(graph_kind))
 
 
 def staged_event_layout(spec: MegaMoeSpec, *, shared_events: int = _SHARED_EXPERT_EVENTS) -> tuple[int, int]:
@@ -171,6 +171,14 @@ class MegaMoeSpec:
     # Physical indexed plans add guest slots after these logical experts.
     indexed_home_experts: int = 0
     indexed_moonep: bool = False
+    graph_kind: str | None = None
+
+    def __post_init__(self):
+        # Legacy direct constructors omit the graph. Preserve an explicit graph
+        # across dataclasses.replace, including temporary changes to row access.
+        if self.graph_kind is None:
+            graph = select_graph(self.precision, self.fuse_token_permute, self.device_replica_planner)
+            object.__setattr__(self, "graph_kind", graph)
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -410,6 +418,7 @@ def bind_mega_moe_spec(
         nominal_schedule=specification.get("nominal_schedule", False),
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
         architecture=architecture,
+        graph_kind=specification.get("graph_kind"),
         precision=specification.get("precision", "bf16"),
         transport_engine=transport_engine,
         udma_dual_qp=specification.get("udma_dual_qp") or False,

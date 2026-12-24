@@ -1195,26 +1195,63 @@ def _prepare_indexed_route_records(
     return workspace.dispatch_indices, None
 
 
+def _build_indexed_records(spec, args, ids, probabilities, mapping, storage, pull, wave, bound, ordered,
+                           scratch_bytes=0):
+    """Emit logical records without changing the planner's physical offsets."""
+    return multicore_ops.bounded_indexed_route(
+        *args, ids.contiguous(), probabilities.float().contiguous(), mapping, storage,
+        2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
+        wave_compute_rows=wave, source_token_bound=bound, expert_order=ordered)
+
+
+def _push_records(storage, bounds, wave, rows):
+    """Keep the Wave directory after the records only for tiled Push."""
+    start, end = bounds
+    return storage[start:end if wave else start + 2 * rows]
+
+
+def _indexed_records(ids, probabilities, spec, ub_bytes, wire, workspace, tokens, cap):
+    """Sort logical IDs into the same record layout as ordinary indexed Dispatch."""
+    pull = spec.dispatch_mode == "pull"
+    wave = 0 if pull else spec.compute_split or 0
+    source_bound = spec.device_route_token_bound or tokens
+    mapping, layout = _indexed_mapping(spec, ids, source_bound)
+    storage, bounds = _prepare_indexed_route_records(
+        workspace, spec, logical_rows=ids.numel(), pull=pull, needs_growth=False,
+        caller_stream=True, stream=None, device=ids.device)
+    # The planner already checked participation. The sort needs only the physical counts.
+    payload = wire.clone(memory_format=torch.contiguous_format)
+    payload[:, 2].zero_()
+    ordered = bool(spec.reduction_cores) and not spec.indexed_moonep
+    # Empty routes need a positive address bound, without inserting a token.
+    args = (payload, spec.rank_id, ub_bytes, spec.hidden_size,
+            max(1, cap), ids.numel() // spec.top_k, spec.top_k)
+    views = _build_indexed_records(
+        spec, args, ids, probabilities, mapping, storage, pull, wave, source_bound, ordered)
+    records = None if pull else _push_records(storage, bounds, wave, ids.numel())
+    order = mapping if spec.indexed_moonep else views[-1] if ordered else None
+    return mapping, records, order, layout
+
+
 def _build_device_metadata(spec, gathered, hidden, tokens, maximum, workspace, flat_ids, probabilities,
                            mapping, indexed_dispatch, pull, needs_growth,
                            single_stream, stream, scratch_bytes, push_wave_rows, token_bound):
     """Submit the metadata kernel and retain optional indexed record storage."""
     index_storage = index_bounds = None
     # The device validates every destination against the same bound.
-    # Execution buffers and local metadata still use this rank's capacity.
+    # All-empty exact routes have zero live rows, but the native address
+    # bound must be positive. Preserve zero tokens and the original counts.
     args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
-            maximum, tokens, spec.top_k)
+            max(1, maximum), tokens, spec.top_k)
     if indexed_dispatch:
         index_storage, index_bounds = _prepare_indexed_route_records(
             workspace, spec, logical_rows=token_bound * spec.top_k if pull and token_bound else flat_ids.numel(),
             pull=pull, needs_growth=needs_growth, caller_stream=single_stream,
             stream=stream, device=hidden.device,
         )
-        views = multicore_ops.bounded_indexed_route(
-            *args, flat_ids.contiguous(), probabilities.float().contiguous(),
-            mapping, index_storage, 2 * spec.num_cube_cores, scratch_bytes=scratch_bytes, pull=pull,
-            wave_compute_rows=push_wave_rows, source_token_bound=token_bound or 0,
-            expert_order=bool(spec.reduction_cores))
+        views = _build_indexed_records(
+            spec, args, flat_ids, probabilities, mapping, index_storage, pull, push_wave_rows,
+            token_bound or 0, bool(spec.reduction_cores), scratch_bytes)
         launch_scratch = views.pop() if scratch_bytes else None
     elif scratch_bytes:
         views = multicore_ops.bounded_route(*args, scratch_bytes=scratch_bytes)
@@ -1233,8 +1270,7 @@ def _publish_indexed_records(workspace, pull, index_storage, index_bounds, push_
             workspace.dispatch_indices[record_start:index_words].copy_(index_storage[record_start:])
             index_storage.record_stream(caller)
         else:
-            record_end = index_words if push_wave_rows else record_start + 2 * rows
-            records = index_storage[record_start:record_end]
+            records = _push_records(index_storage, index_bounds, push_wave_rows, rows)
             records.record_stream(caller)
     return records
 

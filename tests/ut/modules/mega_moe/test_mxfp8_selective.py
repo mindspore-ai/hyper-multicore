@@ -34,7 +34,7 @@ from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetad
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.launch_contract import MxLaunchDescriptor
 from hyper_multicore.modules.mega_moe.indexed.recompute import build_input_recompute_runtime
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.execution import task_ranges
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
@@ -218,8 +218,8 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
 def test_input_recompute_preserves_shared_workspace_generation_offset():
     """Persistent ready generations start after the complete workspace counter region."""
     spec = replace(_spec(), num_experts=224, shared_intermediate_size=128)
-    capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'mxfp8', spec.shared_intermediate_size)
-    plain_capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'mxfp8', None)
+    capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'staged', spec.shared_intermediate_size)
+    plain_capacity, _ = expert_event_layout(spec.num_experts, spec.ep_size, 'staged', None)
     assert capacity != plain_capacity
     runtime = build_input_recompute_runtime(spec)
     assert runtime.config.event_capacity == capacity

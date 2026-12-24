@@ -21,12 +21,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from hyper_multicore.modules.mega_moe.formats import scaled
+from hyper_multicore.modules.mega_moe.formats import operands, scaled
 from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
 from ..route import _upload_route_tensor
-from ..spec import MegaMoeSpec, is_indexed_bf16
+from ..spec import MegaMoeSpec
 from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan, serialize_mx_launch_metadata
 
 if TYPE_CHECKING:
@@ -79,19 +79,6 @@ def _require_mxfp8_capability(name: str) -> None:
         raise RuntimeError("Indexed HotReplica requires the MX command staging operator")
 
 
-def serialize_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
-                         events: torch.Tensor, spec: MegaMoeSpec, *, replica: bool = False) -> bytes:
-    """Serialize exact current byte bounds without reading device tensor contents."""
-    return serialize_mx_launch_metadata(
-        [tensor.numel() * tensor.element_size() for tensor in buffers],
-        rank=spec.rank_id, ep=spec.ep_size, experts=spec.num_experts, hidden=spec.hidden_size,
-        indexed_bf16=is_indexed_bf16(spec),
-        local_tokens=spec.local_num_tokens, cube_count=spec.num_cube_cores,
-        runtime_bytes=runtime.numel(), event_bytes=events.numel(),
-        wave_buffer=len(buffers) - 2 if not replica and spec.compute_split is not None else 0, replica=replica,
-    )
-
-
 def _cache_launch_bounds(cache, key, tensor, stream):
     """Retain the producer event for consumers on other streams."""
     if cache is not None:
@@ -136,8 +123,8 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     indexed_push = indexed_dispatch and spec.dispatch_mode == 'push'
     # Match the layout encoded in the descriptor, even when the physical expert count is unchanged.
     replica_operands = spec.indexed_home_experts or replica_operands
-    indexed_bf16 = is_indexed_bf16(spec)
-    key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch, indexed_bf16,
+    bf16_math = not operands(spec).uses_scales
+    key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch, bf16_math,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
            indexed_push, row_plan, reduction_span, replica, replica_operands)
     cached = None if cache is None else cache.get(key)
@@ -148,7 +135,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     need_quant_ub = quantize_source or quantize_shared or row_plan.replay_slot
     quant_ub_bytes = device_ub_bytes(runtime.device.index) if need_quant_ub else 0
     metadata = serialize_mx_launch_metadata(
-        sizes, indexed_bf16=indexed_bf16, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
+        sizes, bf16_math=bf16_math, rank=geometry[0], ep=geometry[1], experts=geometry[2], hidden=geometry[3],
         local_tokens=geometry[4], cube_count=geometry[5], runtime_bytes=geometry[6], event_bytes=geometry[7],
         wave_buffer=geometry[8], direction=direction, indexed_dispatch=indexed_dispatch,
         unpermute_event=unpermute_event, unpermute_top_k=unpermute_top_k,

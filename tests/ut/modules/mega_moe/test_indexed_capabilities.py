@@ -36,13 +36,13 @@ def test_format_and_transport_are_independent():
     assert require_indexed_features(mapped).mapped
     assert not require_indexed_features(queued).mapped
     assert require_indexed_features(scaled).scaled_dispatch
-    assert get_backend("bf16", indexed=True) is get_backend("mxfp8", indexed=True)
-    assert get_backend("bf16") is not get_backend("bf16", indexed=True)
+    assert get_backend("staged") is get_backend("staged")
+    assert len({get_backend(kind) for kind in ("classic", "staged", "packed_replica")}) == 3
     assert {input_replay(spec) for spec in (mapped, queued, scaled)} == {InputReplay.EXPERT}
     assert staged_event_layout(mapped) == staged_event_layout(queued) == staged_event_layout(scaled)
     assert operands(mapped) is operands(queued)
     assert operands(queued).replay_port == 17 and operands(scaled).replay_port == 0
-    assert operands(queued).element_bytes == 2 and operands(scaled).element_bytes == 1
+    assert not operands(queued).uses_scales and operands(scaled).uses_scales
 
 
 @pytest.mark.parametrize("mode", ["push", "pull"])
@@ -109,3 +109,43 @@ int main() {
     binary = tmp_path / "mapped"
     subprocess.run(["g++", "-std=c++17", "-I", str(header.parent), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_row_fallback_preserves_selected_graph_and_independent_restore():
+    """An exact dense MX transfer can fall back only without a dependent protocol."""
+    spec = replace(_spec(3510, "udma", "mxfp8"), device_replica_planner=False, indexed_home_experts=0)
+    fallback = transport.without_indexed_rows(spec)
+    assert fallback.graph_kind == "staged"
+    assert not fallback.fuse_token_permute and not fallback.fuse_token_unpermute
+    independent = replace(spec, fuse_token_permute=False)
+    assert transport.without_indexed_rows(independent) is independent
+    for variant in (replace(spec, precision="bf16"), replace(spec, reduction_cores=1),
+                    replace(spec, route_mode="bounded_device"), replace(spec, device_replica_planner=True),
+                    replace(spec, forward_dispatch_dtype="mxfp8"), replace(spec, fuse_route_metadata=True)):
+        with pytest.raises(ValueError, match="requires indexed Dispatch"):
+            transport.without_indexed_rows(variant)
+
+
+def test_contiguous_staged_bf16_fails_before_native_probe():
+    """A BF16 graph cannot be made executable by dropping its record operands."""
+    resources = get_backend("staged").Resources
+    owner = resources.__new__(resources)
+    owner.spec = replace(_spec(2201, "mte", "bf16"), fuse_token_permute=False)
+    with pytest.raises(ValueError, match="BF16 worker requires indexed Dispatch"):
+        owner._initial_plan(None)  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("arch,engine", [(2201, "mte"), (3510, "udma")])
+def test_staged_replica_requires_indexed_bf16(arch, engine):
+    """Missing staged math support must fail even when the row provider is available."""
+    backend = get_backend("staged")
+    owner = backend.Resources.__new__(backend.Resources)
+    owner.spec = _spec(arch, engine, "bf16")
+
+    def _probe(name: str) -> None:
+        if name == "indexed_bf16":
+            raise RuntimeError("missing indexed BF16 math")
+
+    with patch.object(backend, "_require_mxfp8_capability", side_effect=_probe):
+        with pytest.raises(RuntimeError, match="missing indexed BF16 math"):
+            owner._initial_plan(None)  # pylint: disable=protected-access

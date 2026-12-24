@@ -24,7 +24,8 @@ from hyper_multicore.scheduler.worker_queues import (
 )
 from ..transport import validate_transport_owners
 from ..spec import MegaMoeSpec
-from .replay_graph import extend_backward_config, task_ranges
+from ..execution import task_ranges
+from .replay_graph import extend_backward_config
 from .graph import MXFP8Runtime, backward_replay_events, bind_source_rows, declare_received_scale, replay_row_plan
 from .launch_contract import INDEXED_INPUT_REPLAY, MxRowPlan, replay_operands
 from ..formats import operands, scaled

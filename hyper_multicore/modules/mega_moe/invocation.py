@@ -19,7 +19,6 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 import torch
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
-from .heap_manager import _HeapCapacityError
 from .route import (
     _FRAMEWORK_CALLBACKS_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
     _SHARED_TILING_ERROR_MASK, _SharedTilingError, prepare_topk_route,
@@ -107,15 +106,10 @@ def prepare_expert_invocation(
     pull = resources.spec.dispatch_mode == "pull"
     leased_workspace = None
 
-    def prepare_workspace(tokens: int, received: int, *, placed: bool = False) -> None:
+    def prepare_workspace(tokens: int, received: int) -> None:
         """Prepare the capacity before claiming a source publication lease."""
         nonlocal leased_workspace
-        try:
-            resources.prepare_auto_workspace(tokens, received)
-        except _HeapCapacityError:
-            if placed:
-                placement.statistics["heap_rejections"] += 1
-            raise
+        resources.prepare_auto_workspace(tokens, received)
         if pull:
             leased_workspace = resources.workspace
 

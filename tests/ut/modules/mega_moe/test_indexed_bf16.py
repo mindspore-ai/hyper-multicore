@@ -27,9 +27,9 @@ from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOpti
 from hyper_multicore.modules.mega_moe.indexed.backend import _prepare_backward_runtime
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.modules.mega_moe.indexed.weights import BF16ExpertWeightBinding
-from hyper_multicore.modules.mega_moe.execution import InputReplay, input_replay
+from hyper_multicore.modules.mega_moe.execution import InputReplay, input_replay, task_ranges
 from hyper_multicore.modules.mega_moe.spec import (
     MegaMoeSpec, _bind_execution_options, expert_event_layout, staged_event_layout,
 )
@@ -149,9 +149,9 @@ def test_indexed_bf16_backward(mode, wave, shared, arch, engine, cores):
         spec = replace(spec, schedule_policy="token_wave", compute_split=256)
     assert input_replay(spec) == (InputReplay.WAVE if wave else InputReplay.EXPERT)
     assert staged_event_layout(spec) == expert_event_layout(
-        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size, indexed=True)
+        spec.num_experts, spec.ep_size, spec.graph_kind, spec.shared_intermediate_size)
     assert staged_event_layout(spec) == expert_event_layout(
-        spec.num_experts, spec.ep_size, "mxfp8", spec.shared_intermediate_size)
+        spec.num_experts, spec.ep_size, "staged", spec.shared_intermediate_size)
     tilings = prepare_shared_tilings(spec, 256, torch.device("cpu"), with_backward=True) if shared else None
     forward = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
     runtime = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
@@ -164,3 +164,54 @@ def test_indexed_bf16_backward(mode, wave, shared, arch, engine, cores):
     ports = {backward.config.all_tasks[i].outputs[0].input_position for i in replay}
     assert len(ports) == 1
     assert ports == {17} if mode == "pull" else min(ports) >= 35
+
+
+@pytest.mark.parametrize("arch,engine,cores", [(2201, "mte", 24), (3510, "udma", 32)])
+def test_staged_restoration_is_independent_of_dispatch_and_backward(arch, engine, cores):
+    """Toggle one epilogue at a time on the same exact Pull graph."""
+    spec = MegaMoeSpec(
+        256, 512, 128, 32, 8, None, 4096, 4, None, 0, cores, graph_kind="staged",
+        precision="bf16", architecture=arch, transport_engine=engine, dispatch_mode="pull",
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        fuse_backward_epilogue=True, partial_weight_grad_dtype="float32")
+    forward = build_mxfp8_runtime(spec, forward=True)
+    backward = build_mxfp8_runtime(spec, forward=False)
+    standalone = replace(spec, fuse_token_unpermute=False)
+    plain = build_mxfp8_runtime(standalone, forward=True)
+    tail = forward.graph.get_op("token_unpermute")
+    assert tail.predecessors == [forward.graph.get_op("combine")]
+    assert tail.param_positions[1:] == [plain.buffer_count, plain.buffer_count + 1]
+    assert forward.buffer_count == plain.buffer_count + 2
+    assert serialize_runtime_config(forward.config) == serialize_runtime_config(plain.config)
+    assert serialize_runtime_config(backward.config) == serialize_runtime_config(
+        build_mxfp8_runtime(standalone, forward=False).config)
+    separate_dx = replace(spec, fuse_backward_epilogue=False)
+    assert serialize_runtime_config(forward.config) == serialize_runtime_config(
+        build_mxfp8_runtime(separate_dx, forward=True).config)
+    assert backward.buffer_count > build_mxfp8_runtime(separate_dx, forward=False).buffer_count
+
+
+@pytest.mark.parametrize("experts,explicit,fused", [
+    (512, None, True), (512, False, False), (2048, None, False), (2048, True, None),
+])
+def test_route_fusion_budget_preserves_explicit_request(experts, explicit, fused):
+    """Only an implicit request can fall back when the metadata exceeds 48 KiB."""
+    args = {
+        "hidden_size": 512,
+        "intermediate_size": 128,
+        "num_experts": experts,
+        "top_k": 8,
+        "preset": 'aiv_bound',
+        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+        "routing_options": MegaMoeRoutingOptions(planner=HotReplicaPlanner(), token_bound=320),
+        "tuning_options": MegaMoeTuningOptions(indexed_bf16=True, fuse_route_metadata=explicit),
+    }
+    with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=32):
+        if fused is None:
+            with pytest.raises(ValueError, match="fused planner UB budget"):
+                MegaMoeExperts(**args)
+            return
+        with closing(MegaMoeExperts(**args)) as layer:
+            spec = layer._resource_group.specification  # pylint: disable=protected-access
+            assert spec["graph_kind"] == "staged" and spec["fuse_token_permute"]
+            assert spec["fuse_route_metadata"] is fused

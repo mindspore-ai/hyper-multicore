@@ -62,7 +62,7 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
         )
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access
-        assert spec["dispatch_mode"] == (mode or "push") and spec["hot_replica"]
+        assert spec["dispatch_mode"] == (mode or "push")
         assert spec["device_replica_planner"]
         assert (spec["replica_slots_per_rank"], spec["receive_percent"]) == (7, 102)
     finally:
@@ -250,7 +250,8 @@ def test_ordered_replica_requires_a_compatible_provider():
 
 def test_device_bands_probe_rejects_old_boolean_bridge():
     """Fail before publication on ranks without owner scratch as well as on owners."""
-    spec = SimpleNamespace(precision="bf16", architecture=2201, transport_engine="mte", hidden_size=2560,
+    spec = SimpleNamespace(graph_kind="classic", precision="bf16", architecture=2201,
+                           transport_engine="mte", hidden_size=2560,
                            intermediate_size=768, local_experts=64, partial_weight_grad_dtype="float32", ep_size=8)
     bridge = SimpleNamespace(replica_launch_version=2, replica_role_words=Mock(), replica_bands=Mock())
     with patch.object(resource_module, "load_bridge", return_value=bridge):
@@ -282,6 +283,25 @@ def test_device_bf16_requires_current_backend(arch, name):
                 resource_module._require_bf16(tensor)
             capabilities["bf16_replica_fp32_return"] = True
         assert resource_module._require_bf16(tensor, dispatch_mode="pull") == (arch == 2201)
+
+
+@pytest.mark.parametrize("arch,name", [(2201, "Ascend910_9391"), (3510, "Ascend950")])
+def test_staged_bf16_placement_does_not_require_classic_bands(arch, name):
+    """Keep the hardware vote, but do not require classic PUT/GET or gradient bands."""
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu", index=0), dtype=torch.bfloat16)
+    spec = SimpleNamespace(graph_kind="staged", precision="bf16", ep_group=None, dispatch_mode="pull")
+    with (
+        patch.object(resource_module, "load_torch_npu"),
+        patch.object(resource_module, "query_npu_arch", return_value=arch),
+        patch.object(torch, "npu", SimpleNamespace(get_device_name=lambda _: name), create=True),
+        patch.object(resource_module, "load_replica_capabilities") as classic,
+        patch.object(resource_module._collective, "exchange", side_effect=lambda value, **_: [value, value]),
+    ):
+        assert resource_module.require_capability(tensor, spec) == (False, (0, 0))
+        classic.assert_not_called()
+        tensor.dtype = torch.float32
+        with pytest.raises(RuntimeError, match="BF16 NPU input"):
+            resource_module.require_capability(tensor, spec)
 
 
 def test_auto_and_explicit_balance_require_separate_resources():
@@ -326,14 +346,16 @@ def test_a3_bf16_pull_requires_runtime_row_get(tmp_path, runtime_rows, manifest_
         patch.object(native, "validate_native_compatibility", return_value=selected),
         patch.object(resource_module._collective, "exchange", side_effect=lambda value, **_: [value, value]),
     ):
+        spec = SimpleNamespace(graph_kind="classic", dispatch_mode="push", ep_group=None)
         if not manifest_capabilities:
             with pytest.raises(RuntimeError, match="device placement"):
-                resource_module.require_capability(tensor, None)
+                resource_module.require_capability(tensor, spec)
             return
-        assert resource_module.require_capability(tensor, None) == (True, (0, 0))
+        assert resource_module.require_capability(tensor, spec) == (True, (0, 0))
         expected = nullcontext() if runtime_rows else pytest.raises(RuntimeError, match="runtime-row GET support")
+        spec.dispatch_mode = "pull"
         with expected:
-            assert resource_module.require_capability(tensor, None, dispatch_mode="pull") == (True, (0, 0))
+            assert resource_module.require_capability(tensor, spec) == (True, (0, 0))
     native._selection.cache_clear()
 
 
@@ -373,7 +395,7 @@ def test_failed_device_publication_releases_bank():
 def test_device_binding_failure_joins_the_configuration_vote():
     """Both the failing device and a healthy peer reject before capability or heap setup."""
     group = object()
-    options = {"ep_group": group, "ep_size": 2, "hot_replica": True, "device_replica_planner": True}
+    options = {"ep_group": group, "ep_size": 2, "graph_kind": "classic", "device_replica_planner": True}
     valid = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, expert_weight_layout="EIO",
                             architecture=2201)
     reports = []
@@ -407,9 +429,9 @@ def test_device_binding_failure_joins_the_configuration_vote():
 def test_replica_workspace_failure_joins_capability_vote(stage):
     """Do not let peers enter a Heap collective after local sizing fails."""
     group, manager = object(), Mock()
-    options = {"ep_group": group, "ep_size": 2, "hot_replica": True, "device_replica_planner": True}
+    options = {"ep_group": group, "ep_size": 2, "graph_kind": "classic", "device_replica_planner": True}
     spec = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, architecture=3510,
-                           precision="bf16", device_replica_planner=True, dispatch_mode="push")
+                           graph_kind="classic", precision="bf16", device_replica_planner=True, dispatch_mode="push")
     owner = resource_module._MegaMoeExecutionResources
     reports = []
 
@@ -440,13 +462,15 @@ def test_replica_workspace_failure_joins_capability_vote(stage):
     manager.reserve.assert_not_called()
 
 
+@patch.object(resource_module, "device_ub_bytes", new=lambda _: None)
+@patch.object(resource_module.torch.npu, "current_device", new=lambda: 0)
 def test_configuration_mismatch_fails_before_optional_capability_collective():
     """A disagreement on custom planner settings must precede HotReplica collectives."""
     cls = resource_module._MegaMoeExecutionResources
     group = object()
     spec = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=group, expert_weight_layout="EIO",
                            architecture=2201)
-    specification = {"hot_replica": True, "ep_group": group, "planner_key": ("example", "Skew", 1.5)}
+    specification = {"device_replica_planner": True, "ep_group": group, "planner_key": ("example", "Skew", 1.5)}
     owner = cls.__new__(cls)
     owner.spec = spec
 

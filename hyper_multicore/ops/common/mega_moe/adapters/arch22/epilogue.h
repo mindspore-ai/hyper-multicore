@@ -3,7 +3,7 @@
 #pragma once
 
 #include "kernel_operator.h"
-#include "../../contracts/mx_launch_descriptor.h"
+#include "../../indexed_gradient.h"
 #include "../arch_traits.h"
 
 namespace MulticoreRuntime::Arch22 {
@@ -111,17 +111,10 @@ __aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR map, GM_ADDR outpu
 template <class Task>
 __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
                                             const __gm__ MxLaunchDescriptor *launch) {
-  const auto mapping = task.inputs[1].input_position;
-  const auto output = task.outputs[0].input_position;
-  const uint32_t width = launch->hidden, choices = task.task_split_value;
-  const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
-  if (!choices || routes % choices || routes > UINT32_MAX || !task.task_split_num ||
-      launch->buffer_bytes[output] != routes / choices * width * sizeof(bfloat16_t)) AscendC::Trap();
-  const uint32_t rows = routes / choices, worker = task.task_index, workers = task.task_split_num;
-  const uint32_t chunk = rows / workers, remainder = rows % workers;
-  const uint32_t first = worker * chunk + (worker < remainder ? worker : remainder);
-  auto other = task.num_inputs == 3 ? buffers[task.inputs[2].input_position] : nullptr;
-  DenseRestore::Restore(buffers[task.inputs[0].input_position], buffers[mapping], other, buffers[output],
-                        {rows, width, choices, first, chunk + (worker < remainder)});
+  const auto part = PartitionGradient<uint32_t>(task, launch);
+  const auto width = static_cast<uint32_t>(launch->hidden);
+  DenseRestore::Restore(buffers[task.inputs[0].input_position], buffers[task.inputs[1].input_position],
+                        SharedGradient(task, buffers), buffers[task.outputs[0].input_position],
+                        {part.rows, width, task.task_split_value, part.first, part.length});
 }
 }  // namespace MulticoreMx

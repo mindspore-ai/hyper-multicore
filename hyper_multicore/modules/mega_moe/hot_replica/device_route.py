@@ -25,7 +25,7 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch import ops as multicore_ops
 from ..route import (
     PreparedTopKRoute, _RouteSummary, _INVALID_ROUTE_INPUT_MASK, _can_fuse_count, _upload_route_tensor,
-    _dynamic_route_payload, _dynamic_summary, _permute_and_count, _permute_dynamic_pull,
+    _dynamic_route_payload, _dynamic_summary, _indexed_records, _permute_and_count, _permute_dynamic_pull,
     _permute_topk_input, _route_counts_mask, _start_dynamic_gather, _unpack_route_offsets,
 )
 from ..spec import MegaMoeSpec, _route_plan_tokens
@@ -115,7 +115,7 @@ class DevicePlacement(ABC):
     ) -> None:
         """Keep the planner topology and bank ownership for this executor."""
         self.parent = parent
-        self.route_spec = _planning_limits(parent.spec, self._packet_width(parent.spec.hidden_size))
+        self.route_spec = _planning_limits(parent.spec, self._packet_width(parent.spec))
         self.pool = None
         self.dedicated_bank = dedicated_bank
         self.replica_slots_per_rank = replica_slots_per_rank
@@ -138,11 +138,6 @@ class DevicePlacement(ABC):
     def bind_device(self, placement: _LoweredPlacement, bands: bool, moon: bool) -> Any:
         """Bind a physical plan to the executor's weight and gradient protocol."""
 
-    @staticmethod
-    def _indexed_records(ids, probabilities, spec, planner, wire, workspace, tokens, cap):
-        """Only an executor with indexed Dispatch may request indexed record storage."""
-        raise RuntimeError("The BF16 executor cannot lower indexed Dispatch records")
-
     def can_close(self) -> bool:
         """Drain graphs before releasing either backend's symmetric bank."""
         return self.pool is None or self.pool.can_close()
@@ -153,9 +148,9 @@ class DevicePlacement(ABC):
         self._device_route = None
 
     @staticmethod
-    def _packet_width(hidden_size):
-        """Bound element offsets used by the source packet."""
-        return hidden_size
+    def _packet_width(spec):
+        """Bound element offsets used by dense rows."""
+        return spec.hidden_size
 
     @staticmethod
     def _packet_mask(spec, mask):
@@ -289,8 +284,8 @@ class DevicePlacement(ABC):
             routed = hidden if pull else None
             if pull and spec.forward_dispatch_dtype == "bf16":
                 workspace.source_buffer[:tokens].copy_(hidden)
-            mapping, records, order, layout = self._indexed_records(
-                flat_ids, probs, active_spec, planner, virtual_wire, workspace, plan_tokens, cap)
+            mapping, records, order, layout = _indexed_records(
+                flat_ids, probs, active_spec, planner.native_inputs[2], virtual_wire, workspace, plan_tokens, cap)
         else:
             routed, mapping = permuted
         self.statistics["invocations"] += 1

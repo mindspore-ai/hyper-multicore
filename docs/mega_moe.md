@@ -82,6 +82,8 @@ output = experts(
 `tuning_options.scheduler` 管理调度。表中的值为实例构造完成后的有效值，选项对象中可继承的字段以 `None` 表示未指定。
 
 `aiv_bound` 针对 AIV 计算受限的整专家 MXFP8 索引 Dispatch，需要 UDMA 和 FC2 前加权。
+执行图在配置解析时确定。普通 BF16 可用 dense 或 compact 调度。索引 BF16 和常规 MXFP8 共用七阶段图，连续行 MXFP8 副本沿用专用执行器。MXFP8 在允许的 exact Pull 配置下可用连续行，仍保留七阶段事件区。当前七阶段 BF16 要求索引行。融合路由元数据需要整专家调度和融合前向恢复。
+
 非索引路径和显式 `preset=None` 使用基础值。实验选项 `indexed_bf16=True` 可复用索引预设的调度，X、dY 和重放 X 始终传输 BF16。
 使用 `MegaMoeRoutingOptions` 的 Token Wave 继承同一预设下整专家的通信方向、载荷精度、接收倍率及归约顺序，使用独立设备规划和分块调度。仅使用旧调优入口的 Token Wave 保持基础值。
 模型决定是否融合共享专家、是否重算以及是否使用设备路由，预设不改变这些选择。

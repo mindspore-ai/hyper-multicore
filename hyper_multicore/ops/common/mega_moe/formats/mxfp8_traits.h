@@ -5,5 +5,5 @@
 #include "format_traits.h"
 
 namespace MulticoreRuntime {
-struct Mxfp8Traits : FormatTraits<1, true, true> {};
+struct Mxfp8Traits : FormatTraits<1, true> {};
 }  // namespace MulticoreRuntime

@@ -22,7 +22,7 @@ import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.hot_replica import mx_prefetch as weight
-from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _indexed_records
+from hyper_multicore.modules.mega_moe.route import _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import MXGradientPool, multicore_ops
 
 
@@ -181,11 +181,13 @@ def test_mx_replica_separate_route_order(cores, monkeypatch):
                            max_local_num_tokens=2, hidden_size=512, compute_split=0, reduction_cores=cores,
                            indexed_moonep=False, fuse_token_permute=True,
                            dispatch_mode="push", device_route_token_bound=None)
-    planner = SimpleNamespace(native_inputs=(None, None, 256))
+    ub_bytes = 256
     wire = torch.ones((2, 9), dtype=torch.int32)
     _, records, actual, layout = _indexed_records(
-            ids, torch.ones(4), spec, planner, wire, None, spec.max_local_num_tokens, spec.max_receive_rows)
+        ids, torch.ones(4), spec, ub_bytes, wire, None, spec.max_local_num_tokens, spec.max_receive_rows)
     assert layout is None
     assert op.call_args.kwargs["expert_order"] is bool(cores)
+    assert wire[:, 2].eq(1).all()
+    assert op.call_args.args[0][:, 2].eq(0).all()
     assert actual is (order if cores else None)
     assert records.numel() == 8 and wire[:, 2].eq(1).all()

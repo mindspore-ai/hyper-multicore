@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Cross architecture transport, workspace descriptors and FP32 reference checks."""
 from pathlib import Path
 import shutil
@@ -41,11 +53,15 @@ class TestProbabilityAbi(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hp-probability-transport-") as directory:
             work = Path(directory)
             (work / "kernel_operator.h").write_text("#pragma once\nusing GM_ADDR = uint8_t *;\n")
+            (work / "data_plane").mkdir()
+            for header in ("rma.h", "dual_qp_rma.h"):
+                (work / "data_plane" / header).touch()
             for architecture in (2201, 3510):
                 binary = work / f"transport-{architecture}"
                 subprocess.run([
                     compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                     f"-D__NPU_ARCH__={architecture}", "-I", str(root), "-I", str(work),
+                    "-I", str(root / "hyper_multicore" / "ops"),
                     str(Path(__file__).with_name("probability_transport_test.cpp")), "-o", str(binary),
                 ], check=True)
                 subprocess.run([str(binary)], check=True)

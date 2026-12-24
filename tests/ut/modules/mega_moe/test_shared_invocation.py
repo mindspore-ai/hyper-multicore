@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe import invocation, route as route_module
+from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
 from hyper_multicore.modules.mega_moe.indexed import backend, execution
 from hyper_multicore.modules.mega_moe.indexed.execution import (
@@ -72,7 +73,7 @@ def test_framework_callbacks_use_existing_route_agreement():
     route_module._validate_route_flags([[0, 1, flags], [0, 1, flags]])
 
 
-@pytest.mark.parametrize("claim", [False, True])
+@pytest.mark.parametrize("claim", [False, True, "capacity"])
 def test_device_placement_failure_releases_only_claimed_pull_workspace(claim):
     """An error while binding a replica bank must not leak a Pull publication lease."""
     spec = SimpleNamespace(fuse_route_metadata=False, dispatch_mode="pull", device_replica_planner=True)
@@ -85,15 +86,20 @@ def test_device_placement_failure_releases_only_claimed_pull_workspace(claim):
         del counts, mask, planner
         assert rows is hidden and token_ids is ids and probabilities is probs
         if claim:
-            prepare_workspace(64, 1, placed=True)
+            prepare_workspace(64, 1)
         raise RuntimeError("injected placement error")
 
     resources.placement.prepare_route.side_effect = _fail
-    with pytest.raises(RuntimeError, match="injected placement error"):
+    failure = _HeapCapacityError("injected capacity error")
+    if claim == "capacity":
+        resources.prepare_auto_workspace.side_effect = failure
+    with pytest.raises(RuntimeError, match="injected .* error") as caught:
         with invocation.prepare_expert_invocation(hidden, ids, probs, None, (hidden, hidden), resources):
             pytest.fail("invalid placement reached the graph")
-    assert resources.prepare_auto_workspace.call_count == int(claim)
-    assert workspace.release.call_count == int(claim)
+    if claim == "capacity":
+        assert caught.value is failure
+    assert resources.prepare_auto_workspace.call_count == int(bool(claim))
+    assert workspace.release.call_count == int(claim is True)
 
 
 @pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])

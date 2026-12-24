@@ -3,9 +3,38 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "contracts/mx_launch_descriptor.h"
 
 namespace MulticoreMx {
 constexpr uint32_t kGradChunk = 2048;
+
+// Logical restore tasks can migrate between AIVs. Use their serialized index.
+template <class Index>
+struct GradientRows {
+  Index routes, rows, chunk, remainder, first, length;
+};
+
+template <class Index, class Task>
+__aicore__ inline GradientRows<Index> PartitionGradient(const Task &task, const __gm__ MxLaunchDescriptor *launch) {
+  const auto mapping = task.inputs[1].input_position;
+  const auto output = task.outputs[0].input_position;
+  const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
+  const Index top_k = task.task_split_value, worker = task.task_index, workers = task.task_split_num;
+  if constexpr (sizeof(Index) == sizeof(uint32_t)) {
+    if (routes > UINT32_MAX || static_cast<uint64_t>(launch->hidden) > UINT32_MAX) AscendC::Trap();
+  }
+  if (!top_k || !workers || routes % top_k ||
+      launch->buffer_bytes[output] != routes / top_k * launch->hidden * sizeof(bfloat16_t)) AscendC::Trap();
+  const Index rows = static_cast<Index>(routes / top_k);
+  const Index chunk = rows / workers, remainder = rows % workers;
+  const Index first = worker * chunk + (worker < remainder ? worker : remainder);
+  return {static_cast<Index>(routes), rows, chunk, remainder, first, chunk + (worker < remainder)};
+}
+
+template <class Task>
+__aicore__ inline GM_ADDR SharedGradient(const Task &task, GM_ADDR *buffers) {
+  return task.num_inputs == 3 ? buffers[task.inputs[2].input_position] : nullptr;
+}
 
 // Each call owns a disjoint contiguous segment. Keep BF16 rounding before Add.
 template <class Output>
