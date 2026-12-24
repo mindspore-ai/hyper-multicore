@@ -25,6 +25,7 @@ from hyper_multicore.scheduler.config import EVENT_INVALID_ID, TaskDescC, TaskTy
 from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from hyper_multicore.torch import ops as multicore_ops
+from ...execution import task_ranges
 from ...probability_abi import ProbabilityPlane
 from .operands import _kernel_workspace, _native_source
 
@@ -51,16 +52,6 @@ def _worker_tasks(cfg, cubes):
             yield [indices[index] for index in positions]
 
 
-def _task_range(graph, stage):
-    name = graph.get_op(stage).name
-    first = 0
-    for op in graph.topological_sort():
-        if op.name == name and op.task_num:
-            return range(first, first + op.task_num)
-        first += op.task_num
-    raise ValueError(f"No lowered BF16 tasks for {stage}")
-
-
 def _append_receipt_fences(cfg, full, tasks, queues, spec):
     """Wait for every local expert, even on ranks with no outgoing rows.
 
@@ -82,7 +73,9 @@ def _append_receipt_fences(cfg, full, tasks, queues, spec):
 def _build_stage(spec, graph, full, stage):
     """Keep each original AIV assignment, including the rank-relative transport owners."""
     dispatch = stage == "dispatch"
-    tasks = _task_range(graph, stage)
+    tasks = task_ranges(graph).get(graph.get_op(stage).name)
+    if not tasks:
+        raise ValueError(f"No lowered BF16 tasks for {stage}")
     cubes = spec.num_cube_cores
     count = len(tasks) + (spec.local_experts if dispatch else 0)
     cfg = allocate_runtime_config(count, full.event_capacity, spec.local_experts, full.num_workers)

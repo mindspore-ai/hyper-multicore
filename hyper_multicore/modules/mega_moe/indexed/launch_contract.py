@@ -105,10 +105,22 @@ def _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, u
     record.reduction_span = reduction_span
 
 
+def _validate_route_layout(record, direction, indexed_dispatch, bf16_math):
+    """Check the forward-only mapping/output pair even for a zero participation mask."""
+    if bf16_math and not indexed_dispatch:
+        raise ValueError("The staged BF16 worker requires indexed Dispatch")
+    if not (record.route_event or record.route_mask):
+        return
+    if direction != "forward" or not indexed_dispatch or not record.unpermute_event or record.wave_buffer:
+        raise ValueError("Fused route metadata requires indexed forward restoration without Wave")
+    if not record.route_event or not record.route_receive_bound or record.cube_count < 2:
+        raise ValueError("Fused route metadata requires a route event, a receive bound and two Cube workers")
+
+
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
-    direction: str = 'forward', indexed_dispatch: bool = False, indexed_bf16: bool = False,
+    direction: str = 'forward', indexed_dispatch: bool = False, bf16_math: bool = False,
     unpermute_event: int = 0, unpermute_top_k: int = 0, unpermute_ub_bytes: int = 0,
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
     route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
@@ -127,7 +139,7 @@ def serialize_mx_launch_metadata(
               "cube_count": cube_count, "runtime_bytes": runtime_bytes, "event_bytes": event_bytes}
     for name, value in fields.items():
         setattr(record, name, value)
-    record.magic = 0x42464C47 if indexed_bf16 else 0x4D584C47
+    record.magic = 0x42464C47 if bf16_math else 0x4D584C47
     if wave_buffer and not 0 < wave_buffer == len(buffer_sizes) - 2:
         raise ValueError("MX Wave plan and scratch must follow all operator operands")
     _set_token_reduction(record, direction, indexed_dispatch, unpermute_event, unpermute_top_k,
@@ -146,6 +158,7 @@ def serialize_mx_launch_metadata(
     record.route_bound = row_plan.route_bound
     record.route_receive_bound = route_receive_bound
     record.wave_buffer = wave_buffer
+    _validate_route_layout(record, direction, indexed_dispatch, bf16_math)
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size

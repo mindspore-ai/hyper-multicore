@@ -35,7 +35,7 @@ def test_one_frontend_dispatches_without_owning_external_weights(precision):
                            )
     try:
         assert not layer.state_dict()
-        backend = get_backend(precision)
+        backend = get_backend("classic" if precision == "bf16" else "staged")
         assert issubclass(backend.Resources, _MegaMoeExecutionResources)
         hidden, flat, ids, probs, counts, resources = [object() for _ in range(6)]
         roots = (object(), object())
@@ -68,7 +68,7 @@ def test_frontend_never_owns_parameters_and_rejects_legacy_entry_points():
     with pytest.raises(TypeError, match='create_parameters'):
         # pylint: disable-next=unexpected-keyword-arg
         MegaMoeExperts(hidden_size=64, intermediate_size=64, num_experts=6, top_k=2, create_parameters=True)
-    with pytest.raises(ValueError, match='precision'):
+    with pytest.raises(ValueError, match='graph kind'):
         get_backend('unknown')
 
 

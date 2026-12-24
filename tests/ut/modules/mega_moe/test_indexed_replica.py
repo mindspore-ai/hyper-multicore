@@ -33,10 +33,10 @@ from hyper_multicore.modules.mega_moe.indexed.execution import _reduction_span
 from hyper_multicore.modules.mega_moe.indexed.graph import _mx_gradient_ready_events, build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.indexed_queues import with_home_queues
 from hyper_multicore.modules.mega_moe.indexed.input_pipeline import fuse_input_replay
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import (
-    finalize_backward_vector_schedule, task_ranges,
-)
-from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records
+from hyper_multicore.modules.mega_moe.execution import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import finalize_backward_vector_schedule
+from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores
+from hyper_multicore.modules.mega_moe.route import _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
     MXGradientStorage, pack_mx_gradient_return, replica_qp_count,
 )
@@ -298,7 +298,7 @@ def test_indexed_route_uses_sorted_records_without_mutating_the_wire(cores, moon
     with patch('hyper_multicore.torch.ops.bounded_indexed_route') as launch:
         launch.return_value = (ids,)
         mapping, records, order, layout = _indexed_records(
-            ids, torch.ones(tokens, 8), spec, planner, wire, None, tokens, capacity)
+            ids, torch.ones(tokens, 8), spec, planner.native_inputs[2], wire, None, tokens, capacity)
     assert launch.call_args.args[4:6] == (max(1, capacity), tokens)
     assert launch.call_args.kwargs["expert_order"] is (bool(cores) and not moon)
     assert order is (mapping if moon else ids if cores else None)
@@ -335,7 +335,6 @@ def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots, mode):
     if not wave:
         backward = fuse_input_replay(backward, spec)
     backward = finalize_backward_vector_schedule(backward, spec)
-    _check_home_queues(backward, spec, wave)
     first = forward.row_plan.route_event
     if wave:
         assert first == 0
@@ -344,11 +343,9 @@ def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots, mode):
         joins = 9 if mode == "pull" else 7
         assert all(forward.config.all_event_num_triggers[first + i] == 32 for i in range(joins))
     ready = _mx_gradient_ready_events(backward.config, home + slots, 32, indexed=True)
+    _check_home_queues(backward, spec, wave, ready)
     if not wave:
         _check_weight_join(backward, home + slots, ready)
-    for projection in ready:
-        assert len(projection) == home + slots
-        assert all(backward.config.all_event_num_triggers[event] == 32 for event in projection)
 
 
 def _check_weight_join(backward, experts, ready):
@@ -455,8 +452,41 @@ def _check_return_queues(original, active, spec):
     _check_weight_join(active, spec.local_experts, ready)
 
 
-def _check_home_queues(phase, spec, wave):
+def _check_return_producers(cfg, spec, ready, retained, targets, joins, keep):
+    """ReadGradientEdge waits on home+slot for incoming edges and home_expert for outgoing edges."""
+    cubes, home = spec.num_cube_cores, spec.indexed_home_experts
+    active = set(range(home)) | set(range(spec.local_experts - keep, spec.local_experts))
+    assert len(set(ready[0] + ready[1])) == 2 * spec.local_experts
+    by_event = {}
+    for index in retained:
+        task = cfg.all_tasks[index]
+        by_event.setdefault(task.trigger_event, []).append(task)
+    for projection, ports in zip(ready, ((6, 40), (18, 41)), strict=True):
+        assert len(projection) == spec.local_experts
+        for expert, event in enumerate(projection):
+            assert event not in joins and targets[event] == cfg.all_event_num_triggers[event] == cubes
+            producers = by_event.get(event, ())
+            if expert not in active:
+                assert not producers
+                continue
+            assert len(producers) == cubes
+            assert {t.task_index for t in producers} == set(range(expert * cubes, (expert + 1) * cubes))
+            assert {t.outputs[0].input_position for t in producers} == {ports[expert >= home]}
+
+
+def _check_home_queues(phase, spec, wave, ready):
     """Only the compact view may omit guest slots or lower aggregate event targets."""
+    cfg = phase.config
+    slots = spec.local_experts - spec.indexed_home_experts
+    ranges = task_ranges(phase.graph)
+    hit = {cfg.all_tasks[t.start].trigger_event: len(t) // spec.local_experts
+           for name, t in ranges.items() if name in ('combine', 'routed_cube_done') and t}
+    # ExecuteWaveWeight addresses TN tasks by projection base, expert and Cube ID.
+    if wave:
+        cubes = (*ranges["dw2"], *ranges["dw1"])
+    else:
+        cubes = cfg.cube_task_indices[:cfg.task_index_num[0]]
+    _check_return_producers(cfg, spec, ready, cubes, cfg.all_event_num_triggers, hit, slots)
     primary = serialize_runtime_config(phase.config)
     runtime = with_home_queues(phase, spec)
     payload = serialize_runtime_config(runtime.config)
@@ -464,12 +494,10 @@ def _check_home_queues(phase, spec, wave):
         assert payload == primary
         return
     offset, version = struct.unpack_from('<II', payload, 48)
-    slots = spec.local_experts - spec.indexed_home_experts
     assert offset == (len(primary) + 63) // 64 * 64
     assert version == (0x4D585101 if slots == 1 else 0x4D585102)
     assert payload[:48] == primary[:48]
     _check_return_queues(phase, runtime, spec)
-    cfg = phase.config
     tasks, events = struct.unpack_from('<II', payload, 8)
     view = memoryview(payload)[offset:]
     diagnostic = copy_runtime_config(runtime.config)
@@ -478,14 +506,12 @@ def _check_home_queues(phase, spec, wave):
     assert clone[offset:] == view and clone[:20] == payload[:20] and clone[24:offset] == payload[24:offset]
     assert struct.unpack_from('<I', clone, 20)[0] == 1
     assert struct.unpack_from('<I', view, 44)[0] == 64 + 4 * (events + 2 * tasks)
-    ranges = task_ranges(phase.graph)
-    hit = {cfg.all_tasks[t.start].trigger_event: len(t) // spec.local_experts
-           for name, t in ranges.items() if name in ('combine', 'routed_cube_done') and t}
     assert serialize_runtime_config(cfg) == primary
     for keep in range(min(slots, 2)):
         expected = [target - hit.get(i, 0) * (slots - keep) for i, target in enumerate(cfg.all_event_num_triggers)]
         assert list(struct.unpack_from(f'<{events}i', view, 64)) == expected
-        _check_home_task_ids(view, ranges, spec, tasks, events, keep)
+        retained = _check_home_task_ids(view, ranges, spec, tasks, events, keep)
+        _check_return_producers(cfg, spec, ready, retained, expected, hit, keep)
         layout, table = struct.unpack_from("<II", view, 40)
         end = table + (24 + 4 * (layout - 2)) * 3 * spec.num_cube_cores
         view = view[(end + 63) // 64 * 64:]
@@ -514,3 +540,4 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
             expected = {t for j, t in enumerate(ids) if not spec.indexed_home_experts <=
                         (j // (len(ids) // groups)) % spec.local_experts < spec.local_experts - keep}
             assert set(ids).intersection(indices) == expected
+    return indices

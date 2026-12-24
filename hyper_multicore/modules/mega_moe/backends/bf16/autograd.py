@@ -928,7 +928,7 @@ def _execute_mega_moe_without_autograd(
     route: PreparedTopKRoute,
     plan: MegaMoePlan,
     workspace: MegaMoeWorkspace,
-    *, workspace_claimed: bool = False, weight_binding: Any = None,
+    *, workspace_claimed: bool = False, weight_binding: Any = None, save_activation=None,
 ) -> torch.Tensor:
     """Restore owned token outputs before releasing inference-only scratch.
 
@@ -960,7 +960,17 @@ def _execute_mega_moe_without_autograd(
             weight2, execution, stream=workspace.lease_stream,
             weight_binding=weight_binding)
         launched = True
-        return _finish_no_grad_output(execution, route, plan, topk_weights)
+        output = _finish_no_grad_output(execution, route, plan, topk_weights)
+        if save_activation is not None:
+            # FX owns the saved tensors across subsequent workspace leases.
+            parts = execution.intermediates
+            dispatch = execution.dispatch
+            if plan.spec.dispatch_mode == "push":
+                # Reuse the consumed down projection to retain the symmetric receive rows.
+                parts.down_proj.copy_(dispatch[:route.metadata.expert_capacity])
+                dispatch = parts.down_proj
+            save_activation(output, dispatch, parts.up_proj, parts.activation, route.unpermute_mapping)
+        return output
     finally:
         if acquired:
             _release_forward_binding(weight_binding, launched)

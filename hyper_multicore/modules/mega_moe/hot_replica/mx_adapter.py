@@ -7,12 +7,9 @@ from dataclasses import dataclass
 import torch
 
 from hyper_multicore._loader import load_torch_npu
-from hyper_multicore.torch import ops as multicore_ops
 from ..formats import operands
 from ..indexed.launch import _require_mxfp8_capability
-from ..route import (
-    RouteMetadata, _indexed_mapping, _permute_topk_input, _prepare_indexed_route_records, _upload_route_tensor,
-)
+from ..route import RouteMetadata, _permute_topk_input, _upload_route_tensor
 from ..spec import MegaMoeSpec
 from ..transport import uses_mte_indexing
 from .pool import acquire_bank
@@ -26,9 +23,14 @@ from .planner.hot_replica import replica_slot_budget
 _MOONEP_POLICY = 2  # hyper_multicore::moe_route::kMoonEP
 
 
+def _packed_rows(spec: MegaMoeSpec) -> bool:
+    """Only the packed MXFP8 worker understands scale bytes and home bands."""
+    return operands(spec).uses_scales and not spec.fuse_token_permute
+
+
 def use_home_prefix(spec: MegaMoeSpec) -> bool:
     """Source-local exchange requires full Dispatch messages and a paired FIFO."""
-    return (spec.dispatch_mode == "push" and spec.transport_engine == "udma"
+    return (_packed_rows(spec) and spec.dispatch_mode == "push" and spec.transport_engine == "udma"
             and spec.dispatch_split >= spec.local_num_tokens
             and not spec.ready_depth and spec.local_experts > 1
             and spec.schedule_policy in ("auto", "two_expert_pipeline"))
@@ -36,7 +38,7 @@ def use_home_prefix(spec: MegaMoeSpec) -> bool:
 
 def _source_packet_mask(spec: MegaMoeSpec, mask: int) -> int:
     """Agree on the physical dispatch format through the count wire."""
-    if spec.dispatch_mode == "push" and not mask & 1:
+    if _packed_rows(spec) and spec.dispatch_mode == "push" and not mask & 1:
         width = _source_packet_width(spec.hidden_size)
         if width <= 128 * 1024 and width * spec.max_local_num_tokens <= 2**31 - 1:
             return mask | _SOURCE_FP8_PACKET_MASK
@@ -106,34 +108,6 @@ def _fused_stores(hidden, experts, peers, slots):
     return storage, counts, copies
 
 
-def _indexed_records(ids, probabilities, spec, planner, wire, workspace, tokens, cap):
-    """Sort logical IDs into the same record layout as ordinary indexed Dispatch."""
-    pull = spec.dispatch_mode == "pull"
-    wave = 0 if pull else spec.compute_split or 0
-    source_bound = spec.device_route_token_bound or tokens
-    mapping, layout = _indexed_mapping(spec, ids, source_bound)
-    storage, bounds = _prepare_indexed_route_records(
-        workspace, spec, logical_rows=ids.numel(), pull=pull, needs_growth=False,
-        caller_stream=True, stream=None, device=ids.device)
-    # The planner already checked participation. The sort needs only the physical counts.
-    payload = wire.clone(memory_format=torch.contiguous_format)
-    payload[:, 2].zero_()
-    ordered = operands(spec).ordered_dx(spec)
-    views = multicore_ops.bounded_indexed_route(
-        payload, spec.rank_id, planner.native_inputs[2], spec.hidden_size,
-        # A global empty exact route has zero live rows. The record builder
-        # still needs a positive address bound; no row or token is inserted.
-        max(1, cap), ids.numel() // spec.top_k, spec.top_k, ids.contiguous(),
-        probabilities.float().contiguous(), mapping, storage, 2 * spec.num_cube_cores, pull=pull,
-        scratch_bytes=0, wave_compute_rows=wave, source_token_bound=source_bound, expert_order=ordered)
-    records = None
-    if bounds is not None:
-        start, words = bounds
-        records = storage[start:words if wave else start + ids.numel() * 2]
-    order = mapping if spec.indexed_moonep else views[-1] if ordered else None
-    return mapping, records, order, layout
-
-
 class MXPlacementResources(DevicePlacement):
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
@@ -153,9 +127,12 @@ class MXPlacementResources(DevicePlacement):
         """Size the mandatory first bank without allocating or binding it."""
         return cls._gradient_pool(parent, tensor, specification["replica_slots_per_rank"]).allocation_bytes
 
-    _packet_width = staticmethod(_source_packet_width)
+    @staticmethod
+    def _packet_width(spec):
+        # Preserve the exact MX address ceiling, including indexed MXFP8.
+        return _source_packet_width(spec.hidden_size) if operands(spec).uses_scales else spec.hidden_size
+
     _packet_mask = staticmethod(_source_packet_mask)
-    _indexed_records = staticmethod(_indexed_records)
     _permute_input = staticmethod(_permute_bounded_input)
     _home_prefix = staticmethod(use_home_prefix)
 

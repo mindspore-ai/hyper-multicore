@@ -31,6 +31,7 @@ from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import (
     EXPLICIT_QUEUE_LAYOUTS, MAX_READY_LOOKAHEAD, install_worker_queues, worker_queue_bounds,
 )
+from .execution import uses_staged_graph
 from .preset import BASE_PRESET
 from .spec import SharedBackwardStage, SharedForwardStage
 from .transport import TRANSPORT_TASKS, transport_queues
@@ -139,15 +140,15 @@ def validate_schedule_options(
     return _resolve_priority(options, defaults, shared=shared, replay=replay)
 
 
-def resolve_compute_split(tuning, scheduler, precision, *, indexed=False):
+def resolve_compute_split(tuning, scheduler, graph_kind, *, indexed=False):
     """Resolve the row granularity before the execution configuration is shared."""
     split = tuning.compute_split
     if scheduler.policy != TOKEN_WAVE:
         if split is not None:
             raise ValueError('compute_split requires MegaMoE policy="token_wave"')
         return None
-    if not indexed and (precision != 'mxfp8' or tuning.dispatch_mode == 'push'):
-        raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
+    if not uses_staged_graph(graph_kind) or (not indexed and tuning.dispatch_mode == 'push'):
+        raise ValueError('token_wave requires staged Pull or indexed Push')
     if scheduler.lowering != 'auto':
         raise ValueError('token_wave requires lowering="auto"')
     if split is None:
@@ -220,7 +221,7 @@ def _project_expert_tasks(indices, roles, ranges, cores, experts):
 def _expert_stage_aliases(graph, spec, forward):
     """Map mathematical roles to the operators that implement them."""
     # These are mathematical roles, not descriptor ports or physical worker IDs.
-    if spec.precision == 'bf16' and not spec.fuse_token_permute:
+    if not uses_staged_graph(spec.graph_kind):
         activation = graph.get_op('activation')
         aliases = {'up': 'up_proj', 'down': 'down_proj', 'dw_down': 'w2_grad', 'da': 'act_grad',
                    'dx': 'gate_grad', 'dw_up': 'w1_grad',
@@ -243,8 +244,7 @@ def _expert_stages(graph, spec, forward, cfg, cube_path=(), deferred_cubes=(), *
         cubes = tuple(cube_roles[op] for op in (*cube_path, *deferred_cubes))
         front, tail = 1, len(cube_path)
     vectors = ('activation',) if forward else ('activation_grad',)
-    indexed = spec.precision == 'mxfp8' or spec.fuse_token_permute
-    if indexed and (not forward or spec.forward_dispatch_dtype == 'bf16'):
+    if uses_staged_graph(spec.graph_kind) and (not forward or spec.forward_dispatch_dtype == 'bf16'):
         restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
         vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0

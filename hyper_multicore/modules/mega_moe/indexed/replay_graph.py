@@ -12,18 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Stage ranges and descriptor relocation for input replay in indexed graphs."""
-from hyper_multicore.scheduler.graph import ComputeGraph
+"""Descriptor relocation for input replay in indexed graphs."""
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
-
-
-def task_ranges(graph: ComputeGraph) -> dict[str, range]:
-    """Index logical stages in the order in which the task builder emitted them."""
-    offset, ranges = 0, {}
-    for op in graph.topological_sort():
-        ranges[op.name] = range(offset, offset + op.task_num)
-        offset += op.task_num
-    return ranges
 
 
 def extend_backward_config(old, spec, back_ranges, ranges):

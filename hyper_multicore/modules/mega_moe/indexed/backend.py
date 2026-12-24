@@ -193,15 +193,26 @@ class _MXResources(_MegaMoeExecutionResources):
         if self.spec.apply_probs_before_fc2:
             _require_mxfp8_capability("before_fc2")
 
-    def _initial_plan(self, tensor):
-        # Capability rejection participates in the common construction collective.
+    def _check_row_provider(self):
+        """Check the bound engine and operand tails before acquiring a plan."""
+        scaled_math = operands(self.spec).uses_scales
+        if not scaled_math and not self.spec.fuse_token_permute:
+            raise ValueError("The staged BF16 worker requires indexed Dispatch")
+        if self.spec.fuse_route_metadata and not (self.spec.fuse_token_permute and self.spec.fuse_token_unpermute):
+            raise ValueError("Fused route metadata requires indexed forward restoration")
+        if self.spec.reduction_cores and not (self.spec.fuse_token_permute and self.spec.fuse_token_unpermute):
+            raise ValueError("Ordered reduction requires indexed forward restoration")
         if self.spec.fuse_token_permute:
             if require_indexed_features(self.spec).mapped:
                 _require_mxfp8_capability("indexed_mte")
         else:
             require_scaled_arch(self.spec)
-        if not operands(self.spec).uses_scales:
+        if not scaled_math:
             _require_mxfp8_capability("indexed_bf16")
+
+    def _initial_plan(self, tensor):
+        # Capability rejection participates in the common construction collective.
+        self._check_row_provider()
         if self.spec.device_replica_planner:
             self._check_replica_backend()
             return

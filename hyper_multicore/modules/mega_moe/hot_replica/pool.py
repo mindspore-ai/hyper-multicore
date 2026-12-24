@@ -33,7 +33,7 @@ from ..workspace import agree_symmetric_teardown
 _SHARED_BANKS = weakref.WeakKeyDictionary()
 
 
-def _allocate_bank(parent, pool, hidden, tokens, received, preferred_receive, signature_tail):
+def _allocate_bank(parent, pool, hidden, tokens, received, signature_tail):
     """Grow the workspace and bank as one collective transaction, including rollback."""
     spec, manager = parent.spec, parent.heap_manager
     reservation = {
@@ -47,7 +47,7 @@ def _allocate_bank(parent, pool, hidden, tokens, received, preferred_receive, si
     layout = _WorkspaceLayout(pool.allocation_bytes, signature, spec.local_experts)
     added = manager.reserve(
         ((reservation, layout),), allow_resize=True,
-        workspace_growth=(parent.workspace, tokens, received), preferred_receive=preferred_receive,
+        workspace_growth=(parent.workspace, tokens, received),
     )
     try:
         manager.bind(pool, spec, reservation)
@@ -64,7 +64,7 @@ def _allocate_bank(parent, pool, hidden, tokens, received, preferred_receive, si
 
 def acquire_bank(
     hidden: torch.Tensor, owner: Any, *, tokens: int, received: int, create: Callable[[], ReplicaPool],
-    key_tail: tuple[Any, ...], signature_tail: tuple[Any, ...], preferred_receive: int | None = None,
+    key_tail: tuple[Any, ...], signature_tail: tuple[Any, ...],
 ) -> ReplicaPool:
     """Share compatible allocations only within a common symmetric heap epoch."""
     parent = owner.parent
@@ -77,7 +77,7 @@ def acquire_bank(
         pool = banks.get(key)
         if pool is None or pool.closed:
             pool = create()
-            _allocate_bank(parent, pool, hidden, tokens, received, preferred_receive, signature_tail)
+            _allocate_bank(parent, pool, hidden, tokens, received, signature_tail)
             banks[key] = pool
             pool.owners = set()
         pool.owners.add(owner)

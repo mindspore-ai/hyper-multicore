@@ -450,7 +450,7 @@ def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
         initial_capacity_factor=None, receive_capacity=8192, ep_size=ep, ep_group=None, rank_id=rank,
         num_cube_cores=cores, architecture=3510, precision='mxfp8', dispatch_mode='pull',
         transport_engine='udma', udma_dual_qp=True, pair_peer_puts=False,
-        schedule_policy=scheduler.policy, compute_split=resolve_compute_split(tuning, scheduler, 'mxfp8'),
+        schedule_policy=scheduler.policy, compute_split=resolve_compute_split(tuning, scheduler, 'staged'),
         dispatch_split=tuning.dispatch_split,
     )
     validate_token_wave_device(spec)

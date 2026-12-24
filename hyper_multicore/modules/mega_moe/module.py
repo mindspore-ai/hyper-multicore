@@ -120,10 +120,8 @@ class MegaMoeExperts(MulticoreModule):
 
     @property
     def _backend(self):
-        """Choose the private precision provider behind the common public contract."""
-        spec = self._resource_group.specification
-        separate_layout = spec["device_replica_planner"] and not spec["fuse_token_permute"]
-        return get_backend(self.precision, indexed=spec["fuse_token_permute"], separate_replica_layout=separate_layout)
+        """Load the worker selected during configuration."""
+        return get_backend(self._resource_group.specification["graph_kind"])
 
     def _register_runtime_release(self, manager: Any, resources: Any) -> None:
         """Register the Heap Manager's sole Runtime reference for final cleanup."""
@@ -319,7 +317,7 @@ class MegaMoeExperts(MulticoreModule):
                 raise _InvalidExpertWeights(
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
-        if self._resource_group.specification["fuse_token_permute"]:
+        if self._resource_group.specification["graph_kind"] != "classic":
             normalized = tuple(
                 (w if layout == profile.weight_layout else w.transpose(1, 2)).contiguous() for w in expert_weights
             )
@@ -474,6 +472,8 @@ class MegaMoeExperts(MulticoreModule):
         Requires pre-FC2 router weights, no expert placement and no selective
         recomputation. Keep this executor alive for every replay of the captured graph.
         """
+        if self._resource_group.specification["graph_kind"] != "classic":
+            raise ValueError("MegaMoE FX requires classic BF16 execution")
         recompute = self._resource_group.specification["recompute"]
         if recompute.activation or recompute.permute:
             raise ValueError("MegaMoE FX does not support selective recomputation")

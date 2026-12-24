@@ -755,6 +755,11 @@ def test_bf16_replica_indexed():
     config = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=320,
                                   expert_placement=HotReplicaPlanner())
     batches = list(_replica_dispatch_batches(rank, peers, device))
+    plain = MegaMoeTuningOptions(indexed_bf16=True, dispatch_mode="pull", route_mode="exact",
+                                 fuse_route_metadata=False)
+    for field in ("fuse_token_unpermute", "fuse_backward_epilogue"):
+        _check_staged_switch(options, plain, roots[:2], batches, field)
+    _check_staged_switch(options, replace(config, indexed_bf16=True), roots[:2], batches, "fuse_route_metadata")
     for shared in (False, True):
         _check_dense_indexed(options, config, roots, batches, shared)
     routed, cancellation = _bf16_cancellation_case(rank, peers, device)
@@ -797,6 +802,46 @@ def _bf16_cancellation_case(rank, peers, device):
     counts = torch.bincount(ids.flatten(), minlength=8 * peers)
     probs = torch.full(ids.shape, 0.125, device=device, requires_grad=True)
     return routed, (x.requires_grad_(), ids.to(device), probs, dy, counts.to(device))
+
+
+def _check_staged_switch(options, tuning, roots, batches, field, reset_axes=None):
+    """Change a single internal option before allocation, then check the bound worker on every rank."""
+    resolve = configuration._resolve_capacity  # pylint: disable=protected-access
+    reference = None
+    for enabled in (False, True):
+        def _override(specification, value=enabled):
+            selected = {**specification, field: value}
+            if field == "fuse_token_permute":
+                selected["fuse_token_unpermute"] = False
+            return resolve(selected)
+
+        with patch.object(configuration, "_resolve_capacity", side_effect=_override):
+            layer = MegaMoeExperts(**options, tuning_options=tuning)
+        with closing(layer):
+            results = []
+            for hidden, ids, probs, dy, counts in batches:
+                if reset_axes:
+                    reset_axes()
+                x = hidden.detach().requires_grad_()
+                weights = probs.detach().requires_grad_()
+                output = layer(x, ids, weights, expert_weights=roots, tokens_per_expert=counts)
+                if reset_axes:
+                    reset_axes()
+                gradients = torch.autograd.grad(output, (x, weights, *roots), dy)
+                results.append(tuple(item.detach().clone() for item in (output, *gradients)))
+            bound = layer._resource_group.resources.spec  # pylint: disable=protected-access
+            assert bound.graph_kind == "staged" and getattr(bound, field) is enabled
+            assert bound.dispatch_mode == tuning.dispatch_mode and bound.apply_probs_before_fc2
+            assert (bound.forward_dispatch_dtype, bound.backward_dispatch_dtype) == ("bf16", "bf16")
+            if field == "fuse_token_permute":
+                assert bound.transport_engine == "udma" and not bound.fuse_token_unpermute
+            else:
+                assert bound.fuse_token_permute
+            if reference is None:
+                reference = results
+            else:
+                for actual, expected in zip(results, reference, strict=True):
+                    _compare_replay_gradients(actual, expected, bitwise=True)
 
 
 def _check_dense_indexed(options, config, roots, batches, shared):
@@ -980,6 +1025,21 @@ def _check_mxfp8_replay(*, fuse_permutations):
             root.row_data, root.row_scale, root.col_data, root.col_scale = (value.clone() for value in data)
 
     fixtures = _mxfp8_replay_fixtures(rank, world, h, local, topk, device, fuse_permutations)
+    if fuse_permutations:
+        options = {
+            "hidden_size": h,
+            "intermediate_size": width,
+            "num_experts": local * world,
+            "top_k": topk,
+            "precision": 'mxfp8',
+            "ep_group": dist.group.WORLD,
+            "numerics_options": MegaMoeNumericsOptions(
+                apply_probs_before_fc2=True, token_reduction='default', partial_weight_grad_dtype='float32'),
+        }
+        tuning = MegaMoeTuningOptions(dispatch_mode="pull", route_mode="exact", fuse_route_metadata=False,
+                                      forward_dispatch_dtype="bf16", backward_dispatch_dtype="bf16")
+        _check_staged_switch(options, tuning, roots, fixtures, "fuse_token_permute", axes)
+        axes()
 
     def invoke(module, fixture):
         hidden, ids, probs, dy, counts = fixture

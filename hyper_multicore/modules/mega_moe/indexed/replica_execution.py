@@ -16,7 +16,6 @@ from .execution import (
 from .launch import _require_mxfp8_capability
 from .weights import MXFP8PhysicalWeight
 from ..capabilities import supports_top8
-from ..formats import operands
 from ..route import PreparedTopKRoute
 
 
@@ -195,8 +194,7 @@ class MXFP8Execution(RoutedExecution):
         dw1, dw2 = _gradient_destinations(
             weight1, weight2, device, torch.float32, weight_grad_destinations, accumulate_mask)
         # TN and the return helpers share these home destinations.
-        if operands(spec).prezero_empty_tn:
-            multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
+        multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
         workspace.claim()
         try:
             if shared_weights is not None:

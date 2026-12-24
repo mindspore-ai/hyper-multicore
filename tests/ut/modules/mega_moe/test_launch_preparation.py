@@ -443,3 +443,30 @@ def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, 
                                                        retain_backward=True)
     prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
     assert result == (plan, prepare.return_value, None, 0)
+
+
+@pytest.mark.parametrize("precision,magic", [("bf16", 0x42464C47), ("mxfp8", 0x4D584C47)])
+@pytest.mark.parametrize("mode,versions", [("pull", (9, 20)), ("push", (18, 14))])
+def test_dense_dispatch_abi_tracks_compute_separately(precision, magic, mode, versions):
+    """The worker magic changes with compute, while BF16 payload versions stay fixed."""
+    spec = replace(specification(), dispatch_mode=mode, precision=precision, fuse_token_permute=True)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    assert (MxLaunchDescriptor.reduction_span.offset, MxLaunchDescriptor.replica_operands.offset) == (804, 808)
+    for direction, version in zip(("forward", "backward"), versions, strict=True):
+        launch_bytes = prepare_mxfp8_launch([runtime] * 41, runtime, runtime, spec,
+                                           direction=direction, indexed_dispatch=True)
+        assert launch_bytes.numel() == ctypes.sizeof(MxLaunchDescriptor) == 816
+        record = MxLaunchDescriptor.from_buffer_copy(launch_bytes.numpy().tobytes())
+        assert (record.magic, record.version) == (magic, version)
+
+
+def test_staged_worker_rejects_unsupported_row_and_route_layouts():
+    """Reject incompatible operands before producing a native descriptor."""
+    runtime = torch.empty(128, dtype=torch.uint8)
+    args = ([runtime] * 41, runtime, runtime)
+    with pytest.raises(ValueError, match="BF16 worker requires indexed"):
+        prepare_mxfp8_launch(*args, replace(specification(), precision="bf16"))
+    with pytest.raises(ValueError, match="forward restoration"):
+        prepare_mxfp8_launch(*args, specification(), indexed_dispatch=True, route_mask=1)
+    with pytest.raises(ValueError, match="forward restoration"):
+        prepare_mxfp8_launch(*args, specification(), indexed_dispatch=True, row_plan=MxRowPlan(route_event=8))

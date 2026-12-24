@@ -7,6 +7,118 @@
 #include "probability_workspace.h"
 
 namespace MulticoreMx {
+template <class T>
+__aicore__ inline T IndexedMin(T a, T b) { return a < b ? a : b; }
+
+// Keep the vendor's activation arithmetic (including the BF16 rounding before
+// router weighting). Only the GM row selection belongs to the indexed engine.
+template <class Kernel, bool Backward>
+class IndexedSwiGluTile : private Kernel {
+ public:
+  __aicore__ inline void Run(GM_ADDR source, GM_ADDR gradient, GM_ADDR output, GM_ADDR saved,
+                              uint32_t rows, uint32_t width) {
+    // The gradient needs five double-buffered BF16 queues and five FP32
+    // temporaries. 4096 elements occupy 160 KiB in the largest configuration.
+    constexpr uint32_t kTile = 4096;
+    this->beta = -1.0f;
+    this->InitUbBuffer(kTile);
+    this->aGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(source));
+    AscendC::GlobalTensor<bfloat16_t> original;
+    if constexpr (Backward) {
+      this->lGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(gradient));
+      this->mGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+    } else {
+      this->cGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+      if (saved) original.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(saved));
+    }
+    for (uint32_t first = 0; first < rows * width;) {
+      const uint32_t col = first % width;
+      const uint32_t count = width - col < kTile ? width - col : kTile;
+      const uint32_t available = rows - first / width;
+      const uint32_t tileRows = width > kTile ? 1 : kTile / width;
+      const uint32_t height = tileRows < available ? tileRows : available;
+      const uint32_t begin = 2 * first - col;
+      const AscendC::DataCopyParams split{static_cast<uint16_t>(height), static_cast<uint16_t>(count / 16),
+          static_cast<uint16_t>(height == 1 ? 0 : width / 16), 0};
+      auto a = this->inQueueA.template AllocTensor<bfloat16_t>();
+      auto b = this->inQueueB.template AllocTensor<bfloat16_t>();
+      AscendC::DataCopy(a, this->aGm[begin], split);
+      AscendC::DataCopy(b, this->aGm[begin + width], split);
+      this->inQueueA.EnQue(a);
+      this->inQueueB.EnQue(b);
+      const uint32_t n = height * count;
+      if constexpr (Backward) {
+        auto g = this->inQueueL.template AllocTensor<bfloat16_t>();
+        AscendC::DataCopy(g, this->lGm[first], n);
+        this->inQueueL.EnQue(g);
+      }
+      this->Compute(n);
+      if constexpr (Backward) {
+        const AscendC::DataCopyParams scatter{split.blockCount, split.blockLen, 0, split.srcStride};
+        auto m = this->outQueueM.template DeQue<bfloat16_t>();
+        auto v = this->outQueueN.template DeQue<bfloat16_t>();
+        AscendC::DataCopy(this->mGm[begin], m, scatter);
+        AscendC::DataCopy(this->mGm[begin + width], v, scatter);
+        this->outQueueM.FreeTensor(m);
+        this->outQueueN.FreeTensor(v);
+      } else {
+        auto y = this->outQueueC.template DeQue<bfloat16_t>();
+        AscendC::DataCopy(this->cGm[first], y, n);
+        if (saved) AscendC::DataCopy(original[first], y, n);
+        this->outQueueC.FreeTensor(y);
+      }
+      first += n;
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+  }
+};
+
+struct IndexedActivation {
+  GM_ADDR source;
+  GM_ADDR gradient;
+  GM_ADDR output;
+  GM_ADDR probability;
+  GM_ADDR origin;
+  GM_ADDR grad_probability;
+  uint32_t width = 0;
+
+  template <bool Backward>
+  __aicore__ inline void Validate() const {
+    if (!width || width % 16 || !source || !output || (Backward && !gradient) ||
+        (probability && (!origin || (Backward && !grad_probability)))) AscendC::Trap();
+  }
+
+  template <bool Backward>
+  __aicore__ inline void Apply(uint64_t start, uint32_t rows) const {
+    const uint64_t bytes = start * width * sizeof(bfloat16_t);
+    auto x = source + 2 * bytes;
+    auto result = output + (Backward ? 2 : 1) * bytes;
+    auto saved = probability ? origin + bytes : nullptr;
+    if constexpr (!Backward) {
+      IndexedSwiGluTile<SwigluVectorBF16<bfloat16_t, float, bfloat16_t, 2>, false> activation;
+      activation.Run(x, nullptr, result, saved, rows, width);
+    }
+    if (probability) {
+      auto probs = probability + start * sizeof(float);
+      MulticoreRuntime::RoutingProbabilityTile<bfloat16_t> weighting;
+      if constexpr (Backward) {
+        weighting.Backward(gradient + bytes, saved, probs, grad_probability + start * sizeof(float), rows, width);
+      } else {
+        weighting.Forward(result, probs, rows, width);
+      }
+    }
+    if constexpr (Backward) {
+#if HMC_INDEXED_ARCH == 22
+      IndexedSwiGluTile<SwiGluGradBF16<bfloat16_t, float, bfloat16_t, 2>, true> backward;
+      backward.Run(x, gradient + bytes, result, nullptr, rows, width);
+#else
+      MulticoreBf16::ExecuteSwiGluGrad(gradient + bytes, x, result, rows, width);
+#endif
+    }
+  }
+};
+
+template <bool Backward>
 __aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
     const IndexedActivation &op, const MxQuantDescriptor &r, GM_ADDR groups,
     int64_t begin, int64_t count, uint64_t capacity) {
@@ -18,8 +130,10 @@ __aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
       begin < 0 || count < 0 || begin > end - start || count > end - start - begin) AscendC::Trap();
   const int64_t first = count * r.worker_index / r.worker_count;
   const int64_t last = count * (r.worker_index + 1) / r.worker_count;
+  if (first >= last) return;
+  op.Validate<Backward>();
   for (int64_t i = first; i < last; i += 16) {
-    op.Apply(start + begin + i, static_cast<uint32_t>(last - i > 16 ? 16 : last - i));
+    op.Apply<Backward>(start + begin + i, static_cast<uint32_t>(last - i > 16 ? 16 : last - i));
   }
 }
 // Whole-expert and Wave queues share the quantization provider.
@@ -75,8 +189,12 @@ __aicore__ inline void RunDenseActivation(const MxQuantDescriptor& record, const
     rows = IndexedMin(rows, launch->buffer_bytes[record.origin_position] / (2 * width));
     rows = IndexedMin(rows, record.probability_stride);
   }
-  ExecuteIndexedActivation(op, record, input_list[task.inputs[group_slot].input_position],
-                           row_begin, row_count, rows);
+  auto groups = input_list[task.inputs[group_slot].input_position];
+  if (backward) {
+    ExecuteIndexedActivation<true>(op, record, groups, row_begin, row_count, rows);
+  } else {
+    ExecuteIndexedActivation<false>(op, record, groups, row_begin, row_count, rows);
+  }
 }
 
 __aicore__ inline void RunBoundMxQuant(const MxQuantDescriptor& record, const MulticoreRuntime::TaskDesc& task,

@@ -35,7 +35,7 @@ from hyper_multicore.modules.mega_moe.indexed import (
 from hyper_multicore.modules.mega_moe.indexed.autograd import execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.launch_contract import RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.execution import task_ranges
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage

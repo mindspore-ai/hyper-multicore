@@ -27,6 +27,7 @@ from hyper_multicore._loader import load_torch_npu, query_npu_arch
 from hyper_multicore.torch import ops as multicore_ops
 from . import transport as moe_transport
 from .execution import uses_staged_graph
+from .formats import operands
 from .heap_manager import _default_udma_qp_count, _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import replica_mte_edges, load_bridge, load_replica_capabilities
 from .hot_replica.bf16.resources import DeviceBF16Placement
@@ -34,7 +35,7 @@ from .indexed.launch import _require_mxfp8_capability
 from .hot_replica.mx_adapter import MXPlacementResources
 from .hot_replica.mx_gradient import GRADIENT_HELPERS, replica_qp_count
 from .schedule import MX_GRADIENT_CUBE_CORES
-from .spec import MegaMoeSpec, bind_mega_moe_spec
+from .spec import MegaMoeSpec, bind_mega_moe_spec, is_indexed_bf16
 from .workspace import MegaMoeWorkspace, _workspace_event_experts
 
 
@@ -53,7 +54,7 @@ def _bf16_replica_arch(tensor: torch.Tensor) -> int:
 
 
 def _require_bf16(tensor, *, dispatch_mode: str = "push") -> bool:
-    """Check device placement for both BF16 backends."""
+    """Check the classic BF16 placement and gradient-band protocol."""
     arch = _bf16_replica_arch(tensor)
     capabilities = load_replica_capabilities(arch)
     if not capabilities.get("bf16_device_placement"):
@@ -70,14 +71,14 @@ def _require_bf16(tensor, *, dispatch_mode: str = "push") -> bool:
 def _without_route_ub(spec):
     """Only standalone permutations can be lowered without the device UB size."""
     if (spec.device_replica_planner or spec.route_mode == "bounded_device"
-            or (spec.precision == "bf16" and spec.fuse_token_permute)
+            or is_indexed_bf16(spec)
             or "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype)
             or spec.shared_single_axis or spec.reduction_cores):
         raise ValueError(
             "The selected MegaMoE configuration requires a packaged UB size for every EP device "
             "(bounded routing, low-precision Dispatch, ordered reduction or shared quantization)."
         )
-    return replace(spec, fuse_token_permute=False, fuse_token_unpermute=False)
+    return moe_transport.without_indexed_rows(spec)
 
 
 def _require_device_route_ops(ordered, top_k):
@@ -93,20 +94,15 @@ def _require_device_route_ops(ordered, top_k):
         raise RuntimeError(f"The loaded artifact lacks ordered Top-{top_k} replica reduction")
 
 
-def _staged_placement(spec):
-    """Keep bank reservation and worker capability checks on the same graph."""
-    return uses_staged_graph(spec.precision, getattr(spec, "fuse_token_permute", False))
-
-
 def _require_device_replica(spec, bf16_partials, slots):
     """Check the selected executor before asymmetric publication."""
-    if _staged_placement(spec):
+    if uses_staged_graph(spec.graph_kind):
         if moe_transport.uses_mte_indexing(spec):
             # The mapped worker advertises its own capability in _initial_plan.
             return
         edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
         if edges_op is None or not edges_op():
-            raise RuntimeError("The loaded A5 MXFP8 artifact lacks device replica edge support")
+            raise RuntimeError("The loaded A5 staged worker lacks device replica edge support")
         return
     if spec.architecture == 3510 and spec.partial_weight_grad_dtype != "float32":
         raise ValueError("Ascend950 BF16 HotReplica requires float32 partial weight gradients")
@@ -138,17 +134,19 @@ def _require_mx(tensor, cube_cores):
 
 
 def require_capability(
-    tensor: torch.Tensor, group: torch.distributed.ProcessGroup, *,
-    dispatch_mode: str = "push", mx_cube_cores: int | None = None,
+    tensor: torch.Tensor, spec: MegaMoeSpec, *,
     prepare_workspace: Callable[[], None] | None = None,
 ) -> tuple[bool, tuple[int, ...]]:
     """Converge artifact checks and local workspace sizing before any Heap collective."""
     local_error, bf16_partials, node = None, False, ""
     try:
-        if mx_cube_cores is not None:
-            _require_mx(tensor, mx_cube_cores)
+        if spec.graph_kind == "classic":
+            bf16_partials = _require_bf16(tensor, dispatch_mode=spec.dispatch_mode)
+        elif operands(spec).uses_scales:
+            _require_mx(tensor, spec.num_cube_cores)
         else:
-            bf16_partials = _require_bf16(tensor, dispatch_mode=dispatch_mode)
+            # The staged worker checks its row provider and return protocol after binding SHMEM.
+            _bf16_replica_arch(tensor)
         if prepare_workspace is not None:
             prepare_workspace()
         try:
@@ -160,7 +158,7 @@ def require_capability(
         local_error = error
     failure = None if local_error is None else _collective.failure_report(local_error)
     reports = _collective.exchange(
-        (bf16_partials, node, failure), group=group,
+        (bf16_partials, node, failure), group=spec.ep_group,
         failure_prefix="HotReplica capability failed while converging ranks",
     )
     capabilities, nodes, failures = zip(*reports)
@@ -218,8 +216,8 @@ class _MegaMoeExecutionResources:
         if not has_route_ub:
             self.spec = _without_route_ub(self.spec)
         # Agree on optional stages before any HotReplica-only collective.
-        placement = specification.get("hot_replica", False)
-        staged = placement and _staged_placement(self.spec)
+        placement = specification.get("device_replica_planner", False)
+        staged = placement and uses_staged_graph(self.spec.graph_kind)
         if placement and not staged and self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
             self.spec = replace(self.spec, compact_pull=True)
         self.heap_manager = None
@@ -247,7 +245,7 @@ class _MegaMoeExecutionResources:
                 )
                 if staged and not moe_transport.uses_mte_indexing(self.spec):
                     if self.spec.transport_engine != "udma":
-                        raise ValueError("MXFP8 HotReplica requires mte_udma")
+                        raise ValueError("Staged HotReplica on Ascend950 requires mte_udma")
                     if replica_qp_count(shmem.debug_state()["config"]) <= GRADIENT_HELPERS:
                         _require_mxfp8_capability("replica_shared_qp")
                 if placement:
@@ -301,11 +299,9 @@ class _MegaMoeExecutionResources:
             )
 
         partials, nodes = False, ()
-        if specification.get("hot_replica", False):
+        if specification.get("device_replica_planner", False):
             partials, nodes = require_capability(
-                tensor, self.spec.ep_group, dispatch_mode=self.spec.dispatch_mode,
-                mx_cube_cores=self.spec.num_cube_cores if self.spec.precision == "mxfp8" else None,
-                prepare_workspace=prepare,
+                tensor, self.spec, prepare_workspace=prepare,
             )
         else:
             prepare()
@@ -361,7 +357,8 @@ class _MegaMoeExecutionResources:
             self.spec.dispatch_split, self.spec.combine_split, self.spec.compute_split,
             self.spec.max_local_num_tokens, self.spec.auto_tokens, self.spec.route_mode,
             self.spec.device_route_token_bound, self.spec.device_route_receive_factor, self.spec.fuse_route_metadata,
-            self.spec.fuse_token_permute, self.spec.recompute.permute,
+            self.spec.graph_kind, self.spec.fuse_token_permute, self.spec.fuse_token_unpermute,
+            self.spec.fuse_backward_epilogue, self.spec.reduction_cores, self.spec.recompute,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int) -> None:
@@ -432,7 +429,7 @@ class _MegaMoeExecutionResources:
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "receive_percent",
-                  "hot_replica", "planner_key", "replica_bank", "recompute")
+                  "graph_kind", "fuse_backward_epilogue", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

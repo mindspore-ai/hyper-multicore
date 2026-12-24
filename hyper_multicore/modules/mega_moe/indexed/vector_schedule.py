@@ -25,7 +25,7 @@ from hyper_multicore.scheduler.worker_queues import (
 )
 from ..spec import MegaMoeSpec
 from ..transport import TRANSPORT_TASKS, validate_peer_pairs, validate_transport_owners
-from .replay_graph import task_ranges
+from ..execution import task_ranges
 
 if TYPE_CHECKING:
     from hyper_multicore.scheduler.config import RuntimeConfigC

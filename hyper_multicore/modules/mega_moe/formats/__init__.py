@@ -9,24 +9,18 @@ class FormatProfile:
     """Logical weights are normalized before binding any physical axes."""
 
     name: str
-    element_bytes: int
     uses_scales: bool
     weight_layout: str
     reuse_dy_after_conversion: bool
-    prezero_empty_tn: bool
 
     @property
     def replay_port(self) -> int:
         """A live dense dY must survive until the last TN consumer."""
         return 0 if self.reuse_dy_after_conversion else 17
 
-    def ordered_dx(self, spec) -> bool:
-        """A planner requiring slot order always bypasses the expert permutation."""
-        return bool(spec.reduction_cores) and not spec.indexed_moonep
 
-
-BF16 = FormatProfile("bf16", 2, False, "EIO", False, True)
-MXFP8 = FormatProfile("mxfp8", 1, True, "EIO", True, True)
+BF16 = FormatProfile("bf16", False, "EIO", False)
+MXFP8 = FormatProfile("mxfp8", True, "EIO", True)
 _PROFILES = {profile.name: profile for profile in (BF16, MXFP8)}
 
 

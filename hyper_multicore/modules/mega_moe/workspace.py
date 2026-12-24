@@ -56,10 +56,10 @@ _WORKSPACE_ALIGNMENT = 512
 def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     """Reserve counter space for the widest route that can use this workspace."""
     experts = specification["num_experts"]
-    if not specification.get("hot_replica"):
+    if not specification.get("device_replica_planner"):
         return experts
     slots = specification.get("replica_slots_per_rank")
-    if slots is not None and uses_staged_graph(specification.get("precision"), specification.get("fuse_token_permute")):
+    if slots is not None and uses_staged_graph(specification["graph_kind"]):
         return experts + specification["ep_size"] * slots
     return 2 * experts
 
@@ -106,6 +106,7 @@ def _workspace_allocation_specs(
     dtype: torch.dtype,
     apply_probs_before_fc2: bool = False,
     precision: str = 'bf16',
+    graph_kind: str = 'classic',
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
     replica_replay: bool = False,
@@ -125,7 +126,7 @@ def _workspace_allocation_specs(
         compact = dispatch_dtypes == ("mxfp8", "mxfp8")
         data = ("expert_buffer", _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=compact))
     event_capacity, _ = expert_event_layout(
-        num_experts, ep_size, precision, shared_intermediate_size, indexed=fuse_token_permute)
+        num_experts, ep_size, graph_kind, shared_intermediate_size)
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
@@ -177,6 +178,7 @@ def _spec_workspace_bytes(
         num_experts=_workspace_event_experts(specification),
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        graph_kind=specification["graph_kind"],
         precision=specification.get("precision", "bf16"),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
@@ -207,6 +209,7 @@ def _bound_workspace_allocations(
         num_experts=event_experts or spec.num_experts,
         dtype=dtype,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
+        graph_kind=spec.graph_kind,
         precision=spec.precision,
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
@@ -222,8 +225,7 @@ def _bound_workspace_allocations(
 def _event_counter_bytes(spec: MegaMoeSpec, experts: int | None = None) -> int:
     """Keep the allocation, heap restart and counter reset on the same graph layout."""
     event_capacity, _ = expert_event_layout(
-        experts or spec.num_experts, spec.ep_size, getattr(spec, "precision", "bf16"),
-        getattr(spec, "shared_intermediate_size", None), indexed=getattr(spec, "fuse_token_permute", False),
+        experts or spec.num_experts, spec.ep_size, spec.graph_kind, spec.shared_intermediate_size,
     )
     return 4 * event_capacity
 
@@ -505,9 +507,8 @@ class MegaMoeWorkspace:
                 dtype=torch.uint8,
                 device=device,
             )
-            # Only BF16 consumes global scratch for the pre-FC2 probability gradient.
-            needs_scratch = (spec.apply_probs_before_fc2 and spec.precision == "bf16"
-                             and not getattr(spec, "fuse_token_permute", False))
+            # Only the classic backward recomputes the unweighted activation in global scratch.
+            needs_scratch = spec.apply_probs_before_fc2 and spec.graph_kind == "classic"
             self.swiglu_grad_workspace = torch.empty(
                 ((2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * dtype.itemsize)
                  if needs_scratch else _SWIGLU_GRAD_WORKSPACE_BYTES,),

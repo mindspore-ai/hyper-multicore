@@ -20,8 +20,9 @@ import torch
 
 from hyper_multicore import MegaMoeRecomputeOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts, _build_task_values
+from hyper_multicore.modules.mega_moe.execution import task_ranges
 from hyper_multicore.modules.mega_moe.backends.bf16.replay import (
-    _build_stage, _task_range, _worker_tasks, replay_images, save_replay_inputs,
+    _build_stage, _worker_tasks, replay_images, save_replay_inputs,
 )
 from hyper_multicore.modules.mega_moe.probability_abi import ProbabilityPlane
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -53,7 +54,7 @@ def test_stage_replay_preserves_physical_lanes(arch, cores, engine, dispatch, pr
     assert set(images) == {"dispatch", "activation"}
     original = list(_worker_tasks(config, cores))
     for name in images:
-        tasks = _task_range(graph, name)
+        tasks = task_ranges(graph)[graph.get_op(name).name]
         projected = _build_stage(spec, graph, config, name)
         queues = list(_worker_tasks(projected, cores))
         assert queues[cores:] == [[i - tasks.start for i in lane if i in tasks] for lane in original[cores:]]

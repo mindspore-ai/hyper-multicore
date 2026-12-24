@@ -22,7 +22,7 @@ import pytest
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.indexed import replica_graph
 from hyper_multicore.modules.mega_moe.indexed.replica_input_pipeline import fuse_replica_input_replay
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.execution import task_ranges
 from hyper_multicore.modules.mega_moe.recompute import MegaMoeRecomputeOptions
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule

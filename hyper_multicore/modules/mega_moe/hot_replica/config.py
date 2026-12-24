@@ -50,7 +50,6 @@ def supports_indexed_replica(
 def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     """Resolve the placement contract used for resource compatibility and EP agreement."""
     options = {
-        "hot_replica": planner is not None,
         "planner_key": None,
         "replica_bank": replica_bank,
         "replica_slots_per_rank": None,

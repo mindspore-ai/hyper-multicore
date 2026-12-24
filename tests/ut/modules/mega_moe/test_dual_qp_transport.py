@@ -174,7 +174,8 @@ def test_pair_validator_rejects_credit_before_payload():
 def test_probability_payload_keeps_independent_transfer(forward):
     """Scalar-bearing routes must retain their original scalar completion path."""
     spec = replace(_specification(ep=4, mode='push', tokens=128, split=128),
-                   precision='bf16', hidden_size=128, intermediate_size=512, apply_probs_before_fc2=True)
+                   graph_kind='classic', precision='bf16', hidden_size=128, intermediate_size=512,
+                   apply_probs_before_fc2=True)
     _, forward_cfg, _, backward_cfg = _build_runtime_artifacts(spec)
     cfg = forward_cfg if forward else backward_cfg
     weighted = [cfg.all_tasks[t] for q in _vector_queues(cfg) for t in q

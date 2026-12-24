@@ -22,7 +22,8 @@ from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
 from ..hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
 from ..transport import validate_peer_pairs, validate_transport_owners
-from .vector_schedule import _worker_layout, task_ranges
+from ..execution import task_ranges
+from .vector_schedule import _worker_layout
 
 if TYPE_CHECKING:
     from ..spec import MegaMoeSpec

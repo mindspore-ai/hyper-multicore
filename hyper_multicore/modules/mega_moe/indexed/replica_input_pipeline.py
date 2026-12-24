@@ -9,7 +9,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import (
     MX_QUANT_TASK, MxQuantAxes, MxQuantDescriptor, Mxfp8QuantFillConfig, serialize_mx_quant_descriptors,
 )
 from ..task_options import MegaMoeTransportPayload
-from .replay_graph import extend_backward_config, task_ranges
+from ..execution import task_ranges
+from .replay_graph import extend_backward_config
 from .graph import _add_compute, _add_transfer, _buffer_specs
 from .input_pipeline import (
     copy_backward_graph, install_replay_queues, join_input_columns, replay_event_base,

@@ -175,7 +175,7 @@ def test_swiglu_grad_quant_rejects_bf16_math():
     """The new placement is supported for whole-expert MXFP8 backward only."""
     options = MegaMoeSchedulerOptions(backward=PhaseScheduleOptions(
         vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")))
-    with pytest.raises(ValueError, match="requires MXFP8 backward"):
+    with pytest.raises(ValueError, match="requires staged backward"):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2,
                        tuning_options=MegaMoeTuningOptions(scheduler=options))
 
@@ -396,8 +396,8 @@ def test_permutation_fusion_has_no_public_toggle(name):
 @pytest.mark.parametrize('mode, dtype, before_fc2, replay, engine, error', [
     ('pull', 'bf16', False, False, 'mte', None),
     ('push', 'bf16', True, False, 'mte_udma', None),
-    ('push', 'bf16', True, True, 'mte', 'indexed MXFP8'),
-    ('push', 'bf16', False, True, 'mte_udma', 'indexed MXFP8'),
+    ('push', 'bf16', True, True, 'mte', 'indexed Push'),
+    ('push', 'bf16', False, True, 'mte_udma', 'indexed Push'),
     ('pull', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
@@ -536,7 +536,7 @@ def test_token_wave_normalizes_compute_split(split, expected):
 @pytest.mark.parametrize('tuning, match', [
     (MegaMoeTuningOptions(compute_split=256), 'requires MegaMoE policy'),
     (MegaMoeTuningOptions(dispatch_mode='push', scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
-     'requires MXFP8 Pull'),
+     'requires staged Pull'),
     (MegaMoeTuningOptions(dispatch_mode='pull', compute_split=384,
                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')), '256 or 512'),
     (MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(

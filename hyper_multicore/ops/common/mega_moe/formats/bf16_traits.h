@@ -5,5 +5,5 @@
 #include "format_traits.h"
 
 namespace MulticoreRuntime {
-struct Bf16Traits : FormatTraits<2, false, false> {};
+struct Bf16Traits : FormatTraits<2, false> {};
 }  // namespace MulticoreRuntime

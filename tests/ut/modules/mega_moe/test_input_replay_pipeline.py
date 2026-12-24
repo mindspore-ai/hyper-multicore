@@ -35,9 +35,8 @@ from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
-from hyper_multicore.modules.mega_moe.indexed.vector_schedule import (
-    finalize_backward_vector_schedule, task_ranges,
-)
+from hyper_multicore.modules.mega_moe.execution import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import finalize_backward_vector_schedule
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS
 
 
@@ -458,7 +457,7 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
     assert serialize_runtime_config(cfg)
     assert merged.buffer_count == baseline.buffer_count <= 64
     assert cfg.event_capacity == baseline.config.event_capacity
-    _, shared_start = expert_event_layout(spec.num_experts, ep, 'mxfp8', spec.shared_intermediate_size)
+    _, shared_start = expert_event_layout(spec.num_experts, ep, 'staged', spec.shared_intermediate_size)
     for stage in ('dw2', 'da', 'swiglu_grad_quant') + (() if prioritize_routed else ('combine',)):
         for tid, old in zip(ranges[stage], old_ranges[stage]):
             assert bytes(cfg.all_tasks[tid]) == bytes(baseline.config.all_tasks[old])

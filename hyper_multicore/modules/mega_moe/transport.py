@@ -103,11 +103,24 @@ def _use_indexed_transport(spec: MegaMoeSpec) -> bool:
     return use_indices
 
 
+def without_indexed_rows(spec: MegaMoeSpec) -> MegaMoeSpec:
+    """Only exact, unplaced MXFP8 with dense transfers can switch row providers."""
+    if not spec.fuse_token_permute:
+        return spec
+    if (spec.precision != "mxfp8" or spec.route_mode != "exact" or spec.device_replica_planner
+            or spec.fuse_route_metadata or spec.reduction_cores or spec.shared_single_axis
+            or "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype, spec.input_replay_dtype)
+            or (spec.compute_split is not None and spec.dispatch_mode == "push")):
+        raise ValueError("Selected MegaMoE worker requires indexed Dispatch")
+    return replace(spec, fuse_token_permute=False, fuse_token_unpermute=False)
+
+
 def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_put: bool | None) -> MegaMoeSpec:
     """Resolve the transport and its dependent features from the acquired Runtime."""
     engine, qps = _runtime_transport(spec.transport_engine)
     bound = replace(spec, transport_engine=engine)
-    use_indices = _use_indexed_transport(bound)
+    if not _use_indexed_transport(bound):
+        bound = without_indexed_rows(bound)
     # Keep four exclusive helper queues after the ordinary token queues.
     minimum = 6 if spec.device_replica_planner and spec.fuse_token_permute else 2
     dual = (spec.architecture == 3510 and qps >= minimum) if dual_qp is None else dual_qp
@@ -116,8 +129,6 @@ def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_pu
     if engine == "udma":
         require_queue_backend()
     return replace(bound,
-        fuse_token_permute=use_indices and spec.fuse_token_permute,
-        fuse_token_unpermute=use_indices and spec.fuse_token_unpermute,
         udma_dual_qp=dual,
         pair_peer_puts=dual if paired_put is None else paired_put,
     )

@@ -24,5 +24,4 @@ struct IndexedWaveBatch {
 #include "swiglu.h"
 #include "../../indexed_activation.h"
 #include "epilogue.h"
-#include "../../indexed_gradient.h"
 #endif

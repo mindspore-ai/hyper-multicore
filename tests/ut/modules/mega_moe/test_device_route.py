@@ -590,7 +590,8 @@ def test_fused_route_rejects_local_error_without_stranding_peers(monkeypatch, ep
 ])
 def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts, mode, dtype):
     """Count all route participants independently of the local quantizers."""
-    spec = replace(specification(), architecture=3510, precision="mxfp8", num_experts=experts,
+    spec = replace(specification(), graph_kind="staged", architecture=3510, precision="mxfp8",
+                   num_experts=experts,
                    ep_size=ep, rank_id=0, num_cube_cores=32, top_k=min(8, experts), hidden_size=3584,
                    intermediate_size=1792, local_num_tokens=4096, receive_capacity=32768,
                    dispatch_mode=mode, route_mode="bounded_device", device_route_token_bound=4096,
@@ -626,7 +627,8 @@ def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts, mode,
 def test_expert_order_accepts_wide_rows_and_requires_exact_sort_keys():
     """H tiling is independent of the FP32 representation of expert IDs."""
     resources = Resources.__new__(Resources)
-    spec = replace(specification(), architecture=3510, precision="mxfp8", reduction_cores=64)
+    spec = replace(specification(), graph_kind="staged", architecture=3510, precision="mxfp8", reduction_cores=64,
+                   transport_engine="udma", fuse_token_permute=True, fuse_token_unpermute=True)
     # pylint: disable=protected-access
     with patch("hyper_multicore.modules.mega_moe.indexed.backend.require_mxfp8_backend"):
         for hidden in (3584, 9856, 9920, 12288, 16384, 32768):
@@ -635,3 +637,22 @@ def test_expert_order_accepts_wide_rows_and_requires_exact_sort_keys():
         resources.spec = replace(spec, hidden_size=512, num_experts=2**24 + 2)
         with pytest.raises(ValueError, match="expert IDs"):
             resources._initial_plan(None)
+
+
+@pytest.mark.parametrize("mode", ["pull", "push"])
+def test_all_empty_exact_records_use_positive_address_bound(monkeypatch, mode):
+    """The operator needs a positive address limit even when no rank has a live row."""
+    spec = replace(specification(), graph_kind="staged", fuse_token_permute=True,
+                   route_mode="exact", dispatch_mode=mode)
+    wire = torch.zeros(spec.ep_size, spec.num_experts + 3, dtype=torch.int32)
+    ids, probs = torch.empty(0, dtype=torch.int32), torch.empty(0)
+    hidden = torch.empty(0, spec.hidden_size, dtype=torch.bfloat16)
+    workspace = Mock(dispatch_indices=torch.empty(64, dtype=torch.int32))
+    monkeypatch.setattr(route, "device_ub_bytes", lambda _: 192 * 1024)
+    with patch.object(route.multicore_ops, "bounded_indexed_route", return_value=[]) as launch:
+        route._build_device_metadata(  # pylint: disable=protected-access
+            spec, wire, hidden, 0, 0, workspace, ids, probs, ids, True, mode == "pull",
+            False, True, None, 0, 0, 128)
+    assert launch.call_args.args[4:6] == (1, 0)
+    assert launch.call_args.args[7].numel() == launch.call_args.args[8].numel() == 0
+    assert not wire.count_nonzero()
