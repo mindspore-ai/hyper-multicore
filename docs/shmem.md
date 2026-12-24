@@ -406,7 +406,11 @@ flowchart TB
 | `SHMEM_EXCEPTION_REPORT` | `DEBUG` | `mte_udma` 故障采集模式，可选 `DEBUG`、`INFO`、`OFF`。与普通日志级别独立 |
 | `SHMEM_LOG_LEVEL` | `ERROR` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
 | `SHMEM_LOG_TO_STDOUT` | `0` | `1`输出到stdout且不落盘；其他值使用文件sink |
-| `SHMEM_LOG_PATH` | `${HOME}/shmem/log` | CANN及HP SHMEM日志的统一落盘目录 |
+| `SHMEM_LOG_PATH` | 自动选择 | CANN及HP SHMEM日志的统一落盘目录 |
+
+使用文件日志时，`set_env.bash` 优先保留非空的 `SHMEM_LOG_PATH`。未指定时，脚本依次尝试在
+`ASCEND_PROCESS_LOG_PATH`、`MA_LOG_DIR` 下创建 `shmem.XXXXXXXX` 随机子目录，供同一 worker 的各进程共用。
+两者均不可用时，SHMEM 使用默认目录 `${HOME}/shmem/log`。
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
 沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 配置 2 个 UDMA QP。`mte` 模式不启用 UDMA，

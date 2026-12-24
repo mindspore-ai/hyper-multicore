@@ -53,3 +53,15 @@ case ":${LD_LIBRARY_PATH:-}:" in
 esac
 
 unset _hp_multicore_lib _hp_multicore_vendor _hp_multicore_op_api
+
+# Create the worker directory once before ranks race to initialize the SHMEM logger.
+if [[ -z "${SHMEM_LOG_PATH:-}" && "${SHMEM_LOG_TO_STDOUT:-0}" != 1 ]]; then
+    for _hp_log_root in "${ASCEND_PROCESS_LOG_PATH:-}" "${MA_LOG_DIR:-}"; do
+        [[ -n "$_hp_log_root" ]] || continue
+        if mkdir -p -- "$_hp_log_root" && _hp_shmem_log_dir=$(mktemp -d -- "$_hp_log_root/shmem.XXXXXXXX"); then
+            export SHMEM_LOG_PATH="$_hp_shmem_log_dir"
+            break
+        fi
+    done
+    unset _hp_log_root _hp_shmem_log_dir
+fi
