@@ -29,7 +29,7 @@ def probability_positions(forward: bool) -> tuple[int, int]:
 
 
 def declare_mx_probability_transport(graph: ComputeGraph, spec: MegaMoeSpec, *, forward: bool,
-                                     position: int | None = None) -> None:
+                                     position: int | None = None, dispatch_only=False) -> None:
     """Bind probability payloads to the token transport completion events."""
     if position is None:
         position, _ = probability_positions(forward)
@@ -39,7 +39,7 @@ def declare_mx_probability_transport(graph: ComputeGraph, spec: MegaMoeSpec, *, 
         ('combine', MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS,
          ('received_dp',), (), ('returned_dp',)),
     ):
-        if forward and name == 'combine':
+        if (forward or dispatch_only) and name == 'combine':
             continue
         op = graph.get_op(name)
         operand = layout.tensor_spec()

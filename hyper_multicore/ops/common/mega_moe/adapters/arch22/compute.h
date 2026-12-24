@@ -22,6 +22,7 @@ struct IndexedWaveBatch {
 }  // namespace MulticoreRuntime
 #else
 #include "swiglu.h"
+#include "../../situ_glu.h"
 #include "../../indexed_activation.h"
 #include "epilogue.h"
 #endif

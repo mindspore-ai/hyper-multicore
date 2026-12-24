@@ -16,9 +16,10 @@
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import chain
+import struct
 from typing import Any
 
-from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
+from hyper_multicore.modules.mega_moe.numerics import SiTUGLUParameters, validate_mxfp8_activation
 from hyper_multicore.scheduler.config import (ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, TaskAiCoreType,
     TaskDescC, TaskSplitValue, TaskType,
     event_pair, init_task_split_value, configure_ready_handshake, validate_runtime_config)
@@ -27,14 +28,15 @@ from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
-from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
+from hyper_multicore.tasks.quantization_mxfp8 import (
+    MX_ACTIVATION_SITU_GLU, MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ..formats import operands, scaled
 from ..transport import replay_transfer_flags, transport_schedule
-from ..spec import MegaMoeSpec, staged_event_layout
+from ..spec import MegaMoeSpec, is_indexed_joint, staged_event_layout
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
 from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
@@ -204,7 +206,7 @@ def _set_dynamic_mx_buffers(result, spec, forward, replica):
         result[2].dtype_size = 1
     payload = 11 if forward else 12
     result[payload].is_dynamic, result[payload].tensor_type = True, 1
-    if spec.apply_probs_before_fc2 and not replica:
+    if (spec.apply_probs_before_fc2 or is_indexed_joint(spec)) and not replica:
         position, origin = probability_positions(forward)
         result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
         result[origin].shape, result[origin].dtype_size = [spec.routed_slots, spec.intermediate_size], 2
@@ -215,7 +217,7 @@ def _routed_buffer_count(spec, forward, replica):
     position, _ = probability_positions(forward)
     if replica:
         position = MX_REPLICA_POSITION_FORWARD if forward else MX_REPLICA_POSITION_BACKWARD
-    count = position + 2 * spec.apply_probs_before_fc2
+    count = position + 2 * (spec.apply_probs_before_fc2 or is_indexed_joint(spec))
     if spec.indexed_home_experts:
         count += (5 + 3 * spec.fuse_route_metadata) if forward else 8
     return count
@@ -357,6 +359,8 @@ def _declare_backward_experts(graph, spec, quant, gmm, h, width, capacity, requa
 
 def _describe_routed_tensor_effects(graph, spec, specs, forward, quantize_source):
     """Describe probability access and indexed scale writes for these graph operators."""
+    if is_indexed_joint(spec):
+        declare_mx_probability_transport(graph, spec, forward=forward, dispatch_only=True)
     if spec.apply_probs_before_fc2:
         declare_mx_probability_transport(graph, spec, forward=forward)
         position, origin = probability_positions(forward)
@@ -408,6 +412,15 @@ def _bind_indexed_guest(fill, home, forward, name):
         fill.guest_weights = (home, port, port + 1, base + 4)
 
 
+def _joint_situ_params_bits(activation) -> int:
+    """Pack SiTUGLU parameters into uint64 (<ff) for indexed joint execution."""
+    if isinstance(activation, SiTUGLUParameters):
+        gate = activation.beta
+        lo, hi = struct.unpack("<II", struct.pack("<ff", gate, max(0.0, activation.linear_beta)))
+        return lo | (hi << 32)
+    return 0
+
+
 def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
                            requantize_dy, wave_replay, overlap_weights, independent_activation, save_x_columns):
     """Build the routed DAG while preserving tensor slots and runtime ordering."""
@@ -420,7 +433,12 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
         if kind == MX_QUANT_TASK:
             fill = Mxfp8QuantFillConfig(kind, columns, vectors, first, quants)
         else:
-            fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, clamp_bits)
+            situ_bits = _joint_situ_params_bits(spec.activation_parameters) if is_indexed_joint(spec) else 0
+            fill = Mxfp8SwiGLUFillConfig(
+                kind, columns, vectors, first, quants, clamp_bits,
+                dense_swiglu_grad=MX_ACTIVATION_SITU_GLU if situ_bits else False,
+                probability_stride=situ_bits,
+            )
         if spec.apply_probs_before_fc2 and kind != MX_QUANT_TASK:
             fill.probability_position, fill.origin_position = probability_positions(forward)
             fill.probability_stride = probability_stride(spec)
@@ -486,6 +504,23 @@ def _fill_routed_graph(cfg, values, spec, routed_ops, independent_activation):
                 for tid in range(start, start + workers):
                     cfg.all_tasks[tid].dependent_event = ready
     return task_starts, event_bases, dx_join, dx_join_tasks, combine_vector_begin
+
+
+def _pace_joint_weight_gradients(cfg, spec, stages, starts):
+    """Keep TN workers within a short expert window after the routed dX join."""
+    if not (is_indexed_joint(spec) and spec.indexed_home_experts and spec.separate_replay_receive
+            and not spec.prioritize_routed and spec.compute_split is None):
+        return
+    # Every expert has one completion event per projection with all Cube
+    # workers as producers. The first expert retains the dX dependency.
+    # Later experts wait on the same projection, preserving the full-K fence
+    # used by replica returns without an extra event or device launch.
+    distance = spec.num_cube_cores
+    for stage in stages:
+        begin = starts[stage]
+        end = begin + spec.local_experts * spec.num_cube_cores
+        for index in range(begin + distance, end):
+            cfg.all_tasks[index].dependent_event = cfg.all_tasks[index - distance].trigger_event
 
 
 def _bind_routed_weight_credits(graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights,
@@ -652,8 +687,11 @@ def _validate_wave_mode(spec):
 def _configure_routed_execution(spec, forward, wave_rows, retain_backward):
     """Select payload quantization, Wave replay and the routed event capacity."""
     activation_parameters = spec.activation_parameters
-    validate_mxfp8_activation(activation_parameters)
-    clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
+    if is_indexed_joint(spec):
+        clamp_bits = 0
+    else:
+        validate_mxfp8_activation(activation_parameters)
+        clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
     transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
     quantize_source = scaled(transport_dtype)
     requantize_dy = not forward and quantize_source
@@ -847,6 +885,8 @@ def build_mxfp8_runtime(
     weight_candidates = _bind_routed_weight_credits(
         graph, cfg, task_starts, weight_stages, dx_join, dx_join_tasks, overlap_weights, spec.indexed_home_experts,
     )
+    if dx_join_tasks:
+        _pace_joint_weight_gradients(cfg, spec, weight_stages, task_starts)
     row_plan = _row_plan(spec, cfg, values, forward, replay_slot, shared_event_start, tile_rows, row_events)
     shared_event_start += row_events
     shared_tasks, shared_candidates, shared_events, terminate_values = _fill_shared_graph(

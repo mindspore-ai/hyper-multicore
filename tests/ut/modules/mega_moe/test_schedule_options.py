@@ -201,6 +201,26 @@ def test_phase_schedule_separates_resources_and_lifecycle(monkeypatch):
     assert resources.lifecycle_signature() != before
 
 
+def test_replay_receive_participates_in_allocation_identity():
+    """All ranks must bind the same symmetric receive planes before the first allocation."""
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.placement = None
+    resources.spec = MegaMoeSpec(128, 512, 128, 4, 2, None, 1024, 2, None, 0, 4)
+    before = resources.lifecycle_signature()
+    resources.spec = replace(resources.spec, separate_replay_receive=True)
+    assert resources.lifecycle_signature() != before
+    votes = []
+
+    def gather(output: list, value: tuple, **_kwargs: object) -> None:
+        votes.append(value)
+        output[:] = [value, votes[0]]
+
+    with patch("hyper_multicore.modules.mega_moe.resources.dist.all_gather_object", side_effect=gather):
+        resources._agree_distributed_configuration(({},), True, None)
+        with pytest.raises(ValueError, match="configurations differ"):
+            resources._agree_distributed_configuration(({"separate_replay_receive": True},), True, None)
+
+
 @pytest.mark.parametrize("dispatch", ["push", "pull"])
 def test_mxfp8_replica_keeps_its_backward_queues(dispatch):
     """Ordinary MX defaults must not become explicit overrides on the replica path."""

@@ -67,6 +67,11 @@ class SharedBackwardStage(str, Enum):
 _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 
+def is_indexed_joint(spec) -> bool:
+    """Only the dual-bank joint frontend enables indexed joint BF16 execution."""
+    return bool(getattr(spec, "indexed_joint", False))
+
+
 def is_indexed_bf16(spec) -> bool:
     """Older MX graph plans without an explicit precision use packed operands."""
     return getattr(spec, "fuse_token_permute", False) and not operands(spec).uses_scales
@@ -170,6 +175,8 @@ class MegaMoeSpec:
     device_replica_planner: bool = False
     # Physical indexed plans add guest slots after these logical experts.
     indexed_home_experts: int = 0
+    indexed_joint: bool = False
+    separate_replay_receive: bool = False
     indexed_moonep: bool = False
     graph_kind: str | None = None
 
@@ -398,6 +405,8 @@ def bind_mega_moe_spec(
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
         indexed_moonep=specification.get("indexed_moonep", False),
+        indexed_joint=specification.get("indexed_joint", False),
+        separate_replay_receive=specification.get("separate_replay_receive", False),
         reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
         partial_weight_grad_dtype=partial_dtype,

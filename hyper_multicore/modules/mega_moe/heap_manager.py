@@ -143,7 +143,7 @@ def _workspace_layout(
     capacity: int | None = None,
     token_capacity: int | None = None,
     *,
-    allow_indexed_dispatch: bool = True,
+    allow_indexed_dispatch: bool = True, defer_push: bool = False,
 ) -> _WorkspaceLayout:
     """Describe one MegaMoe symmetric workspace reservation."""
     physical = dict(specification)
@@ -154,8 +154,15 @@ def _workspace_layout(
     if capacity is None:
         capacity = _initial_receive_capacity(physical)
     signature = tuple(sorted((key, value) for key, value in specification.items() if key != "ep_group"))
+    size = _spec_workspace_bytes(physical, dtype, receive_capacity=capacity)
+    # A joint invocation uses the owner's replica pool but its own Push buffers.
+    # Preserve the full agreed geometry and all fixed-heap admission checks.
+    if (defer_push and physical.get("device_replica_planner") and physical.get("route_mode") == "bounded_device"
+            and physical.get("dispatch_mode") == "push" and physical.get("auto_tokens")
+            and not physical.get("fuse_token_permute") and os.getenv(_HEAP_SIZE_ENV) is None):
+        size = 0
     return _WorkspaceLayout(
-        required_bytes=_spec_workspace_bytes(physical, dtype, receive_capacity=capacity),
+        required_bytes=size,
         collective_signature=signature,
         receive_capacity=capacity,
         token_capacity=physical["local_num_tokens"] if specification.get("auto_tokens", False) else None,
@@ -411,7 +418,7 @@ class _HeapManager:
         """
         with self.access():
             entry = self._entry_for_workspace(workspace)
-            growth = self._token_growth_layouts(entry, tokens, received)
+            growth = self._token_growth_layouts(entry, tokens, received, materialize=True)
             if growth is None:
                 return entry.bound_spec
             _, layouts = growth
@@ -422,6 +429,7 @@ class _HeapManager:
 
     def _token_growth_layouts(
         self, entry: _HeapEntry, tokens: int, received: int, *, preferred_receive: int | None = None,
+        materialize: bool = False,
     ) -> tuple[_WorkspaceLayout, list[_WorkspaceLayout]] | None:
         """Project one dynamic workspace growth against all pending reservations."""
         spec = entry.bound_spec
@@ -430,7 +438,9 @@ class _HeapManager:
         grow_source = tokens > spec.local_num_tokens
         preferred = max(received, preferred_receive or 0)
         grow_receive = spec.dispatch_mode == "push" and preferred > entry.layout.receive_capacity
-        if not grow_source and not grow_receive:
+        # Only a token invocation activates a deferred reservation. Merely
+        # acquiring the symmetric weight pool does not consume either plane.
+        if not grow_source and not grow_receive and not (materialize and entry.layout.required_bytes == 0):
             return None
         factor = spec.capacity_growth_factor or _DEFAULT_CAPACITY_FACTOR
         token_capacity = spec.local_num_tokens

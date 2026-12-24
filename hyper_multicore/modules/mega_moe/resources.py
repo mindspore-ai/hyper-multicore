@@ -206,12 +206,14 @@ class _MegaMoeExecutionResources:
         expert_weight_layout: str,
         shared: bool,
         active_specifications: tuple[Mapping[str, Any], ...],
+        joint_weight_source: Mapping[str, Any] | None = None,
     ) -> None:
         """Bind resources once to the first NPU tensor."""
         bound_specification = {**specification, "expert_weight_layout": expert_weight_layout}
         self.spec = _bind_device(bound_specification, tensor)
         self._token_capacity = self.spec.local_num_tokens
         self._plans = {}
+        self._joint_weight_source = joint_weight_source
         has_route_ub = self._validate_distributed_configuration(active_specifications, device=tensor.device)
         if not has_route_ub:
             self.spec = _without_route_ub(self.spec)
@@ -293,8 +295,9 @@ class _MegaMoeExecutionResources:
                              for item in active_specifications)
             allow_indexed = has_route_ub and (not needs_udma or moe_transport.can_reserve_indexed_dispatch())
             reservations = tuple(
-                (item, _workspace_layout(item, tensor.dtype, allow_indexed_dispatch=(
-                    allow_indexed or (has_route_ub and item.get("precision") == "bf16"))))
+                (item, _workspace_layout(item, tensor.dtype, defer_push=item is self._joint_weight_source,
+                                         allow_indexed_dispatch=(
+                                             allow_indexed or (has_route_ub and item.get("precision") == "bf16"))))
                 for item in active_specifications
             )
 
@@ -359,6 +362,7 @@ class _MegaMoeExecutionResources:
             self.spec.device_route_token_bound, self.spec.device_route_receive_factor, self.spec.fuse_route_metadata,
             self.spec.graph_kind, self.spec.fuse_token_permute, self.spec.fuse_token_unpermute,
             self.spec.fuse_backward_epilogue, self.spec.reduction_cores, self.spec.recompute,
+            self.spec.indexed_joint, self.spec.separate_replay_receive,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int) -> None:
@@ -429,7 +433,8 @@ class _MegaMoeExecutionResources:
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "receive_percent",
-                  "graph_kind", "fuse_backward_epilogue", "planner_key", "replica_bank", "recompute")
+                  "graph_kind", "fuse_backward_epilogue", "planner_key", "replica_bank", "recompute",
+                  "indexed_joint", "separate_replay_receive")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

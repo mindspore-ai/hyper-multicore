@@ -111,6 +111,9 @@ class MegaMoeExperts(MulticoreModule):
     each forward. Serial layers may share a workspace before their first forward.
     """
 
+    # Only the explicit single-replay Joint adapter opts into a separate receive plane.
+    _separate_replay_receive = False
+
     def _resource_signature(self, tensor: Any) -> Any:
         """Compare static configuration without process-local group identities."""
         configuration = tuple(sorted((name, value) for name, value in self._resource_group.specification.items()
@@ -177,12 +180,15 @@ class MegaMoeExperts(MulticoreModule):
             precision=exec_precision, activation=activation, numerics_options=numerics_options,
             tuning_options=tuning_options, routing_options=routing_options, recompute_options=recompute_options,
             shared_intermediate_size=shared_intermediate_size, preset=preset,
+            indexed_joint=getattr(self, "_indexed_joint", False),
         )
         planner = options.tuning.expert_placement
         specification = options.specification(
             hidden_size=hidden_size, intermediate_size=intermediate_size, num_experts=num_experts, top_k=top_k,
             ep_size=_resolve_ep_size(ep_group), ep_group=ep_group,
         )
+        if self._separate_replay_receive:
+            specification["separate_replay_receive"] = True
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(
@@ -317,7 +323,7 @@ class MegaMoeExperts(MulticoreModule):
                 raise _InvalidExpertWeights(
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
-        if self._resource_group.specification["graph_kind"] != "classic":
+        if self._resource_group.specification["graph_kind"] != "classic" and not getattr(self, "_indexed_joint", False):
             normalized = tuple(
                 (w if layout == profile.weight_layout else w.transpose(1, 2)).contiguous() for w in expert_weights
             )

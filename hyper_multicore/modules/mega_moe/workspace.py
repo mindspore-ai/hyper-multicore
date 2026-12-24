@@ -95,6 +95,22 @@ def _push_receive_spec(rows: int, hidden_size: int, dtype: torch.dtype, *, mxfp8
     return _AllocationSpec((rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)
 
 
+def _separate_receive(data, dtype, precision, indexed, replica_replay, preweighted):
+    """Allocate a second equal receive plane only for the explicit BF16 checkpoint."""
+    if (data[0] != "expert_buffer" or dtype != torch.bfloat16 or precision != "bf16"
+            or indexed or replica_replay or preweighted):
+        raise ValueError("Separate checkpoint receive storage requires compact BF16 Push")
+    return "input_replay_buffer", data[1]
+
+
+def _joint_receive_dtype(precision, probabilities, mode, replay_dtype, replica_replay, dtype):
+    """Only joint BF16 Push can borrow X across checkpoint and the immediate backward."""
+    if (precision != "bf16" or not probabilities or mode != "push" or replay_dtype is not None
+            or replica_replay or dtype != torch.bfloat16):
+        raise ValueError("Unexpected indexed checkpoint layout")
+    return "bf16"
+
+
 def _workspace_allocation_specs(
     *,
     dispatch_mode: str,
@@ -109,6 +125,7 @@ def _workspace_allocation_specs(
     graph_kind: str = 'classic',
     shared_intermediate_size: int | None = None,
     fuse_token_permute: bool = False,
+    separate_replay_receive: bool = False,
     replica_replay: bool = False,
     fuse_route_metadata: bool = False,
     top_k: int = 1,
@@ -142,6 +159,12 @@ def _workspace_allocation_specs(
         ("forward_event_counters", _AllocationSpec((event_bytes + route_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
         ("backward_event_counters", _AllocationSpec((event_bytes,), torch.uint8, _WORKSPACE_ALIGNMENT)),
     )
+    if separate_replay_receive and fuse_token_permute:
+        replay_dtype = _joint_receive_dtype(precision, apply_probs_before_fc2, dispatch_mode,
+                                            replay_dtype, replica_replay, dtype)
+    elif separate_replay_receive:
+        allocations += (_separate_receive(data, dtype, precision, fuse_token_permute, replica_replay,
+                                          apply_probs_before_fc2),)
     if fuse_token_permute or (replica_replay and dispatch_mode == "push"):
         if dispatch_mode == "pull":
             _, index_words = indexed_route_words(routed_slots, ep_size)
@@ -177,11 +200,14 @@ def _spec_workspace_bytes(
         ep_size=specification["ep_size"],
         num_experts=_workspace_event_experts(specification),
         dtype=dtype,
-        apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
+        apply_probs_before_fc2=(specification.get("apply_probs_before_fc2", False)
+                                or (specification.get("fuse_token_permute", False)
+                                    and specification.get("indexed_joint", False))),
         graph_kind=specification["graph_kind"],
         precision=specification.get("precision", "bf16"),
         shared_intermediate_size=specification.get("shared_intermediate_size"),
         fuse_token_permute=specification.get("fuse_token_permute", False),
+        separate_replay_receive=specification.get("separate_replay_receive", False),
         replica_replay=specification.get("device_replica_planner", False) and specification["recompute"].permute,
         fuse_route_metadata=specification.get("fuse_route_metadata", False),
         top_k=specification["top_k"],
@@ -208,11 +234,13 @@ def _bound_workspace_allocations(
         ep_size=spec.ep_size,
         num_experts=event_experts or spec.num_experts,
         dtype=dtype,
-        apply_probs_before_fc2=spec.apply_probs_before_fc2,
+        apply_probs_before_fc2=(spec.apply_probs_before_fc2
+                                or (spec.fuse_token_permute and getattr(spec, "indexed_joint", False))),
         graph_kind=spec.graph_kind,
         precision=spec.precision,
         shared_intermediate_size=spec.shared_intermediate_size,
         fuse_token_permute=spec.fuse_token_permute,
+        separate_replay_receive=spec.separate_replay_receive,
         replica_replay=spec.device_replica_planner and spec.recompute.permute,
         fuse_route_metadata=spec.fuse_route_metadata,
         top_k=spec.top_k,
@@ -299,6 +327,7 @@ class MegaMoeWorkspace:
     route_header_cache: Any | None = field(default=None, repr=False)
     route_preparation_stream: Any | None = field(default=None, repr=False)
     route_cache_probe_after: int = field(default=0, repr=False)
+    pending_replay: object | None = field(default=None, init=False, repr=False)
     lock: Any = field(default_factory=threading.Lock, repr=False)
     graphs: Any = field(default_factory=weakref.WeakSet, repr=False)
 
@@ -388,6 +417,7 @@ class MegaMoeWorkspace:
         self.probability_views = None
         self.mx_receive_views = None
         self.source_buffer = None
+        self.pending_replay = None
         self.expert_buffer = None
         for tensor, (field_name, _) in zip(tensors, targets):
             setattr(self, field_name, tensor)
@@ -568,7 +598,7 @@ class MegaMoeWorkspace:
         with self._access(), self.lock:
             self._wait_for_completion(stream)
 
-    def claim(self, *, stream: Any = None) -> None:
+    def claim(self, *, stream: Any = None, replay: object | None = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
         with self._access(), self.lock:
             if self.closing:
@@ -578,6 +608,9 @@ class MegaMoeWorkspace:
             if stream is None and getattr(self.device, "type", None) == "npu":
                 stream = torch.npu.current_stream(self.device)
             self._wait_for_completion(stream)
+            if replay is not None and replay is not self.pending_replay:
+                raise RuntimeError("Joint replay buffers were reused before backward")
+            self.pending_replay = None
             self.lease_stream = stream
             self.in_use = True
 
@@ -685,6 +718,7 @@ class MegaMoeWorkspace:
         )
         self.dtype = None
         self.device = None
+        self.pending_replay = None
         self.completion_event = None
         self.completion_stream = None
         self.used = False

@@ -117,6 +117,14 @@ def _validate_route_layout(record, direction, indexed_dispatch, bf16_math):
         raise ValueError("Fused route metadata requires a route event, a receive bound and two Cube workers")
 
 
+def _set_joint_stride(record, stride, bf16, indexed, home, wave, span):
+    """Bind the A3 joint handshake in the reserved descriptor word."""
+    if stride:
+        if not bf16 or not indexed or not home or home % 2 or wave or span or not 0 < stride < 2**32:
+            raise ValueError("Invalid indexed joint launch")
+        record.reserved = stride
+
+
 def serialize_mx_launch_metadata(
     buffer_sizes: Sequence[int], *, rank: int, ep: int, experts: int, hidden: int,
     local_tokens: int, cube_count: int, runtime_bytes: int, event_bytes: int, wave_buffer: int = 0,
@@ -125,7 +133,7 @@ def serialize_mx_launch_metadata(
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
     route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
     shared_quant_ub_bytes: int = 0, row_plan: MxRowPlan = MxRowPlan(),
-    replica: bool = False, replica_operands: int = 0,
+    replica: bool = False, replica_operands: int = 0, joint_stride: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -154,6 +162,8 @@ def serialize_mx_launch_metadata(
     record.replay_slot = row_plan.replay_slot
     record.replay_ready = row_plan.replay_ready
     record.route_event = row_plan.route_event
+    _set_joint_stride(record, joint_stride, bf16_math, indexed_dispatch, replica_operands,
+                      wave_buffer, reduction_span)
     record.route_mask = route_mask
     record.route_bound = row_plan.route_bound
     record.route_receive_bound = route_receive_bound

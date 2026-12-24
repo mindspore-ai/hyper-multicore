@@ -70,6 +70,9 @@ struct MxLaunchDescriptor {
   // Legacy replica operand boundary, or the logical home width for indexed Push.
   // Zero is always the ordinary routed graph.
   uint32_t replica_operands;
+  // The existing last word is zero on every classic launch. The joint BF16
+  // contract uses it for the received probability stride on 910C.
+  uint32_t joint_stride;
 };
 // The ACLNN host selects a separately compiled worker from the descriptor
 // length. Its input table includes the fixed runtime, event, diagnostic and

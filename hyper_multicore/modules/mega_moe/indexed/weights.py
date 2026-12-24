@@ -38,13 +38,15 @@ class BF16ExpertWeightBinding:
     root: torch.Tensor
     logical_shape: tuple[int, int, int]
     forward_axis: Literal["row", "col"] = "col"
+    joint: bool = False
 
     def resolve(self, phase: Literal["forward", "backward"]) -> MXFP8PhysicalWeight:
         """Materialize the compute copy only after the current FSDP unshard."""
         if self.root.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("Indexed BF16 weights require BF16 or FP32 roots")
-        data = self.root.detach().to(torch.bfloat16).contiguous().view(self.logical_shape)
-        unused = data.new_empty((self.logical_shape[0], 0), dtype=torch.uint8)
+        data = self.root.detach().to(torch.bfloat16).contiguous()
+        data = data.view(self.root.shape if self.joint else self.logical_shape)
+        unused = data.new_empty((data.shape[0], 0), dtype=torch.uint8)
         if (phase == "forward") == (self.forward_axis == "col"):
             return MXFP8PhysicalWeight(self.logical_shape, col_data=data, col_scale=unused)
         return MXFP8PhysicalWeight(self.logical_shape, row_data=data, row_scale=unused)

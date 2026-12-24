@@ -14,19 +14,27 @@
 # ============================================================================
 """Joint execution of two BF16 expert banks with independent weights."""
 
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+
 import torch
 
 from hyper_multicore._loader import validate_native_compatibility
 from hyper_multicore._native_manifest import select_shmem_backend
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
+from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.torch import ops as multicore_ops
 
-from .backends.bf16.autograd import execute_mega_moe_with_permutation
+from .backends.bf16.autograd import JOINT_REPLAY_SCOPE, execute_mega_moe_with_permutation
 from .backends.bf16.execution import _plan_options
+from .indexed.autograd import execute_mxfp8_experts
+from .indexed.execution import MXFP8Execution
+from .indexed.weights import BF16ExpertWeightBinding, MXFP8ForwardWeights
 from .invocation import prepare_expert_invocation
 from .module import MegaMoeExperts, _InvalidExpertWeights
-from .numerics import MegaMoeNumericsOptions
-from .route import restore_topk_output
+from .numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters
+from .recompute import MegaMoeRecomputeOptions
+from .route import _permute_topk_input_out, restore_topk_output
 
 
 _ExpertInput = tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
@@ -39,7 +47,8 @@ class JointMegaMoeExperts(MegaMoeExperts):
     experts can be replicated. Each output preserves its bank's input shape.
     """
 
-    def __init__(self, executor: MegaMoeExperts) -> None:
+    def __init__(self, executor: MegaMoeExperts, *, indexed_dispatch=None, fused=True, replay_input=False,
+                 indexed_split=4096) -> None:
         """Use the first bank's configuration and optional replica resources for A3 Push."""
         if executor.precision != "bf16" or isinstance(executor, JointMegaMoeExperts):
             raise ValueError("Joint execution requires an ordinary BF16 executor")
@@ -54,6 +63,7 @@ class JointMegaMoeExperts(MegaMoeExperts):
         if config["device_replica_planner"]:
             options = MegaMoeTuningOptions(
                 dispatch_mode="push", route_mode=config["route_mode"],
+                scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=config.get("ready_depth")),
                 dispatch_split=config["dispatch_split"], combine_split=config["combine_split"],
                 expert_placement=HotReplicaPlanner(
                     replica_slots_per_rank=config["replica_slots_per_rank"],
@@ -61,20 +71,53 @@ class JointMegaMoeExperts(MegaMoeExperts):
                 device_route_token_bound=config["device_route_token_bound"],
                 device_route_receive_factor=config["device_route_receive_factor"],
             )
+        self._indexed_joint = indexed_dispatch is not None
+        recompute = None
+        if self._indexed_joint:
+            self._check_indexed(executor, backend, config, indexed_dispatch, replay_input)
+            recompute = MegaMoeRecomputeOptions(permute=replay_input)
+            options = replace(options, indexed_bf16=True, dispatch_mode=indexed_dispatch,
+                              fuse_route_metadata=fused, scheduler=None,
+                              dispatch_split=indexed_split, combine_split=indexed_split)
         super().__init__(
             hidden_size=executor.hidden_size, intermediate_size=executor.intermediate_size,
             num_experts=2 * executor.num_experts, top_k=executor.top_k,
             ep_group=executor._ep_group, activation=executor.activation,
             numerics_options=MegaMoeNumericsOptions(
                 apply_probs_before_fc2=executor.apply_probs_before_fc2,
-                partial_weight_grad_dtype=config["partial_weight_grad_dtype"]),
-            tuning_options=options,
+                partial_weight_grad_dtype="float32" if self._indexed_joint else config["partial_weight_grad_dtype"],
+                token_reduction="default" if self._indexed_joint else None),
+            tuning_options=options, recompute_options=recompute,
         )
         self._trainable = executor
         self._home = executor.local_experts
         self._weight_shapes = {layout: tuple((self._home, *shape[1:]) for shape in shapes)
                                for layout, shapes in self._weight_shapes.items()}
         self._id_maps = {}
+
+    def _check_indexed(self, executor, backend, config, indexed_dispatch, replay_input):
+        """Check the two-bank contract before creating the indexed resources."""
+        if not backend.get("capabilities", {}).get("indexed_joint_bf16", False):
+            raise RuntimeError("The loaded HMC vendor has no indexed joint BF16 kernel")
+        activation = executor.activation
+        valid_activation = (isinstance(activation, SiTUGLUParameters)
+                            or (isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None))
+        if (indexed_dispatch not in ("push", "pull") or not config["device_replica_planner"]
+                or config["route_mode"] != "bounded_device" or executor.intermediate_size % 64 != 0
+                or executor.apply_probs_before_fc2 or not valid_activation):
+            raise ValueError(
+                "Indexed joint requires aligned unclamped SwiGLU or SiTUGLU, bounded HotReplica and post-FC2 weights"
+            )
+        if self._separate_replay_receive and (indexed_dispatch != "push" or replay_input):
+            raise ValueError("Joint checkpoint storage requires single-dispatch Push")
+
+    def _create_execution_resources(self, tensor, *, shared, active_specifications):
+        """Joint routes only need the original bank's weights, not its token storage."""
+        return self._backend.Resources(
+            self._resource_group.specification, tensor, expert_weight_layout=self._require_pending_layout(),
+            shared=shared, active_specifications=active_specifications,
+            joint_weight_source=self._trainable._resource_group.specification,  # pylint: disable=protected-access
+        )
 
     def _infer_weight_layout(self, shape1, shape2):
         """Reject either bank in EIO before a second pair can replace the pending layout."""
@@ -113,6 +156,81 @@ class JointMegaMoeExperts(MegaMoeExperts):
             weight.requires_grad or weight.dtype != hidden.dtype for weight in frozen_weights)
         return hidden, error
 
+    _integrated_output = False
+    _forward_push_out = False
+
+    @staticmethod
+    def _can_push_out(hidden, spec):
+        """Limit source/Combine aliasing to the bounded, aligned joint MTE path."""
+        return (spec.route_mode == "bounded_device" and spec.dispatch_mode == "push"
+                and not spec.fuse_token_permute and not spec.apply_probs_before_fc2
+                and hidden.device.type == "npu" and hidden.dtype == torch.bfloat16
+                and hidden.shape[-1] % 32 == 0 and not is_tensor_dump_active())
+
+    @contextmanager
+    def _replay_push(self, layout, hidden, ids, probs, resources, *, reuse_mapping=True):
+        """Refresh the token values without retaining SHMEM views across checkpoints."""
+        if not self._can_push_out(hidden, resources.spec):
+            raise ValueError("An aligned BF16 bounded Push joint layout is required")
+        workspace = resources.workspace
+        with torch.no_grad():
+            resources.prepare_auto_workspace(layout.metadata.plan_tokens, layout.maximum_received_slots)
+        workspace.claim()
+        try:
+            with torch.no_grad():
+                output = workspace.routed_buffer[:ids.numel()]
+                if reuse_mapping:
+                    mapping = layout.unpermute_mapping
+                    if mapping.numel() != ids.numel():
+                        raise ValueError("Incompatible joint mapping for replay")
+                    if mapping.numel():
+                        probabilities = probs.float().contiguous()
+                        multicore_ops.moe_token_permute_from_mapping_out(
+                            hidden.contiguous(), mapping, probabilities, output, probabilities.new_empty(ids.numel()))
+                else:
+                    output, mapping = _permute_topk_input_out(hidden, ids, output)
+            yield replace(layout, routed_tokens=output, unpermute_mapping=mapping, push_claimed=True)
+        finally:
+            workspace.release(stream=workspace.lease_stream)
+
+    def _route(self, hidden, ids, probs, weights, resources, *, original, error, overlap=None):
+        """Prepare both banks together while the caller retains ownership of the weights."""
+        if self._indexed_joint and self._separate_replay_receive:
+            ticket = JOINT_REPLAY_SCOPE.get()
+            if ticket is not None and ticket.replay and getattr(ticket, "reuse_records", False):
+                if error or not resources.spec.fuse_route_metadata:
+                    raise RuntimeError("Expected a successful fused indexed invocation")
+                route = ticket.indexed_layout
+                ticket.indexed_layout = None
+                return nullcontext(route)
+        return prepare_expert_invocation(
+            hidden, ids, probs, None, weights, resources, weight_error=error,
+            planner=self._planner, joint_owner=None if original is None else original.placement,
+            overlap=overlap,
+            push_out=self._forward_push_out and original is not None and self._can_push_out(hidden, resources.spec),
+        )
+
+    def _indexed_forward(self, hidden, probs, weights, frozen, resources, route):
+        """Keep the two EOI banks separate. The joint stage skips the frozen TN tasks."""
+        if not route.indexed_dispatch or route.weight_binding is None:
+            raise RuntimeError("Indexed joint requires an indexed planner binding")
+        bindings = tuple(BF16ExpertWeightBinding(w, tuple(w.shape), joint=True) for w in weights)
+        current = MXFP8ForwardWeights(bindings, tuple(b.resolve("forward") for b in bindings))
+        execution = MXFP8Execution(resources, nograd_no_clone=self.nograd_no_clone)
+        execution.frozen_weights = frozen
+        if self._separate_replay_receive:
+            execution.checkpoint = JOINT_REPLAY_SCOPE.get()
+            if execution.checkpoint is None:
+                raise RuntimeError("Missing indexed checkpoint scope")
+            ticket = execution.checkpoint
+            if not ticket.replay and getattr(ticket, "reuse_records", False):
+                # Retain only device metadata, never the input, router graph or a prefetch lease.
+                if not route.route_operands or route.routed_tokens is not None or route.forward_preparation is not None:
+                    raise RuntimeError("Expected a fused indexed Push layout")
+                binding = replace(route.weight_binding, planner_inputs=())
+                ticket.indexed_layout = replace(route, weight_binding=binding, route_operands=(), route_mask=0)
+        return execute_mxfp8_experts(hidden, route, probs, current, execution)
+
     # pylint: disable=arguments-differ,protected-access
     def forward(self, *, trainable: _ExpertInput, frozen: _ExpertInput) -> tuple[torch.Tensor, torch.Tensor]:
         """Pass each bank as (hidden_states, topk_ids, topk_weights, expert_weights)."""
@@ -133,26 +251,34 @@ class JointMegaMoeExperts(MegaMoeExperts):
             raise ValueError("Joint experts require A3 BF16 EOI weights and MTE")
         executor = self._trainable
         original = None
+        if self._indexed_joint:
+            with self._route(hidden, ids, probs, weights, resources, original=resources, error=error) as route:
+                output = self._indexed_forward(hidden, probs, weights, frozen_weights, resources, route)
+            first, second = output.split((left.shape[0], right.shape[0]), dim=0)
+            return first.reshape_as(x1), second.reshape_as(x2)
         if executor._planner is not None:
             _, original_weights, _ = executor._prepare_forward_inputs(left, ids1, probs1, weights)
             error |= original_weights is None
             original = executor._get_execution_resources(hidden)
-        with prepare_expert_invocation(
-            hidden, ids, probs, None, weights, resources, weight_error=error,
-            planner=self._planner, joint_owner=None if original is None else original.placement,
-        ) as route:
+        with self._route(hidden, ids, probs, weights, resources, original=original, error=error) as route:
             binding = route.weight_binding
             options = _plan_options(spec, weights, binding)
             plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device,
                                              frozen_home_experts=self._home, **options)
+            integrated = spec.apply_probs_before_fc2 or self._integrated_output
             output = execute_mega_moe_with_permutation(
                 hidden, ids, *weights, route, plan, resources.workspace,
-                topk_weights=probs if spec.apply_probs_before_fc2 else None,
-                weight_binding=binding, frozen_weights=frozen_weights,
+                topk_weights=probs if integrated else None,
+                weight_binding=binding, frozen_weights=frozen_weights, workspace_claimed=route.push_claimed,
             )
-            if not spec.apply_probs_before_fc2:
+            if not integrated:
                 output = restore_topk_output(output, route.unpermute_mapping, probs)
         if binding is not None:
             original.placement.record_submission(binding.mode)
+        if self._integrated_output:
+            # Both gradients return to one tensor. Two slices would independently
+            # zero-fill that tensor and add the two disjoint gradients.
+            first, second = output.split((left.shape[0], right.shape[0]), dim=0)
+            return first.reshape_as(x1), second.reshape_as(x2)
         split = left.shape[0]
         return output[:split].reshape_as(x1), output[split:].reshape_as(x2)

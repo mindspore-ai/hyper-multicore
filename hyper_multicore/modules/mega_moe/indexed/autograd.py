@@ -15,7 +15,7 @@
 """Autograd handoff between current MXFP8 root Parameters and physical execution."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -135,8 +135,16 @@ def _resolve_backward_weights(ctx):
 
 def _prepare_backward(ctx):
     """Resolve current physical weights and restore saved state before submission."""
+    saved = None
+    if getattr(ctx, "joint", False) is True:
+        saved = ctx.saved_tensors
+        ctx.weight1 = replace(ctx.weight1, root=saved[-4])
+        ctx.weight2 = replace(ctx.weight2, root=saved[-3])
+        ctx.execution.frozen_weights = saved[-2:]
+        saved = saved[:-4]
     weight1, weight2, shared_weights, replay = _resolve_backward_weights(ctx)
-    saved = ctx.saved_tensors
+    if saved is None:
+        saved = ctx.saved_tensors
     external = None
     if ctx.weight_grad_buffers is not None:
         bindings = (ctx.weight1, ctx.weight2, *(ctx.shared_weights or ()))
@@ -198,6 +206,14 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         saved = state.saved_tensors
         if retain_backward and routed_up_offload is not None:
             saved = _offload_activations(ctx, state, routed_up_offload)
+        ctx.joint = getattr(ctx.weight1, "joint", False)
+        if ctx.joint and retain_backward:
+            # Checkpoint and FSDP may rematerialize all four roots. Do not
+            # pin a previous unshard through an ordinary Python reference.
+            saved += (ctx.weight1.root, ctx.weight2.root, *execution.frozen_weights)
+            ctx.weight1 = replace(ctx.weight1, root=None)
+            ctx.weight2 = replace(ctx.weight2, root=None)
+            execution.frozen_weights = None
         ctx.save_for_backward(*saved)
         ctx.workspace = state.workspace if retain_backward else None
         if ctx.workspace is not None:
@@ -228,6 +244,10 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
             completed = True
             return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2, None, None, None, None
         finally:
+            if getattr(ctx, "joint", False) is True:
+                ctx.weight1 = replace(ctx.weight1, root=None)
+                ctx.weight2 = replace(ctx.weight2, root=None)
+                ctx.execution.frozen_weights = None
             if not completed:
                 # Preparation may already have consumed a one-shot restore handle.
                 ctx.backward_failed = True

@@ -878,7 +878,8 @@ void CheckMxDestinations(at::TensorList values, const at::Tensor& groups, const 
               groups.scalar_type() == at::kLong, "expected consecutive MX group offsets");
   TORCH_CHECK(values.size() == 4 && values[0].dim() == 3 && values[0].size(0) > 0, "expected four MX gradients");
   const auto home = values[0].size(0);
-  TORCH_CHECK(groups.numel() == home + copies.size(1), "inconsistent MX gradient groups");
+  const auto physical = groups.numel() - copies.size(1);
+  TORCH_CHECK(physical == home || physical == 2 * home, "inconsistent MX gradient groups");
   for (size_t i = 0; i < values.size(); ++i) {
     const auto& v = values[i];
     TORCH_CHECK(v.dim() == 3 && v.scalar_type() == at::kFloat && v.device() == copies.device() &&
@@ -901,7 +902,9 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   const auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcStageMxReplica),
                                     HMC_UTILITY_ARCH35(HmcStageMxReplica));
   const bool mapped = UtilityDeviceAttribute<kNpuArchAttribute>(device, "architecture") == 2201;
-  const int64_t words = 16 + home + slots + (mapped ? 0 : 4 * copies.size(0));
+  const auto physical = groups ? groups->numel() - slots : 0;
+  TORCH_CHECK(mapped || physical == home, "frozen gradient banks require mapped transfer");
+  const int64_t words = 16 + physical + slots + (mapped ? 0 : 4 * copies.size(0));
   TORCH_CHECK(packet.numel() == 64 + (groups ? 24 + 16 * words : 0), "MX command size mismatch");
   std::vector<at::Tensor> inputs{packet, copies};
   inputs.insert(inputs.end(), values.begin(), values.end());

@@ -167,6 +167,74 @@ __aicore__ inline bool ValidateMxQuantPorts(const MulticoreRuntime::TaskDesc& ta
   return true;
 }
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+__aicore__ inline void CheckJointSlice(const MxQuantDescriptor &r, const __gm__ MxLaunchDescriptor *launch,
+    int64_t start, int64_t end, uint64_t width, uint32_t x, uint32_t y, bool weight, bool backward) {
+  if (r.columns != width * (backward ? 2 : 1) || (!weight && width % 64 != 0) || start < 0 || end < start ||
+      end > launch->joint_stride || end * width * (weight ? 2 : 4) > launch->buffer_bytes[x] ||
+      end * width * (backward ? 4 : 2) > launch->buffer_bytes[y]) AscendC::Trap();
+}
+
+__aicore__ inline void WeightIndexedDy(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
+    uint32_t x, int64_t first, int64_t last, uint64_t width) {
+  const uint64_t stride = launch->joint_stride;
+  if (launch->buffer_bytes[33] < 4 * stride * sizeof(float)) AscendC::Trap();
+  for (int64_t row = first; row < last; row += 64) {
+    MulticoreRuntime::RoutingProbabilityTile<bfloat16_t> scale;
+    scale.Forward(inputs[x] + row * width * 2, inputs[33] + (stride + row) * sizeof(float),
+                  last - row > 64 ? 64 : last - row, width);
+  }
+}
+
+__aicore__ static __attribute__((noinline)) void RunJointActivation(
+    const MxQuantDescriptor &r, const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
+    const __gm__ MxLaunchDescriptor *launch, uint32_t group_slot, bool backward) {
+  const auto x = task.inputs[0].input_position, y = task.outputs[0].input_position;
+  const bool weight = r.task_type == MX_QUANT_TASK;
+  if (weight) {
+    if (inputs[x] != inputs[y]) AscendC::Trap();
+    if (x != 0 || y != 20) return;
+    // Indexed Push has already applied the FP32 weight during the copy.
+    if (IsIndexedPush(launch->version) && launch->hidden <= 8192) return;
+  }
+  const auto offsets = reinterpret_cast<const __gm__ int64_t *>(inputs[task.inputs[group_slot].input_position]);
+  const int64_t start = r.expert_index ? offsets[r.expert_index - 1] : 0;
+  const int64_t end = offsets[r.expert_index];
+  const uint64_t width = weight ? launch->hidden : (backward ? r.columns / 2 : r.columns);
+  CheckJointSlice(r, launch, start, end, width, x, y, weight, backward);
+  const int64_t first = start + (end - start) * r.worker_index / r.worker_count;
+  const int64_t last = start + (end - start) * (r.worker_index + 1) / r.worker_count;
+  if (last == first) return;
+  const uint64_t bytes = first * width * sizeof(bfloat16_t);
+  const uint32_t dy = backward ? task.inputs[1].input_position : 0;
+  if (backward && end * width * 2 > launch->buffer_bytes[dy]) AscendC::Trap();
+  if (weight) {
+    WeightIndexedDy(inputs, launch, x, first, last, width);
+  } else if (r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU) {
+    MulticoreRuntime::SituParameters params;
+    const uint64_t packed = r.probability_stride;
+    const uint32_t lo = static_cast<uint32_t>(packed);
+    const uint32_t hi = static_cast<uint32_t>(packed >> 32);
+    __builtin_memcpy(&params.beta, &lo, sizeof(float));
+    __builtin_memcpy(&params.linearBeta, &hi, sizeof(float));
+    if (backward) {
+      MulticoreRuntime::RunSiTUGlu<true>(
+          inputs[x] + 2 * bytes, inputs[dy] + bytes, inputs[y] + 2 * bytes, last - first, width, params);
+    } else {
+      MulticoreRuntime::RunSiTUGlu<false>(
+          inputs[x] + 2 * bytes, nullptr, inputs[y] + bytes, last - first, width, params);
+    }
+  } else if (backward) {
+    IndexedSwiGluTile<SwiGluGradBF16<bfloat16_t, float, bfloat16_t, 2>, true> op;
+    op.Run(inputs[x] + 2 * bytes, inputs[dy] + bytes, inputs[y] + 2 * bytes, nullptr, last - first, width);
+  } else {
+    IndexedSwiGluTile<SwigluVectorBF16<bfloat16_t, float, bfloat16_t, 2>, false> op;
+    op.Run(inputs[x] + 2 * bytes, nullptr, inputs[y] + bytes, nullptr, last - first, width);
+  }
+  AscendC::PipeBarrier<PIPE_ALL>();
+}
+#endif
+
 __aicore__ inline void RunDenseActivation(const MxQuantDescriptor& record, const MulticoreRuntime::TaskDesc& task,
     GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch, uint32_t group_slot, bool backward,
     int64_t row_begin, int64_t row_count,
@@ -254,6 +322,12 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
   GM_ADDR probability = nullptr;
   GM_ADDR origin = nullptr;
   GM_ADDR grad_probability = nullptr;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  if (launch->joint_stride) {
+    if (row_begin || row_count != -1 || record.clamp_limit != 0) AscendC::Trap();
+    return RunJointActivation(record, task, input_list, launch, group_slot, backward);
+  }
+#endif
   if (!BindMxQuantProbabilities(record, input_list, launch, backward, probability, origin, grad_probability)) return;
   RunBoundMxQuant(record, task, input_list, launch, group_slot, backward, column_only, row_only,
                   requantize, row_begin, row_count, axes, probability, origin, grad_probability);

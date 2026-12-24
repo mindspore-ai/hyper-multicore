@@ -77,7 +77,7 @@ class MXDeviceWeightPrefetch:
             guests = []
             offset = self.flags_bytes
             for original in originals:
-                size = original.numel() * original.element_size() // pool.local_experts * slots
+                size = original.numel() * original.element_size() // original.shape[0] * slots
                 view = storage.narrow(0, offset, size).view(original.dtype)
                 guests.append(view.view(slots, *original.shape[1:]))
                 offset += (size + 63) // 64 * 64
@@ -120,7 +120,7 @@ class MXDeviceWeightPrefetch:
     @contextmanager
     def lease(
         self, weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight], placement: _LoweredPlacement, *,
-        backward: bool, indexed: bool = False,
+        backward: bool, indexed: bool = False, joint: bool = False,
     ) -> Iterator[tuple[tuple[torch.Tensor, ...], torch.Tensor | bytes | None]]:
         """Reserve guest buffers for the weight axes used by this launch."""
         pool = self.pool
@@ -128,7 +128,8 @@ class MXDeviceWeightPrefetch:
             raise RuntimeError("MX device guest buffers already have an active lease")
         fields = ("row_data", "row_scale") if backward else ("col_data", "col_scale")
         originals = tuple(getattr(weight, field) for weight in weights for field in fields)
-        if any(tensor is None or not tensor.is_contiguous() or tensor.shape[0] != pool.local_experts
+        home = pool.local_experts // 2 if joint else pool.local_experts
+        if any(tensor is None or not tensor.is_contiguous() or tensor.shape[0] != home
                for tensor in originals):
             raise ValueError("MX device prefetch requires current contiguous weight axes")
         slots = placement.borrowed_capacity

@@ -98,6 +98,41 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
                         sum(t.nbytes + _WORKSPACE_ALIGNMENT - 1 for t in tensors),
                     )
 
+    def test_separate_receive_has_one_extra_symmetric_plane(self) -> None:
+        """Budget exactly the storage needed to preserve X when dY arrives."""
+        spec = MegaMoeSpec(128, 256, 128, 32, 4, 1.0, 640, 2, None, 0, 24,
+                           device_replica_planner=True, separate_replay_receive=True)
+        dtype = torch.bfloat16
+        slots = dict(_bound_workspace_allocations(spec, dtype, 640))
+        self.assertEqual(slots["expert_buffer"], slots["input_replay_buffer"])
+        config = vars(spec).copy()
+        extra = _spec_workspace_bytes(config, dtype, receive_capacity=640)
+        config["separate_replay_receive"] = False
+        original = _spec_workspace_bytes(config, dtype, receive_capacity=640)
+        self.assertEqual(extra - original, 640 * 256 * 2 + _WORKSPACE_ALIGNMENT - 1)
+        with self.assertRaisesRegex(ValueError, "compact BF16"):
+            _bound_workspace_allocations(spec, torch.float32, 640)
+
+    def test_replay_is_valid_only_for_the_next_lease(self):
+        """A stale snapshot or intervening user must be rejected before overwriting X."""
+        workspace = MegaMoeWorkspace(shared=True, completion_event=Mock())
+        stream, other, proof = Mock(), Mock(), []
+        workspace.claim(stream=stream)
+        workspace.pending_replay = proof
+        workspace.release(stream=stream)
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            workspace.claim(stream=stream, replay=[])
+        self.assertFalse(workspace.in_use)
+        workspace.claim(stream=other, replay=proof)
+        other.wait_event.assert_called_once_with(workspace.completion_event)
+        self.assertIsNone(workspace.pending_replay)
+        workspace.pending_replay = proof
+        workspace.release(stream=other)
+        workspace.claim(stream=stream)
+        workspace.release(stream=stream)
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            workspace.claim(stream=stream, replay=proof)
+
     def test_ep1_does_not_allocate_packed_scales(self):
         allocations = dict(_workspace_allocation_specs(
             dispatch_mode='pull', routed_slots=128, receive_capacity=128, hidden_size=64,

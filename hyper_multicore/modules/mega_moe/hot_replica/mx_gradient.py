@@ -244,7 +244,7 @@ class MXGradientPool(ReplicaPool):
             storage = MXGradientStorage(owner.data_ptr(), guest.data_ptr(), ready + index * flag_bytes, ack, done,
                                         scratch, 0 if self.mapped else self.chunk_elements)
             records.append(pack_mx_gradient_return(
-                placement, self.rank, home, host.gradient_ready_events[index], owner.numel() // home, storage,
+                placement, self.rank, home, host.gradient_ready_events[index], owner.numel() // owner.shape[0], storage,
                 epoch + index, self._qp_count, indexed=bool(runtime.spec.indexed_home_experts)))
         if weight_command is None:
             weight_command = self.prefetch.weight_template(placement.copies, placement.borrowed_capacity, backward=True)

@@ -72,25 +72,35 @@ def _validate_expert_options(precision, numerics_options, tuning_options):
     return numerics, tuning
 
 
-def _validate_staged_math(precision, tuning, numerics, activation):
+def _validate_staged_math(precision, tuning, numerics, activation, *, indexed_joint=False):
     """Check the worker contract independently of how rows are supplied."""
     if format_profile(precision).uses_scales:
         validate_mxfp8_activation(activation)
         return
-    if not numerics.apply_probs_before_fc2:
-        raise ValueError("Staged BF16 requires FC2 preweighting")
-    if activation != SwiGLUParameters():
-        raise ValueError("indexed_bf16 requires unclamped SwiGLU")
+    if indexed_joint:
+        if numerics.apply_probs_before_fc2:
+            raise ValueError("Indexed joint requires post-FC2 weighting")
+        if isinstance(activation, SwiGLUParameters) and activation.clamp_limit is not None:
+            raise ValueError("Indexed joint SwiGLU must be unclamped")
+        if not isinstance(activation, (SwiGLUParameters, SiTUGLUParameters)):
+            raise ValueError("Indexed joint requires SwiGLU or SiTUGLU")
+    else:
+        if not numerics.apply_probs_before_fc2:
+            raise ValueError("Staged BF16 requires FC2 preweighting")
+        if activation != SwiGLUParameters():
+            raise ValueError("indexed_bf16 requires unclamped SwiGLU")
     if numerics.partial_weight_grad_dtype != "float32":
         raise ValueError("staged BF16 requires float32 partial weight gradients")
     if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype, tuning.input_replay_dtype):
         raise ValueError("indexed_bf16 requires BF16 Dispatch and replay")
 
 
-def _indexed_bf16_options(precision, indexed, numerics, defaults):
+def _indexed_bf16_options(precision, indexed, numerics, defaults, *, indexed_joint=False):
     """Validate the public opt-in and fill its transfer and gradient defaults."""
     if format_profile(precision).uses_scales or not indexed:
-        raise ValueError("indexed_bf16 requires BF16, indexed routing and FC2 preweighting")
+        msg = ("indexed_joint requires BF16, indexed routing and post-FC2 weighting"
+               if indexed_joint else "indexed_bf16 requires BF16, indexed routing and FC2 preweighting")
+        raise ValueError(msg)
     if numerics.partial_weight_grad_dtype not in (None, "float32"):
         raise ValueError("indexed_bf16 requires float32 partial weight gradients")
     transfer = replace(defaults.tuning_options, forward_dispatch_dtype="bf16",
@@ -263,23 +273,34 @@ def _resolve_capacity(specification):
     }
 
 
+def _use_indexed_dispatch(indexed_joint, indexed_bf16, numerics, activation, packed):
+    """Only the A3 joint frontend can request postweighted indexed routing."""
+    if indexed_joint:
+        valid_activation = (isinstance(activation, SiTUGLUParameters)
+                            or (isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None))
+        if not indexed_bf16 or numerics.apply_probs_before_fc2 or not valid_activation:
+            raise ValueError("Indexed joint requires unclamped SwiGLU or SiTUGLU with post-FC2 weighting")
+    return indexed_joint or (numerics.apply_probs_before_fc2 and (indexed_bf16 or packed))
+
+
 def resolve_expert_options(
     *, precision: str, activation: SwiGLUParameters | SiTUGLUParameters | None,
     numerics_options: MegaMoeNumericsOptions | None, tuning_options: MegaMoeTuningOptions | None,
     routing_options: MegaMoeRoutingOptions | None, recompute_options: MegaMoeRecomputeOptions | None,
-    shared_intermediate_size: int | None, preset: str | None,
+    shared_intermediate_size: int | None, preset: str | None, indexed_joint: bool = False,
 ) -> "ExpertOptions":
     """Normalize both API generations once, preserving caller-owned settings before preset selection."""
     numerics, tuning = _validate_expert_options(precision, numerics_options, tuning_options)
     indexed_bf16 = tuning.indexed_bf16
     if not isinstance(indexed_bf16, bool):
         raise TypeError("indexed_bf16 must be a bool")
+    activation_parameters = _resolve_activation_parameters(activation)
     tuning = apply_routing_options(tuning, routing_options)
     explicit_fusion = tuning.fuse_route_metadata
     stable = routing_options is not None
     transport = requested_transport()
     packed = format_profile(precision).uses_scales and transport != "mte"
-    indexed = numerics.apply_probs_before_fc2 and (indexed_bf16 or packed)
+    indexed = _use_indexed_dispatch(indexed_joint, indexed_bf16, numerics, activation_parameters, packed)
     replica = tuning.expert_placement is not None
     wave = isinstance(tuning.scheduler, MegaMoeSchedulerOptions) and tuning.scheduler.policy == TOKEN_WAVE
     if replica and indexed:
@@ -290,7 +311,8 @@ def resolve_expert_options(
     recompute = _resolve_recompute_options(recompute_options, graph_kind, shared_intermediate_size)
     defaults = resolve_preset(preset, indexed=indexed, whole_expert=not wave, routing=routing_options)
     if indexed_bf16:
-        numerics, defaults = _indexed_bf16_options(precision, indexed, numerics, defaults)
+        numerics, defaults = _indexed_bf16_options(
+            precision, indexed, numerics, defaults, indexed_joint=indexed_joint)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
     if replica and tuning.fuse_route_metadata and not indexed:
         raise ValueError("HotReplica uses its own route metadata without indexed Dispatch")
@@ -300,13 +322,13 @@ def resolve_expert_options(
         replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
     )
     _validate_precision_schedule(graph_kind, scheduler)
-    activation_parameters = _resolve_activation_parameters(activation)
     if uses_staged_graph(graph_kind):
-        _validate_staged_math(precision, tuning, numerics, activation_parameters)
+        _validate_staged_math(precision, tuning, numerics, activation_parameters, indexed_joint=indexed_joint)
     return ExpertOptions(
         precision=precision, activation=activation_parameters, numerics=numerics, tuning=tuning, recompute=recompute,
         scheduler=scheduler, transport=transport, indexed=indexed, graph_kind=graph_kind,
         explicit_fusion=explicit_fusion, shared_intermediate_size=shared_intermediate_size,
+        indexed_joint=indexed_joint,
     )
 
 
@@ -325,6 +347,7 @@ class ExpertOptions:
     graph_kind: str
     explicit_fusion: bool | None
     shared_intermediate_size: int | None
+    indexed_joint: bool = False
 
     def specification(
         self, *, hidden_size: int, intermediate_size: int, num_experts: int, top_k: int,
@@ -375,6 +398,7 @@ class ExpertOptions:
             "fuse_backward_epilogue": self.graph_kind == "staged",
             "fuse_token_permute": self.indexed,
             "fuse_token_unpermute": self.indexed,
+            "indexed_joint": self.indexed_joint,
             "forward_dispatch_dtype": tuning.forward_dispatch_dtype,
             "backward_dispatch_dtype": tuning.backward_dispatch_dtype,
             "input_replay_dtype": tuning.input_replay_dtype,

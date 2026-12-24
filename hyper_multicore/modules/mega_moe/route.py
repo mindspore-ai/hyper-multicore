@@ -134,6 +134,7 @@ class PreparedTopKRoute:
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
     caller_stream: Any = field(default=None, repr=False, compare=False)
     _band_counts: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    push_claimed: bool = False
 
     @property
     def received_counts(self) -> torch.Tensor:

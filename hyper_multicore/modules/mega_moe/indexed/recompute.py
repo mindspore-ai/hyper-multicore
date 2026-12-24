@@ -24,7 +24,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import MX_QUANT_TASK, MxQuantAxes
 from hyper_multicore.tasks.utils import make_tensor_desc
 from ..probability_abi import MX_PROBABILITY_POSITION_FORWARD
 from ..transport import transport_queues
-from ..spec import MegaMoeSpec
+from ..spec import MegaMoeSpec, is_indexed_joint
+from ..numerics import SwiGLUParameters
 from .graph import MXFP8Runtime, build_mxfp8_runtime
 from .vector_schedule import _worker_layout
 
@@ -95,6 +96,9 @@ def build_input_recompute_runtime(spec: MegaMoeSpec, *, replica_forward: MXFP8Ru
     # Input column quantization does not consume routing probabilities. The main
     # backward Dispatch supplies them before activation replay/weighted gradients.
     # Keep the same workspace/event layout while avoiding a redundant scalar GET/PUT.
+    # The X-only replay has no activation and never sends probabilities.
+    if is_indexed_joint(spec):
+        spec = replace(spec, indexed_joint=False, activation_parameters=SwiGLUParameters())
     full = replica_forward or build_mxfp8_runtime(
         replace(spec, apply_probs_before_fc2=False, forward_dispatch_dtype="bf16"), forward=True, include_shared=False)
     cfg = copy_runtime_config(full.config)

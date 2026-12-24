@@ -49,6 +49,7 @@ struct IndexedReplicaRoute {
   int ep, home, logical, columns, slots, pitch, rank, hidden;
   int bound, topk, cap, percent, limit;
   bool active, moon;
+  int fixed_tail;
   using Address = GM_ADDR;
   Address nodes, edges, input, expanded, ids, keep, totals, wire, starts;
 
@@ -64,6 +65,8 @@ struct IndexedReplicaRoute {
         bound <= 0 || bound > INT32_MAX / topk / ep || bound > INT32_MAX / hidden ||
         launch->buffer_bytes[35] != ep * ep * sizeof(int32_t)) AscendC::Trap();
     ReadPolicy(launch->buffer_bytes[34]);
+    fixed_tail = launch->joint_stride ? home / 2 : 0;
+    if (launch->joint_stride && (home % 2 || moon)) AscendC::Trap();
     const int prefix = 3 * Line(ep * slots) + 2 * Line(ep) + Line(logical);
     const int64_t words = prefix + static_cast<int64_t>(ep) * (pitch + Line(columns));
     if (launch->buffer_bytes[36] != words * sizeof(int32_t)) AscendC::Trap();
@@ -101,7 +104,8 @@ struct IndexedReplicaRoute {
 
   __aicore__ inline void Decide() const {
     metadata::DecideReplicaPlan<true>(nodes, edges, ids, keep, totals, ep, home, cap, bound, topk,
-                                     percent, MX_ROUTE_UB_BYTES, moon ? metadata::kMoonEP : 0, slots, expanded);
+                                     percent, MX_ROUTE_UB_BYTES, moon ? metadata::kMoonEP : 0,
+                                     slots, expanded, fixed_tail);
   }
 
   __aicore__ inline void Render(int lane, int lanes) {

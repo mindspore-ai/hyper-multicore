@@ -304,6 +304,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const bool sparse = mode == DeviceDiagnosticMode::WAVE_PROFILE;
     const uint64_t start = profile ? recorder.Now() : (sparse ? recorder.Stamp() : 0);
     const auto input = input_list[MX_FORWARD_COMBINE_OUTPUT];
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+    if (launch->joint_stride) {
+      WeightedRestore(launch, input, mapping, output, rows, hidden, top_k, blocks.factor);
+      RecordRestore(recorder, profile, sparse, 0x1000D, start);
+      return;
+    }
+#endif
     if (span) {
       const auto order = mapping - 1 - (launch->route_event ? MulticoreMx::ROUTE_OPERANDS : 0);
       const int64_t first = worker_id_ * blocks.factor;
@@ -315,6 +322,23 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                       launch->unpermute_ub_bytes, blocks);
     }
     const uint32_t stage = span ? 0x1001A : 0x1000D;
+    RecordRestore(recorder, profile, sparse, stage, start);
+  }
+
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  __aicore__ inline void WeightedRestore(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR input,
+      uint32_t mapping, uint32_t output, uint64_t rows, uint64_t hidden, uint64_t top_k, uint64_t factor) {
+    if (launch->reduction_span || launch->buffer_bytes[28] != rows * top_k * sizeof(float)) AscendC::Trap();
+    const uint32_t first = worker_id_ * factor;
+    const uint32_t length = rows - first < factor ? rows - first : factor;
+    MulticoreMx::DenseRestore::Restore(input, input_list[mapping], nullptr, input_list[output],
+        {static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden), static_cast<uint32_t>(top_k), first, length},
+        input_list[28]);
+  }
+#endif
+
+  __aicore__ inline void RecordRestore(CycleTraceRecorder &recorder, bool profile, bool sparse,
+                                       uint32_t stage, uint64_t start) {
     if (profile) {
       recorder.Record(stage, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     } else if (sparse) {
@@ -1469,10 +1493,16 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
   }
 }
 
+__aicore__ inline void ValidateJointLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, bool bf16) {
+  if (launch->joint_stride && (!bf16 || !launch->replica_operands || launch->replica_operands % 2 ||
+      launch->wave_buffer || launch->reduction_span)) AscendC::Trap();
+}
+
 __aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
     GM_ADDR runtime, uint32_t operands, bool indexed) {
   const bool wave = launch->wave_buffer != 0;
   const bool bf16 = launch->magic == MulticoreMx::INDEXED_BF16_MAGIC;
+  ValidateJointLayout(launch, bf16);
   if (!MulticoreRuntime::IndexedArch::kScaled && !bf16) AscendC::Trap();
   if (bf16 && (!indexed || launch->source_quant_event || launch->replay_slot)) AscendC::Trap();
   if ((!bf16 && launch->magic != MulticoreMx::MX_LAUNCH_MAGIC) ||

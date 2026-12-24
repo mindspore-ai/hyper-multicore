@@ -155,11 +155,12 @@ class _MXResources(_MegaMoeExecutionResources):
         expert_weight_layout: str,
         shared: bool,
         active_specifications: tuple[Mapping[str, Any], ...],
+        joint_weight_source: Mapping[str, Any] | None = None,
     ) -> None:
         """Initialize MXFP8 execution and launch caches."""
         super().__init__(
             specification, tensor, expert_weight_layout=expert_weight_layout, shared=shared,
-            active_specifications=active_specifications,
+            active_specifications=active_specifications, joint_weight_source=joint_weight_source,
         )
         # Only serial layers with full shared replay can discard all shared forward intermediates.
         self.reuse_shared_buffers = (shared and self.spec.recompute.shared == "full"
@@ -313,6 +314,7 @@ class Resources(_MXResources):
     def plan_for_capacity(
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
         shared_tilings: SharedMatmulTilings | None = None, retain_backward: bool = True,
+        replay_route: bool = False,
     ) -> _MXFP8Plan:
         """Cache pointer-free plans independently of the live per-expert loads."""
         coverage = self.spec.local_num_tokens if tokens is None else tokens
@@ -326,11 +328,15 @@ class Resources(_MXResources):
         # Checkpoint replay needs saved columns even if a no-grad plan was cached first.
         need_backward = retain_backward if shared_tilings is None else shared_tilings.backward is not None
         key = (coverage, capacity, need_backward if shared_tilings is None else shared_tilings.plan_key())
+        if replay_route:
+            key += ("joint_replay",)
         plan = self._plans.get(key)
         if plan is not None:
             self._plans.move_to_end(key)
             return plan
         spec = self._plan_spec(coverage, capacity) if plan is None else plan.spec
+        if replay_route:
+            spec = replace(spec, fuse_route_metadata=False)
         replay = input_replay(spec)
         fuse_expert_replay = replay is InputReplay.EXPERT
 

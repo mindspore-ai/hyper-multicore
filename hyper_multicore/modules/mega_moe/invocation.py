@@ -80,7 +80,7 @@ def prepare_expert_invocation(
     counts: torch.Tensor | None, weights: tuple[torch.Tensor, torch.Tensor],
     resources: "_MegaMoeExecutionResources", *, weight_error: bool = False,
     tiling_error: ValueError | None = None, planner: "HotReplicaPlanner | MoonEPPlanner | None" = None,
-    joint_owner: Any = None,
+    joint_owner: Any = None, overlap: Callable[[], None] | None = None, push_out: bool = False,
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
@@ -111,14 +111,16 @@ def prepare_expert_invocation(
         """Prepare the capacity before claiming a source publication lease."""
         nonlocal leased_workspace
         resources.prepare_auto_workspace(tokens, received)
-        if pull:
+        if push_out:
+            resources.workspace.claim()
+        if pull or push_out:
             leased_workspace = resources.workspace
 
     try:
         if placement is not None:
             prepare = placement.prepare_route
             if joint_owner is not None:
-                prepare = partial(prepare, joint_owner=joint_owner)
+                prepare = partial(prepare, joint_owner=joint_owner, overlap=overlap, push_out=push_out)
             yield _prepare_device_placement(prepare, hidden, ids, probs, counts, mask,
                                             prepare_workspace, planner, tensor_dump)
             return

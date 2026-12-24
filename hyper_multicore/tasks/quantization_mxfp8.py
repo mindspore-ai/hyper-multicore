@@ -26,6 +26,7 @@ from hyper_multicore.tasks.utils import fill_expert_compute_tasks
 MX_QUANT_TASK = 143
 MX_SWIGLU_TASK = 145
 MX_SWIGLU_GRAD_TASK = 146
+MX_ACTIVATION_SITU_GLU = 2
 MX_QUANT_MAGIC = 0x4D585154
 _RECORD = struct.Struct('<IHH10I2Q')
 
@@ -54,7 +55,7 @@ class MxQuantDescriptor:
     worker_count: int = 1
     task_type: int = MX_QUANT_TASK
     clamp_limit_bits: int = 0
-    dense_swiglu_grad: bool = False
+    dense_swiglu_grad: int | bool = False
     probability_position: int = 0
     origin_position: int = 0
     probability_stride: int = 0
@@ -82,6 +83,13 @@ class MxQuantDescriptor:
         if (not isinstance(self.probability_stride, int) or isinstance(self.probability_stride, bool)
                 or not 0 <= self.probability_stride < 2**64):
             raise ValueError('MX probability stride must be a uint64 row count')
+        if self.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU:
+            if (self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits
+                    or self.probability_position or self.origin_position or self.probability_stride == 0):
+                raise ValueError('SiTUGLU activation requires an unclamped activation task and packed parameters')
+            return
+        if self.dense_swiglu_grad not in (0, 1, False, True):
+            raise ValueError('Unsupported MX activation variant')
         if self.probability_position:
             if (self.task_type == MX_QUANT_TASK or self.dense_swiglu_grad
                     or not 0 < self.probability_position < 64 or not 0 < self.origin_position < 64
@@ -150,7 +158,7 @@ class Mxfp8QuantFillConfig:
     first: bool
     records: list
     clamp_limit_bits: int = 0
-    dense_swiglu_grad: bool = False
+    dense_swiglu_grad: int | bool = False
     probability_position: int = 0
     origin_position: int = 0
     probability_stride: int = 0
