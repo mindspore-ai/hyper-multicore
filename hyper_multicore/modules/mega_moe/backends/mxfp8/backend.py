@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from hyper_multicore import shmem
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
 from ...resources import _MegaMoeExecutionResources
@@ -39,11 +40,11 @@ from .token_wave import (token_wave_route_scratch_bytes, token_wave_storage_byte
 from .input_pipeline import fuse_input_replay
 from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
-from .indexed_queues import with_home_queues
+from .indexed_queues import use_balanced_indexed_push, with_home_queues
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .vector_schedule import finalize_backward_vector_schedule
+from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
 
@@ -131,6 +132,7 @@ class _MXResources(_MegaMoeExecutionResources):
         active_specifications: tuple[Mapping[str, Any], ...],
     ) -> None:
         """Initialize MXFP8 execution and launch caches."""
+        self._auto_indexed_schedule = specification.get("auto_indexed_schedule", False)
         super().__init__(
             specification, tensor, expert_weight_layout=expert_weight_layout, shared=shared,
             active_specifications=active_specifications,
@@ -181,6 +183,10 @@ class _MXResources(_MegaMoeExecutionResources):
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
         if self.spec.device_replica_planner:
             self._check_replica_backend()
+            self._balanced_push = self._auto_indexed_schedule and use_balanced_indexed_push(
+                self.spec, shmem.debug_state()["config"]["udma_qp_count"])
+            if self._balanced_push and self.spec.activation_parameters.fp32:
+                _require_mxfp8_capability("indexed_split_push")
             return
         if self.spec.compute_split is not None:
             validate_token_wave_device(self.spec)
@@ -248,6 +254,8 @@ class Resources(_MXResources):
             template_key = None
         host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
                                     retain_backward=retain_backward)
+        if is_forward and spec.balanced_indexed_push:
+            host = share_forward_tail(host, spec)
         if not is_forward:
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
@@ -277,6 +285,8 @@ class Resources(_MXResources):
         spec = self.spec
         if spec.device_replica_planner:
             guests = self.placement.replica_slots_per_rank * spec.ep_size
+            if guests and self._balanced_push:
+                spec = replace(spec, balanced_indexed_push=True, early_replay_quant_experts=spec.local_experts)
             return replace(spec, local_num_tokens=coverage, receive_capacity=capacity,
                            indexed_home_experts=spec.local_experts, num_experts=spec.num_experts + guests)
         return replace(spec, local_num_tokens=coverage, receive_capacity=capacity)

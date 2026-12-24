@@ -602,11 +602,14 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
-| `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 在满足下述条件时取 2 |
+| `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 按下述条件取 2 或 8 |
 | `forward`、`backward` | `None` | 在 Ascend 950PR&950DT系列产品的整专家路径中，用 `PhaseScheduleOptions` 覆盖指定方向的 Cube 或 Vector 顺序。未指定的项继承 `policy` |
 
 `early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
-省略时，仅 `aiv_bound` 使用窗口 8 且路由优先生效时取 2，其他情况取 0。
+省略时，`aiv_bound` 使用窗口 8 且路由优先生效时通常取 2，其他情况取 0。
+在符合[EP32 整专家排程](design/mega_moe_design.md#ep32-整专家排程)条件的 HotReplica 计划中，
+该预设将提前列量化范围扩展到 8 个本地专家，并根据 SwiGLU 精度调整借核和通信分工。
+显式指定该参数时保留调用方设置，不使用这组自动调整。
 显式设置 `0` 会延后全部专家的列量化，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
 `recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。
 计算 AIV 按主队列长度调整有效窗口，上限为 256，以便越过等待 X 的列量化，推进其他就绪任务。

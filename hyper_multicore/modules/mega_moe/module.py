@@ -529,6 +529,11 @@ class MegaMoeExperts(MulticoreModule):
         if isinstance(planner, MoonEPPlanner):
             planner.validate(specification)
         if specification["device_replica_planner"]:
+            if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
+                    and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
+                requested = tuning_options.scheduler
+                specification["auto_indexed_schedule"] = (
+                    requested is None or requested.early_replay_quant_experts is None)
             if numerics.partial_weight_grad_dtype != "float32":
                 raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
             if not indexed and (compute_split is not None or scheduler.forward or scheduler.backward):

@@ -31,10 +31,10 @@ from hyper_multicore.modules.mega_moe import spec as spec_module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _reduction_span
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import _mx_gradient_ready_events, build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import with_home_queues
+from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import use_balanced_indexed_push, with_home_queues
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
 from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
-    finalize_backward_vector_schedule, task_ranges,
+    finalize_backward_vector_schedule, share_forward_tail, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
@@ -527,3 +527,69 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
             expected = {t for j, t in enumerate(ids) if not spec.indexed_home_experts <=
                         (j // (len(ids) // groups)) % spec.local_experts < spec.local_experts - keep}
             assert set(ids).intersection(indices) == expected
+
+
+@pytest.mark.parametrize("early,automatic", [(None, True), (0, False), (2, False), (8, False)])
+def test_indexed_preset_respects_replay_override(monkeypatch, early, automatic):
+    """A caller-provided count wins even if it equals the usual preset value."""
+    monkeypatch.delenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", raising=False)
+    tuning = _replica_options(backward_dispatch_dtype="mxfp8", input_replay_dtype="mxfp8",
+                              scheduler=MegaMoeSchedulerOptions(early_replay_quant_experts=early))
+    policy = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
+    with closing(_replica_layer(tuning, recompute_options=policy)) as layer:
+        assert layer.specification["auto_indexed_schedule"] is automatic
+        assert layer.specification["early_replay_quant_experts"] == (2 if automatic else early)
+
+
+@pytest.mark.parametrize("rank,fp32", [(0, False), (31, True)])
+def test_indexed_push_partitions_and_peer_owners(rank, fp32):
+    """Cover rank wraparound, physical slots, dX reader exclusion and both precisions."""
+    spec = MegaMoeSpec(
+        128, 512, 128, 256, 8, None, 8192, 32, None, rank, 32,
+        activation_parameters=SwiGLUParameters(fp32=fp32), precision='mxfp8', architecture=3510,
+        dispatch_mode='push', ready_depth=8, prioritize_routed=True, apply_probs_before_fc2=True,
+        fuse_token_permute=True, fuse_token_unpermute=True, transport_engine='udma', udma_dual_qp=True,
+        pair_peer_puts=True, device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=128,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8', input_replay_dtype='mxfp8',
+        partial_weight_grad_dtype='float32', fuse_backward_epilogue=True, reduction_cores=64,
+        backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    assert use_balanced_indexed_push(spec, 8)
+    assert not use_balanced_indexed_push(spec, 4)
+    for change in (dict(reduction_cores=1), dict(input_replay_dtype='bf16'), dict(num_experts=128),
+                   dict(compute_split=256), dict(backward_schedule=None), dict(indexed_moonep=True)):
+        assert not use_balanced_indexed_push(replace(spec, **change), 8)
+
+    spec = replace(spec, balanced_indexed_push=True, num_experts=32 * 13,
+                   indexed_home_experts=8, early_replay_quant_experts=8)
+    forward = build_mxfp8_runtime(spec, forward=True)
+    shared = share_forward_tail(forward, spec)
+    assert shared.config.schedule_info['vector_tasks_moved'] == 64
+    assert bytes(shared.config.all_tasks) == bytes(forward.config.all_tasks)
+    assert bytes(shared.config.all_event_num_triggers) == bytes(forward.config.all_event_num_triggers)
+    backward = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    scheduled = finalize_backward_vector_schedule(backward, spec)
+    assert scheduled.config.schedule_info['vector_tasks_moved'] == (352 if fp32 else 192)
+    cfg = with_home_queues(scheduled, spec).config
+    assert serialize_runtime_config(cfg)
+    assert bytes(cfg.all_tasks) == bytes(backward.config.all_tasks)
+    assert bytes(cfg.all_event_num_triggers) == bytes(backward.config.all_event_num_triggers)
+    ranges = task_ranges(backward.graph)
+    restored, push = {}, set()
+    for lane, queue in enumerate(cfg.worker_queues[32:]):
+        for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]:
+            if tid in ranges['backward_restore_dx']:
+                assert lane not in restored
+                restored[lane] = tid
+            if tid in ranges['dispatch'] or tid in ranges['restore_input_dispatch']:
+                task = cfg.all_tasks[tid]
+                expert = task.task_index // (task.task_split_num // spec.num_experts)
+                peer, slot = divmod(expert, spec.local_experts)
+                replay = tid in ranges['restore_input_dispatch']
+                offset = 16 if fp32 and slot % 2 == int(replay) else 0
+                assert lane == 2 * ((peer - rank + offset) % 32) + 1
+                assert tid not in push
+                push.add(tid)
+    assert push == set(ranges['dispatch']).union(ranges['restore_input_dispatch'])
+    assert set(restored.values()) == set(ranges['backward_restore_dx'])
+    assert set(range(64)) - restored.keys() == {0, 2, 4, 6, *range(3, 27, 2)}

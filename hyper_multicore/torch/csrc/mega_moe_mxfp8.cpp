@@ -66,6 +66,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mega_moe_mxfp8_grad(Tensor(a!)[] buffers, Tensor(b!) runtime_config, Tensor(c!) events, "
         "Tensor(d!) diagnostic, Tensor launch_metadata) -> ()");
   m.def("mega_moe_mxfp8_device_edges() -> bool", []() { return true; });
+  m.def("mega_moe_mxfp8_indexed_split_push() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_replica_shared_qp() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_row_quant_input() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_replica_column_replay() -> bool", []() { return true; });

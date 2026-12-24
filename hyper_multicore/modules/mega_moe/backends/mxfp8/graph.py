@@ -33,6 +33,7 @@ from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
+from .indexed_queues import restore_worker_count
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
 from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
@@ -787,7 +788,7 @@ def _restore_worker_count(spec, epilogue, overlap_weights):
     if not epilogue:
         return 0
     parallel = overlap_weights and spec.partial_weight_grad_dtype == "float32"
-    return spec.num_cube_cores * (2 if parallel else 1)
+    return restore_worker_count(spec) if parallel else spec.num_cube_cores
 
 
 def build_mxfp8_runtime(
