@@ -27,7 +27,7 @@ MX_QUANT_TASK = 143
 MX_SWIGLU_TASK = 145
 MX_SWIGLU_GRAD_TASK = 146
 MX_QUANT_MAGIC = 0x4D585154
-_RECORD = struct.Struct('<IHH10I2Q')
+_RECORD = struct.Struct('<IHBB10I2Q')
 
 
 class MxQuantAxes(IntEnum):
@@ -102,9 +102,9 @@ class MxQuantDescriptor:
         """Keep the backward three-input scratch footprint within the native UB."""
         return 128 if self.task_type == MX_SWIGLU_GRAD_TASK else 256
 
-    def serialize(self) -> bytes:
+    def serialize(self, *, fp32_swiglu: bool = False) -> bytes:
         """Return the 64-byte little-endian native record."""
-        return _RECORD.pack(MX_QUANT_MAGIC, 3, 2, self.columns, self.expert_index,
+        return _RECORD.pack(MX_QUANT_MAGIC, 3, 2, fp32_swiglu, self.columns, self.expert_index,
                             self.worker_index, self.worker_count, self.block_rows, self.block_columns,
                             self.task_type, _RECORD.size, self.clamp_limit_bits, self.dense_swiglu_grad,
                             self.probability_position | (self.origin_position << 32), self.probability_stride)
@@ -126,18 +126,19 @@ class MxReplicaQuantDescriptor(MxQuantDescriptor):
                 or self.probability_position and self.task_type == MX_QUANT_TASK):
             raise ValueError("MX replica probability operands require a SwiGLU task and implicit origin")
 
-    def serialize(self) -> bytes:
+    def serialize(self, *, fp32_swiglu: bool = False) -> bytes:
         """Use the paired-wave versions only when a row wave is selected."""
         version = (3 if self.probability_position else 2) + (2 if self.row_wave else 0)
-        return _RECORD.pack(MX_QUANT_MAGIC, version, 2, self.columns, self.expert_index,
+        return _RECORD.pack(MX_QUANT_MAGIC, version, 2, fp32_swiglu, self.columns, self.expert_index,
                             self.worker_index, self.worker_count, self.block_rows, self.block_columns,
                             self.task_type, _RECORD.size, self.clamp_limit_bits,
                             self.probability_position, self.probability_stride, self.row_wave)
 
 
-def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor]) -> bytes:
+def serialize_mx_quant_descriptors(records: Iterable[MxQuantDescriptor], *, fp32_swiglu: bool = False) -> bytes:
     """Concatenate records for a contiguous uint8 side-table buffer."""
-    return b''.join(record.serialize() for record in records)
+    return b''.join(record.serialize(fp32_swiglu=fp32_swiglu and record.task_type != MX_QUANT_TASK)
+                    for record in records)
 
 
 

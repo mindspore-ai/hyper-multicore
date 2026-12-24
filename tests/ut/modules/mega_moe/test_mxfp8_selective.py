@@ -25,7 +25,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
@@ -39,13 +39,61 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layo
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
-from hyper_multicore.tasks.quantization_mxfp8 import MxQuantDescriptor, MX_SWIGLU_TASK
+from hyper_multicore.tasks.quantization_mxfp8 import (
+    MxQuantAxes, MxQuantDescriptor, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
+)
+from tests.common.multicore.weighted_swiglu_reference import weighted_swiglu_grad_reference, weighted_swiglu_reference
 from tests.common.native_sources import native_source
 
 
 def _spec(**kwargs):
     return MegaMoeSpec(128, 512, 128, 8, 2, None, 512, 2, None, 0, 4,
                        precision='mxfp8', architecture=3510, dispatch_mode='pull', **kwargs)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("fp32", [False, True])
+def test_weighted_activation_replay_only_emits_fc2_rows(weighted, replay, fp32):
+    """Only weighted replay can drop both columns and the FP32 dP input in forward."""
+    spec = _spec(apply_probs_before_fc2=weighted, recompute=MegaMoeRecomputeOptions(activation=replay),
+                 activation_parameters=SwiGLUParameters(fp32=fp32))
+    host = build_mxfp8_runtime(spec, forward=True)
+    op = host.graph.get_op("swiglu_quant")
+    row_only = replay and weighted and fp32
+    ports = [8, 20] if row_only else [8, 20, 21, 22]
+    assert [x.param_position for x in op.outputs] == ports
+    if weighted:
+        assert len(op.tensor_effects) == (1 if row_only else 2)
+    tasks = task_ranges(host.graph)[op.name]
+    assert tasks
+    for index in tasks:
+        task = host.config.all_tasks[index]
+        assert task.num_outputs == len(ports)
+        assert task.extra_value_1 == (MxQuantAxes.ROW if row_only else MxQuantAxes.DUAL)
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+@pytest.mark.parametrize("forward", [False, True])
+def test_swiglu_precision_descriptor(fp32, forward):
+    """Leave ordinary MXFP8 quantization independent of the activation precision."""
+    spec = _spec(activation_parameters=SwiGLUParameters(fp32=fp32), apply_probs_before_fc2=True)
+    host = build_mxfp8_runtime(spec, forward=forward)
+    records = list(struct.iter_unpack("<IHBB10I2Q", host.quant_descriptors))
+    assert any(record[10] == (MX_SWIGLU_TASK if forward else MX_SWIGLU_GRAD_TASK) for record in records)
+    for record in records:
+        assert record[2] == 2
+        assert record[3] == (fp32 and record[10] in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK))
+
+
+def test_swiglu_precision_default_and_validation():
+    """Check legacy precision and reject ambiguous or unsupported activation options."""
+    assert SwiGLUParameters().fp32 is False
+    with pytest.raises(TypeError, match="fp32"):
+        SwiGLUParameters(fp32=1)
+    with pytest.raises(ValueError, match="requires MXFP8"):
+        MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
+                       activation=SwiGLUParameters(fp32=True))
 
 
 def test_selective_options_validate_before_resource_allocation():
@@ -480,9 +528,11 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
 
 @pytest.mark.parametrize('weighted,dtype,strided',
                          product((False, True), (torch.float32, torch.bfloat16), (False, True)))
-def test_probability_conversion_follows_its_first_consumer(weighted, dtype, strided, monkeypatch):
+@pytest.mark.parametrize("fp32", [False, True])
+def test_probability_conversion_follows_its_first_consumer(weighted, dtype, strided, fp32, monkeypatch):
     """A post-FC2 probability copy must not block core launch; pre-FC2 needs it."""
-    spec = replace(_spec(apply_probs_before_fc2=weighted), local_num_tokens=2)
+    spec = replace(_spec(apply_probs_before_fc2=weighted, activation_parameters=SwiGLUParameters(fp32=fp32)),
+                   local_num_tokens=2)
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     routed = hidden.repeat_interleave(spec.top_k, dim=0)
     planes = torch.empty((4,), dtype=torch.float32)
@@ -535,9 +585,72 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     monkeypatch.setattr(execution.multicore_ops, 'moe_token_permute_grad', _unpermute)
     state = adapter.forward(hidden, route, probabilities, weight, weight, True)
     if weighted:
+        assert state.saved_tensors[4].dtype == torch.bfloat16
+        assert state.saved_tensors[-1].dtype == (torch.float32 if fp32 else torch.bfloat16)
+        assert state.saved_tensors[-1].shape == (128, spec.intermediate_size)
         assert history.index('convert') < history.index('scatter') < history.index('core')
     else:
         assert history.index('core') < history.index('convert') < history.index('unpermute')
     torch.testing.assert_close(state.saved_tensors[6], expected)
     assert state.saved_tensors[6].is_contiguous()
     assert state.metadata.probs_dtype == dtype
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+def test_origin_and_column_replay_buffers(fp32):
+    """The saved and regenerated dP operands have the same storage contract."""
+    spec = _spec(apply_probs_before_fc2=True, recompute=MegaMoeRecomputeOptions(activation=True))
+    spec = replace(spec, activation_parameters=SwiGLUParameters(fp32=fp32))
+    dy = torch.empty((3, spec.hidden_size), dtype=torch.bfloat16)
+    # pylint: disable-next=protected-access
+    replay = execution._prepare_backward_buffers(None, spec, 65, dy, None, None)
+    assert replay.activation[2].dtype == (torch.float32 if fp32 else torch.bfloat16)
+    assert replay.activation[2].shape == (65, spec.intermediate_size)
+    assert replay.da.dtype == replay.dx.dtype == torch.bfloat16
+    # pylint: disable-next=protected-access
+    saved = execution._prepare_backward_buffers(
+        None, replace(spec, recompute=MegaMoeRecomputeOptions()), 65, dy, replay.x_columns, replay.activation)
+    assert saved.activation[2] is replay.activation[2]
+
+
+def test_weighted_swiglu_reference_rounding_and_expert_boundaries():
+    """Distinguish the two removed BF16 casts and restart column blocks at each expert."""
+    rng = torch.Generator().manual_seed(32)
+    up = torch.randn(66, 256, generator=rng).bfloat16()
+    p = torch.linspace(0, 1, 66)
+    group = torch.tensor([65, 65, 66])
+    (row, rs, col, cs), origin = weighted_swiglu_reference(up, p, group, clamp_limit=2)
+    gate, linear = up.float().chunk(2, dim=1)
+    gate = gate.clamp(max=2)
+    expected = (gate * torch.sigmoid(gate)) * linear.clamp(-2, 2)
+    assert not torch.equal(expected, (gate / (1 + torch.exp(-gate))) * linear.clamp(-2, 2))
+    assert torch.equal(origin, expected) and not torch.equal(origin, origin.bfloat16().float())
+    assert origin[0].abs().sum() > 0 and not row[0].float().any() and not rs[0].any()
+    weighted = expected * p[:, None]
+    wrong = (expected.bfloat16().float() * p[:, None]).bfloat16().float()
+    for data, scales, values in ((row, rs, weighted), (col[:64].T, cs[:1].transpose(0, 1), weighted[:64].T)):
+        inverse = torch.exp2(127 - scales.float().reshape(values.shape[0], -1, 1))
+        q = (values.unflatten(-1, (-1, 32)) * inverse).clamp(-448, 448).to(torch.float8_e4m3fn)
+        assert torch.equal(data.view(torch.uint8), q.flatten(-2).view(torch.uint8))
+    wrong_q = wrong.unflatten(-1, (-1, 32)) * torch.exp2(127 - rs.float().reshape(66, -1, 1))
+    wrong_q = wrong_q.clamp(-448, 448).to(torch.float8_e4m3fn).flatten(-2)
+    assert not torch.equal(wrong_q.view(torch.uint8), row.view(torch.uint8))
+    assert not cs[1, :, 1].any() and not cs[2].any()
+    assert cs[3, :, 0].any() and not cs[3, :, 1].any()
+
+
+def test_weighted_swiglu_grad_clamp_and_zero_probability():
+    """An unselected route can have nonzero dP even when its activation gradient vanishes."""
+    up = torch.tensor([[2., -2., 3., 1., 2., -2., 1., -3.]] * 2, dtype=torch.bfloat16)
+    p = torch.tensor([0., 0.75])
+    da = torch.tensor([[1., -2., 3., 1.]] * 2, dtype=torch.bfloat16)
+    du, dp = weighted_swiglu_grad_reference(up, p, da, clamp_limit=2)
+    x = up.float().requires_grad_()
+    w = p.clone().requires_grad_()
+    gate, linear = x.chunk(2, dim=-1)
+    y = torch.nn.functional.silu(gate.clamp(max=2)) * linear.clamp(-2, 2) * w[:, None]
+    dx, dw = torch.autograd.grad(y, (x, w), da.float())
+    assert torch.equal(du, dx.bfloat16())
+    assert torch.equal(dp, dw) and dp[0] != 0
+    assert du[0].count_nonzero() == 0
+    assert du[1, 2] == du[1, 7] == 0

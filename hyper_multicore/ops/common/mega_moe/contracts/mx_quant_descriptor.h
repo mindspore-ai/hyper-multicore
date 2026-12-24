@@ -26,7 +26,8 @@ constexpr uint32_t MX_SWIGLU_GRAD_TASK = 146;
 
 struct MxQuantDescriptor {
   uint32_t magic;
-  uint16_t version, input_bytes;
+  uint16_t version;
+  uint8_t input_bytes, fp32_swiglu;
   uint32_t columns, expert_index, worker_index, worker_count;
   uint32_t block_rows, block_columns, task_type, size;
   float clamp_limit;
@@ -42,6 +43,14 @@ static_assert(offsetof(MxQuantDescriptor, dense_swiglu_grad) == 44, "MX SwiGLU v
 static_assert(offsetof(MxQuantDescriptor, probability_position) == 48);
 static_assert(offsetof(MxQuantDescriptor, origin_position) == 52);
 static_assert(offsetof(MxQuantDescriptor, probability_stride) == 56);
+
+template <typename Record>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline uint32_t MxOriginBytes(const Record& r) {
+  return r.fp32_swiglu ? sizeof(float) : sizeof(uint16_t);
+}
 
 template <typename Record>
 #ifdef __NPU_ARCH__
@@ -75,6 +84,7 @@ __aicore__
 #endif
 inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
   return r.magic == MX_QUANT_MAGIC && r.version == 3 && r.size == sizeof(r) && r.input_bytes == 2
+    && r.fp32_swiglu <= 1 && (!r.fp32_swiglu || r.task_type != MX_QUANT_TASK)
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
     && (r.dense_swiglu_grad == 0 ||
         (r.dense_swiglu_grad == 1 && r.task_type == MX_SWIGLU_GRAD_TASK && r.clamp_limit == 0.0f))

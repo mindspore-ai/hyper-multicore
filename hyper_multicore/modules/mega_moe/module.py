@@ -153,6 +153,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
+    elif isinstance(activation_parameters, SwiGLUParameters) and activation_parameters.fp32:
+        raise ValueError("SwiGLUParameters.fp32 requires MXFP8 experts")
     return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 

@@ -263,11 +263,12 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 
 | 参数 | 默认值 | 效果 |
 | --- | --- | --- |
+| `SwiGLUParameters.fp32` | `False` | 仅 MXFP8。路由和共享专家将 SwiGLU 结果保留为 FP32，直接量化给 FC2。通信格式独立配置 |
 | `SwiGLUParameters.clamp_limit` | `None` | 给定正且可表示为有限 FP32 的上限时截断 gate 上界，up 截到 `[-limit, limit]` |
 | `SwiGLUParameters.clamp_after_silu` | `False` | 有裁剪上限时选择在 SiLU 前裁剪 gate。设为 `True` 时在 SiLU 后裁剪，仅支持 BF16 |
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
-| `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
+| `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权激活，再按目标精度执行 FC2 |
 | `MegaMoeNumericsOptions.token_reduction` | `None` | 继承执行预设。显式 `"default"` 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
 
@@ -353,8 +354,16 @@ d_a = BF16(FP32(d_fc2_input) * p)
 它通过重算恢复未加权激活，不执行除以 p；因此 p=0 时仍计算对应的 dp。
 `dW2` 使用前向实际送入 FC2 的加权激活。checkpoint 重算执行相同的裁剪位置、概率位置和两处 BF16 舍入。
 
-MXFP8 前加权时，概率乘法在激活量化前执行，dW2 使用 FC2 实际消费的激活。
-每条路由的概率梯度由未加权的 BF16 激活与 FC2 输入梯度做 FP32 点积得到，
+MXFP8 路由专家开启 `apply_probs_before_fc2=True` 时，FC1 输出及其缓存仍为 BF16。
+默认沿用原融合算子的 BF16 原值和舍入规则。通过 `activation=SwiGLUParameters(fp32=True)` 开启下述路径。
+融合核转为 FP32 后执行裁剪和 SwiGLU，保留乘概率之前的 FP32 原值 `a`。
+按 `a = (gate × sigmoid(gate)) × up` 计算，先求 sigmoid 再乘 gate。
+反向先算 `g = dA × p`，再算 `d_up = g × (gate × sigmoid(gate))` 和
+`d_gate = ((g × up) × sigmoid(gate)) × (1 + gate × (1 - sigmoid(gate)))`。
+裁剪区间外对应的梯度置零。拼接后的 FC1 输出梯度舍入到 BF16，再做双轴量化。
+`a × p` 直接从 FP32 量化为 MXFP8，行向结果供 FC2 使用，列向结果供 dW2 使用。
+保存模式下每个原值占 4 字节。激活重算模式从 BF16 FC1 输出按相同顺序重新生成 FP32 原值和列向量化结果。
+每条路由的概率梯度由未加权的 FP32 原值与 FC2 输入梯度做 FP32 点积得到，
 沿专家中间维度按 CANN 双轴 SwiGLU 反向算子的顺序规约。概率为零时仍计算该梯度。
 `token_reduction` 控制跨路由的输出和输入梯度归并，不改变这个点积的顺序。
 与使用旧版标量规约的参考算子对比时，概率梯度可能存在 FP32 末位差异。

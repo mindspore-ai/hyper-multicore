@@ -135,7 +135,8 @@ class MXFP8Execution(RoutedExecution):
                         planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
                         probabilities.reshape(-1))
                 save_origin = retain_backward and not spec.recompute.activation
-                origin = up.new_empty((capacity, spec.intermediate_size) if save_origin else (0,))
+                origin = up.new_empty((capacity, spec.intermediate_size) if save_origin else (0,),
+                                      dtype=torch.float32 if spec.activation_parameters.fp32 else up.dtype)
                 auxiliary = (planes.raw, origin)
             shared = None
             if shared_weights is not None:

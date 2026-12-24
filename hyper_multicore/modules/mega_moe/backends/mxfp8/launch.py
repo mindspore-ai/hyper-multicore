@@ -32,7 +32,7 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 34
+_MXFP8_ABI_VERSION = 36
 
 
 @lru_cache(maxsize=1)

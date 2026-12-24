@@ -291,7 +291,9 @@ Push 在发布 token 通信通知之前完成概率 PUT，Pull 在更新本地 d
 MXFP8 的 FC2 前加权路径在 `SwigluGradQuant` 内计算概率梯度。
 [反向适配器](../../hyper_multicore/ops/common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h)
 复用[单独锁定的 ops-nn 内核](../../hyper_multicore/_build/dependencies.lock.json)，按行执行 FP32 AR 规约。
-整行所需 UB 包括两路双缓冲 BF16 输入、FP32 乘积和双缓冲输出队列。
+默认使用 BF16 原值。开启 `SwiGLUParameters(fp32=True)` 时，原值由[前加权适配器](../../hyper_multicore/ops/common/mega_moe/adapters/arch35/quantization/weighted_swiglu_fp32.h)
+在乘概率前以 FP32 保存，激活重算也使用同一适配器。加权后的 FP32 激活只在 UB 中用于生成 MXFP8 数据和缩放因子。
+dP 复用原 gate/up 双宽队列存放 FP32 原值，另一队列存放 BF16 梯度。整行所需 UB 还包括 FP32 乘积和双缓冲输出队列。
 能复用量化输入队列时按多行成批处理。超过队列容量时，由 CANN 内核等待向量计算和输出搬运完成，
 再重新划分 UB，每次处理一行。只有整行所需空间超过 UB 容量时才沿特征维分块，
 按块累加部分和。提前分块会改变 FP32 加法顺序。

@@ -386,7 +386,7 @@ bool ValidPushDimensions(int64_t rows, int64_t width, int64_t experts) {
 
 std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t rows, int64_t width,
                                             int64_t experts, int64_t source_bytes, int64_t workers,
-                                            int64_t scratch_bytes, bool unpermute, bool save_x_columns) {
+                                            int64_t scratch_bytes, bool unpermute, bool save_x_columns, bool fp32_swiglu) {
   TORCH_CHECK(hidden.dim() >= 2 && hidden.scalar_type() == at::kBFloat16 && hidden.size(-1) > 0,
               "MXFP8 Push requires BF16 hidden states");
   TORCH_CHECK(ValidPushDimensions(rows, width, experts) && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
@@ -405,7 +405,7 @@ std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t r
       at::empty({rows, 2 * width}, bf16),
       at::empty({rows, h}, bf16),
       at::empty({source_bytes}, bytes),
-      at::empty({rows, width}, bf16),
+      at::empty({rows, width}, fp32_swiglu ? bf16.dtype(at::kFloat) : bf16),  // Unweighted origin for dP.
       at::empty({workers, scratch_bytes}, bytes),
       at::empty({unpermute ? hidden.numel() / h : 0, h}, bf16)};
   if (save_x_columns) {
@@ -418,7 +418,7 @@ std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t r
 std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxPushBackwardBuffers(
     const at::Tensor& dy, int64_t rows, int64_t width, int64_t experts, int64_t shared_width,
     int64_t source_bytes, int64_t workers, int64_t scratch_bytes, bool activation, bool shared_activation,
-    bool replay_x) {
+    bool replay_x, bool fp32_swiglu) {
   TORCH_CHECK(dy.dim() == 2 && dy.scalar_type() == at::kBFloat16 && dy.size(1) > 0 && dy.size(1) % 64 == 0,
               "MXFP8 Push requires BF16 gradients with a packed hidden dimension");
   TORCH_CHECK(ValidPushDimensions(rows, width, experts) && shared_width >= 0 &&
@@ -451,7 +451,7 @@ std::tuple<std::vector<at::Tensor>, std::vector<at::Tensor>> MxPushBackwardBuffe
   routed.push_back(at::empty({workers, scratch_bytes}, bytes));
   if (activation) {
     column(routed, rows, width, experts);
-    routed.push_back(at::empty({rows, width}, bf16));
+    routed.push_back(at::empty({rows, width}, fp32_swiglu ? bf16.dtype(at::kFloat) : bf16));  // Replayed origin.
   }
   if (shared_width) {
     const auto tokens = dy.size(0);
@@ -509,10 +509,10 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers, int pull_slots=0) -> (Tensor[], Tensor[])");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "
-        "int workers, int scratch_bytes, bool unpermute, bool save_x_columns=False) -> Tensor[]");
+        "int workers, int scratch_bytes, bool unpermute, bool save_x_columns=False, bool fp32_swiglu=False) -> Tensor[]");
   m.def("mx_push_backward_buffers(Tensor dy, int rows, int width, int experts, int shared_width, "
         "int source_bytes, int workers, int scratch_bytes, bool activation, bool shared_activation, "
-        "bool replay_x=True) -> (Tensor[], Tensor[])");
+        "bool replay_x=True, bool fp32_swiglu=False) -> (Tensor[], Tensor[])");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
         "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None) -> Tensor[]");

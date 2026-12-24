@@ -28,7 +28,7 @@ from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType, ShmemTransferEngine, ShmemTransferOptions
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
-    Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
+    Mxfp8QuantFillConfig, MxQuantAxes, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
@@ -205,7 +205,8 @@ def _set_dynamic_mx_buffers(result, spec, forward, replica):
     if spec.apply_probs_before_fc2 and not replica:
         position, origin = probability_positions(forward)
         result[position].shape, result[position].dtype_size = [4, probability_stride(spec)], 4
-        result[origin].shape, result[origin].dtype_size = [spec.routed_slots, spec.intermediate_size], 2
+        result[origin].shape = [spec.routed_slots, spec.intermediate_size]
+        result[origin].dtype_size = 4 if spec.activation_parameters.fp32 else 2
 
 
 def _routed_buffer_count(spec, forward, replica):
@@ -362,11 +363,14 @@ def _describe_routed_tensor_effects(graph, spec, specs, forward, quantize_source
                      (('restore_activation', 'swiglu_grad_quant') if spec.recompute.activation else
                       ('swiglu_grad_quant',))):
             is_gradient = name == 'swiglu_grad_quant'
-            graph.get_op(name).tensor_effects = (
+            effects = (
                 TensorEffect(specs[position], ('received_p',),
                              ('received_dp',) if is_gradient else ()),
                 TensorEffect(specs[origin], ('unweighted_activation',) if is_gradient else (),
                              () if is_gradient else ('unweighted_activation',)),
+            )
+            graph.get_op(name).tensor_effects = (
+                effects[:1] if forward and spec.recompute.activation and spec.activation_parameters.fp32 else effects
             )
     if quantize_source:
         declare_received_scale(graph.get_op('dispatch'), specs[17 if forward else 21], spec.dispatch_mode)
@@ -422,6 +426,10 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
         if spec.apply_probs_before_fc2 and kind != MX_QUANT_TASK:
             fill.probability_position, fill.origin_position = probability_positions(forward)
             fill.probability_stride = probability_stride(spec)
+            if forward and spec.recompute.activation and spec.activation_parameters.fp32:
+                # FC2 only reads rows. Backward restores columns and FP32 origin from Up.
+                fill.axes = MxQuantAxes.ROW
+                outputs = outputs[:2]
         _add_compute(graph, name, specs, inputs + [glist, qtable], outputs, fill, vectors,
                      {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                       MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind])
@@ -859,7 +867,8 @@ def build_mxfp8_runtime(
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     qp_count = 2 if spec.udma_dual_qp else 1
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
-                        serialize_mx_quant_descriptors(quants), buffer_count,
+                        serialize_mx_quant_descriptors(quants, fp32_swiglu=spec.activation_parameters.fp32),
+                        buffer_count,
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
                         wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0,

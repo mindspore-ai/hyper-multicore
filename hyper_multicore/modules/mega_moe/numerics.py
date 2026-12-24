@@ -44,15 +44,20 @@ class SwiGLUParameters:
     """SwiGLU clipping; None disables clipping on both gate and up branches.
 
     The gate is clipped above clamp_limit, before or after SiLU. The up
-    branch is clipped to [-clamp_limit, clamp_limit].
+    branch is clipped to [-clamp_limit, clamp_limit]. For MXFP8 experts,
+    fp32 keeps SwiGLU and any pre-FC2 weighting in FP32 until quantization.
+    FC1 output, saved Up and external activation gradients stay BF16.
     """
 
     clamp_limit: float | None = None
     clamp_after_silu: bool = False
+    fp32: bool = False
 
     def __post_init__(self) -> None:
         if self.clamp_limit is not None:
             _check_positive_float32("clamp_limit", self.clamp_limit)
+        if not isinstance(self.fp32, bool):
+            raise TypeError("fp32 must be a boolean")
         if not isinstance(self.clamp_after_silu, bool):
             raise TypeError("clamp_after_silu must be a boolean")
 
@@ -94,9 +99,9 @@ class SiTUGLUParameters:
 class MegaMoeNumericsOptions:
     """Probability placement, token reduction and partial weight-gradient precision.
 
-    Numerical choices are fixed for the executor. Before-FC2 weighting rounds
-    activations to BF16, multiplies FP32 probabilities, then rounds to BF16
-    again. Activation-specific parameters belong to the activation object.
+    Numerical choices are fixed for the executor. SwiGLUParameters.fp32
+    selects the activation precision for MXFP8 before-FC2 weighting.
+    Activation-specific parameters belong to the activation object.
     For A3 BF16 HotReplica, None or "native" always uses BF16 split-expert
     partials; "float32" always uses FP32 partials. Both merge in FP32 and
     preserve the final parameter gradient dtype.

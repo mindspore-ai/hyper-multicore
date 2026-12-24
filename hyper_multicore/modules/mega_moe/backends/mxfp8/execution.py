@@ -138,7 +138,8 @@ def _prepare_push_forward_buffers(workspace, spec, capacity, hidden, save_x_colu
     dispatch, row, row_scale, col, col_scale, up, down, source, origin, scratch, output, *columns = (
         multicore_ops.mx_push_forward_buffers(
             hidden, capacity, spec.intermediate_size, spec.local_experts,
-            *_mx_push_buffer_sizes(spec), spec.fuse_token_unpermute, save_x_columns=save_x_columns))
+            *_mx_push_buffer_sizes(spec), spec.fuse_token_unpermute, save_x_columns=save_x_columns,
+            fp32_swiglu=spec.activation_parameters.fp32))
     if not save_x_columns:
         columns = (dispatch, dispatch)
     return _ForwardBuffers(
@@ -245,7 +246,7 @@ def _prepare_push_backward_buffers(workspace, spec, capacity, dy, x_columns, act
         dy, capacity, spec.intermediate_size, spec.local_experts, spec.shared_intermediate_size or 0,
         *_mx_push_buffer_sizes(spec),
         activation=spec.recompute.activation, shared_activation=spec.recompute.shared != "none",
-        replay_x=x_columns is None)
+        replay_x=x_columns is None, fp32_swiglu=spec.activation_parameters.fp32)
     if x_columns is None:
         x_columns, routed = tuple(routed[:2]), routed[2:]
     (dy_col, dy_col_scale, du_row, du_row_scale, du_col, du_col_scale,
@@ -268,7 +269,7 @@ def _prepare_backward_buffers(workspace, spec, capacity, dy, x_columns, activati
     if x_columns is None:
         x_columns = _column_buffers(capacity, h, experts, dy.device)
     if spec.recompute.activation:
-        origin = (torch.empty((capacity, width), dtype=torch.bfloat16, device=dy.device)
+        origin = (dy.new_empty((capacity, width), dtype=torch.float32 if spec.activation_parameters.fp32 else dy.dtype)
                   if spec.apply_probs_before_fc2 else None)
         activation = (*_column_buffers(capacity, width, experts, dy.device), origin)
     return _BackwardBuffers(
@@ -595,7 +596,8 @@ class MXFP8Execution:
         probabilities = probs
         if spec.apply_probs_before_fc2:
             if origin is None:
-                origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
+                origin = torch.empty((capacity, spec.intermediate_size), device=device,
+                                     dtype=torch.float32 if spec.activation_parameters.fp32 else torch.bfloat16)
             if probs.numel() and not route.indexed_dispatch:
                 probabilities = probs.float().contiguous()
                 torch_npu.npu_scatter_nd_update_(workspace.probabilities(spec).slice(probs.numel()),

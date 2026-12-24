@@ -22,7 +22,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.experimental import (
     HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
@@ -46,6 +46,7 @@ from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResource
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
+from hyper_multicore.tasks.quantization_mxfp8 import MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK
 
 
 class _InspectableExperts(MegaMoeExperts):
@@ -320,10 +321,12 @@ def test_indexed_route_uses_sorted_records_without_mutating_the_wire(cores, moon
 @pytest.mark.parametrize("dy", ["bf16", "mxfp8"])
 @pytest.mark.parametrize("wave", [False, True])
 @pytest.mark.parametrize("slots", [1, 5])
-def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots):
+@pytest.mark.parametrize("fp32", [False, True])
+def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots, fp32):
     """Resolve every guest TN producer after adding the replay and vector schedules."""
     spec = MegaMoeSpec(
         128, 512, 128, 8 * (home + slots), topk, None, 2048, 8, None, 0, 32,
+        activation_parameters=SwiGLUParameters(fp32=fp32),
         precision='mxfp8', architecture=3510, dispatch_mode='push', ready_depth=4, prioritize_routed=True,
         apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
         transport_engine='udma', udma_dual_qp=False, pair_peer_puts=False, indexed_home_experts=home,
@@ -341,6 +344,11 @@ def test_indexed_replica_backward_schedules(home, topk, dy, wave, slots):
     if not wave:
         backward = fuse_input_replay(backward, spec)
     backward = finalize_backward_vector_schedule(backward, spec)
+    swiglu_tasks = (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK)
+    for host in (forward, backward):
+        records = list(struct.iter_unpack("<IHBB10I2Q", host.quant_descriptors))
+        assert any(record[10] in swiglu_tasks for record in records)
+        assert all(record[3] == (fp32 and record[10] in swiglu_tasks) for record in records)
     _check_home_queues(backward, spec, wave)
     first = forward.row_plan.route_event
     if wave:
