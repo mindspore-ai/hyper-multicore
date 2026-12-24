@@ -32,6 +32,8 @@ from hyper_multicore.modules.mega_moe.backends.bf16.plan import (
     _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
 )
 from hyper_multicore import SiTUGLUParameters
+from hyper_multicore.modules.mega_moe.execution import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.schedule_policy import MegaMoeSchedulePolicy, pipeline_cube_queue
 from hyper_multicore.modules.mega_moe.task_options import MegaMoeTransportPayload, validate_task_options
@@ -279,3 +281,41 @@ class TestTaskContracts(unittest.TestCase):
                     "fwd_runtime_config_tensor", "bwd_runtime_config_tensor", "swiglu_tiling", "swiglu_grad_tiling",
                 ):
                     self.assertTrue(getattr(baseline, field).equal(getattr(candidate, field)), field)
+
+    def test_compact_indexed_transport_bounds_descriptors_and_rejects_invalid(self):
+        """Compact A3 indexed BF16 Push MTE bounds transfer lanes to 3 (864 descriptors)."""
+        spec = replace(
+            self.spec(),
+            architecture=2201,
+            precision="bf16",
+            ep_size=16,
+            num_experts=288,
+            local_num_tokens=12288,
+            dispatch_mode="push",
+            transport_engine="mte",
+            dispatch_split=512,
+            combine_split=512,
+            compute_split=None,
+            fuse_token_permute=True,
+            fuse_token_unpermute=True,
+            shared_intermediate_size=None,
+            prioritize_routed=False,
+        )
+        runtime = build_mxfp8_runtime(spec, forward=True, include_shared=False, compact_transport=True)
+        cfg = runtime.host.config
+        pieces = task_ranges(runtime.host.graph)
+        for name, expected_triggers in (("dispatch", 48), ("combine", 864)):
+            group = pieces[name]
+            self.assertEqual(len(group), 864)
+            self.assertEqual(runtime.host.graph.get_op(name).compact_lanes, 3)
+            self.assertTrue(all((cfg.all_tasks[t].extra_value_1 & 2) and cfg.all_tasks[t].task_split_value == 512
+                                for t in group))
+            self.assertEqual(cfg.all_event_num_triggers[cfg.all_tasks[group[0]].trigger_event], expected_triggers)
+        for bad in (
+            replace(spec, architecture=3510),
+            replace(spec, dispatch_mode="pull"),
+            replace(spec, transport_engine="udma"),
+            replace(spec, compute_split=256),
+        ):
+            with self.assertRaisesRegex(ValueError, "Compact indexed transport"):
+                build_mxfp8_runtime(bad, forward=True, include_shared=False, compact_transport=True)

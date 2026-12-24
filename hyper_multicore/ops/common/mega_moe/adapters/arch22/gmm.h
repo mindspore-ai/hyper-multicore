@@ -10,6 +10,31 @@ namespace MulticoreRuntime::Arch22 {
 // Each task owns one contiguous expert or wave. The caller binds the three
 // starts and the logical lane, including for the shared expert. The 910C
 // grouped provider uses this same MDL tile and keeps the entire K reduction.
+// Interleave both operands over a small grid. Keep K contiguous within
+// one output tile, including partial tiles and ragged expert boundaries.
+struct Tile {
+  uint32_t row, col;
+};
+
+__aicore__ inline Tile TileAt(uint32_t index, uint32_t rows, uint32_t cols) {
+  if (rows <= 5) return {index / cols, index % cols};
+  constexpr uint32_t side = 8;
+  const uint32_t firstRow = index / (side * cols) * side;
+  const uint32_t height = rows - firstRow < side ? rows - firstRow : side;
+  const uint32_t offset = index - firstRow * cols;
+  const uint32_t firstCol = offset / (side * height) * side;
+  const uint32_t width = cols - firstCol < side ? cols - firstCol : side;
+  const uint32_t local = offset - firstCol * height;
+  // A cyclic shift for each column is bijective even on a ragged grid.
+  const uint32_t row = local % height;
+  return {firstRow + row, firstCol + (row + local / height) % width};
+}
+
+// Enable UnitFlag for activation projections. TN keeps the original
+// FP32 reduction and completion semantics.
+template <bool TransA>
+inline constexpr auto kProjectionConfig = GetMDLConfig(false, false, 0, false, false, false, !TransA);
+
 struct Matrix {
   uint32_t m, n, k, lane, lanes;
 
@@ -61,7 +86,7 @@ struct Matrix {
     using Bias = matmul::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>;
     AscendC::TPipe pipe;
     auto t = Tiling();
-    matmul::MatmulImpl<A, B, C, Bias, CFG_MDL> mm;
+    matmul::MatmulImpl<A, B, C, Bias, kProjectionConfig<TransA>> mm;
     mm.SetSubBlockIdx(0);
     mm.Init(&t, &pipe);
     AscendC::GlobalTensor<bfloat16_t> a, b;
@@ -72,8 +97,9 @@ struct Matrix {
     const uint32_t rowTiles = (m + t.baseM - 1) / t.baseM;
     const uint32_t colTiles = (n + t.baseN - 1) / t.baseN;
     for (uint32_t i = lane; i < rowTiles * colTiles; i += lanes) {
-      const uint64_t row = i / colTiles * t.baseM;
-      const uint64_t col = i % colTiles * t.baseN;
+      const Tile tile = TileAt(i, rowTiles, colTiles);
+      const uint64_t row = tile.row * t.baseM;
+      const uint64_t col = tile.col * t.baseN;
       mm.SetOrgShape(m, n, k);
       mm.SetSingleShape(m - row < t.baseM ? m - row : t.baseM, n - col < t.baseN ? n - col : t.baseN, k);
       mm.SetTensorA(a[TransA ? row : row * k], TransA);

@@ -483,7 +483,7 @@ std::vector<at::Tensor> Bf16ForwardBuffers(const at::Tensor& like, int64_t rows,
 std::vector<at::Tensor> Bf16BackwardBuffers(const at::Tensor& like, const at::Tensor& weight1,
     const at::Tensor& weight2, int64_t rows, int64_t intermediate, bool include_dx,
     bool zero_weights, const std::optional<at::ScalarType> weight_grad_dtype,
-    const std::optional<at::Tensor>& groups) {
+    const std::optional<at::Tensor>& groups, bool include_swiglu_grad) {
   TORCH_CHECK(like.dim() == 2 && rows >= 0 && intermediate > 0 && intermediate <= INT64_MAX / 2,
               "invalid BF16 backward buffer dimensions");
   TORCH_CHECK(like.scalar_type() == at::kBFloat16 && weight1.device() == like.device() &&
@@ -502,8 +502,8 @@ std::vector<at::Tensor> Bf16BackwardBuffers(const at::Tensor& like, const at::Te
       ZeroEmptyNpu<true>(first, second, *groups, std::nullopt);
     }
   }
-  std::vector<at::Tensor> result{first, second, at::empty({rows, intermediate}, options),
-                                at::empty({rows, 2 * intermediate}, options)};
+  std::vector<at::Tensor> result{first, second, at::empty({rows, intermediate}, options)};
+  if (include_swiglu_grad) result.push_back(at::empty({rows, 2 * intermediate}, options));
   if (include_dx) result.push_back(at::empty({rows, like.size(1)}, options));
   return result;
 }
@@ -524,7 +524,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "bool replay_x=True) -> (Tensor[], Tensor[])");
   m.def("bf16_forward_buffers(Tensor like, int rows, int intermediate, bool include_dispatch) -> Tensor[]");
   m.def("bf16_backward_buffers(Tensor like, Tensor weight1, Tensor weight2, int rows, int intermediate, "
-        "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None, Tensor? groups=None) -> Tensor[]");
+        "bool include_dx, bool zero_weights, ScalarType? weight_grad_dtype=None, Tensor? groups=None, "
+        "bool include_swiglu_grad=True) -> Tensor[]");
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("route_offsets", RouteOffsets);

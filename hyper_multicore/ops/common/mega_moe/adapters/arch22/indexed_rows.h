@@ -47,6 +47,58 @@ struct MappedRows {
 }  // namespace MulticoreRuntime::Arch22
 
 namespace MulticoreMx {
+// Send a weighted gradient directly from its indexed source row. Each
+// slot is released only after the destination write completes. One FP32
+// tile is reused in vector order, with one rounding back to BF16.
+__aicore__ static __attribute__((noinline)) void PushWeightedRows(
+    GM_ADDR output, GM_ADDR input, AscendC::LocalTensor<uint32_t> records,
+    uint32_t rows, uint32_t width, AscendC::TPipe &pipe) {
+  using AscendC::TEventID;
+  using AscendC::TBuf;
+  using AscendC::TPosition;
+  using AscendC::GlobalTensor;
+  using AscendC::SetFlag;
+  using AscendC::WaitFlag;
+  using AscendC::HardEvent;
+  using AscendC::Cast;
+  using AscendC::Muls;
+  using AscendC::PipeBarrier;
+  using AscendC::DataCopy;
+  using AscendC::RoundMode;
+  constexpr uint32_t slots = 3;
+  TBuf<TPosition::VECCALC> data, scratch;
+  pipe.InitBuffer(data, slots * width * sizeof(bfloat16_t));
+  pipe.InitBuffer(scratch, width * sizeof(float));
+  auto buffer = data.Get<bfloat16_t>();
+  auto tmp = scratch.Get<float>();
+  auto weights = records.ReinterpretCast<float>();
+  GlobalTensor<bfloat16_t> src, dst;
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(input));
+  dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+  for (uint32_t j = 0; j < slots; ++j) SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(j));
+  for (uint32_t i = 0; i < rows; ++i) {
+    const auto slot = static_cast<TEventID>(i % slots);
+    const uint64_t row = records.GetValue(i * kIndexedRecordWords);
+    const float prob = weights.GetValue(i * kIndexedRecordWords + 1);
+    auto v = buffer[(i % slots) * width];
+    WaitFlag<HardEvent::MTE3_MTE2>(slot);
+    DataCopy(v, src[row * width], width);
+    SetFlag<HardEvent::MTE2_V>(slot);
+    WaitFlag<HardEvent::MTE2_V>(slot);
+    Cast(tmp, v, RoundMode::CAST_NONE, width);
+    PipeBarrier<PIPE_V>();
+    Muls(tmp, tmp, prob, width);
+    PipeBarrier<PIPE_V>();
+    Cast(v, tmp, RoundMode::CAST_RINT, width);
+    PipeBarrier<PIPE_V>();
+    SetFlag<HardEvent::V_MTE3>(slot);
+    WaitFlag<HardEvent::V_MTE3>(slot);
+    DataCopy(dst[i * width], v, width);
+    SetFlag<HardEvent::MTE3_MTE2>(slot);
+  }
+  for (uint32_t j = 0; j < slots; ++j) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(j));
+}
+
 struct IndexedRowTransfer {
   __aicore__ static inline void Push(GM_ADDR data, GM_ADDR input, GM_ADDR, GM_ADDR,
       GM_ADDR, AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t row_bytes,

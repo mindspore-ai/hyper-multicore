@@ -26,7 +26,7 @@ from hyper_multicore.torch import ops as multicore_ops
 from ..route import (
     PreparedTopKRoute, _RouteSummary, _INVALID_ROUTE_INPUT_MASK, _can_fuse_count, _upload_route_tensor,
     _dynamic_route_payload, _dynamic_summary, _indexed_records, _permute_and_count, _permute_dynamic_pull,
-    _permute_topk_input, _route_counts_mask, _start_dynamic_gather, _unpack_route_offsets,
+    _permute_topk_input, _permute_topk_input_out, _route_counts_mask, _start_dynamic_gather, _unpack_route_offsets,
 )
 from ..spec import MegaMoeSpec, _route_plan_tokens
 from .pool import release_bank
@@ -189,17 +189,26 @@ class DevicePlacement(ABC):
             except RuntimeError as device_error:
                 raise error from device_error
 
-    def _gather_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
+    def _count_push(self, hidden, ids, supplied_counts, mask):
+        """Use a single permutation and histogram launch when local Push input allows it."""
+        spec = self.route_spec
+        valid = hidden.shape[0] <= spec.max_local_num_tokens and not mask & _INVALID_ROUTE_INPUT_MASK
+        permuted = None
+        if (valid and not spec.fuse_token_permute and not mask & _SOURCE_FP8_PACKET_MASK
+                and _can_fuse_count(hidden, spec, supplied_counts)):
+            permuted, supplied_counts = _permute_and_count(hidden, ids, spec)
+        return permuted, supplied_counts
+
+    def _gather_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream, overlap=None, push_out=False):
         """Overlap the logical count exchange with the non-indexed Push permutation."""
         spec, workspace = self.route_spec, self.parent.workspace
         indexed = spec.fuse_token_permute
         if spec.route_mode == "exact":
             mask = _route_counts_mask(supplied_counts, spec, flat_ids.device, mask)
-        valid = hidden.shape[0] <= spec.max_local_num_tokens and not mask & _INVALID_ROUTE_INPUT_MASK
+        # The destination cannot be leased until the bank and heap sizes are final.
         permuted = None
-        if (valid and not indexed and not mask & _SOURCE_FP8_PACKET_MASK
-                and _can_fuse_count(hidden, spec, supplied_counts)):
-            permuted, supplied_counts = _permute_and_count(hidden, ids, spec)
+        if not push_out:
+            permuted, supplied_counts = self._count_push(hidden, ids, supplied_counts, mask)
         counts, payload, invalid = _dynamic_route_payload(
             hidden, flat_ids, spec, supplied_counts, mask, workspace, stream=stream,
         )
@@ -210,8 +219,10 @@ class DevicePlacement(ABC):
         workspace.wait_for_reuse(stream=stream)
         gathered, work = _start_dynamic_gather(payload, spec)
         try:
+            if overlap is not None and not invalid:
+                overlap()
             # A logical source needs only local IDs, so its permutation can overlap the gather.
-            if not indexed and spec.dispatch_mode == "push" and not invalid and permuted is None:
+            if not indexed and spec.dispatch_mode == "push" and not invalid and permuted is None and not push_out:
                 permuted = self._permute_input(hidden, ids, spec, mask)
         finally:
             if work is not None:
@@ -244,10 +255,19 @@ class DevicePlacement(ABC):
             sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
 
+    def _publish_permutation(self, hidden, ids, workspace, permuted, push_out):
+        """Both publication modes need the final leased workspace before expanding rows."""
+        if push_out:
+            return _permute_topk_input_out(hidden, ids, workspace.routed_buffer[:ids.numel()])
+        if self.route_spec.dispatch_mode == "pull":
+            return _permute_dynamic_pull(hidden, ids, self.route_spec, workspace)
+        return permuted
+
     def prepare_route(
         self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
         supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
-        policy: HotReplicaPlanner | MoonEPPlanner | None = None,
+        policy: HotReplicaPlanner | MoonEPPlanner | None = None, *,
+        overlap: Callable[[], None] | None = None, push_out: bool = False,
     ) -> PreparedTopKRoute:
         """Gather logical counts once and materialize only the route selected for this invocation."""
         spec, workspace = self.route_spec, self.parent.workspace
@@ -265,15 +285,15 @@ class DevicePlacement(ABC):
         planner = self._planner(policy, hidden.device)
         tokens = hidden.shape[0]
         counts, gathered, invalid, permuted = self._gather_route(
-            hidden, ids, flat_ids, supplied_counts, mask, stream)
+            hidden, ids, flat_ids, supplied_counts, mask, stream, overlap=overlap, push_out=push_out)
         active_spec, outputs, bands, summary = self._plan_geometry(planner, gathered, bands, invalid, stream)
         plan_tokens, cap, capacity = summary.plan_tokens, summary.maximum, summary.capacity
         virtual_wire, copies, offsets, sizes = outputs
         self._ensure_pool(hidden, plan_tokens, cap)
         prepare_workspace(plan_tokens, cap)
         pull = spec.dispatch_mode == "pull"
-        if pull and not indexed:
-            permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
+        if not indexed:
+            permuted = self._publish_permutation(hidden, ids, workspace, permuted, push_out)
         metadata = _unpack_route_offsets(
             offsets, sizes, active_spec, capacity, guest_bands=bands, home_prefix=bands)
         metadata = metadata.with_active_experts(False, tokens, plan_tokens)

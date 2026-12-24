@@ -15,7 +15,7 @@ struct Epilogue {
   };
 
   __aicore__ static inline void Restore(GM_ADDR rows, GM_ADDR mapping, GM_ADDR shared, GM_ADDR output,
-                                        const Range &range) {
+                                        const Range &range, GM_ADDR probability = nullptr) {
     if (!range.length) return;
     Check(range);
     AscendC::TPipe pipe;
@@ -41,9 +41,11 @@ struct Epilogue {
             AscendC::DataCopy(gather[j * n], input[row * range.width + col], n);
           }
           AscendC::PipeBarrier<PIPE_ALL>();
-          if (!k) AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
-          for (uint32_t j = k == 0 ? 1 : 0; j < count; ++j) {
-            Add(sum, tmp, gather[j * n], n);
+          if (probability) {
+            WeightedSum(probability, gather, sum, tmp, i * range.choices + k, k, count, n);
+          } else {
+            if (!k) AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
+            for (uint32_t j = k == 0 ? 1 : 0; j < count; ++j) Add(sum, tmp, gather[j * n], n);
           }
           AscendC::PipeBarrier<PIPE_ALL>();
         }
@@ -67,6 +69,21 @@ struct Epilogue {
  private:
   static constexpr uint32_t kTile = 4096;
   static constexpr uint32_t kGroup = 8;
+
+  __aicore__ static inline void WeightedSum(GM_ADDR probability, AscendC::LocalTensor<bfloat16_t> gather,
+      AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> tmp, uint64_t first, uint32_t slot,
+      uint32_t count, uint32_t n) {
+    const auto p = reinterpret_cast<const __gm__ float *>(probability);
+    for (uint32_t j = 0; j < count; ++j) {
+      auto v = (slot || j) ? tmp : sum;
+      AscendC::Cast(v, gather[j * n], AscendC::RoundMode::CAST_NONE, n);
+      AscendC::PipeBarrier<PIPE_V>();
+      AscendC::Muls(v, v, static_cast<float>(p[first + j]), n);
+      AscendC::PipeBarrier<PIPE_V>();
+      if (slot || j) AscendC::Add(sum, sum, tmp, n);
+      AscendC::PipeBarrier<PIPE_V>();
+    }
+  }
 
   __aicore__ static inline void Check(const Range &range) {
     if (range.width == 0 || range.width % 16 || !range.choices || range.first > range.tokens ||
