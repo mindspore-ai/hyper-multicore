@@ -472,16 +472,16 @@ class MegaMoeExperts(MulticoreModule):
         Requires pre-FC2 router weights, no expert placement and no selective
         recomputation. Keep this executor alive for every replay of the captured graph.
         """
-        if self._resource_group.specification["graph_kind"] != "classic":
-            raise ValueError("MegaMoE FX requires classic BF16 execution")
-        recompute = self._resource_group.specification["recompute"]
-        if recompute.activation or recompute.permute:
-            raise ValueError("MegaMoE FX does not support selective recomputation")
         if self.precision == "block_fp8":
             # Keep the NPU runtime out of CPU-only imports of the public executor.
             from .indexed.fx import forward_fx as block_forward_fx  # pylint: disable=import-outside-toplevel
 
             return block_forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
+        if self._resource_group.specification["graph_kind"] != "classic":
+            raise ValueError("MegaMoE FX requires classic BF16 execution")
+        recompute = self._resource_group.specification["recompute"]
+        if recompute.activation or recompute.permute:
+            raise ValueError("MegaMoE FX does not support selective recomputation")
         return _forward_fx(self, hidden_states, topk_ids, topk_weights, expert_weights)
 
     def _reset_unbound_layout(self) -> None:

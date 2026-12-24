@@ -75,7 +75,7 @@ class TestTaskContracts(unittest.TestCase):
         self.assertEqual(words[12:16], (0, 0, 4, 23))
         self.assertEqual(words[16:], events)
         self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 26))
-        with self.assertRaisesRegex(ValueError, "four unowned"):
+        with self.assertRaisesRegex(ValueError, "Unsupported MX gradient return QP count"):
             pack_mx_gradient_return(*args)
 
     @staticmethod
@@ -286,6 +286,7 @@ class TestTaskContracts(unittest.TestCase):
         """Compact A3 indexed BF16 Push MTE bounds transfer lanes to 3 (864 descriptors)."""
         spec = replace(
             self.spec(),
+            graph_kind="staged",
             architecture=2201,
             precision="bf16",
             ep_size=16,
@@ -302,12 +303,12 @@ class TestTaskContracts(unittest.TestCase):
             prioritize_routed=False,
         )
         runtime = build_mxfp8_runtime(spec, forward=True, include_shared=False, compact_transport=True)
-        cfg = runtime.host.config
-        pieces = task_ranges(runtime.host.graph)
+        cfg = runtime.config
+        pieces = task_ranges(runtime.graph)
         for name, expected_triggers in (("dispatch", 48), ("combine", 864)):
             group = pieces[name]
             self.assertEqual(len(group), 864)
-            self.assertEqual(runtime.host.graph.get_op(name).compact_lanes, 3)
+            self.assertEqual(runtime.graph.get_op(name).compact_lanes, 3)
             self.assertTrue(all((cfg.all_tasks[t].extra_value_1 & 2) and cfg.all_tasks[t].task_split_value == 512
                                 for t in group))
             self.assertEqual(cfg.all_event_num_triggers[cfg.all_tasks[group[0]].trigger_event], expected_triggers)
@@ -315,7 +316,8 @@ class TestTaskContracts(unittest.TestCase):
             replace(spec, architecture=3510),
             replace(spec, dispatch_mode="pull"),
             replace(spec, transport_engine="udma"),
-            replace(spec, compute_split=256),
+            replace(spec, prioritize_routed=True),
+            replace(spec, shared_intermediate_size=256),
         ):
             with self.assertRaisesRegex(ValueError, "Compact indexed transport"):
                 build_mxfp8_runtime(bad, forward=True, include_shared=False, compact_transport=True)

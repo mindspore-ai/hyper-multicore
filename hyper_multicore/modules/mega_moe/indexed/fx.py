@@ -19,7 +19,7 @@ import torch
 import torch_npu
 from torch import Tensor
 
-from ..graph import executor_handle, resolve_executor
+from ..backends.graph import executor_handle, resolve_executor
 from .execution import MXFP8Execution, _ExecutionMetadata, _column_buffers
 from .weights import MXFP8ExpertWeightBinding
 

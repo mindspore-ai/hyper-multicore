@@ -42,7 +42,7 @@ def supports_indexed_replica(
         return True
     if stable:
         return preset is not None
-    return (preset is not None and isinstance(tuning.expert_placement, HotReplicaPlanner)
+    return (preset is not None
             and tuning.route_mode == "bounded_device" and tuning.dispatch_mode in (None, "push")
             and tuning.forward_dispatch_dtype is None)
 
