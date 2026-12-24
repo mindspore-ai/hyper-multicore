@@ -244,8 +244,12 @@ __aicore__ static __attribute__((noinline)) bool RunIndexedPush(const MulticoreR
     const auto input_scale = quantized ? inputs[slots.source] : nullptr;
     const uint32_t scale_tile_bytes = kDispatchTileRows * scale_bytes;
     const uint32_t probability_scratch_bytes = launch->cube_count * probability_bytes;
-    for (uint32_t offset = 0; offset < count; offset += tile_rows) {
-      const uint32_t rows = count - offset < tile_rows ? count - offset : tile_rows;
+    // Keep scratch strides independent of the last chunk and the transfer split.
+    const bool compact = MulticoreRuntime::GetShmemTaskPartition(task) ==
+                         MulticoreRuntime::ShmemTaskPartition::RUNTIME_ROWS;
+    const uint32_t chunk = compact && task.task_split_value < tile_rows ? task.task_split_value : tile_rows;
+    for (uint32_t offset = 0; offset < count; offset += chunk) {
+      const uint32_t rows = count - offset < chunk ? count - offset : chunk;
       const uint64_t destination_row = target_row + offset;
       ExecuteIndexedPushTile(task, inputs, launch, credit, destination, source_row + offset,
           destination_row, rows, base, output_slot, slots.received, input, input_scale, scratch, row_bytes,

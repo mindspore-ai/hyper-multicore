@@ -1174,11 +1174,13 @@ def bf16_forward_buffers(like: torch.Tensor, rows: int, intermediate: int,
 def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: torch.Tensor,
                           rows: int, intermediate: int, include_dx: bool, zero_weights: bool,
                           weight_grad_dtype: torch.dtype | None,
-                          groups: torch.Tensor | None = None) -> list[torch.Tensor]:
+                          groups: torch.Tensor | None = None, *,
+                          include_swiglu_grad: bool = True) -> list[torch.Tensor]:
     """Allocate current backward outputs without retaining a receive-capacity pool."""
     _load_native()
     return torch.ops.hyper_multicore.bf16_backward_buffers(
-        like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype, groups)
+        like, weight1, weight2, rows, intermediate, include_dx, zero_weights,
+        weight_grad_dtype, groups, include_swiglu_grad)
 
 
 def capacity_replica_route(

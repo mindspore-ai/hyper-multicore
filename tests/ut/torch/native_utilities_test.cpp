@@ -236,10 +236,10 @@ void CheckBackwardAllocations() {
   auto like = at::empty({7, 4}, options);
   auto first = at::empty({2, 16, 4}, options), second = at::empty({2, 4, 8}, options);
   using Backward = std::vector<at::Tensor>(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>, const std::optional<at::Tensor>&);
+      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>, const std::optional<at::Tensor>&, bool);
   auto backward = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bf16_backward_buffers", "")
                       .typed<Backward>();
-  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat, std::nullopt);
+  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat, std::nullopt, true);
   TORCH_CHECK(gradients.size() == 5 && gradients[0].scalar_type() == at::kFloat &&
               gradients[0].eq(0).all().item<bool>() && gradients[1].eq(0).all().item<bool>() &&
               gradients[2].size(0) == 3 && gradients[3].size(0) == 3 && gradients[4].size(0) == 3,
@@ -247,10 +247,13 @@ void CheckBackwardAllocations() {
   const auto meta = options.device(at::kMeta);
   auto groups = at::empty({2}, meta.dtype(at::kLong));
   const auto selective = backward.call(at::empty({7, 4}, meta), at::empty({2, 16, 4}, meta),
-      at::empty({2, 4, 8}, meta), 3, 8, false, false, at::kFloat, groups);
+      at::empty({2, 4, 8}, meta), 3, 8, false, false, at::kFloat, groups, true);
   TORCH_CHECK(selective.size() == 4 && selective[0].scalar_type() == at::kFloat &&
               selective[0].sizes() == first.sizes() && selective[1].sizes() == second.sizes(),
               "selective backward allocation must preserve expert geometry");
+  const auto reused = backward.call(like, first, second, 3, 8, true, true, at::kFloat, std::nullopt, false);
+  TORCH_CHECK(reused.size() == 4 && reused[2].size(1) == 8 && reused[3].size(1) == 4,
+              "storage reuse must omit the SwiGLU gradient without dropping gate dX");
 }
 
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {

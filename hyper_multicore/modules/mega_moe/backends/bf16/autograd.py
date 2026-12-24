@@ -28,6 +28,7 @@ from hyper_multicore._loader import load_torch_npu
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
+from ...numerics import SwiGLUParameters
 from ...probability import PROBABILITY_PLANES, probability_stride
 from .operands import _kernel_workspace, _native_source, _workspace_tensor
 from .plan import MegaMoePlan, record_plan_stream
@@ -175,6 +176,14 @@ def _allocate_forward_intermediates(
         device=routed_tokens.device,
     )
     return _ForwardIntermediates(up_proj, activation, torch.empty_like(dispatch[:capacity]))
+
+
+def _supports_inplace_swiglu(spec: Any) -> bool:
+    """Only the aligned, unclamped A3 BF16 implementation consumes complete tiles."""
+    activation = spec.activation_parameters
+    return (spec.architecture == 2201 and spec.dispatch_mode == "push" and not spec.apply_probs_before_fc2
+            and spec.route_mode == "bounded_device" and spec.intermediate_size % 32 == 0
+            and isinstance(activation, SwiGLUParameters) and activation.clamp_limit is None)
 
 
 def _allocate_backward_intermediates(

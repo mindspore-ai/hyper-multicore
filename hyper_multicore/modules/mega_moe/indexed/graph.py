@@ -784,9 +784,24 @@ def _restore_worker_count(spec, epilogue, overlap_weights):
     return spec.num_cube_cores * (2 if parallel else 1)
 
 
+def _compact_transport(graph, spec):
+    """Bound persistent transfer lanes while preserving ordinary whole-expert task dependencies."""
+    if not (spec.architecture == 2201 and spec.precision == "bf16" and spec.dispatch_mode == "push"
+            and spec.transport_engine == "mte" and spec.fuse_token_permute and spec.compute_split is None
+            and not spec.recompute.permute and not spec.prioritize_routed
+            and spec.shared_intermediate_size is None):
+        raise ValueError("Compact indexed transport requires A3 whole-expert BF16 Push MTE")
+    lanes = (2 * spec.num_cube_cores + spec.ep_size - 1) // spec.ep_size
+    for name in ("dispatch", "combine"):
+        op = graph.get_op(name)
+        tiles = (spec.local_num_tokens + op.split_value - 1) // op.split_value
+        op.compact_lanes = min(lanes, max(1, tiles))
+        op.split_spec.task_num_fn = lambda tsv, width=op.compact_lanes: tsv.all_expert_num * width
+
+
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
-    include_shared: bool = True, retain_backward: bool = True,
+    include_shared: bool = True, retain_backward: bool = True, compact_transport: bool = False,
 ) -> MXFP8Runtime:
     """Wire per-expert dependencies; preserve adopted math, transport and task boundaries."""
     _validate_wave_mode(spec)
@@ -818,6 +833,8 @@ def build_mxfp8_runtime(
             head_only=head_only,
         )
     restore_workers = _restore_worker_count(spec, epilogue, overlap_weights)
+    if compact_transport:
+        _compact_transport(graph, spec)
     graph.propagate_splits(values)
     (cfg, routed_ops, shared_ops, combine_path, weight_stages, cube_path, shared_tiles,
      shared_event_start, task_count, tile_rows, row_events) = _allocate_mx_graph(
