@@ -280,8 +280,9 @@ def test_binding_init_timeout_injection(monkeypatch) -> None:
 def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None:
     """CANN and HP DEBUG logs share a file, and default ERROR filters lower levels."""
     monkeypatch.delenv("SHMEM_LOG_TO_STDOUT", raising=False)
+    # CANN SHMEM rejects group- or world-writable log directories, including under umask 0002.
     debug_path = tmp_path / "debug"
-    debug_path.mkdir()
+    debug_path.mkdir(mode=0o700)
     monkeypatch.setenv("SHMEM_LOG_LEVEL", "DEBUG")
     monkeypatch.setenv("SHMEM_LOG_PATH", str(debug_path))
     _set_unique_bootstrap_endpoint(monkeypatch)
@@ -300,7 +301,7 @@ def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None
     ), debug_contents
 
     default_path = tmp_path / "default"
-    default_path.mkdir()
+    default_path.mkdir(mode=0o700)
     monkeypatch.delenv("SHMEM_LOG_LEVEL")
     monkeypatch.setenv("SHMEM_LOG_PATH", str(default_path))
     _set_unique_bootstrap_endpoint(monkeypatch)
