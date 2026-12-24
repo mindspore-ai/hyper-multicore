@@ -11,6 +11,8 @@
 #include "cann/host.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -20,6 +22,7 @@
 
 #include "cann/log.h"
 #include "host/utils/shmem_host_exception.h"
+#include "runtime/log.h"
 #include "shmem.h"
 
 
@@ -312,9 +315,16 @@ runtime::Status initialize(const InitOptions &options) {
     }
   }
   const LargePageHbmSnapshot memory = query_current_device_large_page_hbm();
+  const auto mode = options.unique_id.empty() ? ACLSHMEMX_INIT_WITH_DEFAULT : ACLSHMEMX_INIT_WITH_UNIQUEID;
   log::ErrorCapture init_capture;
-  const int32_t init_status = aclshmemx_init_attr(
-    options.unique_id.empty() ? ACLSHMEMX_INIT_WITH_DEFAULT : ACLSHMEMX_INIT_WITH_UNIQUEID, &attributes);
+  HP_SM_LOG_INFO(options.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr enter");
+  const auto start = std::chrono::steady_clock::now();
+  const int32_t init_status = aclshmemx_init_attr(mode, &attributes);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  HP_SM_LOG_INFO(options.root_rank, "Initialize", "CannCall",
+                 "aclshmemx_init_attr %s rc=%" PRId32 " elapsed_us=%" PRId64,
+                 init_status == ACLSHMEM_SUCCESS ? "ok" : "failed", init_status,
+                 static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
   const std::string_view init_detail = init_capture.finish();
   return init_status == ACLSHMEM_SUCCESS ? Success()
                                          : initialization_failure(options, init_status, memory, init_detail);

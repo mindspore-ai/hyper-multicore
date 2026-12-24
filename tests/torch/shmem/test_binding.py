@@ -15,6 +15,7 @@
 """Lightweight torchrun launchers for SHMEM Torch Binding system tests."""
 
 import os
+import re
 from pathlib import Path
 
 from tests.common.mark_utils import arg_mark
@@ -293,12 +294,16 @@ def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None
     debug_contents = [path.read_text(encoding="utf-8") for path in debug_files]
     debug_lines = "\n".join(debug_contents).splitlines()
     assert any(" debug " in line and "[HYPER_MULTICORE_SHMEM " in line for line in debug_lines), debug_contents
-    for event in ("enter", "ok"):
-        message = f"[Initialize|CannCall] aclshmemx_init_attr {event}"
-        assert any(" info " in line and message in line for line in debug_lines), debug_contents
+    # Check the call boundary in one file without depending on the SDK's internal log wording.
+    init_log = next((content for content in debug_contents if "[Initialize|Prepare]" in content), "")
+    assert init_log, debug_contents
+    events = (line for line in init_log.splitlines() if " info " in line)
+    for marker in ("[Initialize|Prepare]", "[Initialize|CannCall] aclshmemx_init_attr enter", "[SHM_SHMEM "):
+        assert any(marker in line for line in events), (marker, init_log)
     assert any(
-        "[SHM_SHMEM " in content and "[HYPER_MULTICORE_SHMEM " in content for content in debug_contents
-    ), debug_contents
+        re.search(r"\[Initialize\|CannCall\] aclshmemx_init_attr ok rc=0 elapsed_us=\d+\b", line) for line in events
+    ), init_log
+    assert any("[Initialize|Complete]" in line for line in events), init_log
 
     default_path = tmp_path / "default"
     default_path.mkdir(mode=0o700)

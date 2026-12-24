@@ -120,7 +120,9 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
                                   config.data_engine,
                                   effective_bootstrap_endpoint,
                                   unique_id, config.udma_qp_count, config.udma_local_mesh};
-  HP_SM_LOG_INFO(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr enter");
+  HP_SM_LOG_INFO(root.root_rank, "Initialize", "Prepare", "device=%d root=%d/%d engine=%s bootstrap=%s",
+                 device_identity_->device_index, root.root_rank, root.root_size, DataEngineName(config.data_engine),
+                 unique_id.empty() ? "endpoint" : "unique_id");
   const Status initialize_status = cann::host::initialize(options);
   if (initialize_status.error_code != ErrorCode::Ok) {
     Status failure = initialize_status;
@@ -132,7 +134,6 @@ Status Runtime::Initialize(const RootWorldInfo &root, const Config &config,
     }
     return FailInitialization(DfxPhase::CannCall, root.root_rank, failure, __FILE__, __LINE__);
   }
-  HP_SM_LOG_INFO(root.root_rank, "Initialize", "CannCall", "aclshmemx_init_attr ok");
 
   // Register only for UDMA. Finalize clears the SDK callback, including on heap restart.
   if (config.data_engine != DataEngine::MteUdma || config.exception_report == ExceptionReport::Off ||
