@@ -128,6 +128,32 @@ def test_vector_sharing_preserves_work_and_events(ep, local_experts, cores, dept
         _drain(cfg)
 
 
+@pytest.mark.parametrize("early", [2, 8])
+def test_mx_push_replay_keeps_source_wait_when_sharing_gradients(early):
+    """Only the standalone source prelude can supply the nonzero replay dependency."""
+    spec = MegaMoeSpec(4096, 3584, 1792, 64, 8, None, 32768, 8, None, 0, 32,
+        precision='mxfp8', architecture=3510, dispatch_mode='push', ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        transport_engine='udma', pair_peer_puts=True, udma_dual_qp=True, early_replay_quant_experts=early,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8', input_replay_dtype='mxfp8',
+        partial_weight_grad_dtype='float32', fuse_backward_epilogue=True,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True),
+        backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')))
+    host = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    ranges = task_ranges(host.graph)
+    event = host.row_plan.replay_ready
+    assert event and host.config.all_event_num_triggers[event] == spec.num_cube_cores
+    after = finalize_backward_vector_schedule(host, spec)
+    assert after.config.schedule_info['vector_tasks_moved'] == 4 * spec.num_cube_cores
+    assert bytes(after.config.all_tasks) == bytes(host.config.all_tasks)
+    assert bytes(after.config.all_event_num_triggers) == bytes(host.config.all_event_num_triggers)
+    assert all(after.config.all_tasks[t].dependent_event == event for t in ranges['restore_input_dispatch'])
+    assert all(after.config.all_tasks[t].dependent_event == 0 for t in ranges['dispatch'])
+    assert serialize_runtime_config(after.config)
+    host.config.all_tasks[ranges['restore_input_dispatch'].start].dependent_event = event + 1
+    assert finalize_backward_vector_schedule(host, spec) is host
+
+
 def test_vector_sharing_leaves_dispatch_with_replay_dependencies_in_place():
     """BF16 Pull input replay cannot overwrite the receive area before QuantDy."""
     spec = MegaMoeSpec(128, 512, 128, 8, 2, None, 1024, 2, None, 0, 4,

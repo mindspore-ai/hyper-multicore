@@ -41,10 +41,15 @@ def task_ranges(graph: ComputeGraph) -> dict[str, range]:
 
 
 def transport_prefix_ready(cfg: RuntimeConfigC, queue: Sequence[int],
-                           dispatch: Collection[int], replay: Collection[int]) -> bool:
-    """Keep transport primary until both entry-ready Dispatch stages have run."""
+                           dispatch: Collection[int], replay: Collection[int], replay_ready: int = 0) -> bool:
+    """Accept only entry dependencies produced independently of both queues.
+
+    Indexed Push publishes replay_ready from PrepareReplayRows before math
+    queue execution. Keep that wait on X transfers, never on dY or Combine.
+    """
     return cfg.all_event_num_triggers[0] == 0 and all(
-        cfg.all_tasks[tid].dependent_event == 0 for tid in queue if tid in dispatch or tid in replay
+        cfg.all_tasks[tid].dependent_event == (replay_ready if tid in replay else 0)
+        for tid in queue if tid in dispatch or tid in replay
     )
 
 
@@ -61,14 +66,14 @@ def _worker_layout(cfg, cores):
     return cubes, vectors, candidates, fifo
 
 
-def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed):
+def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed, replay_ready):
     """Keep entry-ready Dispatch in front of gradients and deferred X columns."""
     dispatch = ranges['dispatch']
     replay = ranges.get('restore_input_dispatch', ())
     prefix = [t for t in queue if t in dispatch or t in replay]
     if queue[:len(prefix)] != prefix or not fifo.isdisjoint(prefix):
         return None
-    if not transport_prefix_ready(cfg, prefix, dispatch, replay):
+    if not transport_prefix_ready(cfg, prefix, dispatch, replay, replay_ready):
         return None
     replay_quant = ranges.get('restore_input_quant', ())
     deferred = [t for t in queue if t in candidates]
@@ -106,13 +111,15 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
     if len(vectors) != 2 * cores or not (candidates | fifo).isdisjoint(gradients):
         return host
 
+    replay_ready = (host.row_plan.replay_ready
+                    if spec.dispatch_mode == 'push' and spec.input_replay_dtype == 'mxfp8' else 0)
     depths = [queue.ready_depth for queue in cfg.worker_queues[cores:]]
     candidate_depths = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
     for source in range(0, len(vectors), 2):
         target = source + 1
         math, comm = vectors[source], vectors[target]
         borrowed = _late_gradients(cfg, math, comm, gradients, cores, count)
-        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count)
+        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count, replay_ready)
         if len(borrowed) != count or windows is None:
             return host
         prefix, depth = windows
