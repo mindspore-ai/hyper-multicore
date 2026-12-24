@@ -15,7 +15,7 @@
 | --- | --- |
 | dispatch | 按专家归属传输路由后的输入行 |
 | up_proj | U = X · W1，得到 gate/up 两个分支 |
-| 激活 | 默认 SwiGLU 为 A = silu(gate) · up。SiTUGLU 及概率加权见[模型数学与数值语义](#模型数学与数值语义) |
+| SwiGLU | A = silu(gate) · up；裁剪及概率加权由数值选项决定 |
 | down_proj | Y = A · W2 |
 | combine | 将结果返回源 rank，再按组件选定的概率语义恢复 token 输出 |
 
@@ -147,8 +147,8 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
   完成回调在反向提交流上调用。跨流消费梯度时，调用方须通过事件建立依赖。
 - **路由专家 FC1 激活换出（Swap）。** `routed_up_offload` 接收本次前向保存的 FC1 输出，由训练框架管理换出和恢复。
   返回 `None` 时保留张量，返回无参回调时由该回调在反向核启动前恢复同内容、同形状、同设备的连续 BF16 张量。
-  MXFP8 Push 使用精确路由且按整专家计算时，无论是否融合 token 排列，均按本卡实际接收行数分配计算缓冲，空卡保留一行。
-  对称通信区和缓存计划仍按全组上界分配。有界设备路由和分片计算保留计划容量。换出回调须按收到的张量形状恢复。
+  整专家调度下，精确路由的 MXFP8 索引 Push 按本卡实际接收行数分配私有计算张量，空卡保留一行。
+  对称通信区与缓存计划仍按全组上界分配。有界设备路由传入完整容量，回调须按收到的形状恢复。
   搬运流须等待前向消费完成。无须保存反向状态时，MegaMoE 不调用此回调。
 - 对每个回调，同一 EP 组的成员须在本次调用中一致选择启用或省略。回调异常在发生错误的进程抛出，由训练框架负责终止或恢复分布式作业。
 
@@ -160,8 +160,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | 用户能力 | Atlas A2系列产品（BF16） | Atlas A3系列产品（BF16） | Ascend 950PR&950DT系列产品（BF16） | Ascend 950PR&950DT系列产品（MXFP8） |
 | --- | --- | --- | --- | --- |
 | Eager 前反向、精确路由、Push / Pull | 支持 | 支持 | 支持 | 支持 |
-| SiTUGLU | 支持 | 支持 | 支持 | 仅路由专家 |
-| SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
+| SiTUGLU、SiLU 后裁剪 | 支持 | 支持 | 支持 | — |
 | FC2 前后加权、FP32 partial dW | 支持 | 支持 | 支持 | 支持 |
 | PyTorch FX 前反向，使用 FC2 前加权 | 支持 | 支持 | 支持 | — |
 | [有界设备路由](#设备路由) | Pull | Pull | Pull | Pull、索引 Push 或 HotReplica Push / Pull |
@@ -249,7 +248,7 @@ scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元
 共享专家对本 rank 的全部输入 token 执行 FFN，其输出与路由专家结果相加。
 共享专家权重使用 MXFP8 root，采用 Dense EOI 形状 `([2I_s,H], [H,I_s])`。
 当前前向提供 `row_data/row_scale`，当前反向提供 `col_data/col_scale`。
-融合共享专家时使用 SwiGLU，沿用执行器的 partial dW 精度设置。使用 SiTUGLU 时，请在执行器外单独计算共享专家。
+共享专家使用执行器的激活与 partial dW 精度设置。
 
 ### 通信与诊断支持
 
@@ -267,19 +266,12 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 | `SwiGLUParameters.clamp_limit` | `None` | 给定正且可表示为有限 FP32 的上限时截断 gate 上界，up 截到 `[-limit, limit]` |
 | `SwiGLUParameters.clamp_after_silu` | `False` | 有裁剪上限时选择在 SiLU 前裁剪 gate。设为 `True` 时在 SiLU 后裁剪，仅支持 BF16 |
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
-| `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，此时该值和倒数均须为 FP32 正常数 |
+| `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
 | `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
 | `MegaMoeNumericsOptions.token_reduction` | `None` | 继承执行预设。显式 `"default"` 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
 
-SiTUGLU 要求 BF16 专家的 I 为 16 的倍数。MXFP8 专家沿用 H、I 均为 64 倍数的约束。
-传入 `activation=SiTUGLUParameters(beta=4.0, linear_beta=25.0)` 时，gate 分支计算
-`beta * tanh(gate / beta) * sigmoid(gate)`，up 分支计算 `linear_beta * tanh(up / linear_beta)`。
-`beta` 必须为正。`linear_beta` 为零或负数时直接使用原始 up。所有启用的参数及其倒数均须为 FP32 正常数。
-
-MXFP8 在融合量化任务中计算两个分支的乘积，舍入到 BF16 后按原有概率位置和量化轴生成 FC2 输入。
-激活重算从保存的 FC1 输出按相同参数恢复列表示。反向直接生成 gate 和 up 梯度的两轴量化结果。
-从源码升级时，请重新构建并安装 HyperMulticore wheel。旧版算子库无法读取新增的激活参数。
+SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
 
 ### 按专家顺序归并
 
@@ -330,7 +322,7 @@ activation = torch.nn.functional.silu(gate).clamp(max=L) * up.clamp(-L, L)
 这里的 after 指 SiLU 之后，不是对完整 SwiGLU 乘积截断。两者定义不同的函数和梯度；
 backward 和重算使用对应的 clamp 位置。`activation.clamp_limit=None` 时两种位置都走不截断路径。
 
-BF16 专家计算开启 `apply_probs_before_fc2=True` 时保留两处 BF16 舍入。先将 SwiGLU 或 SiTUGLU 的输出写为 BF16，
+BF16 专家计算开启 `apply_probs_before_fc2=True` 时保留两处 BF16 舍入：先将 SwiGLU 激活写为 BF16，
 再以 FP32 乘对应路由概率，舍入为 BF16 后供 FC2 使用。其顺序可写成：
 
 ```python
@@ -356,7 +348,7 @@ dp = sum(FP32(a0) * FP32(d_fc2_input))
 d_a = BF16(FP32(d_fc2_input) * p)
 ```
 
-其中 a 是未加权的激活值，p 按专家行广播，dp 沿激活特征维规约。
+其中 a 是 SwiGLU 激活，p 按专家行广播，dp 沿激活特征维规约。
 反向使用未加权、已经舍入的 BF16 激活 a0 计算 dp，再将 FC2 输入梯度以 FP32 乘 p 并舍入为 BF16。
 它通过重算恢复未加权激活，不执行除以 p；因此 p=0 时仍计算对应的 dp。
 `dW2` 使用前向实际送入 FC2 的加权激活。checkpoint 重算执行相同的裁剪位置、概率位置和两处 BF16 舍入。
@@ -589,8 +581,7 @@ scheduler = MegaMoeSchedulerOptions(
 
 `CubeScheduleOptions.order` 和 `VectorScheduleOptions.order` 可选 `"two_expert_pipeline"` 或 `"builder_order"`。
 `VectorScheduleOptions.comm_aiv_work_sharing` 省略或为 `None` 时，`aiv_bound` 的反向默认使用
-`"swiglu_grad_quant"`，其他路径保持原有分工。SwiGLU 和 SiTUGLU 共用这一配置值。
-该策略最多将后半组本地专家各一半的激活梯度量化分片分配给通信 AIV。
+`"swiglu_grad_quant"`，其他路径保持原有分工。该策略最多将后半组本地专家各一半的 SwiGLU 梯度量化分片分配给通信 AIV。
 后半组的专家数量按本地专家总数除以二向下取整。
 每个 AIV0 仅将分片交给同核 AIV1，空闲的 AIV1 也可参与。AIV1 先完成 dY 和重放 X 的 Dispatch，
 再依次检查借入的梯度、已有的 X 列量化候选，最后按原顺序推进 Combine 等任务。

@@ -149,7 +149,7 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令直接运行�
 | [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2、4 或 8 | Atlas A3系列产品的 BF16 HotReplica Push/Pull、EP8 compact 反向与精度、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
 | [MXFP8 Token Wave](torch/test_mega_moe.py) | 8 张卡，Ascend 950PR&950DT系列产品 | UDMA Pull 和 MXFP8 索引 Push。覆盖 256/512 行、Wave 和 task 采集、变长和零 token。已验证规格包括 32 AIC/卡。 |
 | [MXFP8 框架回调](torch/test_mega_moe.py) | 2 张卡，Ascend 950PR&950DT系列产品 | FC1 激活换出、外部梯度缓冲、交错调用、跨流与 EP 失败传播 |
-| [test_mega_moe_device_route.py](torch/test_mega_moe_device_route.py) | 按用例为 1、2 或 8 | 精确与有界路由、合成 EP64、连续下发、非法计数拒绝、BF16/MXFP8 有界路由训练、MXFP8 SiTUGLU 前反向及副本重算。MXFP8 需要 Ascend 950PR&950DT系列产品。 |
+| [test_mega_moe_device_route.py](torch/test_mega_moe_device_route.py) | 按用例为 1 或 2 | 精确与有界路由、合成 EP64、连续下发、非法计数拒绝及 BF16/MXFP8 有界路由训练。MXFP8 需要 Ascend 950PR&950DT系列产品。 |
 | [test_swiglu_clamp_st.py](torch/test_swiglu_clamp_st.py) | 1 | SiLU 前后 clamp 的前向与反向数值、边界梯度 |
 | [test_mega_moe_profiling.py](torch/test_mega_moe_profiling.py)、[test_mega_moe_tensor_dump.py](torch/test_mega_moe_tensor_dump.py) | 2 | kernel trace 和 tensor dump |
 | [shmem/test_binding.py](torch/shmem/test_binding.py) | 按用例为 1 或 2 | 分配、释放、通信、stream 顺序、错误及原生日志 |

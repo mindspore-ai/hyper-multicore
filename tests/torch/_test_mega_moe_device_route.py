@@ -25,9 +25,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
 
-from hyper_multicore import (
-    MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SiTUGLUParameters, SwiGLUParameters, shmem,
-)
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters, shmem
 from hyper_multicore.experimental import (
     CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
@@ -553,16 +551,6 @@ def _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bou
 
 
 def test_mxfp8_replica_training():
-    """Compare the default activation across ordinary and replica executors."""
-    _check_replica_training(None)
-
-
-def test_mxfp8_replica_situglu():
-    """Cover SiTUGLU on routed and indexed replica paths."""
-    _check_replica_training(SiTUGLUParameters(beta=4.0, linear_beta=25.0))
-
-
-def _check_replica_training(activation):
     """Force capacity repair, then return to the balanced placement on the same plan."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     if not mxfp8_test_device_supported():
@@ -585,13 +573,11 @@ def _check_replica_training(activation):
     options = {"hidden_size": h, "intermediate_size": width, "num_experts": world * local, "top_k": topk,
                "precision": "mxfp8", "ep_group": dist.group.WORLD, "numerics_options": MegaMoeNumericsOptions(
                    apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")}
-    options["activation"] = activation
     modes = []
     reference = MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))
     uneven = hot[:tokens - rank * 13]
     fixtures = (balanced, hot, local_ids, balanced[:0], uneven, balanced)
     with closing(reference):
-        assert reference.activation == (SwiGLUParameters() if activation is None else activation)
         for dispatch in ("push", "pull"):
             for mode in ("bounded_device", "exact"):
                 bound = tokens if mode == "bounded_device" else None
@@ -605,36 +591,30 @@ def _check_replica_training(activation):
                         expected_qps = int(os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8"))
                         assert shmem.debug_state()["config"]["udma_qp_count"] == expected_qps
                     modes.append((dispatch, mode, replay))
-    shared = ()
+    shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                   for shape in ((2 * width, h), (h, width)))
+    options["shared_intermediate_size"] = width
     tuning = MegaMoeTuningOptions(
         dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=tokens,
+        scheduler=MegaMoeSchedulerOptions(
+            priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"})),
         device_route_receive_factor=2.0, expert_placement=HotReplicaPlanner(), forward_dispatch_dtype="bf16",
     )
-    if activation is None:
-        # Preserve the default SwiGLU shared replay regression. SiTUGLU uses routed experts only.
-        shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
-                       for shape in ((2 * width, h), (h, width)))
-        options["shared_intermediate_size"] = width
-        tuning = replace(tuning, scheduler=MegaMoeSchedulerOptions(
-            priority=MegaMoePriorityOptions(shared={"forward": "down", "backward": "dx"})))
-    with closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))) as dense:
-        if shared:
-            policy = MegaMoeRecomputeOptions(shared="full")
-            with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=policy)) as fused:
-                _check_replica_routes(dense, fused, (balanced, hot, uneven, balanced),
-                                      x, probs, dy, roots, tokens, shared)
+    with (closing(MegaMoeExperts(**options, tuning_options=MegaMoeTuningOptions(dispatch_mode="pull"))) as dense,
+          closing(MegaMoeExperts(**options, tuning_options=tuning,
+                                  recompute_options=MegaMoeRecomputeOptions(shared="full"))) as fused):
+        _check_replica_routes(dense, fused, (balanced, hot, uneven, balanced),
+                              x, probs, dy, roots, tokens, shared)
         _check_indexed_placement(options, tuning, dense, fixtures, x, probs, dy, roots, shared)
     _check_indexed_moon(options, tuning, x, dy, roots, shared)
-    write_evidence({"mxfp8_replica_training": modes, "shared_full": bool(shared), "indexed_replay": True,
-                    "moon_top8": True, "activation": type(reference.activation).__name__})
+    write_evidence({"mxfp8_replica_training": modes, "shared_full": True, "indexed_replay": True, "moon_top8": True})
     dist.destroy_process_group()
 
 
 def _check_indexed_placement(options, tuning, reference, fixtures, x, probs, dy, roots, shared):
     """Use both device routing paths and reverse the lifetime of two different placements."""
     tuning = replace(tuning, forward_dispatch_dtype="mxfp8")
-    options = dict(options, recompute_options=MegaMoeRecomputeOptions(
-        permute=True, activation=True, shared="full" if shared else "none"))
+    options = dict(options, recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full"))
     with closing(MegaMoeExperts(**options, tuning_options=tuning)) as replica:
         _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, len(x), shared)
     batches = [(x, ids, probs, dy,
@@ -646,7 +626,7 @@ def _check_indexed_placement(options, tuning, reference, fixtures, x, probs, dy,
 def _check_indexed_moon(options, tuning, x, dy, roots, shared):
     """Compare fused and standalone MoonEP with empty and multi-slot placements."""
     options = dict(options, top_k=8, recompute_options=MegaMoeRecomputeOptions(
-        permute=True, activation=True, shared="full" if shared else "none"))
+        permute=True, activation=True, shared="full"))
     tuning = replace(tuning, expert_placement=MoonEPPlanner(), device_route_receive_factor=None,
                      forward_dispatch_dtype=None, device_route_token_bound=512, fuse_route_metadata=None)
     experts = options["num_experts"]
@@ -869,8 +849,7 @@ def _compare_fused_routes(options, tuning, batches, routed, shared):
     def _apply_batch(model, batch):
         """Use identical roots and routing decisions for both variants."""
         x, ids, probs, _, counts = batch
-        return model(x, ids, probs, expert_weights=routed, shared_expert_weights=shared or None,
-                     tokens_per_expert=counts)
+        return model(x, ids, probs, expert_weights=routed, shared_expert_weights=shared, tokens_per_expert=counts)
 
     def _gradients(y, batch):
         """Return the output and all input and expert gradients."""

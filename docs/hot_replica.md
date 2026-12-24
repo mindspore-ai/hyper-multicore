@@ -177,7 +177,7 @@ A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1
 
 A5 MXFP8 默认保存反向所需的中间结果。显存紧张时，可给 `MegaMoeExperts` 传入 `recompute_options=MegaMoeRecomputeOptions(activation=True, permute=True)`，两个选项可以单独开启。融合共享专家时，两项路由重算均可与共享专家的 `shared="none"`、`"activation"` 或 `"full"` 组合。输入重放沿用本次前向的物理路由，额外执行一次 Dispatch。Push 将这次通信和列量化放进反向图，用独立的 BF16 接收区让 X 和 dY 同时在途，所需对称内存按每个工作区的接收行数上限 × 隐藏维度 × 2 字节计算。Pull 仍在反向图启动前重放。共享专家选择 `"full"` 时，反向还需提供共享 FC1 的前向权重。
 
-- `activation=True` 保留 FC1 输出，在反向重新计算所选激活并执行列轴量化。使用 FC2 前概率加权时，同时恢复计算概率梯度所需的未加权激活。
+- `activation=True` 保留 FC1 输出，在反向重做 SwiGLU 和列轴量化。使用 FC2 前概率加权时，同时恢复计算概率梯度所需的未加权激活。
 - `permute=True` 保留本地输入，在反向按前向的映射和分段多做一次 Dispatch 与输入列轴量化。通信开销随实际路由变化。
 
 [选择性重算](mega_moe.md#选择性重算)沿用本次前向的副本落位和接收上限。`bounded_device` 不需要为此读回行数，`exact` 保留原有的前向摘要读取。整层 checkpoint 重新进入前向时仍会重新规划。原属参数及优化器状态留在原属 rank。
@@ -204,6 +204,6 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 ## 诊断、验证与旧接口迁移
 
-- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)。活跃副本支持 Profiler，暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。有关 Atlas A3系列产品 BF16 路径的诊断统计，见 [HotReplica 设计](design/hot_replica_design.md#a3-bf16-资源重算与诊断)。
+- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#资源重算与诊断)。
 - 性能验证应在代表性负载预热后对比无 planner、planner 选原属、活跃副本三路径的完整前反向与 Host 规划开销。
 - 旧独立 Native EP `HotReplica`、`plan_native()`、`source_token_bound`、顶层 `MegaMoePlacementOptions` 及 `MegaMoeExperts(expert_placement=...)` 已退役，统一改用 `MegaMoeTuningOptions(expert_placement=...)`。
