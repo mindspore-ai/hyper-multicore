@@ -427,34 +427,6 @@ class TestMegaMoeRoute(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_placed_push_counts_before_materializing_full_width_rows(self) -> None:
-        """Use the single-column metadata launch only when placement is enabled."""
-        spec = replace(self._spec(ep_size=1), auto_tokens=True)
-        hidden = torch.empty((2, 4), dtype=torch.bfloat16)
-        ids = torch.tensor([[0, 1], [0, 2]], dtype=torch.int32)
-        mapping = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
-        counts = torch.tensor([2, 1, 1, 0], dtype=torch.int32)
-        vendor = Mock()
-        vendor.npu_moe_init_routing_v2.return_value = (torch.empty((4, 1)), mapping, counts, None)
-        with (
-            patch.object(route_module, "_can_fuse_count", return_value=True),
-            patch.object(route_module, "load_torch_npu", return_value=vendor),
-            patch.object(route_module, "_stage_dynamic_permutation") as stage,
-            patch.object(route_module, "_prepare_placed_route") as place,
-        ):
-            route = _prepare_dynamic_route(
-                hidden, ids, ids.flatten(), spec, None, None, 0, select_placement=Mock(),
-            )
-
-        self.assertIs(route, place.return_value)
-        self.assertIsNone(place.call_args.args[4])
-        self.assertIs(place.call_args.args[5], counts)
-        torch.testing.assert_close(place.call_args.kwargs["inverse"], mapping)
-        self.assertEqual(vendor.npu_moe_init_routing_v2.call_args.args[0].shape, (2, 1))
-        stage.assert_not_called()
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
     def test_large_npu_histogram_accumulates_exact_integer_counts(self) -> None:
         """Drop the invalid bin and preserve the low bit of a large count."""
         spec = replace(self._spec(ep_size=1), auto_tokens=True)

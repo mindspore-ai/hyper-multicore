@@ -1,0 +1,127 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "kernel_operator.h"
+#include "../../contracts/mx_launch_descriptor.h"
+#include "../arch_traits.h"
+
+namespace MulticoreRuntime::Arch22 {
+// The format supplies a map in the required addition order. Tile H only.
+// Use the logical interval, since an AIV can execute several restore tasks.
+struct Epilogue {
+  struct Range {
+    uint32_t tokens, width, choices, first, length;
+  };
+
+  __aicore__ static inline void Restore(GM_ADDR rows, GM_ADDR mapping, GM_ADDR shared, GM_ADDR output,
+                                        const Range &range) {
+    if (!range.length) return;
+    Check(range);
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> arena;
+    pipe.InitBuffer(arena, kTile * (kGroup * sizeof(bfloat16_t) + 2 * sizeof(float)));
+    AscendC::GlobalTensor<bfloat16_t> input, result, other;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(rows));
+    result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+    if (shared) other.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(shared));
+    const auto ids = reinterpret_cast<const __gm__ int32_t *>(mapping);
+    auto gather = arena.Get<bfloat16_t>();
+    auto sum = arena.Get<float>()[kGroup * kTile / 2];
+    auto tmp = sum[kTile];
+    for (uint64_t i = range.first; i < range.first + range.length; ++i) {
+      for (uint32_t col = 0; col < range.width; col += kTile) {
+        const uint32_t n = range.width - col < kTile ? range.width - col : kTile;
+        const uint64_t start = i * range.width + col;
+        for (uint32_t k = 0; k < range.choices; k += kGroup) {
+          const uint32_t count = range.choices - k < kGroup ? range.choices - k : kGroup;
+          for (uint32_t j = 0; j < count; ++j) {
+            const uint64_t row = ids[i * range.choices + k + j];
+            if (row >= static_cast<uint64_t>(range.tokens) * range.choices) AscendC::Trap();
+            AscendC::DataCopy(gather[j * n], input[row * range.width + col], n);
+          }
+          AscendC::PipeBarrier<PIPE_ALL>();
+          if (!k) AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
+          for (uint32_t j = k == 0 ? 1 : 0; j < count; ++j) {
+            Add(sum, tmp, gather[j * n], n);
+          }
+          AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        // dX rounds to BF16 before the shared expert's contribution is added.
+        AscendC::Cast(gather, sum, AscendC::RoundMode::CAST_RINT, n);
+        if (shared) {
+          AscendC::DataCopy(gather[kTile], other[start], n);
+          AscendC::PipeBarrier<PIPE_ALL>();
+          AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
+          Add(sum, tmp, gather[kTile], n);
+          AscendC::Cast(gather, sum, AscendC::RoundMode::CAST_RINT, n);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataCopy(result[start], gather, n);
+        AscendC::PipeBarrier<PIPE_ALL>();
+      }
+    }
+    pipe.Destroy();
+  }
+
+ private:
+  static constexpr uint32_t kTile = 4096;
+  static constexpr uint32_t kGroup = 8;
+
+  __aicore__ static inline void Check(const Range &range) {
+    if (range.width == 0 || range.width % 16 || !range.choices || range.first > range.tokens ||
+        range.length > range.tokens - range.first) AscendC::Trap();
+  }
+
+  __aicore__ static inline void Add(AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> tmp,
+                                    AscendC::LocalTensor<bfloat16_t> x, uint32_t n) {
+    AscendC::Cast(tmp, x, AscendC::RoundMode::CAST_NONE, n);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(sum, sum, tmp, n);
+    AscendC::PipeBarrier<PIPE_V>();
+  }
+};
+}  // namespace MulticoreRuntime::Arch22
+
+namespace MulticoreMx {
+using DenseRestore = MulticoreRuntime::Compute<MulticoreRuntime::IndexedArch, MulticoreRuntime::Bf16Traits>::Restore;
+
+struct TokenUnpermuteBlocks {
+  int64_t factor, count;
+};
+
+__aicore__ inline TokenUnpermuteBlocks TileTokenUnpermute(
+    int64_t rows, int64_t, int64_t, int64_t workers, bool) {
+  const int64_t factor = (rows + workers - 1) / workers;
+  return {factor, (rows + factor - 1) / factor};
+}
+
+__aicore__ inline void UnpermuteTokensExpertOrder(GM_ADDR input, GM_ADDR map, GM_ADDR output,
+    uint32_t rows, uint32_t width, uint32_t choices, uint32_t, uint32_t first, uint32_t length, uint32_t) {
+  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length});
+}
+
+__aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR map, GM_ADDR output, uint32_t rows,
+    uint32_t width, uint32_t choices, uint32_t, const TokenUnpermuteBlocks &blocks) {
+  const uint32_t first = AscendC::GetBlockIdx() * blocks.factor;
+  const uint32_t length = rows - first < blocks.factor ? rows - first : blocks.factor;
+  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length});
+}
+
+template <class Task>
+__aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
+                                            const __gm__ MxLaunchDescriptor *launch) {
+  const auto mapping = task.inputs[1].input_position;
+  const auto output = task.outputs[0].input_position;
+  const uint32_t width = launch->hidden, choices = task.task_split_value;
+  const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
+  if (!choices || routes % choices || routes > UINT32_MAX || !task.task_split_num ||
+      launch->buffer_bytes[output] != routes / choices * width * sizeof(bfloat16_t)) AscendC::Trap();
+  const uint32_t rows = routes / choices, worker = task.task_index, workers = task.task_split_num;
+  const uint32_t chunk = rows / workers, remainder = rows % workers;
+  const uint32_t first = worker * chunk + (worker < remainder ? worker : remainder);
+  auto other = task.num_inputs == 3 ? buffers[task.inputs[2].input_position] : nullptr;
+  DenseRestore::Restore(buffers[task.inputs[0].input_position], buffers[mapping], other, buffers[output],
+                        {rows, width, choices, first, chunk + (worker < remainder)});
+}
+}  // namespace MulticoreMx

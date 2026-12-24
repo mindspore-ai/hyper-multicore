@@ -14,6 +14,7 @@
 
 namespace launch_test {
 static bool ordered_sum = false;
+static uint32_t choices = 8;
 static int band_layout = 1;
 int injected_status = 0;
 int last_status = 0;
@@ -32,15 +33,25 @@ static void RecordLaunch(int arch) {
   launch_test::last_status = launch_test::injected_status;
 }
 
-extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
+extern "C" void HmcLaunchTokenRows_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
                                            uint8_t* mapping, uint32_t tokens, uint32_t words,
-                                           bool expand, bool ordered) {
+                                            bool expand, bool ordered, uint32_t choices) {
+  if (choices != launch_test::choices) throw std::logic_error("unexpected number of choices");
   if (ordered != launch_test::ordered_sum) throw std::logic_error("incorrect Top8 reduction order");
   if (!output || !rows || !mapping || tokens != (expand ? 41U : 3U) || blocks != (expand ? 40U : 3U) ||
       (expand ? (words != 128 && words != 2640) : words != 64)) {
     throw std::logic_error("unexpected Top8 launch");
   }
   RecordLaunch(3510);
+}
+
+extern "C" void HmcLaunchTokenRows_arch2201(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
+                                           uint8_t* mapping, uint32_t tokens, uint32_t words,
+                                            bool expand, bool ordered, uint32_t choices) {
+  if (choices != launch_test::choices) throw std::logic_error("unexpected number of choices");
+  if (!ordered || expand || !output || !rows || !mapping || tokens != 3 || blocks != 3 || words != 64)
+    throw std::logic_error("unexpected A3 ordered reduction");
+  RecordLaunch(2201);
 }
 
 static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride,
@@ -122,6 +133,18 @@ extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t) {
   launch_test::selected_arch = 3510;
+  ++launch_test::launch_calls;
+  launch_test::last_status = launch_test::injected_status;
+}
+
+extern "C" void HmcLaunchBoundedIndexedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
+    int32_t compute_rows, int32_t source_token_bound, int32_t, uint8_t* order) {
+  TORCH_CHECK(order != nullptr, "expert order output must be forwarded");
+  launch_test::selected_arch = 2201;
+  launch_test::forwarded_compute_rows = compute_rows;
+  launch_test::forwarded_source_token_bound = source_token_bound;
   ++launch_test::launch_calls;
   launch_test::last_status = launch_test::injected_status;
 }
@@ -213,14 +236,21 @@ void CheckBackwardAllocations() {
   auto like = at::empty({7, 4}, options);
   auto first = at::empty({2, 16, 4}, options), second = at::empty({2, 4, 8}, options);
   using Backward = std::vector<at::Tensor>(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>);
+      int64_t, int64_t, bool, bool, std::optional<at::ScalarType>, const std::optional<at::Tensor>&);
   auto backward = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bf16_backward_buffers", "")
                       .typed<Backward>();
-  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat);
+  const auto gradients = backward.call(like, first, second, 3, 8, true, true, at::kFloat, std::nullopt);
   TORCH_CHECK(gradients.size() == 5 && gradients[0].scalar_type() == at::kFloat &&
               gradients[0].eq(0).all().item<bool>() && gradients[1].eq(0).all().item<bool>() &&
               gradients[2].size(0) == 3 && gradients[3].size(0) == 3 && gradients[4].size(0) == 3,
               "backward allocation or zero-initialization mismatch");
+  const auto meta = options.device(at::kMeta);
+  auto groups = at::empty({2}, meta.dtype(at::kLong));
+  const auto selective = backward.call(at::empty({7, 4}, meta), at::empty({2, 16, 4}, meta),
+      at::empty({2, 4, 8}, meta), 3, 8, false, false, at::kFloat, groups);
+  TORCH_CHECK(selective.size() == 4 && selective[0].scalar_type() == at::kFloat &&
+              selective[0].sizes() == first.sizes() && selective[1].sizes() == second.sizes(),
+              "selective backward allocation must preserve expert geometry");
 }
 
 extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {
@@ -289,6 +319,36 @@ void CheckRouteLaunch(const std::string& mode) {
   }
 }
 
+static void CheckTokenRows(const std::string& operation) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+  using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
+  auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
+                .typed<Transform>();
+  const bool expand = operation == "expand" || operation == "packet";
+  const bool packet = operation == "packet";
+  const int choices = static_cast<int>(launch_test::choices);
+  const int tokens = expand ? 41 : 3;
+  const int width = packet ? 5280 : (expand ? 128 : 64);
+  auto rows = at::empty({tokens * (expand ? 1 : choices), width}, packet ? at::kChar : at::kBFloat16);
+  auto mapping = at::zeros({tokens * choices}, options);
+  at::Tensor result;
+  if (operation == "ordered_six") {
+    using Sum = at::Tensor(const at::Tensor&, const at::Tensor&, int64_t);
+    auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::ordered_route_sum", "").typed<Sum>();
+    result = sum.redispatch(key, rows, mapping, choices);
+  } else if (operation == "ordered_sum") {
+    using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
+    auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
+                   .typed<Sum>();
+    result = sum.redispatch(key, rows, mapping);
+  } else {
+    result = op.redispatch(key, rows, mapping, expand);
+  }
+  if (result.size(0) != tokens * (expand ? choices : 1) || result.size(1) != width ||
+      result.scalar_type() != rows.scalar_type()) throw std::logic_error("invalid token result shape");
+}
+
 int main(int argc, char** argv) {
   if (argc != 4) {
     return 2;
@@ -302,35 +362,18 @@ int main(int argc, char** argv) {
   const std::string operation(argv[3]);
   const bool stable = operation == "capacity_ordered";
   launch_test::band_layout = stable ? 3 : 1;
-  const bool ordered_top8 = operation == "ordered_sum";
-  launch_test::ordered_sum = ordered_top8;
-  const bool top8 = ordered_top8 || operation == "reduce" || operation == "expand" || operation == "packet";
-  const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
+  launch_test::choices = operation == "ordered_six" ? 6 : 8;
+  const bool ordered_rows = operation == "ordered_sum" || operation == "ordered_six";
+  launch_test::ordered_sum = ordered_rows;
+  const bool token_rows = ordered_rows || operation == "reduce" || operation == "expand" || operation == "packet";
+  const bool supported = ((!token_rows || ordered_rows) && launch_test::npu_arch == 2201) ||
+                         launch_test::npu_arch == 3510;
   bool raised = false;
   try {
     const auto options = at::TensorOptions().dtype(at::kInt);
     const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
-    if (top8) {
-      using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
-                    .typed<Transform>();
-      const bool expand = operation == "expand" || operation == "packet";
-      const bool packet = operation == "packet";
-      const int tokens = expand ? 41 : 3;
-      const int width = packet ? 5280 : (expand ? 128 : 64);
-      auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
-      auto mapping = at::zeros({tokens * 8}, options);
-      at::Tensor result;
-      if (ordered_top8) {
-        using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
-        auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
-                       .typed<Sum>();
-        result = sum.redispatch(key, rows, mapping);
-      } else {
-        result = op.redispatch(key, rows, mapping, expand);
-      }
-      if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
-          result.scalar_type() != rows.scalar_type()) return 12;
+    if (token_rows) {
+      CheckTokenRows(operation);
     } else if (operation == "capacity" || stable) {
       using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
           const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -345,7 +388,7 @@ int main(int argc, char** argv) {
       CheckRouteLaunch(operation);
     }
   } catch (const c10::Error& error) {
-    const auto message = top8 ? "Top8 rows require the A5 utility provider"
+    const auto message = token_rows && !ordered_rows ? "Top8 rows require the A5 utility provider"
                               : "unsupported NPU architecture for MoE utility";
     if (!supported && std::string(error.what()).find(message) != std::string::npos &&
         launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
@@ -369,6 +412,12 @@ int main(int argc, char** argv) {
   }
   if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
   return 0;
+}
+
+extern "C" void HmcStageMxReplica_arch2201(
+    unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  throw std::logic_error("unexpected MX command launch");
 }
 
 extern "C" void HmcStageMxReplica_arch3510(

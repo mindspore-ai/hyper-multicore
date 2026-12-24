@@ -28,14 +28,14 @@ import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe import invocation, workspace
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import (
+from hyper_multicore.modules.mega_moe import invocation, transport, workspace
+from hyper_multicore.modules.mega_moe.indexed import (
     backend, execution, replica_backend, replica_execution, replica_graph, shared_expert,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import execute_mxfp8_experts
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.autograd import execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
@@ -966,7 +966,7 @@ def test_replica_shared_input_replay(dispatch, bands, routed, dense_tiler):
     resources.launch_cache = OrderedDict()
     device = torch.device('cpu')
     tilings = shared_expert.prepare_shared_tilings(spec, 4096, device, with_backward=True)
-    with patch.object(replica_backend.shmem, 'debug_state', return_value={'config': {'udma_qp_count': 8}}):
+    with patch.object(transport.shmem, 'debug_state', return_value={'config': {'udma_qp_count': 8}}):
         plan = resources.plan_for_capacity(65536, device, tokens=4096, route_experts=320, row_only_input=True,
                                            packed_input=False, guest_bands=bands, shared_tilings=tilings)
     replay = plan.input_recompute
@@ -1044,10 +1044,11 @@ def _check_replica_push_replay(host, bands):
 
 @pytest.mark.parametrize("home", [0, 8])
 @pytest.mark.parametrize("priority,replay", [(True, "bf16"), (False, "bf16"), (True, "mxfp8")])
-def test_shared_push_fc1_replay_events(home, priority, replay, dense_tiler):
-    """The same shared FC1 producers serve indexed Push with and without guests."""
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_shared_fc1_replay_events(mode, home, priority, replay, dense_tiler):
+    """The same shared FC1 producers serve both indexed directions with and without guests."""
     del dense_tiler
-    spec = replace(_shared_replica_spec("push", 32 * (13 if home else 8), priority=priority, replay=True),
+    spec = replace(_shared_replica_spec(mode, 32 * (13 if home else 8), priority=priority, replay=True),
                    receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype=replay,
                    indexed_home_experts=home, device_replica_planner=bool(home), device_route_token_bound=4096,
                    fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,

@@ -23,7 +23,7 @@ import torch
 from hyper_multicore import MegaMoeExperts
 from hyper_multicore.modules.mega_moe import module as experts_module
 from hyper_multicore.modules.mega_moe.backends import get_backend
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend as mx_backend
+from hyper_multicore.modules.mega_moe.indexed import backend as mx_backend
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 
 

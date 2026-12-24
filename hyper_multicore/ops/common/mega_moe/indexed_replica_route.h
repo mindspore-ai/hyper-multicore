@@ -7,6 +7,7 @@
 namespace MulticoreMx::route {
 // An empty plan keeps the original expert order. Fill only the physical
 // count table, without materializing per-expert cuts or source start arrays.
+#if HMC_INDEXED_SCALED
 __simt_vf__ __launch_bounds__(256) inline void PadReplicaCounts(
     Global source, Global dest, int ep, int pitch, int columns, int home, int lane, int lanes) {
   const int width = columns / ep;
@@ -24,6 +25,23 @@ __simt_vf__ __launch_bounds__(256) inline void PadReplicaCounts(
     }
   }
 }
+
+#else
+__aicore__ inline void PadReplicaCounts(GM_ADDR source, GM_ADDR dest, int ep, int pitch, int columns,
+                                        int home, int lane, int lanes) {
+  const int width = columns / ep;
+  AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, kScratchWords);
+  for (int row = lane; row < ep; row += lanes) {
+    const int offset = row * pitch * sizeof(int32_t);
+    metadata::Load(data, source + offset, kHeader + ep * home);
+    for (int e = columns - 1; e >= 0; --e) {
+      const int n = e % width < home ? data.GetValue(kHeader + e / width * home + e % width) : 0;
+      data.SetValue(kHeader + e, n);
+    }
+    metadata::Store(dest + offset, data, columns + kHeader);
+  }
+}
+#endif
 
 // The normal indexed Push prologue publishes a logical histogram. Keep its
 // records unchanged and map each physical transfer back to a logical span.
@@ -64,7 +82,7 @@ struct IndexedReplicaRoute {
     const auto config = reinterpret_cast<Global>(nodes);
     percent = config[ep];
     if (percent < 100 || (moon && (config[ep + 1] != metadata::kMoonEP ||
-                                  slots != home || topk != 8 || percent != 200))) AscendC::Trap();
+                                  slots != home || topk > 512 || percent != 200))) AscendC::Trap();
   }
 
   __aicore__ inline void CheckScratch() const {
@@ -92,9 +110,13 @@ struct IndexedReplicaRoute {
     limit = decision.GetValue(0);
     active = decision.GetValue(1) != 0;
     if (!active) {
+#if HMC_INDEXED_SCALED
       asc_vf_call<PadReplicaCounts>(dim3(kThreads), reinterpret_cast<Global>(input),
           reinterpret_cast<Global>(wire), ep, pitch, columns, home, lane, lanes);
       AscendC::PipeBarrier<PIPE_ALL>();
+#else
+      PadReplicaCounts(input, wire, ep, pitch, columns, home, lane, lanes);
+#endif
       return;
     }
     for (int src = lane; src < ep; src += lanes)
@@ -103,9 +125,10 @@ struct IndexedReplicaRoute {
   }
 
   __aicore__ inline void OffsetsFor(const LocalRoute &local, int lane, int lanes) const {
+    const int stride = (columns + 31) / 32 * 32;
+#if HMC_INDEXED_SCALED
     if (lane >= ep) return;
     AscendC::LocalTensor<int32_t> errors(AscendC::TPosition::VECCALC, 0, kScratchWords);
-    const int stride = (columns + 31) / 32 * 32;
     asc_vf_call<ParallelMetadata>(dim3(kThreads), reinterpret_cast<Global>(wire),
         reinterpret_cast<Offsets>(local.args[ROUTE_OFFSETS]), local.Data(ROUTE_SIZES), ep, columns, rank,
         hidden, pitch, stride, lane, lanes, bound, topk, local.slots / topk, limit,
@@ -113,6 +136,14 @@ struct IndexedReplicaRoute {
     AscendC::PipeBarrier<PIPE_ALL>();
     for (int i = 0; i < kThreads; ++i)
       if (errors.GetValue(i)) AscendC::Trap();
+#else
+    const int group = MetadataGroup(ep, columns, stride, pitch);
+    if (!group) AscendC::Trap();
+    metadata::IndexedRouteValidation validation{{limit, local.slots / topk, topk, bound}, active ? starts : nullptr};
+    metadata::BuildMetadata<false>(wire, local.args[ROUTE_OFFSETS], local.args[ROUTE_SIZES], ep, columns, rank,
+        hidden, stride, group, (ep + group - 1) / group, MX_ROUTE_UB_BYTES, pitch, kHeader, validation,
+        nullptr, nullptr, 0, nullptr, nullptr, 0, lane, lanes);
+#endif
   }
 };
 }  // namespace MulticoreMx::route

@@ -121,7 +121,6 @@ def hot_replica_bf16_paths(identifier: str, backend: str) -> dict[str, str]:
         "soc": HOT_REPLICA_BF16_TARGETS[backend][0],
         "kernels": f"shmem/lib/{backend}/hot_replica/libhmc_hot_replica_kernels.so",
         "bridge": f"adapters/{identifier}/shmem/{backend}/hot_replica/_hot_replica_shared_bridge.so",
-        "planner": HOT_REPLICA_HOST_PLANNER,
     }
 
 
@@ -149,12 +148,10 @@ def _validate_replica_adapter(root: Path, identifier: str, backend: str, archite
     if isinstance(replica, dict):
         # Older compatible adapters can omit the native planner and package the A3 allocator instead.
         legacy_planner = f"adapters/{identifier}/shmem/{backend}/hot_replica/_replica_host.so"
-        if replica.get("planner") == legacy_planner:
-            expected["planner"] = legacy_planner
-        elif "planner" not in replica:
-            expected.pop("planner")
-            if backend == "arch22" and "allocator" in replica:
-                expected["allocator"] = f"adapters/{identifier}/shmem/arch22/hot_replica/_a3_allocator.so"
+        if replica.get("planner") in (legacy_planner, HOT_REPLICA_HOST_PLANNER):
+            expected["planner"] = replica["planner"]
+        elif backend == "arch22" and "allocator" in replica:
+            expected["allocator"] = f"adapters/{identifier}/shmem/arch22/hot_replica/_a3_allocator.so"
     if replica != expected or expected["soc"] not in architecture.get("soc_list", []):
         raise ValueError("Invalid HotReplica adapter capability or artifact paths")
     for key in (key for key in expected if key != "soc"):

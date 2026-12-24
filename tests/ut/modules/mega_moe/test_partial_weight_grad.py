@@ -22,7 +22,7 @@ from dataclasses import replace
 import pytest
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.tasks.gmm_mxfp8 import MxGmmDescriptor, MX_GMM_OUTPUT_FP32

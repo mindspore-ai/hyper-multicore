@@ -25,7 +25,7 @@
 namespace MulticoreMx {
 
 constexpr uint32_t MX_TOKEN_WAVE_MAGIC = 0x4D585756;  // MXWV
-constexpr uint32_t MX_TOKEN_WAVE_VERSION = 7;
+constexpr uint32_t MX_TOKEN_WAVE_VERSION = 8;
 constexpr uint32_t MX_TOKEN_WAVE_GROUPS = 3;
 constexpr uint32_t MX_TOKEN_WAVE_FIX_SLOTS = 4;
 constexpr uint32_t MX_TOKEN_WAVE_PACKED = 1U << 31;

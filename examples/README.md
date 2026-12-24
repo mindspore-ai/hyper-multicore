@@ -35,6 +35,23 @@
 该示例用于验证基础前反向及通信路径，不作为数值精度或性能验收（输出中的 `performance_acceptance` 为 `false`）。
 默认 `--warmup=0`、`--iterations=1`；增加这两个参数可进行预热和重复采样。
 
+### 验证热点专家副本
+
+在 Atlas A3 或 Ascend 950 上，可以用同一个脚本验证 [HotReplica](../docs/hot_replica.md)。两张卡各有 4 个原属专家。以下命令让所有 token 都选中第一张卡的 0、1 号专家，输入上界为每卡 128 个 token。两种规划器都在 FC2 前应用路由概率。
+
+```bash
+(
+    set -e
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    python -m torch.distributed.run --standalone --nproc-per-node=2 mega_moe_minimal.py \
+        --planner hot_replica --dispatch-mode push --active-experts 2 --token-bound 128
+    python -m torch.distributed.run --standalone --nproc-per-node=2 mega_moe_minimal.py \
+        --planner moonep --dispatch-mode pull --active-experts 2 --token-bound 128
+)
+```
+
+省略 `--token-bound` 时按本次实际落位准备空间。省略 `--active-experts` 时在所有专家之间轮转。脚本只检查前反向可以完成，不要求两种规划器产生相同的物理布局。
+
 ## 已有模块与权重迁移
 
 以下片段使用已加载的原模块和真实模型输入，EP 组、模块替换及跨层状态由原模型提供。

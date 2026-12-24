@@ -63,3 +63,12 @@ __aicore__ inline void SortTokenRoutes(GM_ADDR ids, GM_ADDR scratch, int64_t rou
 }
 
 }  // namespace MulticoreMx
+
+namespace MulticoreRuntime::Arch35 {
+struct RouteIndices {
+  template <class Id>
+  __aicore__ static inline void Sort(GM_ADDR ids, GM_ADDR scratch, int64_t routes, int64_t workers) {
+    MulticoreMx::SortTokenRoutes<Id>(ids, scratch, routes, workers);
+  }
+};
+}  // namespace MulticoreRuntime::Arch35

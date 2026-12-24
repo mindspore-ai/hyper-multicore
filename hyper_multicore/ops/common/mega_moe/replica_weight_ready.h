@@ -8,10 +8,25 @@
 #include "runtime/cycle_trace_recorder.h"
 #include "runtime/runtime_config.hpp"
 
+// MX shares the mapped FP32 adder, but has its own launch record and return protocol.
+// Keep BF16-only code out of both MX translation units.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201 || __NPU_ARCH__ == 3510) && \
+    !defined(HMC_MX_INDEXED_FORWARD) && !defined(HMC_MX_INDEXED_BACKWARD)
+#define HMC_BF16_REPLICA_ENABLED 1
+#else
+#define HMC_BF16_REPLICA_ENABLED 0
+#endif
+
 namespace MulticoreMoE {
 
 using MulticoreRuntime::kReplicaFlagLineBytes;
 using MulticoreRuntime::WaitReplicaEpoch;
+
+// Match the first consumer in both BF16 and MXFP8. Forward begins
+// with FC1 (W13) and backward begins with the activation gradient (W2).
+__aicore__ inline uint32_t ReplicaProjection(bool backward, uint32_t index) {
+  return backward ? 1 - index : index;
+}
 
 // Each pair is W13 then W2. Keep in sync with MegaMoE's diagnostic stage names.
 enum class ReplicaTraceStage : uint32_t {
@@ -21,6 +36,7 @@ enum class ReplicaTraceStage : uint32_t {
   OWNER_DRAIN = 0x10106,
   ACK_PUBLISH = 0x10108,
   GUEST_ACK_WAIT = 0x1010a,
+  WEIGHT_PUT = 0x1010c,
 };
 
 __aicore__ inline uint64_t ReplicaTraceCycle(const MulticoreRuntime::CycleTraceRecorder *trace) {
@@ -69,13 +85,14 @@ struct ReplicaLaunch {
   uint64_t magic, home, epoch;
   uint64_t ready[2], local[2], guest[2];
   uint64_t gradient;
+  uint64_t role, bases, area, done;
 };
 constexpr uint64_t kReplicaLaunch = 0x4d4f4f4e45505752ULL;
-constexpr uint32_t kReplicaLaunchVersion = 1;
-static_assert(sizeof(ReplicaLaunch) == 80);
+constexpr uint32_t kReplicaLaunchVersion = 2;
+static_assert(sizeof(ReplicaLaunch) == 112);
 
 __aicore__ inline const __gm__ ReplicaLaunch *GetReplicaLaunch(GM_ADDR runtime, GM_ADDR tiling) {
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+#if HMC_BF16_REPLICA_ENABLED
   using MulticoreRuntime::ATOMIC_ADD_VALUE_LEN;
   using MulticoreRuntime::RuntimeHeader;
   using MulticoreRuntime::WorkerQueue;

@@ -12,7 +12,7 @@ from hyper_multicore import shmem
 from hyper_multicore.torch import ops as multicore_ops
 
 if TYPE_CHECKING:
-    from ..backends.mxfp8.weights import MXFP8PhysicalWeight
+    from ..indexed.weights import MXFP8PhysicalWeight
     from .placement import _LoweredPlacement
 
 
