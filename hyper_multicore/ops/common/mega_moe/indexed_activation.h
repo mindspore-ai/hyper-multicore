@@ -191,7 +191,7 @@ __aicore__ inline bool NeedsJointWeight(GM_ADDR *inputs, const __gm__ MxLaunchDe
   if (inputs[x] != inputs[y]) AscendC::Trap();
   if (x != 0 || y != 20) return false;
   // Indexed Push has already applied the FP32 weight during the copy.
-  return !(IsIndexedPush(launch->version) && launch->hidden <= 8192);
+  return !UseJointSourceWeight(launch->version, launch->joint_stride, launch->hidden);
 }
 
 __aicore__ inline void CheckJointWindow(const MxQuantDescriptor &r, int64_t row_begin, int64_t row_count) {
