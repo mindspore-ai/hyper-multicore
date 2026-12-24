@@ -423,8 +423,19 @@ CANN和HP日志共用SHMEM原生sink，由它统一补充时间戳、级别、TI
 PE编号，不一定等于Torch global rank；归属未知时省略rank。初始化消息中的`NPU device N`是当前进程可见的
 ACL逻辑设备编号，不表示机器上的物理卡号。HP初始化失败汇总行保留符号化Native错误名、数值码
 和精简HBM快照，但不嵌入`cann_detail`；原始CANN日志、异常和`debug_state()`提供完整诊断。
-在 INFO 及 DEBUG 级别，Runtime 在调用 `aclshmemx_init_attr` 前记录 `[Initialize|CannCall] aclshmemx_init_attr enter`，
-成功返回后记录 `[Initialize|CannCall] aclshmemx_init_attr ok`。调用失败时保留 ERROR 日志。
+
+启动进程前将 `SHMEM_LOG_LEVEL` 设为 `INFO` 或 `DEBUG`，按同一 PID、同一次初始化的顺序查看以下记录。
+
+| HMC 日志 | 已到达的位置 |
+| --- | --- |
+| `[Initialize\|Prepare]` | 已确定逻辑设备和组内 PE，即将配置 SHMEM 初始化参数。 |
+| `[Initialize\|CannCall] aclshmemx_init_attr enter` | 参数准备完毕，下一步调用 SHMEM 初始化接口。 |
+| `[Initialize\|CannCall] aclshmemx_init_attr ok` 或 `failed` | 接口已返回，`rc` 为原始返回码，`elapsed_us` 为本次调用耗时（微秒）。失败时另有 ERROR 汇总。 |
+| `[Initialize\|Complete]` | HMC 已完成初始化，Runtime 进入 Ready 状态。 |
+
+若最后一条 HMC 初始化日志是 `enter`，请对照同一 PID 的 SHMEM bootstrap 日志或线程栈确认是否已进入 SHMEM。
+UDMA 建链进度可查看 plog 中的 `PrintChannelStatusDistribution`。仅凭缺少返回记录无法判断故障方。
+
 `SHMEM_LOG_LEVEL=DEBUG`时，
 `shmem.empty`额外记录直接调用点，可结合`allocation_base`定位泄漏来源。
 
