@@ -41,11 +41,18 @@ import sys
 import hyper_multicore
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeTuningOptions, PlacementRequest,
+    HotReplicaPlanner, MegaMoeTuningOptions,
 )
 import hyper_multicore.experimental as experimental
-assert isinstance(HotReplicaPlanner(), BasePlanner)
-assert ExpertPlacement and PlacementRequest
+from hyper_multicore import MegaMoeRoutingOptions, MoonEPPlanner
+assert hyper_multicore.HotReplicaPlanner is HotReplicaPlanner
+assert MoonEPPlanner is experimental.MoonEPPlanner
+assert {"HotReplicaPlanner", "MoonEPPlanner", "MegaMoeRoutingOptions"}.isdisjoint(experimental.__all__)
+assert {"BasePlanner", "PlacementRequest", "ExpertPlacement"}.isdisjoint(experimental.__all__)
+assert MegaMoeRoutingOptions(planner=MoonEPPlanner()).token_bound is None
+assert not hasattr(hyper_multicore, 'BasePlanner')
+assert not hasattr(HotReplicaPlanner(), "plan")
+assert not hasattr(experimental, "ExpertPlacement")
 assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
 assert not hasattr(hyper_multicore, 'BasePlanner')
@@ -78,11 +85,13 @@ assert 'torch_npu' not in sys.modules
         """
         self.assertCountEqual(multicore.__all__, [
             "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+            "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
             "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])
         self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
         for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
+                     "MegaMoeRoutingOptions", "HotReplicaPlanner", "MoonEPPlanner",
                      "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))
         for name in ("MhcState", "MegaMhcOutput", "GateOutput", "GateBackend"):

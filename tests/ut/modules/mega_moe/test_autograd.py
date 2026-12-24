@@ -26,13 +26,13 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
-from hyper_multicore import MegaMoeExperts
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.diagnostics import MegaKernelDiagnostics
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import graph as graph_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
 from hyper_multicore.modules.mega_moe.backends.graph import register_executor
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fx
+from hyper_multicore.modules.mega_moe.indexed import fx
 from tests.common.mark_utils import arg_mark
 
 
@@ -245,6 +245,27 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(tuple(placeholder.shape), (1, 4))
         self.assertNotEqual(placeholder.data_ptr(), 0)
 
+    def test_fp32_weight_views_preserve_shape_and_native_storage(self) -> None:
+        """Both EIO transposed inputs and EOI roots reach GMM in contiguous BF16."""
+        w = torch.randn(2, 6, 4)
+        for layout, weight in [("EOI", w), ("EIO", w.transpose(1, 2))]:
+            plan = SimpleNamespace(spec=SimpleNamespace(expert_weight_layout=layout))
+            operand = function_module._native_weight_operand(weight, plan)
+            self.assertTrue(operand.is_contiguous())
+            torch.testing.assert_close(operand, weight.bfloat16(), atol=0, rtol=0)
+
+    def test_fp32_conversion_runs_after_claim_and_releases_workspace_on_failure(self) -> None:
+        """A failed conversion must not leave a Push workspace leased."""
+        spec = SimpleNamespace(hidden_size=8, top_k=1, apply_probs_before_fc2=False, auto_tokens=True)
+        plan, workspace = SimpleNamespace(spec=spec), Mock()
+        weight = Mock(dtype=torch.float32)
+        weight.bfloat16.side_effect = RuntimeError("failed to cast expert weights")
+        with self.assertRaisesRegex(RuntimeError, "failed to cast"):
+            _MegaMoeFunction.forward(Mock(), torch.empty(4, 8), weight, weight, Mock(), plan,
+                                     workspace, None, None, False)
+        workspace.claim.assert_called_once_with()
+        workspace.release.assert_called_once_with(stream=workspace.lease_stream)
+
     def test_eoi_weight_operands_and_gradients_keep_contiguous_layout(self) -> None:
         """Native EOI operands and gradients already match the parameter storage layout."""
         spec = SimpleNamespace(
@@ -254,8 +275,8 @@ class TestMegaMoeFunction(unittest.TestCase):
             intermediate_size=3,
         )
         plan = SimpleNamespace(spec=spec)
-        gate_up = torch.empty(2, 6, 4)
-        down = torch.empty(2, 4, 3)
+        gate_up = torch.empty(2, 6, 4, dtype=torch.bfloat16)
+        down = torch.empty(2, 4, 3, dtype=torch.bfloat16)
         self.assertIs(function_module._native_weight_operand(gate_up, plan), gate_up)
         self.assertIs(function_module._native_weight_operand(down, plan), down)
 
@@ -301,7 +322,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         Expectation: Backward unpacks saved tensors once.
         """
         tensors = tuple(torch.ones(1) for _ in range(14))
-        context = Mock()
+        context = Mock(replay_capacity=None)
         context.weight_binding = None
         context.has_unpermute = False
         context.needs_input_grad = (False,) * 9
@@ -413,7 +434,8 @@ class TestMegaMoeFunction(unittest.TestCase):
     def _check_deferred_backward(self, *, permuted: bool, input_grad: bool = True,
                                 vary_tokens: bool = False, replay: bool = False) -> None:
         """Exercise delayed backward with an optional input permutation boundary."""
-        spec = SimpleNamespace(apply_probs_before_fc2=False, hidden_size=4, intermediate_size=2, rank_id=0,
+        spec = SimpleNamespace(recompute=MegaMoeRecomputeOptions(), apply_probs_before_fc2=False,
+                               hidden_size=4, intermediate_size=2, rank_id=0,
                                ep_size=2, num_experts=4, local_num_tokens=2, top_k=2,
                                dispatch_mode="push", expert_weight_layout="EIO", auto_tokens=False)
         plan = SimpleNamespace(

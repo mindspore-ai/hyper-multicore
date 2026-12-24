@@ -43,13 +43,50 @@ __aicore__ inline void OrderedDx(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t
   }
 }
 
+// Match the full-load PermuteGrad provider. Keep one vector of H live
+// when summing adjacent pairs so both gather banks fit the worker's UB.
+__aicore__ inline void GroupedDx(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t width, uint16_t choices) {
+  const uint16_t columns = width / 64;
+  const uint16_t quartets = choices / 4;
+  __VEC_SCOPE__ {
+    Reg::MaskReg valid = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    for (uint16_t col = 0; col < columns; ++col) {
+      Reg::RegTensor<Data> x;
+      Reg::RegTensor<float> sum, a, b, c, d;
+      Reg::Duplicate(sum, 0.0f);
+      for (uint16_t group = 0; group < quartets; ++group) {
+        const uint32_t offset = group * 4 * width + col * 64;
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + offset);
+        Reg::Cast<float, Data, kWiden>(a, x, valid);
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + offset + width);
+        Reg::Cast<float, Data, kWiden>(b, x, valid);
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + offset + 2 * width);
+        Reg::Cast<float, Data, kWiden>(c, x, valid);
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + offset + 3 * width);
+        Reg::Cast<float, Data, kWiden>(d, x, valid);
+        Reg::Add(a, a, b, valid);
+        Reg::Add(c, c, d, valid);
+        Reg::Add(a, a, c, valid);
+        Reg::Add(sum, sum, a, valid);
+      }
+      for (uint16_t j = quartets * 4; j < choices; ++j) {
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + j * width + col * 64);
+        Reg::Cast<float, Data, kWiden>(a, x, valid);
+        Reg::Add(sum, sum, a, valid);
+      }
+      Reg::Cast<Data, float, kRound>(x, sum, valid);
+      Reg::StoreAlign<Data, Reg::StoreDist::DIST_PACK_B32>(out + col * 64, x, valid);
+    }
+  }
+}
+
 struct TokenRange {
   uint32_t hidden, choices, routes, begin, length;
 };
 
 // One worker owns all choices for its tokens. The previous store can overlap
 // the next gather. Keep the output at a fixed offset, even on a short tile.
-template <bool shared>
+template <bool shared, bool fullLoad = false>
 __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR output, TokenRange range) {
   using AscendC::DataCopy;
   using AscendC::DataCopyExtParams;
@@ -105,8 +142,16 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
       SetFlag<HardEvent::MTE2_V>(bank);
       if (t >= 2) WaitFlag<HardEvent::MTE3_V>(bank);
       WaitFlag<HardEvent::MTE2_V>(bank);
-      OrderedDx<shared>(reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ Data *>(data.GetPhyAddr()), width, choices);
+      auto values = reinterpret_cast<__ubuf__ Data *>(data.GetPhyAddr());
+      auto reduced = reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr());
+      if constexpr (fullLoad) {
+        // Match aclnnMoeTokenPermuteGrad's four-way FP32 sums. Shared dX
+        // is added by the caller after rounding the routed result to BF16.
+        static_assert(!shared);
+        GroupedDx(reduced, values, width, choices);
+      } else {
+        OrderedDx<shared>(reduced, values, width, choices);
+      }
       if (t + 2 < steps) SetFlag<HardEvent::V_MTE2>(bank);
       SetFlag<HardEvent::V_MTE3>(bank);
       WaitFlag<HardEvent::V_MTE3>(bank);
@@ -116,8 +161,8 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
     PipeBarrier<PIPE_ALL>();
   }
 }
-// Indexed Push validates a one-to-one map of all local routes. Other
-// transports may carry padding sentinels and keep the original provider.
+// Gather requires a live, one-to-one source map. Its input excludes any
+// padding in the symmetric allocation on the Pull path.
 __aicore__ inline bool Supports(uint64_t hidden, uint64_t choices, uint64_t routes) {
   return hidden > 0 && hidden <= INT32_MAX && hidden % 64 == 0 && choices <= 16 && routes <= INT32_MAX;
 }

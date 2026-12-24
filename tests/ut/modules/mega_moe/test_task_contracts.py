@@ -61,6 +61,20 @@ class TestTaskContracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "QP"):
                 pack_mx_gradient_return(*args, count)
 
+    def test_mapped_replica_records(self):
+        """MTE retains per-expert producer fences and omits staging and queue IDs."""
+        placement = SimpleNamespace(borrowed_capacity=1, copies=torch.full((8, 1), -1, dtype=torch.int32))
+        events = tuple(range(60, 67))
+        storage = MXGradientStorage(256, 512, 768, 1024, 1280, 0, 0)
+        args = placement, 2, 6, events, 5120 * 3584, storage, 21, None
+        record = pack_mx_gradient_return(*args, indexed=True)
+        words = struct.unpack("<23Q", record)
+        self.assertEqual(words[12:16], (0, 0, 4, 23))
+        self.assertEqual(words[16:], events)
+        self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 26))
+        with self.assertRaisesRegex(ValueError, "four unowned"):
+            pack_mx_gradient_return(*args)
+
     @staticmethod
     def spec(mode: str = "push", weighted: bool = True) -> MegaMoeSpec:
         """Build one small validated topology for the production plan compiler."""

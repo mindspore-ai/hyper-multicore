@@ -29,7 +29,9 @@ from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
 from ...probability import PROBABILITY_PLANES, probability_stride
+from .operands import _kernel_workspace, _native_source, _workspace_tensor
 from .plan import MegaMoePlan, record_plan_stream
+from .replay import replay_saved, save_replay_inputs
 from ...route import PreparedTopKRoute, RouteMetadata, restore_topk_output
 from ...workspace import MegaMoeWorkspace
 
@@ -97,13 +99,6 @@ class _BackwardExecution:
     intermediates: _BackwardIntermediates
 
 
-def _workspace_tensor(tensor: Any | None, name: str) -> Any:
-    """Return an initialized workspace tensor or raise an invariant error."""
-    if tensor is None:
-        raise RuntimeError(f"MegaMoe workspace {name} is not initialized.")
-    return tensor
-
-
 def _dispatch_and_source(spec: Any, workspace: Any, rows: Any, capacity: int,
                          dispatch: Any | None = None) -> tuple[Any, Any]:
     """Select transport storage while retaining a source-ready stream dependency."""
@@ -117,13 +112,6 @@ def _dispatch_and_source(spec: Any, workspace: Any, rows: Any, capacity: int,
     return dispatch, source
 
 
-def _kernel_workspace(workspace: MegaMoeWorkspace, spec: Any) -> torch.Tensor:
-    """Use the reserved native scratch port for declared probability planes."""
-    if spec.apply_probs_before_fc2:
-        return workspace.probabilities(spec).raw
-    return _workspace_tensor(workspace.gmm_workspace, "gmm_workspace")
-
-
 def _stage_probabilities(
     workspace: MegaMoeWorkspace, mapping: torch.Tensor, probs: torch.Tensor, spec: Any,
 ) -> None:
@@ -135,8 +123,10 @@ def _stage_probabilities(
             mapping.view(-1, 1), probs.reshape(-1))
 
 
-def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k: int) -> torch.Tensor:
-    """The transpose of token expansion sums Top-K rows without weighting again."""
+def _restore_unweighted_output(rows: torch.Tensor, mapping: torch.Tensor, top_k: int, binding=None) -> torch.Tensor:
+    """Use the same reduction order for the output and the input gradient."""
+    if binding is not None and binding.ordered_reduction:
+        return multicore_ops.ordered_route_sum(rows, mapping, top_k)
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // top_k, top_k)
 
 
@@ -202,10 +192,9 @@ def _allocate_backward_intermediates(
     if grad_output.device.type == "npu":
         buffers = multicore_ops.bf16_backward_buffers(
             grad_output, weight1, weight2, capacity, spec.intermediate_size,
-            reusable_dispatch is None, group_list is None, weight_grad_dtype)
+            reusable_dispatch is None, group_list is None, weight_grad_dtype,
+            None if all_experts_active else group_list)
         grad_weight1, grad_weight2, act_grad, swiglu_grad = buffers[:4]
-        if group_list is not None and not all_experts_active:
-            multicore_ops.zero_empty_expert_gradients(grad_weight1, grad_weight2, group_list)
         gate_dx = buffers[4] if reusable_dispatch is None else reusable_dispatch
         return _BackwardIntermediates(grad_weight1, grad_weight2, act_grad, swiglu_grad, gate_dx)
     if group_list is None:
@@ -237,7 +226,9 @@ def _allocate_backward_intermediates(
 
 
 def _native_weight_operand(weight: torch.Tensor, plan: MegaMoePlan) -> torch.Tensor:
-    """Prepare one expert operand without copying native EOI storage."""
+    """Cast inside the autograd boundary so FP32 roots retain FP32 gradients."""
+    if weight.dtype == torch.float32:
+        weight = weight.bfloat16()
     if plan.spec.expert_weight_layout == "EOI":
         return weight
     return weight.contiguous()
@@ -295,6 +286,7 @@ def _prepare_backward_execution(
     saved: _SavedBackwardState,
     grad_output: Any,
     *, owner_weights: tuple[torch.Tensor, ...] | None = None,
+    root_dtype: torch.dtype | None = None,
 ) -> _BackwardExecution:
     """Resolve workspace, event counters, and intermediate tensors for backward."""
     dispatch = (torch.empty_like(saved.dispatch) if plan.spec.dispatch_mode == "pull"
@@ -317,8 +309,8 @@ def _prepare_backward_execution(
             grad_output,
             *weights,
             dispatch[:saved.dispatch.shape[0]] if plan.reuse_backward_dispatch else None,
-            weight_grad_dtype=(plan.weight_grad_dtype if owner_weights is None
-                               else weights[0].dtype),
+            weight_grad_dtype=(root_dtype if owner_weights is not None and plan.spec.architecture == 2201
+                               else plan.weight_grad_dtype),
             group_list=groups,
             all_experts_active=bool(saved.all_experts_active.item()),
         ),
@@ -338,9 +330,7 @@ def _restore_input_gradient(ctx: Any, grad_x: Any, permutation_inputs: tuple[Any
         return grad_x[:0].clone()
     # Consume the shared gradient before release records completion.
     # The permutation gradient owns its reduced [T, H] output.
-    return multicore_ops.moe_token_permute_grad(
-        grad_x, unpermute_mapping, ctx.token_rows, spec.top_k
-    )
+    return _restore_unweighted_output(grad_x, unpermute_mapping, spec.top_k, ctx.weight_binding)
 
 
 def _save_forward_state(
@@ -352,6 +342,7 @@ def _save_forward_state(
     metadata: RouteMetadata,
     permutation_inputs: tuple[Any, ...],
     topk_weights: torch.Tensor | None,
+    original_input: torch.Tensor,
 ) -> Any:
     """Restore the owned output and save its backward state in the existing call."""
     spec = plan.spec
@@ -359,7 +350,9 @@ def _save_forward_state(
     if not spec.apply_probs_before_fc2:
         output = output.clone()
     intermediates = execution.intermediates
-    if spec.dispatch_mode == "pull":
+    if spec.recompute.permute:
+        saved_dispatch = original_input
+    elif spec.dispatch_mode == "pull":
         saved_dispatch = execution.dispatch
     else:
         # Combine has consumed down_proj before SHMEM dispatch is reused.
@@ -371,17 +364,18 @@ def _save_forward_state(
             permutation_inputs += (output, probs)
         ctx.topk_dtype = topk_weights.dtype
         if spec.apply_probs_before_fc2:
-            output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
+            output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k, ctx.weight_binding)
         elif ctx.source_rows:
             output = load_torch_npu().npu_moe_token_unpermute(output, permutation_inputs[0], probs=probs)
         else:
             output = output[:0]
     ctx.plan = plan
     ctx.workspace = workspace
+    activation = save_replay_inputs(ctx, metadata.expert_capacity, intermediates.activation)
     ctx.save_for_backward(
         saved_dispatch,
         intermediates.up_proj,
-        intermediates.activation,
+        activation,
         *owner_weights,
         *_backward_route_tensors(metadata),
         *permutation_inputs,
@@ -429,7 +423,7 @@ def _diagnostic_runtime(runtime, ordinary, extended):
 
 
 def _replica_trace_tags(plan, binding):
-    if binding is None or not binding.fused:
+    if binding is None:
         return None
     ep_rank = plan.spec.rank_id
     return {
@@ -437,7 +431,7 @@ def _replica_trace_tags(plan, binding):
         "replica_ep_rank": str(ep_rank),
         "replica_home_slots": str(binding.pool.local_experts),
         "replica_physical_slots": str(plan.spec.local_experts),
-        "replica_guest_experts": ",".join(map(str, binding.placement.copies_by_rank[ep_rank])),
+        "replica_guest_experts": "device",
     }
 
 
@@ -608,19 +602,13 @@ def _launch_backward_kernel(
         )
 
 
-def _native_source(tensor: torch.Tensor) -> torch.Tensor:
-    """Keep a non-null ABI pointer and preserve empty symmetric source storage."""
-    if tensor.shape[0] == 0:
-        row_elements = tensor.shape[1]
-        required_bytes = (tensor.storage_offset() + row_elements) * tensor.element_size()
-        if tensor.untyped_storage().nbytes() >= required_bytes:
-            # Pull derives remote addresses from this local symmetric base even on empty ranks.
-            return tensor.as_strided((1, row_elements), (row_elements, 1))
-        return tensor.new_empty((1, tensor.shape[1]))
-    return tensor.contiguous()
+def _release_forward_binding(binding: Any, launched: bool) -> None:
+    """Discard pending fused transfers if the forward kernel never launched."""
+    if not launched:
+        binding.pool.pipeline.invalidate()
+    binding.release()
 
 
-# Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
 def _validate_forward_probabilities(spec, permutation, topk_weights):
     """Check the selected probability placement before leasing a workspace."""
     if topk_weights is not None and (
@@ -632,6 +620,7 @@ def _validate_forward_probabilities(spec, permutation, topk_weights):
         raise ValueError("Pre-FC2 weighting requires the original Top-K probabilities and permutation.")
 
 
+# Torch declares variadic autograd hooks; concrete functions use operator-specific signatures.
 class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
     """Autograd bridge for the in-place forward/backward custom ops."""
 
@@ -672,10 +661,11 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         spec = plan.spec
         _validate_forward_probabilities(spec, permutation, topk_weights)
         metadata = route.for_kernel(spec.hidden_size)
+        original_input = routed_tokens
         permutation_inputs = ()
         if permutation is not None:
             routed_tokens, _, unpermute_mapping = permutation
-            if ctx.needs_input_grad[0] or topk_weights is not None:
+            if ctx.needs_input_grad[0] or topk_weights is not None or spec.recompute.permute:
                 permutation_inputs = (unpermute_mapping,)
         ctx.source_rows = routed_tokens.shape[0]
         ctx.token_rows = ctx.source_rows // spec.top_k
@@ -690,12 +680,16 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
             workspace.claim()
         execution = None
         ctx.weight_binding = weight_binding
-        owner_weights = weight1, weight2
+        ctx.root_dtype = weight1.dtype
         acquired = False
         launched = False
         try:
-            if weight_binding is not None:
-                weight1, weight2 = weight_binding.acquire(owner_weights)
+            owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
+            if weight_binding is None:
+                weight1, weight2 = owner_weights
+            else:
+                fresh_cast = weight1.dtype == weight2.dtype == torch.float32
+                weight1, weight2 = weight_binding.acquire(owner_weights, fresh_cast=fresh_cast)
                 acquired = True
             # Dispatch and combine overwrite disjoint route ranges before consumers run.
             capacity = metadata.expert_capacity
@@ -715,13 +709,12 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
                 weight_binding=weight_binding)
             launched = True
             return _save_forward_state(
-                ctx, plan, workspace, execution, owner_weights, metadata, permutation_inputs, topk_weights,
+                ctx, plan, workspace, execution, owner_weights, metadata,
+                permutation_inputs, topk_weights, original_input,
             )
         finally:
             if acquired:
-                if not launched and weight_binding.fused:
-                    weight_binding.pool.pipeline.invalidate()
-                weight_binding.release()
+                _release_forward_binding(weight_binding, launched)
             if not workspace_claimed:
                 workspace.release(stream=workspace.lease_stream)
 
@@ -751,6 +744,15 @@ class _MegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-met
         return gradients + (None,) * (len(ctx.needs_input_grad) - len(gradients))
 
 
+def _owner_gradient_dtype(ctx: Any, binding: Any) -> torch.dtype | None:
+    """Keep MoonEP's ordered FP32 owner accumulator separate from the guest inbox."""
+    if binding is None:
+        return None
+    if binding.ordered_reduction and ctx.plan.weight_grad_dtype == torch.float32:
+        return torch.float32
+    return ctx.root_dtype
+
+
 def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
     """Run the native gradient launch for eager and explicit graph state."""
     plan = ctx.plan
@@ -760,6 +762,8 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
     owner_weights = saved.weight1, saved.weight2
     acquired = False
     try:
+        if getattr(ctx, "replay_capacity", None) is not None:
+            saved = replay_saved(ctx, saved, permutation_inputs)
         if binding is not None:
             operands = binding.acquire(owner_weights, backward=True)
             acquired = True
@@ -767,13 +771,14 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         source, grad_topk_weights = _stage_backward_source(ctx, grad_output, permutation_inputs)
         saved_probabilities = permutation_inputs[-1] if plan.spec.apply_probs_before_fc2 else None
         permutation_inputs = permutation_inputs[:1]
-        fused_owner_weights = owner_weights if acquired and binding.fused else None
+        fused_owner_weights = owner_weights if acquired else None
         execution = _prepare_backward_execution(
             workspace,
             plan,
             saved,
             grad_output,
             owner_weights=fused_owner_weights,
+            root_dtype=_owner_gradient_dtype(ctx, binding),
         )
         grad_weight1 = execution.intermediates.grad_weight1
         grad_weight2 = execution.intermediates.grad_weight2
@@ -785,7 +790,7 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
             weight_binding=binding,
             runtime_override=(
                 binding.runtime(plan.bwd_runtime_config_tensor, (grad_weight1, grad_weight2))
-                if acquired and binding.fused else None
+                if acquired else None
             ),
         )
         if plan.spec.apply_probs_before_fc2 and ctx.needs_input_grad[7]:
@@ -806,40 +811,6 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         if acquired:
             binding.release()
         workspace.release(stream=workspace.lease_stream)
-
-
-class _CheckpointedMegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
-    """Bind a retained forward to the same BF16 backward used for ordinary calls."""
-
-    @staticmethod
-    # pylint: disable-next=arguments-differ
-    def forward(
-        ctx: Any, flat: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, metadata: RouteMetadata,
-        plan: MegaMoePlan, workspace: MegaMoeWorkspace, activation: tuple[Any, ...], probs: torch.Tensor,
-        weight_binding: Any,
-    ) -> torch.Tensor:
-        """Restore the saved output and capture the current owner weights."""
-        output, dispatch, up, act, mapping, reservation = activation
-        ctx.source_rows = mapping.numel()
-        ctx.token_rows = flat.shape[0]
-        ctx.has_permutation = ctx.has_unpermute = True
-        ctx.topk_dtype = probs.dtype
-        ctx.activation_reservation = reservation
-        ctx.weight_binding = weight_binding
-        ctx.plan = plan
-        ctx.workspace = workspace
-        metadata = metadata.for_kernel(plan.spec.hidden_size)
-        w1 = _native_weight_operand(w1, plan)
-        w2 = _native_weight_operand(w2, plan)
-        ctx.save_for_backward(
-            dispatch, up, act, w1, w2, *_backward_route_tensors(metadata), mapping, probs.float().contiguous(),
-        )
-        workspace.track_graph(ctx)
-        if weight_binding is not None:
-            weight_binding.track_graph(ctx)
-        return output
-
-    backward = staticmethod(_MegaMoeFunction.backward)
 
 
 def execute_mega_moe(
@@ -863,12 +834,10 @@ def execute_mega_moe(
     Returns:
         Expert-major output rows with independent storage.
     """
-    # Input-output weight views are materialized outside Function.forward so
-    # gradients reach the caller's original weights. Output-input storage is native.
     return _MegaMoeFunction.apply(
         routed_tokens,
-        _native_weight_operand(weight1, plan),
-        _native_weight_operand(weight2, plan),
+        weight1,
+        weight2,
         route,
         plan,
         workspace,
@@ -911,8 +880,8 @@ def execute_mega_moe_with_permutation(
     """
     return _MegaMoeFunction.apply(
         hidden_states,
-        _native_weight_operand(weight1, plan),
-        _native_weight_operand(weight2, plan),
+        weight1,
+        weight2,
         route.metadata,
         plan,
         workspace,
@@ -926,21 +895,14 @@ def execute_mega_moe_with_permutation(
 
 def _finish_no_grad_output(
     execution: _ForwardExecution, route: PreparedTopKRoute, plan: MegaMoePlan,
-    topk_weights: torch.Tensor, save_activation: Any,
+    topk_weights: torch.Tensor,
 ) -> torch.Tensor:
-    """Unpermute no-grad output and optionally retain checkpoint activations."""
+    """Unpermute no-grad output."""
     rows = route.routed_tokens.shape[0]
     if plan.spec.apply_probs_before_fc2:
-        output = (_restore_unweighted_output(execution.combine[:rows], route.unpermute_mapping, plan.spec.top_k)
-                  if rows else route.routed_tokens.new_empty((0, plan.spec.hidden_size)))
-        if save_activation is not None:
-            parts = execution.intermediates
-            dispatch = execution.dispatch
-            if plan.spec.dispatch_mode == "push":
-                # Push's dispatch aliases the leased symmetric receive buffer.
-                parts.down_proj.copy_(dispatch[:route.metadata.expert_capacity])
-                dispatch = parts.down_proj
-            save_activation(output, dispatch, parts.up_proj, parts.activation, route.unpermute_mapping)
+        output = (_restore_unweighted_output(
+            execution.combine[:rows], route.unpermute_mapping, plan.spec.top_k, route.weight_binding,
+        ) if rows else route.routed_tokens.new_empty((0, plan.spec.hidden_size)))
         return output
     if not rows:
         return route.routed_tokens.new_empty((0, plan.spec.hidden_size))
@@ -966,7 +928,7 @@ def _execute_mega_moe_without_autograd(
     route: PreparedTopKRoute,
     plan: MegaMoePlan,
     workspace: MegaMoeWorkspace,
-    *, workspace_claimed: bool = False, weight_binding: Any = None, save_activation=None,
+    *, workspace_claimed: bool = False, weight_binding: Any = None,
 ) -> torch.Tensor:
     """Restore owned token outputs before releasing inference-only scratch.
 
@@ -983,9 +945,11 @@ def _execute_mega_moe_without_autograd(
         # The fused descriptor still reads owner storage after acquire returns
         # guest bank views. Retain any contiguous copies through the launch.
         owner_weights = _native_weight_operand(weight1, plan), _native_weight_operand(weight2, plan)
-        weight1, weight2 = owner_weights
-        if weight_binding is not None:
-            weight1, weight2 = weight_binding.acquire(owner_weights)
+        if weight_binding is None:
+            weight1, weight2 = owner_weights
+        else:
+            fresh_cast = weight1.dtype == weight2.dtype == torch.float32
+            weight1, weight2 = weight_binding.acquire(owner_weights, fresh_cast=fresh_cast)
             acquired = True
         execution = (route.forward_preparation[1] if route.forward_preparation is not None else
                      _prepare_forward_execution(workspace, plan, route.routed_tokens, route.metadata.expert_capacity))
@@ -996,15 +960,9 @@ def _execute_mega_moe_without_autograd(
             weight2, execution, stream=workspace.lease_stream,
             weight_binding=weight_binding)
         launched = True
-        if acquired and route.checkpoint_record is not None and weight_binding.fused:
-            # This stream has consumed the guest operands, including both
-            # projection-ready events, so their prefix can now be captured.
-            weight_binding.save_snapshot((weight1, weight2))
-        return _finish_no_grad_output(execution, route, plan, topk_weights, save_activation)
+        return _finish_no_grad_output(execution, route, plan, topk_weights)
     finally:
         if acquired:
-            if not launched and weight_binding.fused:
-                weight_binding.pool.pipeline.invalidate()
-            weight_binding.release()
+            _release_forward_binding(weight_binding, launched)
         if not workspace_claimed:
             workspace.release(stream=workspace.lease_stream)

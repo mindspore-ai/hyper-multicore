@@ -29,14 +29,18 @@ def _check_result(torch_module, output, hidden, probabilities, gate_up, down):
         raise RuntimeError("Invalid output or missing gradients")
 
 
-def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
-    """Run under torchrun; defaults choose smoke versus benchmark iteration counts."""
+def _arguments(default_warmup, default_iterations):
+    """Parse and validate without importing the NPU runtime."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--hidden-size", type=int, default=512)
     parser.add_argument("--intermediate-size", type=int, default=128)
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--top-k", type=int, default=2)
+    parser.add_argument("--planner", choices=("hot_replica", "moonep"), help="Enable BF16 device placement")
+    parser.add_argument("--dispatch-mode", choices=("push", "pull"))
+    parser.add_argument("--token-bound", type=int, help="Reserve this many source tokens per rank with a planner")
+    parser.add_argument("--active-experts", type=int, help="Send tokens to only the first N experts to create skew")
     parser.add_argument("--warmup", type=int, default=default_warmup)
     parser.add_argument("--iterations", type=int, default=default_iterations)
     parser.add_argument("--result", type=Path)
@@ -45,6 +49,32 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
         parser.error("dimensions and iterations must be positive")
     if args.warmup < 0 or args.top_k > args.experts:
         parser.error("warmup must be nonnegative and top-k must not exceed experts")
+    if args.active_experts is not None and not args.top_k <= args.active_experts <= args.experts:
+        parser.error("active-experts must be between top-k and experts")
+    if args.token_bound is not None and (not args.planner or args.token_bound < args.tokens):
+        parser.error("token-bound requires a planner and must cover tokens")
+    return args
+
+
+def _expert_options(args):
+    """Configure public routing independently of expert weights."""
+    if args.planner is None and args.dispatch_mode is None:
+        return {}
+    # pylint: disable=import-outside-toplevel
+    from hyper_multicore import HotReplicaPlanner, MegaMoeNumericsOptions, MegaMoeRoutingOptions, MoonEPPlanner
+
+    planners = {"hot_replica": HotReplicaPlanner, "moonep": MoonEPPlanner}
+    planner = planners[args.planner]() if args.planner else None
+    routing = MegaMoeRoutingOptions(planner=planner, token_bound=args.token_bound, dispatch_mode=args.dispatch_mode)
+    options = {"routing_options": routing}
+    if planner is not None:
+        options["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
+    return options
+
+
+def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
+    """Run a BF16 forward and backward pass under torchrun."""
+    args = _arguments(default_warmup, default_iterations)
     # Framework imports follow argument parsing so --help needs no NPU installation.
     import torch  # pylint: disable=import-outside-toplevel
     import torch.distributed as dist  # pylint: disable=import-outside-toplevel
@@ -65,7 +95,7 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
     try:
         layer = MegaMoeExperts(
             hidden_size=args.hidden_size, intermediate_size=args.intermediate_size,
-            num_experts=args.experts, top_k=args.top_k, ep_group=dist.group.WORLD,
+            num_experts=args.experts, top_k=args.top_k, ep_group=dist.group.WORLD, **_expert_options(args),
         ).to(device=device, dtype=torch.bfloat16)
         local_experts = args.experts // world
         gate_up = torch.nn.Parameter(torch.empty(local_experts, args.hidden_size, args.intermediate_size * 2,
@@ -77,7 +107,7 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
             torch.nn.init.xavier_uniform_(down[expert])
         hidden = torch.randn(args.tokens, args.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
         ids = (torch.arange(args.tokens * args.top_k, device=device).view(args.tokens, args.top_k)
-               .remainder(args.experts).to(torch.int32))
+               .remainder(args.active_experts or args.experts).to(torch.int32))
         probabilities = torch.full((args.tokens, args.top_k), 1 / args.top_k, device=device, requires_grad=True)
         samples = []
         for iteration in range(args.warmup + args.iterations):
@@ -98,8 +128,8 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
         if rank == 0:
             vendor, _ = get_multicore_paths()
             info = json.loads((vendor.parents[2] / "build_info.json").read_text(encoding="utf-8"))
-            result = {"world_size": world,
-                      "shape": {key: value for key, value in vars(args).items() if key != "result"},
+            shape = {key: value for key, value in vars(args).items() if key != "result" and value is not None}
+            result = {"world_size": world, "shape": shape,
                       "rank_max_fwd_bwd_ms": samples, "median_ms": statistics.median(samples),
                       "build_info": info, "performance_acceptance": False}
             print(json.dumps(result, indent=2))

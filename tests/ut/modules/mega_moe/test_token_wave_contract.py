@@ -23,13 +23,13 @@ import pytest
 import torch
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
-from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import (
+from hyper_multicore.modules.mega_moe.indexed.diagnostics import (
     MxProfileOwnerContext, _capture_token_wave_annotation, _transfer_profile_tiles, resolve_mx_profile_owner,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import serialize_mx_launch_metadata
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
-from hyper_multicore.modules.mega_moe.backends.mxfp8.token_wave import (
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import serialize_mx_launch_metadata
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.token_wave import (
     serialize_token_wave_plan, token_wave_profile_records, token_wave_storage_bytes, validate_token_wave_device,
 )
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule, resolve_compute_split
@@ -40,12 +40,7 @@ from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, 
 from tests.common.native_sources import native_source
 
 
-def test_token_wave_descriptor_and_partition(tmp_path):
-    """Check token wave descriptor and partition."""
-    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
-    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
-    source = tmp_path / 'contract.cpp'
-    source.write_text('''
+_WAVE_CONTRACT = '''
 #include <fstream>
 #include "mx_launch_descriptor.h"
 #include "mx_token_wave.h"
@@ -114,6 +109,17 @@ int main(int, char **argv) {
       launch.buffer_bytes[backward_tail] != 0 || launch.buffer_bytes[backward_tail + 1] != 512 ||
       launch.buffer_bytes[backward_tail + 2] != 512) return 6;
 
+  if (BackwardIndexedOperands(MX_INDEXED_BACKWARD_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, true) != 4 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, false) != 5 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, false) != 4) return 90;
+  if (!IsReplayRangeValid(MX_INDEXED_BACKWARD_PUSH_VERSION, 42, 35, false, 0) ||
+      !IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 54, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 42, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, UINT32_MAX, true, 1)) return 91;
+
   // The expert starts at 11. The peer starts 480 rows inside it, so its
   // first GET overlaps two compute tiles and its final PUT is short.
   constexpr RowRange expert{11, 661};
@@ -151,7 +157,15 @@ int main(int, char **argv) {
   static_assert(WaveColumn(0, 2, 24, 32) == 16);
   static_assert(WaveColumn(21, 2, 24, 32) == 13);
 }
-''', encoding='utf-8')
+'''
+
+
+def test_token_wave_descriptor_and_partition(tmp_path):
+    """Check token wave descriptor and partition."""
+    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
+    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
+    source = tmp_path / 'contract.cpp'
+    source.write_text(_WAVE_CONTRACT, encoding='utf-8')
     descriptor = tmp_path / 'plan.bin'
     spec = MegaMoeSpec(
         local_num_tokens=3584, hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
@@ -487,20 +501,26 @@ def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
     (256, 'forward', 'Up', 'Down', 'QuantX'),
     (512, 'backward', 'Da', 'Dx', 'QuantDy'),
 ])
-def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant):
+@pytest.mark.parametrize('architecture', (2201, 3510))
+def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant, architecture):
     """Match exact Wave membership and a transfer spanning two Tiles after an empty expert."""
     expert_count = 2
     spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024, num_cube_cores=32,
-                           hidden_size=64, compute_split=split)
+                           hidden_size=64, compute_split=split, architecture=architecture)
     descriptor = serialize_token_wave_plan(receive_capacity=split + 80, local_experts=expert_count,
                                            compute_split=split, stage_tasks=(0, 1, 2, 3))
     capacity = struct.unpack_from('<5I', descriptor)[4]
-    scratch = bytearray(token_wave_storage_bytes(descriptor, expert_count, 32, 8))
+    scratch = bytearray(token_wave_storage_bytes(descriptor, expert_count, 32, 8, architecture=architecture))
     packet_words = (0, 0, 0, 0x80000201, 1, 2, 0, 6)
     if direction == 'backward':
         packet_words += (2, 0, 0, 9)
     packet_words += (0, 0, 0, 0xFFFFFFFF)
-    struct.pack_into(f'<{len(packet_words)}I', scratch, 4 * (1 + expert_count + capacity * 5), *packet_words)
+    first_word = 1 + expert_count + capacity * 5
+    if architecture == 2201:
+        first_word = (first_word + 3) // 4 * 4
+    for word, value in enumerate(packet_words, first_word):
+        index = word // 8 * 32 + word % 8 if architecture == 2201 else word
+        struct.pack_into('<I', scratch, 4 * index, value)
     group_list = torch.tensor([0, split + 80])
     offsets = torch.tensor([0, (split - 32) * spec.hidden_size])
     sizes = torch.tensor([0, 64 * spec.hidden_size])

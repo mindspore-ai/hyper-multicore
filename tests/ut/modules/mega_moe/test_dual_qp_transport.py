@@ -20,8 +20,8 @@ import pytest
 
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed import launch
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.task_options import validate_task_options
@@ -85,7 +85,7 @@ def test_mxfp8_requires_matching_native_abi(monkeypatch, offset):
 def _payload_credit_replay(cfg, original, vectors):
     """Replay the paired payloads before each task's original completion credit."""
     covered = Counter()
-    credits = Counter()
+    credit_counts = Counter()
     ready = set()
     leaders = 0
     for queue in vectors:
@@ -110,8 +110,8 @@ def _payload_credit_replay(cfg, original, vectors):
                     ready.add(partner)
                     leaders += 1
             assert key in ready
-            credits[key] += 1
-    assert covered == credits and set(covered.values()) == {1}
+            credit_counts[key] += 1
+    assert covered == credit_counts and set(covered.values()) == {1}
     return leaders
 
 

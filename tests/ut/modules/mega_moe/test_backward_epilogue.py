@@ -21,10 +21,10 @@ import pytest
 import torch
 
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed import execution
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskType

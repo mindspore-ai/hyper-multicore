@@ -20,9 +20,9 @@ from unittest.mock import Mock
 import pytest
 
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_graph
-from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_input_pipeline import fuse_replica_input_replay
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.indexed import replica_graph
+from hyper_multicore.modules.mega_moe.indexed.replica_input_pipeline import fuse_replica_input_replay
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.recompute import MegaMoeRecomputeOptions
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
@@ -31,8 +31,8 @@ from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS, validate_transport_owners
 from hyper_multicore.shmem._ordering import SubmissionOrder
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.recompute import build_input_recompute_runtime
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT, PRIORITY_QUEUE_LAYOUT
 

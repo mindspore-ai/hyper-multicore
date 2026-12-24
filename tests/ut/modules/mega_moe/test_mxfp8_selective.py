@@ -28,13 +28,13 @@ import torch
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
+from hyper_multicore.modules.mega_moe.indexed import backend, execution
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor
-from hyper_multicore.modules.mega_moe.backends.mxfp8.recompute import build_input_recompute_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MxLaunchDescriptor
+from hyper_multicore.modules.mega_moe.indexed.recompute import build_input_recompute_runtime
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import task_ranges
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
@@ -54,7 +54,7 @@ def test_selective_options_validate_before_resource_allocation():
         MegaMoeRecomputeOptions(activation=1)
     with pytest.raises(ValueError, match='requires MXFP8'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2,
-                       recompute_options=MegaMoeRecomputeOptions(activation=True))
+                       recompute_options=MegaMoeRecomputeOptions(shared="activation"))
     with pytest.raises(ValueError, match='requires a fused shared'):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision='mxfp8',
                        recompute_options=MegaMoeRecomputeOptions(shared="full"))
@@ -267,6 +267,30 @@ def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
             assert metadata.wave_buffer == (runtime.host.buffer_count if expected_version == 2 else 0)
     finally:
         layer.close()
+
+
+@pytest.mark.parametrize('mode', ['push', 'pull'])
+@pytest.mark.parametrize('retain,replay', [(True, False), (True, True), (False, False)])
+def test_indexed_wave_quantizes_saved_columns_only(mode, retain, replay):
+    """Run column requantization exactly when backward will consume the retained columns."""
+    spec = replace(_spec(), dispatch_mode=mode, apply_probs_before_fc2=True, fuse_token_permute=True,
+                   fuse_token_unpermute=True, transport_engine='udma', compute_split=256,
+                   schedule_policy='token_wave', forward_dispatch_dtype='mxfp8',
+                   recompute=MegaMoeRecomputeOptions(permute=replay))
+    forward = build_mxfp8_runtime(spec, forward=True, retain_backward=retain)
+    quant_task = struct.unpack_from('<I', forward.wave_descriptor, 6 * 4)[0]
+    assert forward.save_x_columns == (retain and not replay)
+    if forward.save_x_columns:
+        cfg = forward.config
+        columns = set(range(quant_task, quant_task + spec.local_experts * spec.num_cube_cores))
+        assert columns <= cfg.template_task_ids
+        assert columns.isdisjoint(cfg.vector_task_indices[:cfg.task_index_num[1]])
+        task = cfg.all_tasks[quant_task]
+        assert (task.num_inputs, task.num_outputs) == (4, 2)
+        assert [task.inputs[i].input_position for i in range(4)] == [16, 17, 6, 26]
+        assert [task.outputs[i].input_position for i in range(2)] == [18, 19]
+    else:
+        assert quant_task == 0xFFFFFFFF
 
 
 def test_indexed_wave_replay_uses_templates_without_routed_priority():

@@ -25,17 +25,17 @@ from hyper_multicore.experimental import (
     CubeScheduleOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.input_pipeline import fuse_input_replay
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.route import _compute_route_metadata
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, ATOMIC_ADD_VALUE_LEN, TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, SPLIT_QUEUE_LAYOUT, worker_queue_bounds
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
+from hyper_multicore.modules.mega_moe.indexed.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS
@@ -126,6 +126,37 @@ def test_vector_sharing_preserves_work_and_events(ep, local_experts, cores, dept
     if mode == 'pull':
         # The single-rank simulator does not model remote Push arrival credits.
         _drain(cfg)
+
+
+@pytest.mark.parametrize("ep,slots", [(2, 1), (8, 5), (32, 5), (64, 1)])
+def test_indexed_pull_shares_after_quant_dy(ep, slots):
+    """Shared jobs cannot satisfy the dY credits that guard the aliased X replay."""
+    cores, local = 32, 8 + slots
+    spec = MegaMoeSpec(128, 512, 128, ep * local, 8, None, 2048, ep, None, 0, cores,
+        precision="mxfp8", architecture=3510, dispatch_mode="pull", ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        transport_engine="udma", udma_dual_qp=True, pair_peer_puts=True, indexed_home_experts=8,
+        device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=128,
+        forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="bf16", input_replay_dtype="bf16",
+        early_replay_quant_experts=2, fuse_backward_epilogue=True,
+        backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    host = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    cfg = finalize_backward_vector_schedule(host, spec).config
+    stages = task_ranges(host.graph)
+    assert cfg.schedule_info["vector_tasks_moved"] == local // 2 * cores
+    assert bytes(cfg.all_tasks) == bytes(host.config.all_tasks)
+    dy_events = {cfg.all_tasks[t].trigger_event for t in stages["quant_dy"]}
+    assert len(dy_events) == local
+    assert {cfg.all_tasks[t].dependent_event for t in stages["restore_input_dispatch"]} == dy_events
+    for worker in range(cores + 1, cores * 3, 2):
+        queue = cfg.worker_queues[worker]
+        tasks = cfg.vector_task_indices[queue.begin:queue.end]
+        assert len(set(tasks).intersection(stages["restore_input_quant"])) == 2 * (local - 2)
+    _drain(cfg)
+    # A constrained scan can hide a required reader behind a blocked gradient.
+    host.config.worker_queues[cores].ready_depth = 1
+    assert finalize_backward_vector_schedule(host, spec) is host
 
 
 def test_vector_sharing_leaves_dispatch_with_replay_dependencies_in_place():

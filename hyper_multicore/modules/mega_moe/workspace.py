@@ -34,6 +34,7 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.shmem import _lifecycle
 from hyper_multicore.shmem._lifecycle import _AllocationSpec
 
+from .execution import uses_staged_graph
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
 from .spec import MegaMoeSpec, _initial_receive_capacity, expert_event_layout, token_wave_tile_capacity
 
@@ -58,7 +59,7 @@ def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     if not specification.get("hot_replica"):
         return experts
     slots = specification.get("replica_slots_per_rank")
-    if specification.get("precision") == "mxfp8" and slots is not None:
+    if slots is not None and uses_staged_graph(specification.get("precision"), specification.get("fuse_token_permute")):
         return experts + specification["ep_size"] * slots
     return 2 * experts
 
@@ -123,7 +124,8 @@ def _workspace_allocation_specs(
         # X and dY share one Push destination. Either BF16 transfer needs the full plane.
         compact = dispatch_dtypes == ("mxfp8", "mxfp8")
         data = ("expert_buffer", _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=compact))
-    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_capacity, _ = expert_event_layout(
+        num_experts, ep_size, precision, shared_intermediate_size, indexed=fuse_token_permute)
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
@@ -217,9 +219,11 @@ def _bound_workspace_allocations(
     )
 
 
-def _event_counter_bytes(spec: MegaMoeSpec) -> int:
+def _event_counter_bytes(spec: MegaMoeSpec, experts: int | None = None) -> int:
+    """Keep the allocation, heap restart and counter reset on the same graph layout."""
     event_capacity, _ = expert_event_layout(
-        spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size,
+        experts or spec.num_experts, spec.ep_size, getattr(spec, "precision", "bf16"),
+        getattr(spec, "shared_intermediate_size", None), indexed=getattr(spec, "fuse_token_permute", False),
     )
     return 4 * event_capacity
 
@@ -392,11 +396,7 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        event_capacity, _ = expert_event_layout(
-            self.event_experts or spec.num_experts, spec.ep_size,
-            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
-        )
-        self.event_counter_bytes = event_capacity * 4
+        self.event_counter_bytes = _event_counter_bytes(spec, self.event_experts)
         self.push_credit_offset = (
             event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
             if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
@@ -485,11 +485,7 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        event_capacity, _ = expert_event_layout(
-            self.event_experts or spec.num_experts, spec.ep_size,
-            getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
-        )
-        self.event_counter_bytes = event_capacity * 4
+        self.event_counter_bytes = _event_counter_bytes(spec, self.event_experts)
         self.push_credit_offset = (
             event_workspace_bytes(spec.ep_size, self.event_counter_bytes // 4)
             if spec.dispatch_mode == "push" and getattr(spec, "compute_split", None) is not None else 0
@@ -510,7 +506,8 @@ class MegaMoeWorkspace:
                 device=device,
             )
             # Only BF16 consumes global scratch for the pre-FC2 probability gradient.
-            needs_scratch = spec.apply_probs_before_fc2 and spec.precision == "bf16"
+            needs_scratch = (spec.apply_probs_before_fc2 and spec.precision == "bf16"
+                             and not getattr(spec, "fuse_token_permute", False))
             self.swiglu_grad_workspace = torch.empty(
                 ((2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * dtype.itemsize)
                  if needs_scratch else _SWIGLU_GRAD_WORKSPACE_BYTES,),

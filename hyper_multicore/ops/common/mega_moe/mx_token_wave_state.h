@@ -15,10 +15,35 @@
 #define MULTICORE_MEGA_MOE_MX_TOKEN_WAVE_STATE_H
 
 #include "kernel_operator.h"
+#include "adapters/arch_traits.h"
+#if !HMC_INDEXED_FETCH_ADD && !defined(__DAV_CUBE__)
+#include "adapters/arch22/wave_credit.h"
+#endif
 #include "common/mega_moe/contracts/mx_token_wave.h"
 #include "common/mega_moe/mx_token_wave_trace.h"
 
 namespace MulticoreMx {
+
+// Map only the scalar control region. On a 910C a bypass store reaches
+// the first 32 bytes of each aligned 128-byte line. Dispatch cursors use
+// ordinary per-lane stores and keep their original dense stride.
+constexpr uint32_t kWaveStoreSpan = MulticoreRuntime::IndexedArch::kWaveStoreSpan;
+
+__aicore__ inline uint32_t WaveScratchWords(const TokenWaveStorage &layout) {
+  return layout.words + (kWaveStoreSpan - 1) * layout.dispatch_cursors;
+}
+
+__aicore__ inline uint32_t WaveWord(uint32_t word) {
+  if constexpr (kWaveStoreSpan == 1) return word;
+  return (word / 8) * (8 * kWaveStoreSpan) + word % 8;
+}
+
+__aicore__ inline uint32_t WaveRecord(uint32_t word) {
+  // Align each four-word packet and FIX ring before mapping its base.
+  // The unused ready bitmap and the aligned cursor base absorb the gap.
+  if constexpr (kWaveStoreSpan == 1) return word;
+  return WaveWord((word + 3U) & ~3U);
+}
 
 struct TokenTile {
   uint32_t expert;
@@ -50,7 +75,7 @@ class TokenWaveState {
 
   __aicore__ inline __gm__ WaveDispatchCursor *DispatchCursors(uint32_t lane) const {
     return reinterpret_cast<__gm__ WaveDispatchCursor *>(
-        storage_ + layout_.dispatch_cursors + lane * layout_.dispatch_cursor_stride);
+        storage_ + kWaveStoreSpan * layout_.dispatch_cursors + lane * layout_.dispatch_cursor_stride);
   }
 
   __aicore__ inline void Init(bool publisher) {
@@ -69,7 +94,7 @@ class TokenWaveState {
         if (rows != regular_tiles * plan.compute_rows) regular_tiles = 0;
         prefix = ids.end;
         if (prefix > plan.tile_capacity) AscendC::Trap();
-        AscendC::WriteGmByPassDCache(storage_ + layout_.expert_ends + expert, prefix + 1);
+        AscendC::WriteGmByPassDCache(storage_ + WaveWord(layout_.expert_ends + expert), prefix + 1);
         start = end;
       }
       AscendC::WriteGmByPassDCache(storage_, regular_tiles + 1);
@@ -115,6 +140,8 @@ class TokenWaveState {
     return AscendC::ReadGmByPassDCache(Event(tile, event));
   }
 
+#ifndef __DAV_CUBE__
+#if HMC_INDEXED_FETCH_ADD
   __aicore__ inline uint32_t Credit(uint32_t tile, TileEvent event, uint32_t amount = 1) const {
     return AscendC::AtomicAdd<int32_t>(
         reinterpret_cast<__gm__ int32_t *>(Event(tile, event)), static_cast<int32_t>(amount));
@@ -132,9 +159,35 @@ class TokenWaveState {
     const uint32_t second = shift + width > 32 ? AscendC::ReadGmByPassDCache(word + 1) : 0;
     return ReadyBitmapWindow(first, second, shift, width);
   }
+#else
+  __aicore__ inline void Credit(uint32_t tile, TileEvent event, uint32_t amount = 1) const {
+    MulticoreRuntime::Arch22::AddWaveCredit(Event(tile, event), amount);
+  }
+
+  __aicore__ inline void PushReady(uint32_t tile) const {
+    const auto rows = Tile(tile).rows;
+    AscendC::WriteGmByPassDCache(Event(tile, TileEvent::GET_ROWS), rows.end - rows.begin);
+  }
+
+  uint32_t first_columns = 0;
+  __aicore__ inline uint32_t ReadyQuantInputs(uint32_t head, uint32_t width, QuantInput input) const {
+    const bool received = input == QuantInput::DISPATCH;
+    const auto event = received ? TileEvent::GET_ROWS : TileEvent::FIRST_GMM;
+    for (uint32_t i = 0; i < width; ++i) {
+      const uint32_t credit = Read(head + i, event);
+      if (!credit) continue;
+      const auto rows = Tile(head + i).rows;
+      const auto count = rows.end - rows.begin;
+      const auto required = received ? count : PartitionCount(count, plan.base_m) * first_columns;
+      if (credit == required) return 1U << i;
+    }
+    return 0;
+  }
+#endif
+#endif
 
   __aicore__ inline void Publish(uint32_t index, const WavePacket &packet) const {
-    auto dst = Packets() + index;
+    auto dst = Packet(index);
     uint32_t header = WaveHeader(packet.stage, packet.size);
     if (packet.size != UINT32_MAX) {
       const uint32_t packed = PackedWave(packet);
@@ -149,11 +202,11 @@ class TokenWaveState {
   }
 
   __aicore__ inline bool WavePublished(uint32_t index) const {
-    return AscendC::ReadGmByPassDCache(&Packets()[index].header) != 0;
+    return AscendC::ReadGmByPassDCache(&Packet(index)->header) != 0;
   }
 
   __aicore__ inline WavePacket ReadWave(uint32_t index, bool wait = true) const {
-    auto src = Packets() + index;
+    auto src = Packet(index);
     uint32_t header;
     do {
       header = AscendC::ReadGmByPassDCache(&src->header);
@@ -173,7 +226,7 @@ class TokenWaveState {
   }
 
   __aicore__ inline __gm__ uint32_t *FixRing(uint32_t stage, uint32_t lane) const {
-    return storage_ + layout_.fix_rings + (stage * cubes_ + lane) * MX_TOKEN_WAVE_FIX_SLOTS;
+    return storage_ + WaveRecord(layout_.fix_rings + (stage * cubes_ + lane) * MX_TOKEN_WAVE_FIX_SLOTS);
   }
 
   const TokenWavePlan &plan;
@@ -182,7 +235,7 @@ class TokenWaveState {
 
  private:
   __aicore__ inline uint32_t ExpertEnd(uint32_t expert) const {
-    const auto word = storage_ + layout_.expert_ends + expert;
+    const auto word = storage_ + WaveWord(layout_.expert_ends + expert);
     uint32_t end;
     do {
       end = AscendC::ReadGmByPassDCache(word);
@@ -191,15 +244,16 @@ class TokenWaveState {
   }
 
   __aicore__ inline __gm__ uint32_t *Event(uint32_t tile, TileEvent event) const {
-    return storage_ + layout_.tile_events + tile * MX_TOKEN_WAVE_TILE_EVENTS + static_cast<uint32_t>(event);
+    return storage_ + WaveWord(layout_.tile_events + tile * MX_TOKEN_WAVE_TILE_EVENTS + static_cast<uint32_t>(event));
   }
 
   __aicore__ inline __gm__ uint32_t *ReadyBitmap(QuantInput input) const {
     return storage_ + layout_.ready_bitmaps + static_cast<uint32_t>(input) * ReadyBitmapWords(plan.tile_capacity);
   }
 
-  __aicore__ inline __gm__ WaveSlot *Packets() const {
-    return reinterpret_cast<__gm__ WaveSlot *>(storage_ + layout_.waves);
+  __aicore__ inline __gm__ WaveSlot *Packet(uint32_t index) const {
+    const auto offset = layout_.waves + index * (MX_TOKEN_WAVE_GROUPS + 1);
+    return reinterpret_cast<__gm__ WaveSlot *>(storage_ + WaveRecord(offset));
   }
 
   __gm__ uint32_t *storage_;
@@ -223,8 +277,13 @@ class TokenWaveFixRing {
 #ifdef __DAV_CUBE__
   __aicore__ inline void Submit(uint32_t tile) {
     WaitForFreeSlot();
+#if HMC_INDEXED_FETCH_ADD
     const uint16_t target = stage_ == WaveStage::LAST_GMM ? 16 : 0;
     AscendC::CrossCoreSetFlag<4, PIPE_FIX>(target | (8 + slot_));
+#else
+    // The dense projection drains FIX before returning to its producer.
+    AscendC::PipeBarrier<PIPE_ALL>();
+#endif
     AscendC::WriteGmByPassDCache(slots_ + slot_, tile + 1);
     Advance();
   }
@@ -234,6 +293,35 @@ class TokenWaveFixRing {
     AscendC::WriteGmByPassDCache(slots_ + slot_, UINT32_MAX);
   }
 #else
+  __aicore__ inline void CreditProducer(uint32_t message) {
+  const bool first = stage_ == WaveStage::FIRST_GMM;
+#if HMC_INDEXED_FETCH_ADD
+  AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + slot_);
+  const uint64_t start = trace_ != nullptr && !sparse_trace_ ? trace_->Stamp() : 0;
+  const auto done = state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM) + 1;
+  if ((first || trace_ != nullptr) && (done == columns_ || done == 2 * columns_)) {
+    const uint64_t last_credit = !first && start != 0 ? trace_->Stamp() : 0;
+    const auto rows = state_.Tile(message - 1).rows;
+    if (done == PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) {
+      if (first) state_.MarkQuantInputReady(message - 1, QuantInput::FIRST_GMM);
+      if (trace_ != nullptr) {
+        const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
+        const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
+        if (sparse_trace_) {
+          trace_->RecordSparse(CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
+        } else {
+          // Leave the slot release independent of the recorder's PIPE_ALL flush.
+          trace_->RecordSparse(CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
+                               start, end);
+        }
+      }
+    }
+  }
+#else
+  state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM);
+#endif
+  }
+
   __aicore__ inline bool Poll() {
     if (finished_) return false;
     const uint32_t message = AscendC::ReadGmByPassDCache(slots_ + slot_);
@@ -241,28 +329,7 @@ class TokenWaveFixRing {
     if (message == UINT32_MAX) {
       finished_ = true;
     } else {
-      AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + slot_);
-      const bool first = stage_ == WaveStage::FIRST_GMM;
-      const uint64_t start = trace_ != nullptr && !sparse_trace_ ? trace_->Stamp() : 0;
-      const auto done = state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM) + 1;
-      if ((first || trace_ != nullptr) && (done == columns_ || done == 2 * columns_)) {
-        const uint64_t last_credit = !first && start != 0 ? trace_->Stamp() : 0;
-        const auto rows = state_.Tile(message - 1).rows;
-        if (done == PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) {
-          if (first) state_.MarkQuantInputReady(message - 1, QuantInput::FIRST_GMM);
-          if (trace_ != nullptr) {
-            const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
-            const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
-            if (sparse_trace_) {
-              trace_->RecordSparse(CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
-            } else {
-              // Leave the slot release independent of the recorder's PIPE_ALL flush.
-              trace_->RecordSparse(CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
-                                   start, end);
-            }
-          }
-        }
-      }
+      CreditProducer(message);
     }
     AscendC::WriteGmByPassDCache(slots_ + slot_, uint32_t(0));
     Advance();

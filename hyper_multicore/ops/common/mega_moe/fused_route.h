@@ -7,9 +7,14 @@
 #include "invocation_protocol.h"
 #include "route_metadata.h"
 #include "indexed_route_record.h"
-#include "adapters/arch35/expert_order.h"
+#include "expert_order.h"
 #include "replica_planning.h"
+#include "adapters/arch_traits.h"
+#if HMC_INDEXED_SCALED
 #include "simt_api/asc_simt.h"
+#else
+#include "adapters/arch22/route_indices.h"
+#endif
 
 namespace MulticoreMx::route {
 namespace transport = hyper_multicore::shmem::data_plane;
@@ -26,6 +31,7 @@ constexpr int kMaxBuckets = 2048;
 constexpr int kScanWords = kThreads + kThreads / 16;
 constexpr int kMaxRuns = kHistogramWords / kThreads;
 
+#if HMC_INDEXED_SCALED
 // A run owns consecutive slots, so its ordinal is a stable secondary key.
 // Ignore invalid IDs until every peer has published. SourceTotal detects the missing slots.
 __simt_callee__ inline void CountRun(Global ids, bool wide, Global mapping, Local hist, Local within,
@@ -152,6 +158,8 @@ __simt_vf__ __launch_bounds__(256) inline void Scatter(
   }
 }
 
+#endif
+
 // Metadata uses the same UB for source rows and destination columns. The
 // second source group also loads the global header into a separate 32 B line.
 __aicore__ inline int MetadataGroup(int ep, int experts, int stride, int pitch) {
@@ -175,6 +183,7 @@ using OffsetScan = __ubuf__ int64_t *;
 constexpr int kPrefixWords = 4 * (kScanWords + 1);
 static_assert(kPrefixWords <= kScratchWords);
 
+#if HMC_INDEXED_SCALED
 __simt_callee__ inline int64_t TileOffset(OffsetScan partial, int n, int tile) {
   const int t = threadIdx.x;
   const int64_t carry = tile ? partial[kScanWords] : 0;
@@ -273,6 +282,8 @@ __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
 
 // The forward event allocation ends in one signal line and one padded row per
 // source. Ready protects reuse. A per-source signal protects this round's reads.
+#endif
+
 struct CountExchange {
   int rank, ep, experts, pitch;
   Global signals;
@@ -314,8 +325,12 @@ struct CountExchange {
           metadata::Store(dst + i * sizeof(int32_t), tmp, n);
         }
       } else {
+#if HMC_INDEXED_SCALED
         // put_udma completes QP0 before the out-of-band signal is issued.
         transport::put_udma<int32_t>(dst, header, experts + kHeader, peer, 0);
+#else
+        transport::put(dst, header, (experts + kHeader) * sizeof(int32_t), peer);
+#endif
         if (!defer) transport::signal_set(signals + rank * kLine, generation, peer);
       }
     }
@@ -344,6 +359,7 @@ struct CountExchange {
     const int bound = launch->route_bound;
     const int capacity = launch->route_receive_bound;
     if (!group) {
+#if HMC_INDEXED_SCALED
       AscendC::LocalTensor<int32_t> errors(AscendC::TPosition::VECCALC, 0, kPrefixWords);
       asc_vf_call<ParallelMetadata>(dim3(kThreads), table, reinterpret_cast<Offsets>(offsets),
           reinterpret_cast<Global>(sizes), ep, experts, rank, static_cast<int>(launch->hidden), pitch, stride,
@@ -353,6 +369,9 @@ struct CountExchange {
       for (int i = 0; i < kThreads; ++i)
         if (errors.GetValue(i)) AscendC::Trap();
       return;
+#else
+      AscendC::Trap();
+#endif
     }
     metadata::BuildMetadata<false>(reinterpret_cast<GM_ADDR>(table), offsets, sizes, ep, experts, rank,
         launch->hidden, stride, group, (ep + group - 1) / group, MX_ROUTE_UB_BYTES, pitch, kHeader,
@@ -411,6 +430,7 @@ struct LocalRoute {
       if (launch->ep > 1)
         ranges = inputs[pair + 3] + end * sizeof(int32_t);
     }
+#if HMC_INDEXED_SCALED
     // Trade runs for buckets, skewing consecutive runs across UB banks.
     // Above the resident limit, process one thread block of experts at a time.
     int buckets = kThreads;
@@ -420,9 +440,13 @@ struct LocalRoute {
     runs = kHistogramWords / buckets;
     pitch = buckets + 1;
     span = (static_cast<int64_t>(slots) + workers * runs - 1) / (workers * runs) * runs;
+#else
+    if (workers < 1 || 3 * metadata::Aligned(experts) + 8 > kScratchWords - kCopyWords) AscendC::Trap();
+#endif
     wide = launch->buffer_bytes[first + ROUTE_IDS] == slots * sizeof(int64_t);
     count_bytes = launch->buffer_bytes[first + ROUTE_COUNTS] / experts;
     CheckBuffers(launch, first, pair);
+#if HMC_INDEXED_SCALED
     // Runtime credits and SHMEM scratch use low UB while histograms are live.
     static_assert(kCopyWords + kHistogramWords + kMaxRuns + kMaxBuckets + kScanWords + 1 <= kScratchWords);
     AscendC::LocalTensor<int32_t> ub(AscendC::TPosition::VECCALC, 0, kScratchWords);
@@ -430,6 +454,7 @@ struct LocalRoute {
     within = hist + runs * pitch;
     base = reinterpret_cast<Local>(ub.GetPhyAddr()) + kScratchWords - kScanWords - 1 - buckets;
     cache = span <= base - within;
+#endif
   }
 
   __aicore__ inline void CheckBuffers(const __gm__ MxLaunchDescriptor *launch, int first, int pair) const {
@@ -447,6 +472,7 @@ struct LocalRoute {
 
   __aicore__ inline Global Data(int i) const { return reinterpret_cast<Global>(args[i]); }
 
+#if HMC_INDEXED_SCALED
   __aicore__ inline void Count() const {
     if (lane >= workers) return;
     for (int tile = 0; tile < experts; tile += pitch - 1) {
@@ -474,5 +500,31 @@ struct LocalRoute {
       asc_vf_call<Scatter>(dim3(kThreads), Data(ROUTE_IDS), wide, Data(ROUTE_PROBS), mapping, records, order,
                            hist, within, base, lane, slots, span, experts, topk, runs, pitch, cache);
   }
+#else
+  // Keep the exclusive prefix resident above the credit and header copy area.
+  // Only the route lanes participate. Their caller owns all joins.
+  using Indices = MulticoreRuntime::IndexedArch::RouteIndices;
+  __aicore__ inline AscendC::LocalTensor<int32_t> Cursor() const {
+    return AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECCALC, kCopyWords * sizeof(int32_t),
+                                        kScratchWords - kCopyWords);
+  }
+  __aicore__ inline int Boundary(int i) const { return (int64_t(slots / topk) * i / workers) * topk; }
+  __aicore__ inline Global Keys() const { return Data(ROUTE_IDS); }
+  __aicore__ inline Global Counts() const { return Data(ROUTE_COUNTS); }
+  __aicore__ inline GM_ADDR Header() const { return args[ROUTE_HEADER]; }
+  __aicore__ inline GM_ADDR Partials() const { return args[ROUTE_PARTIALS]; }
+  __aicore__ inline void Count() const {
+    if (lane < workers) Indices::Count(*this);
+  }
+  __aicore__ inline void Scan(int mask) const {
+    if (lane < workers) Indices::Scan(*this, mask);
+  }
+  __aicore__ inline void Pack() const {
+    if (lane < workers)
+      Indices::Scatter(Cursor(), Keys(), args[ROUTE_PROBS], reinterpret_cast<GM_ADDR>(mapping),
+                       reinterpret_cast<GM_ADDR>(order), reinterpret_cast<__gm__ uint32_t *>(records),
+                       wide, experts, topk, Boundary(lane), Boundary(lane + 1));
+  }
+#endif
 };
 }  // namespace MulticoreMx::route

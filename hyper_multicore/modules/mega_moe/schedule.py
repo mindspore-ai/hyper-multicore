@@ -139,14 +139,14 @@ def validate_schedule_options(
     return _resolve_priority(options, defaults, shared=shared, replay=replay)
 
 
-def resolve_compute_split(tuning, scheduler, precision):
+def resolve_compute_split(tuning, scheduler, precision, *, indexed=False):
     """Resolve the row granularity before the execution configuration is shared."""
     split = tuning.compute_split
     if scheduler.policy != TOKEN_WAVE:
         if split is not None:
             raise ValueError('compute_split requires MegaMoE policy="token_wave"')
         return None
-    if precision != 'mxfp8' or (tuning.dispatch_mode == 'push' and tuning.forward_dispatch_dtype != 'mxfp8'):
+    if not indexed and (precision != 'mxfp8' or tuning.dispatch_mode == 'push'):
         raise ValueError('token_wave requires MXFP8 Pull or indexed MXFP8 Push')
     if scheduler.lowering != 'auto':
         raise ValueError('token_wave requires lowering="auto"')
@@ -220,7 +220,7 @@ def _project_expert_tasks(indices, roles, ranges, cores, experts):
 def _expert_stage_aliases(graph, spec, forward):
     """Map mathematical roles to the operators that implement them."""
     # These are mathematical roles, not descriptor ports or physical worker IDs.
-    if spec.precision == 'bf16':
+    if spec.precision == 'bf16' and not spec.fuse_token_permute:
         activation = graph.get_op('activation')
         aliases = {'up': 'up_proj', 'down': 'down_proj', 'dw_down': 'w2_grad', 'da': 'act_grad',
                    'dx': 'gate_grad', 'dw_up': 'w1_grad',
@@ -243,7 +243,8 @@ def _expert_stages(graph, spec, forward, cfg, cube_path=(), deferred_cubes=(), *
         cubes = tuple(cube_roles[op] for op in (*cube_path, *deferred_cubes))
         front, tail = 1, len(cube_path)
     vectors = ('activation',) if forward else ('activation_grad',)
-    if spec.precision == 'mxfp8' and (not forward or spec.forward_dispatch_dtype == 'bf16'):
+    indexed = spec.precision == 'mxfp8' or spec.fuse_token_permute
+    if indexed and (not forward or spec.forward_dispatch_dtype == 'bf16'):
         restore = ('restore_activation',) if not forward and spec.recompute.activation else ()
         vectors = ('quant_input', *restore, *vectors)
     offsets, offset = {}, 0
@@ -252,6 +253,10 @@ def _expert_stages(graph, spec, forward, cfg, cube_path=(), deferred_cubes=(), *
         offset += op.task_num
     if 'restore_input_quant' in offsets:
         vectors += ('restore_input_quant',)
+    # In Wave the AIVs consume saved X columns through the row-ready bitmap.
+    # An ordinary copy of the same task would wait on an expert event that Wave never posts.
+    if spec.schedule_policy == TOKEN_WAVE and 'requantize_x_col' in offsets:
+        vectors += ('requantize_x_col',)
     ranges = {role: offsets[aliases.get(role, role)] for role in (*cubes, *vectors)}
     if 'requantize_x_col' in offsets:
         ranges['requantize_x_col'] = offsets['requantize_x_col']
@@ -445,7 +450,8 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
                         else [candidate_depth] * len(cubes) + [1] * len(vectors))
     fifo = set(shared_candidates) - window_candidates
-    _defer_input_columns(stages, vectors, fifo)
+    if spec.schedule_policy != TOKEN_WAVE:
+        _defer_input_columns(stages, vectors, fifo)
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=depth,
         vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],

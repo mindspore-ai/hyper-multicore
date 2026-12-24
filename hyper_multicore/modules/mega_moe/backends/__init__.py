@@ -12,19 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Two implemented precision backends behind the shared public expert module."""
+"""Load the compact or indexed expert implementation only when requested."""
 from functools import lru_cache
 from importlib import import_module
 from types import ModuleType
 
+from ..formats import format_profile
+
 
 @lru_cache(maxsize=3)
-def get_backend(precision: str, *, separate_replica_layout: bool = False) -> ModuleType:
+def get_backend(precision: str, *, separate_replica_layout: bool = False, indexed: bool = False) -> ModuleType:
     """Load only the backend needed for this expert configuration."""
     if precision == "block_fp8":
         precision = "mxfp8"
-    if precision == "mxfp8" and separate_replica_layout:
-        return import_module(f"{__name__}.mxfp8.replica_backend")
-    if precision not in ('bf16', 'mxfp8'):
-        raise ValueError("MegaMoE precision must be bf16, mxfp8 or block_fp8")
-    return import_module(f'{__name__}.{precision}.backend')
+    profile = format_profile(precision)
+    if indexed or profile.uses_scales:
+        provider = "replica_backend" if separate_replica_layout and not indexed else "backend"
+        return import_module(f"..indexed.{provider}", __name__)
+    return import_module(".bf16.backend", __name__)

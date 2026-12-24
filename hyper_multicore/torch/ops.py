@@ -510,9 +510,17 @@ def moe_token_permute_out(
 
 
 def mx_top8_ordered_sum(rows: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
-    """Accumulate eight BF16 contributions in router order in FP32 on Ascend 950."""
+    """Accumulate eight BF16 contributions in router order in FP32 on A3 and A5."""
     _load_native()
     return torch.ops.hyper_multicore.mx_top8_ordered_sum(rows, mapping)
+
+
+def ordered_route_sum(rows: torch.Tensor, mapping: torch.Tensor, top_k: int) -> torch.Tensor:
+    """Reduce BF16 rows in router order, retaining the specialized Top8 entry."""
+    if top_k == 8:
+        return mx_top8_ordered_sum(rows, mapping)
+    _load_native()
+    return torch.ops.hyper_multicore.ordered_route_sum(rows, mapping, top_k)
 
 
 def mx_top8_rows(rows: torch.Tensor, mapping: torch.Tensor, *, expand: bool) -> torch.Tensor:
@@ -1165,11 +1173,12 @@ def bf16_forward_buffers(like: torch.Tensor, rows: int, intermediate: int,
 
 def bf16_backward_buffers(like: torch.Tensor, weight1: torch.Tensor, weight2: torch.Tensor,
                           rows: int, intermediate: int, include_dx: bool, zero_weights: bool,
-                          weight_grad_dtype: torch.dtype | None) -> list[torch.Tensor]:
+                          weight_grad_dtype: torch.dtype | None,
+                          groups: torch.Tensor | None = None) -> list[torch.Tensor]:
     """Allocate current backward outputs without retaining a receive-capacity pool."""
     _load_native()
     return torch.ops.hyper_multicore.bf16_backward_buffers(
-        like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype)
+        like, weight1, weight2, rows, intermediate, include_dx, zero_weights, weight_grad_dtype, groups)
 
 
 def capacity_replica_route(

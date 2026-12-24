@@ -9,24 +9,16 @@
 #include "runtime/worker_kernel.h"
 #include "common/mega_moe/invocation_protocol.h"
 #include "common/mega_moe/transport_task.h"
-#ifdef __DAV_CUBE__
-#include "common/mega_moe/adapters/arch35/gmm/mxfp8_worker.h"
-#include "common/mega_moe/adapters/arch35/bmm/mxfp8_worker.h"
-#else
-#include "common/mega_moe/adapters/arch35/quantization/dual_axis_mxfp8_worker.h"
-#include "common/mega_moe/adapters/arch35/backward_epilogue.h"
-#ifdef HMC_MX_INDEXED_FORWARD
-#include "common/mega_moe/adapters/arch35/token_unpermute.h"
+#include "common/mega_moe/indexed_matrix.h"
+#include "common/mega_moe/adapters/arch_traits.h"
+#include "common/mega_moe/adapters/compute.h"
+#if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
 #include "common/mega_moe/fused_route.h"
 #include "common/mega_moe/indexed_replica_route.h"
 #endif
-#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
-#include "common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h"
+#if !defined(__DAV_CUBE__)
 #include "common/mega_moe/indexed_dispatch.h"
 #endif
-#endif
-
-#include "common/mega_moe/adapters/arch35/bmm/streamk_worker.h"
 #include "common/mega_moe/mx_token_wave_state.h"
 
 #include "common/mega_moe/mx_replica_worker.h"
@@ -37,6 +29,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                            RuntimeStorageBoundsPolicy::NATIVE_TILING,
                                            MulticoreMoE::InvocationProtocol> {
  public:
+  // The histogram runs on odd AIVs. Its last lane owns the admission
+  // handshake while even AIVs may already be processing local computation.
+  __aicore__ inline uint32_t ReadyLeader() const { return 1; }
+
   static constexpr uint32_t EVENT_IDX = MulticoreMx::MX_BUFFER_LIMIT + 1;
   static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
@@ -86,7 +82,11 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #ifdef HMC_MX_INDEXED_BACKWARD
     if (math && launch->replay_ready) {
       const uint64_t start = profile ? recorder.Now() : 0;
+#if HMC_INDEXED_SCALED
       MulticoreMx::PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
+#else
+      AscendC::Trap();
+#endif
       if (profile) recorder.Record(0x10014, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
       TriggerEvent(launch->replay_ready);
     }
@@ -108,7 +108,11 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                  : worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
     const uint32_t workers = (shared ? vector_num : core_num) - overlap_ready;
     const uint64_t start = profile ? recorder.Now() : 0;
+#if HMC_INDEXED_SCALED
     MulticoreMx::QuantizeSourceRows(input_list, launch, lane, workers, *this);
+#else
+    AscendC::Trap();
+#endif
     if (profile) recorder.Record(MulticoreMx::IsQuantizedBackward(launch->version) ? 0x10012 : 0x1000E,
                                  PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     TriggerEvent(launch->source_quant_event);
@@ -170,21 +174,29 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const auto event = launch->route_event;
     const int lanes = core_num;
     const int lane = local.lane;
-    JoinRoute(event + 4);
+    // Pull publishes logical records before the physical plan is known.
+    // Replica planning owns offsets 3..6 and must see fresh join counters.
+    const int published = event + (launch->replica_operands ? 7 : 4);
+    JoinRoute(published);
     if (launch->source_quant_event) {
       WaitForSourceRows(profile, recorder);
       const uint32_t rows = local.slots / local.topk;
       const uint32_t step = (rows + lanes - 1) / lanes;
+#if HMC_INDEXED_SCALED
       MulticoreMx::PackSourceScales(input_list, launch, MulticoreMx::PackedPullScaleSlot(launch),
                                      input_list[launch->buffer_count - 1], rows, lane * step, step);
-      JoinRoute(event + 5);
+#else
+      AscendC::Trap();
+#endif
+      JoinRoute(published + 1);
     }
   }
 
   __aicore__ inline void CheckRouteEvents(bool overlap_ready) {
     const auto launch = Launch();
     if (launch->ep > 1 && !overlap_ready) AscendC::Trap();
-    const uint32_t last = launch->replica_operands ? 6 : 3;
+    const bool pull = !MulticoreMx::IsIndexedPush(launch->version) && launch->ep > 1;
+    const uint32_t last = launch->replica_operands ? (pull ? 8 : 6) : (pull ? 6 : 3);
     if (launch->route_event + last + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
   }
 
@@ -217,7 +229,6 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     exchange.CheckStorage(launch->event_bytes, runtime_event_capacity);
     MulticoreMx::route::LocalRoute local(input_list, launch, lane, lanes);
     const bool pull = local.ranges != nullptr;
-    if (event + (pull ? 6 : 3) + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
     auto ready = reinterpret_cast<MulticoreMx::route::Global>(input_list[EVENT_IDX]) + runtime_event_capacity;
     uint64_t start = profile ? recorder.Now() : 0;
     local.Count();
@@ -367,13 +378,17 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case TaskType::TASK_MX_GMM: MulticoreMx::ExecuteMxGmmTask(task, input_list, launch); break;
       case TaskType::TASK_MX_BMM:
         MulticoreMx::ExecuteMxBmmTask(task, input_list, launch); break;
+#if HMC_INDEXED_SCALED
       case TaskType::TASK_MX_BMM_PARTIAL:
         MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
+#endif
 #else
       case TaskType::TASK_MX_RESTORE_DX: RestoreInputGradient(task, launch); break;
       case TaskType::TASK_MX_WRITE_WEIGHT_GRAD: WriteWeightGradient(task, launch); break;
+#if HMC_INDEXED_SCALED
       case TaskType::TASK_MX_BMM_REDUCE:
         MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
+#endif
       case TaskType::TASK_MX_QUANT:
       case TaskType::TASK_MX_SWIGLU_QUANT:
       case TaskType::TASK_MX_SWIGLU_GRAD_QUANT:
@@ -658,12 +673,15 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const uint32_t row_block = (rows.begin - tile.expert_start) / r.base_m;
     r.cube_index = MulticoreMx::WaveColumn(logical % binding.columns, row_block, binding.columns, core_num);
     const auto buffers = binding.Slice(tile.expert, rows.begin);
-    if (batch != nullptr) {
+    if (!IndexedArch::kScaled || binding.bf16) {
+      r.cube_count = binding.columns;
+      MulticoreMx::ExecuteProjection(r, buffers, true);
+    } else if (batch != nullptr) {
       batch->Run(r, buffers);
     } else {
       // Keep every logical column participating in the general tail scheduler.
       r.cube_count = binding.columns;
-      MulticoreMx::ExecuteMxGmm(r, buffers.x, buffers.w, buffers.x_scale, buffers.w_scale, buffers.y);
+      MulticoreMx::ExecuteProjection(r, buffers, false);
     }
     return r.cube_index;
   }
@@ -802,7 +820,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     uint64_t wave_end = 0;
     bool active;
     TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
-    if (BindWaveTiles(state, wave, tiles)) {
+    if (BindWaveTiles(state, wave, tiles) && !binding.bf16) {
       batch.BeginWave(wave.stage);
       active = RunRowWave(state, binding, wave, tiles, task_start, ring, start_lane, &batch,
                           idle_start, ready_at);
@@ -847,8 +865,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   __aicore__ inline void RunWaveCube(WaveState &state, const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
                                      uint32_t group_slot, WaveSharedQueue &shared, DeviceDiagnosticMode mode,
                                      CycleTraceRecorder &recorder) {
-    using LayoutB = AscendC::Std::conditional_t<Backward, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>;
-    using Batch = MulticoreMx::MxGmmWaveBatch<LayoutB>;
+    using Batch = IndexedWaveBatch<Backward>;
     const uint32_t tasks[] = {state.plan.first_gmm_task, state.plan.last_gmm_task,
                               state.plan.dw2_task, state.plan.dw1_task};
     const auto layout = Backward ? MulticoreMx::MxLayout::NT : MulticoreMx::MxLayout::NN;
@@ -937,6 +954,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         (grad ? TaskType::TASK_MX_SWIGLU_GRAD_QUANT : TaskType::TASK_MX_SWIGLU_QUANT);
     if (task.task_type != type) AscendC::Trap();
     if (grad) CheckWaveOperands<4, 4>(task);
+    else if (done == TileEvent::QUANT && task.num_inputs == 4) CheckWaveOperands<4, 2>(task);
     else CheckWaveOperands<3, 4>(task);
     if (idle_start != 0) {
       wave_trace_.Interval(task_id, id, idle_start, ready_at, MulticoreMx::CYCLE_TRACE_TILE_READY_WAIT);
@@ -952,8 +970,12 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 
   __aicore__ inline void ReleaseDispatchTile(WaveState &state, uint32_t tile) {
+#if HMC_INDEXED_FETCH_ADD
     if (state.plan.quant_task == UINT32_MAX || wave_quantized_dy_) state.Credit(tile, TileEvent::QUANT, core_num);
     else state.MarkQuantInputReady(tile, QuantInput::DISPATCH);
+#else
+    state.PushReady(tile);
+#endif
   }
 
   __aicore__ inline void PollPushRows(WaveState &state, __gm__ int32_t *credits,
@@ -1078,8 +1100,12 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         const auto tile = MulticoreMx::RowPartition(rows, state.plan.compute_rows, slot);
         const uint32_t tile_id = first + slot;
         const uint32_t count = MulticoreMx::IntersectingRows(tile, payload);
+#if HMC_INDEXED_FETCH_ADD
         if (state.Credit(tile_id, TileEvent::GET_ROWS, count) + count == tile.end - tile.begin)
           ReleaseDispatchTile(state, tile_id);
+#else
+        state.Credit(tile_id, TileEvent::GET_ROWS, count);
+#endif
       }
       if (trigger_start != 0) wave_trace_.FinishTask(id, task_index, trigger_start, PROFILE_DESC_TRIGGER_EVENT);
     }
@@ -1359,6 +1385,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const bool math = (worker_id_ % 2) == 0;
     const uint32_t columns = WaveColumns(math ? state.plan.first_gmm_task : state.plan.last_gmm_task,
                                          state.plan.base_m);
+#if !HMC_INDEXED_FETCH_ADD
+    if (math) state.first_columns = columns;
+#endif
     FixRing ring(state, math ? WaveStage::FIRST_GMM : WaveStage::LAST_GMM, worker_id_ / 2,
                  wave_trace_.Recorder(), columns, wave_trace_.Sparse());
     const auto push_credits = PushRowCredits(state);
@@ -1443,7 +1472,10 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
 __aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
     GM_ADDR runtime, uint32_t operands, bool indexed) {
   const bool wave = launch->wave_buffer != 0;
-  if (launch->magic != MulticoreMx::MX_LAUNCH_MAGIC ||
+  const bool bf16 = launch->magic == MulticoreMx::INDEXED_BF16_MAGIC;
+  if (!MulticoreRuntime::IndexedArch::kScaled && !bf16) AscendC::Trap();
+  if (bf16 && (!indexed || launch->source_quant_event || launch->replay_slot)) AscendC::Trap();
+  if ((!bf16 && launch->magic != MulticoreMx::MX_LAUNCH_MAGIC) ||
       (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
       launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
@@ -1482,9 +1514,17 @@ __aicore__ inline void ValidateIndexedReplicaLaunch(const __gm__ MulticoreMx::Mx
   if (launch->replica_operands) {
     constexpr uint32_t port = Backward ? MulticoreMx::kIndexedBackwardWeightPort :
                                         MulticoreMx::kIndexedForwardWeightPort;
-    if (!indexed || !MulticoreMx::IsIndexedPush(launch->version) || launch->cube_count < 4 ||
+    // The guest ports precede the direction-specific indexed tail. Pull saves
+    // token ids and probabilities, Push retains the original route records.
+    const uint32_t end = Backward ? MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + 8 :
+        MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + 5 + 2 +
+        (launch->route_event ? 3 + MulticoreMx::ROUTE_OPERANDS : 0);
+    const uint32_t tail = Backward
+        ? MulticoreMx::BackwardIndexedOperands(launch->version, launch->replay_slot != 0)
+        : MulticoreMx::ForwardIndexedOperands(launch->version);
+    if (!indexed || launch->cube_count < 4 ||
         launch->replica_operands >= launch->experts / launch->ep ||
-        operands < (Backward ? 47U : (launch->route_event ? 50U : 40U)) ||
+        operands < end + tail + MulticoreMx::PackedPullScaleOperands(launch) ||
         launch->buffer_bytes[port] != sizeof(MulticoreMx::MxWeightReady)) AscendC::Trap();
   }
 }
@@ -1498,7 +1538,8 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
   const bool indexed = !Backward && forward_tail != 0 &&
                        operands >= MulticoreMx::MX_PREWEIGHTED_FORWARD_OPERANDS + forward_tail;
 #elif defined(HMC_MX_INDEXED_BACKWARD)
-  const uint32_t backward_tail = MulticoreMx::BackwardIndexedOperands(launch->version) + scale_tail;
+  const uint32_t backward_tail =
+      MulticoreMx::BackwardIndexedOperands(launch->version, launch->replay_slot != 0) + scale_tail;
   const bool indexed = Backward && backward_tail != 0 &&
       operands >= MulticoreMx::MX_PREWEIGHTED_BACKWARD_OPERANDS + backward_tail;
 #else
@@ -1510,8 +1551,8 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
   }
   ValidateMxMoeLayout(launch, runtime, operands, indexed);
   ValidateIndexedReplicaLaunch<Backward>(launch, operands, indexed);
-  if (launch->replay_slot && (!Backward || !indexed || launch->replay_slot +
-      (MulticoreMx::IsIndexedPush(launch->version) ? 5 : 7) > operands)) AscendC::Trap();
+  if (launch->replay_slot && (!Backward || !indexed || !MulticoreMx::IsReplayRangeValid(
+      launch->version, operands, launch->replay_slot, launch->replica_operands != 0, scale_tail))) AscendC::Trap();
   ValidateMxMoeRoute<Backward>(launch, operands, forward_tail);
   ValidateMxMoeUnpermute<Backward>(launch, operands, indexed, forward_tail);
 }
@@ -1540,7 +1581,8 @@ __aicore__ inline void RunMxMoeTokenWave(MulticoreRuntime::MxTaskWorker &worker,
       launch->buffer_bytes[slot] != sizeof(TokenWavePlan) + dispatch_words * sizeof(uint32_t) +
                                     static_cast<uint64_t>(plan.dispatch_routes) * sizeof(WaveDispatchRoute) ||
       launch->buffer_bytes[slot + 1] != sizeof(uint32_t) *
-          WaveStorage(plan.tile_capacity, experts, launch->cube_count, launch->ep).words) AscendC::Trap();
+          MulticoreMx::WaveScratchWords(WaveStorage(plan.tile_capacity, experts, launch->cube_count, launch->ep)) ||
+      (MulticoreMx::kWaveStoreSpan > 1 && reinterpret_cast<uint64_t>(inputs[slot + 1]) % 128)) AscendC::Trap();
   worker.ProcessTokenWave<Backward>(plan, inputs[slot + 1], bytes + sizeof(TokenWavePlan) / sizeof(uint32_t));
 }
 
@@ -1588,11 +1630,15 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   inputs[MulticoreRuntime::MxTaskWorker::DIAGNOSTIC_IDX] = diagnostic;
   inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX] = launch_metadata;
   if constexpr (Replica) {
+#if HMC_INDEXED_SCALED
     MulticoreRuntime::MxReplicaWorker replica;
     replica.Init(AscendC::GetBlockIdx(), runtime, inputs);
     replica.PrefetchMxWeights();
     replica.Process();
     if constexpr (Backward) replica.ReturnMxGradients();
+#else
+    AscendC::Trap();
+#endif
     return;
   }
   MulticoreRuntime::MxTaskWorker worker;

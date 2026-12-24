@@ -1,0 +1,143 @@
+// Copyright 2026 Huawei Technologies Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "contracts/mx_quant_descriptor.h"
+#include "contracts/mx_launch_descriptor.h"
+#include "probability_workspace.h"
+
+namespace MulticoreMx {
+__aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
+    const IndexedActivation &op, const MxQuantDescriptor &r, GM_ADDR groups,
+    int64_t begin, int64_t count, uint64_t capacity) {
+  const auto offsets = reinterpret_cast<const __gm__ int64_t *>(groups);
+  const int64_t start = r.expert_index ? offsets[r.expert_index - 1] : 0;
+  const int64_t end = offsets[r.expert_index];
+  if (count == -1 && begin == 0) count = end - start;
+  if (r.clamp_limit != 0 || start < 0 || end < start || static_cast<uint64_t>(end) > capacity ||
+      begin < 0 || count < 0 || begin > end - start || count > end - start - begin) AscendC::Trap();
+  const int64_t first = count * r.worker_index / r.worker_count;
+  const int64_t last = count * (r.worker_index + 1) / r.worker_count;
+  for (int64_t i = first; i < last; i += 16) {
+    op.Apply(start + begin + i, static_cast<uint32_t>(last - i > 16 ? 16 : last - i));
+  }
+}
+// Whole-expert and Wave queues share the quantization provider.
+__aicore__ inline bool BindMxQuantProbabilities(const MxQuantDescriptor& record, GM_ADDR* input_list,
+    const __gm__ MxLaunchDescriptor* launch, bool backward, GM_ADDR& probability,
+    GM_ADDR& origin, GM_ADDR& grad_probability) {
+  if (record.probability_position) {
+    const uint32_t p = record.probability_position, y = record.origin_position;
+    const int64_t origin_width = backward ? record.columns / 2 : record.columns;
+    if (p >= launch->buffer_count || y >= launch->buffer_count ||
+        record.probability_stride > launch->buffer_bytes[p] / (4 * sizeof(float)) ||
+        launch->buffer_bytes[y] / (origin_width * sizeof(bfloat16_t)) == 0) {
+      AscendC::Trap();
+      return false;
+    }
+    const auto stride = record.probability_stride;
+    probability = MulticoreRuntime::ProbabilityPlane(input_list[p], stride, 1);
+    grad_probability = MulticoreRuntime::ProbabilityPlane(input_list[p], stride, 2);
+    origin = input_list[y];
+  }
+  return true;
+}
+
+__aicore__ inline bool ValidateMxQuantPorts(const MulticoreRuntime::TaskDesc& task, MxQuantAxes axes, bool backward) {
+  if ((task.num_outputs != 4 && task.num_outputs != 2) ||
+      (axes != MxQuantAxes::DUAL && task.num_outputs != 2) ||
+      (backward && task.num_outputs != 4)) {
+    AscendC::Trap();
+    return false;
+  }
+  return true;
+}
+
+__aicore__ inline void RunDenseActivation(const MxQuantDescriptor& record, const MulticoreRuntime::TaskDesc& task,
+    GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch, uint32_t group_slot, bool backward,
+    int64_t row_begin, int64_t row_count,
+    GM_ADDR probability, GM_ADDR origin, GM_ADDR grad_probability) {
+  // Raw X/dY and replay already occupy their matrix operands. Their
+  // scheduled events still join Dispatch before a Cube can read them.
+  const uint32_t x = task.inputs[0].input_position, y = task.outputs[0].input_position;
+  if (record.task_type == MX_QUANT_TASK) {
+    if (input_list[x] != input_list[y]) AscendC::Trap();
+    return;
+  }
+  const uint32_t width = backward ? record.columns / 2 : record.columns;
+  const uint32_t dy = task.inputs[1].input_position;
+  const IndexedActivation op{input_list[x], backward ? input_list[dy] : nullptr, input_list[y],
+                             probability, origin, grad_probability, width};
+  uint64_t rows = launch->buffer_bytes[x] / (4 * width);
+  rows = IndexedMin(rows, launch->buffer_bytes[y] / ((backward ? 4 : 2) * width));
+  if (backward) rows = IndexedMin(rows, launch->buffer_bytes[dy] / (2 * width));
+  if (probability) {
+    rows = IndexedMin(rows, launch->buffer_bytes[record.origin_position] / (2 * width));
+    rows = IndexedMin(rows, record.probability_stride);
+  }
+  ExecuteIndexedActivation(op, record, input_list[task.inputs[group_slot].input_position],
+                           row_begin, row_count, rows);
+}
+
+__aicore__ inline void RunBoundMxQuant(const MxQuantDescriptor& record, const MulticoreRuntime::TaskDesc& task,
+    GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch, uint32_t group_slot, bool backward, bool column_only,
+    bool row_only, bool requantize, int64_t row_begin, int64_t row_count, MxQuantAxes axes,
+    GM_ADDR probability, GM_ADDR origin, GM_ADDR grad_probability) {
+  if (launch->magic == INDEXED_BF16_MAGIC) {
+    return RunDenseActivation(record, task, input_list, launch, group_slot, backward, row_begin, row_count,
+                              probability, origin, grad_probability);
+  }
+#if HMC_INDEXED_SCALED
+  ExecuteMxQuant(record, input_list[task.inputs[0].input_position],
+    backward ? input_list[task.inputs[1].input_position] : nullptr,
+    input_list[task.inputs[group_slot].input_position],
+    column_only ? nullptr : input_list[task.outputs[0].input_position],
+    column_only ? nullptr : input_list[task.outputs[1].input_position],
+    row_only ? nullptr : input_list[task.outputs[column_only ? 0 : 2].input_position],
+    row_only ? nullptr : input_list[task.outputs[column_only ? 1 : 3].input_position], row_begin, row_count,
+    axes, launch->source_quant_ub_bytes, probability, origin, grad_probability,
+    probability ? launch->buffer_bytes[record.origin_position] /
+                  ((backward ? record.columns / 2 : record.columns) * sizeof(bfloat16_t)) : 0,
+    requantize ? input_list[task.inputs[1].input_position] : nullptr);
+#else
+  AscendC::Trap();
+#endif
+}
+
+__aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
+    const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch,
+    int64_t row_begin = 0, int64_t row_count = -1) {
+  const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
+  const auto axes = static_cast<MxQuantAxes>(task.extra_value_1);
+  const bool row_only = axes == MxQuantAxes::ROW;
+  // Saved and replayed input columns use the same packed group layout.
+  const bool column_only = task.num_outputs == 2 && !row_only;
+  if (!ValidateMxQuantPorts(task, axes, backward)) return;
+  // MX row input carries an extra scale port before the group list and descriptor table.
+  const bool requantize = task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
+  const uint32_t group_slot = backward || requantize ? 2 : 1;
+  AscendC::GlobalTensor<uint64_t> records;
+  records.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
+    input_list[task.inputs[group_slot + 1].input_position]));
+  MxQuantDescriptor record;
+  auto values = reinterpret_cast<uint64_t*>(&record);
+  for (uint32_t index = 0; index < sizeof(record) / sizeof(uint64_t); ++index)
+    values[index] = records.GetValue(task.extra_value_0 * (sizeof(record) / sizeof(uint64_t)) + index);
+  if (!IsMxQuantDescriptorValid(record) || record.task_type != static_cast<uint32_t>(task.task_type)) {
+    AscendC::Trap();
+    return;
+  }
+  if (task.task_split_value > 1) {
+    const uint64_t columns = static_cast<uint64_t>(record.columns) * (task.task_type ==
+        MulticoreRuntime::TaskType::TASK_MX_SWIGLU_QUANT ? 2 : 1);
+    row_begin = task.inputs[0].base_ptr_offset / columns;
+    row_count = task.task_split_value - 1;
+  }
+  GM_ADDR probability = nullptr;
+  GM_ADDR origin = nullptr;
+  GM_ADDR grad_probability = nullptr;
+  if (!BindMxQuantProbabilities(record, input_list, launch, backward, probability, origin, grad_probability)) return;
+  RunBoundMxQuant(record, task, input_list, launch, group_slot, backward, column_only, row_only,
+                  requantize, row_begin, row_count, axes, probability, origin, grad_probability);
+}
+}  // namespace MulticoreMx
