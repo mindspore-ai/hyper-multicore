@@ -993,6 +993,18 @@ def test_multirank_weight_publication_and_gradient_return():
         dist.destroy_process_group()
 
 
+def _check_indexed_joint(primary, banks, leaves, upstream, expected, gradients):
+    """Check post-FC2 weighting for both banks against ordinary expert calls."""
+    for direction in ("push", "pull"):
+        with closing(JointMegaMoeExperts(primary, indexed_dispatch=direction)) as combined:
+            actual = combined(**banks)
+            observed = torch.autograd.grad(actual, leaves, upstream)
+            # Indexed reduction can change the order of BF16 accumulation.
+            for value, ref in zip((*actual, *observed), (*expected, *gradients), strict=True):
+                error = (value.float() - ref.float()).norm()
+                assert error <= 0.02 * ref.float().norm(), direction
+
+
 def test_joint_expert_banks():
     """Exercise both projection address sets, gradients, replica returns and recompute."""
 
@@ -1054,6 +1066,8 @@ def test_joint_expert_banks():
                     _compare(observed[2:4], gradients[2:4], atol=2e-4, rtol=2e-2)
                 else:
                     _compare(observed[2:4], gradients[2:4])
+                if bounded and not before_fc2:
+                    _check_indexed_joint(op, banks, leaves, grad, expected, gradients)
         _receipt(rank, replica_preweight=cases, recompute=True)
 
 

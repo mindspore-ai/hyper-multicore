@@ -167,6 +167,17 @@ bool IsIndexedPush(uint32_t version) {
          version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
 }
 
+// In a joint BF16 Push the source can weight dY while copying the row.
+// Larger rows and Pull transfer probabilities for the destination to apply.
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+bool UseJointSourceWeight(uint32_t version, uint32_t joint_stride, uint32_t hidden) {
+  return joint_stride != 0 && IsIndexedPush(version) && hidden <= 8192;
+}
+
 #ifdef __NPU_ARCH__
 __aicore__ inline
 #else

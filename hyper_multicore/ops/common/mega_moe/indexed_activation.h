@@ -195,7 +195,7 @@ __aicore__ static __attribute__((noinline)) void RunJointActivation(
     if (inputs[x] != inputs[y]) AscendC::Trap();
     if (x != 0 || y != 20) return;
     // Indexed Push has already applied the FP32 weight during the copy.
-    if (IsIndexedPush(launch->version) && launch->hidden <= 8192) return;
+    if (UseJointSourceWeight(launch->version, launch->joint_stride, launch->hidden)) return;
   }
   const auto offsets = reinterpret_cast<const __gm__ int64_t *>(inputs[task.inputs[group_slot].input_position]);
   const int64_t start = r.expert_index ? offsets[r.expert_index - 1] : 0;

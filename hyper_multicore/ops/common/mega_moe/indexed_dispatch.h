@@ -135,6 +135,12 @@ __aicore__ inline void ValidateIndexedPushBounds(const __gm__ MxLaunchDescriptor
   }
 }
 
+#if HMC_INDEXED_ARCH == 22
+__aicore__ inline void CheckJointPush(bool quantized, bool dual_qp, uint32_t bytes, uint32_t hidden) {
+  if (quantized || dual_qp || bytes % 32 || bytes != hidden * 2) AscendC::Trap();
+}
+#endif
+
 __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &task, GM_ADDR *inputs,
     const __gm__ MxLaunchDescriptor *launch, const WavePushCredit &credit, const WaveDestination &destination,
     uint64_t source_row, uint64_t destination_row, uint32_t rows, uint32_t base,
@@ -165,9 +171,18 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   auto scale = quantized ? inputs[scale_slot] + destination_row * scale_bytes : nullptr;
   const auto packed_storage = quantized && !local
       ? inputs[base + 1] + probability_scratch_bytes + (worker / 2) * scale_tile_bytes : nullptr;
-  RowTransfer::Push(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
+  const bool source_weight = HMC_INDEXED_ARCH == 22 &&
+      UseJointSourceWeight(launch->version, launch->joint_stride, launch->hidden);
+  if (source_weight && !IsForwardPush(launch->version) && !replay) {
+#if HMC_INDEXED_ARCH == 22
+    CheckJointPush(quantized, dual_qp, row_bytes, launch->hidden);
+    PushWeightedRows(MappedAddress(data, peer, local), input, records, rows, launch->hidden, pipe);
+#endif
+  } else {
+    RowTransfer::Push(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
                       scale_bytes, peer, local, quantized, dual_qp, pipe);
-  if (!replay) {
+  }
+  if (!replay && !source_weight) {
     auto probs = IndexedReceivedProbabilities(task, inputs, launch, destination_row, rows);
     WriteIndexedProbabilities(local ? probs : scratch, records, rows, pipe);
     if (!local) remote_probs = probs;
