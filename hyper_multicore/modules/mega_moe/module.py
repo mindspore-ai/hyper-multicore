@@ -111,6 +111,9 @@ class MegaMoeExperts(MulticoreModule):
     each forward. Serial layers may share a workspace before their first forward.
     """
 
+    # Only the explicit single-replay Joint adapter opts into a separate receive plane.
+    _separate_replay_receive = False
+
     def _resource_signature(self, tensor: Any) -> Any:
         """Compare static configuration without process-local group identities."""
         configuration = tuple(sorted((name, value) for name, value in self._resource_group.specification.items()
@@ -177,12 +180,15 @@ class MegaMoeExperts(MulticoreModule):
             precision=exec_precision, activation=activation, numerics_options=numerics_options,
             tuning_options=tuning_options, routing_options=routing_options, recompute_options=recompute_options,
             shared_intermediate_size=shared_intermediate_size, preset=preset,
+            indexed_joint=getattr(self, "_indexed_joint", False),
         )
         planner = options.tuning.expert_placement
         specification = options.specification(
             hidden_size=hidden_size, intermediate_size=intermediate_size, num_experts=num_experts, top_k=top_k,
             ep_size=_resolve_ep_size(ep_group), ep_group=ep_group,
         )
+        if self._separate_replay_receive:
+            specification["separate_replay_receive"] = True
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(
@@ -283,6 +289,20 @@ class MegaMoeExperts(MulticoreModule):
         ):
             raise _InvalidExpertWeights("EOI expert weights must be contiguous for zero-copy execution.")
 
+    def _validated_weight_layout(self, shape1, shape2, resources):
+        """Reuse the initial layout and reject shape changes after resource creation."""
+        if resources is None:
+            return self._infer_weight_layout(shape1, shape2)
+        layout = resources.spec.expert_weight_layout
+        expected_weight1, expected_weight2 = self._weight_shapes[layout]
+        if shape1 != expected_weight1:
+            raise _InvalidExpertWeights(
+                f"gate_up_weight must have shape {expected_weight1}, got {shape1}.")
+        if shape2 != expected_weight2:
+            raise _InvalidExpertWeights(
+                f"down_weight must have shape {expected_weight2}, got {shape2}.")
+        return layout
+
     def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple) -> Any:
         """Validate activation and parameter metadata before acquiring resources."""
         if hidden_states.dtype != torch.bfloat16 or not getattr(hidden_states, "is_npu", False):
@@ -305,19 +325,9 @@ class MegaMoeExperts(MulticoreModule):
                 self._resource_group.compatibility_key = (self._base_compatibility_key, profile.weight_layout)
             return prepared
         resources = self._resource_group.resources
-        if resources is None:
-            layout = self._infer_weight_layout(shape1, shape2)
-        else:
-            layout = resources.spec.expert_weight_layout
-            expected_weight1, expected_weight2 = self._weight_shapes[layout]
-            if shape1 != expected_weight1:
-                raise _InvalidExpertWeights(
-                    f"gate_up_weight must have shape {expected_weight1}, got {shape1}.")
-            if shape2 != expected_weight2:
-                raise _InvalidExpertWeights(
-                    f"down_weight must have shape {expected_weight2}, got {shape2}.")
+        layout = self._validated_weight_layout(shape1, shape2, resources)
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
-        if self._resource_group.specification["graph_kind"] != "classic":
+        if self._resource_group.specification["graph_kind"] != "classic" and not getattr(self, "_indexed_joint", False):
             expert_weights = self._backend.prepare_weights(self, expert_weights, hidden_states, layout=layout)
         if resources is None:
             self._pending_layout = layout

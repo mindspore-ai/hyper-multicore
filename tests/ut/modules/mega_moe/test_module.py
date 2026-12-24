@@ -469,7 +469,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                     plan.assert_not_called()
                 else:
                     resources = common_resources._MegaMoeExecutionResources(candidate, tensor, **arguments)
-                    layout.assert_called_once_with(candidate, tensor.dtype, allow_indexed_dispatch=indexed)
+                    layout.assert_called_once_with(candidate, tensor.dtype, defer_push=False,
+                                               allow_indexed_dispatch=indexed)
                     plan.assert_called_once_with(resources, tensor)
                     self.assertIs(resources.spec.fuse_token_permute, indexed)
                     self.assertIs(resources.spec.fuse_token_unpermute, indexed)

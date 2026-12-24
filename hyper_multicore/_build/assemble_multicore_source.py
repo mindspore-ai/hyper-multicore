@@ -180,6 +180,9 @@ def main() -> int:
         transformer_copy,
         transformer_mhc_copy,
     )
+    for name in ("situ_glu", "situ_glu_grad"):
+        (source_root / name).mkdir()
+        shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", source_root / name)
     for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
         kernel = source_root / operator / "op_kernel"
         for name in ("situ_glu", "situ_glu_grad"):

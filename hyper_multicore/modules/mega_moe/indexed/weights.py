@@ -39,6 +39,7 @@ class BF16ExpertWeightBinding:
     logical_shape: tuple[int, int, int]
     forward_axis: Literal["row", "col"] = "col"
     layout: Literal["EIO", "EOI"] = "EIO"
+    joint: bool = False
 
     def resolve(self, phase: Literal["forward", "backward"]) -> MXFP8PhysicalWeight:
         """Materialize the compute copy only after the current FSDP unshard."""
@@ -48,8 +49,9 @@ class BF16ExpertWeightBinding:
         if self.layout == "EOI":
             data = data.transpose(1, 2)
         # A same-dtype to() can return the strided view even with a memory format.
-        data = data.to(torch.bfloat16, memory_format=torch.contiguous_format).contiguous().view(self.logical_shape)
-        unused = data.new_empty((self.logical_shape[0], 0), dtype=torch.uint8)
+        data = data.to(torch.bfloat16, memory_format=torch.contiguous_format).contiguous()
+        data = data.view(self.root.shape if self.joint else self.logical_shape)
+        unused = data.new_empty((data.shape[0], 0), dtype=torch.uint8)
         if (phase == "forward") == (self.forward_axis == "col"):
             return MXFP8PhysicalWeight(self.logical_shape, col_data=data, col_scale=unused)
         return MXFP8PhysicalWeight(self.logical_shape, row_data=data, row_scale=unused)

@@ -29,7 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ..route import PreparedTopKRoute
-from ..spec import _COMMUNICATION_SPLIT
+from ..spec import _COMMUNICATION_SPLIT, is_indexed_joint
 from ..formats import operands, scaled
 from ..formats.bf16 import axes as _bf16_axes
 from ..formats.mxfp8 import (
@@ -163,6 +163,8 @@ def _prepare_forward_buffers(workspace, spec, capacity: int, rows: torch.Tensor,
     else:
         dispatch = (torch.empty((capacity, spec.hidden_size), dtype=torch.bfloat16, device=device)
                     if spec.dispatch_mode == 'pull' else workspace.expert_buffer)
+        if is_indexed_joint(spec) and spec.separate_replay_receive:
+            dispatch = workspace.input_replay_buffer
         x = (_bf16_axes(dispatch) if not operands(spec).uses_scales else
              _quantized_buffers(capacity, spec.hidden_size, spec.local_experts, device))
     return _expert_forward_buffers(dispatch, x, spec, capacity, device)
@@ -333,6 +335,20 @@ def _stage_backward_source(workspace, metadata, dy, source_bytes, expert_output,
     pull = spec.dispatch_mode == 'pull'
     if scaled(spec.backward_dispatch_dtype):
         return (*_mx_source_views(workspace, spec, source_bytes), None)
+    if metadata.indexed_dispatch and is_indexed_joint(spec):
+        # The original dY is read by indexed MTE. dP requires the raw FC2
+        # responses in physical order. The temporary dY rows are never sent.
+        dp = torch.empty_like(probs)
+        if probs.numel():
+            scratch = workspace.expert_buffer if spec.separate_replay_receive else workspace.routed_buffer
+            dest = (scratch[:metadata.source_rows] if scratch.shape[0] >= metadata.source_rows else
+                    torch.empty_like(expert_output))
+            multicore_ops.mega_moe_unpermute_grad_out(expert_output, dy, mapping, probs, dest, dp)
+        if pull:
+            source = workspace.source_buffer[:spec.local_num_tokens]
+            source[:dy.shape[0]].copy_(dy)
+            return source, None, dp
+        return dy, None, dp
     if metadata.indexed_dispatch:
         if not pull:
             return dy, None, None
@@ -485,6 +501,8 @@ class MXFP8Execution:
         self.shared_tilings = shared_tilings
         self.binding = None
         self._profile_scope = None
+        self.checkpoint = None
+        self.replay_proof = None
 
     @staticmethod
     def _bind_shared_backward(plan, dy, dtype, saved, weights, destinations, temporaries):
@@ -590,6 +608,12 @@ class MXFP8Execution:
                                output, retain_backward, probabilities):
         """Recover token order and preserve the correct output ownership for autograd."""
         expert_output = workspace.routed_buffer[:source_rows]
+        if is_indexed_joint(spec):
+            if output is None:
+                raise RuntimeError("Indexed joint requires weighted output restoration")
+            if self.checkpoint is not None:
+                return output, expert_output, probabilities
+            return output, expert_output.clone() if retain_backward else None, probabilities
         if spec.apply_probs_before_fc2:
             if output is None:
                 output = multicore_ops.moe_token_permute_grad(
@@ -632,6 +656,10 @@ class MXFP8Execution:
     def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, origin):
         """Bind preweighted forward operands when selected."""
         probabilities = probs
+        if is_indexed_joint(spec):
+            probabilities = probs.float().contiguous()
+            buffers.extend((workspace.probabilities(spec).planes, probabilities))
+            return None, probabilities
         if spec.apply_probs_before_fc2:
             if origin is None:
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
@@ -648,7 +676,11 @@ class MXFP8Execution:
             raise RuntimeError("Indexed replica execution requires a placement binding")
         placement = self.binding.placement
         backward = route is None
-        with self.binding.prefetch.lease(weights, placement, backward=backward, indexed=True) as (guests, ready):
+        if is_indexed_joint(runtime.spec):
+            for position, fixed in zip((29, 25) if backward else (23, 24), self.frozen_weights):
+                buffers[position] = fixed.detach()
+        with self.binding.prefetch.lease(weights, placement, backward=backward, indexed=True,
+                                         joint=is_indexed_joint(runtime.spec)) as (guests, ready):
             if backward:
                 owners = buffers[18], buffers[6]
                 groups = buffers[19]
@@ -686,8 +718,12 @@ class MXFP8Execution:
     def _prepare_forward_plan(self, route, resources, spec, capacity, rows, retain_backward):
         """Reuse the route-prepared plan or allocate on demand and check the output event."""
         if route.forward_preparation is None:
+            options = {}
+            if self.checkpoint is not None and getattr(self.checkpoint, "reuse_records", False):
+                options["replay_route"] = self.checkpoint.replay
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
-                                               shared_tilings=self.shared_tilings, retain_backward=retain_backward)
+                                               shared_tilings=self.shared_tilings, retain_backward=retain_backward,
+                                               **options)
             # Exact indexed Push already knows this rank's live rows. Only the transport views and
             # the cached plan need the symmetric high-water mark. Backward follows the saved up shape.
             if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
@@ -705,13 +741,31 @@ class MXFP8Execution:
                 raise RuntimeError("fuse_token_unpermute requires a forward Combine completion event")
         return plan, prepared, events, unpermute_event
 
+    def _borrow_checkpoint(self, activation, output):
+        """Hold the two replay planes only until the matching backward claims the workspace."""
+        ticket = self.checkpoint
+        if not ticket.replay:
+            if hasattr(ticket, "proof"):
+                raise RuntimeError("Repeated indexed forward")
+            ticket.proof = self.replay_proof = []
+            stub = output.new_empty(1)
+            return stub.expand_as(activation), stub.expand_as(output)
+        if ticket.proof:
+            raise RuntimeError("Repeated indexed recompute")
+        ticket.proof.extend((activation.data_ptr(), output.data_ptr()))
+        self.resources.workspace.pending_replay = ticket.proof
+        return activation, output
+
     def _save_forward_activations(self, retain_backward, spec, hidden, prepared, expert_output, probabilities,
                                    route, metadata, kernel_metadata):
         """Keep the invocation tensors required by the selected backward recomputation."""
         _, _, x_col, x_col_scale = prepared.x
         _, _, a_col, a_col_scale = prepared.activation
         up = prepared.up
-        if (retain_backward and not operands(spec).uses_scales and spec.dispatch_mode == "push"
+        if self.checkpoint is not None:
+            x_col, expert_output = self._borrow_checkpoint(x_col[:up.shape[0]], expert_output)
+            self.checkpoint = None
+        elif (retain_backward and not operands(spec).uses_scales and spec.dispatch_mode == "push"
                 and not spec.recompute.permute):
             # The next call can immediately overwrite the symmetric receive buffer.
             x_col = x_col[:up.shape[0]].clone()
@@ -880,7 +934,13 @@ class MXFP8Execution:
         origin = shared_saved.pop() if spec.apply_probs_before_fc2 else None
         capacity = up.shape[0]
         original_hidden = x_col if spec.recompute.permute else None
-        workspace.claim()
+        if self.replay_proof is None:
+            workspace.claim()
+        else:
+            if self.replay_proof != [x_col.data_ptr(), expert_output.data_ptr()]:
+                raise RuntimeError("Missing indexed replay activations")
+            workspace.claim(replay=self.replay_proof)
+            self.replay_proof.clear()
         try:
             # Return forward-only scratch to the allocator before allocating backward temporaries.
             workspace.shared_forward_scratch = None
@@ -933,6 +993,8 @@ class MXFP8Execution:
                 a_col_scale, weight2.row_scale, du_scale, du_col, du_col_scale, weight1.row_scale, x_col_scale,
                 plan.backward.gmm, plan.backward.quant,
             ]
+            if is_indexed_joint(spec):
+                buffers.extend((workspace.probabilities(spec).planes, probs))
             if spec.apply_probs_before_fc2:
                 buffers.extend((workspace.probabilities(spec).planes, origin))
             replay_buffers = ()
@@ -998,6 +1060,8 @@ class MXFP8Execution:
                     workspace.routed_buffer[:metadata.source_rows], mapping,
                     gradient.numel() // spec.hidden_size, spec.top_k,
                 )
+            if is_indexed_joint(spec):
+                buffers.extend((workspace.probabilities(spec).planes, probs))
             if spec.apply_probs_before_fc2:
                 returned = workspace.probabilities(spec).slice(metadata.source_rows, gradient=True)
                 grad_probs = returned.index_select(0, mapping.long()).reshape_as(probs)

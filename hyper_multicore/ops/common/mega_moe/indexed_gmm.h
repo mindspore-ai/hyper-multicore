@@ -95,6 +95,18 @@ __aicore__ inline MxGmmDescriptor ResolveMxGmmTask(const Task& task, GM_ADDR* in
     r.x_offset *= sizeof(bfloat16_t);
     r.w_offset *= sizeof(bfloat16_t);
     r.x_scale_offset = r.w_scale_offset = 0;
+    if (launch->joint_stride) {
+      const uint32_t home = launch->replica_operands;
+      const uint32_t expert = r.group_list_offset / sizeof(int64_t);
+      if (expert >= home / 2 && expert < home) {
+        // A frozen TN has no destination. Its only work is the queue event.
+        if (r.layout == static_cast<uint32_t>(MxLayout::TN)) return r;
+        const uint64_t bytes = static_cast<uint64_t>(r.k) * r.n * sizeof(bfloat16_t);
+        if (r.w_offset != expert * bytes) AscendC::Trap();
+        r.w_offset -= (home / 2) * bytes;
+        CheckMxRange(r.w_offset, bytes, launch->buffer_bytes[r.w_scale_position]);
+      }
+    }
     CheckMxGmmBuffers<MulticoreRuntime::Bf16Traits>(task, r, launch);
   } else if constexpr (MulticoreRuntime::IndexedArch::kScaled) {
     CheckMxGmmBuffers<MulticoreRuntime::Mxfp8Traits>(task, r, launch);
@@ -248,7 +260,29 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
   const auto r = ResolveMxGmmTask(task, inputs, launch);
   if (launch->version == MX_REPLICA_VERSION || launch->replica_operands)
     WaitMxProjectionWeight(task, r, inputs, launch);
-  const auto buffers = GetMxGmmBuffers(task, r, inputs);
-  ExecuteProjection(r, buffers, launch->magic == INDEXED_BF16_MAGIC);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  if (launch->joint_stride) {
+    const uint32_t home = launch->replica_operands;
+    const uint32_t expert = r.group_list_offset / sizeof(int64_t);
+    const bool frozen = expert >= home / 2 && expert < home;
+    const bool gradient = r.layout == static_cast<uint32_t>(MxLayout::TN);
+    if (gradient && frozen) return;
+    auto buffers = GetMxGmmBuffers(task, r, inputs);
+    auto eoi = r;
+    if (gradient) {
+      eoi.m = r.n;
+      eoi.n = r.m;
+      auto first = buffers.x;
+      buffers.x = buffers.w;
+      buffers.w = first;
+    } else {
+      if (frozen) buffers.w = inputs[r.w_scale_position] + r.w_offset;
+      eoi.layout = r.layout == static_cast<uint32_t>(MxLayout::NN)
+          ? static_cast<uint32_t>(MxLayout::NT) : static_cast<uint32_t>(MxLayout::NN);
+    }
+    return ExecuteProjection(eoi, buffers, true);
+  }
+#endif
+  ExecuteProjection(r, GetMxGmmBuffers(task, r, inputs), launch->magic == INDEXED_BF16_MAGIC);
 }
 }  // namespace MulticoreMx

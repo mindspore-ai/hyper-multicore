@@ -48,6 +48,36 @@ class TestMegaMoeHeapManager(unittest.TestCase):
     # These tests deliberately inspect the private manager and lifecycle transaction.
     # pylint: disable=protected-access
 
+    def test_joint_source_reserves_only_on_first_separate_push(self) -> None:
+        """Weight publication leaves the original workspace lazy until standalone use."""
+        cfg = {
+            "graph_kind": "classic",
+            "local_num_tokens": 128, "hidden_size": 16, "intermediate_size": 8, "num_experts": 4,
+            "top_k": 2, "ep_size": 2, "dispatch_mode": "push", "auto_tokens": True, "initial_capacity_factor": 1.25,
+            "route_mode": "bounded_device", "device_replica_planner": True, "recompute": MegaMoeRecomputeOptions(),
+        }
+        full = _workspace_layout(cfg, torch.bfloat16)
+        lazy = _workspace_layout(cfg, torch.bfloat16, defer_push=True)
+        self.assertGreater(full.required_bytes, 0)
+        self.assertEqual(lazy, replace(full, required_bytes=0))
+        with patch.dict(heap_manager_module.os.environ, {"HYPER_MULTICORE_SHMEM_HEAP_SIZE": str(2**24)}):
+            self.assertEqual(_workspace_layout(cfg, torch.bfloat16, defer_push=True), full)
+        manager = self._manager_with_reservation({}, full)
+        manager._runtime_attached = True
+        manager.reserve(((cfg, lazy),), allow_resize=True)
+        workspace = MegaMoeWorkspace(shared=True)
+        spec = MegaMoeSpec(128, 16, 8, 4, 2, 1.25, lazy.receive_capacity, 2, None, 0, 24,
+                           dispatch_mode="push", auto_tokens=True, capacity_growth_factor=1.25)
+        workspace.capacity_floor = manager.bind(workspace, spec, cfg)
+        manager.reserve((({"kind": "bank"}, self._layout(512, 1)),), allow_resize=True,
+                        workspace_growth=(workspace, 128, lazy.receive_capacity))
+        self.assertEqual(manager.entries[1].layout, lazy)
+        with patch.object(shmem, "_restart", side_effect=self._cpu_restart) as restart:
+            for _ in range(2):
+                manager.ensure_token_capacity(workspace, 128, lazy.receive_capacity)
+                self.assertEqual(manager.entries[1].layout, full)
+            self.assertEqual(restart.call_count, 1)
+
     def _automatic_workspace(self, mode: str) -> tuple:
         """Materialize a small symmetric layout using CPU storage for restart validation."""
         specification = {"graph_kind": "classic", "local_num_tokens": 128, "hidden_size": 16,

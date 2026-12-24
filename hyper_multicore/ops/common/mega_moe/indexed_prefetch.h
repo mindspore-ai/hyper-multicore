@@ -91,6 +91,15 @@ struct MxWeightBatch {
   uint32_t team;
 #endif
 
+  __aicore__ inline uint64_t ProjectionBytes(uint32_t logical, uint32_t source, uint32_t guest) const {
+    const uint64_t trainable = launch->joint_stride ? home / 2 : home;
+    if (!trainable || logical % home >= trainable) AscendC::Trap();
+    const uint64_t bytes = launch->buffer_bytes[source] / trainable;
+    if (!bytes || bytes % 32 != 0 || bytes * trainable != launch->buffer_bytes[source] ||
+        bytes * slots != launch->buffer_bytes[guest]) AscendC::Trap();
+    return bytes;
+  }
+
   __aicore__ inline void PutProjection(uint32_t projection, uint32_t peer, uint32_t slot, uint32_t logical,
                                        const uint32_t *sources) const {
     constexpr uint64_t line = MulticoreRuntime::kReplicaFlagLineBytes;
@@ -103,9 +112,7 @@ struct MxWeightBatch {
     const uint32_t fields = launch->magic == INDEXED_BF16_MAGIC ? 1 : 2;
     for (uint32_t field = 2 * projection; field < 2 * projection + fields; ++field) {
       const uint32_t source = sources[field], guest = port - 4 + field;
-      const uint64_t bytes = launch->buffer_bytes[source] / home;
-      if (!bytes || bytes % 32 != 0 || bytes * home != launch->buffer_bytes[source] ||
-          bytes * slots != launch->buffer_bytes[guest]) AscendC::Trap();
+      const uint64_t bytes = ProjectionBytes(logical, source, guest);
       const uint64_t start = (bytes / 32 * part / kMxReplicaHelpers) * 32;
       const uint64_t end = (bytes / 32 * (part + 1) / kMxReplicaHelpers) * 32;
       if (start == end) continue;

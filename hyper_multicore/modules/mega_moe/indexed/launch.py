@@ -26,7 +26,8 @@ from hyper_multicore._device import device_ub_bytes
 from hyper_multicore.torch.ops import _load_native
 
 from ..route import _upload_route_tensor
-from ..spec import MegaMoeSpec
+from ..spec import MegaMoeSpec, is_indexed_joint
+from ..probability import probability_stride
 from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan, serialize_mx_launch_metadata
 
 if TYPE_CHECKING:
@@ -124,7 +125,9 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     # Match the layout encoded in the descriptor, even when the physical expert count is unchanged.
     replica_operands = spec.indexed_home_experts or replica_operands
     bf16_math = not operands(spec).uses_scales
-    key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch, bf16_math,
+    joint_stride = probability_stride(spec) if is_indexed_joint(spec) else 0
+    key = (runtime.device, sizes, geometry, joint_stride, direction, route_mask, route_receive_bound,
+           indexed_dispatch, bf16_math,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
            indexed_push, row_plan, reduction_span, replica, replica_operands)
     cached = None if cache is None else cache.get(key)
@@ -145,7 +148,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         shared_quant_ub_bytes=quant_ub_bytes, row_plan=row_plan, route_mask=route_mask,
         route_receive_bound=route_receive_bound,
         source_quant_event=source_quant_event, indexed_push=indexed_push, replica=replica,
-        replica_operands=replica_operands)
+        replica_operands=replica_operands, joint_stride=joint_stride)
     host = torch.frombuffer(bytearray(metadata), dtype=torch.uint8)
     tensor = _upload_route_tensor(host, runtime.device) if replica else host.to(device=runtime.device)
     _cache_launch_bounds(cache, key, tensor, stream)
