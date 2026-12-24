@@ -131,6 +131,10 @@ class TestMegaMoeFunction(unittest.TestCase):
     def test_fx_backward_consumes_forward_state(self) -> None:
         """The joint graph has one forward and its state flows into the native backward."""
         executor = Mock(precision="bf16", hidden_size=8, intermediate_size=4, num_experts=2, local_experts=2)
+        executor._resource_group.specification = {
+            "graph_kind": "classic",
+            "recompute": SimpleNamespace(activation=False, permute=False),
+        }
         executor._fx_id, executor._fx_handle = register_executor(executor)
         ids = torch.zeros(4, 1, dtype=torch.long)
 

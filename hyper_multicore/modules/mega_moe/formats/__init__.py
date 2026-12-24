@@ -21,7 +21,8 @@ class FormatProfile:
 
 BF16 = FormatProfile("bf16", False, "EIO", False)
 MXFP8 = FormatProfile("mxfp8", True, "EIO", True)
-_PROFILES = {profile.name: profile for profile in (BF16, MXFP8)}
+BLOCK_FP8 = FormatProfile("block_fp8", True, "EIO", True)
+_PROFILES = {profile.name: profile for profile in (BF16, MXFP8, BLOCK_FP8)}
 
 
 def format_profile(precision: str) -> FormatProfile:
@@ -29,7 +30,7 @@ def format_profile(precision: str) -> FormatProfile:
     try:
         return _PROFILES[precision]
     except (KeyError, TypeError) as exc:
-        raise ValueError("MegaMoE precision must be bf16 or mxfp8") from exc
+        raise ValueError("MegaMoE precision must be bf16, mxfp8 or block_fp8") from exc
 
 
 def scaled(payload: str) -> bool:
