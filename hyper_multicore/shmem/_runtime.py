@@ -25,6 +25,8 @@ __all__ = [
 
 import ctypes
 import importlib.util
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Final
@@ -43,6 +45,31 @@ _native: Any | None = None
 _native_libraries: list[Any] = []
 
 
+def _configure_logging() -> None:
+    """Set the process-wide SHMEM logging defaults before loading the native binding."""
+    # CANN resets the level during initialization unless the environment overrides it.
+    os.environ.setdefault("SHMEM_LOG_LEVEL", "INFO")
+    if os.environ.get("SHMEM_LOG_TO_STDOUT") == "1" or os.environ.get("SHMEM_LOG_PATH"):
+        return
+
+    for name in ("ASCEND_PROCESS_LOG_PATH", "MA_LOG_DIR"):
+        root = os.environ.get(name)
+        if not root:
+            continue
+        try:
+            directory = Path(root) / "shmem"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # CANN rejects foreign owners and directories writable by group or others.
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (os.getuid(), 0) or info.st_mode & 0o022:
+                continue
+            if os.access(directory, os.W_OK | os.X_OK):
+                os.environ["SHMEM_LOG_PATH"] = str(directory)
+                return
+        except OSError:
+            continue
+
+
 def _load_native() -> Any:
     """Import and cache the private binding after the first successful load."""
     global _native  # pylint: disable=global-statement
@@ -56,6 +83,7 @@ def _load_native() -> Any:
     path = resource_path(selected["root"], selected["variant"]["shmem_so"][backend])
     with native_loading("shmem") as needed:
         if needed:
+            _configure_logging()
             for dependency in SHMEM_DEPENDENCIES:
                 library = resource_path(selected["root"], f"{resources['shmem_root']}/{dependency}")
                 _native_libraries.append(ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL))

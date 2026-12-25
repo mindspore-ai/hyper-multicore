@@ -210,6 +210,7 @@ class TestNativeLoading(unittest.TestCase):
                             _native=None, _native_libraries=[]), \
                 patch.object(_loader, "_loaded_kinds", set()), patch.object(_loader, "_native_failure", None), \
                 patch.object(_loader, "query_npu_arch", return_value=3510) as query, \
+                patch.object(shmem_runtime, "_configure_logging") as configure_logging, \
                 patch.object(shmem_runtime.ctypes, "CDLL") as load, \
                 patch.object(shmem_runtime.importlib.util, "spec_from_file_location", return_value=spec), \
                 patch.object(shmem_runtime.importlib.util, "module_from_spec", return_value=extension), \
@@ -224,6 +225,7 @@ class TestNativeLoading(unittest.TestCase):
             spec.loader.exec_module.assert_called_once_with(extension)
             queries = query.call_count
             self.assertIs(shmem_runtime._load_native(), extension)
+            configure_logging.assert_called_once_with()
             self.assertEqual(query.call_count, queries)
 
     def test_concurrent_first_use_registers_once(self):
