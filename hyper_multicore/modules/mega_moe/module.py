@@ -139,12 +139,14 @@ def _shared_preparations(resources, shared_tilings, hidden_flat):
     return prepare_execution, prepare_local
 
 
-def _execution_precision(precision, shared_intermediate_size):
+def _execution_precision(precision, shared_intermediate_size, activation):
     """Block FP8 changes routed weight storage while retaining the MX schedule."""
     if precision != "block_fp8":
         return precision
     if shared_intermediate_size is not None:
         raise ValueError("Block FP8 currently supports routed experts only")
+    if isinstance(activation, SiTUGLUParameters):
+        raise ValueError("Block FP8 does not support SiTUGLU")
     return "mxfp8"
 
 
@@ -525,7 +527,7 @@ class MegaMoeExperts(MulticoreModule):
             activation: Immutable algorithm parameters. None selects ordinary SwiGLU.
                 SiTUGLUParameters supports BF16 on arch22 and arch35 with an intermediate
                 size divisible by 16. MXFP8 SiTUGLU requires arch35, both sizes divisible
-                by 64 and no fused shared expert.
+                by 64 and no fused shared expert. Block FP8 supports only SwiGLU.
             numerics_options: Probability placement, token reduction and partial-gradient precision.
                 None uses after-FC2 probability weighting and native partial dW.
             tuning_options: Public experimental tuning controls, imported from
@@ -539,7 +541,7 @@ class MegaMoeExperts(MulticoreModule):
         Construct another executor to change them.
         """
         self._weight_precision = precision
-        precision = _execution_precision(precision, shared_intermediate_size)
+        precision = _execution_precision(precision, shared_intermediate_size, activation)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,

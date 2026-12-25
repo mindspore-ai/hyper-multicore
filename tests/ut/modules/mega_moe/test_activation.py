@@ -133,6 +133,21 @@ class TestActivation(TestCase):
                                activation=replace(activation, linear_beta=1e-40))
             manager.create_group.assert_not_called()
 
+    def test_block_fp8_activation(self):
+        """Block FP8 shares the MX schedule but supports only SwiGLU."""
+        options = dict(_EXPERT_OPTIONS, hidden_size=128, intermediate_size=128)
+        for activation in (None, SwiGLUParameters()):
+            experts = MegaMoeExperts(**options, precision="block_fp8", activation=activation)
+            self.addCleanup(experts.close)
+            self.assertEqual(experts.precision, "block_fp8")
+            self.assertEqual(experts.activation, SwiGLUParameters())
+        situ = SiTUGLUParameters(beta=4.0, linear_beta=25.0)
+        mx = MegaMoeExperts(**options, precision="mxfp8", activation=situ)
+        self.addCleanup(mx.close)
+        self.assertEqual(mx.activation, situ)
+        with self.assertRaisesRegex(ValueError, "Block FP8 does not support SiTUGLU"):
+            MegaMoeExperts(**options, precision="block_fp8", activation=situ)
+
     def test_situglu_binds_on_arch22_and_arch35(self):
         """Use one BF16 specification for both supported device architectures."""
         activation = SiTUGLUParameters(beta=4, linear_beta=25)

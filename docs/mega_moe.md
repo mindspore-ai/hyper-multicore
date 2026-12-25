@@ -673,7 +673,7 @@ scheduler = MegaMoeSchedulerOptions(
 
 ### Block FP8 路由专家
 
-Ascend 950 上可设置 `precision="block_fp8"`，复用 MXFP8 执行计划，仅支持路由专家。
+Ascend 950PR&950DT系列产品可设置 `precision="block_fp8"`，复用 MXFP8 执行计划。Block FP8 仅支持使用 SwiGLU 的路由专家。
 调用方提供 32×32 块量化的 EIO 权重。逻辑形状为 [E,M,N] 时，连续的 E4M3FN
 `qdata` 由前反向共享，前向读取 `scale2` [E,M/64,N,2]，反向读取 `scale1` [E,M,N/64,2]。
 两组 scale 均为 uint8 E8M0，M 和 N 必须是 64 的倍数。
