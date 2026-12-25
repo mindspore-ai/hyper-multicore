@@ -21,6 +21,9 @@ import weakref
 import pytest
 import torch
 
+from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_execution import (
+    _native_route_grads, _native_route_sum, _pack_route_grads,
+)
 from hyper_multicore.modules.mega_moe.hot_replica import mx_prefetch as weight
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import MXGradientPool, multicore_ops
@@ -186,3 +189,31 @@ def test_mx_replica_separate_route_order(cores, monkeypatch):
     assert op.call_args.kwargs["expert_order"] is bool(cores)
     assert actual is (order if cores else None)
     assert records.numel() == 8 and wire[:, 2].eq(1).all()
+
+
+@pytest.mark.parametrize("rows", [0, 1, 63, 65, 131072, 131073])
+def test_native_route_sum_ignores_capacity(rows):
+    """The padding after the last expert must never participate in dP."""
+    da = torch.arange((rows + 7) * 2, dtype=torch.float32).reshape(-1, 2).to(torch.bfloat16)
+    origin = torch.full_like(da, 0.25, dtype=torch.float32)
+    origin[rows:] = torch.nan
+    dp = _native_route_sum(da, origin, rows)
+    expected = (da[:rows].float() * origin[:rows]).sum(dim=-1)
+    assert torch.equal(dp, expected)
+
+
+def test_native_route_grads_slot_order():
+    """Physical expert order differs from peer order and may contain empty guests."""
+    route = SimpleNamespace(combine_size=torch.tensor([1, 1, 0, 2], dtype=torch.int32),
+                            combine_src_off=torch.tensor([0, 3, 1, 1]),
+                            combine_target_off=torch.tensor([1, 0, 17, 2]))
+    values = torch.tensor([1.25, 2.0, -0.0, -0.125])
+    packet = _pack_route_grads(values, route)
+    assert torch.equal(packet[:, 0], values[[0, 3, 1, 2]].view(torch.int32))
+    assert packet[:, 1].tolist() == [1, 0, 2, 3]
+    ready = MagicMock()
+    splits = torch.tensor([[4], [4]]), ready
+    result = _native_route_grads(values[:, None].bfloat16(), torch.ones(4, 1), route,
+                                 SimpleNamespace(ep_size=1), splits, 4)
+    assert torch.equal(result, values[[3, 0, 1, 2]])
+    ready.synchronize.assert_called_once()

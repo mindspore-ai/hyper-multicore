@@ -37,11 +37,11 @@ __aicore__ inline MxProbabilityRows ProbabilityRows(
   }
   GM_ADDR origin = nullptr;
   if (backward || launch->buffer_bytes[port + 1]) {
-    if (end > launch->buffer_bytes[port + 1] / sizeof(bfloat16_t) / width) {
+    if (end > launch->buffer_bytes[port + 1] / MxOriginBytes(r) / width) {
       AscendC::Trap();
       return {nullptr, nullptr, nullptr};
     }
-    origin = inputs[port + 1] + start * width * sizeof(bfloat16_t);
+    origin = inputs[port + 1] + start * width * MxOriginBytes(r);
   }
   using MulticoreRuntime::ProbabilityLayout;
   using MulticoreRuntime::ProbabilityPlane;
@@ -71,8 +71,8 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
   op.template Process<false>();
 }
 
-template <bool Clamp, bool Weighted>
-__aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+template <bool Clamp, bool Weighted, typename Origin>
+__aicore__ inline void RunMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
                                           GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
                                           GM_ADDR column, GM_ADDR column_scale, MxProbabilityRows probs) {
   SwigluBackwardGroupQuantWithDualAxisMxTilingData tiling{};
@@ -84,11 +84,24 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
     tiling.gradWeightTileTokens = half_tile / tile < r.block_rows ? half_tile / tile : r.block_rows;
   }
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
-    bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
+    bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp, Origin>
     op(&tiling, &pipe, r.worker_index);
   op.Init(source, gradient, probs.weights, probs.origin, nullptr, nullptr, probs.gradient,
           row, row_scale, column, column_scale);
   op.template Process<false>();
+}
+
+template <bool Clamp, bool Weighted>
+__aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::TPipe& pipe, int64_t count,
+                                          GM_ADDR source, GM_ADDR gradient, GM_ADDR row, GM_ADDR row_scale,
+                                          GM_ADDR column, GM_ADDR column_scale, MxProbabilityRows probs) {
+  if (r.fp32_swiglu) {
+    RunMxSwiGLUGrad<Clamp, Weighted, float>(
+        r, pipe, count, source, gradient, row, row_scale, column, column_scale, probs);
+  } else {
+    RunMxSwiGLUGrad<Clamp, Weighted, bfloat16_t>(
+        r, pipe, count, source, gradient, row, row_scale, column, column_scale, probs);
+  }
 }
 
 __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR source, GM_ADDR gradient,
@@ -114,7 +127,10 @@ __aicore__ inline void ExecuteMxQuantRange(const MxQuantDescriptor& r, GM_ADDR s
     ExecuteMxDualAxisRange(r, pipe, source, row, row_scale, column, column_scale, nullptr,
                            count, width, row ? MxQuantAxes::DUAL : MxQuantAxes::COLUMN);
   } else if (r.task_type == MX_SWIGLU_TASK) {
-    if (!row) {
+    if (r.fp32_swiglu) {
+      weighted::Run(pipe, count, width, r.worker_index, r.worker_count, r.clamp_limit,
+                    source, probs.weights, probs.origin, row, row_scale, column, column_scale);
+    } else if (!row) {
       // Activation replay feeds only the full-K dW2 and, when weighted, dProbs.
       using Column = SwigluGroupQuantMx::ColumnAxisPolicy;
       if (r.clamp_limit > 0.0f) {

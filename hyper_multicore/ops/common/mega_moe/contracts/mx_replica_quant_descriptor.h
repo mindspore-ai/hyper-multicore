@@ -8,11 +8,12 @@
 namespace MulticoreMx::replica {
 struct MxQuantDescriptor {
   uint32_t magic;
-  uint16_t version, input_bytes;
+  uint16_t version;
+  uint8_t input_bytes, fp32_swiglu;
   uint32_t columns, expert_index, worker_index, worker_count;
   uint32_t block_rows, block_columns, task_type, size;
   float clamp_limit;
-  // V3 binds a probability buffer and a BF16 origin after the normal graph
+  // V3 binds a probability buffer and a BF16 or FP32 origin after the normal graph
   // ports. A zero stride denotes local rows with a separate dP output port.
   uint32_t probability_port;
   uint64_t probability_stride, reserved;
@@ -36,6 +37,7 @@ HMC_MOE_INLINE bool IsMxQuantModeValid(const MxQuantDescriptor& r) {
 HMC_MOE_INLINE bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
   return r.magic == MX_QUANT_MAGIC && IsMxQuantModeValid(r)
     && r.size == sizeof(r) && r.input_bytes == 2
+    && r.fp32_swiglu <= 1 && (!r.fp32_swiglu || r.task_type != MX_QUANT_TASK)
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
     && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);
 }

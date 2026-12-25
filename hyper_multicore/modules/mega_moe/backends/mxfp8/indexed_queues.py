@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
 from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
@@ -33,6 +34,29 @@ _TRANSFER = {'dispatch', 'restore_input_dispatch', 'combine'}
 _LOCAL = {'quant_dy', 'restore_activation', 'swiglu_grad_quant',
           'da', 'dx', 'dw1', 'dw2', 'restore_input_quant'}
 _JOIN = {'combine', 'routed_cube_done'}
+
+
+def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
+    """Select the measured EP topology before expanding physical guest slots."""
+    phase = spec.backward_schedule
+    return (
+        spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
+        and spec.local_experts == spec.top_k == 8 and spec.device_replica_planner and not spec.indexed_moonep
+        and spec.transport_engine == 'udma' and qps == 8 and spec.udma_dual_qp and spec.pair_peer_puts
+        and spec.dispatch_mode == 'push' and spec.fuse_route_metadata and spec.fuse_token_permute
+        and spec.forward_dispatch_dtype == spec.backward_dispatch_dtype == spec.input_replay_dtype == 'mxfp8'
+        and spec.compute_split is None and spec.recompute.permute and spec.recompute.activation
+        and spec.prioritize_routed and spec.ready_depth == 8 and spec.fuse_backward_epilogue
+        and spec.reduction_cores == 2 * spec.num_cube_cores and spec.partial_weight_grad_dtype == 'float32'
+        and spec.forward_schedule is None and phase is not None and phase.cube.order is None
+        and phase.vector.order is None and phase.vector.comm_aiv_work_sharing == 'swiglu_grad_quant'
+    )
+
+
+def restore_worker_count(spec: MegaMoeSpec) -> int:
+    """Give each AIV outside the gradient return teams one token partition."""
+    reserved = GRADIENT_HELPERS * GRADIENT_TEAMS if spec.balanced_indexed_push else 0
+    return 2 * spec.num_cube_cores - reserved
 
 
 def _guest_tasks(ranges, spec, retain_last=False):
@@ -78,11 +102,40 @@ def _move_tail(source, target, restore, joins, candidates, fifo):
     return True
 
 
-def _release_readers(vectors, ranges, candidates, fifo):
+def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
+    """Leave early readers free and give each remaining worker one token slice."""
+    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
+    free = [i for i, q in enumerate(vectors) if i not in readers and not set(q).intersection(restore)]
+    if len(free) != len(readers) or max(readers) >= len(restore) or not fifo.isdisjoint(joins):
+        raise ValueError("Unexpected indexed dX reader layout")
+    # Follow the destination lane's priority, including across even/odd lane boundaries.
+    free.sort(key=lambda i: i % 2)
+    for source, target in zip(readers, free):
+        src, dst = vectors[source], vectors[target]
+        (task,) = (t for t in src if t in restore)
+        peer = next(t for i in range(target % 2, len(vectors), 2) if i not in readers
+                    for t in vectors[i] if t in restore)
+        src.remove(task)
+        for group in (candidates, fifo):
+            group.discard(task)
+            if peer in group:
+                group.add(task)
+        for credit in [t for t in src if t in joins]:
+            src.remove(credit)
+            # Keep join placement identical to the existing reader-release schedule.
+            offset = extra + 1 if source % 2 else GRADIENT_HELPERS
+            vectors[source + 2 * offset].append(credit)
+        dst.append(task)
+    return True
+
+
+def _release_readers(vectors, ranges, candidates, fifo, balanced):
     """Let the workers in MxGradientWorker start their return as soon as possible."""
     restore = ranges.get('backward_restore_dx', ())
     joins = ranges.get('routed_cube_done', ())
     extra = GRADIENT_HELPERS * (GRADIENT_TEAMS - 1)
+    if balanced:
+        return _spread_restore(vectors, restore, joins, candidates, fifo, extra)
     if len(restore) != len(vectors) or len(vectors) < 4 * (extra + 1) or not fifo.isdisjoint(joins):
         return False
     # The first team uses even AIVs. The additional teams skip the odd Ready leader.
@@ -99,7 +152,7 @@ def _project_queues(host, spec, skip, *, release=False):
     cfg, cores = host.config, spec.num_cube_cores
     ranges = task_ranges(host.graph)
     cubes, vectors, candidates, fifo = _worker_layout(cfg, cores)
-    if release and not _release_readers(vectors, ranges, candidates, fifo):
+    if release and not _release_readers(vectors, ranges, candidates, fifo, spec.balanced_indexed_push):
         return None
     for queue in cubes + vectors:
         queue[:] = [t for t in queue if t not in skip]
@@ -126,6 +179,41 @@ def _home_queues(host: MXFP8Runtime, spec: MegaMoeSpec, retain_last=False):
     return _project_queues(host, spec, skip) if skip else None
 
 
+def _split_push(cfg, spec, ranges):
+    """Swap matching peer halves for even dY slots and odd replay slots.
+
+    Each task keeps its original descriptor, credit and queue position within
+    the slot. The second writer uses QPs 6/7, distinct from the ordinary
+    owner (0/1) and the four replica return lanes (2..5).
+    """
+    indices = cfg.vector_task_indices
+    ep = spec.ep_size
+    dual = ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP
+    mask = dual | ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER
+    for parity, name in enumerate(('dispatch', 'restore_input_dispatch')):
+        positions = {}
+        for lane, queue in enumerate(cfg.worker_queues[spec.num_cube_cores:]):
+            for pos in range(queue.begin, queue.end, queue.stride):
+                tid = indices[pos]
+                if tid not in ranges[name]:
+                    continue
+                task = cfg.all_tasks[tid]
+                fragments, remainder = divmod(task.task_split_num, spec.num_experts)
+                if not fragments or remainder or task.extra_value_1 & mask != dual:
+                    raise ValueError("Split Push requires an unpaired dual-QP expert grid")
+                peer, slot = divmod(task.task_index, fragments * spec.local_experts)
+                if lane != 2 * ((peer - spec.rank_id) % ep) + 1 or peer >= ep:
+                    raise ValueError("Split Push requires rank-relative peer ownership")
+                if (slot // fragments) % 2 == parity:
+                    positions[peer, slot] = pos
+        for (peer, slot), pos in positions.items():
+            other = positions.get(((peer + ep // 2) % ep, slot))
+            if other is None:
+                raise ValueError("Split Push requires identical slot coverage across peers")
+            if peer < ep // 2:
+                indices[pos], indices[other] = indices[other], indices[pos]
+
+
 def _queue_image(home):
     # Only triggers and worklists differ. The normal header still controls diagnostics.
     home.worker_queue_offset = RUNTIME_HEADER_BYTES + 4 * (home.event_capacity + 2 * home.task_capacity)
@@ -141,8 +229,12 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     home = _home_queues(host, spec)
     if home is None:
         return host
+    split_push = spec.balanced_indexed_push and spec.activation_parameters.fp32
+    ranges = task_ranges(host.graph)
+    if split_push:
+        _split_push(home, spec, ranges)
     image = _queue_image(home)
-    # Empty calls have no readers. Keep their original dX parallelism.
+    # Empty calls have no readers but share the same dX descriptors.
     active = _project_queues(host, spec, set(), release=True)
     if active is not None:
         host = replace(host, config=active)
@@ -152,8 +244,12 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     if spec.local_experts > spec.indexed_home_experts + 1:
         single = _home_queues(host, spec, retain_last=True)
         if single is not None:
+            if split_push:
+                _split_push(single, spec, ranges)
             image += bytes(-len(image) % 64) + _queue_image(single)
             version += 1
     cfg = copy_runtime_config(host.config)
+    if split_push:
+        _split_push(cfg, spec, ranges)
     cfg.runtime_extension = version, image
     return replace(host, config=cfg)

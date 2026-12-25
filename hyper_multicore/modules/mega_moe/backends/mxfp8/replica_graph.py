@@ -332,7 +332,8 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     gradient_ready = _mx_gradient_ready_events(cfg, spec.local_experts, schedule.cubes) if not forward else ()
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     return MXFP8Runtime(
-        graph, cfg, serialize_mx_gmm_descriptors(gmms), serialize_mx_quant_descriptors(quants),
+        graph, cfg, serialize_mx_gmm_descriptors(gmms),
+        serialize_mx_quant_descriptors(quants, fp32_swiglu=spec.activation_parameters.fp32),
         buffer_count=len(specs) + len(shared_buffers), bmm_descriptors=b"".join(bmms),
         transport_schedule=f'{spec.schedule_policy}/QP1', native_operator=native_operator,
         gradient_ready_events=gradient_ready, shared_buffer_names=shared_buffers,

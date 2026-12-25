@@ -1,0 +1,288 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+#ifndef HYPER_MULTICORE_WEIGHTED_SWIGLU_FP32_H_
+#define HYPER_MULTICORE_WEIGHTED_SWIGLU_FP32_H_
+
+#include "swiglu_group_quant_with_dual_axis/arch35/swiglu_group_quant_mx_kernel.h"
+
+// The locked GroupQuant worker stores both intermediates as its input dtype.
+// Reuse its E8M0 encoder and saturating casts until it accepts FP32
+// intermediates with BF16 inputs on both axes.
+namespace MulticoreMx::weighted {
+using namespace AscendC;
+constexpr uint32_t kSide = 64;  // One FP32 vector, two independent MX groups.
+constexpr uint32_t kTile = kSide * kSide;
+constexpr uint32_t kScaleStride = 32;  // UB bytes per row for strided DMA.
+
+__simd_callee__ inline void RowQuant(Reg::RegTensor<float>& value, __ubuf__ fp8_e4m3fn_t* output,
+                                     Reg::MaskReg& all,
+                                     Reg::RegTensor<uint32_t>& encoded) {
+  using namespace AscendC::Reg;
+  RegTensor<float> absolute, blocks, even, odd, pairs, maximum;
+  Abs(absolute, value, all);
+  ReduceDataBlock<ReduceType::MAX>(blocks, absolute, all);
+  // Eight maxima of eight lanes -> two maxima of 32 adjacent lanes.
+  DeInterleave(even, odd, blocks, blocks);
+  Max(pairs, even, odd, all);
+  DeInterleave(even, odd, pairs, pairs);
+  Max(maximum, even, odd, all);
+  RegTensor<uint32_t> inverse, coefficient, indices, expanded;
+  Duplicate(coefficient, SwigluGroupQuantMx::FP8_E4M3_MAX);
+  uint32_t groups = 2;
+  MaskReg two = UpdateMask<uint32_t>(groups);
+  SwigluGroupQuantAxis1::EncodeMxScale(encoded, inverse, maximum, coefficient, two);
+
+  Arange((RegTensor<int32_t>&)indices, static_cast<int32_t>(0));
+  ShiftRights(indices, indices, static_cast<int16_t>(5), all);
+  Gather(expanded, inverse, indices);
+  SwigluGroupQuantAxis1::QuantizeAndStore(value, (RegTensor<float>&)expanded, output, all, 0);
+}
+
+template <bool Clamp>
+__simd_callee__ inline void SwiGLU(__ubuf__ bfloat16_t* gateAddr, __ubuf__ bfloat16_t* upAddr,
+                                   Reg::RegTensor<float>& value, Reg::MaskReg& all, float limit) {
+  using namespace AscendC::Reg;
+  RegTensor<bfloat16_t> packed;
+  RegTensor<float> gate, up, tmp;
+  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, gateAddr);
+  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(gate, packed, all);
+  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, upAddr);
+  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(up, packed, all);
+  if constexpr (Clamp) {
+    Mins(gate, gate, limit, all);
+    Mins(up, up, limit, all);
+    Maxs(up, up, -limit, all);
+  }
+  // Match FP32 SwiGLU: gate * sigmoid(gate) and gate / denominator round differently.
+  Muls(tmp, gate, -1.0F, all);
+  Exp(tmp, tmp, all);
+  Adds(tmp, tmp, 1.0F, all);
+  Duplicate(value, 1.0F);
+  Div(tmp, value, tmp, all);
+  Mul(value, gate, tmp, all);
+  Mul(value, value, up, all);
+}
+
+// Activation replay reconstructs both the unweighted value and the columns.
+// Stream complete rows through UB and emit only the two FC2 operands.
+template <bool Clamp>
+__simd_vf__ inline void Rows(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
+                             __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
+                             uint16_t rows, uint16_t width, float limit) {
+  using namespace AscendC::Reg;
+  MaskReg all = CreateMask<float, MaskPattern::ALL>();
+  RegTensor<float> value, p;
+  RegTensor<uint32_t> encoded;
+  RegTensor<uint16_t> halfCodes;
+  RegTensor<uint8_t> codes;
+  UnalignReg stream;
+  for (uint16_t i = 0; i < rows; ++i) {
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(p, probability + i);
+    for (uint16_t j = 0; j < width / kSide; ++j) {
+      auto gate = input + 2 * i * width + j * kSide;
+      SwiGLU<Clamp>(gate, gate + width, value, all, limit);
+      Mul(value, value, p, all);
+      RowQuant(value, row + i * width + j * kSide, all, encoded);
+      Pack(halfCodes, encoded);
+      Pack(codes, halfCodes);
+      StoreUnAlign<uint8_t, PostLiteral::POST_MODE_UPDATE>(scales, codes, stream, 2);
+    }
+  }
+  StoreUnAlignPost(scales, stream, 0);
+}
+
+template <bool Clamp>
+__simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
+                                 __ubuf__ float* origin, __ubuf__ float* weighted,
+                                 __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
+                                 uint16_t rows, float limit, bool save, bool writeRow, bool applyWeight) {
+  using namespace AscendC::Reg;
+  MaskReg all = CreateMask<float, MaskPattern::ALL>();
+  RegTensor<float> value, p, absolute, maximum;
+  Duplicate(maximum, 0.0F, all);
+  for (uint16_t i = 0; i < rows; ++i) {
+    uint32_t offset = i * kSide;
+    SwiGLU<Clamp>(input + offset, input + kTile + offset, value, all, limit);
+    if (save) StoreAlign(origin + offset, value, all);
+    if (applyWeight) {
+      LoadAlign<float, LoadDist::DIST_BRC_B32>(p, probability + i);
+      Mul(value, value, p, all);
+    }
+    StoreAlign(weighted + offset, value, all);
+    // Reduce while the weighted FP32 value is still in registers.
+    Abs(absolute, value, all);
+    Max(maximum, maximum, absolute, all);
+    if (i == 31) {
+      StoreAlign(weighted + kTile, maximum, all);
+      Duplicate(maximum, 0.0F, all);
+    }
+    if (writeRow) {
+      RegTensor<uint32_t> encoded;
+      RowQuant(value, row + offset, all, encoded);
+      uint32_t groups = 2;
+      auto two = UpdateMask<uint32_t>(groups);
+      StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(scales + i * kScaleStride, (RegTensor<uint8_t>&)encoded, two);
+    }
+  }
+  if (rows < 32) {
+    StoreAlign(weighted + kTile, maximum, all);
+    Duplicate(maximum, 0.0F, all);
+  }
+  StoreAlign(weighted + kTile + kSide, maximum, all);
+}
+
+__simd_vf__ inline void ColumnQuant(__ubuf__ float* weighted, __ubuf__ fp8_e4m3fn_t* output,
+                                    __ubuf__ uint8_t* scales, uint16_t rows) {
+  using namespace AscendC::Reg;
+  MaskReg all = CreateMask<float, MaskPattern::ALL>();
+  RegTensor<float> maximum, value;
+  RegTensor<uint32_t> coefficient, encoded, inverse, first, low, high;
+  Duplicate(coefficient, SwigluGroupQuantMx::FP8_E4M3_MAX);
+  for (uint16_t group = 0; group < 2; ++group) {
+    uint16_t begin = group * 32;
+    uint16_t end = rows < begin + 32 ? rows : begin + 32;
+    LoadAlign(maximum, weighted + kTile + group * kSide);
+    SwigluGroupQuantAxis1::EncodeMxScale(encoded, inverse, maximum, coefficient, all);
+    if (group == 0) {
+      first = encoded;
+    } else {
+      // [ceil(rows/64), width, 2], including a zero code for a missing second group.
+      Interleave(low, high, first, encoded);
+      StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(scales, (RegTensor<uint8_t>&)low, all);
+      StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(scales + kSide, (RegTensor<uint8_t>&)high, all);
+    }
+    for (uint16_t i = begin; i < end; ++i) {
+      LoadAlign(value, weighted + i * kSide);
+      SwigluGroupQuantAxis1::QuantizeAndStore(value, (RegTensor<float>&)inverse, output, all, i * kSide);
+    }
+  }
+}
+
+template <typename T>
+__aicore__ inline GlobalTensor<T> Global(GM_ADDR address) {
+  GlobalTensor<T> tensor;
+  tensor.SetGlobalBuffer((__gm__ T*)address);
+  return tensor;
+}
+
+constexpr uint32_t kRowElements = 8192;
+
+__aicore__ inline void RunRows(TPipe& pipe, int64_t count, uint32_t width, uint32_t worker, uint32_t workers,
+                               float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR row, GM_ADDR rowScale) {
+  constexpr uint32_t inputBytes = 2 * kRowElements * sizeof(bfloat16_t);
+  TQue<QuePosition::VECIN, 1> inputs;
+  TQue<QuePosition::VECOUT, 1> outputs;
+  pipe.InitBuffer(inputs, 2, inputBytes + kRowElements / kSide * sizeof(float));
+  pipe.InitBuffer(outputs, 2, kRowElements + kRowElements / 32);
+  const uint32_t step = kRowElements / width;
+  for (int64_t m = worker * step; m < count; m += workers * step) {
+    const uint16_t rows = count - m < step ? count - m : step;
+    const uint32_t elements = rows * width;
+    auto in = inputs.AllocTensor<uint8_t>();
+    DataCopy(in.ReinterpretCast<bfloat16_t>(), Global<bfloat16_t>(source)[2 * m * width], 2 * elements);
+    DataCopyExtParams prob{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+    DataCopyPadExtParams<float> noPad{false, 0, 0, 0};
+    DataCopyPad(in[inputBytes].ReinterpretCast<float>(), Global<float>(probability)[m], prob, noPad);
+    inputs.EnQue(in);
+    in = inputs.DeQue<uint8_t>();
+    auto out = outputs.AllocTensor<uint8_t>();
+    auto data = (__ubuf__ uint8_t*)in.GetPhyAddr();
+    auto dest = (__ubuf__ uint8_t*)out.GetPhyAddr();
+    auto x = (__ubuf__ bfloat16_t*)data;
+    auto p = (__ubuf__ float*)(data + inputBytes);
+    auto y = (__ubuf__ fp8_e4m3fn_t*)dest;
+    if (limit > 0.0F) {
+      VF_CALL<Rows<true>>(x, p, y, dest + kRowElements, rows, static_cast<uint16_t>(width), limit);
+    } else {
+      VF_CALL<Rows<false>>(x, p, y, dest + kRowElements, rows, static_cast<uint16_t>(width), limit);
+    }
+    inputs.FreeTensor(in);
+    outputs.EnQue(out);
+    out = outputs.DeQue<uint8_t>();
+    DataCopy(Global<uint8_t>(row)[m * width], out, elements);
+    DataCopyExtParams scales{1, elements / 32, 0, 0, 0};
+    DataCopyPad(Global<uint8_t>(rowScale)[m * (width / 32)], out[kRowElements], scales);
+    outputs.FreeTensor(out);
+  }
+}
+
+__aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t worker, uint32_t workers,
+                           float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR origin,
+                           GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale) {
+#if (__NPU_ARCH__ == 3510)
+  SetCtrlSpr<60, 60>(0);
+#endif
+  if (probability && row && !column && !origin && width > 0 && width <= kRowElements && width % kSide == 0) {
+    RunRows(pipe, count, width, worker, workers, limit, source, probability, row, rowScale);
+    return;
+  }
+  constexpr uint32_t inputBytes = 2 * kTile * sizeof(bfloat16_t);
+  constexpr uint32_t columnOffset = kTile;
+  constexpr uint32_t rowScaleOffset = 2 * kTile;
+  constexpr uint32_t columnScaleOffset = rowScaleOffset + kSide * kScaleStride;
+  constexpr uint32_t originOffset = columnScaleOffset + 2 * kSide;
+  TQue<QuePosition::VECIN, 1> inputs;
+  TQue<QuePosition::VECOUT, 1> outputs;
+  TBuf<TPosition::VECCALC> scratch;
+  pipe.InitBuffer(inputs, 2, inputBytes + kSide * sizeof(float));
+  pipe.InitBuffer(outputs, 2, originOffset + kTile * sizeof(float));
+  pipe.InitBuffer(scratch, (kTile + 2 * kSide) * sizeof(float));
+  auto weighted = (__ubuf__ float*)scratch.Get<float>().GetPhyAddr();
+  auto x = Global<bfloat16_t>(source);
+  const int64_t cols = width / kSide;
+  const int64_t tiles = (count + kSide - 1) / kSide * cols;
+  for (int64_t tile = worker; tile < tiles; tile += workers) {
+    const int64_t m = tile / cols * kSide, n = tile % cols * kSide;
+    const uint16_t rows = count - m < kSide ? count - m : kSide;
+    auto in = inputs.AllocTensor<uint8_t>();
+    auto halves = in.ReinterpretCast<bfloat16_t>();
+    DataCopyExtParams src{rows, kSide * sizeof(bfloat16_t), (2 * width - kSide) * 2, 0, 0};
+    DataCopyPadExtParams<bfloat16_t> noPad{false, 0, 0, 0};
+    DataCopyPad(halves, x[2 * m * width + n], src, noPad);
+    DataCopyPad(halves[kTile], x[(2 * m + 1) * width + n], src, noPad);
+    DataCopyExtParams prob{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+    DataCopyPadExtParams<float> noPadP{false, 0, 0, 0};
+    if (probability) {
+      DataCopyPad(in[inputBytes].ReinterpretCast<float>(), Global<float>(probability)[m], prob, noPadP);
+    }
+    inputs.EnQue(in);
+    in = inputs.DeQue<uint8_t>();
+    auto out = outputs.AllocTensor<uint8_t>();
+    auto data = (__ubuf__ uint8_t*)in.GetPhyAddr();
+    auto dest = (__ubuf__ uint8_t*)out.GetPhyAddr();
+    auto a = (__ubuf__ float*)(dest + originOffset);
+    auto probAddr = (__ubuf__ float*)(data + inputBytes);
+    auto rowAddr = (__ubuf__ fp8_e4m3fn_t*)dest;
+    if (limit > 0.0F) {
+      VF_CALL<Activate<true>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
+                              dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
+                              probability != nullptr);
+    } else {
+      VF_CALL<Activate<false>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
+                               dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
+                              probability != nullptr);
+    }
+    inputs.FreeTensor(in);
+    if (column) {
+      VF_CALL<ColumnQuant>(weighted, (__ubuf__ fp8_e4m3fn_t*)(dest + columnOffset), dest + columnScaleOffset, rows);
+    }
+    outputs.EnQue(out);
+    out = outputs.DeQue<uint8_t>();
+    DataCopyExtParams q{rows, kSide, 0, width - kSide, 0};
+    if (row) {
+      DataCopyPad(Global<uint8_t>(row)[m * width + n], out, q);
+      DataCopyExtParams s{rows, 2, 0, width / 32 - 2, 0};
+      DataCopyPad(Global<uint8_t>(rowScale)[m * (width / 32) + n / 32], out[rowScaleOffset], s);
+    }
+    if (column) {
+      DataCopyPad(Global<uint8_t>(column)[m * width + n], out[columnOffset], q);
+      DataCopy(Global<uint8_t>(columnScale)[(tile / cols * width + n) * 2], out[columnScaleOffset], 2 * kSide);
+    }
+    if (origin) {
+      DataCopyExtParams y{rows, kSide * sizeof(float), 0, (width - kSide) * 4, 0};
+      DataCopyPad(Global<float>(origin)[m * width + n], out[originOffset].ReinterpretCast<float>(), y);
+    }
+    outputs.FreeTensor(out);
+  }
+}
+}  // namespace MulticoreMx::weighted
+#endif

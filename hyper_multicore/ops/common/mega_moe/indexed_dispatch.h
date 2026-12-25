@@ -295,7 +295,7 @@ __aicore__ inline void ValidateIndexedPushBounds(const __gm__ MxLaunchDescriptor
 
 __aicore__ inline void MoveIndexedPushRows(GM_ADDR data, GM_ADDR input, GM_ADDR scale, GM_ADDR input_scale,
     GM_ADDR packed_storage, AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t row_bytes,
-    uint32_t scale_bytes, uint32_t peer, bool local, bool quantized, bool dual_qp, AscendC::TPipe &pipe) {
+    uint32_t scale_bytes, uint32_t peer, bool local, bool quantized, bool dual_qp, AscendC::TPipe &pipe, uint32_t qp_base) {
   using AscendC::HardEvent;
   using AscendC::SetFlag;
   using AscendC::TBuf;
@@ -318,10 +318,10 @@ __aicore__ inline void MoveIndexedPushRows(GM_ADDR data, GM_ADDR input, GM_ADDR 
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     const plane::UdmaSpan scales{scale, packed, rows * scale_bytes, rows};
     plane::gather_udma_complete<false>(rows, row_bytes, peer, dual_qp, pipe,
-        IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes}, &scales);
+        IndexedRows<kIndexedRecordWords>{data, input, records, row_bytes}, &scales, qp_base);
   } else {
     const IndexedRows<kIndexedRecordWords> span{data, input, records, row_bytes};
-    plane::put_indexed_rows_complete(rows, peer, dual_qp, pipe, span);
+    plane::put_indexed_rows_complete(rows, peer, dual_qp, pipe, span, qp_base);
   }
 }
 
@@ -331,7 +331,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
     uint32_t output_slot, uint32_t scale_slot,
     GM_ADDR input, GM_ADDR input_scale, GM_ADDR scratch, uint32_t row_bytes, uint32_t scale_bytes,
     uint32_t worker, uint32_t probability_scratch_bytes, uint32_t scale_tile_bytes,
-    uint32_t peer, bool local, bool replay, bool quantized, bool dual_qp, bool tiled) {
+    uint32_t peer, bool local, bool replay, bool quantized, bool dual_qp, bool tiled, uint32_t qp_base) {
   using AscendC::DataCopyPad;
   using AscendC::GlobalTensor;
   using AscendC::HardEvent;
@@ -356,7 +356,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   const auto packed_storage = quantized && !local
       ? inputs[base + 1] + probability_scratch_bytes + (worker / 2) * scale_tile_bytes : nullptr;
   MoveIndexedPushRows(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
-                      scale_bytes, peer, local, quantized, dual_qp, pipe);
+                      scale_bytes, peer, local, quantized, dual_qp, pipe, qp_base);
   if (!replay) {
     auto probs = IndexedReceivedProbabilities(task, inputs, launch, destination_row, rows);
     WriteIndexedProbabilities(local ? probs : scratch, records, rows, pipe);
@@ -364,7 +364,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   }
   pipe.Destroy();
   if (remote_probs != nullptr) {
-    plane::put_udma<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), peer, 0);
+    plane::put_udma<uint8_t>(remote_probs, scratch, rows * sizeof(uint32_t), peer, qp_base);
   }
   // A Tile can advance as soon as its part of this transfer is visible.
   if (tiled) CreditIndexedPushRows(credit, destination, destination_row, rows, peer);
@@ -402,6 +402,16 @@ __aicore__ static __attribute__((noinline)) bool RunIndexedPush(const MulticoreR
     CheckIndexedSlice(slice);
     const bool local = route.peer == plane::my_pe();
     const bool dual_qp = UsesDualQp(task);
+    // EP == Cube count: odd worker 2*d+1 owns peer (my_pe+d) mod EP.
+    // The opposite worker uses QPs 6/7, after token QPs 0/1 and replica QPs 2..5.
+    uint32_t qp_base = 0;
+    if (!forward && !local && credit.counters == nullptr && route.ep == 32 &&
+        route.ep == launch->cube_count && dual_qp && (worker & 1U) && plane::udma_qp_count() == 8) {
+      const uint32_t distance = (route.peer + launch->cube_count - plane::my_pe()) % launch->cube_count;
+      if (worker / 2 == (distance + route.ep / 2) % route.ep) {
+        qp_base = 6;
+      }
+    }
     const uint32_t operands = MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer);
     const auto slots = DispatchScales(launch, operands, replay);
     const bool quantized = slots.received != 0;
@@ -440,7 +450,7 @@ __aicore__ static __attribute__((noinline)) bool RunIndexedPush(const MulticoreR
       ExecuteIndexedPushTile(task, inputs, launch, credit, destination, source_row + offset,
           destination_row, rows, base, output_slot, slots.received, input, input_scale, scratch, row_bytes,
           scale_bytes, worker, probability_scratch_bytes, scale_tile_bytes, route.peer,
-          local, replay, quantized, dual_qp, tiled);
+          local, replay, quantized, dual_qp, tiled, qp_base);
     }
   }
   // Token Wave derives main Dispatch's expert readiness from completed Tiles.

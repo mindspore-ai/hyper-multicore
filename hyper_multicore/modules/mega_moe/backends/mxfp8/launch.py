@@ -32,7 +32,7 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 34
+_MXFP8_ABI_VERSION = 36
 
 
 @lru_cache(maxsize=1)
@@ -53,6 +53,7 @@ def require_mxfp8_backend() -> None:
 
 _MX_CAPABILITIES = {
     "indexed_moonep": "fused MoonEP indexed Push",
+    "indexed_split_push": "indexed Push on two independent UDMA queue pairs",
     "indexed_replica_dual_qp": "dual-QP indexed HotReplica Push",
     "replica_shared_qp": "HotReplica with 2 or 4 UDMA QPs (rebuild the Ascend 950 wheel)",
     "indexed_replica": "indexed HotReplica Push",

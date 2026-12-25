@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Place late MXFP8 gradient partitions on communication workers."""
+"""Place late MXFP8 activation and gradient partitions on communication workers."""
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.worker_queues import (
     MAX_READY_LOOKAHEAD, install_worker_queues, worker_queue_bounds,
 )
@@ -41,10 +42,15 @@ def task_ranges(graph: ComputeGraph) -> dict[str, range]:
 
 
 def transport_prefix_ready(cfg: RuntimeConfigC, queue: Sequence[int],
-                           dispatch: Collection[int], replay: Collection[int]) -> bool:
-    """Keep transport primary until both entry-ready Dispatch stages have run."""
+                           dispatch: Collection[int], replay: Collection[int], replay_ready: int = 0) -> bool:
+    """Accept only entry dependencies produced independently of both queues.
+
+    Indexed Push publishes replay_ready from PrepareReplayRows before math
+    queue execution. Keep that wait on X transfers, never on dY or Combine.
+    """
     return cfg.all_event_num_triggers[0] == 0 and all(
-        cfg.all_tasks[tid].dependent_event == 0 for tid in queue if tid in dispatch or tid in replay
+        cfg.all_tasks[tid].dependent_event == (replay_ready if tid in replay else 0)
+        for tid in queue if tid in dispatch or tid in replay
     )
 
 
@@ -61,14 +67,14 @@ def _worker_layout(cfg, cores):
     return cubes, vectors, candidates, fifo
 
 
-def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed):
+def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed, replay_ready):
     """Keep entry-ready Dispatch in front of gradients and deferred X columns."""
     dispatch = ranges['dispatch']
     replay = ranges.get('restore_input_dispatch', ())
     prefix = [t for t in queue if t in dispatch or t in replay]
     if queue[:len(prefix)] != prefix or not fifo.isdisjoint(prefix):
         return None
-    if not transport_prefix_ready(cfg, prefix, dispatch, replay):
+    if not transport_prefix_ready(cfg, prefix, dispatch, replay, replay_ready):
         return None
     replay_quant = ranges.get('restore_input_quant', ())
     deferred = [t for t in queue if t in candidates]
@@ -78,14 +84,13 @@ def _communication_windows(cfg, queue, ranges, candidates, fifo, borrowed):
     return len(prefix), depth
 
 
-def _late_gradients(cfg, math, comm, gradients, cores, count):
+def _late_partitions(cfg, math, comm, partitions, cores, count):
     """Select one upper partition per late expert from this core's math AIV."""
-    if any(cfg.all_tasks[t].task_type in TRANSPORT_TASKS for t in math) or any(t in gradients for t in comm):
+    if any(cfg.all_tasks[t].task_type in TRANSPORT_TASKS for t in math) or any(t in partitions for t in comm):
         return []
-    partitions = 2 * cores
-    late = gradients[-count * partitions:]
-    borrowed = [t for t in math if t in late and cfg.all_tasks[t].task_index % partitions >= cores]
-    if len({cfg.all_tasks[t].task_index // partitions for t in borrowed}) != count:
+    late = partitions[-count * 2 * cores:]
+    borrowed = [t for t in math if t in late and cfg.all_tasks[t].task_index % (2 * cores) >= cores]
+    if len({cfg.all_tasks[t].task_index // (2 * cores) for t in borrowed}) != count:
         return []
     return sorted(borrowed, key=lambda t: cfg.all_tasks[t].task_index)
 
@@ -95,29 +100,49 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
     phase = spec.backward_schedule
     if phase is None or phase.vector.comm_aiv_work_sharing != 'swiglu_grad_quant':
         return host
-    cfg = host.config
-    cores = spec.num_cube_cores
-    ranges = task_ranges(host.graph)
-    gradients = ranges['swiglu_grad_quant']
     count = spec.local_experts // 2
-    if not count or len(gradients) != 2 * cores * spec.local_experts:
+    if spec.balanced_indexed_push and spec.activation_parameters.fp32:
+        # Include the late six home experts even when all guest slots are elided.
+        count = spec.local_experts - spec.indexed_home_experts + 6
+    return _share_partitions(host, spec, 'swiglu_grad_quant', count)
+
+
+def share_forward_tail(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
+    """Move upper partitions of the last two home activations after Dispatch."""
+    return _share_partitions(host, spec, 'swiglu_quant', 2)
+
+
+def _share_partitions(host, spec, stage, count):
+    cfg, cores = host.config, spec.num_cube_cores
+    ranges = task_ranges(host.graph)
+    partitions = ranges[stage]
+    forward = stage == 'swiglu_quant'
+    if not count or len(partitions) != 2 * cores * spec.local_experts:
         return host
     cubes, vectors, candidates, fifo = _worker_layout(cfg, cores)
-    if len(vectors) != 2 * cores or not (candidates | fifo).isdisjoint(gradients):
+    if len(vectors) != 2 * cores or not (candidates | fifo).isdisjoint(partitions):
         return host
 
+    if forward:
+        partitions = partitions[:spec.indexed_home_experts * 2 * cores]
+    replay_ready = (host.row_plan.replay_ready
+                    if not forward and spec.dispatch_mode == 'push' and spec.input_replay_dtype == 'mxfp8' else 0)
     depths = [queue.ready_depth for queue in cfg.worker_queues[cores:]]
     candidate_depths = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
     for source in range(0, len(vectors), 2):
         target = source + 1
         math, comm = vectors[source], vectors[target]
-        borrowed = _late_gradients(cfg, math, comm, gradients, cores, count)
-        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count)
+        if forward and (not (candidates | fifo).isdisjoint(comm) or any(
+                t not in ranges['dispatch'] and t not in ranges['combine']
+                and cfg.all_tasks[t].task_type != TaskType.TASK_TERMINATE for t in comm)):
+            return host
+        borrowed = _late_partitions(cfg, math, comm, partitions, cores, count)
+        windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count, replay_ready)
         if len(borrowed) != count or windows is None:
             return host
         prefix, depth = windows
 
-        # Drain both Dispatch stages first. Ready gradients precede deferred X
+        # Drain Dispatch first. Ready math precedes deferred X
         # quantization, while Combine and RestoreDx retain their original FIFO.
         selected = set(borrowed)
         vectors[source] = [t for t in math if t not in selected]

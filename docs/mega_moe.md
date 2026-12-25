@@ -263,15 +263,29 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 
 | 参数 | 默认值 | 效果 |
 | --- | --- | --- |
+| `SwiGLUParameters.fp32` | `False` | 仅 MXFP8。路由和共享专家将 SwiGLU 结果保留为 FP32，直接量化给 FC2。通信格式独立配置 |
 | `SwiGLUParameters.clamp_limit` | `None` | 给定正且可表示为有限 FP32 的上限时截断 gate 上界，up 截到 `[-limit, limit]` |
 | `SwiGLUParameters.clamp_after_silu` | `False` | 有裁剪上限时选择在 SiLU 前裁剪 gate。设为 `True` 时在 SiLU 后裁剪，仅支持 BF16 |
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
-| `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
+| `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权激活，再按目标精度执行 FC2 |
 | `MegaMoeNumericsOptions.token_reduction` | `None` | 继承执行预设。显式 `"default"` 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |
 
 SiTUGLU 使用 BF16，且 I 须为 16 的倍数。
+
+### MoonEP 的确定性路由概率梯度
+
+在 Ascend 950 MXFP8 非索引 MoonEPPlanner 路径上，使用 FP32 SwiGLU、FC2 前加权且
+`torch.are_deterministic_algorithms_enabled()` 为真时，反向按原生 PyTorch 参考实现计算每条路由的概率梯度
+`dP = torch.sum(dA.float() * A_origin, dim=-1)`。其中 dA 是乘概率之后的激活所收到的梯度，
+A_origin 是乘概率之前的 FP32 激活。按本卡实际接收行数归约，排除容量填充。
+超过 131072 行时按 32768 行分块，与参考实现保持一致。
+
+所有 EP rank 须使用相同的确定性设置。该路径会读回各 rank 的收发长度，使用额外的 FP32 临时张量，
+多卡时增加一次 AllToAll，将 dP 和对应的源行号发回原卡。该路径适用于动态图逐位对照。
+关闭确定性时直接使用融合核的 dP。两种路径都按 Top8 顺序归并 Y 和 dX。
+该设置不改变 Indexed 路径及下述 `token_reduction` 的选择规则。
 
 ### 按专家顺序归并
 
@@ -353,8 +367,16 @@ d_a = BF16(FP32(d_fc2_input) * p)
 它通过重算恢复未加权激活，不执行除以 p；因此 p=0 时仍计算对应的 dp。
 `dW2` 使用前向实际送入 FC2 的加权激活。checkpoint 重算执行相同的裁剪位置、概率位置和两处 BF16 舍入。
 
-MXFP8 前加权时，概率乘法在激活量化前执行，dW2 使用 FC2 实际消费的激活。
-每条路由的概率梯度由未加权的 BF16 激活与 FC2 输入梯度做 FP32 点积得到，
+MXFP8 路由专家开启 `apply_probs_before_fc2=True` 时，FC1 输出及其缓存仍为 BF16。
+默认沿用原融合算子的 BF16 原值和舍入规则。通过 `activation=SwiGLUParameters(fp32=True)` 开启下述路径。
+融合核转为 FP32 后执行裁剪和 SwiGLU，保留乘概率之前的 FP32 原值 `a`。
+按 `a = (gate × sigmoid(gate)) × up` 计算，先求 sigmoid 再乘 gate。
+反向先算 `g = dA × p`，再算 `d_up = g × (gate × sigmoid(gate))` 和
+`d_gate = ((g × up) × sigmoid(gate)) × (1 + gate × (1 - sigmoid(gate)))`。
+裁剪区间外对应的梯度置零。拼接后的 FC1 输出梯度舍入到 BF16，再做双轴量化。
+`a × p` 直接从 FP32 量化为 MXFP8，行向结果供 FC2 使用，列向结果供 dW2 使用。
+保存模式下每个原值占 4 字节。激活重算模式从 BF16 FC1 输出按相同顺序重新生成 FP32 原值和列向量化结果。
+每条路由的概率梯度由未加权的 FP32 原值与 FC2 输入梯度做 FP32 点积得到，
 沿专家中间维度按 CANN 双轴 SwiGLU 反向算子的顺序规约。概率为零时仍计算该梯度。
 `token_reduction` 控制跨路由的输出和输入梯度归并，不改变这个点积的顺序。
 与使用旧版标量规约的参考算子对比时，概率梯度可能存在 FP32 末位差异。
@@ -580,11 +602,14 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 | `lowering` | `"auto"` | 可指定 `"dense"`，Atlas A2/A3系列产品上满足条件的 BF16 路径可指定 `"compact"` |
 | `batch_experts`、`nominal_schedule` | `None` | Atlas A2/A3系列产品上 BF16 路径的实验选项。后者要求紧凑调度 |
 | `priority` | `MegaMoePriorityOptions()` | 配置共享专家和路由专家的[调度优先级](#专家调度优先级) |
-| `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 在满足下述条件时取 2 |
+| `early_replay_quant_experts` | `None` | 基础值为 0，`aiv_bound` 按下述条件取 2 或 8 |
 | `forward`、`backward` | `None` | 在 Ascend 950PR&950DT系列产品的整专家路径中，用 `PhaseScheduleOptions` 覆盖指定方向的 Cube 或 Vector 顺序。未指定的项继承 `policy` |
 
 `early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
-省略时，仅 `aiv_bound` 使用窗口 8 且路由优先生效时取 2，其他情况取 0。
+省略时，`aiv_bound` 使用窗口 8 且路由优先生效时通常取 2，其他情况取 0。
+在符合[EP32 整专家排程](design/mega_moe_design.md#ep32-整专家排程)条件的 HotReplica 计划中，
+该预设将提前列量化范围扩展到 8 个本地专家，并根据 SwiGLU 精度调整借核和通信分工。
+显式指定该参数时保留调用方设置，不使用这组自动调整。
 显式设置 `0` 会延后全部专家的列量化，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
 `recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。
 计算 AIV 按主队列长度调整有效窗口，上限为 256，以便越过等待 X 的列量化，推进其他就绪任务。

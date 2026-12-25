@@ -34,6 +34,61 @@ def _reduce_topk(spec, rows: torch.Tensor, mapping: torch.Tensor, *, strict_top8
     return multicore_ops.moe_token_permute_grad(rows, mapping, rows.shape[0] // spec.top_k, spec.top_k)
 
 
+def _native_dp_splits(placement, spec):
+    """Copy just the two EP split vectors while the fused backward is running."""
+    counts = placement.counts_by_source.reshape(spec.ep_size, spec.ep_size, -1)
+    rank = spec.rank_id
+    splits = torch.stack((counts[:, rank].sum(1), counts[rank].sum(1)))
+    host = torch.empty_like(splits, device="cpu", pin_memory=True)
+    host.copy_(splits, non_blocking=True)
+    ready = torch.npu.Event()
+    ready.record(torch.npu.current_stream(splits.device))
+    return host, ready
+
+
+def _native_route_sum(da, origin, rows):
+    """Match the reference FP32 reduction shape, including the hot-expert tiling boundary."""
+    # The reference tiles only above four 32768-row tiles. Padding or splitting
+    # a smaller batch can change ReduceSum's order along the hidden dimension.
+    tile = 32768
+    if rows <= 4 * tile:
+        return torch.sum(da[:rows].float() * origin[:rows], dim=-1)
+    return torch.cat([torch.sum(da[i:min(i + tile, rows)].float() * origin[i:min(i + tile, rows)], dim=-1)
+                      for i in range(0, rows, tile)])
+
+
+def _pack_route_grads(dp, route):
+    """Encode each scalar and its original source offset in peer-major wire order."""
+    lengths = route.combine_size.to(torch.int64)
+    offsets = torch.stack((route.combine_src_off, route.combine_target_off), dim=1)
+    starts = lengths.cumsum(0) - lengths
+    shifts = offsets - starts[:, None]
+    rows = torch.arange(dp.numel(), dtype=torch.int64, device=dp.device)
+    positions = torch.repeat_interleave(shifts, lengths, dim=0, output_size=dp.numel()) + rows[:, None]
+    ordered = dp.index_select(0, positions[:, 0].contiguous())
+    return torch.stack((ordered.view(torch.int32), positions[:, 1].to(torch.int32)), dim=1)
+
+
+def _native_route_grads(da, origin, route, spec, pending, source_rows):
+    """Recompute dP before inverse permutation using the actual received batch."""
+    host, ready = pending
+    ready.synchronize()
+    send, receive = host.tolist()
+    rows = sum(send)
+    if rows > da.size(0) or rows > origin.size(0) or sum(receive) != source_rows:
+        raise RuntimeError("MoonEP dP split sizes disagree with the saved route")
+    dp = _native_route_sum(da, origin, rows)
+    packet = _pack_route_grads(dp, route)
+    if spec.ep_size > 1:
+        returned = packet.new_empty((source_rows, 2))
+        torch.distributed.all_to_all_single(returned, packet, receive, send, group=spec.ep_group)
+    else:
+        returned = packet
+    result = dp.new_empty(source_rows)
+    result.index_copy_(0, returned[:, 1].long(), returned[:, 0].contiguous().view(torch.float32))
+    return result
+
+
 class MXFP8Execution(RoutedExecution):
     """Launch physical routes with leased weights and ordered guest gradient returns."""
 
@@ -135,7 +190,8 @@ class MXFP8Execution(RoutedExecution):
                         planes.slice(probabilities.numel()), route.unpermute_mapping.view(-1, 1),
                         probabilities.reshape(-1))
                 save_origin = retain_backward and not spec.recompute.activation
-                origin = up.new_empty((capacity, spec.intermediate_size) if save_origin else (0,))
+                origin = up.new_empty((capacity, spec.intermediate_size) if save_origin else (0,),
+                                      dtype=torch.float32 if spec.activation_parameters.fp32 else up.dtype)
                 auxiliary = (planes.raw, origin)
             shared = None
             if shared_weights is not None:
@@ -194,6 +250,10 @@ class MXFP8Execution(RoutedExecution):
             weight1, weight2, device, torch.float32, weight_grad_destinations, accumulate_mask)
         # TN and the return helpers share these home destinations.
         multicore_ops.zero_empty_expert_gradients(dw1, dw2, group_list[:dw1.shape[0]])
+        native_dp = None
+        if (self.binding.strict_top8 and spec.activation_parameters.fp32
+                and torch.are_deterministic_algorithms_enabled()):
+            native_dp = _native_dp_splits(self.placement, spec)
         workspace.claim()
         try:
             if shared_weights is not None:
@@ -258,7 +318,11 @@ class MXFP8Execution(RoutedExecution):
                     self._launch([*buffers, *guests, *returns, *auxiliary, *replay],
                                  plan.backward, events, "backward")
             if spec.apply_probs_before_fc2:
-                grad_rows = planes.slice(metadata.source_rows, gradient=True)
+                if native_dp is None:
+                    grad_rows = planes.slice(metadata.source_rows, gradient=True)
+                else:
+                    grad_rows = _native_route_grads(
+                        prepared.da, origin, self.placement.route_metadata, spec, native_dp, metadata.source_rows)
                 grad_probs = grad_rows.index_select(0, mapping).reshape_as(probs)
             grad_hidden = _reduce_topk(spec, routed_buffer[:metadata.source_rows], mapping,
                                        strict_top8=self.binding.strict_top8)

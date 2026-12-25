@@ -335,7 +335,7 @@ class _MegaMoeExecutionResources:
                   "fuse_token_permute", "fuse_token_unpermute", "forward_dispatch_dtype", "backward_dispatch_dtype",
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
-                  "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
+                  "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts", "auto_indexed_schedule",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "receive_percent",
                   "hot_replica", "planner_key", "replica_bank", "recompute")

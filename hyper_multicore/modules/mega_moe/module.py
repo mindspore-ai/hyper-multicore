@@ -153,6 +153,8 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
     activation_parameters = _resolve_activation_parameters(activation)
     if precision == "mxfp8":
         validate_mxfp8_activation(activation_parameters)
+    elif isinstance(activation_parameters, SwiGLUParameters) and activation_parameters.fp32:
+        raise ValueError("SwiGLUParameters.fp32 requires MXFP8 experts")
     return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 
@@ -527,6 +529,11 @@ class MegaMoeExperts(MulticoreModule):
         if isinstance(planner, MoonEPPlanner):
             planner.validate(specification)
         if specification["device_replica_planner"]:
+            if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
+                    and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
+                requested = tuning_options.scheduler
+                specification["auto_indexed_schedule"] = (
+                    requested is None or requested.early_replay_quant_experts is None)
             if numerics.partial_weight_grad_dtype != "float32":
                 raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
             if not indexed and (compute_split is not None or scheduler.forward or scheduler.backward):

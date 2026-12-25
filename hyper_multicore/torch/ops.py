@@ -1138,22 +1138,23 @@ def mx_shared_forward_buffers(like: torch.Tensor, shapes: tuple[tuple[int, ...],
 
 def mx_push_forward_buffers(hidden: torch.Tensor, rows: int, width: int, experts: int, source_bytes: int,
                             workers: int, scratch_bytes: int, unpermute: bool, *,
-                            save_x_columns: bool = False) -> list[torch.Tensor]:
+                            save_x_columns: bool = False, fp32_swiglu: bool = False) -> list[torch.Tensor]:
     """Allocate per-invocation indexed Push operands in one native call."""
     _load_native()
     return torch.ops.hyper_multicore.mx_push_forward_buffers(
-        hidden, rows, width, experts, source_bytes, workers, scratch_bytes, unpermute, save_x_columns)
+        hidden, rows, width, experts, source_bytes, workers, scratch_bytes, unpermute, save_x_columns, fp32_swiglu)
 
 
 def mx_push_backward_buffers(
     dy: torch.Tensor, rows: int, width: int, experts: int, shared_width: int, source_bytes: int,
     workers: int, scratch_bytes: int, *, activation: bool, shared_activation: bool, replay_x: bool = True,
+    fp32_swiglu: bool = False,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Allocate routed and shared temporaries without taking ownership of weight gradients."""
     _load_native()
     return torch.ops.hyper_multicore.mx_push_backward_buffers(
         dy, rows, width, experts, shared_width, source_bytes, workers, scratch_bytes,
-        activation, shared_activation, replay_x)
+        activation, shared_activation, replay_x, fp32_swiglu)
 
 
 def bf16_forward_buffers(like: torch.Tensor, rows: int, intermediate: int,

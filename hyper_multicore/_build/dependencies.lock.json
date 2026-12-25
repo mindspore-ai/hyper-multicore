@@ -138,6 +138,14 @@
                 "architectures": [
                   "arch35"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_mx_fp32_origin.patch",
+                "sha256": "a50e853cfe3f882d40f491af666cc159084fd64118e64ec6a138da95f9bcef4c",
+                "purpose": "Keep FP32 SwiGLU origins for dP and preserve the weighted gradient operation order",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",

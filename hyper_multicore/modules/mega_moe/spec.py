@@ -152,6 +152,7 @@ class MegaMoeSpec:
     # Physical indexed plans add guest slots after these logical experts.
     indexed_home_experts: int = 0
     indexed_moonep: bool = False
+    balanced_indexed_push: bool = False
 
     @property
     def dynamic_tokens(self) -> bool:
