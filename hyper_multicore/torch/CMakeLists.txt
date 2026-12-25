@@ -149,6 +149,9 @@ target_include_directories(hyper_multicore_torch BEFORE PRIVATE "${CANN_ROOT}/in
 target_link_libraries(hyper_multicore_torch PRIVATE
     ${TORCH_LINK_LIBRARIES}
     "${ASCENDC_HOST_RUNTIME}" profapi mmpa c_sec unified_dlog ascendcl runtime)
+if("2201" IN_LIST HP_MULTICORE_NPU_ARCHS)
+    include(cmake/mega_engram.cmake)
+endif()
 hp_enable_elf_hardening(hyper_multicore_torch)
 
 install(TARGETS hyper_multicore_torch DESTINATION .)
