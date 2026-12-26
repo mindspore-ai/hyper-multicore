@@ -188,7 +188,7 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/situ_mx_quant.patch",
-                "sha256": "e06c4a538d3276808b33d6d8f7a07a36cfa0e99b3d960d79af05723915e1602c",
+                "sha256": "059788eeda765b6e923746b96ae13de37f114984e4138048b72829026576c604",
                 "purpose": "Fuse SiTUGLU and its gradient in the MXFP8 GroupQuant vector stages before BF16 rounding",
                 "architectures": [
                   "arch35"
