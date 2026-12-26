@@ -174,9 +174,12 @@ for adapter in lock.get("patches", []):
     actual_hash = hashlib.sha256(adapter_path.read_bytes()).hexdigest()
     if actual_hash != adapter["sha256"]:
         raise ValueError(f"SHMEM adapter hash mismatch: {adapter_path}")
+    apply = ["git", "apply"]
+    if adapter.get("allow_zero_context", False):
+        apply.append("--unidiff-zero")
     for options in (("--check",), (), ("--check", "--reverse")):
         subprocess.run(
-            ["git", "apply", *options, str(adapter_path)],
+            [*apply, *options, str(adapter_path)],
             cwd=source_dir,
             env=environment,
             check=True,

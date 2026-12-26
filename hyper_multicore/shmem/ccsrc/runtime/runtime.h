@@ -64,6 +64,9 @@ class Runtime final {
    */
   Status ValidateShutdown();
 
+  /** @brief Retire the full local heap without collective free or finalize. */
+  Status AbortLocal(const std::vector<AllocationView> &buffers);
+
   /**
    * @brief Collectively allocate one symmetric-memory range from the Root WORLD Heap.
    *
@@ -117,6 +120,7 @@ class Runtime final {
   Runtime &operator=(Runtime &&) = delete;
 
  private:
+  void ClearInstanceLocked();
   Runtime() = default;
   ~Runtime() = default;
 

@@ -110,6 +110,20 @@ class MXGradientPool(SharedExpertPool):
         super()._allocate()
         self.prefetch = MXDeviceWeightPrefetch(self)
 
+    def reset_protocol(self, config: dict) -> None:
+        """Reset both signal regions after bind_restarted_allocations advances the bank generation."""
+        self.used = False
+        self.completion_event = torch.npu.Event()
+        self.prefetch = MXDeviceWeightPrefetch(self)
+        self.weights[-1].view(torch.uint8)[:self.prefetch.flags_bytes].zero_()
+        self.prefetch.generation = self.generation
+        self._reset_gradient_signals(self.weights[2], config)
+        self.cache_generation = 0
+
+    def _reset_gradient_signals(self, storage: torch.Tensor, config: dict) -> None:
+        self._qp_count = replica_qp_count(config)
+        storage.view(torch.int32)[:3 * self.flag_words + self._completion_words].zero_()
+
     def _wait_for_close(self):
         super()._wait_for_close()
         if self.prefetch is not None:
@@ -179,9 +193,7 @@ class MXGradientPool(SharedExpertPool):
         try:
             auxiliary = self.leased_banks[2]
             if self.cache_generation is None:
-                self._qp_count = replica_qp_count(shmem.debug_state()['config'])
-                flags_words = 3 * self.flag_words + self._completion_words
-                auxiliary.view(torch.int32)[:flags_words].zero_()
+                self._reset_gradient_signals(auxiliary, shmem.debug_state()['config'])
                 shmem.host_barrier()
                 self.cache_generation = 0
             epoch = self.cache_generation + 1

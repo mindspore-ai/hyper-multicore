@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "cann/host.h"
@@ -195,6 +196,38 @@ Result<int32_t> Runtime::RootSize() const {
     return Result<int32_t>::Failure(state_status);
   }
   return Result<int32_t>::Success(root_->root_size);
+}
+
+Status Runtime::AbortLocal(const std::vector<AllocationView> &buffers) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const Status ready = RequireReady();
+  if (ready.error_code != ErrorCode::Ok) {
+    return ready;
+  }
+  if (buffers.size() != allocations_->allocated_count()) {
+    return MakeError(ErrorCode::InvalidArgument, "Local abort requires all active Allocations");
+  }
+  std::unordered_set<uint64_t> ids;
+  for (const auto &buffer : buffers) {
+    const auto match = allocations_->MatchForFree(buffer);
+    if (!match.ok()) {
+      return match.error();
+    }
+    if (!ids.insert(buffer.allocation_id).second) {
+      return MakeError(ErrorCode::InvalidArgument, "Duplicate Allocation during local abort");
+    }
+  }
+  const int32_t rank = RootRankForDfx();
+  HP_SM_LOG_INFO(rank, "AbortLocal", "CannCall", "aclshmemx_abort enter allocations=%zu", buffers.size());
+  const Status status = cann::host::abort_local(device_identity_->context);
+  if (status.error_code != ErrorCode::Ok) {
+    state_ = State::ShutdownFailed;
+    RecordFailure(DfxOperation::AbortLocal, DfxPhase::CannCall, rank, status, __FILE__, __LINE__);
+    return status;
+  }
+  ClearInstanceLocked();
+  HP_SM_LOG_INFO(rank, "AbortLocal", "Complete", "aclshmemx_abort ok");
+  return Status{};
 }
 
 Status Runtime::ValidateShutdown() {
@@ -381,9 +414,14 @@ Status Runtime::Shutdown() {
     return finalize_status;
   }
   HP_SM_LOG_DEBUG(root_rank, "Shutdown", "CannCall", "aclshmem_finalize ok");
-  next_allocation_id_ = allocations_->next_allocation_id();
   HP_SM_LOG_INFO(root_rank, "Shutdown", "Complete",
                  "mode=finalize active_allocations_at_shutdown=0 active_bytes_at_shutdown=0");
+  ClearInstanceLocked();
+  return Status{};
+}
+
+void Runtime::ClearInstanceLocked() {
+  next_allocation_id_ = allocations_->next_allocation_id();
   allocations_.reset();
   device_identity_.reset();
   root_.reset();
@@ -391,7 +429,6 @@ Status Runtime::Shutdown() {
   latest_failure_.reset();
   leaked_allocations_.clear();
   state_ = State::Uninitialized;
-  return Status{};
 }
 
 Status Runtime::ValidateInitialInput(const RootWorldInfo &root, const Config &config,

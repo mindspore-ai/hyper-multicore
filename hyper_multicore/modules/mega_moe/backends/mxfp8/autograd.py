@@ -207,6 +207,8 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, gradient: torch.Tensor) -> tuple[Any, ...]:
         """Resolve backward weight storage and return logical gradients."""
+        if ctx.execution is None:
+            raise RuntimeError("MegaMoE backward graph invalidated by reset; replay forward first")
         if ctx.backward_failed:
             raise RuntimeError("MegaMoE backward already failed for this output. Run forward again before backward.")
         completed = False

@@ -174,6 +174,8 @@ class _HeapManager:
         self.element_size = tensor.element_size()
         self.entries: list[_HeapEntry] = []
         self.epoch = 0
+        self.last_recovery_id: int | None = None
+        self.pending_recovery = None
         self.state = "ready"
         self.growth_records: list[dict[str, Any]] = []
         self.heap_limit: int | None = None
@@ -193,11 +195,13 @@ class _HeapManager:
         return self._runtime_attached
 
     @contextmanager
-    def access(self) -> Iterator[None]:
+    def access(self, *, recovery: bool = False) -> Iterator[None]:
         """Exclude concurrent submissions while allowing same-thread restart callbacks."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("SHMEM root does not support concurrent Heap operations")
         try:
+            if not recovery and self.pending_recovery is not None:
+                raise RuntimeError("SHMEM heap retired; reinitialize before replay")
             if self.state == "failed":
                 raise RuntimeError(
                     "SHMEM Heap is no longer usable after a failed restart; restart the process"
@@ -558,6 +562,22 @@ class _HeapManager:
             _RestartAgreement(self.epoch, tuple(agreements)),
         )
 
+    def retire(
+        self, recovery_id: int,
+    ) -> tuple[_lifecycle._RetiredHeap, tuple[_RestartBinding, ...], _RestartAgreement]:
+        """Keep the layout and binding order, retiring all physical allocations together."""
+        layouts = [entry.layout for entry in self.entries]
+        replacements, bindings, agreement = self._describe_restart(layouts)
+        snapshot = _lifecycle._abort_local(replacements, recovery_id)  # pylint: disable=protected-access
+        return snapshot, bindings, agreement
+
+    def rebind(self, result: _lifecycle._RestartResult, bindings: tuple[_RestartBinding, ...]) -> None:
+        """Validate every replacement before publishing any of the new storage."""
+        layouts = [entry.layout for entry in self.entries]
+        self._validate_restart_result(result, bindings, layouts)
+        self._bind_restart_result(result, bindings, layouts)
+        self.epoch += 1
+
     def _restart_preflight(
         self,
         layouts: list[_WorkspaceLayout],
@@ -682,6 +702,13 @@ class _HeapManager:
             "capacities": [entry.layout.receive_capacity for entry in self.entries],
             **details,
         })
+
+
+def active_heap() -> _HeapManager:
+    """Return the existing heap without creating a new Runtime during recovery."""
+    if _HEAP_MANAGER is None or not _HEAP_MANAGER.runtime_attached:
+        raise RuntimeError("Recovery requires an initialized MegaMoE heap")
+    return _HEAP_MANAGER
 
 
 def _get_heap_manager(group: Any, tensor: torch.Tensor) -> _HeapManager:

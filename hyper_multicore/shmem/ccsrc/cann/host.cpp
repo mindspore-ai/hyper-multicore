@@ -343,6 +343,46 @@ bool enable_exception_report(runtime::ExceptionReport level) noexcept {
 
 bool report_exception() { return aclshmemx_report_exception() == ACLSHMEM_SUCCESS; }
 
+int32_t check_restarted_stream(uintptr_t stream) {
+  // A controlled device stop can leave DEVICE_TASK_ABORT on PTA's dispatch thread
+  // even after TFT has restarted the device. Never consume an unrelated failure.
+  const auto status = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  if (status != ACL_ERROR_RT_DEVICE_TASK_ABORT) {
+    return status;
+  }
+  const auto consumed = aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+  if (consumed != status) {
+    return consumed == ACL_SUCCESS ? status : consumed;
+  }
+  constexpr int32_t kTimeoutMs = 5000;
+  const auto sync = aclrtSynchronizeStreamWithTimeout(reinterpret_cast<aclrtStream>(stream), kTimeoutMs);
+  if (sync != ACL_SUCCESS) {
+    return sync;
+  }
+  const auto remaining = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+  HP_SM_LOG_INFO(-1, "Reinitialize", "ValidateDispatch", "previous=%d remaining=%d", status, remaining);
+  return remaining;
+}
+
+runtime::Status abort_local(uintptr_t context) {
+  aclrtContext current = nullptr;
+  const aclError rc = aclrtGetCurrentContext(&current);
+  if (rc != ACL_SUCCESS) {
+    return AclFailure("aclrtGetCurrentContext", rc);
+  }
+  if (current == nullptr || reinterpret_cast<uintptr_t>(current) != context) {
+    return {runtime::ErrorCode::InvalidState, std::nullopt, "Local abort requires the original ACL context"};
+  }
+  log::ErrorCapture capture;
+  const int32_t selected = aclshmemx_instance_ctx_set(kDefaultInstanceId);
+  if (selected != ACLSHMEM_SUCCESS) {
+    return CannFailure("aclshmemx_instance_ctx_set", selected, capture.finish());
+  }
+  const int32_t status = aclshmemx_abort();
+  const std::string_view detail = capture.finish();
+  return status == ACLSHMEM_SUCCESS ? Success() : CannFailure("aclshmemx_abort", status, detail);
+}
+
 runtime::Status finalize() {
   log::ErrorCapture capture;
   const int32_t status = aclshmem_finalize();
@@ -445,7 +485,13 @@ runtime::Result<DeviceIdentity> query_device_identity() {
     return runtime::Result<DeviceIdentity>::Failure(runtime::Status{
       runtime::ErrorCode::UnsupportedCapability, std::nullopt, "aclrtGetSocName returned an empty SoC name"});
   }
-  return runtime::Result<DeviceIdentity>::Success(DeviceIdentity{current_device.value(), npu_arch, device_soc_name});
+  aclrtContext context = nullptr;
+  const aclError rc = aclrtGetCurrentContext(&context);
+  if (rc != ACL_SUCCESS) {
+    return runtime::Result<DeviceIdentity>::Failure(AclFailure("aclrtGetCurrentContext", rc));
+  }
+  return runtime::Result<DeviceIdentity>::Success(
+    DeviceIdentity{current_device.value(), npu_arch, device_soc_name, reinterpret_cast<uintptr_t>(context)});
 }
 
 }  // namespace hyper_multicore::shmem::cann::host
