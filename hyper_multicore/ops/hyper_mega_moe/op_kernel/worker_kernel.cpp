@@ -7,7 +7,6 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
  */
-
 /**
  * @file worker_kernel.cpp
  * @brief MoE-FFN forward — op-specific compute kernels + KernelWorker specialization.
