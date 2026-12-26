@@ -103,6 +103,23 @@ void test_failure_and_restart() {
   stop(1);
 }
 
+void test_local_abort() {
+  start(ExceptionReport::Debug);
+  auto &runtime = Runtime::Instance();
+  const auto first = runtime.Allocate({64, 0}).value();
+  check(runtime.AbortLocal({}).error_code != ErrorCode::Ok, "retired incomplete ownership");
+  check(fake_host.active, "called abort on incomplete manifest");
+  check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code == ErrorCode::Ok, "abort failed");
+  check(!fake_host.active, "abort did not retire instance");
+  start(ExceptionReport::Debug);
+  const auto second = runtime.Allocate({64, 0}).value();
+  check(first.allocation_id < second.allocation_id, "allocation identity reused");
+  check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code != ErrorCode::Ok,
+        "retired a new allocation through a stale handle");
+  check(runtime.AbortLocal({{second.allocation_id, 0x1000, 64, 0}}).error_code == ErrorCode::Ok,
+        "failed to retire the new instance");
+}
+
 }  // namespace
 
 // Replace the CANN boundary only. Exercise the same Runtime as the Python binding.
@@ -110,6 +127,11 @@ namespace hyper_multicore::shmem::cann::host {
 
 runtime::Status initialize(const InitOptions &) {
   fake_host.active = true;
+  return {};
+}
+
+runtime::Status abort_local(uintptr_t) {
+  fake_host.active = false;
   return {};
 }
 
@@ -139,7 +161,7 @@ bool report_exception() {
 }
 
 void barrier_on_stream(const runtime::StreamView &) {}
-runtime::Result<uintptr_t> allocate(uint64_t) { throw std::logic_error("unexpected allocation"); }
+runtime::Result<uintptr_t> allocate(uint64_t) { return runtime::Result<uintptr_t>::Success(0x1000); }
 runtime::Result<uintptr_t> aligned_allocate(uint64_t, uint64_t) { throw std::logic_error("unexpected allocation"); }
 void free_memory(uintptr_t) { throw std::logic_error("unexpected free"); }
 
@@ -153,6 +175,7 @@ int main() {
   try {
     test_reporting();
     test_failure_and_restart();
+    test_local_abort();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

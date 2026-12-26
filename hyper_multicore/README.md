@@ -10,6 +10,7 @@ PyTorch 接口；各特性的原理、用法和限制由对应文档说明。
 | 计算 token 的专家路由 | `MegaGate` | [MegaGate](../docs/mega_gate.md) |
 | 执行四路残差流混合与归一化 | `MegaMhc` | [MegaMHC](../docs/mega_mhc.md) |
 | 根据路由结果执行专家计算 | `MegaMoeExperts` | [MegaMoE](../docs/mega_moe.md) |
+| 在外部隔离完成后原地重建 MegaMoE 通信资源 | `abort_local()`、`reinitialize()` | [Step 快恢](../docs/mega_moe.md#step-快恢) |
 | 标记训练进程即将异常退出 | `mark_process_terminating()` | [资源共享与关闭](../docs/mega_moe.md#资源共享与关闭) |
 | 动态放置热点专家副本 | `HotReplicaPlanner`、`MoonEPPlanner` | [HotReplica](../docs/hot_replica.md) |
 | 采集任务时间线 | `profiler.profile()` | [诊断指南](../docs/diagnostics.md#采集任务时间线) |

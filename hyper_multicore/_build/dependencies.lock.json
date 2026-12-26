@@ -293,7 +293,7 @@
         "commit": "ed07fa687d1ca30e636b5a86e1e6ceba82d88535",
         "tree": "4de052f7d50cecf19da4dbbc89102879aba69b05",
         "git_archive_tar_sha256": "6216bf7f2281627d5e792d9b329d033883f528d2a524155b89ea2aa0c151da96",
-        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging, aligned allocation fixes and a higher AIV UDMA retry limit",
+        "resolution": "Exact v1.8.0 plus runtime symbol resolution, private logging, aligned allocation fixes, a higher AIV UDMA retry limit, local abort",
         "patches": [
           {
             "path": "hyper_multicore/shmem/_build/patches/cann_runtime_symbols.patch",
@@ -315,6 +315,12 @@
             "path": "hyper_multicore/shmem/_build/patches/cann_shmem_udma_retry.patch",
             "sha256": "fd35fc5b47d0ad69f49279ffff0b055d17b3566d535733062cdb0ae0a8b22e16",
             "purpose": "raise the shared AIV UDMA retry limit for CQE owner polling and atomic CAS loops to 4000000000"
+          },
+          {
+            "path": "hyper_multicore/shmem/_build/patches/cann_shmem_recovery.patch",
+            "sha256": "b445e1389d6ead4a2501c7bb95093163dd2d898266632495f2e2821569b90513",
+            "allow_zero_context": true,
+            "purpose": "backport SHMEM dev local teardown (eb3d45a..5dd4c37) with VMM accounting from 2f0695c"
           }
         ],
         "packaging_policy": {
