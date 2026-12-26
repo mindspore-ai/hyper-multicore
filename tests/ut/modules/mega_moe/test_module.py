@@ -92,6 +92,12 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         with closing(engine), self.assertRaisesRegex(ValueError, "fuse_route_metadata=False"):
             engine.forward(None, None, None, expert_weights=(), prepared=object())
+        block = MegaMoeExperts(
+            hidden_size=5120, intermediate_size=2304, num_experts=16, top_k=6, precision="block_fp8",
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+        )
+        with closing(block), self.assertRaisesRegex(ValueError, "BF16 or MXFP8"):
+            block.forward(None, None, None, expert_weights=(), prepared=object())
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

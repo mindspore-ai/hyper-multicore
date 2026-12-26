@@ -26,7 +26,7 @@ from .route import (
     _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INDEXED_SOURCE_MASK, _INVALID_WEIGHT_MASK, _MXFP8_SOURCE_MASK,
     _TENSOR_DUMP_MASK, PreparedTopKRoute,
     _SHARED_TILING_ERROR_MASK, _SharedTilingError, _materialize_route_permutation, prepare_topk_route,
-    RouteMetadata, _RouteSummary, _dynamic_route_metadata, _permute_topk_input,
+    RouteMetadata, _RouteSummary, _compute_route_metadata, _permute_topk_input,
     _summarize_dynamic_rows, _summarize_host_route,
     _bind_metadata_views, _build_device_metadata, _publish_indexed_records,
 )
@@ -108,9 +108,13 @@ class PreparedExpertInvocation:
                 summary = _summarize_host_route(rows, spec)
             else:
                 rows = self.host_summary_rows
-                if len(rows) != spec.ep_size or any(len(row) != 7 for row in rows):
-                    raise ValueError("Prepared MegaMoE requires one seven-field summary per source")
-                summary = _summarize_dynamic_rows(rows, spec)
+                # Like the dynamic route summary, an optional eighth field
+                # records the minimum load across all physical slots on a rank.
+                fields = len(rows[0]) if rows else 0
+                if len(rows) != spec.ep_size or fields not in (7, 8) or any(len(row) != fields for row in rows):
+                    raise ValueError("Prepared MegaMoE requires uniform seven- or eight-field summaries")
+                active = fields == 8 and rows[spec.rank_id][7] > 0
+                summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
             if rows[spec.rank_id][1] != hidden.shape[0]:
                 raise ValueError("Prepared MegaMoE counts disagree with the local token extent")
             self._summary = summary
@@ -120,12 +124,12 @@ class PreparedExpertInvocation:
             return self._prepare_indexed(hidden, resources, probabilities, counts, ids, summary)
         resources.prepare_auto_workspace(summary.plan_tokens, summary.maximum)
         if self._metadata is None:
-            # The descriptor compiler consumes an INT32 count table with the
-            # standard three-column header. No device-to-host read is needed.
-            table = torch.nn.functional.pad(counts, (3, 0))
+            # The external planner already supplied the physical matrix. The
+            # offsets compiler needs no collective header or padded device copy.
+            table = counts
             if table.device != hidden.device:
                 table = table.pin_memory().to(hidden.device, non_blocking=True)
-            metadata = _dynamic_route_metadata(table[spec.rank_id, 3:], table, None, spec, summary.capacity)
+            metadata = _compute_route_metadata(table[spec.rank_id], table, None, spec, summary.capacity)
             self._metadata = metadata.with_active_experts(
                 summary.all_experts_active, hidden.shape[0], summary.plan_tokens,
             )

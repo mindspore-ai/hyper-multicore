@@ -22,7 +22,7 @@ NPU runtime.
 
 from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner, ExpertPlacement, PlacementRequest
 from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
-from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPDevicePlanner, MoonEPPlanner
+from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPDevicePlanner, MoonEPPlanner, MoonEPReadinessPlanner
 
 from ._mega_moe import (
     CubeScheduleOptions, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
@@ -33,4 +33,5 @@ __all__ = [
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
     "BasePlanner", "ExpertPlacement", "PlacementRequest", "HotReplicaPlanner", "MoonEPPlanner", "MoonEPDevicePlanner",
+    "MoonEPReadinessPlanner",
 ]

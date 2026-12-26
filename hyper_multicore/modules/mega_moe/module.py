@@ -938,6 +938,8 @@ class MegaMoeExperts(MulticoreModule):
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
         if prepared is not None:
+            if self.precision == "block_fp8":
+                raise ValueError("Prepared MegaMoE requires BF16 or MXFP8 expert weights")
             if shared_expert_weights is not None or callbacks:
                 raise ValueError("Prepared MegaMoE does not support shared experts or MXFP8 callbacks")
             spec = self._resource_group.specification

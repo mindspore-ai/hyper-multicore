@@ -818,7 +818,8 @@ class MXFP8Execution:
                  weight1: MXFP8PhysicalWeight, weight2: MXFP8PhysicalWeight,
                  shared_weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight] | None = None,
                  *, shared_forward_weight1: MXFP8PhysicalWeight | None = None,
-                 weight_grad_destinations: tuple[torch.Tensor, ...] = (), accumulate_mask: int = 0
+                 weight_grad_destinations: tuple[torch.Tensor, ...] = (), accumulate_mask: int = 0,
+                 zeroed_grads: tuple[torch.Tensor, ...] = (),
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                             tuple[torch.Tensor, torch.Tensor] | None]:
         """Run the backward graph on the saved route and current weights."""
@@ -883,16 +884,26 @@ class MXFP8Execution:
                         if pull else workspace.expert_buffer)
             partial_dtype = torch.float32 if spec.partial_weight_grad_dtype == "float32" else torch.bfloat16
             direct = weight_grad_destinations if partial_dtype == torch.float32 else ()
-            dw1, dw2 = _gradient_destinations(
-                weight1, weight2, device, partial_dtype, direct, accumulate_mask)
+            prezero = (getattr(metadata, "exact_physical", False) and not direct and shared_weights is None
+                       and partial_dtype == torch.float32 and plan.backward.wave is None)
+            if prezero and zeroed_grads:
+                if len(zeroed_grads) != 2 or any(
+                        value.shape != weight.logical_shape or value.device != device
+                        or not value.is_contiguous() or value.dtype != torch.float32
+                        for value, weight in zip(zeroed_grads, (weight1, weight2))):
+                    raise ValueError("Invalid managed MXFP8 physical gradient buffers")
+                dw1, dw2 = zeroed_grads
+            else:
+                dw1, dw2 = _gradient_destinations(
+                    weight1, weight2, device, partial_dtype, direct, accumulate_mask)
             source, source_scale, grad_probs = _stage_backward_source(
                 workspace, metadata, dy, prepared.source_bytes, expert_output, mapping, probs)
             gmm = plan.backward.gmm
-            if (getattr(metadata, "exact_physical", False) and not direct and shared_weights is None
-                    and partial_dtype == torch.float32 and plan.backward.wave is None):
+            if prezero:
                 gmm = plan.backward.prezeroed_gmm
-                dw1.zero_()
-                dw2.zero_()
+                if not zeroed_grads:
+                    dw1.zero_()
+                    dw2.zero_()
             buffers = [
                 dispatch, dispatch_target, source,
                 dispatch_source, dispatch_size,

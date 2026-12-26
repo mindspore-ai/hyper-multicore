@@ -118,6 +118,53 @@ class K64DevicePlanner:
 class MoonDevicePlacement(DevicePlacement):
     """The quotas are usable only when the scalar device status is zero."""
 
+    def price_replicas(self, counts, *, home, percent, costs):
+        """Prune independent transfers without increasing the predicted critical path.
+
+        Costs are exposed row equivalents per forward read, backward reload
+        and reverse gradient send. A rank drains its longest expert after
+        processing its total rows. Charge both endpoints for each phase.
+        Only isolated donor/receiver pairs can be undone independently:
+        returning every source's original row preserves K64 and source order.
+        """
+        copies = self.copies_by_rank
+        peers, slots = copies.shape
+        width = home + slots
+        original = counts.reshape(peers, peers, home)
+        raw = original.sum(0, dtype=torch.int64)
+        raw_load = raw.sum(1)
+        cap = (raw_load.sum() * percent + 100 * peers - 1) // (100 * peers)
+        raw_time = raw_load + raw.amax(1)
+
+        live = copies >= 0
+        owners = copies.clamp_min(0).long() // home
+        sent = copies.new_zeros(peers)
+        sent.scatter_add_(0, owners.flatten(), live.int().flatten())
+        received = live.sum(1, dtype=torch.int32)
+        degree = sent + received
+        # With full-duplex links, sends and receives overlap within each
+        # phase. Gradient senders are the original weight receivers.
+        forward, reload, gradient = costs
+        peak = torch.maximum(sent, received).long()
+        table = self.dispatch_counts.reshape(peers, peers, width)
+        rows = table.sum(0, dtype=torch.int64)
+        compute = rows.sum(1) + rows.amax(1)
+        critical = (compute + peak * (forward + reload + gradient)).amax()
+
+        eligible = (degree == 1) & (raw_load <= cap) & (raw_time <= critical)
+        donor = owners.flatten()
+        remove = live & eligible[:, None] & eligible.index_select(0, donor).view_as(copies)
+        restore = copies.new_zeros(peers)
+        restore.scatter_add_(0, donor, remove.int().flatten())
+        reset = (restore != 0) | remove.any(1)
+        # A fully local placement can also retire a whole fan-out, but
+        # only when all ranks fit and even the slowest rank wins.
+        local = (raw_load.amax() <= cap) & (raw_time.amax() <= critical)
+        reset = (reset | local) & (copies[0, 0] != -2)
+        local_table = torch.nn.functional.pad(original, (0, slots))
+        quotas = torch.where(reset[None, :, None], local_table, table)
+        return MoonDevicePlacement(quotas.flatten(1), copies.masked_fill(reset[:, None], -1))
+
     @property
     def status(self):
         return (self.copies_by_rank[0, 0] == -2).int()
@@ -146,7 +193,26 @@ class ExternalMoonPlanner(K64DevicePlanner):
 
     def plan(self, counts_by_source, rank):
         """Plan a validated, identical INT32 [EP, experts] histogram on each peer."""
-        packet = self._packet(counts_by_source, rank)
+        return self._launch(self._packet(counts_by_source, rank), rank)
+
+    def plan_vote(self, vote, rank):
+        """Consume [0, tokens, 0, histogram...] directly from an EP all-gather.
+
+        The caller produces nonnegative histogram bins. A negative token count
+        denotes a rejected source. Mask the complete vote on all ranks before
+        launching the planner, without a host scalar or a second row reduction.
+        """
+        spec = self.geometry
+        if (type(rank) is not int or not 0 <= rank < spec.ep_size or vote.dtype != torch.int32
+                or vote.device != self.route.native_inputs[0].device
+                or vote.shape != (spec.ep_size, 3 + spec.ep_size * spec.local_experts)):
+            raise ValueError("MoonEP needs INT32 vote headers and source histograms on the bound device")
+        tokens = vote[:, 1]
+        valid = ((tokens >= 0) & (tokens <= spec.max_local_num_tokens)
+                 & (vote[:, 3:].sum(1) == tokens.long() * spec.top_k)).all()
+        return self._launch(vote.masked_fill(~valid, 0), rank), valid
+
+    def _launch(self, packet, rank):
         nodes, edges, ub, bound, top_k = self.route.native_inputs
         wire, copies = multicore_ops.moonep_device_plan(
             packet, nodes, edges, rank, ub, self.route.cap, bound, top_k, self.hidden_size,

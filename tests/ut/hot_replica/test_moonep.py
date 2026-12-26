@@ -180,3 +180,102 @@ def test_external_moon_status(monkeypatch, k):
     copies[0, 0] = -2
     assert result.status.item() == 1
     assert submit.call_args.args[-4:] == (k, 5120, 130, 2)
+
+
+@pytest.mark.parametrize("peers,home,k", [(2, 3, 1), (4, 2, 3), (8, 2, 6)])
+def test_moon_vote_packet(monkeypatch, peers, home, k):
+    """Uneven sources must produce exactly the legacy native input, including empty ranks."""
+    from hyper_multicore.experimental import MoonEPDevicePlanner
+    from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route
+
+    monkeypatch.setattr(mx_fixed_route, "device_ub_bytes", lambda _: 192 * 1024)
+    submit = Mock(return_value=(torch.zeros(peers, 3 + 2 * peers * home), torch.full((peers, home), -1)))
+    monkeypatch.setattr(mx_fixed_route.multicore_ops, "moonep_device_plan", submit)
+    planner = MoonEPDevicePlanner(home).bind_device(
+        ep_size=peers, num_experts=peers * home, top_k=k, hidden_size=4096,
+        token_bound=1024, receive_factor=1.2, device="cpu")
+    vote = torch.zeros(peers, 3 + peers * home, dtype=torch.int32)
+    vote[:, 1] = torch.arange(peers) * 17
+    vote[:, 3:3+k] = vote[:, 1:2]
+    planner.plan(vote[:, 3:], 0)
+    reference = submit.call_args.args[0]
+    _, valid = planner.plan_vote(vote, 0)
+    assert valid and torch.equal(submit.call_args.args[0], reference)
+    for col, value in ((1, -1), (1, 1025), (3, 1)):
+        bad = vote.clone()
+        bad[0, col] = value
+        _, valid = planner.plan_vote(bad, 0)
+        assert not valid and not submit.call_args.args[0].any()
+
+
+@pytest.mark.parametrize("costs", [(32, 0, 0), (0, 32, 0), (0, 0, 32), (16, 8, 8)])
+def test_moon_exposed_costs(costs):
+    """Drop a cheap-to-revert pair, preserving mandatory migration and every source quota."""
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MoonDevicePlacement
+
+    counts = torch.tensor([[48, 16, 36, 28]] * 4, dtype=torch.int32)
+    wire = torch.tensor([[32, 0, 16, 16, 32, 0, 28, 4]] * 4, dtype=torch.int32)
+    copies = torch.tensor([[-1], [0], [-1], [2]], dtype=torch.int32)
+    plan = MoonDevicePlacement(wire, copies)
+    result = plan.price_replicas(counts, home=1, percent=125, costs=costs)
+    assert result.copies_by_rank.tolist() == [[-1], [0], [-1], [-1]]
+    assert result.dispatch_counts.tolist() == [[32, 0, 16, 16, 36, 0, 28, 0]] * 4
+    assert result.rank_loads.max() <= 160
+    keep = plan.price_replicas(counts, home=1, percent=125, costs=(1, 0, 0))
+    assert torch.equal(keep.dispatch_counts, wire)
+    local = plan.price_replicas(counts, home=1, percent=150, costs=(64, 32, 32))
+    assert torch.equal(local.dispatch_counts[:, ::2], counts)
+    assert (local.copies_by_rank == -1).all()
+    copies[0, 0] = -2
+    failed = plan.price_replicas(counts, home=1, percent=150, costs=(64, 32, 32))
+    assert failed.status.item() == 1
+
+
+def _readiness(monkeypatch, peers, factor=1.3, costs=(0, 0, 0), overlap=0, **kwargs):
+    from hyper_multicore.experimental import MoonEPReadinessPlanner
+    from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route
+
+    monkeypatch.setattr(mx_fixed_route, "device_ub_bytes", lambda _: 192 * 1024)
+    return MoonEPReadinessPlanner(1, costs, overlap).bind_device(
+        ep_size=peers, num_experts=peers, top_k=1, hidden_size=1024,
+        token_bound=2048, receive_factor=factor, device="cpu", **kwargs)
+
+
+def test_readiness_depends_on_source_links_and_exposed_gradient(monkeypatch):
+    """Equal compute queues can have different last Dispatch and Combine times."""
+    tables = torch.zeros(2, 3, 3, 2, dtype=torch.int32)
+    tables[0, :, 0, 0] = torch.tensor([0, 64, 64])
+    tables[1, :, 0, 0] = torch.tensor([0, 128, 0])
+    degree = torch.ones(2, 3, dtype=torch.long)
+    full = _readiness(monkeypatch, 3, costs=(0, 0, 32)).score(tables, degree)
+    hidden = _readiness(monkeypatch, 3, costs=(0, 0, 32), overlap=64).score(tables, degree)
+    assert full[0] < full[1]
+    assert (full - hidden).tolist() == [32, 32]
+
+
+def test_readiness_moves_whole_intervals_and_preserves_failure(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MoonDevicePlacement
+
+    policy = _readiness(monkeypatch, 4, factor=1.5)
+    ids = torch.tensor([[-1], [-1], [0], [1]], dtype=torch.int32)
+    table = torch.tensor([[256, 0, 256, 0, 192, 192, 64, 64]] * 4, dtype=torch.int32)
+    counts = torch.tensor([[448, 320, 192, 64]] * 4, dtype=torch.int32)
+    result = policy.select(counts, MoonDevicePlacement(table, ids))
+    assert result.copies_by_rank.tolist() == [[-1], [-1], [1], [0]]
+    assert result.dispatch_counts.tolist() == [[256, 0, 256, 0, 192, 64, 64, 192]] * 4
+    assert result.rank_loads.max() <= 1536
+    ids[0, 0] = -2
+    assert policy.select(counts, MoonDevicePlacement(table, ids)).status.item() == 1
+
+
+def test_topology_permutation_cannot_override_faster_schedule(monkeypatch):
+    from hyper_multicore.modules.mega_moe.hot_replica.mx_fixed_route import MoonDevicePlacement
+
+    policy = _readiness(monkeypatch, 4, factor=1.5, rank_nodes=(0, 0, 1, 1))
+    ids = torch.tensor([[-1], [-1], [1], [0]], dtype=torch.int32)
+    table = torch.tensor([[256, 0, 256, 0, 192, 64, 64, 192]] * 4, dtype=torch.int32)
+    counts = torch.tensor([[448, 320, 192, 64]] * 4, dtype=torch.int32)
+    policy.link_candidate = lambda slots, wire: (slots[[0, 1, 3, 2]], wire[:, [0, 1, 2, 3, 4, 7, 6, 5]])
+    result = policy.select(counts, MoonDevicePlacement(table, ids))
+    assert torch.equal(result.dispatch_counts, table)
+    assert torch.equal(result.copies_by_rank, ids)

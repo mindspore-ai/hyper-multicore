@@ -71,3 +71,19 @@ class MoonEPDevicePlanner:
             raise ValueError("MoonEP requires a positive number of replica slots")
         return ExternalMoonPlanner(ep_size, num_experts, top_k, hidden_size, token_bound,
                                    receive_factor, slots, device, rank_nodes, mte_edges)
+
+
+@dataclass(frozen=True)
+class MoonEPReadinessPlanner(MoonEPDevicePlanner):
+    """Compare complete dispatch, expert and return schedules in equivalent rows."""
+
+    replica_cost_rows: tuple[int, int, int] = (0, 0, 0)
+    gradient_overlap_rows: int = 0
+
+    def bind_device(self, **kwargs):
+        from .readiness import ReadinessSchedule
+
+        if (len(self.replica_cost_rows) != 3 or any(type(x) is not int or not 0 <= x <= 2**30
+                for x in (*self.replica_cost_rows, self.gradient_overlap_rows))):
+            raise ValueError("Expected three nonnegative replica costs and a gradient overlap budget")
+        return ReadinessSchedule(super().bind_device(**kwargs), self.replica_cost_rows, self.gradient_overlap_rows)

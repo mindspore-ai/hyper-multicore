@@ -139,7 +139,15 @@ def _prepare_backward(ctx):
         ctx.managed_weights.begin_backward()
         saved = ctx.saved_tensors
         weight1, weight2 = ctx.managed_weights.acquire(None)
-        return weight1, weight2, None, {}, None, saved
+        options = {}
+        if getattr(ctx.execution_metadata, "exact_physical", False):
+            take = getattr(ctx.managed_weights, "take_zeroed_grads", None)
+            if take is not None:
+                gradients = take()
+                if gradients is not None:
+                    _validate_gradient_storage(gradients, (), (weight1, weight2))
+                    options["zeroed_grads"] = gradients
+        return weight1, weight2, None, options, None, saved
     weight1, weight2, shared_weights, replay = _resolve_backward_weights(ctx)
     saved = ctx.saved_tensors
     external = None

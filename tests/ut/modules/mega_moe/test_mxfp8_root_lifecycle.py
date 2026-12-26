@@ -26,7 +26,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import (
     MXFP8ForwardState, _offload_activations, _restore_up, execute_mxfp8_experts,
 )
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
-from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding, MXFP8PhysicalWeight
 from hyper_multicore.modules.mega_moe import invocation
 
 
@@ -86,10 +86,17 @@ def test_prepared_push_rejects_source_receive_or_offset_overflow(bound):
     resources.prepare_auto_workspace.assert_not_called()
 
 
-def test_prepared_bf16_push_keeps_exact_local_capacity():
+@pytest.mark.parametrize("minimum", [None, 0, 1])
+def test_prepared_bf16_push_keeps_exact_local_capacity(minimum):
     """A3 can reuse the supplied host summary without reading device counts."""
     counts = torch.tensor([[1, 0, 1, 0], [0, 0, 1, 0]], dtype=torch.int32)
     rows = [[0, 2, 0, 2, 0, 1, 1], [0, 1, 0, 1, 0, 1, 2]]
+    if minimum is not None:
+        if minimum:
+            counts[1] = torch.tensor([0, 1, 0, 0])
+            rows[0][6], rows[1][6] = 2, 1
+        rows[0].append(minimum)
+        rows[1].append(0)
     prepared = invocation.PreparedExpertInvocation(torch.tensor([[0], [2]]), counts, object(), rows)
     spec = SimpleNamespace(ep_size=2, local_experts=2, num_experts=4, rank_id=0,
                            auto_tokens=True, reduction_cores=0, device_route_receive_factor=1.0,
@@ -100,13 +107,36 @@ def test_prepared_bf16_push_keeps_exact_local_capacity():
     metadata.with_active_experts.return_value.combine_size = torch.zeros(4, dtype=torch.int32)
     with (
         patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Unexpected readback")),
-        patch.object(invocation, "_dynamic_route_metadata", return_value=metadata) as build,
+        patch.object(invocation, "_compute_route_metadata", return_value=metadata) as build,
+        patch.object(torch.nn.functional, "pad", side_effect=AssertionError("Unexpected count padding")),
         patch.object(invocation, "_permute_topk_input", return_value=(hidden, None)),
     ):
         route = prepared.prepare(hidden, resources)
     resources.prepare_auto_workspace.assert_called_once_with(128, 2)
-    assert build.call_args.args[-1] == 1
+    assert build.call_args.args[1] is counts
+    assert build.call_args.args[-1] == (2 if minimum else 1)
+    assert metadata.with_active_experts.call_args.args[0] is bool(minimum)
     assert route.maximum_received_slots == 2
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_managed_buffers_are_taken_only_after_exact_physical_acquire(exact):
+    binding = Mock()
+    buffers = (torch.zeros(2, 3, 4), torch.zeros(2, 4, 3))
+    binding.acquire.return_value = tuple(MXFP8PhysicalWeight(t.shape) for t in buffers)
+    binding.take_zeroed_grads.return_value = buffers
+    ctx = SimpleNamespace(managed_weights=binding, saved_tensors=(),
+                          execution_metadata=SimpleNamespace(exact_physical=exact))
+    options = autograd._prepare_backward(ctx)[3]
+    if exact:
+        assert options["zeroed_grads"] is buffers
+        assert [call[0] for call in binding.method_calls] == ["begin_backward", "acquire", "take_zeroed_grads"]
+        binding.take_zeroed_grads.return_value = (buffers[0], buffers[0].view_as(buffers[1]))
+        with pytest.raises(ValueError, match="must not overlap"):
+            autograd._prepare_backward(ctx)
+    else:
+        assert not options
+        binding.take_zeroed_grads.assert_not_called()
 
 
 def test_managed_mx_uses_external_weights_and_delivers_physical_gradients():

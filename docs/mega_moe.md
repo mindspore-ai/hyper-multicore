@@ -211,7 +211,11 @@ AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，�
 BF16 Push 和 indexed MXFP8 Push 支持通过 `prepared=PreparedExpertInvocation(virtual_ids, counts_by_source, weight_binding)`
 向 `MegaMoeExperts.forward` 提交一次已经在 EP 组内校验的物理路由。模块用包含所有 home 和 guest
 槽的全组专家数初始化。调用仍传递本 rank 真实的 home 参数和可微 scores。INT32 counts 的行对应 EP 源 rank，列对应物理专家 ID。设备计数表须同时提供每个源 rank 的
-七字段 Host 摘要。设备上的 virtual_ids 保留原 source token 和 Top-K 次序。
+七字段 Host 摘要。字段依次为错误码、源 token 数、参与标记、该源分配总行数、最小列计数、最大列计数和
+同编号目的 rank 从所有来源接收的行数。可统一追加第八字段，表示该目的 rank 各物理槽接收行数的最小值，
+包含未使用的槽。大于零时反向可跳过空专家梯度清零。外部 BF16 Push 直接从设备物理计数矩阵生成偏移，
+无需补集合通信表头或从 Host 再次上传计数。调用方须保证摘要与物理矩阵对应同一次分配。
+设备上的 virtual_ids 保留原 source token 和 Top-K 次序。
 调用方负责在提交前对齐输入、错误状态和梯度参与。每个原始调用持有独立的 prepared 对象，重算可复用其
 离散路由，并使用本次输入重新做 token permutation。
 
@@ -739,3 +743,32 @@ False，则在约定输入范围内由全连接拓扑、完整副本预算和舍
 若贪心匹配失败，按供需重新分配，允许发送方转为接收方。所有内部切分保持 64 行对齐，
 因此严格均衡、有限槽位或受限拓扑下可能失败。规划不发起通信，也不要求 Top8。
 内置的有序 Top8 执行策略仍由 `MoonEPPlanner` 选择。
+
+### External MoonEP readiness scheduling
+
+`hyper_multicore.experimental.MoonEPReadinessPlanner` inherits the device
+planner binding and composes its bound native planner. It accepts the same
+geometry and vote format. It scores complete EP placements on the device.
+It neither transfers weights nor reads the previous microbatch.
+
+The model uses one queue per directed source to destination link. Each
+expert slot waits for arrivals and earlier compute. Its Combine tail
+includes remaining rows on each return link. The forward estimate uses
+one row of compute per token assignment. The backward estimate uses two
+for dX and dW. Weight reads and reloads delay endpoint readiness separately.
+The exposed gradient cost is the positive part of the reverse transfer
+minus a supplied overlap budget. These are row equivalents, not measured
+hardware timings. Setting the budget to zero assumes no hidden return.
+The objective adds the slowest forward and backward completions, which
+can occur on different ranks.
+
+Candidates include native placement, reverting eligible isolated pairs,
+all-local execution within capacity, and moving intact single-destination
+guest intervals among isolated receivers. The latter preserves the
+original inter-server traffic. A topology policy can additionally propose
+a cross-server permutation before scoring. Invalid native search status is
+preserved. Candidate ranking does not guarantee a globally optimal schedule.
+For a bound NPU vote stream the planner captures only the fixed ranking
+operations after warmup. Votes, HCCL and weight access remain outside the
+graph. Other streams use eager evaluation. Use one binding per serialized
+execution service.
