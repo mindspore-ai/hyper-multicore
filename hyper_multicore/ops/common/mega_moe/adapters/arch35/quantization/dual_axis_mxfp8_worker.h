@@ -64,7 +64,7 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
     TPL_NO_GROUP_INDEX, true, Clamp, AxisPolicy>
     op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, (Clamp ? MX_HAS_CLAMP : 0U) |
         (probability ? MX_HAS_WEIGHT | MX_OUTPUT_ORIGIN : 0U),
-       2U, r.worker_index);
+       2U, r.worker_index, r.beta, r.linear_beta);
   op.Init(source, probability, nullptr, row, row_scale, column, column_scale, origin);
   op.Process();
 }
@@ -130,7 +130,7 @@ __aicore__ inline __attribute__((noinline)) void ExecuteMxSwiGLUGrad(
   }
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
     bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
-    op(&tiling, &pipe, r.worker_index);
+    op(&tiling, &pipe, r.worker_index, r.beta, r.linear_beta);
   op.Init(source, gradient, probability, origin, nullptr, nullptr, grad_probability,
           row, row_scale, column, column_scale);
   op.Process();

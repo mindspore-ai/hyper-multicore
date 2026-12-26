@@ -25,10 +25,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SiTUGLUParameters, SwiGLUParameters
+from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, build_graph_metadata
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import resources as resources_module, spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution, replica_backend, replica_graph
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch as mx_launch
+from hyper_multicore.modules.mega_moe.backends.mxfp8.activation import prepare_activation
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.route import PreparedTopKRoute, RouteMetadata
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
@@ -39,13 +42,107 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, expert_event_layo
 from hyper_multicore.modules.mega_moe.task_options import transport_payload, MegaMoeTransportPayload
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
-from hyper_multicore.tasks.quantization_mxfp8 import MxQuantDescriptor, MX_SWIGLU_TASK
+from hyper_multicore.tasks.quantization_mxfp8 import (
+    MxActivation, MxQuantDescriptor, MxReplicaQuantDescriptor, MX_SWIGLU_TASK,
+)
 from tests.common.native_sources import native_source
 
 
 def _spec(**kwargs):
     return MegaMoeSpec(128, 512, 128, 8, 2, None, 512, 2, None, 0, 4,
                        precision='mxfp8', architecture=3510, dispatch_mode='pull', **kwargs)
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_routed_situ_rejects_shared_graph(forward):
+    """Reject unsupported fusion before the graph queries shared BMM tilings."""
+    spec = _spec(activation_parameters=SiTUGLUParameters(beta=4.), shared_intermediate_size=128)
+    with pytest.raises(ValueError, match="SiTUGLU does not support fused shared experts"):
+        build_mxfp8_runtime(spec, forward=forward)
+    with pytest.raises(ValueError, match="SiTUGLU does not support fused shared experts"):
+        replica = replace(spec, transport_engine='udma', device_replica_planner=True,
+                          partial_weight_grad_dtype='float32')
+        replica_graph.build_mxfp8_runtime(replica, forward=forward, home_experts=1, guest_bands=False, stripe=False)
+
+
+@pytest.mark.parametrize("parameters, expected", [
+    (SwiGLUParameters(), MxActivation()),
+    (SwiGLUParameters(clamp_after_silu=True), MxActivation()),
+    (SwiGLUParameters(clamp_limit=3.), MxActivation(clamp_limit=3.)),
+    (SiTUGLUParameters(beta=2., linear_beta=-1.), MxActivation(beta=2.)),
+    (SiTUGLUParameters(beta=4., linear_beta=25.), MxActivation(beta=4., linear_beta=25.)),
+])
+def test_prepare_activation(parameters, expected):
+    """Keep the unused fields zero and normalize disabled bounds without changing the public options."""
+    original = replace(parameters)
+    assert prepare_activation(parameters) == expected
+    assert parameters == original
+
+
+@pytest.mark.parametrize("replica", [False, True])
+def test_base_plan_checks_abi_before_route_exchange(monkeypatch, replica):
+    """Even a non-indexed HotReplica plan without optional capabilities needs the current ABI."""
+    cls = replica_backend.Resources if replica else backend.Resources
+    resources = cls.__new__(cls)
+    resources.spec = replace(_spec(), dispatch_mode='push', device_replica_planner=replica)
+    # pylint: disable=protected-access
+    monkeypatch.setattr(mx_launch, 'mxfp8_backend_version', lambda: 34)
+    with pytest.raises(RuntimeError, match='expected 35, found 34'):
+        resources._initial_plan(None)
+    monkeypatch.setattr(mx_launch, 'mxfp8_backend_version', lambda: 35)
+    resources._initial_plan(None)
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_situ_diagnostic_names_preserve_schedule(forward):
+    """Only the display name and activation parameters change, not the serialized queues."""
+    spec = _spec(recompute=MegaMoeRecomputeOptions(activation=True))
+    plain = build_mxfp8_runtime(spec, forward=forward)
+    situ = build_mxfp8_runtime(replace(spec, activation_parameters=SiTUGLUParameters(beta=2., linear_beta=25.)),
+                               forward=forward)
+    assert serialize_runtime_config(plain.config) == serialize_runtime_config(situ.config)
+    suffix = 'Quant' if forward else 'GradQuant'
+    for program, prefix in ((plain, 'Swiglu'), (situ, 'SiTUGLU')):
+        metadata = build_graph_metadata(program.graph, program.config, DiagnosticSpec(program.native_operator))
+        names = set(metadata.task_stage_names.values())
+        assert {name for name in names if 'glu' in name.lower()} == {prefix + suffix}
+        if not forward:
+            assert 'RestoreActivation' in names
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("beta, linear_beta", [(4., -3.), (4., 0.), (4., 25.), (2., 25.)])
+def test_situ_activation_and_replay_descriptors(weighted, beta, linear_beta):
+    """Forward, replay and dU must agree. Plain dY/input quantization stays independent."""
+    spec = _spec(activation_parameters=SiTUGLUParameters(beta=beta, linear_beta=linear_beta),
+                 apply_probs_before_fc2=weighted, recompute=MegaMoeRecomputeOptions(activation=True))
+    for forward in (True, False):
+        graph = build_mxfp8_runtime(spec, forward=forward)
+        records = list(struct.iter_unpack('<IHH8I3f4BQ', graph.quant_descriptors))
+        assert {r[9] for r in records} == ({143, 145} if forward else {143, 145, 146})
+        for r in records:
+            assert r[1] == 4 and r[10] == 64
+            expected = (0.0, beta, max(0.0, linear_beta)) if r[9] != 143 else (0.0, 0.0, 0.0)
+            assert r[11:14] == expected
+            assert bool(r[15]) == (weighted and r[9] != 143)
+
+
+def test_swiglu_clamp_rounds_to_fp32_before_validation():
+    """Preserve finite bounds that round down to FLT_MAX in the native representation."""
+    spec = _spec(activation_parameters=SwiGLUParameters(clamp_limit=3.40282347e38))
+    graph = build_mxfp8_runtime(spec, forward=True)
+    records = list(struct.iter_unpack('<IHH8I3f4BQ', graph.quant_descriptors))
+    assert {r[11:14] for r in records if r[9] == MX_SWIGLU_TASK} == {(3.4028234663852886e38, 0.0, 0.0)}
+    with pytest.raises(ValueError):
+        MxActivation(clamp_limit=1.e-50)
+
+
+@pytest.mark.parametrize("field", ["clamp_limit", "beta", "linear_beta"])
+@pytest.mark.parametrize("invalid", [None, False, "4"])
+def test_mx_activation_refuses_invalid_internal_fields(field, invalid):
+    """Public optional bounds must be normalized before serializing a task record."""
+    with pytest.raises(ValueError, match="numeric"):
+        MxActivation(**{field: invalid})
 
 
 def test_selective_options_validate_before_resource_allocation():
@@ -109,14 +206,14 @@ def test_backward_restore_precedes_dw2_with_original_probability_completion(weig
     assert ('restore_activation' in names) == recompute
     if recompute:
         assert names.index('quant_dy') < names.index('restore_activation') < names.index('dw2')
-    for record in struct.iter_unpack('<IHH10I2Q', graph.quant_descriptors):
-        assert record[1] == 3
-        kind, packed_ports, stride = record[9], record[-2], record[-1]
+    for record in struct.iter_unpack('<IHH8I3f4BQ', graph.quant_descriptors):
+        assert record[1] == 4
+        kind, ports, stride = record[9], record[15:17], record[-1]
         if weighted and kind != 143:
-            assert packed_ports == 33 | (34 << 32)
+            assert ports == (33, 34)
             assert stride == spec.ep_size * spec.routed_slots
         else:
-            assert packed_ports == stride == 0
+            assert ports == (0, 0) and stride == 0
     assert graph.buffer_count == 33 + 2 * weighted
     if recompute:
         restored = graph.graph.get_op('restore_activation')
@@ -156,10 +253,51 @@ def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode)
                 assert index == len(tasks) - 1
 
 
-def test_weighted_quant_descriptor_agrees_with_native_reader(tmp_path):
+def test_replica_quant_descriptor_native_reader(tmp_path):
+    """The stride and wave leave two words for the bounds. Old records remain byte-compatible."""
+    folder = Path('hyper_multicore/ops/common/mega_moe/contracts')
+    for name in ('moe_inline.h', 'mx_row_wave.h', 'mx_quant_descriptor.h', 'mx_replica_quant_descriptor.h'):
+        header = native_source(folder / name, tmp_path)
+    records = []
+    for situ, weighted, wave in product((False, True), (False, True), (0, 1, 2)):
+        activation = MxActivation(beta=4., linear_beta=25.) if situ else MxActivation(clamp_limit=0.5)
+        record = MxReplicaQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK, activation=activation, row_wave=wave,
+                                          probability_position=27 if weighted else 0,
+                                          probability_stride=0xFFFFFFFF if weighted else 0)
+        data = record.serialize()
+        if not situ:
+            version = 2 + 2 * bool(wave) + weighted
+            assert struct.unpack('<IHH8IfI2Q', data)[11:] == (
+                0.5, record.probability_position, record.probability_stride, wave)
+            assert struct.unpack_from('<H', data, 4)[0] == version
+        records.append(data)
+    (tmp_path / 'records.bin').write_bytes(b''.join(records))
+    (tmp_path / 'reader.cpp').write_text('''
+#include "mx_replica_quant_descriptor.h"
+#include <fstream>
+int main(int argc, char** argv) {
+  std::ifstream file(argv[1], std::ios::binary);
+  for (int i = 0; i < 12; ++i) {
+    MulticoreMx::replica::MxQuantDescriptor r{};
+    if (!file.read(reinterpret_cast<char*>(&r), sizeof(r)) || !IsMxQuantDescriptorValid(r)) return 1;
+    if (r.beta != (i >= 6 ? 4.0f : 0.0f) || r.linear_beta != (i >= 6 ? 25.0f : 0.0f)) return 2;
+    if (r.row_wave != i % 3 || r.probability_stride != (i % 6 >= 3 ? UINT32_MAX : 0)) return 3;
+    r.version = i >= 6 ? r.version - 4 : r.version + 4;
+    if (IsMxQuantDescriptorValid(r)) return 4;
+  }
+}
+''')
+    binary = tmp_path / 'reader'
+    subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(tmp_path / 'reader.cpp'),
+                    '-o', str(binary)], check=True)
+    subprocess.run([str(binary), str(tmp_path / 'records.bin')], check=True)
+
+
+@pytest.mark.parametrize("activation", [MxActivation(), MxActivation(beta=4.0, linear_beta=25.0)])
+def test_weighted_quant_descriptor_agrees_with_native_reader(tmp_path, activation):
     """Check weighted quant descriptor agrees with native reader."""
     header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_quant_descriptor.h'), tmp_path)
-    descriptor = MxQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK,
+    descriptor = MxQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK, activation=activation,
                                    probability_position=27, origin_position=28, probability_stride=1024)
     (tmp_path / 'record.bin').write_bytes(descriptor.serialize())
     (tmp_path / 'reader.cpp').write_text('''
@@ -170,12 +308,18 @@ int main(int argc, char** argv) {
   std::ifstream(argv[1], std::ios::binary).read(reinterpret_cast<char*>(&r), sizeof(r));
   if (!MulticoreMx::IsMxQuantDescriptorValid(r) || r.probability_position != 27 ||
       r.origin_position != 28 || r.probability_stride != 1024) return 1;
-  r.version = 2;
+  if (r.beta != EXPECT_BETA || r.linear_beta != EXPECT_LINEAR_BETA) return 3;
+  r.beta = 0.0f;
+  r.linear_beta = 1.0f;
+  if (MulticoreMx::IsMxQuantDescriptorValid(r)) return 4;
+  r.linear_beta = 0.0f;
+  r.version = 3;
   return MulticoreMx::IsMxQuantDescriptorValid(r) ? 2 : 0;
 }
 ''')
     binary = tmp_path / 'reader'
     subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(tmp_path / 'reader.cpp'),
+                    f'-DEXPECT_BETA={activation.beta}', f'-DEXPECT_LINEAR_BETA={activation.linear_beta}',
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary), str(tmp_path / 'record.bin')], check=True)
 

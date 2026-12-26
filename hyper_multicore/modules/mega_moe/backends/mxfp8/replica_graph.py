@@ -14,7 +14,6 @@
 # ============================================================================
 """Compose forward/backward expert DAGs from standard MX mathematical tasks."""
 from dataclasses import replace
-from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import init_task_split_value, configure_ready_handshake, validate_runtime_config
 from hyper_multicore.scheduler.graph import ComputeGraph, OpType
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
@@ -26,8 +25,8 @@ from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_T
                                                       MxQuantAxes,
                                                       Mxfp8QuantFillConfig, MxReplicaQuantDescriptor,
                                                       serialize_mx_quant_descriptors)
-from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate
+from .activation import prepare_activation
 from .graph import (MXFP8Runtime, _mx_gradient_ready_events, _add_compute, _add_transport, _buffer_specs, _MXTaskValues,
                     _declare_forward_experts, _declare_backward_experts)
 from .shared_expert import SharedMatmulTilings, add_shared_expert, fill_shared_expert
@@ -183,7 +182,7 @@ class _ReplicaSchedule:
         return cfg
 
 
-def _declare_routed(graph, specs, schedule, home_experts, row_only_input, clamp_bits, gmms, quants):
+def _declare_routed(graph, specs, schedule, home_experts, row_only_input, activation, gmms, quants):
     """Bind the home and guest projection ports and declare the math dependencies."""
     spec, forward = schedule.spec, schedule.forward
     probability_port = len(specs) - 2 if spec.apply_probs_before_fc2 else 0
@@ -201,7 +200,7 @@ def _declare_routed(graph, specs, schedule, home_experts, row_only_input, clamp_
         if name == 'restore_activation':
             fill.axes = MxQuantAxes.COLUMN
         if kind != MX_QUANT_TASK:
-            fill.clamp_limit_bits = clamp_bits
+            fill.activation = activation
             fill.probability_position, fill.probability_stride = probability_port, stride
         _add_compute(graph, name, specs, inputs + [glist, qtable], outputs, fill, vectors, types[kind])
 
@@ -291,9 +290,7 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     """Lower the replica schedule. Pull and segmented Push use whole experts."""
     _validate_transport(spec, guest_bands, packed_input)
     schedule = _ReplicaSchedule(spec, forward, home_experts, guest_bands, packed_input, stripe)
-    activation_parameters = spec.activation_parameters
-    validate_mxfp8_activation(activation_parameters)
-    clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
+    activation = prepare_activation(spec.activation_parameters, shared=spec.shared_intermediate_size is not None)
     if not 0 < home_experts < spec.local_experts:
         raise ValueError("An MX replica graph requires an original home bank and guest slots")
     if row_only_input and not forward:
@@ -315,13 +312,13 @@ def build_mxfp8_runtime(spec: MegaMoeSpec, *, forward: bool, home_experts: int, 
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split,
                    combine_split=spec.combine_split, quantize_source=False)
     glist, qtable, probability_port = _declare_routed(
-        graph, specs, schedule, home_experts, row_only_input, clamp_bits, gmms, quants)
+        graph, specs, schedule, home_experts, row_only_input, activation, gmms, quants)
     shared_buffers, candidates, scratch_bytes = (), (), 0
     if shared:
         # Replica queues gate the shared tail on dX even when ordinary Pull would use routed_cube_done.
         shared_spec = replace(spec, prioritize_routed=False)
         shared_buffers, candidates, scratch_bytes = add_shared_expert(
-            graph, shared_spec, forward, specs, specs[qtable], bmms, quants, clamp_bits, shared_tilings, head_only=True)
+            graph, shared_spec, forward, specs, specs[qtable], bmms, quants, activation, shared_tilings, head_only=True)
     graph.propagate_splits(values)
     if probability_port:
         # The replica operand is attached to the already split token tasks.

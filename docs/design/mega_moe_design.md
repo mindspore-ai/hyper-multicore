@@ -90,6 +90,24 @@ BF16 前向的任务图由组件生成。FC2 前概率加权的反向需要恢�
 
 ### MXFP8 计算与保存
 
+常规 MXFP8 的激活量化、重算和梯度量化共用 64 字节的 v4 量化描述符。
+原有任务 145、146 分别执行前向和反向。beta 为正时，在 GroupQuant 的寄存器计算中执行 SiTUGLU，
+零值选择 SwiGLU。普通量化任务的激活参数均为零。
+常规分块的前向计算中，SwiGLU 对不满 64 行或 256 列的尾块沿用原有掩码计算。
+SiTUGLU 的尾块按有效列数执行向量计算，列不足时先清零填充区，供后续整行量化使用。
+两种激活共用行列量化和概率梯度归约逻辑。
+`probability_position` 和 `origin_position` 各占一个字节，仍要求端口编号小于 64。
+HotReplica 独立调度的概率跨度和行分段编号各自只需要 32 位。保留原 SwiGLU 的 v2–v5 字节布局，
+SiTUGLU 使用 v6–v9，将两个 FP32 参数分别写入原本为零的高 32 位。两种记录都占 64 字节。
+通用任务描述和队列协议保持不变。普通专家和 HotReplica 均在资源初始化时检查 MXFP8 适配器 ABI（35）。
+调度沿用 `swiglu_quant` 和 `swiglu_grad_quant`。选择 SiTUGLU 时，Profiler 分别显示
+`SiTUGLUQuant` 和 `SiTUGLUGradQuant`。
+
+锁定版本的双轴 GroupQuant 只提供 SwiGLU。独立的分组 SiTUGLU 算子会自行读写缓冲区并处理路由权重，
+无法直接接入双轴量化。构建时在隔离目录中为 ops-nn 的 `situ_glu_group` 和 `situ_glu_group_grad`
+增加寄存器入口，复用其激活和导数计算。GroupQuant 仍负责路由加权、概率梯度归约和量化。
+上游双轴 GroupQuant 支持相同的 SiTUGLU 参数和舍入顺序后，即可移除这层适配。
+
 MXFP8 在专家计算前准备输入量化数据。显式选择低精度分发时，通信同时携带数据和 scale。GMM 通过相应描述符消费这些数据。
 模型提供当前权重 root 的前向列布局和反向行布局；反向重新解析当前物理存储，不能依赖之前的临时权重 view。
 后端单独管理量化张量、计算中间结果、partial dW 与反向需要的状态。
