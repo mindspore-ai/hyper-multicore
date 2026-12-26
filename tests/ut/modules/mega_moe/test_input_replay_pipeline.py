@@ -104,12 +104,13 @@ def test_vector_sharing_preserves_work_and_events(ep, local_experts, cores, dept
             split, fifo_begin = worker_queue_bounds(cfg, worker)
             assert list(b_ids[b.begin:split]) == [tid for tid in left if tid in prefix]
             assert b.ready_depth == 1
-            borrowed = list(b_ids[split:split + experts_to_share])
+            deferred = [tid for tid in left if tid in stages['restore_input_quant']]
+            assert list(b_ids[split:split + len(deferred)]) == deferred
+            borrowed = list(b_ids[split + len(deferred):fifo_begin])
+            assert len(borrowed) == experts_to_share
             assert set(borrowed) == set(right) - set(left)
             sibling = old.worker_queues[worker - 1]
             assert set(borrowed).issubset(a_ids[sibling.begin:sibling.end:sibling.stride])
-            assert list(b_ids[split + experts_to_share:fifo_begin]) == [
-                tid for tid in left if tid in stages['restore_input_quant']]
             assert cfg.worker_candidate_depths[worker] == fifo_begin - split
             assert all(tid not in prefix for tid in b_ids[fifo_begin:b.end])
             indices = [cfg.all_tasks[tid].task_index for tid in borrowed]
@@ -270,30 +271,67 @@ def test_ep64_early_replay_preserves_work_and_transport(mode, dtype, cores, acti
     assert after.quant_descriptors == before.quant_descriptors
     ranges = task_ranges(after.graph)
     transport = set().union(*(ranges[name] for name in ('dispatch', 'restore_input_dispatch', 'combine')))
+    moved_replay = _moved_replay(cfg, old, cores, mode, ranges)
     for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
         a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
         b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
         left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
-        assert Counter(left) == Counter(right)
+        if mode == 'pull':
+            assert Counter(left) == Counter(right)
+        else:
+            assert set(left).symmetric_difference(right).issubset(ranges['restore_input_quant'])
         assert [tid for tid in left if tid in transport] == [tid for tid in right if tid in transport]
-        if worker < cores or (worker - cores) % 2:
+        if worker < cores:
             assert left == right
             continue
-        split, fifo = worker_queue_bounds(cfg, worker)
-        primary, candidates = right[:split-b.begin], right[split-b.begin:fifo-b.begin]
-        for expert in range(spec.local_experts):
-            offset = expert * 2 * cores
-            gradients = ranges['swiglu_grad_quant'][offset:offset + 2 * cores]
-            quants = ranges['restore_input_quant'][offset:offset + 2 * cores]
-            if expert < count:
-                last = max(i for i, tid in enumerate(primary) if tid in gradients)
-                assert [i for i, tid in enumerate(primary) if tid in quants] == [last + 1, last + 2]
+        if (worker - cores) % 2:
+            if mode == 'pull':
+                assert left == right
             else:
-                assert len(set(quants).intersection(candidates)) == 2
-        assert b.ready_depth == len(primary)
+                split, fifo = worker_queue_bounds(cfg, worker)
+                expected = moved_replay[worker]
+                assert list(b_ids[split:fifo]) == expected
+                assert cfg.worker_candidate_depths[worker] == max(1, min(MAX_READY_LOOKAHEAD, len(expected)))
+            continue
+        _check_replay_order(cfg, worker, right, spec, cores, ranges, count, mode, moved_replay)
     if mode == 'pull':
         # The single-rank simulator does not model remote Push arrival credits.
         _drain(cfg)
+
+
+def test_push_mxfp8_replay_ready_enables_combine_gaps_and_sharing():
+    """MXFP8 input replay keeps replay_ready while sharing deferred X quant and gradients."""
+    cores = 32
+    spec = MegaMoeSpec(
+        4096, 3584, 1792, 32 * 13, 8, None, 40960, 32, None, 0, cores,
+        precision='mxfp8', architecture=3510, dispatch_mode='push', ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True, indexed_home_experts=8,
+        device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=4096,
+        forward_dispatch_dtype='mxfp8', backward_dispatch_dtype='mxfp8', input_replay_dtype='mxfp8',
+        partial_weight_grad_dtype='float32', fuse_backward_epilogue=True,
+        early_replay_quant_experts=2, backward_schedule=PhaseScheduleOptions(
+            vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    host = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    after = finalize_backward_vector_schedule(host, spec)
+    cfg, ranges = after.config, task_ranges(after.graph)
+    assert host.row_plan.replay_ready > 0
+    assert all(cfg.all_tasks[tid].dependent_event == host.row_plan.replay_ready
+               for tid in ranges['restore_input_dispatch'])
+    assert cfg.schedule_info['vector_tasks_moved'] == (spec.local_experts // 2) * cores
+    replay_quant = ranges['restore_input_quant']
+    gradients = ranges['swiglu_grad_quant']
+    for worker in range(cores + 1, cfg.num_workers, 2):
+        split, fifo = worker_queue_bounds(cfg, worker)
+        cand = list(cfg.vector_task_indices[split:fifo])
+        deferred = [tid for tid in cand if tid in replay_quant]
+        borrowed = [tid for tid in cand if tid in gradients]
+        assert len(deferred) == 2 * (spec.local_experts - spec.early_replay_quant_experts)
+        assert len(borrowed) == spec.local_experts // 2
+        assert cand == deferred + borrowed
+        assert cfg.worker_candidate_depths[worker] == len(cand)
+        assert any(tid in ranges['combine'] for tid in cfg.vector_task_indices[fifo:cfg.worker_queues[worker].end])
 
 
 @pytest.mark.parametrize('ep,blocked', [(8, False), (32, False), (8, True)])
@@ -612,9 +650,8 @@ def test_receive_reuse_with_multiple_transport_pieces_does_not_deadlock(ep, spli
 
 
 @pytest.mark.parametrize('endpoint,vector_stages,cube_fifo_stages,producers', [
-    ('da', ('shared_quant_dy',), ('shared_dw2', 'shared_da'), ()),
-    ('dx', ('shared_quant_dy', 'shared_swiglu_grad_quant'), (),
-     ('shared_dw2', 'shared_da', 'shared_dw1', 'shared_dx')),
+    ('da', ('shared_quant_dy',), ('shared_da', 'shared_dw2'), ()),
+    ('dx', (), ('shared_dw2', 'shared_dw1'), ('shared_da', 'shared_dx')),
 ])
 @pytest.mark.parametrize('replay_quant', [0, 1, 3])
 def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, vector_stages, cube_fifo_stages,
@@ -635,34 +672,29 @@ def test_replay_and_shared_producers_preserve_worker_candidate_order(endpoint, v
     split, fifo_begin = worker_queue_bounds(cfg, worker)
     replay = cfg.vector_task_indices[split:fifo_begin]
     shared = cfg.vector_task_indices[fifo_begin:cfg.worker_queues[worker].end]
-    if replay_quant and endpoint == 'dx':
-        shared_grad, *replay = replay
-        assert shared_grad in ranges['shared_swiglu_grad_quant']
-        assert cfg.worker_candidate_depths[worker] == 2
-        vector_stages = vector_stages[:-1]
+    if endpoint == 'dx':
+        # Critical shared vector stages lead primary so they never starve behind routed work.
+        v_q = cfg.worker_queues[worker]
+        v_primary = list(cfg.vector_task_indices[v_q.begin:split])
+        assert v_primary[0] in ranges['shared_quant_dy']
+        assert v_primary[1] in ranges['shared_swiglu_grad_quant']
+        assert not shared
     else:
         assert cfg.worker_candidate_depths[worker] == 1
     assert len(replay) == 2 * (max(0, spec.local_experts - replay_quant))
     assert all(tid in ranges['restore_input_quant'] for tid in replay)
-    for tid, stage in zip(shared, vector_stages, strict=True):
-        assert tid in ranges[stage]
-    cube_split, cube_fifo_begin = worker_queue_bounds(cfg, 0)
-    weights = cfg.cube_task_indices[cube_split:cube_fifo_begin]
-    for producer in producers:
-        first, *weights = weights
-        assert first in ranges[producer]
-    assert len(weights) == 2 * spec.local_experts
-    assert all(tid in ranges['dw1'] or tid in ranges['dw2'] for tid in weights)
-    shared_cube = cfg.cube_task_indices[cube_fifo_begin:cfg.worker_queues[0].end]
-    for tid, stage in zip(shared_cube, cube_fifo_stages, strict=True):
-        assert tid in ranges[stage]
-    # Candidate order is the ready-task tie break. In particular shared dW1
-    # must not remain behind routed weights and prevent a ready shared dX.
+    if endpoint != 'dx':
+        for tid, stage in zip(shared, vector_stages, strict=True):
+            assert tid in ranges[stage]
+    cube_primary = _check_replay_cube(cfg, ranges, spec, endpoint, producers, cube_fifo_stages)
+    # Decoupled shared dA and dX lead Cube primary ahead of routed work;
+    # shared dW2 and dW1 sit in candidates ahead of routed weights (never FIFO).
     if endpoint == 'dx':
-        candidates = cfg.cube_task_indices[cube_split:cube_fifo_begin]
-        assert all(tid in ranges[stage] for tid, stage in zip(candidates[:4], producers, strict=True))
+        assert all(tid in ranges[stage] for tid, stage in zip(cube_primary[:2], producers, strict=True))
+        assert cfg.all_tasks[cube_primary[0]].dependent_event == cfg.all_tasks[v_primary[0]].trigger_event
+        assert cfg.all_tasks[cube_primary[1]].dependent_event == cfg.all_tasks[v_primary[1]].trigger_event
         restore = cfg.all_tasks[ranges['backward_restore_dx'].start]
-        assert cfg.all_tasks[candidates[3]].trigger_event in _dependencies(cfg, restore)
+        assert cfg.all_tasks[cube_primary[1]].trigger_event in _dependencies(cfg, restore)
     _drain(cfg)
 
 
@@ -759,3 +791,61 @@ def test_push_replay_uses_its_own_receive_storage_and_remote_credits(ep):
         stages = [next((index for index, name in enumerate(("dispatch", "restore_input_dispatch", "combine"))
                         if tid in ranges[name]), 3) for tid in order]
         assert stages == sorted(stages)
+
+
+def _moved_replay(cfg, old, cores, mode, ranges):
+    """Collect replay quants transferred from math AIVs to their communication peers."""
+    moved_replay = {}
+    if mode == 'push':
+        for worker in range(cores, len(cfg.worker_queues), 2):
+            a, b = old.worker_queues[worker], cfg.worker_queues[worker]
+            left = list(old.vector_task_indices[a.begin:a.end:a.stride])
+            right = list(cfg.vector_task_indices[b.begin:b.end:b.stride])
+            moved = [tid for tid in left if tid in ranges['restore_input_quant'] and tid not in right]
+            moved_replay[worker] = moved
+            moved_replay[worker + 1] = moved
+    return moved_replay
+
+
+def _check_replay_order(cfg, worker, right, spec, cores, ranges, count, mode, moved_replay):
+    """Check the position of replay after gradients or among deferred candidates."""
+    b = cfg.worker_queues[worker]
+    split, fifo = worker_queue_bounds(cfg, worker)
+    primary, candidates = right[:split-b.begin], right[split-b.begin:fifo-b.begin]
+    for expert in range(spec.local_experts):
+        offset = expert * 2 * cores
+        gradients = ranges['swiglu_grad_quant'][offset:offset + 2 * cores]
+        quants = ranges['restore_input_quant'][offset:offset + 2 * cores]
+        if expert < count:
+            last = max(i for i, tid in enumerate(primary) if tid in gradients)
+            assert [i for i, tid in enumerate(primary) if tid in quants] == [last + 1, last + 2]
+        elif mode == 'pull':
+            assert len(set(quants).intersection(candidates)) == 2
+        else:
+            assert len(set(quants).intersection(moved_replay[worker])) == 2
+    assert b.ready_depth == len(primary)
+
+
+def _check_replay_cube(cfg, ranges, spec, endpoint, producers, cube_fifo_stages):
+    """Keep the shared dX chain ahead of independent routed weights."""
+    cube_q = cfg.worker_queues[0]
+    cube_split, cube_fifo_begin = worker_queue_bounds(cfg, 0)
+    cube_primary = list(cfg.cube_task_indices[cube_q.begin:cube_split])
+    weights = list(cfg.cube_task_indices[cube_split:cube_fifo_begin])
+    if endpoint == 'dx':
+        for idx, producer in enumerate(producers):
+            assert cube_primary[idx] in ranges[producer]
+        shared_weights = [tid for tid in weights if tid in ranges['shared_dw2'] or tid in ranges['shared_dw1']]
+        routed_weights = [tid for tid in weights if tid in ranges['dw1'] or tid in ranges['dw2']]
+        assert len(routed_weights) == 2 * spec.local_experts
+        assert len(shared_weights) == 2
+        assert weights == shared_weights + routed_weights
+        assert cube_fifo_begin == cube_q.end
+    else:
+        assert len(weights) == 2 * spec.local_experts
+        assert all(tid in ranges['dw1'] or tid in ranges['dw2'] for tid in weights)
+    if endpoint != 'dx':
+        shared_cube = cfg.cube_task_indices[cube_fifo_begin:cfg.worker_queues[0].end]
+        for tid, stage in zip(shared_cube, cube_fifo_stages, strict=True):
+            assert tid in ranges[stage]
+    return cube_primary

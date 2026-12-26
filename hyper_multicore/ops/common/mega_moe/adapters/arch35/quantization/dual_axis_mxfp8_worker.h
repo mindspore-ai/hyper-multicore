@@ -18,6 +18,7 @@
 #include "kernel_operator.h"
 #include "runtime/runtime_config.hpp"
 #include "common/mega_moe/contracts/mx_quant_descriptor.h"
+#include "common/mega_moe/contracts/mx_row_wave.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/probability_workspace.h"
 #define HYPER_MULTICORE_MX_LOGICAL_VECTOR
@@ -379,11 +380,37 @@ __aicore__ inline void RunBoundMxQuant(const MxQuantDescriptor& record, const Mu
     requantize ? input_list[task.inputs[1].input_position] : nullptr);
 }
 
+__aicore__ inline bool ResolveMxQuantWave(const MxQuantDescriptor& record, GM_ADDR groups_addr,
+                                         uint32_t wave_idx_plus1, uint32_t wave_count,
+                                         int64_t& row_begin, int64_t& row_count) {
+  if (wave_count < 2 || wave_count > 8 || wave_idx_plus1 == 0 || wave_idx_plus1 > wave_count) {
+    AscendC::Trap();
+    return false;
+  }
+  AscendC::GlobalTensor<int64_t> groups;
+  groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(groups_addr));
+  groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+  const int64_t start = record.expert_index == 0 ? 0 : groups.GetValue(record.expert_index - 1);
+  const int64_t end = groups.GetValue(record.expert_index);
+  if (end < start) {
+    AscendC::Trap();
+    return false;
+  }
+  uint64_t rel_begin = 0, rel_end = 0;
+  MxRowWaveSlice(static_cast<uint64_t>(end - start), wave_idx_plus1 - 1U, wave_count, rel_begin, rel_end);
+  row_begin = static_cast<int64_t>(rel_begin);
+  row_count = static_cast<int64_t>(rel_end - rel_begin);
+  return row_count != 0;
+}
+
 __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
     const MulticoreRuntime::TaskDesc& task, GM_ADDR* input_list, const __gm__ MxLaunchDescriptor* launch,
     int64_t row_begin = 0, int64_t row_count = -1) {
   const bool backward = static_cast<uint32_t>(task.task_type) == MX_SWIGLU_GRAD_TASK;
-  const auto axes = static_cast<MxQuantAxes>(task.extra_value_1);
+  const uint32_t packed_wave = task.extra_value_1;
+  const auto axes = static_cast<MxQuantAxes>(packed_wave & 0xFFU);
+  const uint32_t wave_idx_plus1 = (packed_wave >> 8) & 0xFFU;
+  const uint32_t wave_count = (packed_wave >> 16) & 0xFFU;
   const bool row_only = axes == MxQuantAxes::ROW;
   // Saved and replayed input columns use the same packed group layout.
   const bool column_only = task.num_outputs == 2 && !row_only;
@@ -402,7 +429,10 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
     AscendC::Trap();
     return;
   }
-  if (task.task_split_value > 1) {
+  if (wave_count > 0) {
+    if (!ResolveMxQuantWave(record, input_list[task.inputs[group_slot].input_position], wave_idx_plus1, wave_count,
+                            row_begin, row_count)) return;
+  } else if (task.task_split_value > 1) {
     const uint64_t columns = static_cast<uint64_t>(record.columns) * (task.task_type ==
         MulticoreRuntime::TaskType::TASK_MX_SWIGLU_QUANT ? 2 : 1);
     row_begin = task.inputs[0].base_ptr_offset / columns;

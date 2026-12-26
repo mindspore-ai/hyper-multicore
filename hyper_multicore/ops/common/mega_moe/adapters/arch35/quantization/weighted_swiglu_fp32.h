@@ -10,7 +10,7 @@
 namespace MulticoreMx::weighted {
 using namespace AscendC;
 constexpr uint32_t kSide = 64;  // One FP32 vector, two independent MX groups.
-constexpr uint32_t kTile = kSide * kSide;
+constexpr uint32_t kReplayColumns = 2 * kSide;
 constexpr uint32_t kScaleStride = 32;  // UB bytes per row for strided DMA.
 
 __simd_callee__ inline void RowQuant(Reg::RegTensor<float>& value, __ubuf__ fp8_e4m3fn_t* output,
@@ -90,20 +90,20 @@ __simd_vf__ inline void Rows(__ubuf__ bfloat16_t* input, __ubuf__ float* probabi
   StoreUnAlignPost(scales, stream, 0);
 }
 
-template <bool Clamp>
-__simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
-                                 __ubuf__ float* origin, __ubuf__ float* weighted,
-                                 __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
-                                 uint16_t rows, float limit, bool save, bool writeRow, bool applyWeight) {
+template <bool Clamp, uint32_t Columns>
+__simd_callee__ inline void ActivateStrip(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
+                                          __ubuf__ float* origin, __ubuf__ float* weighted,
+                                          __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
+                                          uint16_t rows, float limit, bool save, bool writeRow, bool applyWeight) {
   using namespace AscendC::Reg;
   MaskReg all = CreateMask<float, MaskPattern::ALL>();
   RegTensor<float> value, p, absolute, maximum;
   Duplicate(maximum, 0.0F, all);
   for (uint16_t i = 0; i < rows; ++i) {
-    uint32_t offset = i * kSide;
-    SwiGLU<Clamp>(input + offset, input + kTile + offset, value, all, limit);
-    if (save) StoreAlign(origin + offset, value, all);
-    if (applyWeight) {
+    uint32_t offset = i * Columns;
+    SwiGLU<Clamp>(input + offset, input + kSide * Columns + offset, value, all, limit);
+    if (Columns != kSide || save) StoreAlign(origin + offset, value, all);
+    if (Columns != kSide || applyWeight) {
       LoadAlign<float, LoadDist::DIST_BRC_B32>(p, probability + i);
       Mul(value, value, p, all);
     }
@@ -112,10 +112,10 @@ __simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* pro
     Abs(absolute, value, all);
     Max(maximum, maximum, absolute, all);
     if (i == 31) {
-      StoreAlign(weighted + kTile, maximum, all);
+      StoreAlign(weighted + kSide * Columns, maximum, all);
       Duplicate(maximum, 0.0F, all);
     }
-    if (writeRow) {
+    if (Columns == kSide && writeRow) {
       RegTensor<uint32_t> encoded;
       RowQuant(value, row + offset, all, encoded);
       uint32_t groups = 2;
@@ -124,14 +124,27 @@ __simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* pro
     }
   }
   if (rows < 32) {
-    StoreAlign(weighted + kTile, maximum, all);
+    StoreAlign(weighted + kSide * Columns, maximum, all);
     Duplicate(maximum, 0.0F, all);
   }
-  StoreAlign(weighted + kTile + kSide, maximum, all);
+  StoreAlign(weighted + kSide * Columns + Columns, maximum, all);
 }
 
-__simd_vf__ inline void ColumnQuant(__ubuf__ float* weighted, __ubuf__ fp8_e4m3fn_t* output,
-                                    __ubuf__ uint8_t* scales, uint16_t rows) {
+template <bool Clamp, uint32_t Columns>
+__simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
+                                 __ubuf__ float* origin, __ubuf__ float* weighted,
+                                 __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
+                                 uint16_t rows, float limit, bool save, bool writeRow, bool applyWeight) {
+  // Each 64-column strip keeps the original row order and its own two maxima.
+  for (uint16_t j = 0; j < Columns; j += kSide) {
+    ActivateStrip<Clamp, Columns>(input + j, probability, origin + j, weighted + j, row, scales,
+                                  rows, limit, save, writeRow, applyWeight);
+  }
+}
+
+template <uint32_t Columns>
+__simd_callee__ inline void QuantizeStrip(__ubuf__ float* weighted, __ubuf__ fp8_e4m3fn_t* output,
+                                          __ubuf__ uint8_t* scales, uint16_t rows) {
   using namespace AscendC::Reg;
   MaskReg all = CreateMask<float, MaskPattern::ALL>();
   RegTensor<float> maximum, value;
@@ -140,7 +153,7 @@ __simd_vf__ inline void ColumnQuant(__ubuf__ float* weighted, __ubuf__ fp8_e4m3f
   for (uint16_t group = 0; group < 2; ++group) {
     uint16_t begin = group * 32;
     uint16_t end = rows < begin + 32 ? rows : begin + 32;
-    LoadAlign(maximum, weighted + kTile + group * kSide);
+    LoadAlign(maximum, weighted + kSide * Columns + group * Columns);
     SwigluGroupQuantAxis1::EncodeMxScale(encoded, inverse, maximum, coefficient, all);
     if (group == 0) {
       first = encoded;
@@ -151,9 +164,17 @@ __simd_vf__ inline void ColumnQuant(__ubuf__ float* weighted, __ubuf__ fp8_e4m3f
       StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(scales + kSide, (RegTensor<uint8_t>&)high, all);
     }
     for (uint16_t i = begin; i < end; ++i) {
-      LoadAlign(value, weighted + i * kSide);
-      SwigluGroupQuantAxis1::QuantizeAndStore(value, (RegTensor<float>&)inverse, output, all, i * kSide);
+      LoadAlign(value, weighted + i * Columns);
+      SwigluGroupQuantAxis1::QuantizeAndStore(value, (RegTensor<float>&)inverse, output, all, i * Columns);
     }
+  }
+}
+
+template <uint32_t Columns>
+__simd_vf__ inline void ColumnQuant(__ubuf__ float* weighted, __ubuf__ fp8_e4m3fn_t* output,
+                                    __ubuf__ uint8_t* scales, uint16_t rows) {
+  for (uint16_t j = 0; j < Columns; j += kSide) {
+    QuantizeStrip<Columns>(weighted + j, output + j, scales + 2 * j, rows);
   }
 }
 
@@ -205,37 +226,40 @@ __aicore__ inline void RunRows(TPipe& pipe, int64_t count, uint32_t width, uint3
   }
 }
 
-__aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t worker, uint32_t workers,
-                           float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR origin,
-                           GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale) {
-#if (__NPU_ARCH__ == 3510)
-  SetCtrlSpr<60, 60>(0);
-#endif
-  if (probability && row && !column && !origin && width > 0 && width <= kRowElements && width % kSide == 0) {
-    RunRows(pipe, count, width, worker, workers, limit, source, probability, row, rowScale);
-    return;
-  }
+constexpr uint32_t kReplayUbBytes = 178 * 1024;
+
+template <uint32_t Columns>
+__aicore__ inline void RunTiles(TPipe& pipe, int64_t count, int64_t width, uint32_t worker, uint32_t workers,
+                                float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR origin,
+                                GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale) {
+  constexpr uint32_t kTile = kSide * Columns;
   constexpr uint32_t inputBytes = 2 * kTile * sizeof(bfloat16_t);
-  constexpr uint32_t columnOffset = kTile;
-  constexpr uint32_t rowScaleOffset = 2 * kTile;
-  constexpr uint32_t columnScaleOffset = rowScaleOffset + kSide * kScaleStride;
-  constexpr uint32_t originOffset = columnScaleOffset + 2 * kSide;
+  // Column replay has no row output or per-row scales.
+  constexpr uint32_t columnOffset = Columns == kSide ? kTile : 0;
+  constexpr uint32_t rowScaleOffset = columnOffset + kTile;
+  constexpr uint32_t columnScaleOffset = rowScaleOffset + (Columns == kSide ? kSide * kScaleStride : 0);
+  constexpr uint32_t originOffset = columnScaleOffset + 2 * Columns;
   TQue<QuePosition::VECIN, 1> inputs;
   TQue<QuePosition::VECOUT, 1> outputs;
   TBuf<TPosition::VECCALC> scratch;
-  pipe.InitBuffer(inputs, 2, inputBytes + kSide * sizeof(float));
-  pipe.InitBuffer(outputs, 2, originOffset + kTile * sizeof(float));
-  pipe.InitBuffer(scratch, (kTile + 2 * kSide) * sizeof(float));
+  constexpr uint32_t inBytes = inputBytes + kSide * sizeof(float);
+  constexpr uint32_t outBytes = originOffset + kTile * sizeof(float);
+  constexpr uint32_t scratchBytes = (kTile + 2 * Columns) * sizeof(float);
+  static_assert(Columns == kSide || 2 * (inBytes + outBytes) + scratchBytes == kReplayUbBytes);
+  pipe.InitBuffer(inputs, 2, inBytes);
+  pipe.InitBuffer(outputs, 2, outBytes);
+  pipe.InitBuffer(scratch, scratchBytes);
   auto weighted = (__ubuf__ float*)scratch.Get<float>().GetPhyAddr();
   auto x = Global<bfloat16_t>(source);
-  const int64_t cols = width / kSide;
+  const int64_t cols = width / Columns;
   const int64_t tiles = (count + kSide - 1) / kSide * cols;
   for (int64_t tile = worker; tile < tiles; tile += workers) {
-    const int64_t m = tile / cols * kSide, n = tile % cols * kSide;
+    const int64_t m = tile / cols * kSide, n = tile % cols * Columns;
     const uint16_t rows = count - m < kSide ? count - m : kSide;
     auto in = inputs.AllocTensor<uint8_t>();
     auto halves = in.ReinterpretCast<bfloat16_t>();
-    DataCopyExtParams src{rows, kSide * sizeof(bfloat16_t), (2 * width - kSide) * 2, 0, 0};
+    DataCopyExtParams src{rows, Columns * sizeof(bfloat16_t),
+                          static_cast<uint32_t>((2 * width - Columns) * 2), 0, 0};
     DataCopyPadExtParams<bfloat16_t> noPad{false, 0, 0, 0};
     DataCopyPad(halves, x[2 * m * width + n], src, noPad);
     DataCopyPad(halves[kTile], x[(2 * m + 1) * width + n], src, noPad);
@@ -253,36 +277,65 @@ __aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t w
     auto probAddr = (__ubuf__ float*)(data + inputBytes);
     auto rowAddr = (__ubuf__ fp8_e4m3fn_t*)dest;
     if (limit > 0.0F) {
-      VF_CALL<Activate<true>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
-                              dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
-                              probability != nullptr);
+      VF_CALL<Activate<true, Columns>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
+                                       dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
+                                       probability != nullptr);
     } else {
-      VF_CALL<Activate<false>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
-                               dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
-                              probability != nullptr);
+      VF_CALL<Activate<false, Columns>>((__ubuf__ bfloat16_t*)data, probAddr, a, weighted, rowAddr,
+                                        dest + rowScaleOffset, rows, limit, origin != nullptr, row != nullptr,
+                                        probability != nullptr);
     }
     inputs.FreeTensor(in);
     if (column) {
-      VF_CALL<ColumnQuant>(weighted, (__ubuf__ fp8_e4m3fn_t*)(dest + columnOffset), dest + columnScaleOffset, rows);
+      VF_CALL<ColumnQuant<Columns>>(weighted, (__ubuf__ fp8_e4m3fn_t*)(dest + columnOffset),
+                                    dest + columnScaleOffset, rows);
     }
     outputs.EnQue(out);
     out = outputs.DeQue<uint8_t>();
-    DataCopyExtParams q{rows, kSide, 0, width - kSide, 0};
-    if (row) {
+    DataCopyExtParams q{rows, Columns, 0, static_cast<uint32_t>(width - Columns), 0};
+    if (Columns == kSide && row) {
       DataCopyPad(Global<uint8_t>(row)[m * width + n], out, q);
-      DataCopyExtParams s{rows, 2, 0, width / 32 - 2, 0};
+      DataCopyExtParams s{rows, 2, 0, static_cast<uint32_t>(width / 32 - 2), 0};
       DataCopyPad(Global<uint8_t>(rowScale)[m * (width / 32) + n / 32], out[rowScaleOffset], s);
     }
     if (column) {
       DataCopyPad(Global<uint8_t>(column)[m * width + n], out[columnOffset], q);
-      DataCopy(Global<uint8_t>(columnScale)[(tile / cols * width + n) * 2], out[columnScaleOffset], 2 * kSide);
+      DataCopy(Global<uint8_t>(columnScale)[(tile / cols * width + n) * 2], out[columnScaleOffset], 2 * Columns);
     }
     if (origin) {
-      DataCopyExtParams y{rows, kSide * sizeof(float), 0, (width - kSide) * 4, 0};
+      DataCopyExtParams y{rows, Columns * sizeof(float), 0,
+                            static_cast<uint32_t>((width - Columns) * 4), 0};
       DataCopyPad(Global<float>(origin)[m * width + n], out[originOffset].ReinterpretCast<float>(), y);
     }
     outputs.FreeTensor(out);
   }
+}
+
+__aicore__ inline bool SupportsWeightedRows(int64_t width, GM_ADDR probability, GM_ADDR row, GM_ADDR column,
+                                           GM_ADDR origin) {
+  return probability && row && !column && !origin && width > 0 && width <= kRowElements && width % kSide == 0;
+}
+
+__aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t worker, uint32_t workers,
+                           float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR origin,
+                           GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale) {
+#if (__NPU_ARCH__ == 3510)
+  SetCtrlSpr<60, 60>(0);
+#endif
+  if (SupportsWeightedRows(width, probability, row, column, origin)) {
+    RunRows(pipe, count, width, worker, workers, limit, source, probability, row, rowScale);
+    return;
+  }
+#ifdef HMC_MX_INDEXED_BACKWARD
+  if (width == 1792 && workers == 64 && probability && origin && !row && column && columnScale &&
+      GetUBSizeInBytes() >= kReplayUbBytes) {
+    RunTiles<kReplayColumns>(pipe, count, width, worker, workers, limit, source, probability, origin,
+                             row, rowScale, column, columnScale);
+    return;
+  }
+#endif
+  RunTiles<kSide>(pipe, count, width, worker, workers, limit, source, probability, origin,
+                  row, rowScale, column, columnScale);
 }
 }  // namespace MulticoreMx::weighted
 #endif

@@ -15,7 +15,7 @@ constexpr Reg::CastTrait kRound = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
 // Match the PermuteGrad provider. Accumulate in routing order in FP32.
 // Even when shared dX is fused the routed contribution is rounded to
 // BF16 first. Reassociation or adding shared dX before rounding changes it.
-template <bool shared>
+template <bool shared, bool expertOrder = false>
 __aicore__ inline void OrderedDx(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t width, uint16_t choices) {
   const uint16_t columns = width / 64;
   __VEC_SCOPE__ {
@@ -24,7 +24,14 @@ __aicore__ inline void OrderedDx(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t
       Reg::RegTensor<Data> x;
       Reg::RegTensor<float> sum, value;
       Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + col * 64);
-      Reg::Cast<float, Data, kWiden>(sum, x, valid);
+      if constexpr (expertOrder) {
+        // The ordered full-load provider starts from +0 even when all inputs are -0.
+        Reg::Duplicate(sum, 0.0f);
+        Reg::Cast<float, Data, kWiden>(value, x, valid);
+        Reg::Add(sum, sum, value, valid);
+      } else {
+        Reg::Cast<float, Data, kWiden>(sum, x, valid);
+      }
       for (uint16_t j = 1; j < choices; ++j) {
         Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(x, in + j * width + col * 64);
         Reg::Cast<float, Data, kWiden>(value, x, valid);
@@ -49,7 +56,7 @@ struct TokenRange {
 
 // One worker owns all choices for its tokens. The previous store can overlap
 // the next gather. Keep the output at a fixed offset, even on a short tile.
-template <bool shared>
+template <bool shared, bool expertOrder = false>
 __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR output, TokenRange range) {
   using AscendC::DataCopy;
   using AscendC::DataCopyExtParams;
@@ -105,7 +112,7 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
       SetFlag<HardEvent::MTE2_V>(bank);
       if (t >= 2) WaitFlag<HardEvent::MTE3_V>(bank);
       WaitFlag<HardEvent::MTE2_V>(bank);
-      OrderedDx<shared>(reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr()),
+      OrderedDx<shared, expertOrder>(reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ Data *>(data.GetPhyAddr()), width, choices);
       if (t + 2 < steps) SetFlag<HardEvent::V_MTE2>(bank);
       SetFlag<HardEvent::V_MTE3>(bank);
@@ -121,4 +128,37 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
 __aicore__ inline bool Supports(uint64_t hidden, uint64_t choices, uint64_t routes) {
   return hidden > 0 && hidden <= INT32_MAX && hidden % 64 == 0 && choices <= 16 && routes <= INT32_MAX;
 }
+
+#ifdef HMC_MX_ORDERED_SHARED_GATHER
+__aicore__ inline bool SeparateOutput(GM_ADDR src, uint64_t bytes, GM_ADDR dst, uint64_t output_bytes) {
+  const auto a = reinterpret_cast<uint64_t>(src);
+  const auto b = reinterpret_cast<uint64_t>(dst);
+  return a && b && (a | b) % 32 == 0 && (a < b ? b - a >= bytes : a - b >= output_bytes);
+}
+
+// The CANN segmented reduction equals one serial sum only for complete token groups.
+// Check the actual route count and operands, regardless of the reserved receive capacity.
+__aicore__ inline bool FitsOrderedSharedTile(const __gm__ MxLaunchDescriptor *launch, uint64_t rows, uint64_t top_k) {
+  constexpr uint32_t required_ub = 2 * 90 * 1024 + 64 * 16 * sizeof(int32_t);
+  return launch->ep == 32 && launch->experts == 416 && launch->replica_operands == 8 &&
+         launch->cube_count == 32 && launch->hidden == 3584 && top_k == 8 &&
+         (rows == 4096 || rows == 8192) && launch->local_tokens == static_cast<int64_t>(rows) &&
+         launch->reduction_span == rows * top_k / 64 && launch->unpermute_ub_bytes >= required_ub;
+}
+
+__aicore__ inline bool CanGatherOrderedShared(const __gm__ MxLaunchDescriptor *launch, GM_ADDR *buffers,
+                                            uint64_t rows, uint64_t top_k, uint32_t input, uint32_t order,
+                                            uint32_t other, uint32_t output) {
+  if (!FitsOrderedSharedTile(launch, rows, top_k) ||
+      input >= launch->buffer_count || order >= launch->buffer_count ||
+      other >= launch->buffer_count || output >= launch->buffer_count) return false;
+  const uint64_t bytes = rows * launch->hidden * sizeof(Data);
+  const uint64_t ids = rows * top_k * sizeof(int32_t);
+  return launch->buffer_bytes[order] == ids && launch->buffer_bytes[input] >= bytes * top_k &&
+         launch->buffer_bytes[other] == bytes && launch->buffer_bytes[output] == bytes &&
+         SeparateOutput(buffers[input], bytes * top_k, buffers[output], bytes) &&
+         SeparateOutput(buffers[order], ids, buffers[output], bytes) &&
+         SeparateOutput(buffers[other], bytes, buffers[output], bytes);
+}
+#endif
 }  // namespace MulticoreMx::Restore

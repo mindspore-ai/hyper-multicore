@@ -461,7 +461,13 @@ def _check_return_queues(original, active, spec):
         left, right = before.worker_queues[worker], after.worker_queues[worker]
         old = before.vector_task_indices[left.begin:left.end]
         new = after.vector_task_indices[right.begin:right.end]
-        assert [t for t in old if t not in moved] == [t for t in new if t not in moved]
+        if active.config.schedule_info.get('mx_reserved_prefetch_helpers') in (4, 'all'):
+            if lane in (0, 2, 4, 6):
+                assert new == []
+            elif lane % 2 == 1:
+                assert [t for t in old if t not in moved] == [t for t in new if t not in moved]
+        else:
+            assert [t for t in old if t not in moved] == [t for t in new if t not in moved]
         if lane in (0, 2, 4, 6) or lane in range(3, 27, 2):
             assert moved.isdisjoint(new)
     ready = _mx_gradient_ready_events(after, spec.local_experts, spec.num_cube_cores, indexed=True)

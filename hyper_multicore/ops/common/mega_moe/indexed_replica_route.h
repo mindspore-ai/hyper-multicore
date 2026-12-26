@@ -28,13 +28,36 @@ __simt_vf__ __launch_bounds__(256) inline void PadReplicaCounts(
 // The normal indexed Push prologue publishes a logical histogram. Keep its
 // records unchanged and map each physical transfer back to a logical span.
 struct IndexedReplicaRoute {
+  // Optional modes in the collectively checked count header (zero = interval cuts).
+  static constexpr int kPrepareQuotas = 1 << 21;
+  static constexpr int kSpreadQuotas = 2 << 21;
   int ep, home, logical, columns, slots, pitch, rank, hidden;
-  int bound, topk, cap, percent, limit;
+  int bound, topk, cap, percent, limit, policy, packing, tight_fill, tight_fill_bits, sort_dispatch_bits;
   bool active, moon;
   using Address = GM_ADDR;
   Address nodes, edges, input, expanded, ids, keep, totals, wire, starts;
 
   __aicore__ static inline int Line(int words) { return (words + 15) / 16 * 16; }
+
+  // Points to the [limit, active] decision pair written by Decide() before JoinRoute(event + 4).
+  __aicore__ static inline GM_ADDR DecisionFlags(const __gm__ MxLaunchDescriptor *launch, GM_ADDR expanded) {
+    const int ep = launch->ep;
+    const int home = launch->replica_operands;
+    const int slots = launch->experts / ep - home;
+    return expanded + (3 * Line(ep * slots) + 2 * Line(ep)) * sizeof(int32_t);
+  }
+
+  // Points to the rendered physical wire table [ep][pitch] after JoinRoute(event + 6).
+  __aicore__ static inline GM_ADDR WireTable(const __gm__ MxLaunchDescriptor *launch, GM_ADDR expanded,
+                                             int &pitch_out) {
+    const int ep = launch->ep;
+    const int home = launch->replica_operands;
+    const int logical = ep * home;
+    const int slots = launch->experts / ep - home;
+    pitch_out = (launch->experts + kHeader + kLine - 1) / kLine * kLine;
+    const int prefix = 3 * Line(ep * slots) + 2 * Line(ep) + Line(logical);
+    return expanded + prefix * sizeof(int32_t);
+  }
 
   __aicore__ inline IndexedReplicaRoute(const __gm__ MxLaunchDescriptor *launch, GM_ADDR *args,
                                        const CountExchange &exchange)
@@ -46,6 +69,7 @@ struct IndexedReplicaRoute {
         bound <= 0 || bound > INT32_MAX / topk / ep || bound > INT32_MAX / hidden ||
         launch->buffer_bytes[35] != ep * ep * sizeof(int32_t)) AscendC::Trap();
     ReadPolicy(launch->buffer_bytes[34]);
+    ReadOrdering(launch);
     const int prefix = 3 * Line(ep * slots) + 2 * Line(ep) + Line(logical);
     const int64_t words = prefix + static_cast<int64_t>(ep) * (pitch + Line(columns));
     if (launch->buffer_bytes[36] != words * sizeof(int32_t)) AscendC::Trap();
@@ -55,6 +79,19 @@ struct IndexedReplicaRoute {
     wire = totals + Line(logical) * sizeof(int32_t);
     starts = wire + ep * pitch * sizeof(int32_t);
     CheckScratch();
+  }
+
+  __aicore__ inline void ReadOrdering(const __gm__ MxLaunchDescriptor *launch) {
+    policy = launch->route_mask & (3 << 21);
+    packing = launch->route_mask & (MX_BATCH_LOCAL_FORWARD | MX_BATCH_LOCAL_BACKWARD);
+    tight_fill_bits = launch->route_mask & MX_PLANNER_TIGHT_FILL_MASK;
+    tight_fill = tight_fill_bits >> MX_PLANNER_TIGHT_FILL_SHIFT;
+    sort_dispatch_bits = launch->route_mask & (MX_SORT_FWD_DISPATCH | MX_SORT_FWD_COMBINE | MX_SORT_FWD_CUBE);
+    if ((policy == (3 << 21)) ||
+        ((policy || packing || tight_fill || sort_dispatch_bits) &&
+         (moon || ep != 32 || home != 8 || topk != 8 || bound > 8192)))
+      AscendC::Trap();
+    if (packing && hidden != 3584) AscendC::Trap();
   }
 
   __aicore__ inline void ReadPolicy(uint64_t bytes) {
@@ -81,9 +118,29 @@ struct IndexedReplicaRoute {
       metadata::ReduceReplicaPrefixes(input, wire, totals, ep, logical, pitch, bound, stripe, pitch);
   }
 
+  // Only the rendering pass writes logical starts. Reuse its first 256
+  // words per source between the prefix fence and the decision fence.
+  __aicore__ inline void PrepareQuotas(int lane, int lanes) const {
+    if (policy != kSpreadQuotas && policy != kPrepareQuotas) return;
+    constexpr int width = metadata::kReplicaColumns;
+    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, 32 * width);
+    for (int begin = (lane - 1) * width; begin < logical; begin += (lanes - 1) * width) {
+      metadata::LoadReplicaColumns(data, wire, begin, ep, pitch, width);
+      metadata::PackReplicaQuotas(metadata::AsRawUb(data), width);
+      AscendC::GlobalTensor<int32_t> target;
+      target.SetGlobalBuffer(reinterpret_cast<Global>(starts) + begin);
+      const AscendC::DataCopyExtParams copy{32, width * 4, 0, static_cast<uint32_t>((Line(columns) - width) * 4), 0};
+      AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+      AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+      AscendC::DataCopyPad(target, data, copy);
+      AscendC::PipeBarrier<PIPE_ALL>();
+    }
+  }
+
   __aicore__ inline void Decide() const {
     metadata::DecideReplicaPlan<true>(nodes, edges, ids, keep, totals, ep, home, cap, bound, topk,
-                                     percent, MX_ROUTE_UB_BYTES, moon ? metadata::kMoonEP : 0, slots, expanded);
+                                     percent, MX_ROUTE_UB_BYTES, moon ? metadata::kMoonEP : 0, slots, expanded,
+                                     tight_fill);
   }
 
   __aicore__ inline void Render(int lane, int lanes) {
@@ -99,7 +156,8 @@ struct IndexedReplicaRoute {
     }
     for (int src = lane; src < ep; src += lanes)
       metadata::RenderReplicaRow(input, wire, ids, keep, starts, ep, home, bound, topk, pitch,
-                                 MX_ROUTE_UB_BYTES, nullptr, slots, expanded, moon, src, pitch);
+                                 MX_ROUTE_UB_BYTES, nullptr, slots, expanded, moon, src, pitch,
+                                 policy == kSpreadQuotas);
   }
 
   __aicore__ inline void OffsetsFor(const LocalRoute &local, int lane, int lanes) const {
@@ -109,7 +167,8 @@ struct IndexedReplicaRoute {
     asc_vf_call<ParallelMetadata>(dim3(kThreads), reinterpret_cast<Global>(wire),
         reinterpret_cast<Offsets>(local.args[ROUTE_OFFSETS]), local.Data(ROUTE_SIZES), ep, columns, rank,
         hidden, pitch, stride, lane, lanes, bound, topk, local.slots / topk, limit,
-        reinterpret_cast<Local>(errors.GetPhyAddr()), reinterpret_cast<Global>(active ? starts : nullptr), nullptr);
+        reinterpret_cast<Local>(errors.GetPhyAddr()), reinterpret_cast<Global>(active ? starts : nullptr), nullptr,
+        policy | packing | tight_fill_bits | sort_dispatch_bits);
     AscendC::PipeBarrier<PIPE_ALL>();
     for (int i = 0; i < kThreads; ++i)
       if (errors.GetValue(i)) AscendC::Trap();

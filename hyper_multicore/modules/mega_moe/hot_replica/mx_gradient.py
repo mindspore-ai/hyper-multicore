@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Describe ordered FP32 replica return from complete MX TN producers."""
 
 from __future__ import annotations
@@ -167,7 +179,7 @@ class MXGradientPool(SharedExpertPool):
     @contextmanager
     def native_return(
         self, placement: _LoweredPlacement, runtime: _DeviceRuntime, owners: tuple[torch.Tensor, torch.Tensor],
-        weight_command: bytes | None, *, device_groups: torch.Tensor,
+        weight_command: bytes | None, *, device_groups: torch.Tensor, stream: torch.Stream | None = None,
     ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Lease FP32 destinations through the final per-projection peer ACKs."""
         host = runtime.host
@@ -194,7 +206,9 @@ class MXGradientPool(SharedExpertPool):
                 if self._packet is None or self._packet[0] != events:
                     self._packet = events, self._new_packet(placement, runtime, owners, guests, epoch, weight_command)
                 target, weights, returns = self._packet[1]
-                target.record_stream(torch.npu.current_stream(self.device))
+                if stream is None:
+                    stream = torch.npu.current_stream(self.device)
+                target.record_stream(stream)
                 multicore_ops.stage_mx_replica(target, placement.copies, self.prefetch.epoch, self.rank,
                                                epoch, (*owners, *guests), device_groups)
             else:

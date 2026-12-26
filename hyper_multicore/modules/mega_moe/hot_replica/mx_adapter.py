@@ -1,8 +1,21 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Bind aligned Ascend950 routes to the shared MegaMoe MXFP8 executor."""
 
 from dataclasses import dataclass, replace
+import os
 
 import torch
 
@@ -107,6 +120,7 @@ class MXBindings:
     banded: bool = False
     strict_top8: bool = False
     planner_inputs: tuple = ()
+    pack_mask: int = 0
 
 
 def _fused_stores(hidden, experts, peers, slots):
@@ -171,6 +185,39 @@ class MXPlacementResources:
         self.receive_percent = receive_percent
         self.nodes = rank_nodes
         self.mte_edges = mte_edges
+        # Env-gatable EP32 K64 source quota (2=single-borrower K64, 0=interval cuts)
+        # and local 6-row UB batched push (3=fwd+bwd, 2=bwd, 1=fwd, 0=disabled).
+        self.indexed_policy = int(os.environ.get("HYPER_MULTICORE_MX_INDEXED_POLICY", "2"))
+        self.indexed_burst = int(os.environ.get("HYPER_MULTICORE_MX_LOCAL_BURST", "3"))
+        self.indexed_tight_fill = int(os.environ.get("HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL", "2"))
+        raw_sort = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_DISPATCH", "1").strip().lower()
+        if raw_sort in ("1", "true", "yes", "on"):
+            self.sort_fwd_dispatch = True
+        elif raw_sort in ("0", "false", "no", "off"):
+            self.sort_fwd_dispatch = False
+        else:
+            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_DISPATCH must be 0/1; got {raw_sort!r}")
+        raw_cmb = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_COMBINE", "1").strip().lower()
+        if raw_cmb in ("1", "true", "yes", "on"):
+            self.sort_fwd_combine = True
+        elif raw_cmb in ("0", "false", "no", "off"):
+            self.sort_fwd_combine = False
+        else:
+            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_COMBINE must be 0/1; got {raw_cmb!r}")
+        raw_cube = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_CUBE", "1").strip().lower()
+        if raw_cube in ("1", "true", "yes", "on"):
+            self.sort_fwd_cube = True
+        elif raw_cube in ("0", "false", "no", "off"):
+            self.sort_fwd_cube = False
+        else:
+            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_CUBE must be 0/1; got {raw_cube!r}")
+        if self.indexed_policy not in (0, 1, 2):
+            raise ValueError(f"HYPER_MULTICORE_MX_INDEXED_POLICY must be 0, 1 or 2; got {self.indexed_policy}")
+        if self.indexed_burst not in (0, 1, 2, 3):
+            raise ValueError(f"HYPER_MULTICORE_MX_LOCAL_BURST must be 0, 1, 2 or 3; got {self.indexed_burst}")
+        if self.indexed_tight_fill not in (0, 1, 2, 3):
+            raise ValueError(
+                f"HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL must be 0, 1, 2 or 3; got {self.indexed_tight_fill}")
         self._device_route = None
         self.statistics = {"invocations": 0, "placements": 0}
 
@@ -198,7 +245,15 @@ class MXPlacementResources:
         placement = _LoweredPlacement(None, counts, copies, slots, capacity, capacity, slots, None, None, metadata)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
-        return MXBindings(placement, self.pool.prefetch, self.pool, planner_inputs=(*self._device_route, inputs))
+        pack = 0
+        if self.indexed_burst and not spec.indexed_moonep and peers == 32 and spec.num_experts == 256:
+            parent = self.parent.spec
+            if (parent.hidden_size == 3584 and parent.dispatch_mode == "push" and parent.top_k == 8
+                    and parent.compute_split is None
+                    and parent.forward_dispatch_dtype == "mxfp8" and tokens <= 8192):
+                pack = self.indexed_burst << 23
+        return MXBindings(placement, self.pool.prefetch, self.pool, planner_inputs=(*self._device_route, inputs),
+                          pack_mask=pack)
 
     def _gather_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
         """Overlap the logical count exchange with the non-indexed Push permutation."""

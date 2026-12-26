@@ -136,11 +136,16 @@ class MXDeviceWeightPrefetch:
     def _lease_inputs(self, weights, placement, backward):
         """Validate the current weight axes and copy table before changing bank state."""
         pool = self.pool
-        fields = ("row_data", "row_scale") if backward else ("col_data", "col_scale")
-        originals = tuple(getattr(weight, field) for weight in weights for field in fields)
-        if any(tensor is None or not tensor.is_contiguous() or tensor.shape[0] != pool.local_experts
-               for tensor in originals):
-            raise ValueError("MX device prefetch requires current contiguous weight axes")
+        local_experts = pool.local_experts
+        if backward:
+            w0, w1 = weights
+            originals = (w0.row_data, w0.row_scale, w1.row_data, w1.row_scale)
+        else:
+            w0, w1 = weights
+            originals = (w0.col_data, w0.col_scale, w1.col_data, w1.col_scale)
+        for tensor in originals:
+            if tensor is None or not tensor.is_contiguous() or tensor.shape[0] != local_experts:
+                raise ValueError("MX device prefetch requires current contiguous weight axes")
         slots = placement.borrowed_capacity
         copies = placement.copies
         if (not 0 < slots <= pool.guest_slots or copies.shape != (pool.ranks, slots)
@@ -151,7 +156,7 @@ class MXDeviceWeightPrefetch:
     @contextmanager
     def lease(
         self, weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight], placement: _LoweredPlacement, *,
-        backward: bool, indexed: bool = False,
+        backward: bool, indexed: bool = False, stream: torch.Stream | None = None,
     ) -> Iterator[tuple[tuple[torch.Tensor, ...], torch.Tensor | bytes | None]]:
         """Reserve guest buffers for the weight axes used by this launch."""
         pool = self.pool
@@ -160,7 +165,8 @@ class MXDeviceWeightPrefetch:
         originals, slots, copies = self._lease_inputs(weights, placement, backward)
         if self.epoch == (1 << 31) - 1:
             raise RuntimeError("MX device projection readiness exhausted its epoch range")
-        stream = torch.npu.current_stream(pool.device)
+        if stream is None:
+            stream = torch.npu.current_stream(pool.device)
         if self.used and self._last_stream != stream:
             stream.wait_event(self.consumed)
         if self.generation != pool.generation:

@@ -26,15 +26,17 @@ void ValidateMoeBuffers(at::TensorList buffers, const at::Tensor& runtime, const
                        const at::Tensor& diagnostic, const at::Tensor& launch) {
   TORCH_CHECK(!buffers.empty() && buffers.size() <= MulticoreMx::MX_BUFFER_LIMIT,
               "MXFP8 MegaMoE requires 1..", MulticoreMx::MX_BUFFER_LIMIT, " buffers");
+  const auto runtime_device = runtime.device();
   for (const auto& buffer : buffers) {
     TORCH_CHECK(buffer.is_contiguous(),
                 "MXFP8 task buffers must be contiguous; implicit copies are forbidden");
-    TORCH_CHECK(buffer.device() == runtime.device(), "MXFP8 MoE buffers must use the runtime NPU device");
+    TORCH_CHECK(buffer.device() == runtime_device, "MXFP8 MoE buffers must use the runtime NPU device");
   }
-  for (const auto& resource : {runtime, events, diagnostic, launch}) {
-    TORCH_CHECK(resource.scalar_type() == at::kByte && resource.is_contiguous() && resource.dim() == 1,
+  const at::Tensor* resources[4] = {&runtime, &events, &diagnostic, &launch};
+  for (const at::Tensor* resource : resources) {
+    TORCH_CHECK(resource->scalar_type() == at::kByte && resource->is_contiguous() && resource->dim() == 1,
                 "MXFP8 MoE runtime resources must be contiguous UINT8 vectors");
-    TORCH_CHECK(resource.device() == runtime.device(), "MXFP8 MoE resources must use one NPU device");
+    TORCH_CHECK(resource->device() == runtime_device, "MXFP8 MoE resources must use one NPU device");
   }
   TORCH_CHECK(launch.numel() == sizeof(MulticoreMx::MxLaunchDescriptor) ||
                   launch.numel() == sizeof(MulticoreMx::MxReplicaLaunchDescriptor),

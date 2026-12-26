@@ -342,6 +342,20 @@ __aicore__ inline void WaitMxWeightParts(uint64_t base, uint64_t slot, uint64_t 
   }
 }
 
+__aicore__ inline bool IsMxWeightPartsReady(uint64_t base, uint64_t slot, uint64_t epoch) {
+  const uint32_t parts = kMxReplicaHelpers;
+  for (uint32_t part = 0; part < parts; ++part) {
+    const uint64_t address = base + (slot * parts + part) * 64;
+    auto value = reinterpret_cast<__gm__ volatile int32_t*>(address);
+    AscendC::GlobalTensor<int32_t> flag;
+    flag.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(address), 1);
+    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                      AscendC::DcciDst::CACHELINE_OUT>(flag);
+    if (*value < static_cast<int32_t>(epoch)) return false;
+  }
+  return true;
+}
+
 __aicore__ inline void CheckMxProjectionPort(uint32_t port, const MxGmmDescriptor& r,
                                              const __gm__ MxLaunchDescriptor* launch) {
   const auto port_shift = launch->version == MX_REPLICA_VERSION ? 0U : 2U;

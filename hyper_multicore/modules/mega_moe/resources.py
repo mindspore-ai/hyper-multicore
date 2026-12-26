@@ -230,7 +230,20 @@ class _MegaMoeExecutionResources:
         limit = self.workspace.event_experts or spec.num_experts
         if not spec.num_experts < experts <= limit or experts % spec.ep_size:
             raise ValueError("HotReplica route geometry exceeds the shared workspace")
-        return replace(spec, num_experts=experts)
+        entry = getattr(self, "_route_specs", None)
+        if entry is not None and entry[0] is spec:
+            cached = entry[1].get(experts)
+            if cached is not None:
+                return cached
+            cache = entry[1]
+        else:
+            cache = {}
+            self._route_specs = (spec, cache)
+        resolved = replace(spec, num_experts=experts)
+        if len(cache) >= 8:
+            cache.clear()
+        cache[experts] = resolved
+        return resolved
 
     def ensure_capacity(self, maximum_received_slots: int) -> None:
         """Submit a larger layout for the validated route.

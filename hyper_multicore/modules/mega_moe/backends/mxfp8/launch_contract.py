@@ -67,7 +67,7 @@ class MxLaunchDescriptor(ctypes.LittleEndianStructure):
         ('replay_slot', ctypes.c_uint32), ('replay_ready', ctypes.c_uint32),
         ('route_event', ctypes.c_uint32), ('route_mask', ctypes.c_uint32), ('route_bound', ctypes.c_uint32),
         ('route_receive_bound', ctypes.c_uint32), ('reduction_span', ctypes.c_uint32),
-        ('replica_operands', ctypes.c_uint32), ('reserved', ctypes.c_uint32),
+        ('replica_operands', ctypes.c_uint32), ('shared_output_fuse', ctypes.c_uint32),
     ]
 
 
@@ -113,7 +113,7 @@ def serialize_mx_launch_metadata(
     source_quant_ub_bytes: int = 0, source_quant_event: int = 0, indexed_push: bool = False,
     route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
     shared_quant_ub_bytes: int = 0, row_plan: MxRowPlan = MxRowPlan(),
-    replica: bool = False, replica_operands: int = 0,
+    replica: bool = False, replica_operands: int = 0, shared_output_fuse: int = 0,
 ) -> bytes:
     """Build the byte-list launch descriptor without reading any device data."""
     if not 0 < len(buffer_sizes) <= MAX_GRAPH_BUFFERS or any(size < 0 for size in buffer_sizes):
@@ -146,6 +146,7 @@ def serialize_mx_launch_metadata(
     record.route_bound = row_plan.route_bound
     record.route_receive_bound = route_receive_bound
     record.wave_buffer = wave_buffer
+    record.shared_output_fuse = shared_output_fuse
     record.buffer_count = len(buffer_sizes)
     for index, size in enumerate(buffer_sizes):
         record.buffer_bytes[index] = size

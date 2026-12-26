@@ -100,6 +100,7 @@ class MXFP8Runtime:
     row_plan: MxRowPlan = MxRowPlan()
     replica_replay: bool = False
     save_x_columns: bool = False
+    shared_output_event: int = 0
 
 
 def _backward_stages(spec):
@@ -791,6 +792,15 @@ def _restore_worker_count(spec, epilogue, overlap_weights):
     return restore_worker_count(spec) if parallel else spec.num_cube_cores
 
 
+def _shared_output_ready(forward, has_shared_expert, shared_tiles, shared_ops, shared_events):
+    """Only an untiled output with one producer has an unambiguous completion event."""
+    if not forward or not has_shared_expert or shared_tiles:
+        return 0
+    down = [op.name for op in shared_ops if op.name in shared_events and op.outputs
+            and op.outputs[0].name == 'shared_output']
+    return shared_events[down[0]] if len(down) == 1 else 0
+
+
 def build_mxfp8_runtime(
     spec: MegaMoeSpec, *, forward: bool, shared_tilings: SharedMatmulTilings | None = None,
     include_shared: bool = True, retain_backward: bool = True,
@@ -865,6 +875,7 @@ def build_mxfp8_runtime(
     if epilogue:
         describe_epilogue(graph, epilogue_ops)
     buffer_count = _describe_forward_unpermute(graph, spec, specs, forward, buffer_count)
+    shared_output_event = _shared_output_ready(forward, has_shared_expert, shared_tiles, shared_ops, shared_events)
     native_operator = 'HyperMegaMoeMxfp8' if forward else 'HyperMegaMoeMxfp8Grad'
     qp_count = 2 if spec.udma_dual_qp else 1
     return MXFP8Runtime(graph, cfg, serialize_mx_gmm_descriptors(gmms),
@@ -873,4 +884,5 @@ def build_mxfp8_runtime(
                         b"".join(bmms), f'{spec.schedule_policy}/QP{qp_count}', native_operator, shared_buffers,
                         shared_scratch_bytes, shared_tilings.rows if has_shared_expert and forward else None,
                         wave_descriptor=wave_descriptor, combine_event=values.all_event_num if forward else 0,
-                        source_quant_event=source_quant_event, row_plan=row_plan, save_x_columns=save_x_columns)
+                        source_quant_event=source_quant_event, row_plan=row_plan, save_x_columns=save_x_columns,
+                        shared_output_event=shared_output_event)
