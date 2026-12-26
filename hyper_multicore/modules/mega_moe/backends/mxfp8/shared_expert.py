@@ -392,7 +392,8 @@ def _link_stage(graph, op, after):
         graph.add_edge(source, op)
 
 
-def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, clamp_bits, tilings, *, head_only):
+def add_shared_expert(
+        graph, spec, forward, tensors, quant_table, bmms, quants, activation_config, tilings, *, head_only):
     """Build local Dense BMM and quantization stages with the selected tail dependency."""
     cubes = spec.num_cube_cores
     matmuls = tilings.matmuls_for(spec, forward)
@@ -444,7 +445,7 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
     def quant(name, kind, columns, inputs, outputs, after=None, *, axes=MxQuantAxes.DUAL, suffix='', tail=False,
               tile=None):
         fill = (Mxfp8QuantFillConfig(kind, columns, cubes, False, quants, axes=axes) if kind == MX_QUANT_TASK
-                else Mxfp8SwiGLUFillConfig(kind, columns, cubes, False, quants, clamp_bits, axes=axes))
+                else Mxfp8SwiGLUFillConfig(kind, columns, cubes, False, quants, activation_config, axes=axes))
         op_type = {MX_QUANT_TASK: OpType.QUANTIZE, MX_SWIGLU_TASK: OpType.SWIGLU_QUANT,
                    MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind]
         return stage(name, op_type, (*inputs, group, quant_table), outputs, fill, after,

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Fused SwiGLU / gradient + dual-axis MXFP8 quantization task binding."""
+"""Fused SwiGLU and SiTUGLU forward and backward tasks with MXFP8 quantization."""
 from dataclasses import dataclass
 from .quantization_mxfp8 import Mxfp8QuantFillConfig, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK
 
@@ -20,4 +20,4 @@ from .quantization_mxfp8 import Mxfp8QuantFillConfig, MX_SWIGLU_TASK, MX_SWIGLU_
 class Mxfp8SwiGLUFillConfig(Mxfp8QuantFillConfig):
     def __post_init__(self):
         if self.kind not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK):
-            raise ValueError("Fused SwiGLU quantization requires a forward or backward task kind")
+            raise ValueError("Fused activation quantization requires a forward or backward task kind")

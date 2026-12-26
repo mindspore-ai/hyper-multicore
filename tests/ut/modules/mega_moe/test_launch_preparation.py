@@ -316,8 +316,8 @@ def test_capability_rechecks_only_failures(monkeypatch, name):
     require.cache_clear()
     provider, capability = SimpleNamespace(), Mock(side_effect=[False, True])
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[25, 34, 34, 34]))
-    with pytest.raises(RuntimeError, match="expected 34, found 25"):
+    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[34, 35, 35, 35]))
+    with pytest.raises(RuntimeError, match="expected 35, found 34"):
         require(name)
     with pytest.raises(RuntimeError, match="provider lacks"):
         require(name)
@@ -403,7 +403,7 @@ def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch
     require.cache_clear()
     provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 35)
     try:
         with pytest.raises(RuntimeError, match="command staging"):
             require("indexed_replica")

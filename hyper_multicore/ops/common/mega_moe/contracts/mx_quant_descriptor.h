@@ -29,19 +29,20 @@ struct MxQuantDescriptor {
   uint16_t version, input_bytes;
   uint32_t columns, expert_index, worker_index, worker_count;
   uint32_t block_rows, block_columns, task_type, size;
-  float clamp_limit;
-  uint32_t dense_swiglu_grad;
-  uint32_t probability_position, origin_position;
+  float clamp_limit, beta, linear_beta;
+  uint8_t dense_swiglu_grad, probability_position, origin_position, reserved;
   uint64_t probability_stride;
 };
 static_assert(sizeof(MxQuantDescriptor) == 64, "MX quant descriptor size mismatch");
 static_assert(offsetof(MxQuantDescriptor, columns) == 8, "MX quant column offset mismatch");
 static_assert(offsetof(MxQuantDescriptor, clamp_limit) == 40, "MX quant clamp offset mismatch");
-static_assert(offsetof(MxQuantDescriptor, dense_swiglu_grad) == 44, "MX SwiGLU variant offset mismatch");
+static_assert(offsetof(MxQuantDescriptor, beta) == 44, "MX SiTUGLU beta offset mismatch");
+static_assert(offsetof(MxQuantDescriptor, linear_beta) == 48, "MX SiTUGLU linear_beta offset mismatch");
+static_assert(offsetof(MxQuantDescriptor, dense_swiglu_grad) == 52, "MX variant offset mismatch");
+static_assert(offsetof(MxQuantDescriptor, probability_stride) == 56, "MX probability stride offset mismatch");
 
-static_assert(offsetof(MxQuantDescriptor, probability_position) == 48);
-static_assert(offsetof(MxQuantDescriptor, origin_position) == 52);
-static_assert(offsetof(MxQuantDescriptor, probability_stride) == 56);
+static_assert(offsetof(MxQuantDescriptor, probability_position) == 53);
+static_assert(offsetof(MxQuantDescriptor, origin_position) == 54);
 
 template <typename Record>
 #ifdef __NPU_ARCH__
@@ -70,16 +71,34 @@ inline bool IsMxQuantProbabilityValid(const MxQuantDescriptor& r) {
     r.task_type != MX_QUANT_TASK && r.dense_swiglu_grad == 0;
 }
 
+template <typename Record>
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline bool IsMxActivationValid(const Record& r) {
+  if (r.beta == 0.0f) return r.linear_beta == 0.0f && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX;
+  constexpr float max_bound = 1.0f / FLT_MIN;
+  return r.task_type != MX_QUANT_TASK && r.clamp_limit == 0.0f
+    && r.beta >= FLT_MIN && r.beta <= max_bound
+    && (r.linear_beta == 0.0f || (r.linear_beta >= FLT_MIN && r.linear_beta <= max_bound));
+}
+
+#ifdef __NPU_ARCH__
+__aicore__
+#endif
+inline bool IsMxDenseGradientValid(const MxQuantDescriptor& r) {
+  return r.dense_swiglu_grad == 0 ||
+    (r.dense_swiglu_grad == 1 && r.task_type == MX_SWIGLU_GRAD_TASK && r.clamp_limit == 0.0f && r.beta == 0.0f);
+}
+
 #ifdef __NPU_ARCH__
 __aicore__
 #endif
 inline bool IsMxQuantDescriptorValid(const MxQuantDescriptor& r) {
-  return r.magic == MX_QUANT_MAGIC && r.version == 3 && r.size == sizeof(r) && r.input_bytes == 2
+  return r.magic == MX_QUANT_MAGIC && r.version == 4 && r.reserved == 0 && r.size == sizeof(r) && r.input_bytes == 2
     && r.columns > 0 && r.worker_index < r.worker_count && r.block_rows == 64
-    && (r.dense_swiglu_grad == 0 ||
-        (r.dense_swiglu_grad == 1 && r.task_type == MX_SWIGLU_GRAD_TASK && r.clamp_limit == 0.0f))
-    && IsMxQuantProbabilityValid(r)
-    && r.clamp_limit >= 0.0f && r.clamp_limit <= FLT_MAX && IsMxQuantTaskShapeValid(r);
+    && IsMxDenseGradientValid(r) && IsMxQuantProbabilityValid(r)
+    && IsMxActivationValid(r) && IsMxQuantTaskShapeValid(r);
 }
 }  // namespace MulticoreMx
 #endif

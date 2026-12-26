@@ -181,11 +181,11 @@ def test_mx_clamp_descriptor(forward, activation_task, clamp_limit):
                        architecture=3510, precision="mxfp8",
                        activation_parameters=SwiGLUParameters(clamp_limit=clamp_limit))
     data = build_mxfp8_runtime(spec, forward=forward).quant_descriptors
-    records = list(struct.iter_unpack("<IHH8IfI2Q", data))
+    records = list(struct.iter_unpack("<IHH8I3f4BQ", data))
     expected_tasks = {activation_task, MX_QUANT_TASK}
     assert {record[9] for record in records} == expected_tasks
     for record in records:
-        assert record[1] == 3
+        assert record[1] == 4
         expected = (clamp_limit or 0.0) if record[9] == activation_task else 0.0
         assert record[11] == expected
 

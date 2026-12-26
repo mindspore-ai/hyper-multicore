@@ -57,14 +57,6 @@ class SwiGLUParameters:
             raise TypeError("clamp_after_silu must be a boolean")
 
 
-def validate_mxfp8_activation(activation: SwiGLUParameters) -> None:
-    """Reject activations outside the CANN GroupQuant contract."""
-    if not isinstance(activation, SwiGLUParameters):
-        raise ValueError("MXFP8 requires SwiGLU")
-    if activation.clamp_limit is not None and activation.clamp_after_silu:
-        raise ValueError("MXFP8 SwiGLU supports clamp only before SiLU")
-
-
 @dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
 class SiTUGLUParameters:
     """SiTUGLU parameters; nonpositive linear_beta disables up-branch tanh.
@@ -83,7 +75,7 @@ class SiTUGLUParameters:
             _check_positive_float32("linear_beta", self.linear_beta)
 
     def validate_bf16(self) -> None:
-        """Check the FP32 reciprocal used by the BF16 device implementation."""
+        """Check FP32 reciprocals for BF16 activations, including those fused with MX quantization."""
         min_normal = 2.0 ** -126
         for name, bound in (("beta", self.beta), ("linear_beta", self.linear_beta)):
             if bound > 0 and not min_normal <= bound <= 1.0 / min_normal:
