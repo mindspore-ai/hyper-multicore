@@ -177,6 +177,7 @@ class _MXResources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
+        require_mxfp8_backend()
         if self.spec.device_replica_planner:
             self._check_replica_backend()
             return
@@ -184,7 +185,6 @@ class _MXResources(_MegaMoeExecutionResources):
             validate_token_wave_device(self.spec)
         if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
             raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
-        require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
 

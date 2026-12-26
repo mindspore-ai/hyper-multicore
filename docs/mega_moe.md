@@ -180,6 +180,8 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 
 ### Ascend 950PR&950DT系列产品的 MXFP8 分发路径
 
+MXFP8 适配器的 ABI 已升至 35。从源码升级时请重新构建并安装 HyperMulticore wheel，即使只使用 SwiGLU 也需要更新。
+
 | 路径 | 前向 / 反向 Dispatch 载荷 | 路由 | Token Wave |
 | --- | --- | --- | --- |
 | Pull | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | UDMA 下可开启 |

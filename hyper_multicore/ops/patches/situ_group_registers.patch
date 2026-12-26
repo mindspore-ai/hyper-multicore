@@ -1,0 +1,99 @@
+--- a/activation/situ_glu_group/op_kernel/arch35/situ_glu_group_kernel.h
++++ b/activation/situ_glu_group/op_kernel/arch35/situ_glu_group_kernel.h
+@@ -23,6 +23,8 @@
+ 
+ #include "kernel_operator.h"
++#ifndef HMC_MX_SITU_REGISTERS
+ #include "situ_glu_group_tiling_data.h"
+ #include "situ_glu_group_tiling_key.h"
++#endif
+ 
+ namespace NsSituGluGroup {
+@@ -235,4 +237,10 @@
+ }
+ 
++#ifdef HMC_MX_SITU_REGISTERS
++template <bool hasLinearBeta>
++__simd_callee__ inline void VFSituComputeVf(RegTensor<float>& y, RegTensor<float>& gate, RegTensor<float>& up,
++                                           MaskReg preg, float beta, float invBeta, float linearBeta, float invLinearBeta)
++{
++#else
+ template <typename T, bool hasWeight, bool hasLinearBeta>
+ __simd_callee__ inline void VFSituComputeVf(__ubuf__ T* yAddr, RegTensor<float>& gate, RegTensor<float>& up,
+@@ -241,4 +249,5 @@
+ {
+     RegTensor<float> y;
++#endif
+     RegTensor<float> tanhGate;
+     RegTensor<float> sigGate;
+@@ -263,4 +272,7 @@
+     }
+ 
++#ifdef HMC_MX_SITU_REGISTERS
++}
++#else
+     if constexpr (hasWeight) {
+         AscendC::Reg::Mul(y, y, weight, preg);
+@@ -1556,4 +1568,5 @@
+ };
+ 
++#endif
+ } // namespace NsSituGluGroup
+ 
+--- a/activation/situ_glu_group_grad/op_kernel/arch35/situ_glu_group_grad_kernel.h
++++ b/activation/situ_glu_group_grad/op_kernel/arch35/situ_glu_group_grad_kernel.h
+@@ -164,4 +164,11 @@
+ }
+ 
++#ifdef HMC_MX_SITU_REGISTERS
++template <bool hasLinearBeta>
++__simd_callee__ inline void VFSituGradRowVf(RegTensor<float>& gradGate, RegTensor<float>& gradUp,
++                                           RegTensor<float>& gate, RegTensor<float>& up, RegTensor<float>& gradY,
++                                           MaskReg preg, float beta, float invBeta, float linearBeta, float invLinearBeta)
++{
++#else
+ // One (row, VL-chunk) of the backward. grad_gate / grad_up are stored to UB; the unweighted
+ // grad_weight integrand (partial = grad_y * up' * situ_a) is returned in `partial` for the caller
+@@ -177,4 +184,5 @@
+     RegTensor<float> gate;
+     RegTensor<float> up;
++#endif
+     RegTensor<float> t;     // tanh(gate / beta)
+     RegTensor<float> s;     // sigmoid(gate)
+@@ -184,4 +192,5 @@
+     RegTensor<float> gradSituA;
+     RegTensor<float> gradUpPrime;
++#ifndef HMC_MX_SITU_REGISTERS
+     RegTensor<float> gradGate;
+     RegTensor<float> gradUp;
+@@ -190,4 +199,5 @@
+     LoadInputData<T>(gate, gateAddr, preg, srcOffset);
+     LoadInputData<T>(up, upAddr, preg, srcOffset);
++#endif
+ 
+     // t = tanh(gate / beta); s = sigmoid(gate)
+@@ -213,8 +223,10 @@
+     AscendC::Reg::Mul(gradUpPrime, gradY, situA, preg);
+ 
++#ifndef HMC_MX_SITU_REGISTERS
+     // partial = grad_y * up' * situ_a (unweighted grad_weight integrand)
+     if constexpr (hasWeight) {
+         AscendC::Reg::Mul(partial, gradSituA, situA, preg);
+     }
++#endif
+ 
+     // grad_gate = grad_situ_a * s * [(1 - t^2) + beta*t*(1 - s)]
+@@ -240,4 +252,7 @@
+     }
+ 
++#ifdef HMC_MX_SITU_REGISTERS
++}
++#else
+     if constexpr (hasWeight) {
+         AscendC::Reg::Mul(gradGate, gradGate, weight, preg);
+@@ -1567,4 +1582,5 @@
+ };
+ 
++#endif
+ } // namespace SituGluGroupGradOp
+ 

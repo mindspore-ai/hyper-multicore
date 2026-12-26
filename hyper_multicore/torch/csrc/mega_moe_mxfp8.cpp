@@ -77,7 +77,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mega_moe_mxfp8_indexed_replica() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_replica_shared() -> bool", []() { return true; });
   m.def("mega_moe_mxfp8_before_fc2() -> bool", []() { return true; });
-  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 34; });
+  m.def("mega_moe_mxfp8_abi_version() -> int", []() -> int64_t { return 35; });
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("mega_moe_mxfp8", &MegaMoeMxfp8);
