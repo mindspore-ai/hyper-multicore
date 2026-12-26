@@ -1,0 +1,3 @@
+# Python runtime dependencies.
+numpy>=1.26,<3
+torch

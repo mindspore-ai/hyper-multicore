@@ -178,16 +178,16 @@ HyperMulticore 面向昇腾提供统一的多核任务表达、设备侧运行�
 
 接口、平台与执行机制按 HyperMulticore `master` 的 `d1149472` 核对；文中任务时间线为机制示意。
 
-1. <a name="ref1"></a>[HyperMulticore 系统架构](../architecture.md)、[Python 接口与稳定性](../../hyper_multicore/README.md)。
-2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../hyper_multicore/modules/mega_moe/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py)。
-3. <a name="ref3"></a>[通信与队列调度](../design/mega_moe_design.md#队列与通信进展)、[RATR 任务重排](../../hyper_multicore/scheduler/scheduler.py)、[通信 Worker 队列](../../hyper_multicore/modules/mega_moe/transport.py)、[任务压缩与专家批处理](../../hyper_multicore/modules/mega_moe/schedule_policy.py)。
+1. <a name="ref1"></a>[HyperMulticore 系统架构](../architecture.md)、[Python 接口与稳定性](../../src/hyper_multicore/README.md)。
+2. <a name="ref2"></a>[专家数据流与精度后端](../design/mega_moe_design.md)、[BF16 前向执行图](../../operators/mega_moe/python/backends/bf16/forward/graph.py)、[MXFP8 执行图](../../operators/mega_moe/python/backends/mxfp8/graph.py)。
+3. <a name="ref3"></a>[通信与队列调度](../design/mega_moe_design.md#队列与通信进展)、[RATR 任务重排](../../operators/mega_moe/python/rank_queues.py)、[通信 Worker 队列](../../operators/mega_moe/python/transport.py)、[任务压缩与专家批处理](../../operators/mega_moe/python/schedule_policy.py)。
 4. <a name="ref4"></a>[BF16 反向设计](../design/mega_moe_design.md#bf16-反向)、[FC2 前加权的反向计算](../mega_moe.md#fc2-前加权的反向计算)。
 5. <a name="ref5"></a>[训练接入与权重迁移](../../examples/README.md#moe只替换路由专家执行)、[双卡前反向示例](../../examples/mega_moe_minimal.py)、[MXFP8 权重约定](../mega_moe.md#mxfp8-权重约定)、[资源共享与关闭](../mega_moe.md#资源共享与关闭)。
 6. <a name="ref6"></a>[内部 Profiler 与外层 Trace 融合](../diagnostics.md#与外层-trace-融合)。
 7. <a name="ref7"></a>[MegaMoE 平台与功能支持](../mega_moe.md#平台与功能支持)、[SoC 构建目标](../build.md#soc-选择)、[CANN 芯片标识示例](https://gitcode.com/cann/cann-learning-hub/blob/master/tutorials/ascendc_operator_development/04_matmul_basic/04.04_chapter_test.ipynb)。
 8. <a name="ref8"></a>[MegaGate 路由语义与训练路径](../mega_gate.md)。
-9. <a name="ref9"></a>[MegaMHC 四流状态与训练接口](../mega_mhc.md)、[前向任务图](../../hyper_multicore/modules/mega_mhc/graph.py)。
-10. <a name="ref10"></a>[HotReplica 设备与制品要求](../design/hot_replica_design.md#后端实现说明与源码索引)、[专家放置规划器](../../hyper_multicore/modules/mega_moe/hot_replica/planner/hot_replica.py)。
+9. <a name="ref9"></a>[MegaMHC 四流状态与训练接口](../mega_mhc.md)、[前向任务图](../../operators/mega_mhc/python/mega_mhc/graph.py)。
+10. <a name="ref10"></a>[HotReplica 设备与制品要求](../design/hot_replica_design.md#后端实现说明与源码索引)、[专家放置规划器](../../operators/mega_moe/python/hot_replica/planner/hot_replica.py)。
 11. <a name="ref11"></a>[BF16 专家训练 bitwise 对照用例](../../tests/README.md#npu-入口与设备数)。
 
 相关技术阅读见[架构设计](../architecture.md)、[构建与交付](../build.md)和[SHMEM 通信与生命周期](../shmem.md)。

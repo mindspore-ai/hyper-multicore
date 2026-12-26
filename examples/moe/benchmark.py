@@ -444,9 +444,7 @@ def _measure_backend(
     managers = {}
     for layer in workload.model.layers:
         if isinstance(layer.mlp.experts, ModelExperts):
-            # Capacity-growth records belong to the internal shared execution-resource group.
-            # pylint: disable-next=protected-access
-            manager = layer.mlp.experts.executor._resource_group.resources.heap_manager
+            manager = layer.mlp.experts.executor.bound_resources.heap_manager
             managers[id(manager)] = manager
     state = shmem.debug_state() if managers else {}
     return {
@@ -480,7 +478,7 @@ def _write_result(
     if rank == 0:
         experts = mega_model.layers[0].mlp.experts
         # Record the actual execution configuration; the optimized backend may also use native experts.
-        specification = (experts.executor._resource_group.specification  # pylint: disable=protected-access
+        specification = (experts.executor.resource_specification
                          if isinstance(experts, ModelExperts) else {})
         result = {
             "architecture": "moe_transformer_plain_residual",

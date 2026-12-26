@@ -4,7 +4,7 @@ HotReplica（热点专家副本）根据本次 MoE 路由负载，在空闲 EP r
 
 ## 快速开始
 
-在多 rank BF16 MegaMoE 中通过实验性调优配置启用（下例假设 EP 组及模型参数已初始化）：
+下面以 Atlas A3系列产品的多 rank BF16 MegaMoE 为例，假设 EP 组及模型参数已初始化。Ascend 950PR&950DT系列产品使用 [MXFP8 放置路径](#ascend-950-mxfp8)，不支持该 BF16 配置。
 
 ```python
 from hyper_multicore import MegaMoeExperts
@@ -20,6 +20,8 @@ experts = MegaMoeExperts(
 也可显式选择 `"pull"`。省略 `expert_placement` 时使用原属路由。自动模式根据成本模型决定每次调用是否启用副本。
 
 ## 支持范围
+
+规划器在执行器构造时通过 `MegaMoeTuningOptions.expert_placement` 指定。另见[各组件硬件支持](../src/hyper_multicore/README.md#硬件支持)。
 
 | 特性 | Atlas A2系列产品 | Atlas A3系列产品 | Ascend 950PR&950DT系列产品 |
 | --- | --- | --- | --- |
@@ -151,10 +153,10 @@ experts = MegaMoeExperts(
 
 | 配置 | 含义 |
 | --- | --- |
-| `MegaMoeTuningOptions.expert_placement` | `None`（默认）关闭，或传入 `HotReplicaPlanner` / `MoonEPPlanner`（仅 A5 MXFP8）/ 自定义 `BasePlanner`（仅 A3 BF16）。 |
+| `MegaMoeTuningOptions.expert_placement` | `None`（默认）关闭，或传入 `HotReplicaPlanner` / `MoonEPPlanner`（仅 Ascend 950 MXFP8）/ 自定义 `BasePlanner`（仅 A3 BF16）。 |
 | `MegaMoeTuningOptions.replica_bank` | `"shared"`（默认）串行借用兼容副本缓冲区；`"dedicated"` 独占缓冲区（须同时设置 planner）。 |
 | `MegaMoeTuningOptions.dispatch_mode` | `"push"` 源端写入或 `"pull"` 目标端读取；结果合并均使用 PUT。 |
-| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | A3 的 `None` / `"native"` 使用 BF16 partial，`"float32"` 使用 FP32 partial。A5 活跃训练副本使用 FP32 partial。 |
+| `MegaMoeNumericsOptions.partial_weight_grad_dtype` | A3 的 `None` / `"native"` 使用 BF16 partial，`"float32"` 使用 FP32 partial。Ascend 950 活跃训练副本使用 FP32 partial。 |
 
 其他数值与调度选项见 [MegaMoE 接口](mega_moe.md#接口说明)。融合副本步使用逐专家任务，不使用同阶段专家批处理以保留独立投影就绪依赖。
 
@@ -173,9 +175,9 @@ ExpertPlacement(copies_by_rank=((-1,), (0,)), dispatch_counts=((3, 0, 0, 1, 0, 3
 
 ## 训练与资源管理
 
-A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1 输出，或直写原属专家的两个 FP32 权重梯度目标。直写要求累加掩码为零，副本归并与原属梯度使用同一目标，提交回调排在归并之后。
+Ascend 950 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1 输出，或直写原属专家的两个 FP32 权重梯度目标。直写要求累加掩码为零，副本归并与原属梯度使用同一目标，提交回调排在归并之后。
 
-A5 MXFP8 默认保存反向所需的中间结果。显存紧张时，可给 `MegaMoeExperts` 传入 `recompute_options=MegaMoeRecomputeOptions(activation=True, permute=True)`，两个选项可以单独开启。融合共享专家时，两项路由重算均可与共享专家的 `shared="none"`、`"activation"` 或 `"full"` 组合。输入重放沿用本次前向的物理路由，额外执行一次 Dispatch。Push 将这次通信和列量化放进反向图，用独立的 BF16 接收区让 X 和 dY 同时在途，所需对称内存按每个工作区的接收行数上限 × 隐藏维度 × 2 字节计算。Pull 仍在反向图启动前重放。共享专家选择 `"full"` 时，反向还需提供共享 FC1 的前向权重。
+Ascend 950 MXFP8 默认保存反向所需的中间结果。显存紧张时，可给 `MegaMoeExperts` 传入 `recompute_options=MegaMoeRecomputeOptions(activation=True, permute=True)`，两个选项可以单独开启。融合共享专家时，两项路由重算均可与共享专家的 `shared="none"`、`"activation"` 或 `"full"` 组合。输入重放沿用本次前向的物理路由，额外执行一次 Dispatch。Push 将这次通信和列量化放进反向图，用独立的 BF16 接收区让 X 和 dY 同时在途，所需对称内存按每个工作区的接收行数上限 × 隐藏维度 × 2 字节计算。Pull 仍在反向图启动前重放。共享专家选择 `"full"` 时，反向还需提供共享 FC1 的前向权重。
 
 - `activation=True` 保留 FC1 输出，在反向重做 SwiGLU 和列轴量化。使用 FC2 前概率加权时，同时恢复计算概率梯度所需的未加权激活。
 - `permute=True` 保留本地输入，在反向按前向的映射和分段多做一次 Dispatch 与输入列轴量化。通信开销随实际路由变化。
@@ -204,6 +206,6 @@ output = checkpoint(wrap_checkpoint(block, parameter_version), x, use_reentrant=
 
 ## 诊断、验证与旧接口迁移
 
-- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#资源重算与诊断)。
+- 原属路径按普通 MegaMoE 采集 [Profiler](diagnostics.md#采集任务时间线) 与 [Tensor Dump](diagnostics.md#采集张量快照)；活跃副本支持 Profiler、暂不支持前向 Tensor Dump（已提交前向的 backward-only dump 会跳过并记录日志）。内部统计见 [HotReplica 设计](design/hot_replica_design.md#a3-bf16-资源重算与诊断)。
 - 性能验证应在代表性负载预热后对比无 planner、planner 选原属、活跃副本三路径的完整前反向与 Host 规划开销。
 - 旧独立 Native EP `HotReplica`、`plan_native()`、`source_token_bound`、顶层 `MegaMoePlacementOptions` 及 `MegaMoeExperts(expert_placement=...)` 已退役，统一改用 `MegaMoeTuningOptions(expert_placement=...)`。

@@ -38,8 +38,9 @@ def test_byte_descriptors_preserve_storage_bounds():
     with tempfile.TemporaryDirectory(prefix='hmc-byte-descriptors-') as directory:
         root = Path(directory)
         (root / 'csrc').mkdir()
-        (root / 'csrc/cached_op_api.h').write_text(MXFP8_DESCRIPTOR_STUB)
-        byte_header = native_source(Path('hyper_multicore/torch/csrc/mxfp8_byte_tensor_list.h'), root)
+        (root / 'op_plugin/include').mkdir(parents=True)
+        (root / 'op_plugin/include/npu_cpp_extension.h').write_text(MXFP8_DESCRIPTOR_STUB)
+        byte_header = native_source(Path('operators/mega_moe/torch/csrc/mxfp8_byte_tensor_list.h'), root)
         shutil.copy2(byte_header, root / 'csrc/mxfp8_byte_tensor_list.h')
         source = root / 'test.cpp'
         source.write_text(TEST)

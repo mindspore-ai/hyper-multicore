@@ -1,3 +1,4 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
 # Copyright 2024-2025 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,11 +14,14 @@
 # limitations under the License.
 # ============================================================================
 """define marks"""
+from __future__ import annotations
+
+from typing import Callable, Sequence
 import pytest
 from tests.common.random_generator import set_numpy_global_seed
 
 
-def arg_mark(plat_marks, level_mark, card_mark, essential_mark):
+def arg_mark(plat_marks: Sequence, level_mark: str, card_mark: str, essential_mark: str) -> Callable:
     """Apply pytest marks for platform, level, card and essential."""
     optional_plat_marks = ['platform_ascend', 'platform_ascend910b', 'platform_ascend310p', 'platform_gpu',
                            'cpu_linux', 'cpu_windows', 'cpu_macos']
@@ -33,7 +37,8 @@ def arg_mark(plat_marks, level_mark, card_mark, essential_mark):
     if essential_mark not in optional_essential_marks:
         raise ValueError("wrong essential_mark value")
 
-    def decorator(func):
+    def decorator(func: Callable) -> Callable:
+        """Apply the platform, level and device markers to a test."""
         for plat_mark in plat_marks:
             func = getattr(pytest.mark, plat_mark)(func)
         func = getattr(pytest.mark, level_mark)(func)

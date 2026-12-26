@@ -212,7 +212,7 @@ class TestMegaMhcInvocationState(unittest.TestCase):
         def _launch(*native_args, **options):
             """Retain and mutate counters as an in-flight native invocation would."""
             events = native_args[22 if backward else 10]
-            self.assertNotIn("diagnostics", options)
+            self.assertIs(options["diagnostics"], plan.diagnostics)
             self.assertEqual(torch.count_nonzero(events).item(), 0)
             buffers.append(events)
             # Simulate counters mutated by an in-flight native invocation.

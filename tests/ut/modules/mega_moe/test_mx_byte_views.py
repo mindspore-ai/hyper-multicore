@@ -21,8 +21,8 @@ from tests.common.native_sources import native_source
 
 def test_pooled_metadata_view_uses_logical_bounds_within_physical_storage(tmp_path):
     """Check launch bounds when a byte view borrows pooled storage."""
-    header = native_source(Path("hyper_multicore/ops/common/mega_moe/contracts/mx_byte_tensor_list.h"), tmp_path)
-    native_source(Path("hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h"), tmp_path)
+    header = native_source(Path("operators/mega_moe/native/common/mega_moe/contracts/mx_byte_tensor_list.h"), tmp_path)
+    native_source(Path("operators/mega_moe/native/common/mega_moe/contracts/mx_launch_descriptor.h"), tmp_path)
     source = tmp_path / 'contract.cpp'
     source.write_text('''
 #include "mx_byte_tensor_list.h"

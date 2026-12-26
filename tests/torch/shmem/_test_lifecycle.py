@@ -14,15 +14,18 @@
 # ============================================================================
 """NPU workers for SHMEM Runtime lifecycle system tests."""
 
+import gc
 import os
 import re
 import time
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 
 from hyper_multicore import shmem
+from hyper_multicore.runtime import MulticoreModule
 from tests.torch.shmem._worker_utils import ACQUIRE_HINT, acquire_runtime
 
 
@@ -178,6 +181,27 @@ def test_binding_final_release_with_active_allocation_is_retryable() -> None:
     dist.destroy_process_group()
 
 
+def _assert_runtime_failure_log(native_log):
+    """Check the native failure and cleanup sequence."""
+    runtime_failures = [
+        line
+        for line in native_log.splitlines()
+        if "[HYPER_MULTICORE_SHMEM " in line and "[Initialize|CannCall]" in line
+    ]
+    assert runtime_failures, f"expected a Runtime failure log, got output={native_log!r}"
+    runtime_prefix = re.compile(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6} error \d+ pid\[\d+\] "
+        r"\[HYPER_MULTICORE_SHMEM runtime\.cpp:\d+\] \[rank 0\] \[Initialize\|CannCall\] "
+    )
+    assert all(runtime_prefix.match(line) for line in runtime_failures), runtime_failures
+    for line in runtime_failures:
+        assert " op=" not in line and " phase=" not in line and " error=" not in line and " msg=" not in line, line
+        assert re.search(r"ACLSHMEM_[A-Z_]+\(-?\d+\)", line), line
+        assert "CANN_ERROR" not in line, line
+        assert "cann_detail=" not in line and "[SHM_SHMEM " not in line, line
+        assert '"' not in line, f"expected a single-line Runtime message without quoting, got line={line!r}"
+
+
 def test_binding_init_timeout_injection(capfd: pytest.CaptureFixture[str]) -> None:
     """Surface an unreachable bootstrap endpoint as a prompt RuntimeError, not a hang."""
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -207,21 +231,201 @@ def test_binding_init_timeout_injection(capfd: pytest.CaptureFixture[str]) -> No
     )
     assert all(cann_prefix.match(line) for line in cann_failures), cann_failures
     assert "[rank -1]" not in native_log and "[rank unknown]" not in native_log, native_log
-    runtime_failures = [
-        line
-        for line in native_log.splitlines()
-        if "[HYPER_MULTICORE_SHMEM " in line and "[Initialize|CannCall]" in line
-    ]
-    assert runtime_failures, f"expected a Runtime failure log, got output={native_log!r}"
-    runtime_prefix = re.compile(
-        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6} error \d+ pid\[\d+\] "
-        r"\[HYPER_MULTICORE_SHMEM runtime\.cpp:\d+\] \[rank 0\] \[Initialize\|CannCall\] "
-    )
-    assert all(runtime_prefix.match(line) for line in runtime_failures), runtime_failures
-    for line in runtime_failures:
-        assert " op=" not in line and " phase=" not in line and " error=" not in line and " msg=" not in line, line
-        assert re.search(r"ACLSHMEM_[A-Z_]+\(-?\d+\)", line), line
-        assert "CANN_ERROR" not in line, line
-        assert "cann_detail=" not in line and "[SHM_SHMEM " not in line, line
-        assert '"' not in line, f"expected a single-line Runtime message without quoting, got line={line!r}"
+    _assert_runtime_failure_log(native_log)
     dist.destroy_process_group()
+
+
+class _LeaseOwner:
+    """One real SHMEM reference for a set of independently allocated workspaces."""
+
+    def __init__(self) -> None:
+        """Acquire a reference on the current Root."""
+        shmem.acquire(heap_size_bytes=64 * 1024**2)
+
+    @staticmethod
+    def detach_runtime() -> None:
+        """Give back exactly one process reference."""
+        shmem.release()
+
+
+class _Workspace:
+    """Minimal component allocation exercising SDK close ordering."""
+
+    def __init__(self, scope: str) -> None:
+        """Allocate a small symmetric buffer."""
+        self.scope = scope
+        self.buffer = shmem.empty(32, dtype=torch.uint8)
+
+    def lifecycle_signature(self) -> str:
+        """Identify the allocation consistently across ranks."""
+        return self.scope
+
+    @staticmethod
+    def can_close() -> bool:
+        """This test issues no asynchronous transfer."""
+        return True
+
+    def close(self) -> None:
+        """Free the symmetric buffer before returning its Runtime reference."""
+        shmem.free(self.buffer)
+
+
+class _Client(MulticoreModule):
+    """External component consuming only public module hooks."""
+
+    def __init__(self, scope: str, owner: _LeaseOwner) -> None:
+        """Use one scope per independent allocation."""
+        super().__init__(resource_specification=scope, resource_compatibility_key=scope, resource_scope_key=scope)
+        self.owner = owner
+
+    def create_execution_resources(self, tensor: torch.Tensor, *, shared: bool,
+                                   active_specifications: tuple[str, ...]) -> _Workspace:
+        """Allocate only on first binding."""
+        assert tensor.device.type == "npu" and shared == self.resources_shared
+        assert active_specifications == (self.resource_specification,)
+        return _Workspace(self.resource_specification)
+
+    def runtime_owner(self, resources: _Workspace) -> _LeaseOwner:
+        """Register the owner independently of workspace identity."""
+        assert resources.scope == self.resource_specification
+        return self.owner
+
+
+class _RejectedClient(_Client):
+    """Reject a client-owned reference on one rank before handoff."""
+
+    def __init__(self) -> None:
+        """Own one lease until a binding commits."""
+        super().__init__("rejected", _LeaseOwner())
+
+    def runtime_owner(self, resources: _Workspace) -> _LeaseOwner:
+        """Inject an error after successful symmetric allocation."""
+        if dist.get_rank() == 1:
+            raise ValueError("injected owner lookup failure")
+        return super().runtime_owner(resources)
+
+    def abort_execution_resources(self, resources: _Workspace) -> None:
+        """The lease has not transferred on either rank."""
+        super().abort_execution_resources(resources)
+        self.owner.detach_runtime()
+
+
+def _verify_binding_rollback(tensor: torch.Tensor) -> None:
+    """An uncommitted client cannot corrupt a live lease on either rank."""
+    healthy = _Client("healthy", _LeaseOwner())
+    healthy.execution_resources(tensor)
+    candidate = _RejectedClient()
+    with pytest.raises((RuntimeError, ValueError), match="injected owner lookup failure"):
+        candidate.execution_resources(tensor)
+    assert candidate.bound_resources is None
+    candidate.close()
+    state = shmem.debug_state()
+    assert state["reference_count"] == 1 and len(state["active_allocations"]) == 1, state
+    healthy.close()
+    assert shmem.debug_state()["state"] == "Uninitialized"
+    print(f"rank={dist.get_rank()} rejected owner rolled back", flush=True)
+
+
+def _verify_orphan_retirement(tensor: torch.Tensor) -> None:
+    """Replace independent workspaces repeatedly without growing the lease count."""
+    for index in range(4):
+        client = _Client(f"scope-{index}", _LeaseOwner())
+        client.execution_resources(tensor)
+        assert shmem.debug_state()["reference_count"] == 1
+        if index < 3:
+            del client
+    client.close()
+    assert shmem.debug_state()["state"] == "Uninitialized"
+    print(f"rank={dist.get_rank()} orphan leases retired", flush=True)
+
+
+def _verify_metadata_rejection(tensor: torch.Tensor) -> None:
+    """A local exception must leave the HCCL group usable on both ranks."""
+    client = _Client("metadata", _LeaseOwner())
+    fault = ValueError("injected metadata failure") if dist.get_rank() == 1 else None
+    with patch.object(client, "resource_signature", side_effect=fault, return_value="metadata"):
+        with pytest.raises(ValueError, match="injected metadata failure"):
+            client.execution_resources(tensor)
+    assert client.bound_resources is None
+    workspace = client.execution_resources(tensor)
+    for method in ("can_close", "lifecycle_signature"):
+        with patch.object(workspace, method, side_effect=fault, return_value=True):
+            with pytest.raises(ValueError, match="injected metadata failure"):
+                client.close()
+        assert len(shmem.debug_state()["active_allocations"]) == 1
+    client.close()
+    assert shmem.debug_state()["state"] == "Uninitialized"
+    print(f"rank={dist.get_rank()} metadata rejection recovered", flush=True)
+
+
+def _verify_displaced_lease(tensor: torch.Tensor) -> None:
+    """Reject a candidate and fail retirement before entering the native collective."""
+    owner = _LeaseOwner()
+    orphan = _Client("displaced", owner)
+    orphan.execution_resources(tensor)
+    del orphan
+    candidate = _RejectedClient()
+    # Both ranks must hold off on the native collective. CPU tests also cover asymmetric release.
+    with patch.object(owner, "detach_runtime", side_effect=RuntimeError("injected retirement failure")):
+        with pytest.raises(RuntimeError, match="injected retirement failure"):
+            candidate.execution_resources(tensor)
+    assert candidate.bound_resources is None
+    assert shmem.debug_state()["reference_count"] == 1
+    candidate.close()
+    candidate.close()
+    assert shmem.debug_state()["state"] == "Uninitialized"
+    print(f"rank={dist.get_rank()} displaced lease recovered", flush=True)
+
+
+def _verify_shared_retirement(tensor: torch.Tensor) -> None:
+    """One rank may collect the other member earlier, without stranding its peers."""
+    owner = _LeaseOwner()
+    first, second = _Client("shared", owner), _Client("shared", owner)
+    _Client.share_execution_resources([first, second])
+    first.execution_resources(tensor)
+    gc.disable()
+    try:
+        cycle = [second]
+        cycle.append(cycle)
+        del second, cycle
+        if dist.get_rank():
+            gc.collect()
+        first.close()
+        assert len(shmem.debug_state()["active_allocations"]) == 1
+    finally:
+        gc.enable()
+        gc.collect()
+    replacement = _Client("replacement", _LeaseOwner())
+    replacement.execution_resources(tensor)
+    assert shmem.debug_state()["reference_count"] == 1
+    replacement.close()
+    assert shmem.debug_state()["state"] == "Uninitialized"
+    print(f"rank={dist.get_rank()} shared retirement recovered", flush=True)
+
+
+def test_binding_independent_module_owners() -> None:
+    """Check both close orders, including repeated close of an already retired member."""
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group(backend="hccl")
+    try:
+        tensor = torch.empty(1, device="npu")
+        _verify_shared_retirement(tensor)
+        _verify_metadata_rejection(tensor)
+        _verify_displaced_lease(tensor)
+        _verify_binding_rollback(tensor)
+        _verify_orphan_retirement(tensor)
+        for reverse in (False, True):
+            first, second = _LeaseOwner(), _LeaseOwner()
+            clients = [_Client("a", first), _Client("b", second), _Client("c", first)]
+            for client in clients:
+                client.execution_resources(tensor)
+            counts = [shmem.debug_state()["reference_count"]]
+            for index in ((1, 2, 0) if reverse else (0, 2, 1)):
+                clients[index].close()
+                clients[index].close()
+                counts.append(shmem.debug_state()["reference_count"])
+            print(f"rank={dist.get_rank()} reverse={reverse} reference_counts={counts}", flush=True)
+            assert counts == ([2, 1, 1, 0] if reverse else [2, 2, 1, 0])
+            assert shmem.debug_state()["state"] == "Uninitialized"
+    finally:
+        dist.destroy_process_group()

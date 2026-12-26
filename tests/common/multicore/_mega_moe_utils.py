@@ -30,7 +30,9 @@ import torch_npu
 
 from hyper_multicore import shmem
 from hyper_multicore._core_spec import get_device_core_spec
-from hyper_multicore._loader import get_multicore_paths, query_npu_arch, validate_native_compatibility
+from hyper_multicore._loader import (
+    get_multicore_paths, query_npu_arch, select_native_shmem, validate_native_compatibility,
+)
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as bf16_autograd
 from tests.common.multicore._evidence_helpers import source_revision
 from tests.common.port_utils import allocate_port
@@ -102,10 +104,11 @@ def environment_identity() -> dict:
     native_files = [adapter, *vendor.rglob("*.so"), *vendor.rglob("*.o")]
     selected = validate_native_compatibility()
     sdk_soc_type = shmem.debug_state()["backend_soc_type"]
-    backend = next(name for name, spec in selected["manifest"]["architectures"].items()
-                   if spec["sdk_soc_type"] == sdk_soc_type)
+    backend, spec = select_native_shmem(selected)
+    if spec["sdk_soc_type"] != sdk_soc_type:
+        raise RuntimeError(f"Loaded SHMEM backend {sdk_soc_type} differs from the selected backend {backend}")
     native_files.append(selected["root"] / selected["variant"]["shmem_so"][backend])
-    native_files.extend((selected["root"] / selected["manifest"]["architectures"][backend]["shmem_root"]).rglob("*.so"))
+    native_files.extend((selected["root"] / spec["shmem_root"]).rglob("*.so"))
     return {
         **source_revision(root),
         "worker_sha256": {

@@ -26,7 +26,8 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import (
     build_forward_graph,
 )
 from hyper_multicore.scheduler.builder import build_runtime_config
-from hyper_multicore.scheduler.config import TaskSplitValue, TaskType
+from hyper_multicore.modules.mega_moe.topology import TaskSplitValue
+from hyper_multicore.scheduler.config import TaskType
 
 
 class TestSwiGLUClamp(unittest.TestCase):

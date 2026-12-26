@@ -28,11 +28,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from sdk.product import inspect_release, release_inputs
+
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
-
-from _hyper_multicore_bootstrap import load_module
-from pypi_wheel import PLATFORM, inspect_wheel
 
 PROJECT = "hyper-multicore"
 REPOSITORY = f"mindspore-ai/{PROJECT}"
@@ -79,27 +78,6 @@ def _check_build(source: str, version: str, directory: str) -> str:
     if commit != match[1] or (source == ref and commit != source):
         raise ValueError("Build directory does not match the selected commit or release tag")
     return commit
-
-
-def _release_inputs(root: Path, commit: str) -> tuple[dict, list[tuple[str, str]]]:
-    """Read the selected sources as data, using the trusted build helpers from master."""
-    guard = load_module("build_publication").SourceGuard(root)
-    identity, _ = guard.frozen
-    if identity["build_commit"] != commit:
-        raise ValueError("The selected checkout does not match the resolved commit")
-    config = root / "hyper_multicore/_build"
-    matrix = (config / "frameworks.lock.json").read_bytes()
-    lock = json.loads(matrix)
-    dependencies = (config / "dependencies.lock.json").read_bytes()
-    guard.check_source()
-    expected = {
-        **identity,
-        "framework_lock_sha256": hashlib.sha256(matrix).hexdigest(),
-        "dependency_lock_sha256": hashlib.sha256(dependencies).hexdigest(),
-        "reference_cann": lock["reference_cann"],
-    }
-    targets = sorted((t["torch_version"], t["pta_build_version"]) for t in lock["targets"])
-    return expected, targets
 
 
 def _check_release(build: dict, version: str, identity: dict, targets: list) -> None:
@@ -172,20 +150,20 @@ def _prepare() -> None:
     if str(release) != version or release.local:
         raise ValueError("Use a canonical public version")
     commit = _check_build(source, version, directory)
-    identity, targets = _release_inputs(SOURCE, commit)
+    identity, targets = release_inputs(SOURCE, commit, "packaging/frameworks.lock.json")
     DIST.mkdir()
     manifest = {}
     first = {}
     blocked = []
     for name in sorted(names):
         manifest[name], wheel = _select(directory, name)
-        tag, build = inspect_wheel(wheel)
+        build, publishable = inspect_release(wheel)
         _check_release(build, version, identity, targets)
         if not first:
             first = build
         elif any(build[key] != first[key] for key in ("soc_list", "cann_version")):
             raise ValueError("The selection mixes different SoC or CANN builds")
-        if tag.platform != f"{PLATFORM}_{build['host_arch']}":
+        if not publishable:
             blocked.append(name)
     subprocess.run([sys.executable, "-m", "twine", "check", "--strict", *map(str, sorted(DIST.iterdir()))], check=True)
     issues = _publication_issues(version, blocked, first)

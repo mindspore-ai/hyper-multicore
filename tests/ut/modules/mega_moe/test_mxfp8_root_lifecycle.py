@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Backward must resolve freshly gathered physical storage on the original root."""
+from __future__ import annotations
+
+from typing import Any, Callable
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock
 import weakref
@@ -29,7 +32,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weig
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
 
-def physical(root, shape):
+def physical(root: Any, shape: tuple) -> None:
     """Attach packed row and column weights to the logical root."""
     e, m, n = shape
     root.col_data = torch.empty(shape, dtype=torch.float8_e4m3fn)
@@ -102,7 +105,10 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
 
     class Execution:
         """Record which physical parameters each phase consumes."""
-        def forward(self, hidden, route, probabilities, w1, w2, retained, shared):
+        def forward(
+            self, hidden: torch.Tensor, route: Any, probabilities: torch.Tensor, w1: Any, w2: Any, retained: Any,
+            shared: Any,
+        ) -> MXFP8ForwardState:
             """Record the forward weight and retain the requested state."""
             del route, probabilities, w2
             assert shared is None
@@ -112,7 +118,7 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
             self.forward_view = weakref.ref(w1.col_data)
             return MXFP8ForwardState(hidden.clone(), (), None)
 
-        def backward(self, grad, saved, metadata, w1, w2, shared):
+        def backward(self, grad: torch.Tensor, saved: Any, metadata: Any, w1: Any, w2: Any, shared: Any) -> tuple:
             """Check that backward consumes the newly materialized weights."""
             del saved, metadata
             assert shared is None
@@ -156,10 +162,12 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
     offloaded = []
     restores = []
 
-    def offload(tensor):
+    def offload(tensor: torch.Tensor) -> Callable:
+        """Capture the tensor for deferred restoration."""
         offloaded.append(tensor)
 
-        def restore():
+        def restore() -> torch.Tensor:
+            """Restore the saved tensor for backward."""
             restores.append(True)
             return restored
 
@@ -168,12 +176,12 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
     class Execution:
         """Emit enough saved state to distinguish up from another equal-shaped activation."""
 
-        def forward(self, hidden, *args):
+        def forward(self, hidden: torch.Tensor, *args: Any) -> MXFP8ForwardState:
             """Save two distinct activations with identical layouts."""
             del args
             return MXFP8ForwardState(hidden.clone(), (neighbor, up), None, routed_up=up)
 
-        def backward(self, grad, saved, *args):
+        def backward(self, grad: torch.Tensor, saved: Any, *args: Any) -> tuple:
             """Consume only the restored copy of up."""
             del args
             assert saved[0] is neighbor
@@ -329,16 +337,22 @@ def test_replica_framework_callbacks_follow_return(monkeypatch, replica_call, fa
     targets = tuple(torch.empty_like(root) for root in roots)
     commit, restore = Mock(), Mock(return_value=x.detach().clone())
 
-    def provide(current):
+    def provide(current: Any) -> tuple:
+        """Provide destinations and a commit callback for this step."""
         assert all(a is b for a, b in zip(current, roots))
         return targets, int(failure == "accumulate"), commit
 
-    def forward(unused_execution, hidden, *_args):
+    def forward(unused_execution: Any, hidden: torch.Tensor, *_args: Any) -> MXFP8ForwardState:
+        """Save the routed activation for the gradient test."""
         del unused_execution
         up = hidden.clone()
         return MXFP8ForwardState(hidden.clone(), (up,), None, workspace, routed_up=up)
 
-    def backward(unused_execution, grad, saved, *_args, weight_grad_destinations, accumulate_mask):
+    def backward(
+        unused_execution: Any, grad: torch.Tensor, saved: Any, *_args: Any, weight_grad_destinations: Any,
+        accumulate_mask: int,
+    ) -> tuple:
+        """Route gradients into the supplied destinations."""
         del unused_execution
         assert saved[0] is restore.return_value
         assert not accumulate_mask and weight_grad_destinations is targets

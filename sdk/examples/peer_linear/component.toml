@@ -1,0 +1,72 @@
+namespace = "example"
+name = "peer_linear"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = ["shmem"]
+exports = [{public_name="peer_linear", module="torch.peer_linear", symbol="peer_linear"}]
+
+[native]
+wrapper = "peer_linear"
+symbols = ["peer_linear"]
+schemas = ["sdk_peer_linear"]
+
+[sources]
+python = ["torch/peer_linear.py"]
+torch = ["torch/csrc/peer_linear.cpp"]
+include_dirs = ["ops/sdk_peer_linear"]
+
+[[programs]]
+entry = "forward"
+executor = "queued"
+layout = "tile-pair"
+protocol = "shmem"
+host_entry = "SdkPeerLinear"
+device_entry = "sdk_peer_linear"
+host_sources = [
+    "ops/sdk_peer_linear/op_host/sdk_peer_linear_def.cpp",
+    "ops/sdk_peer_linear/op_host/sdk_peer_linear_tiling.cpp",
+    "ops/sdk_peer_linear/op_host/op_api/aclnn_sdk_peer_linear.cpp",
+]
+device_sources = ["ops/sdk_peer_linear/op_kernel/sdk_peer_linear.cpp"]
+ports = [
+    {name="x", access="read", dtype="fp16", shape=["tiles",512], layout="ND", alignment_bytes=32},
+    {name="queue", access="read", dtype="int32", shape=["tiles",3], layout="ND", alignment_bytes=4},
+    {name="y", access="readwrite", dtype="fp32", shape=["tiles",512], layout="ND", alignment_bytes=32},
+]
+
+[[programs.primitives]]
+name = "shifted_square"
+version = 1
+device_impl = "ShiftedSquare"
+
+[[programs.tasks]]
+local_id = 1
+name = "Projection"
+version = 1
+resources = {cube=1}
+ports = ["x","y"]
+lower = "projection"
+device_impl = "Project"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 2
+name = "Activation"
+version = 1
+resources = {vector=1}
+ports = ["y"]
+primitives = ["shifted_square"]
+lower = "activation"
+device_impl = "Activate"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 3
+name = "ActivationGrad"
+version = 1
+resources = {vector=1}
+ports = ["y"]
+lower = "activation_grad"
+device_impl = "ActivateGrad"
+completion = "worker"

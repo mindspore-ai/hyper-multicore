@@ -1,0 +1,112 @@
+namespace = "hyper_multicore"
+name = "mega_moe"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = ["shmem", "gmm", "permute_grad", "swiglu", "situ"]
+runtime_files = ["_wire_moe.inc"]
+exports = [
+    {public_name="MegaMoeExperts", module="modules.mega_moe.module", symbol="MegaMoeExperts"},
+    {public_name="MegaMoeRecomputeOptions", module="modules.mega_moe.recompute", symbol="MegaMoeRecomputeOptions"},
+    {public_name="MegaMoeNumericsOptions", module="modules.mega_moe.numerics", symbol="MegaMoeNumericsOptions"},
+    {public_name="SiTUGLUParameters", module="modules.mega_moe.numerics", symbol="SiTUGLUParameters"},
+    {public_name="SwiGLUParameters", module="modules.mega_moe.numerics", symbol="SwiGLUParameters"},
+    {public_name="BasePlanner", module="modules.mega_moe.hot_replica.planner.api", symbol="BasePlanner", scope="experimental"},
+    {public_name="ExpertPlacement", module="modules.mega_moe.hot_replica.planner.api", symbol="ExpertPlacement", scope="experimental"},
+    {public_name="PlacementRequest", module="modules.mega_moe.hot_replica.planner.api", symbol="PlacementRequest", scope="experimental"},
+    {public_name="HotReplicaPlanner", module="modules.mega_moe.hot_replica.planner.hot_replica", symbol="HotReplicaPlanner", scope="experimental"},
+    {public_name="MoonEPPlanner", module="modules.mega_moe.hot_replica.planner.moonep", symbol="MoonEPPlanner", scope="experimental"},
+    {public_name="CubeScheduleOptions", module="experimental._mega_moe", symbol="CubeScheduleOptions", scope="experimental"},
+    {public_name="MegaMoePriorityOptions", module="experimental._mega_moe", symbol="MegaMoePriorityOptions", scope="experimental"},
+    {public_name="MegaMoeSchedulerOptions", module="experimental._mega_moe", symbol="MegaMoeSchedulerOptions", scope="experimental"},
+    {public_name="MegaMoeTuningOptions", module="experimental._mega_moe", symbol="MegaMoeTuningOptions", scope="experimental"},
+    {public_name="PhaseScheduleOptions", module="experimental._mega_moe", symbol="PhaseScheduleOptions", scope="experimental"},
+    {public_name="VectorScheduleOptions", module="experimental._mega_moe", symbol="VectorScheduleOptions", scope="experimental"},
+]
+
+[sources]
+headers = ["torch/csrc/mxfp8_byte_tensor_list.h", "ops/common/grouped_matmul_task_options.h", "ops/common/shmem_task_options.h", "ops/common/swiglu_task_options.h"]
+python = [
+    "_capability_replica.py",
+    "modules/mega_moe",
+    "experimental",
+    "tasks",
+    "torch/moe.py",
+    "torch/_moe_checks.py",
+]
+torch = [
+    "torch/csrc/registration.cpp", "torch/csrc/mega_moe.cpp", "torch/csrc/mega_moe_grad.cpp",
+    "torch/csrc/mega_moe_utilities.cpp", "torch/csrc/moe_token_permute_grad.cpp", "torch/csrc/moe_token_permute_out.cpp",
+    "torch/csrc/mega_moe_unpermute.cpp", "torch/csrc/mega_moe_mxfp8.cpp",
+]
+include_dirs = [
+    "ops/common/mega_moe", "ops/hyper_mega_moe", "ops/hyper_mega_moe_grad",
+    "ops/hyper_mega_moe_mxfp8", "ops/hyper_mega_moe_mxfp8_grad",
+]
+# Both device families use the same registered Host schemas.
+host = [
+    "ops/hyper_mega_moe_mxfp8/op_host/hyper_mega_moe_mxfp8_def.cpp",
+    "ops/hyper_mega_moe_mxfp8/op_host/hyper_mega_moe_mxfp8_tiling.cpp",
+    "ops/hyper_mega_moe_mxfp8/op_host/op_api/aclnn_hyper_mega_moe_mxfp8.cpp",
+    "ops/hyper_mega_moe_mxfp8_grad/op_host/hyper_mega_moe_mxfp8_grad_def.cpp",
+    "ops/hyper_mega_moe_mxfp8_grad/op_host/hyper_mega_moe_mxfp8_grad_tiling.cpp",
+    "ops/hyper_mega_moe_mxfp8_grad/op_host/op_api/aclnn_hyper_mega_moe_mxfp8_grad.cpp",
+]
+
+[[programs]]
+entry = "forward"
+executor = "native"
+layout = "runtime-v1"
+protocol = "shmem"
+host_entry = "HyperMegaMoe"
+device_entry = "hyper_mega_moe"
+device_sources = ["ops/hyper_mega_moe/op_kernel/hyper_mega_moe.cpp"]
+ports = []
+host_sources = [
+    "ops/hyper_mega_moe/op_host/hyper_mega_moe_def.cpp",
+    "ops/hyper_mega_moe/op_host/hyper_mega_moe_infershape.cpp",
+    "ops/hyper_mega_moe/op_host/hyper_mega_moe_tiling.cpp",
+    "ops/hyper_mega_moe/op_host/op_api/aclnn_hyper_mega_moe.cpp",
+    "ops/hyper_mega_moe/op_host/op_api/hyper_mega_moe.cpp",
+]
+
+[[programs]]
+entry = "grad"
+executor = "native"
+layout = "runtime-v1"
+protocol = "shmem"
+host_entry = "HyperMegaMoeGrad"
+device_entry = "hyper_mega_moe_grad"
+device_sources = ["ops/hyper_mega_moe_grad/op_kernel/hyper_mega_moe_grad.cpp"]
+ports = []
+host_sources = [
+    "ops/hyper_mega_moe_grad/op_host/hyper_mega_moe_grad_def.cpp",
+    "ops/hyper_mega_moe_grad/op_host/hyper_mega_moe_grad_infershape.cpp",
+    "ops/hyper_mega_moe_grad/op_host/hyper_mega_moe_grad_tiling.cpp",
+    "ops/hyper_mega_moe_grad/op_host/op_api/aclnn_hyper_mega_moe_grad.cpp",
+    "ops/hyper_mega_moe_grad/op_host/op_api/hyper_mega_moe_grad.cpp",
+]
+
+[[programs]]
+entry = "mxfp8"
+executor = "native"
+layout = "runtime-v1"
+protocol = "shmem"
+host_entry = "HyperMegaMoeMxfp8"
+device_entry = "hyper_mega_moe_mxfp8"
+device_sources = ["ops/hyper_mega_moe_mxfp8/op_kernel/hyper_mega_moe_mxfp8.cpp"]
+ports = []
+targets = ["arch35"]
+requires = ["blaze", "mx_quant", "mx_grad", "token_permute", "common_headers"]
+
+[[programs]]
+entry = "mxfp8_grad"
+executor = "native"
+layout = "runtime-v1"
+protocol = "shmem"
+host_entry = "HyperMegaMoeMxfp8Grad"
+device_entry = "hyper_mega_moe_mxfp8_grad"
+device_sources = ["ops/hyper_mega_moe_mxfp8_grad/op_kernel/hyper_mega_moe_mxfp8_grad.cpp"]
+ports = []
+targets = ["arch35"]
+requires = ["blaze", "mx_quant", "mx_grad", "token_permute", "common_headers"]

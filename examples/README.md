@@ -1,7 +1,7 @@
 # Multicore 模型接入指南与示例
 
 本文说明如何在已有 Torch 模型中替换组件、迁移参数并接入训练。
-各特性的能力、设备要求、动态 token 及资源生命周期可从 [Python 接口入口](../hyper_multicore/README.md)查阅，
+各特性的能力、设备要求、动态 token 及资源生命周期可从 [Python 接口入口](../src/hyper_multicore/README.md)查阅，
 安装环境见 [构建说明](../docs/build.md)。
 
 示例由源码仓或 sdist 提供，不作为 wheel 运行资源。安装组件后，可将整个 `examples/` 复制到

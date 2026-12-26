@@ -5,4 +5,7 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-exec python "${PROJECT_ROOT}/hyper_multicore/_build/build_native.py" "$@"
+export HP_BUILD_PRODUCT_FILE="$PROJECT_ROOT/packaging/product.toml"
+export HP_BUILD_FRAMEWORK_LOCK="$PROJECT_ROOT/packaging/frameworks.lock.json"
+export HP_BUILD_RELEASE_FILE="$PROJECT_ROOT/packaging/release.toml"
+exec python "${PROJECT_ROOT}/sdk/product.py" build "$@"

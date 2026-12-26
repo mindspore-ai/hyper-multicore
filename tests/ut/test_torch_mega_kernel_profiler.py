@@ -24,13 +24,14 @@ import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 import unittest
 from unittest.mock import patch
 import pytest
 
 from hyper_multicore.diagnostics.common.session import _reset_active_session_for_test
-from hyper_multicore.diagnostics import DiagnosticAction, schedule
+from hyper_multicore.diagnostics import DiagnosticAction, MegaKernelDiagnostics, schedule
+from hyper_multicore.runtime import execute_plan
 from hyper_multicore.diagnostics.profiler import api as torch_profiler
 from hyper_multicore.diagnostics.profiler.cycle_trace import _thread_metadata_events
 from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments
@@ -222,22 +223,27 @@ def test_annotation_failures_keep_base_trace_at_pending_limit():
     runtime = _FakeRuntime()
     profiler = torch_profiler.profile(detailed_task_names=True, max_pending_calls=1)
 
-    def capture_failed(granularity):
+    def capture_failed(granularity: str) -> None:
+        """Simulate missing invocation metadata."""
         del granularity
         raise ValueError("missing Wave metadata")
 
-    def annotate_failed(granularity):
+    def annotate_failed(granularity: str) -> Callable[[dict], None]:
+        """Return an annotator which fails after a partial edit."""
         del granularity
-        def annotate(trace):
+        def annotate(trace: dict) -> None:
+            """Fail after editing one event."""
             next(item for item in trace["traceEvents"] if item["ph"] == "X")["name"] = "Partial"
             raise ValueError("invalid Wave membership")
 
         return annotate
 
-    def capture_succeeded(granularity):
+    def capture_succeeded(granularity: str) -> Callable[[dict], None]:
+        """Return a valid trace annotator."""
         assert granularity == "task"
 
-        def annotate(trace):
+        def annotate(trace: dict) -> None:
+            """Label the recorded tile."""
             event = next(item for item in trace["traceEvents"] if item["ph"] == "X")
             event["name"] += "_tile_6"
 
@@ -358,6 +364,79 @@ class TestTorchMegaKernelProfiler(unittest.TestCase):
     def tearDown(self) -> None:
         """Reset the process-local diagnostic session after each test."""
         _reset_active_session_for_test()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_trace_callback_uses_ordinary_launch(self):
+        """Feature: Reentrant execution during trace export.
+        Description: Run a model from the callback at a step boundary and at context exit.
+        Expectation: Both use ordinary arguments without consuming or recycling a pending buffer.
+        """
+        ordinary = LaunchArguments(None, None, object(), None)
+        context = SimpleNamespace(ordinary_arguments=lambda: ordinary)
+        actions = []
+
+        def export(session: torch_profiler.ProfilerSession) -> None:
+            """Record each callback's actual execution path."""
+            with session.prepare_call(context) as nested:
+                actions.append(nested.arguments is ordinary)
+            with self.assertRaisesRegex(RuntimeError, "capture cleanup"):
+                session.acquire_call(_FakeRuntime(), None, "forward")
+
+        with patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True), \
+                patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")) as reserve, \
+                torch_profiler.profile(schedule=schedule(wait=0, warmup=0, active=1), on_trace_ready=export) as session:
+            session.acquire_call(_FakeRuntime(), None, "forward").complete()
+            session.step()
+            self.assertTrue(session.should_prepare_call())
+            session.acquire_call(_FakeRuntime(), None, "backward").complete()
+        self.assertEqual(actions, [True, True])
+        self.assertEqual(reserve.call_count, 1)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_wait_failure_retains_buffer_until_verified_retry(self):
+        """Feature: Profile storage lifetime.
+        Description: Fail synchronization both on exit and when another session tries to recover.
+        Expectation: No release or read until a successful wait, even across different sessions.
+        """
+        buffer = _FakeProfileBuffer(b"1000")
+        npu = _FakeNpu()
+        primary = ValueError("model failure")
+        with patch.object(torch_profiler.torch, "npu", npu, create=True), \
+                patch.object(torch_profiler.torch, "empty", return_value=buffer), \
+                patch.object(npu, "synchronize", side_effect=[RuntimeError("wait"), RuntimeError("retry"), None]):
+            with self.assertRaises(ValueError) as error:
+                with torch_profiler.profile() as profiler:
+                    profiler.acquire_call(_FakeRuntime(), None, "forward").complete()
+                    raise primary
+            self.assertIs(error.exception, primary)
+            self.assertIsNone(_get_active_session())
+            self.assertFalse(buffer.storage.released)
+            with self.assertRaisesRegex(RuntimeError, "retry"):
+                with torch_profiler.profile():
+                    self.fail("unconfirmed device work must block another capture")
+            self.assertIsNone(_get_active_session())
+            self.assertEqual(buffer.storage.resize_calls, 0)
+            with torch_profiler.profile():
+                self.assertTrue(buffer.storage.released)
+            self.assertEqual(buffer.storage.resize_calls, 1)
+            self.assertEqual(buffer.cpu_calls, 0)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_invalid_tags_rejected_before_reservation(self):
+        """Feature: Profile input validation.
+        Description: Provide invalid tags and a failing cleanup callback.
+        Expectation: Preserve the tag error without allocating a buffer or cancelling a launch.
+        """
+        with torch_profiler.profile() as profiler, \
+                patch.object(profiler, "acquire_call") as reserve:
+            reserve.return_value.cancel.side_effect = RuntimeError("cleanup")
+            for tags in ({"bad": 1}, {1: "bad"}, ["bad"]):
+                with self.assertRaisesRegex(TypeError, "tags"):
+                    profiler.prepare_call(SimpleNamespace(tags=tags))
+            reserve.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -746,3 +825,64 @@ def test_invalid_capture_mode_is_rejected():
 def test_capture_mode_is_preserved_by_session(mode):
     """Keep the selected mode throughout the session."""
     assert torch_profiler.profile(capture_mode=mode).capture_mode == mode
+
+
+def test_cpu_and_npu_profiles_with_same_id_have_separate_buffers():
+    """A drained CPU call must neither fence NPU 0 nor supply its next buffer."""
+    host, device = _FakeRuntime(), _FakeRuntime()
+    host.device = torch_profiler.torch.device("cpu")
+    npu = _FakeNpu()
+    buffers = [_FakeProfileBuffer(b"1000"), _FakeProfileBuffer(b"2000")]
+    with (patch.object(torch_profiler.torch, "npu", npu, create=True),
+          patch.object(torch_profiler.torch, "empty", side_effect=buffers),
+          torch_profiler.profile(max_pending_calls=1) as session):
+        session.acquire_call(host, None, "forward").complete()
+        with session.acquire_call(device, None, "forward") as call:
+            assert not npu.synchronized_devices
+            assert call.diagnostic_buffer is buffers[1]
+            call.cancel()
+        assert npu.synchronized_devices == [0]
+    assert all(buffer.storage.resize_calls == 1 for buffer in buffers)
+
+
+@pytest.mark.parametrize("wait_fails", [False, True])
+def test_failed_submission_retains_active_buffer_until_completion(wait_fails):
+    """A callback can enqueue a device writer before raising. Never recycle its storage early."""
+    buffer = _FakeProfileBuffer(b"1000")
+    npu = _FakeNpu()
+    runtime = _FakeRuntime()
+    runtime.parameter_count = 0
+    primary = ValueError("after submit")
+    order = []
+
+    def submit(config: Any, events: Any, storage: Any) -> None:
+        """Model a writer queued before a second operation fails."""
+        del config, events
+        assert storage is buffer
+        order.append("submitted")
+        raise primary
+
+    def wait(device: int) -> None:
+        """Observe the release order even when the device wait fails."""
+        assert device == runtime.device_id
+        assert not buffer.storage.released
+        order.append("wait")
+        if wait_fails and order.count("wait") < 3:
+            raise RuntimeError("still writing")
+
+    with (patch.object(torch_profiler.torch, "npu", npu, create=True),
+          patch.object(torch_profiler.torch, "empty", return_value=buffer),
+          patch.object(torch_profiler, "_PreparedProfileRuntime", return_value=runtime),
+          patch.object(npu, "synchronize", side_effect=wait)):
+        with pytest.raises(ValueError) as error, torch_profiler.profile():
+            execute_plan(MegaKernelDiagnostics(runtime), submit, (), direction="forward")
+        assert error.value is primary and _get_active_session() is None
+        assert order == ["submitted", "wait"]
+        if wait_fails:
+            assert not buffer.storage.released
+            with pytest.raises(RuntimeError, match="still writing"), torch_profiler.profile():
+                pytest.fail("Must not reopen while the previous writer may still be running")
+            assert not buffer.storage.released
+            with torch_profiler.profile():
+                assert buffer.storage.released
+        assert buffer.storage.resize_calls == 1

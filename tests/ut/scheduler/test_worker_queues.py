@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Exercise the real Python/C++ queue ABI, coverage and uneven per-worker schedules."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 import ctypes
 import struct
 
@@ -22,8 +25,11 @@ from hyper_multicore.scheduler.runtime import allocate_runtime_config, serialize
 from hyper_multicore.scheduler.worker_queues import install_strided_worker_queues, install_worker_queues
 from tests.ut.scheduler import test_runtime_serialization as abi
 
+if TYPE_CHECKING:
+    from hyper_multicore.scheduler import RuntimeConfigC
 
-def configuration():
+
+def configuration() -> RuntimeConfigC:
     """Build a mixed Cube and Vector runtime fixture."""
     cfg = allocate_runtime_config(16, num_workers=4)
     cfg.task_num = 6

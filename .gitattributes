@@ -1,3 +1,3 @@
 * text=auto eol=lf
 *.patch -text
-hyper_multicore/ops/patches/*.patch -whitespace
+sdk/third_party/patches/compute/*.patch -whitespace

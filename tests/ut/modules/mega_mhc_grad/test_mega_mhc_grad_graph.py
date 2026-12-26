@@ -28,13 +28,13 @@ from hyper_multicore.modules.mega_mhc_grad.graph import (
     resolve_grad_token_tile,
 )
 from hyper_multicore.scheduler.builder import build_runtime_config
+from hyper_multicore.scheduler.runtime import validate_runtime_queues
 from hyper_multicore.scheduler.config import (
     ATOMIC_ADD_VALUE_LEN,
     FAST_DEPENDENCY_POLL_INTERVAL_US,
     MIN_EVENT_CAPACITY,
     TaskAiCoreType,
     TaskType,
-    _validate_runtime_task_queues,
 )
 from tests.common.mark_utils import arg_mark
 
@@ -333,7 +333,7 @@ class TestMegaMhcGradGraph(unittest.TestCase):
                 )
                 config = build_runtime_config(graph, topology, num_cube_cores=NUM_CUBE_CORES)
                 order_vector_tasks_by_stage(config)
-                _validate_runtime_task_queues(config, config.event_capacity)
+                validate_runtime_queues(config)
                 final = max(task.trigger_event for task in config.all_tasks[:config.task_num]
                             if task.trigger_event < MIN_EVENT_CAPACITY)
                 self.assertLessEqual(final + ATOMIC_ADD_VALUE_LEN, MIN_EVENT_CAPACITY)

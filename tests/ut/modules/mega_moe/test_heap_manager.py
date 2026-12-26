@@ -212,7 +212,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         """Reserve both cold owners atomically and reuse their identities afterwards."""
         ordinary, virtual, bank = {}, {}, {"kind": "expert_bank"}
         manager = self._manager_with_reservation(ordinary, self._layout(1024, 128, "ordinary"))
-        manager._runtime_attached = True
+        with patch.object(shmem, "acquire"):
+            self.assertTrue(manager.attach_runtime())
         reservations = ((virtual, self._layout(4 * 1024**2, 512, "virtual")),
                         (bank, self._layout(4 * 1024**2, 2, "bank")))
         with patch.object(shmem, "_restart", side_effect=self._cpu_restart) as restart:
@@ -231,7 +232,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         for shortfall in (0, page):
             with self.subTest(shortfall=shortfall):
                 manager, workspace, _ = self._automatic_workspace("push")
-                manager._runtime_attached = True
+                with patch.object(shmem, "acquire"):
+                    self.assertTrue(manager.attach_runtime())
                 home = manager.entries[0]
                 exact = _workspace_layout(home.specification, torch.bfloat16, required, tokens)
                 desired = _workspace_layout(home.specification, torch.bfloat16, preferred, tokens)
@@ -266,7 +268,7 @@ class TestMegaMoeHeapManager(unittest.TestCase):
             element_size=lambda: 2,
         )
         self.root_group = object()
-        self.root_patch = patch.object(_lifecycle, "root_members", return_value=(0,))
+        self.root_patch = patch.object(shmem, "root_members", return_value=(0,))
         self.dist = SimpleNamespace(
             is_initialized=Mock(return_value=True),
             get_world_size=Mock(return_value=1),
@@ -436,9 +438,11 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         self.assertEqual(release.call_count, 2)
 
         first = _get_heap_manager(None, self.reference)
-        first._runtime_attached = True
+        with patch.object(shmem, "acquire"):
+            first.runtime.acquire(2 * 1024**2)
         self.assertIs(_get_heap_manager(None, self.reference), first)
-        first._runtime_attached = False
+        with patch.object(shmem, "release"):
+            first.detach_runtime()
         self.assertIsNot(_get_heap_manager(None, self.reference), first)
 
     def test_lazy_replica_influences_first_runtime_acquisition(self) -> None:
@@ -468,7 +472,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
             tuple(zip(specifications, current_layouts)),
             allow_resize=True,
         )
-        manager._runtime_attached = True
+        with patch.object(shmem, "acquire"):
+            self.assertTrue(manager.attach_runtime())
         push_spec = MegaMoeSpec(local_num_tokens=2, hidden_size=4, intermediate_size=2, num_experts=2, top_k=1,
                                initial_capacity_factor=None, receive_capacity=1, ep_size=1, ep_group=None,
                                rank_id=0, num_cube_cores=24)

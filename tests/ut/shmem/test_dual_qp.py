@@ -206,13 +206,14 @@ def test_actual_dual_qp_request_batching(tmp_path):
     stub = tmp_path / 'data_plane'
     stub.mkdir()
     (stub / 'rma.h').write_text(STUB, encoding='utf-8')
-    headers = Path('hyper_multicore/shmem/ccsrc/data_plane')
-    header = native_source(headers / 'dual_qp_rma.h', stub)
-    for name in ('dual_qp_split.h', 'udma_gather.h'):
-        native_source(headers / name, stub)
+    headers = Path('sdk/include/hmc_sdk/comm/data_plane')
+    for name in ('dual_qp_rma.h', 'dual_qp_split.h', 'udma_gather.h'):
+        header = native_source(headers / name, stub)
+        if header.parent != stub:
+            shutil.copy2(header, stub)
     source = tmp_path / 'test.cpp'
     source.write_text(PROGRAM, encoding='utf-8')
     output = tmp_path / 'test'
     subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(tmp_path),
-                    '-I', str(header.parent.parent), str(source), '-o', str(output)], check=True)
+                    str(source), '-o', str(output)], check=True)
     subprocess.run([str(output)], check=True, timeout=15)

@@ -1,2 +1,4 @@
 # Ascend TQue::EnQue is an SDK API, already allowed by the root .codespellrc.
 enque
+# AscendC TopKInfo field in the CANN API.
+outter

@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Immutable launch bounds must not retain a previous invocation's operands."""
+from __future__ import annotations
+
+from typing import Any, Iterator, Sequence
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
@@ -71,7 +74,6 @@ def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, d
     cache[next(iter(cache))] = descriptor, producer, ready
     resources = SimpleNamespace(launch_cache=cache, workspace=SimpleNamespace(lease_stream=consumer))
     plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
-    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: False)
     monkeypatch.setattr(execution, 'launch_mxfp8_experts', Mock())
     # Test the descriptor hand-off directly, without launching an NPU kernel.
     # pylint: disable-next=protected-access
@@ -222,7 +224,10 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     diagnostic = torch.empty(64, dtype=torch.uint8)
 
     @contextmanager
-    def diagnostic_call(parameters, **_):
+    def diagnostic_call(selected_session: Any, context: Any) -> Iterator[SimpleNamespace]:
+        """Supply the profiled runtime to the launch."""
+        assert selected_session is session
+        parameters = context.parameters
         # Profile metadata has independent storage but identical ABI byte bounds.
         assert parameters[-4] is normal
         yield SimpleNamespace(runtime_config_tensor=profiled, event_counters=events,
@@ -232,17 +237,22 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
                               host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan(),
                                                    shared_buffer_names=(), replica_replay=False),
-                              diagnostics=SimpleNamespace(launch=diagnostic_call))
+                              diagnostics=SimpleNamespace(_runtime=None, _prepare_call=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)
     enabled = False
     calls = []
 
-    def submit(buffers, config, counters, trace, descriptor, **_):
+    def submit(
+        buffers: Sequence, config: torch.Tensor, counters: torch.Tensor, trace: torch.Tensor,
+        descriptor: Any, **_: Any,
+    ) -> None:
+        """Record the submitted buffers and descriptor."""
         assert counters is events
         calls.append((buffers[0], config, trace, descriptor))
 
-    monkeypatch.setattr(execution, 'mx_profile_capture_enabled', lambda: enabled)
+    session = SimpleNamespace(should_prepare_call=lambda: enabled)
+    monkeypatch.setattr('hyper_multicore.diagnostics.api._get_active_session', lambda *_: session)
     monkeypatch.setattr(execution, 'launch_mxfp8_experts', submit)
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
     first, fresh, larger = torch.empty(64), torch.ones(64), torch.empty(65)

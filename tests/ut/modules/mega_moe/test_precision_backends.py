@@ -42,7 +42,7 @@ def test_one_frontend_dispatches_without_owning_external_weights(precision):
         route = object()
         with (patch.object(experts_module, 'prepare_expert_invocation', return_value=nullcontext(route)) as prepare,
               patch.object(layer, '_validate_forward_inputs', return_value=(flat, roots)),
-              patch.object(layer, '_get_execution_resources', return_value=resources),
+              patch.object(layer, 'execution_resources', return_value=resources),
               patch.object(torch.npu, 'is_current_stream_capturing', return_value=False),
               patch.object(backend, 'forward', return_value=object()) as forward):
             result = layer(hidden, ids, probs, tokens_per_expert=counts, expert_weights=roots)

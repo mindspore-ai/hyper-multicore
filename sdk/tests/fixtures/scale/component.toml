@@ -1,0 +1,43 @@
+namespace = "acme"
+name = "scale"
+version = "1.0.0"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = ["core"]
+exports = [{public_name="scale", module="acme_scale", symbol="scale"}]
+
+[sources]
+host = ["host/op.cpp"]
+device = ["device/scale.cpp"]
+python = ["host/plan.py"]
+include_dirs = ["include"]
+
+[[programs]]
+entry = "scale"
+executor = "queued"
+layout = "runtime-v1"
+host_entry = "AcmeScale"
+device_entry = "acme_scale_kernel"
+protocol = "local"
+diagnostics = ["cycle"]
+ports = [
+  {name="x", access="read", dtype="fp32", shape=["M","N"], layout="ND", alignment_bytes=4},
+  {name="alpha", access="read", dtype="fp32", shape=[], layout="scalar", alignment_bytes=4},
+  {name="y", access="write", dtype="fp32", shape=["M","N"], layout="ND", alignment_bytes=4}
+]
+
+[[programs.primitives]]
+name = "scale_tile"
+version = 1
+device_impl = "ScaleTile"
+
+[[programs.tasks]]
+local_id = 101
+name = "ScaleRows"
+version = 1
+ports = ["x", "alpha", "y"]
+primitives = ["scale_tile"]
+resources = {vector=1}
+lower = "plan.lower_rows"
+device_impl = "ScaleRows"
+completion = "worker"

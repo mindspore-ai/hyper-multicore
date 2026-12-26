@@ -8,7 +8,7 @@ build/
 !tests/ut/build/
 dist/
 *.egg-info/
-hyper_multicore/build_info.json
+!sdk/src/hmc_sdk/build/
 *.so
 *.so.*
 *.pyd

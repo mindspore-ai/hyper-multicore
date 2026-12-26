@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 #define __aicore__
-#include "hyper_multicore/ops/runtime/worker_ready_queue.h"
+#include "runtime/worker_ready_queue.h"
 
 struct Queue {
   std::vector<uint32_t> executed;

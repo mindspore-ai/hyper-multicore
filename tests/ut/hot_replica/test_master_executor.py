@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import bank as bank_module
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import pipeline as pipeline_module, resources as mega_moe_adapter
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import _get_mega_bank
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import (
@@ -261,3 +262,53 @@ def test_replica_copy_streams_are_reused_across_rotating_peers() -> None:
     assert wait_credit.call_count == 6
     assert [call.args[0] for call in npu.stream.call_args_list] == [lanes[0], lanes[1], lanes[0]] * 2
     assert [call.args[2] for call in put.call_args_list] == [peer for peer in range(1, 7) for _ in range(4)]
+
+
+@pytest.mark.parametrize("failure", ["put", "create", "record", "publish"])
+def test_publication_failure_quarantines_bank_until_all_lanes_drain(failure):
+    """Drive the real lease and copy path, including failed claim and close retries."""
+    hidden = torch.empty((0, 16), dtype=torch.bfloat16)
+    manager = _HeapManager(None, hidden)
+    with (patch("torch.distributed.get_rank", return_value=0),
+          patch("torch.distributed.get_world_size", return_value=2)):
+        pool = SharedExpertPool(hidden, None, 1, 16, 1, "EOI", root=manager, access=manager.access, pipeline=True)
+    pool.weights = (torch.zeros((2, 4)), torch.zeros((2, 2)))
+    pool.completion_event = Mock()
+    pool.pipeline.storage = torch.zeros(pool.pipeline.signal_words, dtype=torch.int32)
+    placement = SimpleNamespace(borrowed_capacity=1, copies_by_rank=((-1,), (0,)))
+    binding = ExpertWeightBinding(pool, placement, "EOI", execution_mode=ReplicaExecutionMode.FP32_BAND)
+    error = ValueError("interrupted")
+    lane, compute, done = Mock(), Mock(), Mock()
+    if failure == "record":
+        done.record.side_effect = error
+    deps = [Mock(), error if failure == "create" else done, error if failure == "publish" else Mock()]
+    npu = SimpleNamespace(Stream=Mock(return_value=lane), Event=Mock(side_effect=deps),
+                          current_stream=Mock(return_value=compute), stream=Mock(side_effect=lambda _: nullcontext()))
+    waiter = done if failure == "publish" else lane
+    waiter.synchronize.side_effect = RuntimeError("busy")
+    with (patch.object(torch, "npu", npu, create=True), patch.object(torch.Tensor, "record_stream"),
+          patch.object(pipeline_module.shmem, "wait_signal"),
+          patch.object(pipeline_module, "_put_sdma", side_effect=[None, error] if failure == "put" else None) as put,
+          patch.object(pipeline_module, "_words_tensor", return_value=torch.zeros(4, dtype=torch.uint8))):
+        with pytest.raises(ValueError) as caught:
+            binding.acquire(pool.weights)
+        assert put.called and caught.value is error and "busy" in str(error.__cause__)
+        assert pool.in_use and pool.leased_banks
+        with pytest.raises(RuntimeError, match="busy"):
+            pool.claim("EOI")
+        with pytest.raises(RuntimeError, match="busy"):
+            pool.release()
+        with pytest.raises(RuntimeError, match="busy"):
+            pool.close()
+        other = SimpleNamespace(root=manager, access=manager.access)
+        with (pytest.raises(RuntimeError, match="busy"),
+              bank_module._ordered_transfers(other)):  # pylint: disable=protected-access
+            pytest.fail("A second bank submitted before the failed transfer completed")
+        pool.completion_event.record.assert_not_called()
+        waiter.synchronize.side_effect = None
+        assert pool.can_close()
+        compute.synchronize.assert_called_once()
+        pool.completion_event.record.assert_called_once_with(compute)
+        assert not pool.in_use and not pool.leased_banks
+        pool.claim("EOI")
+        pool.release()

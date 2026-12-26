@@ -1,0 +1,176 @@
+{
+  "shmem": {
+    "lock": "shmem",
+    "paths": [],
+    "required_files": [
+      "shmem/data_plane/rma.h",
+      "shmem/data_plane/sync.h",
+      "shmem/data_plane/dual_qp_rma.h",
+      "shmem/data_plane/dual_qp_split.h"
+    ]
+  },
+  "gmm": {
+    "lock": "ops_transformer.gmm",
+    "paths": [
+      "gmm/grouped_matmul/op_kernel"
+    ],
+    "patches": [
+      "grouped_matmul"
+    ],
+    "exports": {
+      "kernel": "gmm/grouped_matmul/op_kernel"
+    }
+  },
+  "permute_grad": {
+    "lock": "ops_transformer.gmm",
+    "paths": [
+      "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
+    ],
+    "patches": [
+      "moe_token_permute_grad"
+    ],
+    "exports": {
+      "kernel": "moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h"
+    }
+  },
+  "swiglu": {
+    "lock": "ops_nn.common",
+    "paths": [
+      "activation/swi_glu/op_kernel",
+      "activation/swi_glu_grad/op_kernel",
+      "common/inc/op_kernel"
+    ],
+    "patches": [
+      "swi_glu",
+      "swiglu_grad"
+    ],
+    "exports": {
+      "forward": "activation/swi_glu/op_kernel",
+      "backward": "activation/swi_glu_grad/op_kernel",
+      "grad_vector": "activation/swi_glu_grad/op_kernel/arch35",
+      "headers": "common/inc/op_kernel"
+    }
+  },
+  "rms_norm": {
+    "lock": "ops_nn.common",
+    "paths": [
+      "norm/rms_norm/op_kernel",
+      "norm/rms_norm_grad/op_kernel"
+    ],
+    "patches": [
+      "rms_norm"
+    ],
+    "exports": {
+      "forward": "norm/rms_norm/op_kernel",
+      "backward": "norm/rms_norm_grad/op_kernel"
+    }
+  },
+  "linear_index": {
+    "lock": "ops_nn.common",
+    "paths": [
+      "index/linear_index/op_host/op_api"
+    ],
+    "patches": [],
+    "exports": {
+      "api": "index/linear_index/op_host/op_api"
+    }
+  },
+  "situ": {
+    "lock": "ops_nn.situ",
+    "paths": [
+      "activation/situ_glu/op_kernel",
+      "activation/situ_glu_grad/op_kernel"
+    ],
+    "exports": {
+      "situ_glu": "activation/situ_glu/op_kernel/situ_glu.hpp",
+      "situ_glu_grad": "activation/situ_glu_grad/op_kernel/situ_glu_grad.hpp"
+    }
+  },
+  "sinkhorn": {
+    "lock": "ops_transformer.mhc",
+    "paths": [
+      "common/include",
+      "mhc/mhc_post/op_kernel/arch22",
+      "mhc/mhc_post_backward/op_kernel/arch22",
+      "mhc/mhc_pre_sinkhorn/op_kernel",
+      "mhc/mhc_pre_sinkhorn/op_host/op_tiling",
+      "mhc/mhc_pre_sinkhorn_backward/op_kernel/arch22",
+      "mhc/mhc_pre_sinkhorn_backward/op_host/op_tiling"
+    ],
+    "exports": {
+      "common": "common/include",
+      "post": "mhc/mhc_post/op_kernel/arch22",
+      "pre": "mhc/mhc_pre_sinkhorn/op_kernel",
+      "pre_tiling": "mhc/mhc_pre_sinkhorn/op_host/op_tiling",
+      "post_grad": "mhc/mhc_post_backward/op_kernel/arch22",
+      "pre_grad": "mhc/mhc_pre_sinkhorn_backward/op_kernel",
+      "pre_grad_tiling": "mhc/mhc_pre_sinkhorn_backward/op_host/op_tiling"
+    }
+  },
+  "blaze": {
+    "lock": "ops_tensor",
+    "paths": [
+      "include/blaze"
+    ],
+    "exports": {
+      "headers": "include/blaze"
+    }
+  },
+  "mx_grad": {
+    "lock": "ops_nn.mxfp8_swiglu_grad",
+    "paths": [
+      "activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35"
+    ],
+    "exports": {
+      "swiglu_backward_group_quant_with_dual_axis": "activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35"
+    }
+  },
+  "mx_quant": {
+    "lock": "ops_nn.mxfp8",
+    "paths": [
+      "common/inc/op_kernel",
+      "quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35",
+      "quant/dynamic_mx_quant/op_kernel/arch35",
+      "quant/anti_mx_quant/op_kernel/arch35",
+      "quant/swiglu_backward_mx_quant_with_dual_axis/op_kernel/arch35",
+      "activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35",
+      "matmul/quant_batch_matmul_v3/op_kernel/arch35"
+    ],
+    "overlay": [
+      "mx_grad"
+    ],
+    "exports": {
+      "headers": "common/inc/op_kernel",
+      "dynamic_mx_quant_with_dual_axis": "quant/dynamic_mx_quant_with_dual_axis/op_kernel/arch35",
+      "dynamic_mx_quant": "quant/dynamic_mx_quant/op_kernel/arch35",
+      "anti_mx_quant": "quant/anti_mx_quant/op_kernel/arch35",
+      "swiglu_backward_mx_quant_with_dual_axis": "quant/swiglu_backward_mx_quant_with_dual_axis/op_kernel/arch35",
+      "swiglu_group_quant_with_dual_axis": "activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35",
+      "qbmm_mx_without_batch_tensor_api_blaze": "matmul/quant_batch_matmul_v3/op_kernel/arch35/qbmm_mx_without_batch_tensor_api_blaze.h",
+      "qbmm_mx_l0c_pingpong": "matmul/quant_batch_matmul_v3/op_kernel/arch35/qbmm_mx_l0c_pingpong.h",
+      "quant_batch_matmul_v3_tiling_data": "matmul/quant_batch_matmul_v3/op_kernel/arch35/quant_batch_matmul_v3_tiling_data.h",
+      "swiglu_backward_group_quant_with_dual_axis": "activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35"
+    }
+  },
+  "token_permute": {
+    "lock": "ops_transformer.token_permute",
+    "paths": [
+      "moe/moe_init_routing_v2_grad/op_kernel/arch35",
+      "moe/moe_init_routing_v2/op_kernel/arch35"
+    ],
+    "exports": {
+      "inverse": "moe/moe_init_routing_v2_grad/op_kernel/arch35",
+      "forward": "moe/moe_init_routing_v2/op_kernel/arch35"
+    }
+  },
+  "common_headers": {
+    "lock": "ops_transformer.mhc",
+    "paths": [
+      "common/include"
+    ],
+    "patches": [],
+    "exports": {
+      "include": "common/include"
+    }
+  }
+}

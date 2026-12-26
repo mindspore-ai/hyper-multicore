@@ -186,3 +186,53 @@ def test_mx_replica_separate_route_order(cores, monkeypatch):
     assert op.call_args.kwargs["expert_order"] is bool(cores)
     assert actual is (order if cores else None)
     assert records.numel() == 8 and wire[:, 2].eq(1).all()
+
+
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_prefetch_record_failure_fences_reuse_and_close(pool, body_fails):
+    """Retain the consuming stream until a successful drain, preserving the launch error."""
+    bank, stream = pool
+    prefetch = bank.prefetch
+    args = ((_physical(32), _physical(64)), _placement(2))
+    failure = RuntimeError("record failed")
+    prefetch.consumed.record.side_effect = failure
+    with pytest.raises(ValueError if body_fails else RuntimeError, match="launch" if body_fails else "record") as error:
+        with prefetch.lease(*args, backward=False):
+            if body_fails:
+                raise ValueError("launch failed")
+    if body_fails:
+        assert error.value.__cause__ is failure
+    assert not prefetch.leased
+    torch.npu.current_stream.return_value = MagicMock()
+    stream.synchronize.side_effect = RuntimeError("drain failed")
+    with pytest.raises(RuntimeError, match="drain failed"):
+        with prefetch.lease(*args, backward=True):
+            pytest.fail("unsafe reuse")
+    with pytest.raises(RuntimeError, match="drain failed"):
+        prefetch.wait_for_release()
+    stream.synchronize.side_effect = None
+    prefetch.wait_for_release()
+    assert stream.synchronize.call_count == 3
+    prefetch.consumed.synchronize.assert_not_called()
+    prefetch.consumed.record.side_effect = None
+    with prefetch.lease(*args, backward=True):
+        pass
+    prefetch.wait_for_release()
+    prefetch.consumed.synchronize.assert_called_once_with()
+    assert stream.synchronize.call_count == 3
+
+
+def test_prefetch_staging_failure_keeps_readers_fenced(pool, monkeypatch):
+    """A command can enqueue work before failing, even before the caller enters the body."""
+    bank, stream = pool
+    prefetch = bank.prefetch
+    stage = MagicMock(side_effect=RuntimeError("staging failed"))
+    monkeypatch.setattr(multicore_ops, "stage_mx_replica", stage)
+    with pytest.raises(RuntimeError, match="staging failed"):
+        with prefetch.lease((_physical(32), _physical(64)), _placement(2), backward=False, indexed=True):
+            pytest.fail("staging should have failed")
+    assert not prefetch.leased
+    prefetch.consumed.record.assert_called_once_with(stream)
+    prefetch.wait_for_release()
+    prefetch.consumed.synchronize.assert_called_once_with()
+    stream.synchronize.assert_not_called()

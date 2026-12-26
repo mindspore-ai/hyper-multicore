@@ -1,0 +1,164 @@
+namespace = "hyper_multicore"
+name = "mega_mhc"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = ["rms_norm", "sinkhorn"]
+runtime_files = ["_wire_mhc.inc", "_task_labels_mhc.json"]
+exports = [{public_name="MegaMhc", module="modules.mega_mhc", symbol="MegaMhc"}]
+
+[sources]
+python = [
+    "modules/mega_mhc",
+    "modules/mega_mhc_grad",
+    "modules/mega_mhc_common.py",
+    "torch/mhc.py",
+]
+torch = ["torch/csrc/registration_mhc.cpp", "torch/csrc/mega_mhc.cpp"]
+include_dirs = ["ops/hyper_mega_mhc", "ops/hyper_mega_mhc_grad"]
+
+# Each runtime graph fills the task table for its own worker.
+
+[[programs]]
+entry = "forward"
+executor = "queued"
+layout = "runtime-v1"
+protocol = "local"
+host_entry = "HyperMegaMhc"
+device_entry = "hyper_mega_mhc"
+host_sources = [
+    "ops/hyper_mega_mhc/op_host/hyper_mega_mhc_def.cpp",
+    "ops/hyper_mega_mhc/op_host/hyper_mega_mhc_infershape.cpp",
+    "ops/hyper_mega_mhc/op_host/hyper_mega_mhc_tiling.cpp",
+    "ops/hyper_mega_mhc/op_host/op_api/aclnn_hyper_mega_mhc.cpp",
+    "ops/hyper_mega_mhc/op_host/op_api/hyper_mega_mhc.cpp",
+]
+device_sources = ["ops/hyper_mega_mhc/op_kernel/hyper_mega_mhc.cpp"]
+ports = []
+
+[[programs.tasks]]
+local_id = 107
+name = "TASK_MHC_POST"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteMhcPost"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 108
+name = "TASK_MHC_NORM_CAST"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteMhcNormCast"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 109
+name = "TASK_MHC_PROJECTION"
+version = 1
+ports = []
+resources = { cube = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteMhcProjection"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 112
+name = "TASK_MHC_INPUT_MIX"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteMhcInputMix"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 110
+name = "TASK_MHC_MAPPING"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteMhcMapping"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 111
+name = "TASK_RMS_NORM"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "forward.fill"
+device_impl = "ExecuteRmsNorm"
+completion = "worker"
+
+[[programs]]
+entry = "backward"
+executor = "queued"
+layout = "runtime-v1"
+protocol = "local"
+host_entry = "HyperMegaMhcGrad"
+device_entry = "hyper_mega_mhc_grad"
+host_sources = [
+    "ops/hyper_mega_mhc_grad/op_host/hyper_mega_mhc_grad_def.cpp",
+    "ops/hyper_mega_mhc_grad/op_host/hyper_mega_mhc_grad_infershape.cpp",
+    "ops/hyper_mega_mhc_grad/op_host/hyper_mega_mhc_grad_tiling.cpp",
+    "ops/hyper_mega_mhc_grad/op_host/op_api/aclnn_hyper_mega_mhc_grad.cpp",
+    "ops/hyper_mega_mhc_grad/op_host/op_api/hyper_mega_mhc_grad.cpp",
+]
+device_sources = ["ops/hyper_mega_mhc_grad/op_kernel/hyper_mega_mhc_grad.cpp"]
+ports = []
+
+[[programs.tasks]]
+local_id = 119
+name = "TASK_MHC_GRAD_PREV_A_AND_MAPPING"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "backward.fill"
+device_impl = "ExecuteMhcGradPrevAAndMapping"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 113
+name = "TASK_RMS_NORM_GRAD"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "backward.fill"
+device_impl = "ExecuteRmsNormGrad"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 114
+name = "TASK_MHC_GRAD_PREV_A"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "backward.fill"
+device_impl = "ExecuteMhcPreGrad"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 116
+name = "TASK_MHC_GRAD_PHI_RMS"
+version = 1
+ports = []
+resources = { cube = 1 }
+lower = "backward.fill"
+device_impl = "ExecuteMhcPreGrad"
+completion = "worker"
+
+[[programs.tasks]]
+local_id = 117
+name = "TASK_MHC_GRAD_PREV_X_AND_POST"
+version = 1
+ports = []
+resources = { vector = 1 }
+lower = "backward.fill"
+device_impl = "ExecuteMhcGradPrevXAndPost"
+completion = "worker"

@@ -16,6 +16,8 @@
 
 import unittest
 
+from hyper_multicore.scheduler.builder import build_runtime_config
+from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.scheduler.graph import ComputeGraph, OperatorNode, OpType, SplitSpec
 
 
@@ -71,3 +73,32 @@ class TestComputeGraph(unittest.TestCase):
         graph.add_edge("second", "dependency")
         with self.assertRaisesRegex(ValueError, "cycle"):
             graph.topological_sort()
+
+    def test_rank_fill_only_needs_declared_resources_and_rank_reset(self):
+        """A custom rank builder need not model an expert topology."""
+        visits = []
+
+        class Partition:
+            """Component-specific rank state with no expert fields."""
+
+            group_count = 4
+            rank = None
+
+            def prepare_rank(self, rank_id: int) -> None:
+                """Record the rank before filling its nodes."""
+                self.rank = rank_id
+
+            def fill(self, cfg: RuntimeConfigC, op: OperatorNode, state: "Partition") -> None:
+                """Capture the fields visible to a component fill."""
+                visits.append((state.rank, cfg.num_workers, op.name))
+
+        graph = ComputeGraph()
+        partition = Partition()
+        node = self._node("local")
+        node.fill_config = partition
+        graph.add_op(node)
+        graph.propagate_splits(partition)
+        for rank in (3, 1):
+            cfg = build_runtime_config(graph, partition, rank_id=rank, num_cube_cores=2)
+            self.assertEqual(cfg.task_num, 1)
+        self.assertEqual(visits, [(3, 4, "local"), (1, 4, "local")])

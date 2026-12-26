@@ -71,6 +71,32 @@ def _assert_output_dependencies(cfg, spec, buffer_count, shared, fp32):
     return restore, writes
 
 
+def _assert_shared_cube_priority(shared, prioritize_routed, plan, cubes, cfg, fp32):
+    """Check shared and routed Cube priorities for the chosen gradient layout."""
+    if shared and prioritize_routed:
+        stages = [op.name for op in plan.graph.topological_sort() for _ in range(op.task_num)]
+        shared_dx = "shared_dx_partial" if shared == "streamk" else "shared_dx"
+        for lane in range(cubes):
+            split, fifo_begin = worker_queue_bounds(cfg, lane)
+            assert stages[cfg.cube_task_indices[split - 1]] == "dx"
+            candidates = [stages[tid] for tid in cfg.cube_task_indices[split:fifo_begin]]
+            if fp32 or shared == "streamk":
+                first_weight = next(i for i, stage in enumerate(candidates) if stage in ("dw1", "dw2"))
+                assert shared_dx in candidates[:first_weight]
+            else:
+                assert shared_dx not in candidates
+
+
+def _assert_weight_join(prioritize_routed, fp32, cfg, writes):
+    if prioritize_routed and not fp32:
+        join = next(task.trigger_event for task in cfg.all_tasks[:cfg.task_num]
+                    if task.task_type == TaskType.TASK_BEGIN_TASK_GRAPH)
+        routed_writes = [task for task in writes if task.inputs[0].input_position in (6, 18)]
+        assert len(routed_writes) == 2 * cfg.num_workers
+        assert all((task.dependent_event, task.extra_value_0, task.extra_value_1) == (join, join, 1)
+                   for task in routed_writes)
+
+
 @pytest.mark.parametrize("shared", [None, "dense", "streamk"])
 @pytest.mark.parametrize("ep_size", [1, 8])
 @pytest.mark.parametrize("fp32", [False, True])
@@ -96,25 +122,8 @@ def test_backward_epilogue_uses_receive_completion(shared, ep_size, fp32, priori
     _assert_worker_placement_and_bindings(cfg, plan.buffer_count, restore + writes, fp32 and prioritize_routed)
     if shared == "streamk" and not fp32:
         assert plan.buffer_count > 64
-    if shared and prioritize_routed:
-        stages = [op.name for op in plan.graph.topological_sort() for _ in range(op.task_num)]
-        shared_dx = "shared_dx_partial" if shared == "streamk" else "shared_dx"
-        for lane in range(cubes):
-            split, fifo_begin = worker_queue_bounds(cfg, lane)
-            assert stages[cfg.cube_task_indices[split - 1]] == "dx"
-            candidates = [stages[tid] for tid in cfg.cube_task_indices[split:fifo_begin]]
-            if fp32 or shared == "streamk":
-                first_weight = next(i for i, stage in enumerate(candidates) if stage in ("dw1", "dw2"))
-                assert shared_dx in candidates[:first_weight]
-            else:
-                assert shared_dx not in candidates
-    if prioritize_routed and not fp32:
-        join = next(task.trigger_event for task in cfg.all_tasks[:cfg.task_num]
-                    if task.task_type == TaskType.TASK_BEGIN_TASK_GRAPH)
-        routed_writes = [task for task in writes if task.inputs[0].input_position in (6, 18)]
-        assert len(routed_writes) == 2 * cfg.num_workers
-        assert all((task.dependent_event, task.extra_value_0, task.extra_value_1) == (join, join, 1)
-                   for task in routed_writes)
+    _assert_shared_cube_priority(shared, prioritize_routed, plan, cubes, cfg, fp32)
+    _assert_weight_join(prioritize_routed, fp32, cfg, writes)
     validate_mega_kernel_diagnostic_contract(plan.graph, cfg, RUNTIME_INPUT_COUNT)
     assert serialize_runtime_config(cfg)
 

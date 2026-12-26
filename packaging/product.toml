@@ -1,0 +1,18 @@
+name = "hyper-multicore"
+components = ["mega_moe", "mega_mhc", "mega_gate"]
+
+[distribution]
+repository = "mindspore-ai/hyper-multicore"
+summary = "Huawei Ascend SuperNode Megakernel Development Framework Based on Heterogeneous Multi-Core Scheduling"
+repair_full_wheel = true
+
+[api]
+scopes = ["public", "experimental"]
+
+[build]
+preflight = "tests/ut/build/check_build.py"
+source_dirs = ["src", "packaging", "scripts"]
+source_files = ["setup.py", "MANIFEST.in", "build.sh", "requirements.txt", "pyproject.toml",
+                "README.md", "LICENSE", "Third_Party_Open_Source_Software_Notice"]
+description = "README.md"
+requirements = "requirements.txt"

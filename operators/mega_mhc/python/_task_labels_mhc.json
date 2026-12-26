@@ -1,0 +1,13 @@
+{
+  "TASK_MHC_POST": "MhcPost",
+  "TASK_MHC_NORM_CAST": "MhcNormCast",
+  "TASK_MHC_PROJECTION": "MhcProjection",
+  "TASK_MHC_MAPPING": "MhcMapping",
+  "TASK_MHC_INPUT_MIX": "MhcInputMix",
+  "TASK_MHC_GRAD_PREV_A": "MhcGradPrevA",
+  "TASK_MHC_GRAD_MAPPING": "MhcGradMapping",
+  "TASK_MHC_GRAD_PHI_RMS": "MhcGradPhiRms",
+  "TASK_MHC_GRAD_PREV_X_AND_POST": "MhcGradPrevXAndPost",
+  "TASK_MHC_POST_GRAD": "MhcPostGrad",
+  "TASK_MHC_GRAD_PREV_A_AND_MAPPING": "MhcGradPrevAAndMapping"
+}

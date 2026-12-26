@@ -4,6 +4,12 @@
 它完成 Router 的投影与路由，可以独立使用，也可以将路由结果交给 [MegaMoE](mega_moe.md) 执行专家计算。
 correction bias 用于调整专家选择，不作为线性投影 bias，也不加到返回的路由权重中。
 
+## 硬件与梯度路径
+
+`MegaGate` 支持 Atlas A3系列产品。非空 NPU 输入采用 `sqrtsoftplus` 时，Torch 负责投影，原生 Route 计算路由权重和索引。
+损失通过专家输出依赖 `routing_weights` 时，反向调用 RouteGrad 计算一阶梯度。只通过 `logits` 回传时仅走投影反向。
+`softmax`、`sigmoid` 或空输入使用普通 Torch 运算。更换评分函数会改变路由语义。
+
 ## 基本用法
 
 下面是文本路由的完整调用示例，需要可用 NPU；先按[构建与安装](build.md)准备并激活 native payload。
@@ -107,11 +113,11 @@ native 视觉路由还要求它是同一 NPU 上的连续 BOOL Tensor。
 
 ## 自动微分与执行路径
 
-loss 可以经 `logits` 或 `routing_weights` 回传到输入和投影权重。专家索引是离散选择，
+按[梯度路径](#硬件与梯度路径)，loss 可以经 `logits` 或 `routing_weights` 回传到输入和投影权重。专家索引是离散选择，
 correction bias 不通过这条选择路径获得梯度；native 路径也显式 detach 了 bias。
 如模型需要更新 correction bias，应保留原模型相应的更新方法。
 
-以下片段沿用基本示例，演示路由权重参与一阶反向：
+以下片段沿用基本示例，在 Atlas A3系列产品上演示路由权重参与一阶反向。
 
 ```python
 loss = routing_weights.square().mean()
@@ -121,7 +127,7 @@ print(hidden_states.grad.shape, gate.weight.grad.shape)
 
 | 条件 | 路径 | 自动微分范围 |
 | --- | --- | --- |
-| NPU、非空输入、`sqrtsoftplus` | Torch 投影 + native Route/RouteGrad | native Route 仅支持一阶求导，不支持继续对 RouteGrad 求导 |
+| NPU、非空输入、`sqrtsoftplus` | Torch 投影 + native Route/RouteGrad | 路由权重支持一阶求导，不支持继续对 RouteGrad 求导 |
 | `softmax`、`sigmoid`，或非 NPU、空输入 | Torch 实现 | 由所用 Torch 运算的 autograd 支持决定；TopK 索引仍是离散选择 |
 
 投影 MatMul 由 Torch/CANN 选型。诊断配置和采集方法见[诊断指南](diagnostics.md)。

@@ -45,7 +45,7 @@ class TestMegaMoeFunction(unittest.TestCase):
     def test_block_fp8_fx_joint_graph(self):
         """Trace BF16 logical roots with no device kernel or dynamic routing during capture."""
         executor = Mock(precision="block_fp8", apply_probs_before_fc2=True, _planner=None, num_experts=2)
-        executor._resource_group.specification = {
+        executor.resource_specification = {
             "dispatch_mode": "pull",
             "token_reduction": "expert_order_fp32",
         }
@@ -59,7 +59,7 @@ class TestMegaMoeFunction(unittest.TestCase):
                        for shape in ((4, 64), (2, 256, 64), (2, 64, 128))]
         for replay, count in ((True, 13), (False, 18)):
             with self.subTest(recompute=replay):
-                executor._resource_group.specification["recompute"] = SimpleNamespace(
+                executor.resource_specification["recompute"] = SimpleNamespace(
                     permute=replay, activation=replay,
                 )
                 graph = make_fx(_joint, tracing_mode="symbolic")(
@@ -82,11 +82,11 @@ class TestMegaMoeFunction(unittest.TestCase):
     def _check_block_backward(self, executor: Mock, indexed: bool) -> None:
         """Check indexed replay and retained columns after transport fallback."""
         replay = SimpleNamespace(permute=indexed, activation=indexed)
-        executor._resource_group.specification = {"recompute": replay, "dispatch_mode": "pull",
+        executor.resource_specification = {"recompute": replay, "dispatch_mode": "pull",
                                                   "token_reduction": "default"}
         executor._fx_id, executor._fx_handle = register_executor(executor)
         executor.reset_mock()
-        resources = executor._get_execution_resources.return_value
+        resources = executor.execution_resources.return_value
         plan = resources.plan_for_capacity.return_value
         plan.spec = SimpleNamespace(recompute=replay, local_num_tokens=8, receive_capacity=16,
                                     fuse_token_permute=indexed)

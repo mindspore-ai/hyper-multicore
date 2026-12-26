@@ -62,7 +62,7 @@ template<typename T> struct LocalTensor {
 inline void Trap() { throw std::runtime_error("invalid bounded route"); }
 }
 ''')
-    policy = native_source(Path('hyper_multicore/ops/common/mega_moe/route_validation.h'), tmp_path)
+    policy = native_source(Path('operators/mega_moe/native/common/mega_moe/route_validation.h'), tmp_path)
     program = tmp_path / 'validate.cpp'
     program.write_text('#include "' + str(policy) + '"\n' + '''
 #include <iostream>
@@ -106,6 +106,17 @@ int main() {
     return executable
 
 
+def _sample_count_rows(peers, experts, tokens, rng, topk):
+    rows = []
+    for _ in range(peers):
+        counts = [0] * experts
+        for _ in range(tokens):
+            for expert in rng.sample(range(experts), topk):
+                counts[expert] += 1
+        rows.extend([0, tokens, 15, *counts])
+    return rows
+
+
 def _validation_cases():
     """Build inputs covering valid routing and each rejected count condition."""
     rng = random.Random(20261128)
@@ -114,13 +125,7 @@ def _validation_cases():
         experts = peers * local
         for tokens in (0, 1, 127, 257):
             topk = min(experts, 3)
-            rows = []
-            for _ in range(peers):
-                counts = [0] * experts
-                for _ in range(tokens):
-                    for expert in rng.sample(range(experts), topk):
-                        counts[expert] += 1
-                rows.extend([0, tokens, 15, *counts])
+            rows = _sample_count_rows(peers, experts, tokens, rng, topk)
             capacity = max(sum(sum(rows[s * (experts + 3) + 3 + d * local:
                                           s * (experts + 3) + 3 + (d + 1) * local])
                                for s in range(peers)) for d in range(peers))

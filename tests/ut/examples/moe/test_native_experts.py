@@ -15,7 +15,9 @@
 
 """CPU contracts for EP token and optional score reordering."""
 
+import runpy
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,6 +29,14 @@ from tests.common.mark_utils import arg_mark
 
 class TestNativeExpertPermutation(unittest.TestCase):
     """Check observable routing semantics independently of the NPU kernels."""
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_native_reference_import_without_gate(self):
+        """The expert reference is usable without installing a router component."""
+        with patch.dict("sys.modules", {"examples.moe.gate": None}):
+            module = runpy.run_path(str(Path(_native.__file__).parent / "moe/experts.py"))
+        self.assertTrue(issubclass(module["NativeExperts"], torch.nn.Module))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

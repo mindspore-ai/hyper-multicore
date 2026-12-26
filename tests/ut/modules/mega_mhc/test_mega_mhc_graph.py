@@ -23,12 +23,12 @@ from hyper_multicore.modules.mega_mhc.graph import (
     resolve_token_tile,
 )
 from hyper_multicore.scheduler.builder import build_runtime_config
+from hyper_multicore.scheduler.runtime import validate_runtime_queues
 from hyper_multicore.scheduler.config import (
     ATOMIC_ADD_VALUE_LEN,
     MIN_EVENT_CAPACITY,
     TaskAiCoreType,
     TaskType,
-    _validate_runtime_task_queues,
 )
 from tests.common.mark_utils import arg_mark
 
@@ -182,7 +182,7 @@ class TestMegaMhcGraph(unittest.TestCase):
                 self.assertEqual(resolve_token_tile(tokens, 32, 20), expected_tile)
                 graph, topology = build_mega_mhc_graph(tokens, 5120, 20, token_tile=32)
                 config = build_runtime_config(graph, topology, num_cube_cores=20)
-                _validate_runtime_task_queues(config, config.event_capacity)
+                validate_runtime_queues(config)
                 layout = build_event_layout(graph.get_op("mhc_post").task_num)
                 self.assertLessEqual(layout.final + ATOMIC_ADD_VALUE_LEN, MIN_EVENT_CAPACITY)
 

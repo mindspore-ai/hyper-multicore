@@ -25,7 +25,8 @@ attention、dense FFN 和词表输出的普通数学操作复用 `../_transforme
 
 ```bash
 source /path/to/cann/set_env.sh
-source build/native/payload/hyper_multicore/lib/set_env.bash
+export PYTHONPATH="$PWD/build/stage${PYTHONPATH:+:$PYTHONPATH}"
+source build/stage/hyper_multicore/lib/set_env.bash
 python -m examples.mhc.benchmark \
   --output output/mhc_transformer.json
 ```

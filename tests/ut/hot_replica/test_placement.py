@@ -94,7 +94,8 @@ class TestHotReplicaPlacement(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(receive, "_backend", None):
             library = planner_dir.parents[2] / "host/_replica_host.so"
             if (planner_dir / "csrc/replica_planner.cpp").is_file():
-                build = [sys.executable, str(planner_dir / "build.py"), "--phase", "planner", "--output-dir", directory]
+                script = planner_dir.parents[3] / "build_replica.py"
+                build = [sys.executable, str(script), "--phase", "planner", "--output-dir", directory]
                 subprocess.run(build, check=True)
                 library = Path(directory) / library.name
             elif not library.is_file():

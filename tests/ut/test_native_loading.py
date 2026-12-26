@@ -95,9 +95,65 @@ class TestNativeLoading(unittest.TestCase):
                          native_sha256={k: v for k, v in hashes.items() if k.endswith(".so")})
         return replica
 
+    def test_adapter_binds_deployed_product_identity(self) -> None:
+        """Reject a missing or substituted full product before loading any framework library."""
+        product = {"components": ["first", "second"], "sdk_api": "1"}
+        self.index["product"] = product
+        self.index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        self.info["payload_sha256"]["adapters/manifest.json"] = manifest.file_sha256(self.index_path)
+        index = manifest.read_manifest(self.root)
+        manifest.check_integrity(self.root, dict(self.info, product=product), index)
+        for change in ({}, {"product": dict(product, sdk_api="999.0")},
+                       {"product": dict(product, components=["fictional"])}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "identity|SDK API"):
+                manifest.check_integrity(self.root, {**self.info, **change}, index)
+
+    def test_local_product_checks_targets_without_selecting_shmem(self) -> None:
+        """A local adapter still requires a matching target, complete Python closure and ABI."""
+        for path in self.root.rglob("*.so"):
+            if path != self.root / self.variant["torch_so"]:
+                path.unlink()
+        kernel = self.root / "lib/vendors/hyper_multicore_nn/op_impl/ai_core/tbe/kernel"
+        (kernel / "arch35").mkdir(parents=True)
+        index = kernel / "config/ascend950/binary_info_config.json"
+        index.parent.mkdir(parents=True)
+        index.write_text("{}", encoding="utf-8")
+        entry = self.root / "__init__.py"
+        entry.write_text("# selected", encoding="utf-8")
+        product = {"components": ["mega_gate"], "targets": {"arch35": ["ascend950"]}, "providers": {"comm": {}}}
+        self.index.pop("architectures")
+        self.index.update(schema_version=3, **product)
+        self.variant["shmem_so"] = {}
+        self.index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        hashes = {p.relative_to(self.root).as_posix(): manifest.file_sha256(p)
+                  for p in self.root.rglob("*") if p.is_file()}
+        adapter = self.variant["torch_so"]
+        self.info.update(architectures={}, variants=[self.variant], soc_list=["ascend950"],
+                         payload_sha256=hashes, native_sha256={adapter: hashes[adapter]},
+                         **product)
+        local = manifest.read_manifest(self.root)
+        manifest.check_integrity(self.root, self.info, local)
+        with self.assertRaisesRegex(ValueError, "No packaged SHMEM"):
+            manifest.select_shmem_backend(local, 3510)
+        with self.assertRaisesRegex(ValueError, "targets"):
+            manifest.check_integrity(self.root, dict(self.info, targets={}), local)
+        entry.unlink()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            manifest.check_integrity(self.root, self.info, local)
+        index.unlink()
+        with self.assertRaisesRegex(ValueError, "SoC"):
+            manifest.read_manifest(self.root)
+
+    def test_empty_communication_requires_explicit_local_product(self) -> None:
+        """Dropping a declared provider or changing schema alone must not bypass full validation."""
+        for change in ({"architectures": {}}, {"schema_version": 3}, {"components": ["mega_gate"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.index_path.write_text(json.dumps({**self.index, **change}), encoding="utf-8")
+                manifest.read_manifest(self.root)
+
     def test_hot_replica_common_artifacts_are_integrity_checked(self):
         """Reject a replaced shared device kernel or Host Planner before loading."""
-        replica = self._add_hot_replica_artifacts(planner_path=manifest.HOT_REPLICA_HOST_PLANNER)
+        replica = self._add_hot_replica_artifacts(planner_path=manifest.ArtifactLayout.host("_replica_host.so"))
         index = manifest.read_manifest(self.root)
         for artifact in ("kernels", "planner"):
             with self.subTest(artifact=artifact):

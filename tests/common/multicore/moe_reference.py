@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+from typing import Any
 import math
 
 import torch
@@ -42,7 +44,8 @@ class _ReplicatedRows(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, value, group):
+    def forward(ctx: Any, value: torch.Tensor, group: Any) -> torch.Tensor:
+        """Gather all local rows and remember the rank slices."""
         ctx.group = group
         ctx.rank = dist.get_rank(group)
         size = torch.tensor([value.shape[0]], device=value.device, dtype=torch.int64)
@@ -52,7 +55,8 @@ class _ReplicatedRows(torch.autograd.Function):
         return _gather_rows(value, group, ctx.sizes)
 
     @staticmethod
-    def backward(ctx, gradient):
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
+        """Select the gradient slice owned by this rank."""
         start = sum(ctx.sizes[:ctx.rank])
         return gradient.narrow(0, start, ctx.sizes[ctx.rank]).contiguous(), None
 
@@ -61,7 +65,8 @@ class _LocalRows(torch.autograd.Function):
     """Expose local outputs and gather every source's upstream gradient."""
 
     @staticmethod
-    def forward(ctx, value, local_rows, group):
+    def forward(ctx: Any, value: torch.Tensor, local_rows: int, group: Any) -> torch.Tensor:
+        """Select this rank’s output rows."""
         ctx.group = group
         size = torch.tensor([local_rows], device=value.device, dtype=torch.int64)
         sizes = [torch.empty_like(size) for _ in range(dist.get_world_size(group))]
@@ -71,7 +76,8 @@ class _LocalRows(torch.autograd.Function):
         return value.narrow(0, sum(ctx.sizes[:rank]), local_rows).contiguous()
 
     @staticmethod
-    def backward(ctx, gradient):
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
+        """Reassemble gradients for all ranks."""
         return _gather_rows(gradient, ctx.group, ctx.sizes), None, None
 
 
@@ -79,8 +85,9 @@ class _NpuGroupedMatmul(torch.autograd.Function):
     """PTA grouped-GEMM forward and backward for expert references."""
 
     @staticmethod
-    def forward(ctx, tokens, weights, group_list):
-        import torch_npu
+    def forward(ctx: Any, tokens: torch.Tensor, weights: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
+        """Run the reference grouped matmul."""
+        torch_npu = import_module("torch_npu")
 
         ctx.save_for_backward(tokens, weights, group_list)
         return torch_npu.npu_grouped_matmul(
@@ -89,8 +96,9 @@ class _NpuGroupedMatmul(torch.autograd.Function):
         )[0]
 
     @staticmethod
-    def backward(ctx, gradient):
-        import torch_npu
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
+        """Compute input and weight gradients for each group."""
+        torch_npu = import_module("torch_npu")
 
         tokens, weights, group_list = ctx.saved_tensors
         gradient = gradient.contiguous()
@@ -114,7 +122,7 @@ class TorchExperts(nn.Module):
     This deliberately simple implementation is not a throughput competitor.
     """
 
-    def __init__(self, dim: int, hidden_dim: int, num_experts: int, *, group=None):
+    def __init__(self, dim: int, hidden_dim: int, num_experts: int, *, group: Any = None) -> None:
         """Create local expert shards; group is borrowed and never destroyed here."""
         super().__init__()
         self.group = group
@@ -135,7 +143,7 @@ class TorchExperts(nn.Module):
                 nn.init.kaiming_uniform_(global_weight.view(num_experts, -1), a=math.sqrt(5))
                 parameter.copy_(global_weight.narrow(0, rank * local, local))
 
-    def forward(self, hidden, ids, probabilities):
+    def forward(self, hidden: torch.Tensor, ids: torch.Tensor, probabilities: torch.Tensor) -> torch.Tensor:
         """Return local routed outputs; gradients sum into the owning expert shard.
 
         Args:
@@ -156,7 +164,7 @@ class TorchExperts(nn.Module):
             )
         gate_weight, up_weight, down_weight = weights
         if hidden.device.type == "npu":
-            import torch_npu
+            torch_npu = import_module("torch_npu")
 
             packed = torch.cat((gate_weight, up_weight), dim=1).transpose(1, 2)
             routed, mapping = torch_npu.npu_moe_token_permute(hidden, ids.to(torch.int32))
