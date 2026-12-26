@@ -62,7 +62,7 @@ output = experts(
 | `num_experts` | 必填 | 全局路由专家数 E，须能被 EP 组大小整除 |
 | `top_k` | 必填 | 每个 token 选择的专家数 K。MXFP8 使用 FC2 前加权时，输出恢复要求 `top_k ≤ 512` |
 | `ep_group` | `None` | HCCL EP 组。独立单进程可省略。分布式多进程需显式传入 EP 组，包括单成员子组 |
-| `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"` |
+| `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"`、`"block_fp8"` |
 | `preset` | `"aiv_bound"` | [执行预设](#执行预设)。显式传入 `None` 时使用基础配置 |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
 | `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
@@ -99,9 +99,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
-使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 BF16 前向通信时使用基础配置。
-
-使用 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，默认保留 BF16 训练通信。显式指定 `forward_dispatch_dtype="mxfp8"` 可在有界 Push 下使用索引执行器，输出和 dX 始终按 Top8 选择顺序归约。
+使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 或 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 `forward_dispatch_dtype="bf16"` 时使用基础配置。MoonEPPlanner 的输出和 dX 始终按 Top8 选择顺序归约。
 `priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
@@ -434,8 +432,15 @@ MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in
 
 已使用 FX 前反向联合图的模型，在专家模块的 forward 中调用
 `experts.forward_fx(hidden_states, topk_ids, topk_weights, expert_weights=weights)`。
-使用 BF16，选择 FC2 前加权，并关闭 HotReplica。执行器须在图捕获及所有回放期间存活。
+使用 BF16 或 Block FP8，选择 FC2 前加权，并关闭 HotReplica。执行器须在图捕获及所有回放期间存活。
 权重布局沿用[输入与权重](#输入与权重)。
+
+Block FP8 的 FX 入口接收 BF16 EIO 权重，前向和反向分别对权重执行块量化。
+前向算子将路由信息和 FC1（W13 矩阵乘法）的输出作为额外结果，通过 FX 联合图传给反向算子。
+可通过 `MegaMoeRecomputeOptions` 分别启用以下两项重计算，减少前向需要保留的激活显存。
+
+- `permute=True` 时，反向根据保存的路由信息重新执行 Token 排列、Dispatch 和输入列量化。
+- `activation=True` 时，反向复用前向保存的 FC1 输出，重新执行 SwiGLU 和激活量化，无需重算 FC1 矩阵乘法。
 
 ```python
 # 在路由专家模块的 forward 中，self.experts 是预先创建的 MegaMoeExperts。
@@ -657,3 +662,10 @@ scheduler = MegaMoeSchedulerOptions(
     priority=MegaMoePriorityOptions(shared={"forward": "up"}, routed=True),
 )
 ```
+
+### Block FP8 路由专家
+
+Ascend 950 上可设置 `precision="block_fp8"`，复用 MXFP8 执行计划，仅支持路由专家。
+调用方提供 32×32 块量化的 EIO 权重。逻辑形状为 [E,M,N] 时，连续的 E4M3FN
+`qdata` 由前反向共享，前向读取 `scale2` [E,M/64,N,2]，反向读取 `scale1` [E,M,N/64,2]。
+两组 scale 均为 uint8 E8M0，M 和 N 必须是 64 的倍数。

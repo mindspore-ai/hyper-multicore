@@ -20,7 +20,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn, Protocol
@@ -39,6 +39,11 @@ from .spec import (
     _initial_receive_capacity,
 )
 from .workspace import MegaMoeWorkspace, _spec_workspace_bytes
+
+
+def _default_udma_qp_count(specifications: Iterable[Mapping[str, Any]]) -> int | None:
+    """Reserve parallel token and replica queues if any layer on the root uses MXFP8 replicas."""
+    return 8 if any(spec.get("device_replica_planner") for spec in specifications) else None
 
 
 class RestartableSymmetricOwner(Protocol):
@@ -317,7 +322,10 @@ class _HeapManager:
                 return False
             if not self._configured or self.heap_bytes <= 0:
                 raise RuntimeError("SHMEM Heap must reserve a valid layout before attaching the Runtime")
-            shmem.acquire(self.root_group, heap_size_bytes=self.heap_bytes)
+            _lifecycle._acquire(  # pylint: disable=protected-access
+                self.root_group, heap_size_bytes=self.heap_bytes,
+                default_udma_qp_count=_default_udma_qp_count(entry.specification for entry in self.entries),
+            )
             self._runtime_attached = True
             return True
 

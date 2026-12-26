@@ -8,6 +8,7 @@
 - [源码构建](#源码构建)
 - [安装与验证](#安装与验证)
 - [其他构建方式与参数](#其他构建方式与参数)
+- [全量 wheel 的检查与归档](#全量-wheel-的检查与归档)和[手动发布](#手动发布到-pypi)
 - [日志与失败恢复](#日志与失败恢复)
 - [制品与构建参考](#制品与构建参考)
 - [ascend950 MegaMoE 源码构建](#ascend950-megamoe-源码构建)
@@ -123,6 +124,48 @@ bash build.sh --all --jobs 24
 
 正式发布使用框架矩阵中 `reference_cann` 指定的单一配套 CANN 版本。每个 wheel 对应构建时的 Python 主次版本。
 开发构建使用当前激活的 CANN。全量构建会在它与参考版本不同时发出告警。
+
+### 全量 wheel 的检查与归档
+
+`bash build.sh --all` 在首个框架的隔离环境中安装打包工具并调用 auditwheel。
+构建器检查 ABI、构建记录、适配器、原生资源和平台标签，保持原生库的加载位置和内容不变。
+内嵌 README 的仓库链接固定到构建提交，无 Git 记录时回退到 `master`，正式发布必须能核对完整提交号。
+每个构建环境的 `dist/` 只接收最终的 `manylinux_2_34` wheel。日常构建仍使用带本地版本标识的单框架包。
+
+当前发布目标覆盖 CPython 3.10、3.11、3.12 与 aarch64、x86_64。按支持的组合分别构建，在源码目录外[安装验证](#安装与验证)。
+Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。平台标签只表达主机平台约束。
+
+在同一提交的 `unified/<arch>/` 下归档各个 wheel 及其同名 `.sha256` 文件。手动归档时可在各个构建环境生成校验文件。
+
+```bash
+(cd dist && for whl in hyper_multicore-*.whl; do sha256sum "$whl" > "$whl.sha256"; done)
+```
+
+构建和校验不会上传文件。
+
+### 手动发布到 PyPI
+
+管理员先保护 `master` 的发布脚本和工作流，为 GitHub 的 `pypi` 环境设置必需审批人、限制部署来源为 `master`、禁用管理员绕过。
+在 [PyPI 项目设置](https://pypi.org/manage/project/hyper-multicore/settings/publishing/) 添加 GitHub Trusted Publisher，
+指定仓库 `mindspore-ai/hyper-multicore`、工作流 `publish-pypi.yml` 和环境 `pypi`。无需保存 PyPI 令牌。
+
+在主仓 **Actions → Publish selected wheels to PyPI → Run workflow** 选择 `master`，先保留默认勾选的 `dry_run`。
+推送、合并和打标签都不会触发发布。
+
+| 输入 | 填写方式 |
+| --- | --- |
+| `source_ref` | 源码完整的 40 位提交号，或指向该提交的 `v版本号` 标签 |
+| `version` | 包内尚未在 PyPI 使用的公开版本，不含 `v` |
+| `build_url` | 从[构建归档](https://repo.mindspore.cn/mindspore-ai/hyper-multicore/version/)复制所选构建的 `unified/` 目录完整地址。相对路径为 `YYYYMM/YYYYMMDD/<build>_<commit>_newest/unified/`，可省略 `_newest` 后缀。 |
+| `wheels` | 用空格或逗号分隔准确文件名，不带目录或通配符。示例为 `hyper_multicore-VERSION-cp311-cp311-manylinux_2_34_aarch64.whl`，替换 VERSION 为实际版本 |
+
+1. 对照归档的构建和测试记录，核对摘要中的提交号、SoC、CANN 版本和各文件的 SHA-256。
+   预览按选定源码核对源码摘要、依赖锁及框架矩阵，不申请发布凭据。
+   实际 CANN 与参考版本不同时允许本地准备和预览，正式发布会被拦截。
+2. 正式发布时发起一次新运行，选齐该版本计划发布的全部文件并取消勾选 `dry_run`。审批人核对本次摘要后批准 `pypi` 部署。
+3. 检查 `verify` 任务对公开文件、摘要、发布者、签名和离线安装的核验结果。[发布证明](https://docs.pypi.org/attestations/producing-attestations/)标识发布工作流，仍需保留构建记录以追溯源码。
+
+发布步骤仅使用本次审批的文件，旧运行重跑不能发布。已有版本会被拦截。若上传中断，先核查 PyPI 实际文件，工作流不会自动补传或回滚。
 
 ### SoC 选择
 
@@ -298,7 +341,7 @@ pybind11 头文件使用 Torch 提供的版本，无需独立安装 `pybind11` P
 
 默认 wheel 的版本号包含 TorchNpu 版本标识，例如 `0.5.0+pt.2.12.0`。
 特殊字符或过长框架版本标识使用可读前缀和摘要，原文保存在 `build_info.json`。
-全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-linux_aarch64.whl`。
+全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-manylinux_2_34_aarch64.whl`。
 Python ABI 和 CPU 架构由 wheel 标签约束。
 
 运行时按 Torch/TorchNpu 的 `X.Y.Z` 三段版本号、Python ABI、CPU 架构和 C++ ABI 唯一选择框架适配库。
@@ -357,6 +400,7 @@ python setup.py sdist
 
 [框架矩阵](../hyper_multicore/_build/frameworks.lock.json)中的 `torch_version` 和 `pta_build_version`
 指定 Torch/TorchNpu 配对版本，`build_requirements` 指定 venv 补充依赖。
+生成全量 wheel 时，首个环境另安装 `wheel_requirements` 中的打包工具。
 
 `indexes.dependencies_extra` 为框架下载及依赖安装配置额外索引。局部字段示例：
 

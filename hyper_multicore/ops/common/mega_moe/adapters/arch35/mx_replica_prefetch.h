@@ -26,11 +26,10 @@ __aicore__ inline void PutA5ReplicaWeightMte(GM_ADDR destination, GM_ADDR source
   }
 }
 
-
-// All projections and the gradient reader use the same dedicated queue per lane.
-// Indexed token transport can use QP1 if at least six queues are available.
-__aicore__ inline uint32_t FirstMxReplicaQp(bool indexed) {
-  return indexed && hyper_multicore::shmem::cann::device::udma_qp_count() > 5 ? 2U : 1U;
+__aicore__ inline MxReplicaQueues GetMxReplicaQueues(bool indexed) {
+  const auto queues = MxReplicaQueueLayout(hyper_multicore::shmem::cann::device::udma_qp_count(), indexed);
+  if (!queues.lanes) AscendC::Trap();
+  return queues;
 }
 
 __aicore__ inline void PutMxWeightUdma(GM_ADDR destination, GM_ADDR source, uint64_t bytes,
@@ -145,13 +144,16 @@ struct MxWeightBatch {
   }
 };
 
-__aicore__ inline void SendMxProjections(const MxWeightBatch &batch, bool backward) {
+__aicore__ inline void SendMxProjections(MxWeightBatch &batch, bool backward, uint32_t lanes) {
   // These ports are the phase-current weights and scales appended by the MX launcher.
   const uint32_t sources[4] = {backward ? 11U : 5U, backward ? 29U : 23U,
                                backward ? 7U : 9U, backward ? 25U : 24U};
+  const uint32_t lane = batch.part;
   for (uint32_t index = 0; index < 2; ++index) {
     const uint32_t projection = backward ? 1 - index : index;
-    batch.Send(projection, sources);
+    for (batch.part = lane; batch.part < kMxReplicaHelpers; batch.part += lanes) {
+      batch.Send(projection, sources);
+    }
   }
 }
 
@@ -170,11 +172,13 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
   auto launch_weights = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
   CheckMxWeightBatch(launch, launch_weights, backward);
   const auto copies = reinterpret_cast<const __gm__ int32_t *>(launch_weights->copies);
-  const uint32_t part = worker / 2;
-  if (part == 0) GrantMxWeightCredits(launch_weights, copies, launch->rank, launch->ep);
-  const MxWeightBatch batch{inputs, launch, launch_weights, copies, launch_weights->home,
-                            launch_weights->slots, port, part, FirstMxReplicaQp(indexed) + part};
-  SendMxProjections(batch, backward);
+  const auto queues = GetMxReplicaQueues(indexed);
+  const uint32_t lane = worker / 2;
+  if (lane >= queues.lanes) return;
+  if (lane == 0) GrantMxWeightCredits(launch_weights, copies, launch->rank, launch->ep);
+  MxWeightBatch batch{inputs, launch, launch_weights, copies, launch_weights->home,
+                      launch_weights->slots, port, lane, queues.first + lane};
+  SendMxProjections(batch, backward, queues.lanes);
 }
 
 }  // namespace MulticoreMx

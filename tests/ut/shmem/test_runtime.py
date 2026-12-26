@@ -110,6 +110,18 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.dist.barrier.assert_not_called()
         self.native._shutdown.assert_called_once_with()
 
+    def test_managed_queue_preference_only_applies_to_initial_acquisition(self) -> None:
+        """A later managed owner must reuse an existing root without changing its queues."""
+        self.dist.is_initialized.return_value = False
+        _lifecycle.acquire()
+        _lifecycle._acquire(None, heap_size_bytes=128, default_udma_qp_count=8)
+        self.native._initialize.assert_called_once_with(0, 1)
+        _lifecycle.release()
+        _lifecycle.release()
+        _lifecycle._acquire(None, heap_size_bytes=128, default_udma_qp_count=8)
+        self.native._initialize.assert_called_with(0, 1, b"", 128, 8)
+        _lifecycle.release()
+
     def test_equivalent_process_group_shares_runtime(self) -> None:
         """Count a distinct ProcessGroup object describing the same complete WORLD."""
         equivalent_world = object()
@@ -406,7 +418,7 @@ class TestRuntimeLifecycle(unittest.TestCase):
             """Expose the mutable mocked Allocation registry."""
             return {
                 "state": "Ready",
-                "config": {"heap_size_bytes": 256},
+                "config": {"heap_size_bytes": 256, "udma_qp_count": 8},
                 "device_index": 0,
                 "active_allocations": list(active_allocations),
             }
@@ -463,6 +475,7 @@ class TestRuntimeLifecycle(unittest.TestCase):
             },
         )
         self.assertEqual(result.tensors, (replacement,))
+        self.native._initialize.assert_called_with(0, 2, b"replacement-bootstrap", 256, 8)
         self.assertAlmostEqual(result.stages_ms["finalize_ms"], 5.0)
         self.assertEqual(
             [call.kwargs["stage"] for call in stage_call.call_args_list],
@@ -480,7 +493,7 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.assertEqual(self.dist.all_gather_object.call_count, 7)
         payloads = [call.args[1] for call in self.dist.all_gather_object.call_args_list]
         self.assertEqual(payloads[0], (
-            (256, ("layout", 1), (((4,), "torch.float32", 16),), (((8,), "torch.float32", 16, 32),)),
+            (256, 8, ("layout", 1), (((4,), "torch.float32", 16),), (((8,), "torch.float32", 16, 32),)),
             None,
             False,
         ))

@@ -26,6 +26,14 @@ if TYPE_CHECKING:
 GRADIENT_HELPERS = MX_WEIGHT_HELPERS
 GRADIENT_TEAMS = 4
 _GROUPED_RETURN = 17
+_REPLICA_QP_COUNTS = (2, 4, 5, 8, 16, 32)
+
+
+def replica_qp_count(config: dict) -> int:
+    """Reserve QP0 for tokens and at least one dedicated replica queue per peer."""
+    if config["data_engine"] != "mte_udma" or config["udma_qp_count"] not in _REPLICA_QP_COUNTS:
+        raise ValueError("MXFP8 HotReplica requires mte_udma and 2, 4, 5, 8, 16 or 32 UDMA QPs")
+    return config["udma_qp_count"]
 
 
 @dataclass(frozen=True)
@@ -61,11 +69,13 @@ def pack_mx_gradient_return(placement, rank, home, events, elements, storage, ep
         raise ValueError("MX gradient return geometry does not match its TN producers")
     if not 0 < epoch < (1 << 31) or any(event <= 0 for event in events):
         raise ValueError("MX gradient return requires a fresh epoch and positive producer events")
-    if qp_count not in (5, 8, 16, 32):
-        raise ValueError("MX gradient return requires four unowned QPs per peer")
+    if qp_count not in _REPLICA_QP_COUNTS:
+        raise ValueError(f"Unsupported MX gradient return QP count: {qp_count}")
     addresses = storage.addresses_for(elements)
     start = 2 if indexed and qp_count > 5 else 1
-    qps = tuple(range(start, start + GRADIENT_HELPERS)) * ranks
+    # The command always has four logical stripes. Only the owning lane posts each stripe.
+    lanes = min(qp_count - start, GRADIENT_HELPERS)
+    qps = tuple(start + part % lanes for part in range(GRADIENT_HELPERS)) * ranks
     copies = placement.copies
     if copies.dtype != torch.int32 or copies.shape != (ranks, slots) or not copies.is_contiguous():
         raise ValueError("MX device gradient return requires the dense INT32 copy table")
@@ -169,10 +179,7 @@ class MXGradientPool(SharedExpertPool):
         try:
             auxiliary = self.leased_banks[2]
             if self.cache_generation is None:
-                state = shmem.debug_state()['config']
-                if state['data_engine'] != 'mte_udma' or state['udma_qp_count'] not in (5, 8, 16, 32):
-                    raise ValueError("Active MX gradients require token QP0 and dedicated helper QPs 1 through 4")
-                self._qp_count = state['udma_qp_count']
+                self._qp_count = replica_qp_count(shmem.debug_state()['config'])
                 flags_words = 3 * self.flag_words + self._completion_words
                 auxiliary.view(torch.int32)[:flags_words].zero_()
                 shmem.host_barrier()

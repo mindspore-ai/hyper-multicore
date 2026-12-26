@@ -740,7 +740,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
+                buffers, spec, workspace, probs, route, up.shape[0], device, prepared.origin,
             )
             shared = None
             if shared_weights is not None:

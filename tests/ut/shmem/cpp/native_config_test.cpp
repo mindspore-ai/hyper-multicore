@@ -61,8 +61,18 @@ void test_udma_qp_configuration() {
   constexpr uint32_t default_qps = 1;
 #endif
   check(LoadConfigFromEnvironment().value().udma_qp_count == default_qps, "wrong default QP count");
+#ifdef HP_SHMEM_ASCEND950
+  check(LoadConfigFromEnvironment(8).value().udma_qp_count == 8, "ignored managed QP default");
+  check(!LoadConfigFromEnvironment(3).ok(), "invalid managed QP count accepted");
+  setenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "2", 1);
+  check(LoadConfigFromEnvironment(8).value().udma_qp_count == 2, "explicit QP count must win");
+  unsetenv("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM");
+#else
+  check(LoadConfigFromEnvironment(8).value().udma_qp_count == 1, "managed default requires Ascend 950");
+#endif
   setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte", 1);
   check(LoadConfigFromEnvironment().value().udma_qp_count == 1, "MTE default must use one QP");
+  check(LoadConfigFromEnvironment(8).value().udma_qp_count == 1, "MTE must ignore managed UDMA defaults");
 }
 
 void test_udma_local_route() {

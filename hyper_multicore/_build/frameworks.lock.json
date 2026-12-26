@@ -17,6 +17,11 @@
     "decorator",
     "psutil"
   ],
+  "wheel_requirements": [
+    "auditwheel==6.8.2",
+    "patchelf==0.19.3.0",
+    "wheel==0.48.0"
+  ],
   "targets": [
     {
       "id": "pt2.7.1-pta2.7.1.post11",
