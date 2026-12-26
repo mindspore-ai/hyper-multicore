@@ -61,8 +61,12 @@ _MX_OPS_NN_PATHS = (
     f"quant/{_MX_QUANT_TAIL_AXIS}/op_kernel/arch35",
     f"quant/{_MX_ANTI_QUANT}/op_kernel/arch35",
     f"quant/{_MX_DENSE_SWIGLU_GRAD}/op_kernel/arch35",
-    f"activation/{_MX_SWIGLU}/op_kernel/arch35",
     _MX_BMM,
+)
+_MX_ACTIVATION_PATHS = (
+    f"activation/{_MX_SWIGLU}/op_kernel/arch35",
+    f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35",
+    *(f"activation/{name}/op_kernel/arch35/{name}_kernel.h" for name in _MX_SITU_OPS),
 )
 _OPS_TRANSFORMER_MHC_PATHS = (
     "common/include",
@@ -197,14 +201,11 @@ def main() -> int:
         _export_git_tree(ops_tensor_source, tensor_copy, lock["ops_tensor"]["commit"], ("include/blaze",))
         _apply_locked_adapters(tensor_copy, lock["ops_tensor"], architecture="arch35")
         nn_mxfp8 = nn_revisions["mxfp8"]
-        swiglu_grad = nn_revisions["mxfp8_swiglu_grad"]
-        situ_group = nn_revisions["mxfp8_situ"]
-        mxfp8_copy = _prepare_mxfp8_sources(
-            ops_nn_source, work_dir / "adapter-inputs", nn_mxfp8, swiglu_grad, situ_group
-        )
+        activation = nn_revisions["mxfp8_activation"]
+        mxfp8_copy = _prepare_mxfp8_sources(ops_nn_source, work_dir / "adapter-inputs", nn_mxfp8, activation)
         _compose_arch35_sources(source_root, ops_nn_copy, mxfp8_copy, tensor_copy, {
-            "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_swiglu_grad": swiglu_grad,
-            "ops_nn_mxfp8_situ": situ_group, "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
+            "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_mxfp8_activation": activation,
+            "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
         })
     _require_assembled_files(source_root)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
@@ -212,27 +213,18 @@ def main() -> int:
 
 
 def _prepare_mxfp8_sources(
-    source: Path, inputs: Path, mxfp8: dict[str, Any], swiglu_grad: dict[str, Any], situ_group: dict[str, Any]
+    source: Path, inputs: Path, mxfp8: dict[str, Any], activation: dict[str, Any]
 ) -> Path:
-    """Assemble the dual-axis workers and the grouped SiTUGLU register helpers."""
+    """Assemble both grouped activations from one revision before applying shared adapters."""
     verify_git_dependency(mxfp8, source, dependency_name="ops_nn.mxfp8")
-    verify_git_dependency(swiglu_grad, source, dependency_name="ops_nn.mxfp8_swiglu_grad")
-    verify_git_dependency(situ_group, source, dependency_name="ops_nn.mxfp8_situ")
+    verify_git_dependency(activation, source, dependency_name="ops_nn.mxfp8_activation")
     target = inputs / "ops-nn-mxfp8"
-    grad_source = inputs / "ops-nn-swiglu-grad"
-    grad_path = f"activation/{_MX_SWIGLU_GRAD}/op_kernel/arch35"
+    grouped = inputs / "ops-nn-mxfp8-activation"
     _export_git_tree(source, target, mxfp8["commit"], _MX_OPS_NN_PATHS)
-    _export_git_tree(source, grad_source, swiglu_grad["commit"], (grad_path,))
-    shutil.copytree(grad_source / grad_path, target / grad_path)
+    _export_git_tree(source, grouped, activation["commit"], _MX_ACTIVATION_PATHS)
+    shutil.copytree(grouped / "activation", target / "activation")
     _apply_locked_adapters(target, mxfp8, architecture="arch35")
-
-    situ_source = inputs / "ops-nn-situ-group"
-    headers = tuple(f"activation/{name}/op_kernel/arch35/{name}_kernel.h" for name in _MX_SITU_OPS)
-    _export_git_tree(source, situ_source, situ_group["commit"], headers)
-    _apply_locked_adapters(situ_source, situ_group, architecture="arch35")
-    for header in headers:
-        (target / header).parent.mkdir(parents=True)
-        shutil.copy2(situ_source / header, target / header)
+    _apply_locked_adapters(target, activation, architecture="arch35")
     return target
 
 
