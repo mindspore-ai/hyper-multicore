@@ -98,7 +98,7 @@ def test_hot_order_preserves_limits_and_changes_collective_key(monkeypatch):
 
 def test_device_policy_on_host(tmp_path):
     """Run the same allocation code against tie, alignment and reachability cases."""
-    base = Path("hyper_multicore/ops/common/mega_moe")
+    base = Path("operators/mega_moe/native/common/mega_moe")
     for rel in ("contracts/moe_inline.h", "contracts/mx_row_wave.h", "guest_bands.h",
                 "replica_capacity.h", "moon_ep_plan.h"):
         dest = tmp_path / base.name / rel

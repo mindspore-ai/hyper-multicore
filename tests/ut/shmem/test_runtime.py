@@ -110,6 +110,25 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.dist.barrier.assert_not_called()
         self.native._shutdown.assert_called_once_with()
 
+    def test_queue_preference_without_explicit_heap(self) -> None:
+        """Preserve bootstrap selection and pass the first preference to every root."""
+        for mode in ("single", "world", "subgroup"):
+            with self.subTest(mode=mode):
+                self.native._initialize.reset_mock()
+                self.dist.is_initialized.return_value = mode != "single"
+                group = object() if mode == "subgroup" else None
+                if group is not None:
+                    self.dist.get_world_size.return_value = 4
+                    self.dist.get_process_group_ranks.return_value = [0, 2]
+                _lifecycle.acquire(group, default_udma_qp_count=8)
+                _lifecycle.acquire(group, default_udma_qp_count=2)
+                args = (0, 1) if mode == "single" else (0, 2)
+                if group is not None:
+                    args += (b"group-bootstrap",)
+                _lifecycle.release()
+                _lifecycle.release()
+                self.native._initialize.assert_called_once_with(*args, default_udma_qp_count=8)
+
     def test_managed_queue_preference_only_applies_to_initial_acquisition(self) -> None:
         """A later managed owner must reuse an existing root without changing its queues."""
         self.dist.is_initialized.return_value = False

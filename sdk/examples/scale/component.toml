@@ -1,0 +1,68 @@
+namespace = "example"
+name = "scale"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+
+[sources]
+host = ["build.py"]
+device = ["scale.asc"]
+python = ["acme_scale.py"]
+
+[[programs]]
+entry = "forward"
+executor = "queued"
+layout = "tiles"
+host_entry = "ScaleForward"
+device_entry = "ScaleKernel"
+protocol = "local"
+ports = [
+    {name="x", access="read", dtype="fp32", shape=["N"], layout="ND", alignment_bytes=4},
+    {name="y", access="write", dtype="fp32", shape=["N"], layout="ND", alignment_bytes=4},
+    {name="alpha", access="read", dtype="fp32", shape=[], layout="ND", alignment_bytes=4}
+]
+
+[[programs.primitives]]
+name = "multiply"
+version = 1
+device_impl = "Multiply"
+
+[[programs.tasks]]
+local_id = 101
+name = "Scale"
+version = 1
+ports = ["x", "y", "alpha"]
+primitives = ["multiply"]
+resources = {vector=1}
+lower = "plan.tiles"
+device_impl = "Scale"
+completion = "worker"
+
+[[programs]]
+entry = "backward"
+executor = "queued"
+layout = "tiles"
+host_entry = "ScaleBackward"
+device_entry = "ScaleGradKernel"
+protocol = "local"
+ports = [
+    {name="dy", access="read", dtype="fp32", shape=["N"], layout="ND", alignment_bytes=4},
+    {name="dx", access="write", dtype="fp32", shape=["N"], layout="ND", alignment_bytes=4},
+    {name="alpha", access="read", dtype="fp32", shape=[], layout="ND", alignment_bytes=4}
+]
+
+[[programs.primitives]]
+name = "multiply"
+version = 1
+device_impl = "Multiply"
+
+[[programs.tasks]]
+local_id = 101
+name = "ScaleGrad"
+version = 1
+ports = ["dy", "dx", "alpha"]
+primitives = ["multiply"]
+resources = {vector=1}
+lower = "plan.tiles"
+device_impl = "ScaleGrad"
+completion = "worker"

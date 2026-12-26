@@ -72,7 +72,8 @@ class TestDiagnosticMetadata(unittest.TestCase):
 
     def test_separate_spans_account_for_each_cycle_once(self):
         """Split only the matching task on the same worker and invocation."""
-        def span(desc_id, start, end, *, worker=2001, invocation=0):
+        def span(desc_id: int, start: int, end: int, *, worker: int = 2001, invocation: int = 0) -> dict:
+            """Build a span for one worker invocation."""
             return {"ph": "X", "pid": 0, "tid": worker, "ts": start / 1000, "dur": (end - start) / 1000,
                     "args": {"desc_id": desc_id, "task_id": 7, "invocation_id": invocation,
                              "start_cycle": start, "end_cycle": end}}
@@ -321,7 +322,7 @@ class TestMegaKernelProfileLayout(unittest.TestCase):
                         return_value=3,
                     ) as get_rank,
                     patch(
-                        "hyper_multicore.modules.mega_gate.plan.prepare_mega_kernel_diagnostics",
+                        "hyper_multicore.modules.mega_gate.plan.prepare_execution_plan",
                         side_effect=prepare_runtime,
                     ),
                     patch(

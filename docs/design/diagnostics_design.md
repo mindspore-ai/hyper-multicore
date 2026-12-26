@@ -43,7 +43,7 @@ diagnostics/
 通用 profiler 不认识 Expert、GMM 或 MoE 路由。
 
 用户通过 `profiler.profile()` 和 `dumper.dump()` 创建 `ProfilerSession` 和 `DumperSession`。
-组件从 `hyper_multicore.diagnostics.dumper` 导入 `TaskDumpTensorView` 和 `TaskDumpTensorViewContext`，
+组件从 `hyper_multicore.diagnostics` 导入 `TaskDumpTensorView` 和 `TaskDumpTensorViewContext`，
 不依赖带 `_` 前缀的内部实现模块。
 
 ### 数据流
@@ -51,7 +51,7 @@ diagnostics/
 ```text
 plan：只创建标准 runtime_config_tensor
     │
-每次调用检查 diagnostics.requires_diagnostic_launch
+execute_plan 读取当前 session 和采集窗口
     ├─ False：直接调用普通 native wrapper → mode=0 → ProcessFast
     └─ True：通用 launch → 唯一活动 session.prepare_call(context)
                               │
@@ -108,7 +108,7 @@ Plan 的 `diagnostics`、`fwd_diagnostics`、`route_diagnostics` 等字段持有
 `prepare_call()` 完成。Profiler 的准备包含 WARMUP，Dumper 的准备只包含录制动作。
 Kernel dump 需要 Host 准备，但不启用设备诊断模式。
 
-`DeviceDiagnosticMode` 的三个值为 `DISABLED=0`、`CYCLE_PROFILE=1`、`TASK_TENSOR_DUMP=2`；
+`DeviceDiagnosticMode` 包括 `DISABLED=0`、`CYCLE_PROFILE=1`、`TASK_TENSOR_DUMP=2`、`WAVE_PROFILE=3` 和 `PROFILE_LIGHTWEIGHT=4`。
 它们与活动工具名称分别表达设备插桩和 Host 会话身份。
 
 公共 owner 是 `GraphDiagnosticMetadata.task_owner_ids`；`profile_owner_id` 只是 profiler 在私有配置中的
@@ -121,7 +121,7 @@ plan 持有它准备的普通执行配置；调用方提供本次真实 ABI 参�
 活动 session 根据当前窗口与筛选条件返回一个 `DiagnosticCall`，其中包含完整 `LaunchArguments`：
 执行配置、事件计数器、诊断 buffer 和应清零的计数器区域。
 
-调用方通过 `with diagnostics.launch(...)` 执行 native wrapper。正常返回触发 `complete()`，
+标准执行入口 `execute_plan` 管理 native wrapper 的提交与退出。自定义底层适配器也可直接使用 `diagnostics.launch(...)`。正常返回触发 `complete()`，
 异常触发 `cancel()`；完成处理本身失败时也执行取消。工具通过各自的完成回调接收数据，
 不互读另一工具的私有状态。这里的完成是工具接收本次调用的边界，不统一等同于设备已同步：
 Profiler 可将 buffer 留在 pending 中稍后回读，dump 则需要在快照可用后将 CPU 数据交给窗口。
@@ -359,12 +359,12 @@ Dump 的 stage 目录还要求名称经文件名规范化后唯一，并排除�
 3. 需要 owner 时，由业务接入实现接收节点、TaskDesc 和 topology 的 resolver；
    不属于任何 owner 的节点返回 `None`；
 4. RuntimeConfig builder 只生成普通执行的 task/queue，不写诊断字段；
-5. 在 plan 中调用 `prepare_mega_kernel_diagnostics(graph, runtime_config, ...)`，可显式调用
+5. 在 plan 中调用 `hyper_multicore.runtime.prepare_execution_plan(graph, runtime_config, ...)`，可显式调用
    `validate_mega_kernel_diagnostic_contract()` 检查图/task/ABI；诊断 metadata 与 profile image 自动惰性准备；
 6. 在内部 OpProto、OpDef、ACLNN、CANN L0 接口、Device kernel 和框架 adapter 中贯通 `diagnostic_buffer` 输入，但保持
    模型用户接口不变；
-7. 正反向先检查 `diagnostics.requires_diagnostic_launch`；关闭时直接走普通 wrapper，开启时通过
-   `with diagnostics.launch(...)` 提供完整参数并管理完成/取消；
+7. 正反向统一调用 `hyper_multicore.runtime.execute_plan`，传入提交函数、调用方向、事件和参数绑定。
+   框架按窗口处理准备、提交、完成和异常取消。业务标签与 Wave 注释延迟求值。
 8. 增加布局、metadata、Torch session、导出、merge 和真实 NPU 测试。
 
 图节点是阶段身份的唯一来源，无需额外的 TaskDesc 字段匹配表。若某个 builder 不能保证“按图拓扑顺序、每个
@@ -424,8 +424,8 @@ AllToAll task builder 不写 MegaMoe owner，模型用户也无需传阶段名�
 
 ```text
 _MegaMoeFunction.forward / backward
-    ├─ diagnostics.requires_diagnostic_launch=False → 原 mega_moe/mega_moe_grad wrapper
-    └─ True → diagnostics.launch(runtime ABI parameters, direction, events)
+    ├─ execute_plan 未采集 → 原 mega_moe/mega_moe_grad wrapper
+    └─ 采集窗口 → prepare_call(runtime ABI parameters, direction, events)
                 → profiler.prepare_call → 完整 profile 参数
                 → native wrapper_with_diagnostic_buffer
                 → complete / 异常 cancel

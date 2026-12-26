@@ -148,7 +148,7 @@ def test_failed_weight_publication_releases_bank():
     binding = ExpertWeightBinding(pool, SimpleNamespace(copies=object(), borrowed_capacity=1), "EOI")
     with pytest.raises(RuntimeError, match="launch failed"):
         binding.acquire((object(), object()))
-    pool.release.assert_called_once()
+    pool.abort_publication.assert_called_once()
 
 
 def test_failed_split_publication_drains_streams_before_bank_release():
@@ -158,7 +158,7 @@ def test_failed_split_publication_drains_streams_before_bank_release():
     with patch.object(bank, "_ordered_transfers",
                return_value=nullcontext()), pytest.raises(RuntimeError, match="peer copy failed"):
         binding.acquire((object(), object()))
-    assert [name for name, _, _ in pool.method_calls][-2:] == ["pipeline.complete", "release"]
+    pool.abort_publication.assert_called_once()
     assert pool.pipeline.resident is None
 
 

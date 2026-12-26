@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Weighted MX task ABI and selective replay dependency checks (no device execution)."""
+from __future__ import annotations
+
+from typing import Any, Sequence
 from collections import OrderedDict
 from dataclasses import replace
 from itertools import product
@@ -158,7 +161,7 @@ def test_input_recompute_has_no_gmm_and_no_math_behind_terminate(weighted, mode)
 
 def test_weighted_quant_descriptor_agrees_with_native_reader(tmp_path):
     """Check weighted quant descriptor agrees with native reader."""
-    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_quant_descriptor.h'), tmp_path)
+    header = native_source(Path('operators/mega_moe/native/common/mega_moe/contracts/mx_quant_descriptor.h'), tmp_path)
     descriptor = MxQuantDescriptor(128, 0, task_type=MX_SWIGLU_TASK,
                                    probability_position=27, origin_position=28, probability_stride=1024)
     (tmp_path / 'record.bin').write_bytes(descriptor.serialize())
@@ -424,7 +427,10 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
     runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
                                                       plan_for_capacity=Mock(return_value=plan)))
 
-    def launch_kernel(buffers, *_args, direction="forward", indexed_dispatch=False, **_kwargs):
+    def launch_kernel(
+        buffers: Sequence, *_args: Any, direction: str = "forward", indexed_dispatch: bool = False, **_kwargs: Any,
+    ) -> None:
+        """Capture the direction and operand layout of the submitted kernel."""
         if direction == "forward" and indexed_dispatch and buffers[-2].numel():
             token_ids, route_probs = next(saved_routes)
             buffers[-2].copy_(token_ids)

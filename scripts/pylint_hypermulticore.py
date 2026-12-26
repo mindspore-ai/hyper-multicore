@@ -55,17 +55,12 @@ def _has_complete_type_hints(node: nodes.FunctionDef) -> bool:
     positional = list(arguments.posonlyargs or []) + list(arguments.args or [])
     positional_annotations = list(arguments.posonlyargs_annotations or []) + list(arguments.annotations or [])
 
-    for arg, annotation in zip(positional, positional_annotations):
-        if arg.name in {"self", "cls"}:
-            continue
-        if annotation is None:
-            return False
-
-    for arg, annotation in zip(arguments.kwonlyargs or [], arguments.kwonlyargs_annotations or []):
-        if arg.name in {"self", "cls"}:
-            continue
-        if annotation is None:
-            return False
+    annotated = zip(positional, positional_annotations)
+    keyword_only = zip(arguments.kwonlyargs or [], arguments.kwonlyargs_annotations or [])
+    for group in (annotated, keyword_only):
+        for arg, annotation in group:
+            if arg.name not in {"self", "cls"} and annotation is None:
+                return False
 
     if arguments.vararg and arguments.varargannotation is None:
         return False

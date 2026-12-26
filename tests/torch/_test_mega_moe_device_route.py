@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Real-device bounded metadata and equal-input BF16/MXFP8 training checks."""
+from __future__ import annotations
+
+from typing import Any
 import os
 import json
 from contextlib import closing, contextmanager, nullcontext
@@ -784,13 +787,15 @@ def _check_mxfp8_replay(*, fuse_permutations):
                    for shape in ((2 * width, h), (h, width)))
     physical = [_quantize(root.detach().to(torch.bfloat16)) for root in (*roots, *shared)]
 
-    def axes():
+    def axes() -> None:
+        """Restore the physical axes for this replay."""
         for root, data in zip((*roots, *shared), physical):
             root.row_data, root.row_scale, root.col_data, root.col_scale = (value.clone() for value in data)
 
     fixtures = _mxfp8_replay_fixtures(rank, world, h, local, topk, device, fuse_permutations)
 
-    def invoke(module, fixture):
+    def invoke(module: Any, fixture: tuple) -> tuple:
+        """Run the module with an independent input fixture."""
         hidden, ids, probs, dy, counts = fixture
         hidden, probs = hidden.detach().clone().requires_grad_(), probs.detach().clone().requires_grad_()
         axes()
@@ -798,7 +803,8 @@ def _check_mxfp8_replay(*, fuse_permutations):
                         expert_weights=roots, shared_expert_weights=shared)
         return output, hidden, probs, dy
 
-    def gradients(invocation):
+    def gradients(invocation: tuple) -> tuple:
+        """Return detached output and gradients for comparison."""
         output, hidden, probs, dy = invocation
         axes()
         return (output.detach(), *torch.autograd.grad(output, (hidden, probs, *roots, *shared), dy))

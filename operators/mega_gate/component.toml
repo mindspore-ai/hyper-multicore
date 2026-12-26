@@ -1,0 +1,69 @@
+namespace = "hyper_multicore"
+name = "mega_gate"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = ["linear_index"]
+runtime_files = ["_wire_gate.inc"]
+exports = [{public_name="MegaGate", module="modules.mega_gate", symbol="MegaGate"}]
+
+[sources]
+python = [
+    "modules/mega_gate",
+    "torch/gate.py",
+]
+torch = ["torch/csrc/mega_gate_registration.cpp", "torch/csrc/mega_gate.cpp"]
+include_dirs = ["ops/common/mega_gate", "ops/hyper_mega_gate", "ops/hyper_mega_gate_grad"]
+
+[[programs]]
+entry = "route"
+executor = "pipeline"
+layout = "runtime-v1"
+protocol = "local"
+host_entry = "HyperMegaGateRoute"
+device_entry = "hyper_mega_gate_route"
+host_sources = [
+    "ops/hyper_mega_gate/op_host/hyper_mega_gate_route_def.cpp",
+    "ops/hyper_mega_gate/op_host/hyper_mega_gate_route_infershape.cpp",
+    "ops/hyper_mega_gate/op_host/hyper_mega_gate_route_tiling.cpp",
+    "ops/hyper_mega_gate/op_host/op_api/hyper_mega_gate_route.cpp",
+    "ops/hyper_mega_gate/op_host/op_api/aclnn_hyper_mega_gate_route.cpp",
+]
+device_sources = ["ops/hyper_mega_gate/op_kernel/hyper_mega_gate_route.cpp"]
+ports = [
+    {name="logits", access="read", dtype="fp32", shape=["tokens","experts"], layout="ND", alignment_bytes=4},
+    {name="text_bias", access="read", dtype="fp32", shape=["experts"], layout="ND", alignment_bytes=4},
+    {name="vision_bias", access="read", dtype="fp32", shape=["experts"], layout="ND", alignment_bytes=4},
+    {name="image_mask", access="read", dtype="bool", shape=["mask_rows"], layout="ND", alignment_bytes=1},
+    {name="routing_weights", access="write", dtype="fp32", shape=["tokens","top_k"], layout="ND", alignment_bytes=4},
+    {name="expert_indices", access="write", dtype="int64", shape=["tokens","top_k"], layout="ND", alignment_bytes=8},
+    {name="route_scores", access="write", dtype="fp32", shape=["tokens","experts"], layout="ND", alignment_bytes=4},
+    {name="selected_scores", access="write", dtype="fp32", shape=["tokens","top_k"], layout="ND", alignment_bytes=4},
+    {name="normalization_denominator", access="write", dtype="fp32", shape=["tokens",1], layout="ND", alignment_bytes=4},
+]
+
+[[programs]]
+entry = "route_grad"
+executor = "pipeline"
+layout = "runtime-v1"
+protocol = "local"
+host_entry = "HyperMegaGateRouteGrad"
+device_entry = "hyper_mega_gate_route_grad"
+host_sources = [
+    "ops/hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_def.cpp",
+    "ops/hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_infershape.cpp",
+    "ops/hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_tiling.cpp",
+    "ops/hyper_mega_gate_grad/op_host/op_api/aclnn_hyper_mega_gate_route_grad.cpp",
+    "ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad.cpp",
+    "ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.cpp",
+]
+device_sources = ["ops/hyper_mega_gate_grad/op_kernel/hyper_mega_gate_route_grad.cpp"]
+ports = [
+    {name="logits", access="read", dtype="fp32", shape=["tokens","experts"], layout="ND", alignment_bytes=4},
+    {name="route_scores", access="read", dtype="fp32", shape=["tokens","experts"], layout="ND", alignment_bytes=4},
+    {name="selected_scores", access="read", dtype="fp32", shape=["tokens","top_k"], layout="ND", alignment_bytes=4},
+    {name="normalization_denominator", access="read", dtype="fp32", shape=["tokens",1], layout="ND", alignment_bytes=4},
+    {name="expert_indices", access="read", dtype="int64", shape=["tokens","top_k"], layout="ND", alignment_bytes=8},
+    {name="grad_routing_weights", access="read", dtype="fp32", shape=["tokens","top_k"], layout="ND", alignment_bytes=4},
+    {name="grad_logits", access="write", dtype="fp32", shape=["tokens","experts"], layout="ND", alignment_bytes=4},
+]

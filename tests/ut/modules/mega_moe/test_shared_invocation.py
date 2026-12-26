@@ -14,6 +14,9 @@
 # ============================================================================
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Shared error convergence, source leases and dynamic MX plan bounds."""
+from __future__ import annotations
+
+from typing import Any
 from collections import OrderedDict
 from dataclasses import replace
 import struct
@@ -116,7 +119,7 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     resources = SimpleNamespace(spec=spec, workspace=workspace, prepare_auto_workspace=Mock(), placement=None)
     layer = SimpleNamespace(
         ep_size=2, _planner=None, _prepare_forward_inputs=Mock(return_value=(hidden, (hidden, hidden), None)),
-        _get_execution_resources=Mock(return_value=resources),
+        execution_resources=Mock(return_value=resources),
         _backend=SimpleNamespace(prepare_shared_tilings=backend.prepare_shared_tilings, forward=Mock()),
     )
     # pylint: disable-next=protected-access
@@ -132,7 +135,8 @@ def test_shared_tiling_failure_reports_rank_and_local_cause(monkeypatch, rank):
     # pylint: disable-next=protected-access
     failed = [[0, 1, route_module._SHARED_TILING_ERROR_MASK, 1, 0], healthy[1]]
 
-    def gather(output, payload, *, group, async_op):
+    def gather(output: torch.Tensor, payload: torch.Tensor, *, group: Any, async_op: bool) -> Any:
+        """Simulate the gather and return its completion handle."""
         assert group is spec.ep_group and async_op
         assert payload.tolist() == failed[rank]
         output.copy_(torch.tensor(failed, dtype=payload.dtype).flatten())
@@ -261,7 +265,8 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
         fuse_token_permute=True, forward_dispatch_dtype="mxfp8", shared_single_axis=True,
     )
 
-    def make_tiling(layout, m, n, k, *_args, **_kwargs):
+    def make_tiling(layout: str, m: int, n: int, k: int, *_args: Any, **_kwargs: Any) -> Any:
+        """Create a tiling for the requested layout."""
         key = {"NT": 0x20014, "NN": 0x20010, "TN": 0x20011}[layout]
         if streamk and layout == "NN":
             return bmm_mxfp8.MxBmmTiling(key | (11 << 8), struct.pack("<3I156x", m, n, k), 16)
@@ -334,7 +339,8 @@ def test_full_replay_scratch_uses_current_input_and_separates_streams():
     workspace = MegaMoeWorkspace(shared=True, lease_stream=object())
     hidden = torch.empty(128, 64, dtype=torch.bfloat16)
 
-    def prepare(tensor, scratch=256):
+    def prepare(tensor: torch.Tensor, scratch: Any = 256) -> dict:
+        """Capture the shared scratch allocation."""
         return execution.prepare_shared_forward_buffers(tensor, spec, scratch, retain_backward=True,
                                                         workspace=workspace)
 

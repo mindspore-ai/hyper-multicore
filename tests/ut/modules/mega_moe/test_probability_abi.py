@@ -1,5 +1,17 @@
 # Copyright 2026 Huawei Technologies Co., Ltd.
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Cross architecture transport, workspace descriptors and FP32 reference checks."""
 from pathlib import Path
 import shutil
@@ -11,10 +23,11 @@ import torch
 import torch.nn.functional as F
 
 import hyper_multicore
+from tests.common.native_sources import native_includes
+from tests.common.multicore.fp32_expert_reference import fp32_expert_reference
 from hyper_multicore.modules.mega_moe.probability import (
     ProbabilityLayout, PROBABILITY_POSITION_FORWARD, PROBABILITY_POSITION_BACKWARD,
 )
-from tests.common.multicore.fp32_expert_reference import fp32_expert_reference
 
 
 class TestProbabilityAbi(unittest.TestCase):
@@ -41,11 +54,15 @@ class TestProbabilityAbi(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hp-probability-transport-") as directory:
             work = Path(directory)
             (work / "kernel_operator.h").write_text("#pragma once\nusing GM_ADDR = uint8_t *;\n")
+            primitive = work / "hmc_sdk/comm/data_plane/rma.h"
+            primitive.parent.mkdir(parents=True)
+            primitive.write_text("#pragma once\n")
+            includes = native_includes(root, work)
             for architecture in (2201, 3510):
                 binary = work / f"transport-{architecture}"
                 subprocess.run([
                     compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f"-D__NPU_ARCH__={architecture}", "-I", str(root), "-I", str(work),
+                    f"-D__NPU_ARCH__={architecture}", "-I", str(work), *includes,
                     str(Path(__file__).with_name("probability_transport_test.cpp")), "-o", str(binary),
                 ], check=True)
                 subprocess.run([str(binary)], check=True)

@@ -16,6 +16,7 @@
 """Verify component exports and absence of framework dispatch."""
 
 import importlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import unittest
 from pathlib import Path
 
 import hyper_multicore as multicore
+from hyper_multicore import diagnostics
 from tests.common.mark_utils import arg_mark
 
 
@@ -48,6 +50,14 @@ assert isinstance(HotReplicaPlanner(), BasePlanner)
 assert ExpertPlacement and PlacementRequest
 assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
+for name in ('ops', 'MegaKernelDiagnostics', 'prepare_mega_kernel_diagnostics',
+             'validate_mega_kernel_diagnostic_contract'):
+    try:
+        exec('from hyper_multicore import ' + name)
+    except ImportError:
+        pass
+    else:
+        raise AssertionError('unexpected root export ' + name)
 assert not hasattr(hyper_multicore, 'BasePlanner')
 assert not hasattr(hyper_multicore, 'MegaMoePlacementOptions')
 assert MegaMoeTuningOptions().dispatch_mode is None
@@ -74,14 +84,18 @@ assert 'torch_npu' not in sys.modules
 
         Feature: Multicore public exports.
         Description: Inspect the HyperMulticore public package symbols.
-        Expectation: The package exports its business modules and diagnostic helpers.
+        Expectation: The root exports model APIs and diagnostics owns the integration helpers.
         """
         self.assertCountEqual(multicore.__all__, [
             "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
-            "MegaKernelDiagnostics", "SwiGLUParameters", "SiTUGLUParameters",
-            "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
+            "SwiGLUParameters", "SiTUGLUParameters",
         ])
-        self.assertTrue(callable(multicore.prepare_mega_kernel_diagnostics))
+        for name in ("MegaKernelDiagnostics", "prepare_mega_kernel_diagnostics",
+                     "validate_mega_kernel_diagnostic_contract"):
+            self.assertFalse(hasattr(multicore, name))
+            self.assertTrue(callable(getattr(diagnostics, name)))
+        self.assertFalse(hasattr(multicore, "ops"))
+        self.assertIsNone(importlib.util.find_spec("hyper_multicore.ops"))
         for name in ("MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
                      "SwiGLUParameters", "SiTUGLUParameters"):
             self.assertTrue(callable(getattr(multicore, name)))

@@ -27,11 +27,13 @@ HyperMultiCore 是面向昇腾 NPU 的 MegaKernel 编程框架。它将计算和
 
 ## 🧩 支持的 MegaKernel
 
-| MegaKernel | PyTorch 接口 | 功能 | Atlas A3 系列产品 | Ascend 950PR 和 950DT 系列产品 |
-| --- | --- | --- | :---: | :---: |
-| [MegaGate](docs/mega_gate.md) | `MegaGate` | 为每个 token 选择 Top-K 专家并计算路由权重。 | ✅ | ✅ |
-| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | 分发 token，执行选中专家的计算并合并输出。 | ✅ | ✅ |
-| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | 混合四路残差流，并对混合结果执行 RMSNorm。 | ✅ | ✅ |
+下表对比 Atlas A3系列产品与 Ascend 950PR&950DT系列产品。完整的平台与精度要求见各组件指南。
+
+| MegaKernel | PyTorch 接口 | 功能 | 支持的产品系列 |
+| --- | --- | --- | --- |
+| [MegaGate](docs/mega_gate.md) | `MegaGate` | 为每个 token 选择 Top-K 专家并计算路由权重。 | Atlas A3系列产品 |
+| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | 分发 token，执行选中专家的计算并合并输出。 | Atlas A3系列产品、Ascend 950PR 和 950DT 系列产品 |
+| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | 混合四路残差流，并对混合结果执行 RMSNorm。 | Atlas A3系列产品 |
 
 ---
 
@@ -185,7 +187,8 @@ print(logits.shape, routing_weights.shape, expert_indices.shape)
 
 | 需求 | 阅读入口 |
 | --- | --- |
-| 选择 PyTorch 组件 | [Python 接口](hyper_multicore/README.md) · [MegaGate](docs/mega_gate.md) · [MegaMoE](docs/mega_moe.md) · [MegaMHC](docs/mega_mhc.md) |
+| 选择 PyTorch 组件 | [Python 接口](src/hyper_multicore/README.md) · [各组件硬件支持](src/hyper_multicore/README.md#硬件支持) · [MegaGate](docs/mega_gate.md) · [MegaMoE](docs/mega_moe.md) · [MegaMHC](docs/mega_mhc.md) |
+| SDK | [仓外开发](sdk/README.md) · [组件契约](sdk/docs/CONTRACT.md) · [可用接口清单](sdk/docs/API.md) |
 | 构建和安装 wheel | [构建指南](docs/build.md) |
 | 接入已有模型并复用权重 | [模型接入与示例](examples/README.md) |
 | 跨卡分担热点专家的计算 | [HotReplica 指南](docs/hot_replica.md) · [设计](docs/design/hot_replica_design.md) |

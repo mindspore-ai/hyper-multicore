@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Device routing configuration and the no-readback routing contract."""
+from __future__ import annotations
+
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -124,7 +126,8 @@ def test_long_unaligned_route_keeps_indexed_dispatch(initial_tokens, ep, wave, m
     workspace = SimpleNamespace(routed_slots=0, source_buffer=None, dispatch_indices=None,
                                 route_preparation_stream=Mock(), wait_for_reuse=Mock())
 
-    def reserve(rows, capacity):
+    def reserve(rows: int, capacity: int | None) -> None:
+        """Grow the source and index buffers for a larger token count."""
         del capacity
         slots = rows * top_k
         if workspace.routed_slots < slots:
@@ -305,6 +308,28 @@ def test_variable_indexed_push_uses_actual_rows_without_host_sync(tokens, same_d
     caller.synchronize.assert_not_called()
 
 
+def _expected_route_events(growth, invalid_shared, stream_scope, side, fail, shared_buffers, caller):
+    """Build the expected stream and workspace events for this route outcome."""
+    if growth or invalid_shared:
+        stream_scope.assert_called_once_with(side)
+        expected = ['gather_wait', 'metadata']
+        if not fail:
+            expected.append('validate')
+            if shared_buffers is not None:
+                expected.append('shared')
+            if not invalid_shared:
+                expected.extend(['workspace', 'permute', 'prepare'])
+        expected.append('join')
+    else:
+        stream_scope.assert_called_once_with(caller)
+        expected = ['workspace', 'permute', 'gather_wait', 'metadata']
+        if not fail:
+            if shared_buffers is not None:
+                expected.append('shared')
+            expected.append('prepare')
+    return expected
+
+
 @pytest.mark.parametrize('fail,growth,feature', [
     (False, False, None), (False, True, None), (True, False, None), (True, True, None),
     (False, False, 'wave'), (False, True, 'wave'),
@@ -401,23 +426,7 @@ def test_bounded_route_orders_permutation_and_metadata_without_host_readback(fai
                 launch_scratch.record_stream.assert_called_once_with(caller)
             if prepare_local is not None:
                 prepare_local.assert_called_once_with()
-    if growth or invalid_shared:
-        stream_scope.assert_called_once_with(side)
-        expected = ['gather_wait', 'metadata']
-        if not fail:
-            expected.append('validate')
-            if shared_buffers is not None:
-                expected.append('shared')
-            if not invalid_shared:
-                expected.extend(['workspace', 'permute', 'prepare'])
-        expected.append('join')
-    else:
-        stream_scope.assert_called_once_with(caller)
-        expected = ['workspace', 'permute', 'gather_wait', 'metadata']
-        if not fail:
-            if shared_buffers is not None:
-                expected.append('shared')
-            expected.append('prepare')
+    expected = _expected_route_events(growth, invalid_shared, stream_scope, side, fail, shared_buffers, caller)
     assert events == expected
 
 

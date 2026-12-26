@@ -15,8 +15,8 @@
 """Local-Tensor AdamW and FP32 master parameters for the integration examples."""
 
 from __future__ import annotations
+from typing import Any, Callable, Iterable, List
 import logging
-from typing import Any, List
 import torch
 from torch import nn
 
@@ -83,14 +83,15 @@ class AdamW(torch.optim.Optimizer):
 
     def __init__(
             self,
-            params,
-            lr=1e-3,
-            betas=(0.9, 0.999),
-            eps=1e-8,
-            weight_decay=0.01,
-            amsgrad=False,
-            maximize=False
-    ):
+            params: Iterable,
+            lr: float = 1e-3,
+            betas: tuple = (0.9, 0.999),
+            eps: float = 1e-8,
+            weight_decay: float = 0.01,
+            amsgrad: bool = False,
+            maximize: bool = False
+    ) -> None:
+        """Initialize AdamW parameter groups and validate hyperparameters."""
         defaults = {
             "lr": lr,
             "betas": betas,
@@ -108,12 +109,13 @@ class AdamW(torch.optim.Optimizer):
             group.setdefault('amsgrad', False)
             group.setdefault('maximize', False)
 
-    def __str__(self):
+    def __str__(self) -> str:
+        """Show the optimizer and its parameter groups."""
         return super().__repr__()
 
     __repr__ = __str__
 
-    def step(self, closure=None):
+    def step(self, closure: Callable | None = None) -> torch.Tensor | None:
         """Performs a single optimization step."""
         loss = None
         if closure is not None:

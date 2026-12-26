@@ -25,7 +25,9 @@ from hyper_multicore.modules.mega_moe.diagnostics import _mega_moe_owner_options
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _diagnostic_runtime
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_forward_graph
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import ReplicaPipeline
-from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskSplitValue, TaskType
+from hyper_multicore.modules.mega_moe.topology import TaskSplitValue
+from hyper_multicore.scheduler import copy_runtime_extension, extend_runtime
+from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 from tests.common.mark_utils import arg_mark
 
@@ -51,6 +53,28 @@ class TestMegaMoeDiagnostics(unittest.TestCase):
         self.assertIs(_diagnostic_runtime(profiler, ordinary, None), profiler)
         with self.assertRaisesRegex(RuntimeError, "runtime extension offset"):
             _diagnostic_runtime(profiler[:2], ordinary, extended)
+
+    def test_public_runtime_extension_has_one_upload_and_zero_padding(self):
+        """The scheduler owns header layout and preserves the component's alignment and payload."""
+        runtime = torch.zeros(69, dtype=torch.uint8)
+        uploads = []
+
+        def _upload(data, device):
+            uploads.append(device)
+            return data
+
+        for alignment, offset in ((8, 72), (64, 128)):
+            uploads.clear()
+            result = extend_runtime(runtime, 5, b"abc", alignment=alignment, upload=_upload)
+            self.assertEqual(uploads, [runtime.device])
+            self.assertEqual(result[RuntimeConfigC.extension_offset.offset].item(), offset)
+            self.assertEqual(result[RuntimeConfigC.extension_version.offset].item(), 5)
+            self.assertFalse(result[69:offset].any())
+            self.assertEqual(bytes(result[offset:]), b"abc")
+            torch.testing.assert_close(copy_runtime_extension(runtime.clone(), runtime, result), result)
+        self.assertFalse(runtime.any())
+        with self.assertRaises(ValueError):
+            extend_runtime(runtime, 1, b"x", alignment=3, upload=_upload)
 
     def test_replica_intervals_have_record_budget(self):
         """Reserve records for the wait and return events checked by the device trace."""

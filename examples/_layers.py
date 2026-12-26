@@ -15,6 +15,7 @@
 """Ordinary layers needed by the standalone MoE and mHC examples."""
 
 from __future__ import annotations
+from importlib import import_module
 from collections.abc import Mapping
 from typing import Any
 import torch
@@ -25,7 +26,7 @@ from torch.nn import functional as F
 def _rms_norm(x, weight, *, epsilon):
     """Use the same NPU RMSNorm, or its local CPU equation."""
     if x.device.type == "npu":
-        import torch_npu
+        torch_npu = import_module("torch_npu")
         return torch_npu.npu_rms_norm(x, weight, epsilon=epsilon)
     normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + epsilon)
     return (normalized * weight.float()).to(x.dtype), None
@@ -33,21 +34,23 @@ def _rms_norm(x, weight, *, epsilon):
 
 class RMSNorm(nn.Module):
     """Direct-scale RMSNorm used by the example architectures."""
-    def __init__(self, hidden_size: int, eps: float = 1e-5):
+    def __init__(self, hidden_size: int, eps: float = 1e-5) -> None:
+        """Create the per-channel scale for a positive hidden width."""
         super().__init__()
         if hidden_size <= 0:
             raise ValueError("RMSNorm hidden_size must be a positive integer")
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size))
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Normalize the last dimension and apply the learned scale."""
         return _rms_norm(hidden_states, self.weight, epsilon=self.eps)[0]
 
 
 def _rotary_mul(hidden, cos, sin, *, rotary_mode):
     """Apply the example's half rotation without changing tensor layout."""
     if hidden.device.type == "npu":
-        import torch_npu
+        torch_npu = import_module("torch_npu")
         return torch_npu.npu_rotary_mul(hidden, cos, sin, rotary_mode=rotary_mode)
     if rotary_mode != "half":
         raise ValueError("Only half rotation is used by these examples")
@@ -55,15 +58,18 @@ def _rotary_mul(hidden, cos, sin, *, rotary_mode):
     return hidden * cos + torch.cat((-second, first), dim=-1) * sin
 
 
-def swiglu(hidden):
+def swiglu(hidden: torch.Tensor) -> torch.Tensor:
     """Run the original NPU SwiGLU operation."""
-    import torch_npu
+    torch_npu = import_module("torch_npu")
     return torch_npu.npu_swiglu(hidden, dim=-1)
 
 
-def npu_fusion_attention_forward(module, query, key, value, attention_mask=None, dropout=0.0, scaling=None):
+def npu_fusion_attention_forward(
+    module: Any, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+    attention_mask: torch.Tensor | None = None, dropout: float = 0.0, scaling: float = None,
+) -> tuple:
     """Run the causal, square BNSD attention path used by TransformerAttention."""
-    import torch_npu
+    torch_npu = import_module("torch_npu")
     if attention_mask is not None or query.shape[2] != key.shape[2] or not module.is_causal:
         raise ValueError("The examples use square causal attention without a supplied mask")
     mask = torch.ones((2048, 2048), dtype=torch.bool, device=query.device).triu(diagonal=1)
@@ -161,7 +167,8 @@ class SwiGLUMLP(nn.Module):
         """Create the packed Gate/Up projection with source parameter values."""
 
         packed_weight = torch.cat((gate_proj.weight.detach(), up_proj.weight.detach()), dim=0)
-        self.linear_fc1 = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=gate_proj.bias is not None, device=gate_proj.weight.device, dtype=gate_proj.weight.dtype)
+        self.linear_fc1 = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=gate_proj.bias is not None,
+                                    device=gate_proj.weight.device, dtype=gate_proj.weight.dtype)
         self.linear_fc1.weight = nn.Parameter(packed_weight, requires_grad=gate_proj.weight.requires_grad)
         if gate_proj.bias is not None:
             packed_bias = torch.cat((gate_proj.bias.detach(), up_proj.bias.detach()), dim=0)
@@ -169,7 +176,8 @@ class SwiGLUMLP(nn.Module):
 
     def _initialize_fc2(self, down_proj: nn.Linear) -> None:
         """Create the Down projection and reuse its source parameters."""
-        self.linear_fc2 = nn.Linear(down_proj.in_features, down_proj.out_features, bias=down_proj.bias is not None, device=down_proj.weight.device, dtype=down_proj.weight.dtype)
+        self.linear_fc2 = nn.Linear(down_proj.in_features, down_proj.out_features, bias=down_proj.bias is not None,
+                                    device=down_proj.weight.device, dtype=down_proj.weight.dtype)
         self.linear_fc2.weight = down_proj.weight
         self.linear_fc2.bias = down_proj.bias
 

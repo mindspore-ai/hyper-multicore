@@ -312,6 +312,21 @@ def test_replica_column_replay(dispatch, bands):
         assert all(t.dependent_event == restored[0].trigger_event for t in consumers)
 
 
+def _assert_replay_dispatch_order(vectors, stages, cfg):
+    """Verify dispatch order relative to input replay."""
+    for queue in vectors:
+        dy = [i for i in queue if i in stages["dispatch"]]
+        x = [i for i in queue if i in stages["restore_input_dispatch"]]
+        combine = [i for i in queue if i in stages["combine"]]
+        if dy:
+            assert queue[:len(dy) + len(x)] == dy + x
+            assert len(x) == len(dy) and not set(x).intersection(combine)
+            for first, second in zip(dy, x):
+                src, dst = cfg.all_tasks[first], cfg.all_tasks[second]
+                assert src.task_index == dst.task_index and src.extra_value_1 == dst.extra_value_1
+                assert src.inputs[3].base_ptr_offset == dst.inputs[3].base_ptr_offset
+
+
 @pytest.mark.parametrize("ep,split,bands", [(8, 1024, False), (16, 4096, True), (64, 4096, True)])
 def test_push_replay_without_shared_experts(ep, split, bands):
     """All fragments of an X column share one credit and retain their physical peer owner."""
@@ -326,17 +341,7 @@ def test_push_replay_without_shared_experts(ep, split, bands):
     cfg, stages = fused.config, task_ranges(fused.graph)
     vectors = [list(cfg.vector_task_indices[q.begin:q.end]) for q in cfg.worker_queues[32:]]
     validate_transport_owners(cfg, spec, vectors)
-    for queue in vectors:
-        dy = [i for i in queue if i in stages["dispatch"]]
-        x = [i for i in queue if i in stages["restore_input_dispatch"]]
-        combine = [i for i in queue if i in stages["combine"]]
-        if dy:
-            assert queue[:len(dy) + len(x)] == dy + x
-            assert len(x) == len(dy) and not set(x).intersection(combine)
-            for first, second in zip(dy, x):
-                src, dst = cfg.all_tasks[first], cfg.all_tasks[second]
-                assert src.task_index == dst.task_index and src.extra_value_1 == dst.extra_value_1
-                assert src.inputs[3].base_ptr_offset == dst.inputs[3].base_ptr_offset
+    _assert_replay_dispatch_order(vectors, stages, cfg)
     for slot in range(spec.local_experts):
         quant = stages["restore_input_quant"]
         first = cfg.all_tasks[quant.start + slot * (len(quant) // spec.local_experts)]

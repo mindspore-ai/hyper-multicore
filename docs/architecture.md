@@ -1,7 +1,27 @@
 # HyperMulticore 架构
 
 本文解释 megakernel 的编程方式、执行机制和状态管理，面向使用框架组织计算的开发者。
-MegaMoE、MegaGate 和 MegaMHC 的接口与用法见[Python 接口导航](../hyper_multicore/README.md)。修改代码应遵守的职责、依赖与正确性约束见[架构规则](../.agent/rules/architecture.md)，开发流程与导航见[开发入口](../AGENTS.md)。
+MegaMoE、MegaGate 和 MegaMHC 的接口与用法见[Python 接口导航](../src/hyper_multicore/README.md)。修改代码应遵守的职责、依赖与正确性约束见[架构规则](../.agent/rules/architecture.md)，开发流程与导航见[开发入口](../AGENTS.md)。
+
+## 源码与交付边界
+
+- [开发 SDK](../sdk/README.md) 包含图、队列、运行时契约、设备头文件和可选的计算与通信能力。
+  它能从独立的 SDK 目录安装。编译器通过组件清单收集输入，无需导入模型或内置算子。
+- [算子目录](../operators/) 按组件保存 Python 接口、业务任务、Torch 注册、Host 和 Device 实现。
+  `component.toml` 声明程序和依赖，`product.toml` 声明框架绑定和额外构建输入。仓外工程使用相同的清单。
+- [构建器](../sdk/_build/) 根据[计划](../sdk/plan.py)组装选中的模块、适配器和本地库。
+  主仓在构建时显式传入[产品清单](../packaging/product.toml)、发行版本和框架矩阵。
+  [产品入口](../src/hyper_multicore/)仅保存完整导出的类型快照和说明。加载器来自 SDK 的统一模板。单选、合选、完整包根据声明生成实际导出、Torch 绑定和任务表。
+  运行时只从同一包中加载资源。开发时将 `build/stage` 加入 Python 搜索路径，安装时使用 wheel，迁移时可使用经校验的 TAR。
+- [公共运行时](../sdk/runtime/)管理执行计划、队列、资源和基础任务采集。
+  算子绑定本次输入、输出、事件和 native ABI，可补充业务标签与解释。单算子包也包含诊断工具，部署端无需安装开发 SDK。
+
+构建器先从各自声明的文件生成独立快照。Host 和 Device 使用按架构组装的组件源目录，
+Torch 使用独立的对象目标和本组件的接口头。合并范围包括 CANN 注册、已选对象的链接和 Python 公开入口。
+本地 Python 导入和构建扩展按各组件将交付的文件检查，组件不能通过合选获得未声明的能力。
+组件边界按 Python 导入名、对象目标的实际编译参数和最终发布路径检查。
+组件构建回调使用私有输出目录，构建器按目标合并文件，拒绝同路径覆盖。
+构建插件在构建机上作为可信代码执行，编译输入隔离不提供进程级安全沙箱。
 
 ## 设计概述
 
@@ -16,6 +36,10 @@ HyperMulticore 在 NPU 侧维护计算与通信操作之间的依赖，将这些
 框架当前通过 PyTorch 扩展接入应用，MegaMoE、MegaGate 和 MegaMHC 基于上述机制实现各自的计算与自动微分衔接。
 
 ## 总体架构
+
+[SDK](../sdk/README.md) 提供执行配置、队列、任务绑定、通信原语和资源生命周期。算子通过清单声明所需能力，
+在组件内实现模型接口、分块策略、任务编排和执行逻辑。SDK 仅依赖声明和公开回调，组件可以独立于主仓开发。
+组合构建汇总 Host 注册和 Python 导出，各组件的设备编译只使用自身声明的输入。部署包随所选组件携带运行时。
 
 HyperMulticore 将计算的准备与执行分布在主机和 NPU 两侧：主机侧确定要执行的任务及其依赖，准备数据与资源；NPU 侧根据这些描述执行任务。执行配置和本次调用的张量参数连接这两侧。
 
@@ -105,7 +129,7 @@ flowchart TB
 | 执行配置 | 主机侧 `RuntimeConfigC` 及按容量生成的扩展类型；NPU 侧 `RuntimeHeader` 及配置读取函数 | 构造并序列化配置，在 NPU 侧读取配置头及各数据区域 |
 | worker 队列视图 | NPU 侧 `WorkerQueue` 及队列读取函数 | 描述 worker 的任务索引范围、步长及就绪窗口等读取与选择条件 |
 
-准确的字段、宽度与偏移由[主机侧定义](../hyper_multicore/scheduler/config.py)、[分配与序列化](../hyper_multicore/scheduler/runtime.py)及[NPU 侧读取实现](../hyper_multicore/ops/runtime/runtime_config.hpp)维护。
+准确的字段、宽度与偏移由[主机侧定义](../sdk/runtime/python/scheduler/config.py)、[分配与序列化](../sdk/runtime/python/scheduler/runtime.py)及[NPU 侧读取实现](../sdk/runtime/device/runtime/runtime_config.hpp)维护。
 
 ## 运行时模型
 
@@ -167,7 +191,7 @@ worker 与 AIC（矩阵计算核）、AIV（向量计算核）执行实例的映
 
 worker 依次检查主窗口、候选窗口和候选 FIFO。两个窗口各自推进，在当前范围内选择最靠前的就绪任务。候选 FIFO 只检查自己的队首。候选窗口由编排为每个 worker 设置，默认为 `1`，最多扫描 `256` 个槽。主窗口为 `0` 时，存在待执行的候选任务就先检查主队列队首是否就绪。各段都没有可执行任务时，顺序策略等待队首依赖，窗口重扫策略短暂等待后重新检查。配置候选队列时使用窗口重扫策略。
 
-如果生产者排在同一 worker 正在等待的消费者之后，即使计算图无环，队列也需要能选中生产者才能继续。因此，主机侧编排必须同时考虑依赖关系、任务分配和队列顺序。具体执行入口见 [ops/runtime](../hyper_multicore/ops/runtime/)。
+如果生产者排在同一 worker 正在等待的消费者之后，即使计算图无环，队列也需要能选中生产者才能继续。因此，主机侧编排必须同时考虑依赖关系、任务分配和队列顺序。具体执行入口见 [ops/runtime](../sdk/runtime/device/runtime/)。
 
 ### 完成语义
 
@@ -184,6 +208,13 @@ worker 依次检查主窗口、候选窗口和候选 FIFO。两个窗口各自�
 一次上层接口调用涉及多个 kernel 时，需要考虑所有相关设备工作的完成情况；这些完成条件如何用于判断存储的覆盖与释放，见[状态与资源](#状态与资源)。
 
 ## 状态与资源
+
+同一进程的模块资源在一个通信根上管理。首次绑定先核对静态规格，再暂存工作区，按 rank 核对构造结果和
+租约共享关系。确认前的资源由组件回滚，确认后由 SDK 管理生命周期。孤儿工作区的复用与淘汰先于空闲租约回收，
+因此同一持有者可以连续服务于不同配置。释放失败时保留原通信根，直至重试成功。
+垃圾回收只改变本地成员集合。关闭已绑定的共享模块时，各 rank 先协商是否均已到达最后一个成员，
+否则延迟回收。工作区和租约分别记录本地释放结果，成功端在重试时继续协商，避免重复访问已释放资源。
+组件需要遵循 [Torch 模块的执行资源约定](../sdk/README.md#torch-模块的执行资源)。
 
 执行配置可以服务多次调用，但每次调用使用的张量、依赖计数和中间数据有各自的使用期。主机侧根据当前设备、形状和计算参数选择适用的 plan，再准备本次调用所需的状态。plan 能否复用取决于其中的描述是否仍然适用，可写存储能否再次使用则取决于先前的访问是否已经完成。
 
@@ -222,8 +253,8 @@ task 描述、参数绑定和完成条件连接了这些实现。替换计算核
 
 | 实现 | 配置准备与执行模式 | 计算内容与状态 |
 | --- | --- | --- |
-| [MegaGate](../hyper_multicore/modules/mega_gate/) | 直接组装 AIV 顺序阶段 | PyTorch 投影配合 native 路由算子，另有适用条件下的 PyTorch 路径 |
-| [MegaMHC](../hyper_multicore/modules/mega_mhc/)及[反向](../hyper_multicore/modules/mega_mhc_grad/) | 前反向分别构图，依赖驱动执行 | 残差混合与归一化计算，依赖计数及前向保存状态 |
-| [MegaMoE](../hyper_multicore/modules/mega_moe/) | 精度后端构图与调度，依赖驱动执行 | 专家路由、跨 rank 传输及共享资源协议 |
+| [MegaGate](../operators/mega_gate/python/) | 直接组装 AIV 顺序阶段 | PyTorch 投影配合 native 路由算子，另有适用条件下的 PyTorch 路径 |
+| [MegaMHC](../operators/mega_mhc/python/mega_mhc/)及[反向](../operators/mega_mhc/python/mega_mhc_grad/) | 前反向分别构图，依赖驱动执行 | 残差混合与归一化计算，依赖计数及前向保存状态 |
+| [MegaMoE](../operators/mega_moe/python/) | 精度后端构图与调度，依赖驱动执行 | 专家路由、跨 rank 传输及共享资源协议 |
 
-这些实现的公共接口见[使用指南](../hyper_multicore/README.md)，MegaMoE 的专家数学、配置和资源使用见[MegaMoE 特性指南](mega_moe.md)，后端协作、任务调度与资源实现见[MegaMoE 设计](design/mega_moe_design.md)。环境与制品见[构建指南](build.md)，通信分配与重建见 [SHMEM](shmem.md)，采集方法见[诊断指南](diagnostics.md)，验证范围见[测试指南](../tests/README.md)。
+这些实现的公共接口见[使用指南](../src/hyper_multicore/README.md)，MegaMoE 的专家数学、配置和资源使用见[MegaMoE 特性指南](mega_moe.md)，后端协作、任务调度与资源实现见[MegaMoE 设计](design/mega_moe_design.md)。环境与制品见[构建指南](build.md)，通信分配与重建见 [SHMEM](shmem.md)，采集方法见[诊断指南](diagnostics.md)，验证范围见[测试指南](../tests/README.md)。

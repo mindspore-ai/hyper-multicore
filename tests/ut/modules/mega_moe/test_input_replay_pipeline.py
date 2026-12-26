@@ -24,7 +24,7 @@ from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.experimental import (
     CubeScheduleOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
-from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
+from hyper_multicore.diagnostics import operator_stage_name, validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
 from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import INDEXED_INPUT_REPLAY, RUNTIME_INPUT_COUNT
@@ -44,6 +44,40 @@ from hyper_multicore.modules.mega_moe.transport import TRANSPORT_TASKS
 def _transport_order(cfg, tasks):
     """Select the transfer subsequence whose owner and FIFO order must survive."""
     return [tid for tid in tasks if cfg.all_tasks[tid].task_type in TRANSPORT_TASKS]
+
+
+def _check_vector_work_sharing(
+    old, cfg, cores, coverage, gradients, moved, prefix, experts_to_share, stages, math_parts, relocated_by_expert):
+    """Verify that vector work is partitioned across the expected lanes."""
+    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
+        a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
+        b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
+        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
+        coverage.update(right)
+        assert _transport_order(old, left) == _transport_order(cfg, right)
+        if worker < cores:
+            assert left == right
+        else:
+            changed = set(left).symmetric_difference(right)
+            assert changed.issubset(gradients)
+            moved.update(changed)
+        if worker >= cores and (worker - cores) % 2:
+            split, fifo_begin = worker_queue_bounds(cfg, worker)
+            assert list(b_ids[b.begin:split]) == [tid for tid in left if tid in prefix]
+            assert b.ready_depth == 1
+            borrowed = list(b_ids[split:split + experts_to_share])
+            assert set(borrowed) == set(right) - set(left)
+            sibling = old.worker_queues[worker - 1]
+            assert set(borrowed).issubset(a_ids[sibling.begin:sibling.end:sibling.stride])
+            assert list(b_ids[split + experts_to_share:fifo_begin]) == [
+                tid for tid in left if tid in stages['restore_input_quant']]
+            assert cfg.worker_candidate_depths[worker] == fifo_begin - split
+            assert all(tid not in prefix for tid in b_ids[fifo_begin:b.end])
+            indices = [cfg.all_tasks[tid].task_index for tid in borrowed]
+            assert indices == sorted(indices)
+            for index in indices:
+                assert index % math_parts >= cores
+                relocated_by_expert[index // math_parts] += 1
 
 
 @pytest.mark.parametrize('ep,local_experts,cores,depth', [
@@ -88,35 +122,9 @@ def test_vector_sharing_preserves_work_and_events(ep, local_experts, cores, dept
     prefix = set(stages["dispatch"]) | set(stages["restore_input_dispatch"])
     experts_to_share = local_experts // 2
     first_expert = local_experts - experts_to_share
-    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
-        a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
-        b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
-        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
-        coverage.update(right)
-        assert _transport_order(old, left) == _transport_order(cfg, right)
-        if worker < cores:
-            assert left == right
-        else:
-            changed = set(left).symmetric_difference(right)
-            assert changed.issubset(gradients)
-            moved.update(changed)
-        if worker >= cores and (worker - cores) % 2:
-            split, fifo_begin = worker_queue_bounds(cfg, worker)
-            assert list(b_ids[b.begin:split]) == [tid for tid in left if tid in prefix]
-            assert b.ready_depth == 1
-            borrowed = list(b_ids[split:split + experts_to_share])
-            assert set(borrowed) == set(right) - set(left)
-            sibling = old.worker_queues[worker - 1]
-            assert set(borrowed).issubset(a_ids[sibling.begin:sibling.end:sibling.stride])
-            assert list(b_ids[split + experts_to_share:fifo_begin]) == [
-                tid for tid in left if tid in stages['restore_input_quant']]
-            assert cfg.worker_candidate_depths[worker] == fifo_begin - split
-            assert all(tid not in prefix for tid in b_ids[fifo_begin:b.end])
-            indices = [cfg.all_tasks[tid].task_index for tid in borrowed]
-            assert indices == sorted(indices)
-            for index in indices:
-                assert index % math_parts >= cores
-                relocated_by_expert[index // math_parts] += 1
+    _check_vector_work_sharing(
+        old, cfg, cores, coverage, gradients, moved, prefix, experts_to_share, stages, math_parts,
+        relocated_by_expert)
     assert coverage == Counter(range(cfg.task_num + 1))
     assert len(moved) == experts_to_share * cores
     assert relocated_by_expert == {expert: cores for expert in range(first_expert, local_experts)}
@@ -171,8 +179,8 @@ def _dependencies_ready(cfg, task, counts):
     return all(event == EVENT_INVALID_ID or counts[event] >= cfg.all_event_num_triggers[event] for event in events)
 
 
-def _drain(cfg):
-    """Conservative FIFO/ready-window simulation; no device execution implied."""
+def _simulation_queues(cfg):
+    """Construct per-worker queues for the dependency simulation."""
     queues = []
     for worker, queue in enumerate(cfg.worker_queues):
         ids = cfg.cube_task_indices if worker < cfg.num_workers // 2 else cfg.vector_task_indices
@@ -182,6 +190,12 @@ def _drain(cfg):
         fifo = list(ids[fifo_begin:queue.end])
         candidate_depth = cfg.worker_candidate_depths[worker] if cfg.worker_candidate_depths else 1
         queues.append(((primary, max(1, queue.ready_depth)), (candidates, candidate_depth), (fifo, 1)))
+    return queues
+
+
+def _drain(cfg):
+    """Conservative FIFO/ready-window simulation; no device execution implied."""
+    queues = _simulation_queues(cfg)
     counts = Counter()
     left = sum(len(pending) for queue in queues for pending, _ in queue)
     while left:
@@ -224,6 +238,35 @@ def test_phase_orders_keep_paired_queues_live(forward, depth, order, role):
     _drain(build_mxfp8_runtime(spec, forward=forward).config)
 
 
+def _assert_replay_slots(spec, cores, ranges, count, primary, candidates):
+    for expert in range(spec.local_experts):
+        offset = expert * 2 * cores
+        gradients = ranges['swiglu_grad_quant'][offset:offset + 2 * cores]
+        quants = ranges['restore_input_quant'][offset:offset + 2 * cores]
+        if expert < count:
+            last = max(i for i, tid in enumerate(primary) if tid in gradients)
+            assert [i for i, tid in enumerate(primary) if tid in quants] == [last + 1, last + 2]
+        else:
+            assert len(set(quants).intersection(candidates)) == 2
+
+
+def _assert_early_replay_queues(old, cfg, cores, transport, spec, ranges, count):
+    """Check early replay placement and worker readiness against the baseline."""
+    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
+        a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
+        b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
+        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
+        assert Counter(left) == Counter(right)
+        assert [tid for tid in left if tid in transport] == [tid for tid in right if tid in transport]
+        if worker < cores or (worker - cores) % 2:
+            assert left == right
+            continue
+        split, fifo = worker_queue_bounds(cfg, worker)
+        primary, candidates = right[:split-b.begin], right[split-b.begin:fifo-b.begin]
+        _assert_replay_slots(spec, cores, ranges, count, primary, candidates)
+        assert b.ready_depth == len(primary)
+
+
 @pytest.mark.parametrize('mode,dtype', [('pull', 'bf16'), ('pull', 'mxfp8'), ('push', 'mxfp8')])
 @pytest.mark.parametrize('cores,activation', [(4, False), (4, True), (32, True)])
 @pytest.mark.parametrize('count', [1, 2, 3, 5])
@@ -244,27 +287,7 @@ def test_ep64_early_replay_preserves_work_and_transport(mode, dtype, cores, acti
     assert after.quant_descriptors == before.quant_descriptors
     ranges = task_ranges(after.graph)
     transport = set().union(*(ranges[name] for name in ('dispatch', 'restore_input_dispatch', 'combine')))
-    for worker, (a, b) in enumerate(zip(old.worker_queues, cfg.worker_queues)):
-        a_ids = old.cube_task_indices if worker < cores else old.vector_task_indices
-        b_ids = cfg.cube_task_indices if worker < cores else cfg.vector_task_indices
-        left, right = list(a_ids[a.begin:a.end:a.stride]), list(b_ids[b.begin:b.end:b.stride])
-        assert Counter(left) == Counter(right)
-        assert [tid for tid in left if tid in transport] == [tid for tid in right if tid in transport]
-        if worker < cores or (worker - cores) % 2:
-            assert left == right
-            continue
-        split, fifo = worker_queue_bounds(cfg, worker)
-        primary, candidates = right[:split-b.begin], right[split-b.begin:fifo-b.begin]
-        for expert in range(spec.local_experts):
-            offset = expert * 2 * cores
-            gradients = ranges['swiglu_grad_quant'][offset:offset + 2 * cores]
-            quants = ranges['restore_input_quant'][offset:offset + 2 * cores]
-            if expert < count:
-                last = max(i for i, tid in enumerate(primary) if tid in gradients)
-                assert [i for i, tid in enumerate(primary) if tid in quants] == [last + 1, last + 2]
-            else:
-                assert len(set(quants).intersection(candidates)) == 2
-        assert b.ready_depth == len(primary)
+    _assert_early_replay_queues(old, cfg, cores, transport, spec, ranges, count)
     if mode == 'pull':
         # The single-rank simulator does not model remote Push arrival credits.
         _drain(cfg)
@@ -370,6 +393,9 @@ def test_mx_replay_restores_columns_only_and_keeps_dy_independent(mode, wave, dy
     ranges = task_ranges(runtime.graph)
     transfer = cfg.all_tasks[ranges['restore_input_dispatch'].start]
     quant = cfg.all_tasks[ranges['restore_input_quant'].start]
+    assert operator_stage_name(runtime.graph.get_op('restore_input_quant')) == 'RequantizeXCol'
+    expected = 'RequantizeDyCol' if dy == 'mxfp8' else 'QuantDy'
+    assert operator_stage_name(runtime.graph.get_op('quant_dy')) == expected
     assert transfer.extra_value_0 == INDEXED_INPUT_REPLAY
     assert transfer.outputs[0].input_position == plan.replay_slot
     assert [t.input_position for t in quant.inputs[:quant.num_inputs]] == [
@@ -403,6 +429,106 @@ def test_pull_keeps_both_packed_scales_live_inside_existing_source(top_k):
     assert not source.view(torch.uint8).flatten()[:128 * 512 * 97 // 32].any()
 
 
+def _check_combine_readers(ranges, spec, cfg, prioritize_routed):
+    # Combine waits only for dX and replay readers, never for the deferred dW1.
+    """Verify the dependencies of all Combine readers."""
+    combine_pieces = len(ranges['combine']) // spec.num_experts
+    for tid in ranges['combine']:
+        task = cfg.all_tasks[tid]
+        expert = (task.task_index // combine_pieces) % spec.local_experts
+        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
+        assert task.outputs[0].input_position == 13
+        if prioritize_routed:
+            restore = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores]
+            assert _dependencies(cfg, task) == (dx.trigger_event, restore.dependent_event)
+        else:
+            assert task.dependent_event == dx.trigger_event
+
+
+def _check_expert_replay_fences(spec, cfg, ranges, prioritize_routed, activation, weighted):
+    """Check expert-local replay fences for activation and weight consumers."""
+    for expert in range(spec.local_experts):
+        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
+        grad = cfg.all_tasks[ranges['swiglu_grad_quant'].start + expert * 2 * spec.num_cube_cores]
+        if prioritize_routed and activation:
+            da = cfg.all_tasks[ranges['da'].start + expert * spec.num_cube_cores]
+            dw2 = cfg.all_tasks[ranges['dw2'].start + expert * spec.num_cube_cores]
+            quant_dy, restored = (cfg.all_tasks[ranges[stage].start + expert * 2 * spec.num_cube_cores]
+                                  for stage in ('quant_dy', 'restore_activation'))
+            assert _dependencies(cfg, da) == (quant_dy.trigger_event,)
+            assert set(_dependencies(cfg, dw2)) == {quant_dy.trigger_event, restored.trigger_event}
+            assert _dependencies(cfg, grad) == ((da.trigger_event, restored.trigger_event)
+                                                if weighted else (da.trigger_event,))
+        assert dx.dependent_event == grad.trigger_event
+        assert cfg.all_event_num_triggers[dx.trigger_event] == (1 if prioritize_routed else 3) * spec.num_cube_cores
+        assert cfg.all_event_num_triggers[dx.dependent_event] == 2 * spec.num_cube_cores
+        for worker in range(2 * spec.num_cube_cores):
+            task = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + worker]
+            if prioritize_routed:
+                dw1 = cfg.all_tasks[ranges['dw1'].start + expert * spec.num_cube_cores]
+                assert _dependencies(cfg, dw1) == (grad.trigger_event, task.trigger_event)
+            else:
+                assert task.trigger_event == dx.trigger_event
+
+
+def _check_replay_quantization_order(cfg, spec, ranges):
+    for queue in cfg.worker_queues[spec.num_cube_cores:]:
+        ids = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
+        for expert in range(spec.local_experts):
+            gradients = [i for i, tid in enumerate(ids) if tid in ranges['swiglu_grad_quant']
+                         and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
+            restore = [i for i, tid in enumerate(ids) if tid in ranges['restore_input_quant']
+                       and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
+            if restore:
+                assert gradients and max(gradients) < min(restore)
+
+
+def _check_replay_transfers(spec, cfg, ranges, shared_start, shared):
+    """Verify replay transfers and their position relative to shared work."""
+    transport_stages = ('dispatch', 'restore_input_dispatch', 'combine')
+    for worker in range(spec.num_cube_cores + 1, len(cfg.worker_queues), 2):
+        queue = cfg.worker_queues[worker]
+        if cfg.queue_layout >= SPLIT_QUEUE_LAYOUT:
+            assert cfg.worker_queue_splits[worker] == queue.end
+        order = [stage for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
+                 for stage, name in enumerate(transport_stages) if tid in ranges[name]]
+        assert order == sorted(order)
+    for tid in ranges['restore_input_dispatch']:
+        task = cfg.all_tasks[tid]
+        assert task.task_type == TaskType.TASK_SHMEM_GET_MEM
+        assert task.inputs[1].input_position == 13
+        assert task.outputs[0].input_position == 0
+        expert = (task.task_index // (len(ranges['restore_input_dispatch']) // spec.num_experts)) % spec.local_experts
+        dy_done = cfg.all_tasks[ranges['quant_dy'].start + expert * 2 * spec.num_cube_cores].trigger_event
+        assert task.dependent_event == dy_done
+        assert task.trigger_event > cfg.completion_event + ATOMIC_ADD_VALUE_LEN - 1
+        assert task.trigger_event + ATOMIC_ADD_VALUE_LEN <= (shared_start if shared else cfg.event_capacity)
+
+
+def _check_routed_weight_order(prioritize_routed, cfg, ranges, spec):
+    """Check the order of routed weight tasks under each priority policy."""
+    join_name = 'routed_cube_done' if prioritize_routed else 'routed_dx_done'
+    join_tasks = [cfg.all_tasks[tid] for tid in ranges[join_name]]
+    assert [task.dependent_event for task in join_tasks] == [
+        cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores].trigger_event
+        for expert in range(spec.local_experts)]
+    weights = set(ranges['dw1']).union(ranges['dw2'])
+    if prioritize_routed:
+        assert all(cfg.all_tasks[tid].trigger_event == join_tasks[0].trigger_event for tid in weights)
+        for lane, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
+            split = cfg.worker_queue_splits[lane]
+            assert weights.isdisjoint(cfg.cube_task_indices[queue.begin:split])
+            assert len(weights.intersection(cfg.cube_task_indices[split:queue.end])) == 2 * spec.local_experts
+        restore_quant = set(ranges['restore_input_quant'])
+        for worker in range(spec.num_cube_cores, len(cfg.worker_queues), 2):
+            queue = cfg.worker_queues[worker]
+            split = cfg.worker_queue_splits[worker]
+            assert restore_quant.isdisjoint(cfg.vector_task_indices[queue.begin:split])
+            assert len(restore_quant.intersection(cfg.vector_task_indices[split:queue.end])) == 2 * spec.local_experts
+    else:
+        assert all(cfg.all_tasks[tid].dependent_event == join_tasks[0].trigger_event for tid in weights)
+
+
 @pytest.mark.parametrize('depth,prioritize_routed', [(0, False), (8, False), (8, True)])
 @pytest.mark.parametrize('ep,rank,activation,weighted,shared', [
     (ep, rank, activation, weighted, shared)
@@ -431,87 +557,11 @@ def test_join_preserves_dx_priority_and_replay_read_completion(ep, rank, activat
     for stage in ('dw2', 'da', 'swiglu_grad_quant') + (() if prioritize_routed else ('combine',)):
         for tid, old in zip(ranges[stage], old_ranges[stage]):
             assert bytes(cfg.all_tasks[tid]) == bytes(baseline.config.all_tasks[old])
-    for expert in range(spec.local_experts):
-        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
-        grad = cfg.all_tasks[ranges['swiglu_grad_quant'].start + expert * 2 * spec.num_cube_cores]
-        if prioritize_routed and activation:
-            da = cfg.all_tasks[ranges['da'].start + expert * spec.num_cube_cores]
-            dw2 = cfg.all_tasks[ranges['dw2'].start + expert * spec.num_cube_cores]
-            quant_dy, restored = (cfg.all_tasks[ranges[stage].start + expert * 2 * spec.num_cube_cores]
-                                  for stage in ('quant_dy', 'restore_activation'))
-            assert _dependencies(cfg, da) == (quant_dy.trigger_event,)
-            assert set(_dependencies(cfg, dw2)) == {quant_dy.trigger_event, restored.trigger_event}
-            assert _dependencies(cfg, grad) == ((da.trigger_event, restored.trigger_event)
-                                                if weighted else (da.trigger_event,))
-        assert dx.dependent_event == grad.trigger_event
-        assert cfg.all_event_num_triggers[dx.trigger_event] == (1 if prioritize_routed else 3) * spec.num_cube_cores
-        assert cfg.all_event_num_triggers[dx.dependent_event] == 2 * spec.num_cube_cores
-        for worker in range(2 * spec.num_cube_cores):
-            task = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores + worker]
-            if prioritize_routed:
-                dw1 = cfg.all_tasks[ranges['dw1'].start + expert * spec.num_cube_cores]
-                assert _dependencies(cfg, dw1) == (grad.trigger_event, task.trigger_event)
-            else:
-                assert task.trigger_event == dx.trigger_event
-    # Combine waits only for dX and replay readers, never for the deferred dW1.
-    combine_pieces = len(ranges['combine']) // spec.num_experts
-    for tid in ranges['combine']:
-        task = cfg.all_tasks[tid]
-        expert = (task.task_index // combine_pieces) % spec.local_experts
-        dx = cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores]
-        assert task.outputs[0].input_position == 13
-        if prioritize_routed:
-            restore = cfg.all_tasks[ranges['restore_input_quant'].start + expert * 2 * spec.num_cube_cores]
-            assert _dependencies(cfg, task) == (dx.trigger_event, restore.dependent_event)
-        else:
-            assert task.dependent_event == dx.trigger_event
-    join_name = 'routed_cube_done' if prioritize_routed else 'routed_dx_done'
-    join_tasks = [cfg.all_tasks[tid] for tid in ranges[join_name]]
-    assert [task.dependent_event for task in join_tasks] == [
-        cfg.all_tasks[ranges['dx'].start + expert * spec.num_cube_cores].trigger_event
-        for expert in range(spec.local_experts)]
-    weights = set(ranges['dw1']).union(ranges['dw2'])
-    if prioritize_routed:
-        assert all(cfg.all_tasks[tid].trigger_event == join_tasks[0].trigger_event for tid in weights)
-        for lane, queue in enumerate(cfg.worker_queues[:spec.num_cube_cores]):
-            split = cfg.worker_queue_splits[lane]
-            assert weights.isdisjoint(cfg.cube_task_indices[queue.begin:split])
-            assert len(weights.intersection(cfg.cube_task_indices[split:queue.end])) == 2 * spec.local_experts
-        restore_quant = set(ranges['restore_input_quant'])
-        for worker in range(spec.num_cube_cores, len(cfg.worker_queues), 2):
-            queue = cfg.worker_queues[worker]
-            split = cfg.worker_queue_splits[worker]
-            assert restore_quant.isdisjoint(cfg.vector_task_indices[queue.begin:split])
-            assert len(restore_quant.intersection(cfg.vector_task_indices[split:queue.end])) == 2 * spec.local_experts
-    else:
-        assert all(cfg.all_tasks[tid].dependent_event == join_tasks[0].trigger_event for tid in weights)
-    transport_stages = ('dispatch', 'restore_input_dispatch', 'combine')
-    for worker in range(spec.num_cube_cores + 1, len(cfg.worker_queues), 2):
-        queue = cfg.worker_queues[worker]
-        if cfg.queue_layout >= SPLIT_QUEUE_LAYOUT:
-            assert cfg.worker_queue_splits[worker] == queue.end
-        order = [stage for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
-                 for stage, name in enumerate(transport_stages) if tid in ranges[name]]
-        assert order == sorted(order)
-    for tid in ranges['restore_input_dispatch']:
-        task = cfg.all_tasks[tid]
-        assert task.task_type == TaskType.TASK_SHMEM_GET_MEM
-        assert task.inputs[1].input_position == 13
-        assert task.outputs[0].input_position == 0
-        expert = (task.task_index // (len(ranges['restore_input_dispatch']) // spec.num_experts)) % spec.local_experts
-        dy_done = cfg.all_tasks[ranges['quant_dy'].start + expert * 2 * spec.num_cube_cores].trigger_event
-        assert task.dependent_event == dy_done
-        assert task.trigger_event > cfg.completion_event + ATOMIC_ADD_VALUE_LEN - 1
-        assert task.trigger_event + ATOMIC_ADD_VALUE_LEN <= (shared_start if shared else cfg.event_capacity)
-    for queue in cfg.worker_queues[spec.num_cube_cores:]:
-        ids = list(cfg.vector_task_indices[queue.begin:queue.end:queue.stride])
-        for expert in range(spec.local_experts):
-            gradients = [i for i, tid in enumerate(ids) if tid in ranges['swiglu_grad_quant']
-                         and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
-            restore = [i for i, tid in enumerate(ids) if tid in ranges['restore_input_quant']
-                       and cfg.all_tasks[tid].task_index // (2 * spec.num_cube_cores) == expert]
-            if restore:
-                assert gradients and max(gradients) < min(restore)
+    _check_expert_replay_fences(spec, cfg, ranges, prioritize_routed, activation, weighted)
+    _check_combine_readers(ranges, spec, cfg, prioritize_routed)
+    _check_routed_weight_order(prioritize_routed, cfg, ranges, spec)
+    _check_replay_transfers(spec, cfg, ranges, shared_start, shared)
+    _check_replay_quantization_order(cfg, spec, ranges)
     _drain(cfg)
 
 

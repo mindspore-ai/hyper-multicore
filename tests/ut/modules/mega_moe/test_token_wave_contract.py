@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Verify the MXFP8 wave descriptor and the device's variable-row partition rules."""
+from __future__ import annotations
+
+from typing import Any, Sequence, TYPE_CHECKING
 import struct
 import subprocess
 from dataclasses import replace
@@ -39,13 +42,11 @@ from hyper_multicore.modules.mega_moe.task_options import MegaMoeTransportPayloa
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskType
 from tests.common.native_sources import native_source
 
+if TYPE_CHECKING:
+    from hyper_multicore.scheduler import RuntimeConfigC
 
-def test_token_wave_descriptor_and_partition(tmp_path):
-    """Check token wave descriptor and partition."""
-    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
-    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
-    source = tmp_path / 'contract.cpp'
-    source.write_text('''
+
+_WAVE_CONTRACT = '''
 #include <fstream>
 #include "mx_launch_descriptor.h"
 #include "mx_token_wave.h"
@@ -151,7 +152,15 @@ int main(int, char **argv) {
   static_assert(WaveColumn(0, 2, 24, 32) == 16);
   static_assert(WaveColumn(21, 2, 24, 32) == 13);
 }
-''', encoding='utf-8')
+'''
+
+
+def test_token_wave_descriptor_and_partition(tmp_path):
+    """Check token wave descriptor and partition."""
+    header = native_source(Path('operators/mega_moe/native/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
+    native_source(Path('operators/mega_moe/native/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
+    source = tmp_path / 'contract.cpp'
+    source.write_text(_WAVE_CONTRACT, encoding='utf-8')
     descriptor = tmp_path / 'plan.bin'
     spec = MegaMoeSpec(
         local_num_tokens=3584, hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
@@ -188,7 +197,6 @@ int main(int, char **argv) {
     subprocess.run([str(binary), str(descriptor),
                     str(token_wave_storage_bytes(plan, spec.local_experts, spec.num_cube_cores, spec.ep_size)),
                     str(indexed_backward)], check=True)
-
 
 
 @pytest.mark.parametrize(('forward', 'records_per_tile'), [(True, 10), (False, 8)])
@@ -258,7 +266,8 @@ def test_input_replay_shares_dispatch_owners_and_releases_dw1(weighted):
     control = build_mxfp8_runtime(replace(spec, prioritize_routed=False), forward=False).config
     for before, after in zip(control.worker_queues[spec.num_cube_cores + 1::2],
                              cfg.worker_queues[spec.num_cube_cores + 1::2]):
-        def combine_order(config, queue):
+        def combine_order(config: RuntimeConfigC, queue: Sequence) -> list[int]:
+            """Return the combine task order for a worker."""
             return [task.task_index for task in (
                 config.all_tasks[index] for index in config.vector_task_indices[queue.begin:queue.end:queue.stride])
                     if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL]
@@ -483,6 +492,17 @@ def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
         assert len(set(owners.values())) == min(cores, ep - 1)
 
 
+def _check_wave_trace_ids(wave, entries, direction):
+    if wave:
+        fix = entries[4]['args']
+        assert (fix['wave_id'], fix['tile_ids']) == (0, [1])
+        assert 'task_number' not in fix
+        if direction == 'backward':
+            dw = entries[-1]['args']
+            assert (dw['task_id'], dw['owner_id'], dw['task_number']) == (135, 5, 36)
+            assert 'wave_id' not in dw and 'tile_ids' not in dw
+
+
 @pytest.mark.parametrize(('split', 'direction', 'first', 'last', 'quant'), [
     (256, 'forward', 'Up', 'Down', 'QuantX'),
     (512, 'backward', 'Da', 'Dx', 'QuantDy'),
@@ -506,7 +526,8 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
     sizes = torch.tensor([0, 64 * spec.hidden_size])
     routes = {stage: (offsets, sizes, 128, 'pull') for stage in ('Dispatch', 'Combine')}
 
-    def event(name, stage, **args):
+    def event(name: str, stage: int, **args: Any) -> dict:
+        """Build a trace event with stage metadata."""
         return {'ph': 'X', 'name': name, 'args': {'task_stage': stage, **args}}
 
     for wave in (False, True):
@@ -542,11 +563,4 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
             'Expert5_Dispatch_task9_tile_0_tile_1', f'Expert5_{quant}_task1_tile_0',
             'Expert5_Combine_task9_tile_0_tile_1', *expected,
         ]
-        if wave:
-            fix = entries[4]['args']
-            assert (fix['wave_id'], fix['tile_ids']) == (0, [1])
-            assert 'task_number' not in fix
-            if direction == 'backward':
-                dw = entries[-1]['args']
-                assert (dw['task_id'], dw['owner_id'], dw['task_number']) == (135, 5, 36)
-                assert 'wave_id' not in dw and 'tile_ids' not in dw
+        _check_wave_trace_ids(wave, entries, direction)

@@ -245,38 +245,41 @@ extern "C" void HmcLaunchPermuteFromMapping_arch3510(unsigned, void*, uint8_t*, 
   throw std::logic_error("unexpected permutation launch");
 }
 
+void CheckBoundedLaunch(const std::string &mode, const at::Tensor &counts) {
+  using Optional = std::optional<at::Tensor>;
+  using Route = std::vector<at::Tensor>(const at::Tensor &, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                        int64_t, const Optional &, const Optional &, const Optional &, const Optional &,
+                                        int64_t, bool, int64_t, int64_t, bool);
+  auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
+  auto payload = at::zeros({2, 7}, counts.options());
+  const bool indexed = mode == "indexed";
+  Optional ids, probabilities, mapping, index;
+  if (indexed) {
+    ids = at::zeros({256}, counts.options());
+    probabilities = at::zeros({256}, counts.options().dtype(at::kFloat));
+    mapping = at::zeros({256}, counts.options());
+    index = at::zeros({8 * 256 + 2 * 4}, counts.options());
+  }
+  auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload, 0, 262144, 128, 384, 128,
+                                2, 0, ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
+                                indexed ? 192 : 0, indexed);
+  TORCH_CHECK(views.size() == (indexed ? 15 : 14) && views[6].numel() == 2 && views[13].numel() == 2,
+              "bounded route must return row and element views");
+  if (indexed) {
+    TORCH_CHECK(views.back().sizes() == mapping->sizes() && launch_test::forwarded_compute_rows == 256 &&
+                  launch_test::forwarded_source_token_bound == 192 && views[0].data_ptr() != views[4].data_ptr(),
+                "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
+  } else {
+    TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
+                  views[2].data_ptr() == views[5].data_ptr(),
+                "Pull metadata aliases changed");
+  }
+}
+
 void CheckRouteLaunch(const std::string& mode) {
   auto counts = at::zeros({2, 4}, at::TensorOptions().dtype(at::kInt));
   if (mode == "bounded" || mode == "indexed") {
-    using Optional = std::optional<at::Tensor>;
-    using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                          int64_t, int64_t, const Optional&, const Optional&, const Optional&,
-                                          const Optional&, int64_t, bool, int64_t, int64_t, bool);
-    auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
-    auto payload = at::zeros({2, 7}, counts.options());
-    const bool indexed = mode == "indexed";
-    Optional ids, probabilities, mapping, index;
-    if (indexed) {
-      ids = at::zeros({256}, counts.options());
-      probabilities = at::zeros({256}, counts.options().dtype(at::kFloat));
-      mapping = at::zeros({256}, counts.options());
-      index = at::zeros({8 * 256 + 2 * 4}, counts.options());
-    }
-    auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
-                                  0, 262144, 128, 384, 128, 2, 0,
-                                  ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
-                                  indexed ? 192 : 0, indexed);
-    TORCH_CHECK(views.size() == (indexed ? 15 : 14) && views[6].numel() == 2 && views[13].numel() == 2,
-                "bounded route must return row and element views");
-    if (indexed) {
-      TORCH_CHECK(views.back().sizes() == mapping->sizes() &&
-                  launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
-                  views[0].data_ptr() != views[4].data_ptr(),
-                  "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
-    } else {
-      TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
-                  views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");
-    }
+    CheckBoundedLaunch(mode, counts);
   } else if (mode == "prepare") {
     using Route = std::tuple<at::Tensor, at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::prepare_route", "").typed<Route>();
@@ -287,6 +290,75 @@ void CheckRouteLaunch(const std::string& mode) {
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::route_offsets", "").typed<Route>();
     route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), counts, 0, 262144, 128);
   }
+}
+
+int CheckLaunchStatus(const std::string &operation, bool stable, bool raised, bool supported) {
+  const bool ordered = operation == "capacity" || stable;
+  const auto expected = ordered && !raised ? 2 : 1;
+  if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
+      launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
+    std::cerr << "launch status was not propagated to RunOpApi\n";
+    return 1;
+  }
+  if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
+  return 0;
+}
+
+int CheckReplicaCapacity(bool stable) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+  using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, bool, bool);
+  auto op =
+    c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "").typed<Capacity>();
+  auto [wire, copies, off, sz] =
+    op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options), at::ones({64, 64}, options), 0, 253952,
+                  65536, 4096, 8, 5120, 200, 2, true, stable);
+  if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 || off.numel() != 2 * (4 * 576 + 8) ||
+      sz.numel() != 4 * (576 + 64 * 8))
+    return 13;
+  return 0;
+}
+
+int CheckTopEight(const std::string &operation, bool ordered_top8) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+  using Transform = at::Tensor(const at::Tensor &, const at::Tensor &, bool);
+  auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "").typed<Transform>();
+  const bool expand = operation == "expand" || operation == "packet";
+  const bool packet = operation == "packet";
+  const int tokens = expand ? 41 : 3;
+  const int width = packet ? 5280 : (expand ? 128 : 64);
+  auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
+  auto mapping = at::zeros({tokens * 8}, options);
+  at::Tensor result;
+  if (ordered_top8) {
+    using Sum = at::Tensor(const at::Tensor &, const at::Tensor &);
+    auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "").typed<Sum>();
+    result = sum.redispatch(key, rows, mapping);
+  } else {
+    result = op.redispatch(key, rows, mapping, expand);
+  }
+  if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
+      result.scalar_type() != rows.scalar_type())
+    return 12;
+  return 0;
+}
+
+int CheckUnsupported(const c10::Error &error, bool top8, bool supported) {
+  const auto message =
+    top8 ? "Top8 rows require the A5 utility provider" : "unsupported NPU architecture for MoE utility";
+  if (!supported && std::string(error.what()).find(message) != std::string::npos && launch_test::launch_calls == 0 &&
+      launch_test::status_reads == 0) {
+    return 0;
+  }
+  std::cerr << error.what() << '\n';
+  return 1;
+}
+
+bool IsTopEightOperation(const std::string &operation) {
+  return operation == "ordered_sum" || operation == "reduce" || operation == "expand" || operation == "packet";
 }
 
 int main(int argc, char** argv) {
@@ -304,55 +376,19 @@ int main(int argc, char** argv) {
   launch_test::band_layout = stable ? 3 : 1;
   const bool ordered_top8 = operation == "ordered_sum";
   launch_test::ordered_sum = ordered_top8;
-  const bool top8 = ordered_top8 || operation == "reduce" || operation == "expand" || operation == "packet";
+  const bool top8 = IsTopEightOperation(operation);
   const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
   bool raised = false;
   try {
-    const auto options = at::TensorOptions().dtype(at::kInt);
-    const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
     if (top8) {
-      using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
-                    .typed<Transform>();
-      const bool expand = operation == "expand" || operation == "packet";
-      const bool packet = operation == "packet";
-      const int tokens = expand ? 41 : 3;
-      const int width = packet ? 5280 : (expand ? 128 : 64);
-      auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
-      auto mapping = at::zeros({tokens * 8}, options);
-      at::Tensor result;
-      if (ordered_top8) {
-        using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
-        auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
-                       .typed<Sum>();
-        result = sum.redispatch(key, rows, mapping);
-      } else {
-        result = op.redispatch(key, rows, mapping, expand);
-      }
-      if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
-          result.scalar_type() != rows.scalar_type()) return 12;
+      if (int status = CheckTopEight(operation, ordered_top8)) return status;
     } else if (operation == "capacity" || stable) {
-      using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
-          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
-          int64_t, int64_t, int64_t, bool, bool);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "")
-                    .typed<Capacity>();
-      auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
-          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200, 2, true, stable);
-      if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 ||
-          off.numel() != 2 * (4 * 576 + 8) || sz.numel() != 4 * (576 + 64 * 8)) return 13;
+      if (int status = CheckReplicaCapacity(stable)) return status;
     } else {
       CheckRouteLaunch(operation);
     }
   } catch (const c10::Error& error) {
-    const auto message = top8 ? "Top8 rows require the A5 utility provider"
-                              : "unsupported NPU architecture for MoE utility";
-    if (!supported && std::string(error.what()).find(message) != std::string::npos &&
-        launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
-      return 0;
-    }
-    std::cerr << error.what() << '\n';
-    return 1;
+    return CheckUnsupported(error, top8, supported);
   } catch (const std::runtime_error& error) {
     raised = true;
     if (std::string(error.what()) != "launch status " + std::to_string(launch_test::injected_status)) {
@@ -360,15 +396,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  const bool ordered = operation == "capacity" || stable;
-  const auto expected = ordered && !raised ? 2 : 1;
-  if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
-      launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
-    std::cerr << "launch status was not propagated to RunOpApi\n";
-    return 1;
-  }
-  if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
-  return 0;
+  return CheckLaunchStatus(operation, stable, raised, supported);
 }
 
 extern "C" void HmcStageMxReplica_arch3510(

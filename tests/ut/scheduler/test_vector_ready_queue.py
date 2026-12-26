@@ -20,6 +20,7 @@ import tempfile
 import unittest
 
 import hyper_multicore
+from tests.common.native_sources import native_includes
 
 
 class TestVectorReadyQueue(unittest.TestCase):
@@ -34,6 +35,7 @@ class TestVectorReadyQueue(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hmc-ready-queue-") as directory:
             executable = str(Path(directory) / "queue")
             subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                            "-I", str(root), str(Path(__file__).with_name("vector_ready_queue_test.cpp")),
+                            *native_includes(root, Path(directory)),
+                            str(Path(__file__).with_name("vector_ready_queue_test.cpp")),
                             "-o", executable], check=True)
             subprocess.run([executable], check=True, timeout=30)

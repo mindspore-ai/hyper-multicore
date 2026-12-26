@@ -53,17 +53,27 @@ template <typename T, CacheLine line, DcciDst dst = DcciDst::CACHELINE_OUT>
 inline void DataCacheCleanAndInvalid(GlobalTensor<T>) {}
 }  // namespace AscendC
 using AscendC::GetTPipePtr;
-#include "hyper_multicore/ops/runtime/aiv_pipeline_worker.h"
-#include "hyper_multicore/ops/runtime/runtime_storage_bounds_host.h"
+#include "runtime/aiv_pipeline_worker.h"
+#include "runtime/runtime_storage_bounds_host.h"
+#include "runtime/graph_runtime_reader.h"
+#include "common/mega_moe/runtime_reader.h"
+// Compile only the protocol's pure completion decision, without a SHMEM device.
+#define __DAV_CUBE__
+#include "common/mega_moe/invocation_protocol.h"
+#undef __DAV_CUBE__
 
-#include "hyper_multicore/ops/common/swiglu_task_options.h"
-#include "hyper_multicore/ops/common/mega_moe/probability_abi.h"
-#include "hyper_multicore/ops/common/mega_moe/task_options.h"
+#include "common/swiglu_task_options.h"
+#include "common/mega_moe/probability_abi.h"
+#include "common/mega_moe/task_options.h"
 
 namespace Runtime = MulticoreRuntime;
 
 static_assert(sizeof(Runtime::TensorDesc) == 64);
 static_assert(sizeof(Runtime::TaskDesc) == 576);
+
+extern "C" bool valid_task_id(uint32_t id, uint32_t capacity) {
+  return Runtime::isTaskIdValid(id, capacity);
+}
 
 extern "C" void read_device_diagnostic_modes(uint32_t *result) {
   result[0] = static_cast<uint32_t>(Runtime::DeviceDiagnosticMode::DISABLED);
@@ -88,6 +98,21 @@ extern "C" void read_transport_and_kernel_task_types(uint32_t *result) {
   result[1] = static_cast<uint32_t>(Runtime::TaskType::TASK_MHC_POST);
   result[2] = static_cast<uint32_t>(Runtime::TaskType::TASK_GATE_SOFTPLUS);
   result[3] = static_cast<uint32_t>(Runtime::TaskType::TASK_GATE_GRAD_ZEROS);
+}
+
+struct LocalProgram {
+  enum : uint32_t { RUNTIME_BOUNDS_OFFSET = 72 };
+};
+
+static_assert(LocalProgram::RUNTIME_BOUNDS_OFFSET == 9 * sizeof(uint64_t), "Unexpected tiling prefix");
+
+extern "C" bool valid_program_storage(uint8_t *runtime, uint8_t *tiling, bool distributed) {
+  if (distributed) return MulticoreMoE::RuntimeReader::Validate<LocalProgram>(runtime, tiling);
+  return Runtime::GraphRuntimeReader::Validate<LocalProgram>(runtime, tiling);
+}
+
+extern "C" bool worker_publishes(uint32_t task) {
+  return MulticoreMoE::InvocationProtocol::WorkerPublishes(static_cast<Runtime::TaskType>(task));
 }
 
 extern "C" bool valid_runtime(uint8_t *image, uint64_t bytes, uint64_t event_bytes) {

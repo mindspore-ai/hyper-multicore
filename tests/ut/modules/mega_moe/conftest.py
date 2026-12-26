@@ -14,12 +14,14 @@
 # ============================================================================
 """Fixtures for isolating optional MegaMoE tiling providers."""
 
+from __future__ import annotations
+
 import pytest
 
-from hyper_multicore.tasks import _cann_typed_tiling
+from hyper_multicore.tasks import typed_tiling as _cann_typed_tiling
 
 
 @pytest.fixture
-def compile_tiling_only(monkeypatch):
+def compile_tiling_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """Select compile tiling for tests that mock the legacy provider."""
     monkeypatch.setattr(_cann_typed_tiling, "tile", lambda *args: None)

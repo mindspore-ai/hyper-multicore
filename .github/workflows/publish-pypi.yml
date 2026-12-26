@@ -65,7 +65,9 @@ jobs:
           BUILD_URL: ${{ inputs.build_url }}
           WHEELS: ${{ inputs.wheels }}
           DRY_RUN: ${{ toJSON(inputs.dry_run) }}
-          PYTHONPATH: hyper_multicore/_build
+          PYTHONPATH: ${{ github.workspace }}
+          HP_BUILD_PRODUCT_FILE: ${{ github.workspace }}/packaging/product.toml
+          HP_BUILD_RELEASE_FILE: ${{ github.workspace }}/packaging/release.toml
         run: python .github/scripts/pypi_wheels.py prepare
       - name: Stage only the previewed wheels for approval
         id: stage
@@ -156,5 +158,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           MANIFEST: ${{ needs.preview.outputs.manifest }}
-          PYTHONPATH: hyper_multicore/_build
+          PYTHONPATH: ${{ github.workspace }}
+          HP_BUILD_PRODUCT_FILE: ${{ github.workspace }}/packaging/product.toml
+          HP_BUILD_RELEASE_FILE: ${{ github.workspace }}/packaging/release.toml
         run: python .github/scripts/pypi_wheels.py verify

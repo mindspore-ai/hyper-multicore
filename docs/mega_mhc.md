@@ -3,6 +3,9 @@
 `MegaMhc` 执行四路残差流的 shifted mHC block 边界计算：合入上一 block 的输出，
 预测下一边界的混合系数，并为当前 block 生成经过 RMSNorm 的输入。所有输入和参数必须位于同一 NPU。
 
+`MegaMhc` 在 Atlas A3系列产品上支持前反向。模块的 H 上限为 5760，
+训练的最小 token 数由设备配置决定。更宽维度仅适用于[底层纯前向入口](#底层纯前向入口)。另见[硬件支持总表](../src/hyper_multicore/README.md#硬件支持)。
+
 ## 边界计算与状态传递
 
 一次调用使用传入的 `previous_post_mix` 和 `previous_residual_mix`，将 `previous_output` 合入四路残差。

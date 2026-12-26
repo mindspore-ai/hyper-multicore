@@ -29,11 +29,13 @@ while other tokens are still in transit.
 
 ## 🧩 Supported MegaKernels
 
-| MegaKernel | PyTorch API | What it does | Atlas A3 Series | Ascend 950PR & 950DT Series |
-| --- | --- | --- | :---: | :---: |
-| [MegaGate](docs/mega_gate.md) | `MegaGate` | Selects the top-k experts for each token and computes their routing weights. | ✅ | ✅ |
-| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | Dispatches tokens, runs the selected experts, and combines their outputs. | ✅ | ✅ |
-| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | Mixes four residual streams and applies RMSNorm to the result. | ✅ | ✅ |
+This table covers Atlas A3 and Ascend 950PR & 950DT. See each component guide for the full platform and precision requirements.
+
+| MegaKernel | PyTorch API | What it does | Supported hardware |
+| --- | --- | --- | --- |
+| [MegaGate](docs/mega_gate.md) | `MegaGate` | Selects the top-k experts for each token and computes their routing weights. | Atlas A3 Series |
+| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | Dispatches tokens, runs the selected experts, and combines their outputs. | Atlas A3 Series, Ascend 950PR & 950DT Series |
+| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | Mixes four residual streams and applies RMSNorm to the result. | Atlas A3 Series |
 
 ---
 
@@ -201,7 +203,8 @@ Most guides are in Chinese.
 
 | Task | Guide |
 | --- | --- |
-| Choose a PyTorch component | [Python APIs](hyper_multicore/README.md) · [MegaGate](docs/mega_gate.md) · [MegaMoE](docs/mega_moe.md) · [MegaMHC](docs/mega_mhc.md) |
+| Choose a PyTorch component | [Python APIs](src/hyper_multicore/README.md) · [Hardware support by component](src/hyper_multicore/README.md#硬件支持) · [MegaGate](docs/mega_gate.md) · [MegaMoE](docs/mega_moe.md) · [MegaMHC](docs/mega_mhc.md) |
+| SDK | [SDK development](sdk/README.md) · [Component contract](sdk/docs/CONTRACT.md) · [SDK API inventory](sdk/docs/API.md) |
 | Build and install a wheel | [Build guide](docs/build.md) |
 | Integrate components and reuse model weights | [Model integration and examples](examples/README.md) |
 | Share the load of busy experts across ranks | [HotReplica guide](docs/hot_replica.md) · [Design](docs/design/hot_replica_design.md) |

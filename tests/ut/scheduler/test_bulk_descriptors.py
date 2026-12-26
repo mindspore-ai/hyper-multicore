@@ -18,8 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hyper_multicore.scheduler.config import TaskAiCoreType, TaskDescC, TaskType, TensorDescC
-from hyper_multicore.scheduler.runtime import allocate_runtime_config
+from hyper_multicore.scheduler import SplitSpec, TaskAiCoreType, TaskDescC, TaskType, TensorDescC, allocate_runtime_config
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
 from hyper_multicore.tasks.gmm import GmmFillConfig
 from hyper_multicore.tasks.task_base import _TASK_DTYPE
@@ -81,7 +80,8 @@ def test_bulk_matches_scalar_abi(kind):
     operand = SimpleNamespace(dtype_size=2, tensor_type=1, is_dynamic=True, transpose=False, shape=(4, 16))
     n = 3 if gmm else 4
     op = SimpleNamespace(task_num=4, split_value=64, tiling_position=9, inputs=[operand]*n,
-                         outputs=[operand], param_positions=list(range(1,n+2)))
+                         outputs=[operand], param_positions=list(range(1,n+2)),
+                         split_spec=SplitSpec(None, lambda _: 4))
     if gmm:
         GmmFillConfig(num_cube_cores=2, advance="cube_only").fill(cfg, op, state)
     else:

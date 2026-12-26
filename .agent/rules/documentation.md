@@ -23,7 +23,7 @@
 | --- | --- |
 | 开发必须遵守的职责、依赖与正确性约束 | [架构规则](architecture.md) |
 | 框架当前的组成、执行模型和扩展边界 | [系统架构](../../docs/architecture.md) |
-| 公共入口与接口稳定性 | [Python 接口导航](../../hyper_multicore/README.md) |
+| 公共入口与接口稳定性 | [Python 接口导航](../../src/hyper_multicore/README.md) |
 | 用法、参数、数值语义及调用方责任 | 对应特性指南 |
 | 后端、协议、内部生命周期与设计取舍 | 对应设计或机制说明；已有合适章节时直接维护，不按此分类机械拆文件 |
 | 操作命令与环境 | [构建](../../docs/build.md)、[测试](../../tests/README.md)、[示例接入](../../examples/README.md)指南 |

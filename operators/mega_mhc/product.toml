@@ -1,0 +1,38 @@
+python_root = "modules"
+capabilities = ["parameter_precision"]
+wheel_label = "mhc"
+wrapper = "mhc"
+symbols = ["cann_mhc_pre_sinkhorn", "cann_mhc_pre_sinkhorn_with_cache", "hyper_mega_mhc", "hyper_mega_mhc_grad"]
+schemas = ["cann_mhc_pre_sinkhorn", "mega_mhc", "mega_mhc_grad"]
+proto_dirs = ["ops_transformer_common"]
+tiling_dirs = ["hyper_mega_mhc/op_host/mhc_pre_sinkhorn_tiling", "hyper_mega_mhc_grad/op_host/mhc_pre_sinkhorn_backward_tiling", "hyper_mega_mhc_grad/op_kernel"]
+tiling_sources = ["hyper_mega_mhc/op_host/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling.cpp", "hyper_mega_mhc/op_host/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling_arch35.cpp", "hyper_mega_mhc_grad/op_host/mhc_pre_sinkhorn_backward_tiling/arch22/mhc_pre_sinkhorn_backward_arch22_tiling.cpp"]
+required_sources = [
+    "hyper_mega_mhc/op_host/hyper_mega_mhc_def.cpp",
+    "hyper_mega_mhc/op_kernel/hyper_mega_mhc.cpp",
+    "hyper_mega_mhc/op_kernel/worker_kernel.h",
+    "hyper_mega_mhc/op_kernel/mhc_post/mhc_post_arch22.h",
+    "hyper_mega_mhc/op_kernel/rms_norm/rms_norm.h",
+    "hyper_mega_mhc_grad/op_host/hyper_mega_mhc_grad_def.cpp",
+    "hyper_mega_mhc_grad/op_kernel/hyper_mega_mhc_grad.cpp",
+    "hyper_mega_mhc_grad/op_kernel/worker_kernel.h",
+    "hyper_mega_mhc_grad/op_kernel/rms_norm_grad/rms_norm_grad_split_n_high_precision.h",
+    "hyper_mega_mhc_grad/op_kernel/mhc_post_backward/mhc_post_backward_arch22.h",
+    "hyper_mega_mhc_grad/op_kernel/mhc_pre_sinkhorn_backward/arch22/mhc_pre_grad_kernel.h",
+]
+
+mounts = [
+    { asset = "sinkhorn.common", into = ["ops_transformer_common"] },
+    { asset = "rms_norm.forward", into = ["hyper_mega_mhc/op_kernel/rms_norm"] },
+    { asset = "sinkhorn.post", into = ["hyper_mega_mhc/op_kernel/mhc_post"] },
+    { asset = "sinkhorn.pre", into = ["hyper_mega_mhc/op_kernel/mhc_pre_sinkhorn"] },
+    { asset = "sinkhorn.pre_tiling", into = ["hyper_mega_mhc/op_host/mhc_pre_sinkhorn_tiling"] },
+    { asset = "rms_norm.backward", into = ["hyper_mega_mhc_grad/op_kernel/rms_norm_grad"] },
+    { asset = "sinkhorn.post_grad", into = ["hyper_mega_mhc_grad/op_kernel/mhc_post_backward"] },
+    { asset = "sinkhorn.pre_grad", into = ["hyper_mega_mhc_grad/op_kernel/mhc_pre_sinkhorn_backward"] },
+    { asset = "sinkhorn.pre_grad_tiling", into = ["hyper_mega_mhc_grad/op_host/mhc_pre_sinkhorn_backward_tiling"] },
+]
+
+[extensions]
+wire = "_wire_mhc.inc"
+labels = "_task_labels_mhc.json"

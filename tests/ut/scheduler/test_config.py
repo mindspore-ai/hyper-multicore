@@ -14,24 +14,74 @@
 # ============================================================================
 """Unit tests for Multicore runtime configuration limits."""
 
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
+import hyper_multicore
 from hyper_multicore._core_spec import DEFAULT_CORE_SPEC
-from hyper_multicore.scheduler.config import (
-    ATOMIC_ADD_VALUE_LEN,
-    MIN_EVENT_CAPACITY,
-    TaskSplitValue,
-    TaskType,
-    align_event_capacity,
+from hyper_multicore.modules.mega_moe.rank_plan import (
     configure_ready_handshake,
     event_workspace_bytes,
     validate_runtime_config,
 )
-from hyper_multicore.scheduler.runtime import allocate_runtime_config
+from hyper_multicore.modules.mega_moe.topology import TaskSplitValue
+from hyper_multicore.scheduler.config import (
+    ATOMIC_ADD_VALUE_LEN,
+    MIN_EVENT_CAPACITY,
+    SITU_RUNTIME_PROTOCOL_VERSION,
+    TaskType,
+    align_event_capacity,
+    event_pair,
+)
+from hyper_multicore.scheduler.runtime import allocate_runtime_config, validate_runtime_queues
+
+
+class TestRuntimeQueueBounds(unittest.TestCase):
+    """Common queue checks operate without a selected component."""
+
+    def test_scheduler_is_independent_of_expert_modules(self) -> None:
+        """A fresh scheduler import does not need model components or Torch."""
+        script = """
+import sys
+from hyper_multicore.scheduler.runtime import allocate_runtime_config, validate_runtime_queues
+cfg = allocate_runtime_config(1)
+validate_runtime_queues(cfg)
+assert not any(name.startswith('hyper_multicore.modules.') for name in sys.modules)
+assert 'torch' not in sys.modules
+"""
+        subprocess.run([sys.executable, "-B", "-E", "-S", "-c", script], check=True,
+                       cwd=Path(hyper_multicore.__file__).resolve().parent.parent, timeout=30)
+
+    def test_validate_terminal_and_paired_events(self) -> None:
+        """Check queued terminal descriptors even when excluded from the graph count."""
+        cfg = allocate_runtime_config(2)
+        cfg.task_num = 1
+        cfg.task_index_num[1] = 1
+        cfg.vector_task_indices[0] = 1
+        terminal = cfg.all_tasks[1]
+        terminal.dependent_event = event_pair(cfg, 3, 0, cfg.event_capacity - 1)
+        terminal.trigger_event = cfg.event_capacity - ATOMIC_ADD_VALUE_LEN
+        validate_runtime_queues(cfg)
+        cfg.all_events[3].second_event += 1
+        with self.assertRaisesRegex(ValueError, "task 1 references an event"):
+            validate_runtime_queues(cfg)
+        cfg.all_events[3].second_event -= 1
+        terminal.trigger_event += 1
+        with self.assertRaisesRegex(ValueError, "task 1 references an event"):
+            validate_runtime_queues(cfg)
 
 
 class TestTaskSplitValue(unittest.TestCase):
     """Validate scheduler topology before runtime-config serialization."""
+
+    def test_rank_reset_preserves_topology(self) -> None:
+        """Reusing topology for another rank cannot reuse its fill offsets."""
+        values = TaskSplitValue(ep=2, dispatch_mode="pull", pre_pre_event_num=5, pre_event_num=6,
+                                pre_task_num=7, pre_cube_task_num=3, pre_vector_task_num=2, pre_mix_task_num=2)
+        values.prepare_rank(1)
+        self.assertEqual(values, TaskSplitValue(ep=2, dispatch_mode="pull", rank_id=1))
 
     def test_accepts_supported_topology(self) -> None:
         """Build derived values for a supported expert partition."""
@@ -127,6 +177,23 @@ class TestValidateRuntimeConfig(unittest.TestCase):
 
 class TestReadyHandshakeConfig(unittest.TestCase):
     """Keep ready state inside the single graph-sized runtime contract."""
+
+    def test_dispatch_mode_and_activation_have_independent_protocol_bits(self) -> None:
+        """Pin both handshake offsets and preserve the existing activation flag."""
+        for ep in (1, 2):
+            for mode in ("push", "pull"):
+                with self.subTest(ep=ep, mode=mode):
+                    values = TaskSplitValue(ep=ep, all_expert_num=8, dispatch_mode=mode)
+                    cfg = allocate_runtime_config(1, num_workers=12)
+                    cfg.protocol_version = SITU_RUNTIME_PROTOCOL_VERSION
+                    configure_ready_handshake(cfg, values)
+                    ready = 1 + 8 + 3 * (8 // ep) + 3
+                    completion = ready + ATOMIC_ADD_VALUE_LEN
+                    self.assertEqual(cfg.protocol_version, 3 if mode == "pull" else 2)
+                    self.assertEqual(cfg.ready_event, ready if ep > 1 else 0)
+                    self.assertEqual(cfg.completion_event, completion if mode == "pull" else 0)
+                    self.assertEqual(cfg.all_event_num_triggers[ready], 1)
+                    self.assertEqual(cfg.all_event_num_triggers[completion], 12)
 
     def test_ready_event_uses_expanded_counter_capacity(self) -> None:
         """Reserve the ready event and its atomic lanes beyond event 1024."""

@@ -50,7 +50,7 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
     import torch.distributed as dist  # pylint: disable=import-outside-toplevel
     import torch_npu  # noqa: F401  # pylint: disable=import-outside-toplevel,unused-import
     from hyper_multicore import MegaMoeExperts, shmem  # pylint: disable=import-outside-toplevel
-    from hyper_multicore._loader import get_multicore_paths  # pylint: disable=import-outside-toplevel
+    from hyper_multicore import runtime  # pylint: disable=import-outside-toplevel
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
@@ -96,8 +96,7 @@ def main(default_warmup: int = 0, default_iterations: int = 1) -> None:
             if iteration >= args.warmup:
                 samples.append(float(elapsed.cpu()))
         if rank == 0:
-            vendor, _ = get_multicore_paths()
-            info = json.loads((vendor.parents[2] / "build_info.json").read_text(encoding="utf-8"))
+            info = runtime.validate_native_compatibility()["build_info"]
             result = {"world_size": world,
                       "shape": {key: value for key, value in vars(args).items() if key != "result"},
                       "rank_max_fwd_bwd_ms": samples, "median_ms": statistics.median(samples),

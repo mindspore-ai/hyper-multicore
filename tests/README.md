@@ -47,12 +47,16 @@ rank 日志仍保存到调用者启动目录下的 `logs/`。
 ```bash
 python -m pip install -r requirements.txt setuptools wheel "packaging>=22"
 python -m pip install pytest
-python -m pip install --no-deps --no-build-isolation -e .
+python -m pip install "tomli>=2; python_version < '3.11'"
 ```
 
 CPU 单测不需要分配 NPU 卡；若环境中安装了 torch-npu，需先激活配套 CANN 以便加载 `libhccl.so` 等动态库。
 C++ runtime ABI reader 检查需要支持 C++17 的 G++。示例模型检查需要配套的 `examples/` 源码。
-构建源码检查单独执行，不要求安装态 UT 具备 native 源码、CMake 配置或仓库检查脚本。
+未指定已安装包时，pytest 从当前清单在临时目录组装 Host 包，退出时清理。也可手动运行
+`python scripts/prepare_python.py /path/to/empty` 并将该目录加入 `PYTHONPATH`。它不包含设备二进制。
+运行包不带开发头。C++ ABI reader 从同版本测试源码及 SDK、组件头编译，常量取自实际导入包。
+独立安装态测试需同时带上这些测试输入，模型运行无需携带它们。
+
 支持从仓库根目录或 `tests/` 启动，例如：
 
 ```bash
@@ -76,16 +80,20 @@ python -m pytest ut/examples/mhc/test_mhc_model.py -q
 
 ```bash
 source /path/to/cann/set_env.sh
-source build/native/payload/hyper_multicore/lib/set_env.bash
+export PYTHONPATH="$PWD/build/stage${PYTHONPATH:+:$PYTHONPATH}"
+source build/stage/hyper_multicore/lib/set_env.bash
 ```
 
-**安装模式**：安装目标 wheel 后，将完整 `tests/` 复制到源码树之外。
+**安装模式**：安装目标 wheel 后，在源码树之外准备测试目录。
+完整 UT 还需要同一版本的源码夹具。将它们放入归档，运行时只提取测试指定的文件。
 清除指向源码的 `PYTHONPATH`，在新的测试目录激活已安装包，避免从 checkout 导入生产代码。
 
 ```bash
-# 从源码根目录复制；测试目录不包含 hyper_multicore/ 源码包。
+# 从与目标 wheel 对应的源码根目录执行
 test_run_dir=$(mktemp -d)
-cp -R tests "$test_run_dir/"
+cp -R tests examples "$test_run_dir/"
+git archive --format=tar -o "$test_run_dir/hyper-multicore.tar" HEAD sdk operators
+unset PYTHONPATH
 cd "$test_run_dir"
 source /path/to/cann/set_env.sh
 source "$(command -v hyper_multicore_set_env.bash)"
@@ -115,6 +123,31 @@ python -m pytest tests/ut/test_native_loading.py -q
 具体节点以 collect 输出为准。CPU 单测的 traceback 直接出现在当前 pytest 输出中。
 
 ### 构建系统定向回归
+
+在源码根目录单独执行 SDK 接口、依赖和原生组装测试。测试覆盖单选、合选与反序合选，
+检查 Host、Torch、Device 私有头以及 Python 导入、构建扩展、通信协议和公开导出名的归属。通过 [SDK 隔离验收](../sdk/README.md#隔离验收)
+检查只读开发包的实际编译和独立安装。使用未安装开发 SDK 的环境，每次指定一个新工作目录。
+
+```bash
+python -m pytest -q sdk/tests
+bash sdk/tests/verify_native.sh ascend950 /tmp/hmc-gate-test operators/mega_gate
+```
+
+在源码根目录分别运行以下命令，检查组件单选、正反顺序合选、动态导入、同名包遮蔽、导出和构建回调。
+最后一项使用 CPU Gloo 双进程，注入单侧签名、就绪和租约释放异常，并在同一进程组内重试。
+
+```bash
+python -m pytest -q sdk/tests
+python tests/ut/build/check_build.py
+python -m pytest -q tests/ut/test_resource_agreement.py
+```
+
+安装带通信和模块能力的运行包后，用两张已分配的设备检查单侧回调异常、孤儿淘汰与候选绑定同时失败后的恢复，
+以及独立和共享租约的关闭顺序。各轮须能继续绑定，最终 SHMEM 回到 `Uninitialized`。
+
+```bash
+python -m pytest -sv tests/torch/shmem/test_binding.py::test_binding_independent_module_owners
+```
 
 依赖源码的轻量构建检查使用独立入口；安装态适配加载检查由普通 pytest UT 执行。
 用例归属、编写要求和耗时约束见[构建检查规范](ut/build/README.md)。
@@ -269,6 +302,13 @@ python -m pip install pre-commit
 pre-commit run --files scripts/pre-commit/run_pylint.py README.md
 ```
 
+本地 hook 不覆盖全部 CI 检查。修改原生代码、构建清单或目录时，同步检查 CMake 行宽（120）、
+Cppcheck 的 style 规则、Cpplint 的包含路径与命名空间规则，以及 Codespell。
+用干净的受版本控制的源码树复查，避免把构建产物和第三方缓存扫入结果。
+移动文件时核对 [Cpplint 路径规则](../.jenkins/check/config/filter_cpplint.txt)，仅迁移原有例外。
+外部 API 的固定拼写应核对对应平台头文件并在[词表](../.jenkins/rules/codespell/codespell.allow)中注明来源。
+门禁失败时以该次流水线打印的工具版本、命令和过滤后明细为准。
+
 首次运行需要下载工具依赖，须有可用网络或已准备的缓存。
 若需在提交时自动检查，可执行 `pre-commit install`。
 
@@ -351,3 +391,26 @@ export HP_MEGA_MOE_EVIDENCE_DIR="$PWD/logs/moe-results"
 每组 CPU 从源码根目录运行完整 `tests/ut`；NPU 按上文复制完整 `tests/` 到源码外，使用安装态制品串行运行完整 `tests/torch`。
 测试结果包括实际收集数量、退出码、JUnit 和 worker 日志。
 默认单分支 wheel 另在实际构建环境完整回归，确认默认入口和功能保持可用。
+
+### 预约测试设备与回放历史节点
+
+在已分配的单机设备范围内，按空闲卡数启动一条命令。例如在仓外安装态测试目录执行以下命令，`SRC` 指向仓库根目录。
+
+```bash
+python "$SRC/tests/common/npu_run.py" -n 2 -- python -m pytest tests/torch/shmem -k test_binding_put_get -v
+```
+
+工具每 2 秒查询一次 `npu-smi info`，最多等待 300 秒。只选择健康且明确没有进程的卡，遵守已有的
+`ASCEND_RT_VISIBLE_DEVICES` 物理卡号范围。锁定后再次确认，向子进程传入选中的卡号并保留命令退出码。
+同一用户的工具实例使用本地文件锁，仍须遵守集群分配。等待超时返回 124，查询始终失败返回 125。
+仅当日志明确显示命令未启动时才能按预约失败处理。超时限制只覆盖设备预约。
+
+使用相同测试源码和筛选条件，对每个节点只保留一份最终 JUnit 记录。基线也可使用含 `node` 和 `status`
+字段的制表符分隔文件。节点写成 pytest 路径，状态使用 `passed`、`failure`、`error` 或 `skipped`。
+
+```bash
+python "$SRC/tests/common/compare_outcomes.py" --baseline before.xml --candidate shard1.xml shard2.xml --out diff.tsv
+```
+
+缺失、状态变化和新增未通过项返回非零。重复或空集合拒绝比较。`review` 表示两端同为非通过状态，
+需要继续核对日志、错误位置和原因。相同状态不保证数值或性能一致。仅收集节点或未启动的任务不能充当执行结果。

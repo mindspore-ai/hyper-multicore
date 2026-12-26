@@ -93,7 +93,7 @@ def _compile_native_utilities(root: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     torch_root = Path(torch.__file__).resolve().parent
-    source = native_source(Path("hyper_multicore/torch/csrc/mega_moe_utilities.cpp"), root)
+    source = native_source(Path("operators/mega_moe/torch/csrc/mega_moe_utilities.cpp"), root)
     standard = re.search(r"C\+\+ Version: (\d+)", torch.__config__.show())
     if standard is None:
         raise RuntimeError("Torch does not report its required C++ standard")

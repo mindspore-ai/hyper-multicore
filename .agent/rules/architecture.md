@@ -1,10 +1,17 @@
 # 架构与代码归属
 
-适用于本包所有组件、设备架构和框架接入。这里规定代码应如何组织；实现步骤见[变更流程](../workflows/change.md)，验证入口见[验证映射](../references/validation-map.md)。下述路径均相对 `hyper_multicore/`，表示目标职责，存量代码未必已完全符合。
+适用于本包所有组件、设备架构和框架接入。这里规定代码应如何组织；实现步骤见[变更流程](../workflows/change.md)，验证入口见[验证映射](../references/validation-map.md)。下表按仓库根目录标注职责。SDK 不得反向依赖产品或内置算子。
 
 框架当前的组成、执行机制和状态管理见[系统架构](../../docs/architecture.md)；本文用于判断修改应遵守的职责与正确性约束。
 
 ## 职责与依赖方向
+
+变更前核对[开发契约](../../sdk/docs/CONTRACT.md)与[能力清单](../../sdk/docs/API.md)。按[目录职责](../../sdk/docs/RSI.md)确定能力落点，按[成员清单](../../sdk/docs/MEMBERS.md)检查跨层调用。产品负责选择与发行策略，
+组件只用公开能力，SDK 不根据相邻仓库、算子名或模型阶段分派。新增模型入口由组件声明生成，根入口禁止暴露原始 ops 和诊断开发接口。
+开发装配、wheel、TAR 共享导出、任务与注册表，禁止通过修改 `__path__` 或探测 checkout 补全缺失资源。
+
+标准图通过 `prepare_execution_plan` 和 `execute_plan` 自动接入基础 profiling。组件只添加业务元数据、绑定与特殊 ABI。
+关闭采集时不额外分配设备内存、发射命令、回读或同步。所有 Torch 组合都要携带 diagnostics。新增自定义流水须写明设备打点与支持范围。
 
 职责分离首先是知识和状态有明确归属。简单流程可以直接实现；只有职责、变化原因或复用关系确实不同，才增加独立边界。`plan / graph / workspace / function` 是概念，不是新组件必须创建的文件清单。调用方应使用明确输入和结果，不拼接内部初始化顺序或解释私有布局。
 
@@ -12,18 +19,19 @@
 
 | 位置 | 应集中的知识与状态 |
 | --- | --- |
-| `__init__.py`、公共选项 | 公共导出与接口边界；导入不触发初始化、编译或设备探测 |
-| `modules/<component>/` | 接口与模型参数持有、数值选择、逻辑图、编排及资源需求；当前调用的输入绑定、launch、保存/恢复和梯度 |
-| `modules/<component>/backends/`（确有需要时） | 不同数学/精度的执行与保存方式；共享生命周期不重复实现 |
-| `scheduler/` | 通用图、任务、事件和队列的表示、排序、核放置、校验与序列化 |
-| `tasks/` | 算子 typed 参数、lowering 与数学 tiling 的调用适配 |
-| `torch/` 等框架目录 | binding、注册、参数与 stream 对接，不构造第二套业务图或实现设备数学 |
-| `ops/runtime/` | 队列、ready 选择、事件、task 分发和通用诊断 |
-| `ops/common/<component>/`、`ops/common/` | 前者共享组件设备逻辑；后者只放可跨组件复用的参数编码与原语 |
-| `ops/hyper_*/op_host/`、`op_kernel/` | 前者负责 native ABI、外层校验、workspace 和 launch tiling；后者负责入口、task 分发与标准算子适配 |
-| `shmem/` | 通用传输、引擎、QP、可见性与通信资源生命周期 |
-| `_build/`、`ops/patches/` | 锁源、隔离组装、架构选择和制品；最小适配补丁按算子与用途命名 |
-| `diagnostics/` | 通用观测；组件提供业务名称与解释。组件支持的诊断模式复用正常执行的数学、调度和完成机制，具体采集能力由组件接入合同决定 |
+| `src/hyper_multicore/__init__.pyi`、公共选项 | 公共导出与接口边界；导入不触发初始化、编译或设备探测 |
+| `operators/<name>/python/` | 接口与模型参数持有、数值选择、逻辑图、编排及资源需求；当前调用的输入绑定、launch、保存/恢复和梯度 |
+| `operators/<name>/python/backends/`（确有需要时） | 不同数学/精度的执行与保存方式；共享生命周期不重复实现 |
+| `sdk/src/hmc_sdk/core/`、`sdk/runtime/python/scheduler/` | 通用图、任务、事件和队列的表示、排序、核放置、校验与序列化 |
+| `operators/<name>/python/tasks/` | 算子自己的 typed 参数、lowering、事件和编排 |
+| `sdk/runtime/python/tasks/`、`sdk/src/hmc_sdk/providers/compute/` | 通用任务写入、数学 tiling 及其框架桥接 |
+| `operators/<name>/torch/` 等框架目录 | binding、注册、参数与 stream 对接，不构造第二套业务图或实现设备数学 |
+| `sdk/include/hmc_sdk/runtime/` | 队列、ready 选择、事件、task 分发和通用诊断 |
+| `operators/<name>/native/common/<component>/`、`sdk/include/hmc_sdk/` | 前者共享组件设备逻辑；后者只放可跨组件复用的参数编码与原语 |
+| `operators/<name>/native/hyper_*/op_host/`、`op_kernel/` | 前者负责 native ABI、外层校验、workspace 和 launch tiling；后者负责入口、task 分发与标准算子适配 |
+| `sdk/src/hmc_sdk/providers/comm/`、`sdk/include/hmc_sdk/comm/`、`sdk/primitives/communication/` | 通用传输、引擎、QP、可见性与通信资源生命周期 |
+| `sdk/_build/`、`sdk/third_party/patches/compute/`、`sdk/third_party/patches/communication/` | 锁源、隔离组装、架构选择和制品；最小适配补丁按算子与用途命名 |
+| `sdk/runtime/python/diagnostics/` | 通用观测；组件提供业务名称与解释。组件支持的诊断模式复用正常执行的数学、调度和完成机制，具体采集能力由组件接入合同决定 |
 
 ## 状态、配置与资源归属
 
@@ -87,3 +95,9 @@
 例如直接分配接口已能满足容量、校验和完成要求时，不为接入新组件先改造公共 builder；需要图分析或 lowering 时，再核对图构建路径的适用条件。
 
 保留例外时明确原因、负责代码、影响、验证与退出条件；记录本身不豁免规则或替代本次必要的正确性工作。不为目录整齐搬动无关实现，不留下永久双主线兼容层。
+
+### 产品边界检查
+
+`python scripts/check_repository.py` 覆盖新增目录、隐藏的工作流和示例。非测试调用者一律按角色核对
+[公开清单](../../sdk/docs/API.md)。源码产品脚本用 `sdk.product`，组件按自身能力声明获得运行接口，
+原生代码直接包含完整公开头。即使全量包能运行，也要检查单选时没有借用其他组件的任务、构建变量或通信依赖。

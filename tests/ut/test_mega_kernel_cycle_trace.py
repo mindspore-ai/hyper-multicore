@@ -14,6 +14,9 @@
 # ============================================================================
 """Unit tests for MegaKernel cycle-buffer decoding."""
 
+from __future__ import annotations
+
+from typing import Any
 import unittest
 
 from hyper_multicore.diagnostics.profiler.cycle_trace import (
@@ -167,7 +170,7 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
     def test_row_records_keep_graph_task_identity_and_baseline_event_kinds(self):
         """Check row records keep graph task identity and baseline event kinds."""
 
-        def resolver(task_id):
+        def resolver(task_id: int) -> Any:
             """Resolve the same graph descriptor for the test records."""
             del task_id
             return TaskDescC(task_index=18, profile_desc_id=GRAPH_STAGE_DESC_BASE)

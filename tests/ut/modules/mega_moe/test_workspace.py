@@ -39,7 +39,7 @@ from hyper_multicore.modules.mega_moe.workspace import (
     _spec_workspace_bytes,
     _workspace_allocation_specs,
 )
-from hyper_multicore.scheduler.config import event_workspace_bytes
+from hyper_multicore.modules.mega_moe.rank_plan import event_workspace_bytes
 from tests.common.mark_utils import arg_mark
 
 

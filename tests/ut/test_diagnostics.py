@@ -43,9 +43,10 @@ from torch import (
 )
 from torch.testing import assert_close
 
-from hyper_multicore import prepare_mega_kernel_diagnostics
+from hyper_multicore.runtime import execute_plan, prepare_execution_plan
+from hyper_multicore.diagnostics import prepare_mega_kernel_diagnostics
 from hyper_multicore.diagnostics.dumper import api as dump_api
-from hyper_multicore import validate_mega_kernel_diagnostic_contract
+from hyper_multicore.diagnostics import validate_mega_kernel_diagnostic_contract
 from hyper_multicore import diagnostics as diagnostics_module
 from hyper_multicore.diagnostics import profiler as multicore_profiler
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
@@ -215,6 +216,69 @@ class TestMegaKernelDiagnostics(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_profiler_preserves_first_error_and_releases_session(self):
+        """Feature: Profiler teardown.
+        Description: Fail both the drain and the buffer pool during an exceptional exit.
+        Expectation: The original error survives, ownership is released and a new session works.
+        """
+        session = multicore_profiler.profile()
+        primary = ValueError("submission")
+        with mock.patch.object(session, "_drain", side_effect=RuntimeError("drain")), \
+                mock.patch.object(session, "_release_profile_buffer_pool", side_effect=RuntimeError("pool")), \
+                self.assertRaises(ValueError) as failure:
+            with session:
+                raise primary
+        self.assertIs(failure.exception, primary)
+        self.assertFalse(session._entered)
+        with multicore_profiler.profile():
+            pass
+        with mock.patch.object(session, "_release_profile_buffer_pool", side_effect=RuntimeError("pool")), \
+                self.assertRaisesRegex(RuntimeError, "pool"):
+            with session:
+                pass
+        with multicore_profiler.profile():
+            pass
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_standard_execution_selects_capture_and_cancels_failed_submission(self):
+        """Feature: Automatic task profiling.
+        Description: Use a plain two-stage graph with no component callbacks.
+        Expectation: Bindings are lazy, exceptions cancel capture and the same plan remains reusable.
+        """
+        graph, config = _two_stage_graph()
+        plan = prepare_execution_plan(graph, config, kernel_name="copy_scale", parameter_count=3, device="cpu")
+        events = torch_zeros(16, dtype=torch_int32)
+        bind = mock.Mock(return_value=[torch_ones(2)] * 3)
+        submit = mock.Mock(return_value=7)
+
+        def step() -> int:
+            """Submit a forward call with the same prepared plan."""
+            return execute_plan(plan, submit, bind, direction="forward", event_counters=events)
+
+        self.assertEqual(step(), 7)
+        bind.assert_not_called()
+        self.assertIsNone(plan._runtime._metadata)
+        submit.assert_called_once_with(plan.runtime_config_tensor, events, events)
+        schedule = diagnostics_module.schedule(wait=0, warmup=1, active=1)
+        with mock.patch("torch.npu.synchronize") as sync, multicore_profiler.profile(schedule=schedule) as session:
+            submit.side_effect = RuntimeError("device submission rejected")
+            with self.assertRaisesRegex(RuntimeError, "submission rejected"):
+                step()
+            self.assertFalse(session._pending)
+            submit.side_effect = None
+            self.assertEqual(step(), 7)
+            self.assertIsNot(submit.call_args.args[2], events)
+            self.assertEqual(len(session._pending), 1)
+            self.assertEqual(plan.metadata.task_stage_names[0], "Copy")
+        sync.assert_not_called()
+        self.assertEqual(step(), 7)
+        self.assertEqual(bind.call_count, 2)
+        self.assertIs(submit.call_args.args[0], plan.runtime_config_tensor)
+        self.assertIs(submit.call_args.args[2], events)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
     def test_normal_preparation_ignores_unused_diagnostic_semantics(self):
         """Feature: MegaKernel diagnostics.
         Description: A broken optional diagnostic name or callback cannot break ordinary execution.
@@ -269,7 +333,7 @@ class TestMegaKernelDiagnostics(unittest.TestCase):
         original = bytes(config)
         owner.assert_not_called()
         events = torch_zeros(16, dtype=torch_int32)
-        with multicore_profiler.profile() as profiler:
+        with mock.patch("torch.npu.synchronize") as sync, multicore_profiler.profile() as profiler:
             with adapter.launch([torch_ones(2)] * 3, direction="forward", event_counters=events) as call:
                 self.assertEqual(adapter.metadata.task_owner_ids[0], 7)
                 self.assertIs(owner.call_args.args[2], context)
@@ -278,6 +342,7 @@ class TestMegaKernelDiagnostics(unittest.TestCase):
                 self.assertIsNot(call.diagnostic_buffer, events)
                 call.cancel()
             self.assertEqual(len(profiler._pending), 0)
+        sync.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

@@ -27,7 +27,7 @@ def test_cached_context_keeps_each_threads_lifecycle(tmp_path):
     compiler = shutil.which('g++')
     if compiler is None:
         pytest.skip('g++ required for header validation')
-    header = native_source(Path('hyper_multicore/torch/csrc/cached_op_api.h'), tmp_path)
+    header = native_source(Path('sdk/include/hmc_sdk/torch/cached_op_api.h'), tmp_path)
     stub = tmp_path / 'op_plugin/include/npu_cpp_extension.h'
     stub.parent.mkdir(parents=True)
     stub.write_text('''#pragma once

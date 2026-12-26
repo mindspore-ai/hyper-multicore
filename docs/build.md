@@ -15,7 +15,17 @@
 
 ## 源码构建
 
-源码构建生成可安装的 wheel 和供源码验证的本地 native 资源（payload）。
+在训练环境中安装一个包含所需组件的运行包。同一命名空间下的多个 wheel 会相互覆盖。
+
+| 使用场景 | 构建入口 | 交付内容 |
+| --- | --- | --- |
+| 主仓完整构建 | `bash build.sh` | 当前框架的完整 wheel 和本地 native 资源（payload） |
+| 主仓选编 | `bash build.sh --ops mega_gate,mega_mhc` | 与所选组件匹配的组合 wheel |
+| 仓外 Torch 组件 | `hmc-sdk native --component ./p --component ./q --soc-list ascend950 --workdir ./out` | 在 SDK 和工程之外新建工作目录，将 `out/dist/` 的一个 wheel 交付训练环境 |
+| 仓外本地 C ABI | [按计划构建、打包和验证](../sdk/README.md#仓外独立交付) | 组件自有 Python 接口和共享库，适用范围见 SDK 指南 |
+
+仓外开发安装[开发 SDK](../sdk/README.md)，部署只需要运行包及其框架、驱动、CANN 和运行依赖。
+`--soc-list` 选择设备目标，`--all` 选择框架版本矩阵。
 
 ### 环境准备
 
@@ -45,10 +55,10 @@ bash build.sh --jobs 24
 ```
 
 默认构建不安装或升级框架，也不读取框架矩阵。构建成功后，`dist/` 中生成适用于当前 Torch/TorchNpu 版本组合的 wheel，
-payload 位于 `build/native/payload/hyper_multicore/`。
+payload 位于 `build/stage/hyper_multicore/`。
 生成的 wheel 可安装到运行环境，本地 payload 可直接用于源码验证。
 包含 `ascend910_93` 目标的 wheel 按其 Python ABI 打包一份 Host 规划器 `host/_replica_host.so`，供各 Torch/PTA 适配共用。
-其源码和副本执行制品的[构建入口](../hyper_multicore/modules/mega_moe/hot_replica/build.py)位于 MegaMoE 的 HotReplica 模块。
+其源码和副本执行制品的[构建入口](../operators/mega_moe/build_replica.py)位于 MegaMoE 组件目录。
 设备 kernel 和执行桥随对应架构和框架适配选择。副本能力由清单中该架构的 `capabilities` 记录。
 
 ## 安装与验证
@@ -91,18 +101,115 @@ python -c 'import hyper_multicore; print(hyper_multicore.__file__)'
 ```bash
 source /path/to/cann/set_env.sh
 hmc_checkout=/path/to/hyper-multicore
-source "$hmc_checkout/build/native/payload/hyper_multicore/lib/set_env.bash"
-export PYTHONPATH="$hmc_checkout${PYTHONPATH:+:$PYTHONPATH}"
+source "$hmc_checkout/build/stage/hyper_multicore/lib/set_env.bash"
+export PYTHONPATH="$hmc_checkout/build/stage${PYTHONPATH:+:$PYTHONPATH}"
 python -c 'from hyper_multicore import MegaMoeExperts; print(MegaMoeExperts.__name__)'
 ```
 
 payload 的 `set_env.bash` 配置 native 库和 vendor 搜索路径，须在启动 Python 前执行。
-在源码仓根目录直接运行 `python -c` 或 `python -m` 验证时，Python 已能找到源码，可以省略 `PYTHONPATH` 设置。
-从模型仓启动时，将 HyperMulticore 的源码仓根目录加入 `PYTHONPATH`。
-部署时保留源码目录和 `build/native/payload/` 的相对位置，目标 Python/Torch/TorchNpu ABI、SoC 和系统库须与制品兼容。
-同一个 Python 进程使用一套制品。设备验证见[测试指南的源码模式](../tests/README.md#npu-系统测试)。
+在仓库内外均使用同一份装配目录。不要把仓库根目录或 `src/` 当作运行包。
+目标 Python、Torch、TorchNpu、SoC 和系统库须与制品兼容。同一进程只使用一套制品。
+
+### 导出可搬迁的运行包
+
+在构建成功的仓库根目录执行。归档器逐文件比对 `build_info.json`，打包已选组件、框架适配器、诊断运行时和许可文件。
+完整包按发行清单核对组件，选编包按带摘要的适配器清单核对组件，两者均要求 SDK API 与当前契约一致。
+新制品同时在适配器清单中绑定产品身份，加载前与构建信息交叉校验。
+额外文件、链接、缺失或内容变更都会阻止发布。单算子与组合包使用相同命令。
+
+```bash
+python scripts/package_runtime.py dist/runtime.tar.gz
+archive="$PWD/dist/runtime.tar.gz"
+unpack=$(mktemp -d)
+tar -xzf "$archive" -C "$unpack"
+(cd "$unpack" && sha256sum -c SHA256SUMS)
+export PYTHONPATH="$unpack/runtime${PYTHONPATH:+:$PYTHONPATH}"
+source "$unpack/runtime/hyper_multicore/lib/set_env.bash"
+python -c 'import hyper_multicore as h; print(h.__file__, h.__all__)'
+```
+
+在新节点的干净 shell 中先激活对应的 Python 环境和 CANN，保留 CANN 的 Python 模块路径，再校验、配置 `PYTHONPATH` 并执行环境脚本。无需复制源码或开发 SDK。压缩包根目录的 [README.md](runtime.md) 提供完整激活步骤。
+对外发行使用完整 wheel。TAR 用于固定环境下的内部部署，不能跨 ABI 使用。
+
+### 仅开发 Python 代码
+
+在仓库根目录执行以下命令。省略 `--ops mega_gate` 可装配全部组件。
+
+```bash
+dev=$(mktemp -d)
+python scripts/prepare_python.py --link --ops mega_gate "$dev"
+PYTHONPATH="$dev" python -c 'import hyper_multicore as h; print(h.__file__, h.__all__)'
+```
+
+`--link` 将未改写的 Python 源文件链接到当前 checkout。省略该选项则复制文件。
+生成的入口、注册和任务表按同一计划固化，改动声明或新增文件后应使用新目录重新装配。
+开发目录仅适用于 Host 逻辑和单测，不含原生库。设备运行和归档必须使用原生构建的完整 stage。
 
 ## 其他构建方式与参数
+
+### 按组件构建 wheel
+
+主仓通过 `--ops` 指定一个或多个组件，多个名称用逗号分隔，例如 `--ops=mega_gate,mega_mhc` 或 `--ops mega_gate,mega_mhc`。
+每个名称选择完整组件，例如 `mega_gate` 同时包含 Route 和 RouteGrad。可选值为 `mega_gate`、`mega_mhc`、`mega_moe`。
+省略该参数或显式选中全部三个组件时使用完整版。按[默认构建](#默认构建)准备环境后，在仓库根目录执行。
+默认包含所有支持的 SoC。内置组件的示例按[模型接入范围](../src/hyper_multicore/README.md#硬件支持)选择目标。
+
+仓外开发只需 [SDK](../sdk/README.md) 和自己的组件工程。在独立环境安装开发包后可用
+`hmc-sdk init ./my_op` 创建可编译的 CANN 示例，或直接使用已有组件目录。
+`hmc-sdk native --component ./my_op --workdir ./out --soc-list ascend950 --jobs 24`
+会将运行包写到 `out/dist/`。与仓内构建共用[组件规划器](../sdk/plan.py)、依赖锁和框架适配器。
+以下为在完整代码仓中选编的示例。
+
+```bash
+bash build.sh --ops mega_gate --soc-list ascend910_93 --jobs 24
+python -m pip install --no-deps dist/*gate-*.whl
+cd /path/to/model
+source "$(command -v hyper_multicore_set_env.bash)"
+python -c 'from hyper_multicore import MegaGate; print(MegaGate.__name__)'
+```
+
+单选包和完整版都使用 `hyper_multicore` 导入路径，请在不同的 Python 环境中安装。示例假定运行环境已装好
+NumPy、Torch 和配套的 TorchNpu，并已激活 CANN。运行时无需开发 SDK 或源码目录。只选择 MegaGate 或 MegaMhc 时无需 SHMEM。
+仅选 MegaGate 的包包含 Route 和 RouteGrad，以及 MegaGate 使用的诊断接口，无法导入 MegaMhc 或 MegaMoeExperts。
+请在源码仓外验证，避免本地同名目录遮蔽已安装的包。
+
+单独使用 MegaMhc 时传入 `--ops mega_mhc`，导入 `from hyper_multicore import MegaMhc`。
+同一个模型需要两个组件时可使用组合包。组件顺序不影响结果，重复或未知的组件名会报错。
+选编默认生成 wheel 和装配目录。追加 `--native-only` 仅生成装配目录，包含匹配的 Python 代码和注册表。
+每个组件单独声明私有 Python 依赖、编译头、CMake 扩展和通信需求。
+遇到未声明的文件或依赖时，检查[组件清单与能力](../sdk/README.md)及本组件的安装内容。
+合选不能替代缺失的声明。规划失败时先检查导出是否在所选模块顶层定义、模块与同名包是否冲突。
+各组件可在[构建扩展](../sdk/README.md#构建扩展契约)中为同一 CMake 变量设置不同的值。
+若发布文件路径冲突，给各自的输出增加独立子目录并同步调整制品清单，改变组件顺序无法解决冲突。
+
+```bash
+bash build.sh --ops mega_gate,mega_mhc --soc-list ascend910_93 --jobs 24
+python -m pip install --no-deps dist/*gate.mhc-*.whl
+cd /path/to/model
+source "$(command -v hyper_multicore_set_env.bash)"
+python -c 'from hyper_multicore import MegaGate, MegaMhc'
+```
+
+选择 `mega_moe` 时，包内包含 SHMEM、专家预设和对应的框架适配器，需要 PyYAML。
+通信与资源初始化要求沿用完整版。仅支持 BF16 的目标不会生成 MXFP8 设备内核。
+例如，仅选编专家算子时可使用以下命令。
+
+```bash
+bash build.sh --ops mega_moe --jobs 24
+python -m pip install --no-deps dist/*moe-*.whl
+cd /path/to/model
+source "$(command -v hyper_multicore_set_env.bash)"
+python -c 'from hyper_multicore import MegaMoeExperts'
+```
+
+主仓全量包及目录中已有的官方选编组合沿用既有版本名。使用独立 SDK 构建仓外组件时，
+版本的可读标签后会追加由组件命名空间、名称和版本生成的短摘要。组件输入顺序不影响结果。
+例如单个 `alpha_beta` 与组合 `alpha,beta` 的标签都可显示为 `alpha.beta`，摘要可以区分两份制品。
+摘要标识组件组合，核验文件内容仍应检查包内清单和哈希。
+
+选编沿用默认构建对 `dist/` 和正式 payload 的清理规则。需要保留上次产物时请先归档。
+`build/native/logs/build-plan.json` 记录所选源文件、目标架构和依赖版本。构建成功仅说明产物校验通过，
+训练前请在目标环境运行[设备测试](../tests/README.md#npu-系统测试)中对应组件的用例。
 
 ### 全量构建
 
@@ -116,7 +223,7 @@ python -m pip install -r requirements-build.txt
 bash build.sh --all --jobs 24
 ```
 
-该环境无需预装 Torch/TorchNpu；构建器按[框架矩阵](../hyper_multicore/_build/frameworks.lock.json)创建或复用 venv，
+该环境无需预装 Torch/TorchNpu；构建器按[框架矩阵](../packaging/frameworks.lock.json)创建或复用 venv，
 安装各目标的框架及补充依赖。公共 CANN 编译仍使用启动命令的 Python，框架 venv 不会补装调用者环境的依赖。
 
 全量构建使用当前 Python ABI、CPU 架构和已激活的 CANN，输出位置与默认构建相同。
@@ -130,7 +237,15 @@ bash build.sh --all --jobs 24
 `bash build.sh --all` 在首个框架的隔离环境中安装打包工具并调用 auditwheel。
 构建器检查 ABI、构建记录、适配器、原生资源和平台标签，保持原生库的加载位置和内容不变。
 内嵌 README 的仓库链接固定到构建提交，无 Git 记录时回退到 `master`，正式发布必须能核对完整提交号。
-每个构建环境的 `dist/` 只接收最终的 `manylinux_2_34` wheel。日常构建仍使用带本地版本标识的单框架包。
+完整发行包的 `dist/` 只接收最终的 `manylinux_2_34` wheel。日常构建仍使用带本地版本标识的单框架包。
+联合使用 `--ops` 和 `--all` 选编部分组件时，仍然构建框架矩阵，保留含组件标识的本地 Linux wheel，跳过 PyPI 修复和发布。
+
+发行构建需要兼容 glibc 2.34 的主机工具链。若 auditwheel 推导出的标签高于目标版本，
+检查构建日志中的实际标签，并用 `readelf --version-info <库路径>` 定位引入较新符号的库。
+例如 glibc 2.38 的头文件可能让 SHMEM 主机库引用 `__isoc23_strtol@GLIBC_2.38`。
+还要核对 C++ 运行库的符号版本。例如 aarch64 上的 `GLIBCXX_3.4.30` 超出该平台策略允许的 `GLIBCXX_3.4.29`。
+在匹配基线的构建镜像中重编，或为受影响的主机目标指定兼容的 sysroot 和链接库，并使用干净的构建目录。
+设备编译仍使用配套的 CANN 工具链。不得通过改名或手工修改 wheel 标签规避校验。
 
 当前发布目标覆盖 CPython 3.10、3.11、3.12 与 aarch64、x86_64。按支持的组合分别构建，在源码目录外[安装验证](#安装与验证)。
 Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。平台标签只表达主机平台约束。
@@ -177,6 +292,9 @@ Torch、TorchNpu 和 CANN 仍需按[环境准备](#环境准备)配套安装。�
 | `ascend910_93` | `2201` | Atlas A3系列产品 |
 | `ascend950` | `3510` | Ascend 950PR&950DT系列产品 |
 
+`--ops` 选择组件，`--soc-list` 选择构建目标。各组件还可按程序限制目标。例如专家层的 MX 程序只编入 `ascend950`。
+判断模型是否能训练，还要核对[各组件的硬件与前反向支持](../src/hyper_multicore/README.md#硬件支持)及所用 CANN 版本。
+
 构建时须传入表中的 SoC 构建目标。产品系列术语见[昇腾产品形态](https://www.hiascend.com/document/detail/zh/Glossary/productform/hardwaredesc_0001.html)。
 
 ```bash
@@ -189,24 +307,23 @@ bash build.sh --soc-list ascend950 --jobs 24
 
 ### 仅生成 native payload
 
-已准备默认构建环境时，可使用组件入口省略 wheel 打包，沿用统一控制器的[输出清理规则](#清理与保留规则)：
+在仓库根目录使用同一个入口，省略 wheel 打包。参考[输出清理规则](#清理与保留规则)。
 
 ```bash
-bash hyper_multicore/build.sh --soc-list ascend910b --jobs 24
+bash build.sh --native-only --soc-list ascend910b --jobs 24
 ```
 
-输出仍为 `build/native/payload/hyper_multicore/`；`--jobs` 默认取 `nproc`，`--clean` 清理所选 vendor 缓存。
-生成后按[激活本地 payload](#激活本地-payload)使用。
+按[激活本地 payload](#激活本地-payload)使用已装配的运行包。需要 wheel 时去掉 `--native-only` 重新构建。
 
 ### 构建参数
 
-下表适用于根入口 `bash build.sh`。payload 组件入口 `bash hyper_multicore/build.sh` 的公开构建参数为 `--soc-list`、`--jobs` 和 `--clean`。
-
-| 参数 | 默认值 | 作用 |
+| 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--all` | 关闭 | 根入口遍历框架矩阵；关闭时使用当前 Torch/TorchNpu |
+| `--all` | 关闭 | 按框架矩阵构建全部适配器。完整发行 wheel 执行平台修复，选编只使用普通打包工具 |
+| `--native-only` | 关闭 | 只发布完整的 `build/stage/hyper_multicore/`，可与选编组合 |
+| `--ops` | 不指定 | 默认构建全部组件。可传逗号分隔的 `mega_gate`、`mega_mhc`、`mega_moe`。子集只编译已选依赖 |
 | `--soc-list` | `ascend910b,ascend910_93,ascend950` | 选择目标 SoC，默认和全量构建均适用 |
-| `--jobs` | 根入口 Python 的 `os.cpu_count()` | 正整数编译预算，分配方式见[并行预算](#并行预算) |
+| `--jobs` | 根入口 Python 的 `os.cpu_count()` | 正整数编译预算，分配方式见[并行预算](#并行预算)。根入口兼容现有 CI 命令 `bash build.sh --all --job 64`，`--job` 与 `--jobs` 等价 |
 | `--tests on/off` | 默认构建为 `off`，全量构建为 `on` | 控制轻量构建源码检查，显式值覆盖默认值 |
 | `--clean` | 关闭 | 清除所选 vendor 缓存并重编，范围见[清理与保留规则](#清理与保留规则) |
 
@@ -227,6 +344,25 @@ HYPER_MULTICORE_FRAMEWORK_CXX=/path/to/g++ \
 该变量只影响框架适配库，公共 CANN vendor/SDK/ops 沿用其工具链。
 未设置时沿用 `CXX` 或默认编译器。
 
+### 验收同一个多框架 wheel
+
+完整产品以 `bash build.sh --all` 构建一次。用相同 Python ABI、硬件架构和受支持的 CANN，
+为 [框架矩阵](../packaging/frameworks.lock.json) 的每组 Torch 与 torch_npu 准备独立运行环境。
+逐一激活环境，在仓外执行以下步骤。设置 `checkout` 指向源码仓，`wheel` 指向同一个 wheel 的绝对路径。
+每次在干净的 shell 中执行，避免继承前一个环境的原生库和 Python 路径。
+
+```bash
+source "$CANN_ROOT/set_env.sh"
+python -m pip install --no-deps --force-reinstall "$wheel"
+source "$(command -v hyper_multicore_set_env.bash)"
+python "$checkout/tests/common/npu_run.py" -n 1 -- python "$checkout/tests/torch/verify_matrix_delivery.py" \
+  "$wheel" "$checkout/packaging/frameworks.lock.json"
+```
+
+该用例要求运行环境已安装制品依赖且没有开发 SDK。它核对 pip 安装来源、适配器全集及当前环境匹配结果，
+并在单卡执行 MegaMHC 正反向、profiling 和张量 dump。汇总时同一摘要应覆盖矩阵中每个适配器一次。
+单版本构建、导入成功或不同包分别通过都不能代替上述验证。
+
 ### 构建检查
 
 `--tests` 控制[轻量构建源码检查](../tests/ut/build/README.md)，例如：
@@ -236,9 +372,22 @@ bash build.sh --tests on
 bash build.sh --all --tests off
 ```
 
-检查在获得构建锁、初始化输出事务和日志后执行一次，先于环境准备及 native 编译；失败按提交前失败处理。
+检查在框架环境准备与 native 编译之前执行。完整产品运行全仓构建检查。
+选编产品先解析所选组件的声明、目标、接口和依赖闭包，不要求其他组件的源码在场。
+关闭预检仍会在正式装配时验证计划。
 框架适配库编译、SHMEM CTest、加载检查和制品完整性校验始终执行。
 设备功能与数值验证使用[测试指南](../tests/README.md)中的对应入口。
+
+### CI 接入
+
+完整产品沿用根目录的 `bash build.sh --all`，指定 `--soc-list` 可限定架构。单框架构建需要预检时显式传入
+`--tests on`。产物从 `dist/` 获取，直接运行 native 构建时按[测试指南](../tests/README.md#npu-系统测试)激活
+`build/stage`。仓库根目录、`src/` 和单独的组件源码目录均不能替代装配结果。
+
+要覆盖 SDK 边界和运行行为，流水线应独立执行 `python scripts/check_repository.py`、
+`python -m pytest -q sdk/tests`、`python -m pytest -q tests/ut` 及对应设备用例。
+`--tests on` 只选择构建预检。执行安装态 UT 时携带同提交的 `sdk` 和 `operators` 测试夹具，
+训练环境只安装运行包。发布前按框架矩阵逐个安装同一 wheel，核对摘要和实际执行结果。
 
 ## 日志与失败恢复
 
@@ -290,7 +439,7 @@ native 源码校验失败时，检查锁定提交、tree、archive 和补丁。
 使用 `--verify-only` 可校验已有源码，不获取提交或修改缓存；`--source-dir` 指向 Git 仓库目录，例如：
 
 ```bash
-python hyper_multicore/_build/prepare_dependencies.py \
+python sdk/product.py dependencies \
   --dependency shmem \
   --source-dir /path/to/shmem \
   --verify-only
@@ -332,8 +481,8 @@ pip 下载缓存由 pip 管理，保留 `PIP_CACHE_DIR` 和 `PIP_NO_CACHE_DIR` �
 | --- | --- |
 | [requirements.txt](../requirements.txt) | Python 运行依赖，由 `setup.py` 写入安装元数据 |
 | [requirements-build.txt](../requirements-build.txt) | 调用者环境的 Python 构建辅助依赖 |
-| [框架矩阵](../hyper_multicore/_build/frameworks.lock.json) | 全量构建的 Torch/TorchNpu 配对、下载索引和目标 venv 补充依赖 |
-| [native 依赖锁](../hyper_multicore/_build/dependencies.lock.json) | 第三方源码仓库、提交、校验值和补丁 |
+| [框架矩阵](../packaging/frameworks.lock.json) | 全量构建的 Torch/TorchNpu 配对、下载索引和目标 venv 补充依赖 |
+| [native 依赖锁](../sdk/third_party/manifests/dependencies.lock.json) | 第三方源码仓库、提交、校验值和补丁 |
 
 pybind11 头文件使用 Torch 提供的版本，无需独立安装 `pybind11` Python 包。
 
@@ -362,6 +511,21 @@ CANN 注册和查找索引按所选 SoC 保存，并指向对应架构的 kernel
 设备查询失败或对应后端未打包时直接报错。
 
 ### 查询构建记录与源码包
+
+运行包内的 `hyper_multicore/build_info.json` 分别记录构建来源、选择和交付内容。
+
+| 字段 | 核对内容 |
+| --- | --- |
+| `source_sha256` | 共享构建输入和选中组件的源码摘要。未选算子的目录不参与摘要或发布前变更检查 |
+| `product` | 全量和选编产物均记录 `components` 及所需的 `sdk_api` 版本 |
+| `plan_fingerprint` | 本次规划的组件、目标及其声明的输入。判断选编范围时结合目标和组件清单查看 |
+| `python_requires_dist` | 组件额外声明的 Python 依赖。完整安装依赖以 wheel 的 `Requires-Dist` 为准 |
+| `payload_sha256` | 包内运行文件的逐文件摘要，不包含记录自身 |
+
+本地构建详情保存在 `build/native/logs/build-details.json`。该文件包含本机环境信息，请勿随包分发。
+运行包保留版本、构建摘要与包内相对路径，省略工具安装路径、环境变量及 pip 安装报告。
+
+vendor 缓存使用单独的编译输入摘要。源码摘要变化不能单独用来判断是否重编了设备内核。
 
 `build_info.json` 记录构建环境、来源和资源摘要，`adapters/manifest.json` 记录运行选择信息。
 其中 `device_ub_bytes` 来自构建所用 CANN 的平台配置，按 NpuArch 和完整 SoC 名称提供 UB 容量。
@@ -398,7 +562,7 @@ python setup.py sdist
 
 ### 框架矩阵与环境身份
 
-[框架矩阵](../hyper_multicore/_build/frameworks.lock.json)中的 `torch_version` 和 `pta_build_version`
+[框架矩阵](../packaging/frameworks.lock.json)中的 `torch_version` 和 `pta_build_version`
 指定 Torch/TorchNpu 配对版本，`build_requirements` 指定 venv 补充依赖。
 生成全量 wheel 时，首个环境另安装 `wheel_requirements` 中的打包工具。
 
@@ -448,8 +612,8 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 默认和全量构建共用 vendor 缓存，每个 CPU/设备架构组合保留一份。
 摘要覆盖锁定源码及补丁、vendor 构建脚本、SDK 头文件和链接库、CANN 实际路径及版本、
 所选工具、调用者 Python 和参与缓存计算的环境变量；`--jobs` 不参与缓存身份。
-`shmem/ccsrc/cann/` 和 `shmem/ccsrc/data_plane/` 按目录整体取摘要，文件新增、删除或修改均触发重编，
-包括未被当前 vendor 使用的文件。
+组件源文件和挂载资源按计划选取。公共编译输入包含 SDK 的设备头文件和通信后端源码。
+可从构建日志检查各目标是否命中 vendor 缓存。
 
 新快照在制品提交成功并复核输入后原子发布。
 `build_info.json` 的 `vendor_sources` 区分原始 vendor 来源和本次组包身份；激活脚本与最终制品每次重新生成。
@@ -463,7 +627,7 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 每架构只编译一次 vendor kernel，按 SoC 生成注册信息；每组框架编译一份 Torch 库及所选架构的 SHMEM binding。
 `--jobs` 是全局编译任务预算；SDK/ops 和单组框架适配库使用完整预算，多个框架或设备架构并行时共享预算。
 框架任务预算按执行槽分配，最终制品清单按矩阵配置顺序排列。
-具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。
+具体调度见[构建控制器](../sdk/_build/build_controller.py)。
 
 ### 工作区与源码入口
 
@@ -486,26 +650,27 @@ SDK/ops、vendor 和 binding 的子工作区按设备架构隔离。
 
 | 实现入口 | 职责 |
 | --- | --- |
-| [artifacts.py](../hyper_multicore/_build/artifacts.py) | 制品版本、构建身份及 payload 元数据 |
-| [_native_manifest.py](../hyper_multicore/_native_manifest.py) | 清单契约、资源完整性及运行变体选择 |
-| [build_controller.py](../hyper_multicore/_build/build_controller.py) | 串联构建阶段、框架任务及提交后维护 |
-| [framework_environments.py](../hyper_multicore/_build/framework_environments.py) | 环境选择、安装、复用及回收 |
-| [command_runner.py](../hyper_multicore/_build/command_runner.py) | 工具进程、并发输出、取消及日志记录 |
-| [build_workspace.py](../hyper_multicore/_build/build_workspace.py) | 工作区归属、构建锁、日志和正式输出生命周期 |
-| [build_publication.py](../hyper_multicore/_build/build_publication.py) | 源码复核、制品校验及原子发布操作 |
-| [vendor_cache.py](../hyper_multicore/_build/vendor_cache.py) | vendor 输入摘要与共享快照 |
-| [prepare_dependencies.py](../hyper_multicore/_build/prepare_dependencies.py) | 锁定 native 源码获取与校验 |
-| [torch_compat.cmake](../hyper_multicore/cmake/torch_compat.cmake) | 从选定框架环境确定头文件、C++ 标准及 ABI |
+| [artifacts.py](../sdk/_build/artifacts.py) | 制品版本、构建身份及 payload 元数据 |
+| [_native_manifest.py](../sdk/runtime/python/_native_manifest.py) | 清单契约、资源完整性及运行变体选择 |
+| [build_controller.py](../sdk/_build/build_controller.py) | 串联构建阶段、框架任务及提交后维护 |
+| [framework_environments.py](../sdk/_build/framework_environments.py) | 环境选择、安装、复用及回收 |
+| [command_runner.py](../sdk/_build/command_runner.py) | 工具进程、并发输出、取消及日志记录 |
+| [build_workspace.py](../sdk/_build/build_workspace.py) | 工作区归属、构建锁、日志和正式输出生命周期 |
+| [build_publication.py](../sdk/_build/build_publication.py) | 源码复核、制品校验及原子发布操作 |
+| [vendor_cache.py](../sdk/_build/vendor_cache.py) | vendor 输入摘要与共享快照 |
+| [prepare_dependencies.py](../sdk/_build/prepare_dependencies.py) | 锁定 native 源码获取与校验 |
+| [torch_compat.cmake](../sdk/cmake/torch_compat.cmake) | 从选定框架环境确定头文件、C++ 标准及 ABI |
 
 ## ascend950 MegaMoE 源码构建
 
-针对 `ascend950`，构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
+针对 `ascend950`，构建器按[依赖锁](../sdk/third_party/manifests/dependencies.lock.json)
 获取 ops-nn、ops-transformer、ops-tensor 和 SHMEM，在隔离目录应用适配补丁。
 在已准备好的 Python、Torch、TorchNpu 和 CANN 环境中执行：
 
 ```bash
-bash hyper_multicore/build.sh --soc-list ascend950 --jobs 16
-source build/native/payload/hyper_multicore/lib/set_env.bash
+bash build.sh --native-only --soc-list ascend950 --jobs 16
+export PYTHONPATH="$PWD/build/stage${PYTHONPATH:+:$PYTHONPATH}"
+source build/stage/hyper_multicore/lib/set_env.bash
 python -c 'from hyper_multicore import MegaMoeExperts; print(MegaMoeExperts.__name__)'
 ```
 

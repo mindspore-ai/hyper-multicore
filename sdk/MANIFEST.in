@@ -1,0 +1,14 @@
+include LICENSE Third_Party_Open_Source_Software_Notice README.md *.sh *.bash *.py *.in
+graft _build
+graft cmake
+graft primitives
+graft third_party
+graft tools
+graft templates
+include CMakeLists.txt
+graft examples
+graft tests
+global-exclude *.py[cod] *.so *.o *.whl *.pt
+graft docs
+graft include
+graft runtime

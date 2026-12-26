@@ -1,3 +1,4 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
 # Copyright 2024-2025 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,9 @@
 # limitations under the License.
 # ============================================================================
 """generate numpy random input"""
+from __future__ import annotations
+
+from typing import Any, Sequence
 import numpy as np
 
 
@@ -26,7 +30,7 @@ def _generate_numpy_random_input(shape, dtype, name='', method='', *, low=None, 
         method(str):       Use np.random.'method' to generate numpy.ndarray.
         low(number):       Lowest number.
         high(number):      Highest number.
-        seed(number):      Set random seed, will be used fo debugging.
+        seed(number):      Set random seed, used for debugging.
     Output:
         numpy.ndarray
     """
@@ -44,21 +48,25 @@ def _generate_numpy_random_input(shape, dtype, name='', method='', *, low=None, 
     raise TypeError(f"numpy.random.{method} is not impl.")
 
 
-def get_numpy_global_seed():
+def get_numpy_global_seed() -> int:
+    """Return the reproducible default seed."""
     return 1967515154
 
 
-def set_numpy_global_seed():
+def set_numpy_global_seed() -> None:
+    """Restore the default NumPy seed."""
     np.random.seed(get_numpy_global_seed())
 
 
-def get_numpy_random_seed():
+def get_numpy_random_seed() -> int:
+    """Choose a seed for randomized inputs."""
     ii32 = np.iinfo(np.int32)
     seed = np.random.randint(0, ii32.max, size=1).astype(np.int32)
     return seed
 
 
-def set_numpy_random_seed(seed=None):
+def set_numpy_random_seed(seed: int | None = None) -> None:
+    """Use an explicit seed or restore the default."""
     if seed is None:
         set_numpy_global_seed()
     else:
@@ -66,13 +74,20 @@ def set_numpy_random_seed(seed=None):
         np.random.seed(seed)
 
 
-def generate_numpy_ndarray_by_randn(shape, dtype, name='', seed=None):
+def generate_numpy_ndarray_by_randn(shape: Sequence, dtype: Any, name: str = '', seed: int | None = None) -> np.ndarray:
+    """Draw normally distributed inputs."""
     return _generate_numpy_random_input(shape, dtype, name, "randn", seed=seed)
 
 
-def generate_numpy_ndarray_by_randint(shape, dtype, low, high=None, name='', seed=None):
+def generate_numpy_ndarray_by_randint(
+    shape: Sequence, dtype: Any, low: int, high: int | None = None, name: str = '', seed: int | None = None,
+) -> np.ndarray:
+    """Draw integer inputs in the requested range."""
     return _generate_numpy_random_input(shape, dtype, name, "randint", low=low, high=high, seed=seed)
 
 
-def generate_numpy_ndarray_by_uniform(shape, dtype, low=0.0, high=1.0, name='', seed=None):
+def generate_numpy_ndarray_by_uniform(
+    shape: Sequence, dtype: Any, low: float = 0.0, high: float = 1.0, name: str = '', seed: int | None = None,
+) -> np.ndarray:
+    """Draw uniformly distributed inputs."""
     return _generate_numpy_random_input(shape, dtype, name, "uniform", low=low, high=high, seed=seed)

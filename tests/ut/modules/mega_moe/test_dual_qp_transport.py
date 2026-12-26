@@ -85,7 +85,7 @@ def test_mxfp8_requires_matching_native_abi(monkeypatch, offset):
 def _payload_credit_replay(cfg, original, vectors):
     """Replay the paired payloads before each task's original completion credit."""
     covered = Counter()
-    credits = Counter()
+    payload_credits = Counter()
     ready = set()
     leaders = 0
     for queue in vectors:
@@ -110,8 +110,8 @@ def _payload_credit_replay(cfg, original, vectors):
                     ready.add(partner)
                     leaders += 1
             assert key in ready
-            credits[key] += 1
-    assert covered == credits and set(covered.values()) == {1}
+            payload_credits[key] += 1
+    assert covered == payload_credits and set(covered.values()) == {1}
     return leaders
 
 

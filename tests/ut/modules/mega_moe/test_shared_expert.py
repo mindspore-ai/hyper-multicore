@@ -14,6 +14,9 @@
 # ============================================================================
 """Verify local shared-expert task edges and the public weight/gradient contract."""
 
+from __future__ import annotations
+
+from typing import Any, Iterator
 import json
 import struct
 import sys
@@ -28,7 +31,7 @@ import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe import invocation, workspace
+from hyper_multicore.modules.mega_moe import invocation, transport, workspace
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import (
     backend, execution, replica_backend, replica_execution, replica_graph, shared_expert,
 )
@@ -55,7 +58,8 @@ def _dense_tiler_fixture(monkeypatch):
     """Supply a Dense tiler and record the requested shapes."""
     calls = []
 
-    def tiling(layout, m, n, k, output_bytes, cubes, *, device):
+    def tiling(layout: str, m: int, n: int, k: int, output_bytes: int, cubes: int, *, device: Any) -> MxBmmTiling:
+        """Create a deterministic matmul tiling."""
         del cubes, device
         calls.append((layout, m, n, k, output_bytes))
         return MxBmmTiling(0x20010, struct.pack("<3I52x", m, n, k))
@@ -70,7 +74,8 @@ def _compile_platform_fixture(monkeypatch, compile_tiling_only):
     del compile_tiling_only
     state = {"SOC_VERSION": "Ascend310B1", "AICORE_TYPE": "AiCore", "CORE_NUM": 1}
 
-    def switch(*settings):
+    def switch(*settings: Any) -> None:
+        """Apply the selected tiler settings."""
         state.update(zip(state, settings))
 
     platform = SimpleNamespace(get_soc_spec=state.__getitem__, set_current_compile_soc_info=switch)
@@ -108,7 +113,8 @@ def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platf
     target_device = torch.device("npu", 1)
 
     @contextmanager
-    def use_device(device):
+    def use_device(device: Any) -> Iterator[None]:
+        """Record entry into the target device scope."""
         nonlocal active_device
         previous, active_device = active_device, device
         try:
@@ -116,7 +122,8 @@ def test_bmm_tiler_consumes_the_native_storage_shapes(monkeypatch, compile_platf
         finally:
             active_device = previous
 
-    def cann_tiler(op, compile_info, inputs, outputs, *, attrs):
+    def cann_tiler(op: str, compile_info: Any, inputs: list, outputs: list, *, attrs: Any) -> dict:
+        """Return a synthetic CANN tiling record."""
         del compile_info
         assert active_device == target_device
         assert tuple(compile_platform.values()) == ("Ascend950DT_9582", "AiCore", 32)
@@ -154,7 +161,11 @@ def test_bmm_tiler_reuses_cann_registration_for_a_new_shape(monkeypatch, compile
     second = (4094, 2560, 3584)
     tbe_tiling = Mock(return_value={"tiling_key": 0x20914, "tiling_data": _bmm_data(first)})
 
-    def compile_tiling(op, compile_info, compile_hash, inputs, outputs, attrs, result, size, timer, options):
+    def compile_tiling(
+        op: Any, compile_info: Any, compile_hash: Any, inputs: Any, outputs: Any, attrs: Any, result: Any,
+        size: int, timer: Any, options: Any,
+    ) -> bytes:
+        """Write the compiler response to the caller’s buffer."""
         del attrs, compile_hash, compile_info, size, timer
         assert op == b"QuantBatchMatmulV3"
         assert json.loads(inputs)[0]["shape"] == [4094, 3584]
@@ -210,7 +221,8 @@ def test_bmm_tiler_revisits_dynamic_shapes_and_separates_contexts(monkeypatch, c
     monkeypatch.setattr(tbe, "get_current_build_config", options.__getitem__)
     calls = []
 
-    def provider(device, cubes, inputs, output, attrs):
+    def provider(device: Any, cubes: int, inputs: list, output: dict, attrs: list) -> dict:
+        """Capture the provider request and return a matching tiling."""
         del device, cubes, attrs
         shape = (*output["shape"], inputs[0]["shape"][1])
         # pylint: disable-next=protected-access
@@ -220,7 +232,8 @@ def test_bmm_tiler_revisits_dynamic_shapes_and_separates_contexts(monkeypatch, c
     monkeypatch.setattr(bmm_mxfp8, "_native_tiling", provider)
     clear_mx_bmm_tiling_cache()
     try:
-        def tile(rows):
+        def tile(rows: int) -> MxBmmTiling:
+            """Request the same layout with a chosen row count."""
             return make_mx_bmm_tiling("NT", rows, 2560, 3584, 2, 32, device="npu:0")
 
         base = tile(4096)
@@ -279,7 +292,8 @@ def test_shared_tilings_switch_platform_once_on_cache_miss(monkeypatch, compile_
                            partial_weight_grad_dtype="float32", num_cube_cores=32, shared_compute_split=None)
     calls = []
 
-    def cann_tiler(inputs, output, attrs):
+    def cann_tiler(inputs: list, output: list, attrs: Any) -> dict:
+        """Record the requested input and output descriptors."""
         assert tuple(compile_platform.values()) == target
         if fail and calls:
             raise RuntimeError("CANN tiling failed")
@@ -352,7 +366,8 @@ def test_shared_inference_skips_unsupported_backward(monkeypatch):
     spec = MegaMoeSpec(128, 512, 256, 12, 8, None, 1024, 4, None, 0, 32,
                        precision='mxfp8', shared_intermediate_size=128)
 
-    def tiling(layout, m, n, k, output_bytes, cubes, *, device):
+    def tiling(layout: str, m: int, n: int, k: int, output_bytes: int, cubes: int, *, device: Any) -> MxBmmTiling:
+        """Provide stream-K tiling for the shared path."""
         del cubes, device, output_bytes
         if layout == 'TN':
             raise OSError("Unable to load CANN tiling")
@@ -475,6 +490,21 @@ def _queues_by_stage(program):
                [labels[task] for task in candidates])
 
 
+def _check_axis_candidate_order(forward, spec, tilings):
+    """Check the axis-specific candidate order in both scheduling directions."""
+    for worker, _, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            assert candidates[-1][0] == 'shared_quant_x_col'
+
+    partial = replace(spec, shared_stage_endpoints=('swiglu_quant', 'dx'))
+    forward = build_mxfp8_runtime(partial, forward=True, shared_tilings=tilings)
+    for worker, tasks, candidates in _queues_by_stage(forward):
+        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
+            primary = [task for task in tasks if task not in candidates]
+            assert primary[-1][0] == 'shared_quant_x_col'
+            assert 'shared_quant_x_col' not in {name for name, _ in candidates}
+
+
 @pytest.mark.parametrize("activation,full", [(False, False), (True, False), (True, True)])
 def test_shared_single_axis_follows_the_saved_backward_operands(activation, full, dense_tiler):
     """Check shared single axis follows the saved backward operands."""
@@ -509,17 +539,7 @@ def test_shared_single_axis_follows_the_saved_backward_operands(activation, full
     column = stages['shared_quant_x_col']
     assert {t.extra_value_1 for t in column} == {MxQuantAxes.COLUMN}
     assert {t.dependent_event for t in column} == {swiglu_event}
-    for worker, _, candidates in _queues_by_stage(forward):
-        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
-            assert candidates[-1][0] == 'shared_quant_x_col'
-
-    partial = replace(spec, shared_stage_endpoints=('swiglu_quant', 'dx'))
-    forward = build_mxfp8_runtime(partial, forward=True, shared_tilings=tilings)
-    for worker, tasks, candidates in _queues_by_stage(forward):
-        if worker['kind'] == 'aiv' and worker['worker'] % 2 == 0:
-            primary = [task for task in tasks if task not in candidates]
-            assert primary[-1][0] == 'shared_quant_x_col'
-            assert 'shared_quant_x_col' not in {name for name, _ in candidates}
+    _check_axis_candidate_order(forward, spec, tilings)
 
 
 def _paired_queues(program, baseline):
@@ -538,6 +558,20 @@ def _paired_queues(program, baseline):
         yield worker, tasks, candidates, original, original_candidates
 
 
+def _check_routed_join(program, dependencies, cfg):
+    """Verify that routed work waits on the expected join."""
+    if any(op.name == 'routed_cube_done' for op in program.graph.topological_sort()):
+        done = program.graph.get_op('routed_cube_done')
+        assert {op.name for op in done.predecessors} == {'dx', 'dw1', 'dw2'}
+        stages = _tasks_by_stage(program)
+        signal_credits = stages[done.name] + stages['dw1'] + stages['dw2']
+        assert {task.dependent_event for task in stages[done.name]} == dependencies
+        dependencies = {task.trigger_event for task in signal_credits}
+        assert len(dependencies) == 1
+        assert cfg.all_event_num_triggers[next(iter(dependencies))] == len(signal_credits)
+    return dependencies
+
+
 def _assert_tail_join(spec, program, join, routed_tail, first_tail, previous=()):
     """Check the aggregate credit at the first tail task."""
     cfg = program.config
@@ -551,18 +585,32 @@ def _assert_tail_join(spec, program, join, routed_tail, first_tail, previous=())
 
     kind = TaskAiCoreType.TASK_AICORE_CUBE if head_only else TaskAiCoreType.TASK_AICORE_VECTOR
     dependencies = {EVENT_INVALID_ID} if head_only else {task.trigger_event for task in routed_tail}
-    if any(op.name == 'routed_cube_done' for op in program.graph.topological_sort()):
-        done = program.graph.get_op('routed_cube_done')
-        assert {op.name for op in done.predecessors} == {'dx', 'dw1', 'dw2'}
-        stages = _tasks_by_stage(program)
-        signal_credits = stages[done.name] + stages['dw1'] + stages['dw2']
-        assert {task.dependent_event for task in stages[done.name]} == dependencies
-        dependencies = {task.trigger_event for task in signal_credits}
-        assert len(dependencies) == 1
-        assert cfg.all_event_num_triggers[next(iter(dependencies))] == len(signal_credits)
+    dependencies = _check_routed_join(program, dependencies, cfg)
     assert len(join) == (spec.num_cube_cores if head_only else len(dependencies))
     assert {task.task_aicore_type for task in join} == {kind}
     assert {task.dependent_event for task in join} == dependencies
+
+
+def _check_overlap_dependencies(stages, cfg, spec, split_dw2, endpoint, cube_candidates, cube):
+    """Check dependencies between overlapping routed and shared stages."""
+    for dw, grad, consumer in (("dw2", "da", "shared_swiglu_grad_quant"), ("dw1", "dx", None)):
+        partial = stages[f"shared_{grad}_partial"][0]
+        reduce = stages[f"shared_{grad}_reduce"][0]
+        assert reduce.dependent_event == partial.trigger_event
+        assert cfg.all_event_num_triggers[partial.trigger_event] == spec.num_cube_cores
+        if consumer:
+            assert stages[consumer][0].dependent_event == reduce.trigger_event
+        if dw == "dw2" and split_dw2:
+            assert partial.dependent_event == stages["shared_dw2_reduce"][0].trigger_event
+            continue
+        weight_grad = stages[f"shared_{dw}"][0]
+        weight_task, partial_task = (f'shared_{dw}', 0), (f'shared_{grad}_partial', 0)
+        if endpoint == dw:
+            assert partial.dependent_event == weight_grad.trigger_event
+            assert weight_task in cube_candidates and partial_task not in cube_candidates
+        else:
+            assert weight_grad.dependent_event == partial.trigger_event
+            assert cube.index(partial_task) < cube.index(weight_task)
 
 
 @pytest.mark.parametrize("lookahead,endpoint,split_dw2", [
@@ -606,30 +654,34 @@ def test_shared_streamk_backward_overlap_preserves_stage_priority(lookahead, end
 
     reductions = (('shared_da_reduce', 0), ('shared_dx_reduce', 0))
     assert all(task in aiv0 and task not in cube for task in reductions)
-    for dw, grad, consumer in (("dw2", "da", "shared_swiglu_grad_quant"), ("dw1", "dx", None)):
-        partial = stages[f"shared_{grad}_partial"][0]
-        reduce = stages[f"shared_{grad}_reduce"][0]
-        assert reduce.dependent_event == partial.trigger_event
-        assert cfg.all_event_num_triggers[partial.trigger_event] == spec.num_cube_cores
-        if consumer:
-            assert stages[consumer][0].dependent_event == reduce.trigger_event
-        if dw == "dw2" and split_dw2:
-            assert partial.dependent_event == stages["shared_dw2_reduce"][0].trigger_event
-            continue
-        weight_grad = stages[f"shared_{dw}"][0]
-        weight_task, partial_task = (f'shared_{dw}', 0), (f'shared_{grad}_partial', 0)
-        if endpoint == dw:
-            assert partial.dependent_event == weight_grad.trigger_event
-            assert weight_task in cube_candidates and partial_task not in cube_candidates
-        else:
-            assert weight_grad.dependent_event == partial.trigger_event
-            assert cube.index(partial_task) < cube.index(weight_task)
+    _check_overlap_dependencies(stages, cfg, spec, split_dw2, endpoint, cube_candidates, cube)
 
     logical_order = [stage.value for stage in SharedBackwardStage]
     candidates = logical_order[:logical_order.index(endpoint) + 1] if endpoint else ()
     for grad in ("da", "dx"):
         assert ((f'shared_{grad}_partial', 0) in cube_candidates) == (grad in candidates)
         assert ((f'shared_{grad}_reduce', 0) in vector_candidates) == (grad in candidates)
+
+
+def _check_dense_shared_stages(dense_stages, stages, program, spec, cfg):
+    for index, name in enumerate(dense_stages):
+        tasks = stages[name]
+        assert program.graph.get_op(name).op_type is OpType.BMM
+        assert len(tasks) == spec.num_cube_cores
+        assert all(task.task_type == TaskType.TASK_MX_BMM and task.extra_value_0 == index for task in tasks)
+        assert cfg.all_event_num_triggers[tasks[0].trigger_event] == len(tasks)
+    assert len(program.bmm_descriptors) == 88 * len(dense_stages)
+
+
+def _check_shared_queues(program, routed, head_only, dense_stages, entry_name):
+    for worker, tasks, candidates, original, original_candidates in _paired_queues(program, routed):
+        tail = [task for task in tasks if task[0].startswith('shared_')]
+        assert [task for task in tasks if not task[0].startswith('shared_')] == original
+        assert candidates == original_candidates
+        if head_only and worker['kind'] == 'aic':
+            assert tail == [(name, worker['worker']) for name in ('shared_ready', *dense_stages)]
+        elif head_only and tail:
+            assert len(tail) == 2 and tail[0] == (entry_name, worker['worker'] // 2)
 
 
 @pytest.mark.parametrize('ep, experts, lookahead', [(1, 148, None), (4, 12, 8)])
@@ -668,13 +720,7 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
         for task in stages['shared_swiglu_grad_quant']:
             offset = 64 * task.extra_value_0 + 44
             assert struct.unpack_from('<I', program.quant_descriptors, offset) == (0,)
-    for index, name in enumerate(dense_stages):
-        tasks = stages[name]
-        assert program.graph.get_op(name).op_type is OpType.BMM
-        assert len(tasks) == spec.num_cube_cores
-        assert all(task.task_type == TaskType.TASK_MX_BMM and task.extra_value_0 == index for task in tasks)
-        assert cfg.all_event_num_triggers[tasks[0].trigger_event] == len(tasks)
-    assert len(program.bmm_descriptors) == 88 * len(dense_stages)
+    _check_dense_shared_stages(dense_stages, stages, program, spec, cfg)
     last_routed = stages['down' if forward else 'dx']
     join = stages['shared_ready']
     entry_name = 'shared_quant_x' if forward else 'shared_quant_dy'
@@ -689,14 +735,7 @@ def test_shared_graph_waits_for_routed_math_and_preserves_combine(ep, experts, f
         _assert_tail_join(spec, program, join, last_routed, stages[dense_stages[0]], entry)
     else:
         _assert_tail_join(spec, program, join, last_routed, entry)
-    for worker, tasks, candidates, original, original_candidates in _paired_queues(program, routed):
-        tail = [task for task in tasks if task[0].startswith('shared_')]
-        assert [task for task in tasks if not task[0].startswith('shared_')] == original
-        assert candidates == original_candidates
-        if head_only and worker['kind'] == 'aic':
-            assert tail == [(name, worker['worker']) for name in ('shared_ready', *dense_stages)]
-        elif head_only and tail:
-            assert len(tail) == 2 and tail[0] == (entry_name, worker['worker'] // 2)
+    _check_shared_queues(program, routed, head_only, dense_stages, entry_name)
 
 
 @pytest.mark.parametrize('forward', [True, False])
@@ -726,6 +765,45 @@ def test_token_wave_shared_tail_uses_local_routed_completion(forward, dense_tile
             assert tasks[0][0] == (first_cube if worker['kind'] == 'aic' else entry)
 
 
+def _check_head_marker(primary, current, candidates, worker, head_only, join):
+    """Only a head-only Cube join inserts a marker in the primary queue."""
+    if not (head_only and join and worker['kind'] == 'aic'):
+        return
+    lane = worker['worker']
+    marker = ('shared_ready', lane)
+    assert current.index(marker) == sum(not name.startswith('shared_') for name, _ in primary)
+    assert marker not in candidates
+
+
+def _check_gap_fill_queues(stages, prefix_size, program, baseline, head_only, join, lookahead):
+    """Compare gap-fill queues with the baseline, including head markers."""
+    early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
+    expected_lookahead = lookahead or 0
+    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
+        assert candidates == original_candidates + [task for task in original if task[0] in early_stages]
+        primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
+        assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
+        kind, lane = worker['kind'], worker['worker']
+        _check_head_marker(primary, current, candidates, worker, head_only, join)
+        if kind == 'aic' or lane % 2 == 0:
+            assert worker['queue_ready_lookahead'] == expected_lookahead
+
+
+def _check_prefix_dependencies(
+    shared, prefix_size, stages, join, forward, head_only, spec, program, tasks, cfg, baseline):
+    """Verify the shared prefix chain and its join with the remaining stages."""
+    assert {task.dependent_event for task in shared[0]} == {EVENT_INVALID_ID}
+    for previous, following in zip(shared, shared[1:]):
+        assert {task.trigger_event for task in previous} == {task.dependent_event for task in following}
+    if prefix_size == len(stages):
+        assert not join
+    else:
+        cube_stages = (1, 3) if forward else (1, 2, 4, 5)
+        join_stage = next(index for index in cube_stages if index >= prefix_size) if head_only else prefix_size
+        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
+    assert cfg.event_capacity == baseline.config.event_capacity
+
+
 @pytest.mark.parametrize('forward, endpoint, lookahead', [
     (True, 'quant_x', 8),
     (True, 'up', None),
@@ -753,29 +831,10 @@ def test_shared_gap_fill_keeps_data_edges_routed_precedence_and_transport(
     join = tasks.get('shared_ready', [])
     shared = [tasks['shared_' + name] for name in stages]
     head_only = (lookahead or 0) <= 1
-    assert {task.dependent_event for task in shared[0]} == {EVENT_INVALID_ID}
-    for previous, following in zip(shared, shared[1:]):
-        assert {task.trigger_event for task in previous} == {task.dependent_event for task in following}
-    if prefix_size == len(stages):
-        assert not join
-    else:
-        cube_stages = (1, 3) if forward else (1, 2, 4, 5)
-        join_stage = next(index for index in cube_stages if index >= prefix_size) if head_only else prefix_size
-        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
-    assert cfg.event_capacity == baseline.config.event_capacity
+    _check_prefix_dependencies(
+        shared, prefix_size, stages, join, forward, head_only, spec, program, tasks, cfg, baseline)
 
-    early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
-    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
-        assert candidates == original_candidates + [task for task in original if task[0] in early_stages]
-        primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
-        assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
-        kind, lane = worker['kind'], worker['worker']
-        if head_only and join and kind == 'aic':
-            marker = ('shared_ready', lane)
-            assert current.index(marker) == sum(not name.startswith('shared_') for name, _ in primary)
-            assert marker not in candidates
-        if kind == 'aic' or lane % 2 == 0:
-            assert worker['queue_ready_lookahead'] == (lookahead or 0)
+    _check_gap_fill_queues(stages, prefix_size, program, baseline, head_only, join, lookahead)
 
 
 def test_shared_weight_gradients_participate_in_existing_route_agreement():
@@ -872,7 +931,8 @@ def test_shared_forward_and_backward_bind_current_weights_and_actual_rows(rows, 
     prepared_weights = backend.prepare_shared_weights(layer, shared, h)
     resolve = backend.MXFP8ExpertWeightBinding.resolve
 
-    def resolve_current(binding, phase):
+    def resolve_current(binding: Any, phase: str) -> Any:
+        """Resolve the current physical weights for this phase."""
         assert phase != 'forward'
         return resolve(binding, phase)
 
@@ -912,6 +972,28 @@ def _shared_replica_spec(dispatch, experts, *, priority=True, replay=False):
                        apply_probs_before_fc2=True, shared_intermediate_size=1792, shared_single_axis=True,
                        shared_stage_endpoints=('down', 'dx') if priority else (None, None),
                        recompute=MegaMoeRecomputeOptions(permute=replay, activation=replay, shared='full'))
+
+
+@pytest.mark.parametrize("stripe,expected", [(False, {0}), (True, {0, 5})])
+def test_packed_replica_channel_contract(stripe, expected, dense_tiler):
+    """Validate actual queue assignments across the graph and the shared owner check."""
+    del dense_tiler
+    spec = _shared_replica_spec('push', 320)
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, 'cpu', with_backward=False)
+    channels = set()
+    validate = transport.validate_channel_owners
+
+    def observe(assignments: Any) -> None:
+        """Capture the assigned worker queues."""
+        observed = list(assignments)
+        channels.update(qp for _, qp, _ in observed)
+        validate(observed)
+
+    with patch.object(transport, "validate_channel_owners", side_effect=observe):
+        replica_graph.build_mxfp8_runtime(
+            spec, forward=True, home_experts=8, guest_bands=True, stripe=stripe,
+            shared_tilings=tilings, packed_input=True, row_only_input=True)
+    assert channels == expected
 
 
 @pytest.mark.parametrize("phase", ("F", "R", "B"))
@@ -993,6 +1075,22 @@ def test_replica_shared_input_replay(dispatch, bands, routed, dense_tiler):
     launch.assert_called_once()
 
 
+def _check_replica_vector_order(cfg, bands, dispatch, ranges, host):
+    """Check vector queue ordering around the replica dispatch bands."""
+    for lane, q in enumerate(cfg.worker_queues[32:]):
+        queue = cfg.vector_task_indices[q.begin:q.end]
+        if bands and lane in (3, 5, 7, 9):
+            assert not queue
+        puts = [i for i in queue if i in dispatch]
+        assert [i - dispatch.start for i in puts] == [
+            i - ranges['dispatch'].start for i in queue if i in ranges['dispatch']]
+        for i in puts:
+            x = cfg.all_tasks[i]
+            assert x.num_outputs == 1 and x.outputs[0].input_position == host.buffer_count - 2
+            assert x.inputs[1].input_position == host.buffer_count - 1
+            assert not x.extra_value_0
+
+
 def _check_replica_push_replay(host, bands):
     """Verify the task counts and queue order of replica input replay."""
     cfg, ranges = host.config, task_ranges(host.graph)
@@ -1028,18 +1126,7 @@ def _check_replica_push_replay(host, bands):
         assert pair.first_event == cfg.all_tasks[ranges['dx'].start + (2 if bands else 1) * 32 * slot].dependent_event
         assert pair.second_event == x.trigger_event
         assert dw1.trigger_event == host.gradient_ready_events[1][slot]
-    for lane, q in enumerate(cfg.worker_queues[32:]):
-        queue = cfg.vector_task_indices[q.begin:q.end]
-        if bands and lane in (3, 5, 7, 9):
-            assert not queue
-        puts = [i for i in queue if i in dispatch]
-        assert [i - dispatch.start for i in puts] == [
-            i - ranges['dispatch'].start for i in queue if i in ranges['dispatch']]
-        for i in puts:
-            x = cfg.all_tasks[i]
-            assert x.num_outputs == 1 and x.outputs[0].input_position == host.buffer_count - 2
-            assert x.inputs[1].input_position == host.buffer_count - 1
-            assert not x.extra_value_0
+    _check_replica_vector_order(cfg, bands, dispatch, ranges, host)
 
 
 @pytest.mark.parametrize("home", [0, 8])

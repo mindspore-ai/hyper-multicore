@@ -50,6 +50,25 @@ def _worker_environment(device_count: int) -> tuple[dict[str, str], list[int]]:
     return env, devices
 
 
+def _lock_devices(devices, locks, started, lease_timeout, case_name):
+    """Acquire all device leases within the shared case timeout."""
+    lock_files = []
+    # A fixed order prevents deadlock when two allocations partly overlap.
+    for device in sorted(devices):
+        path = Path(tempfile.gettempdir()) / f"hp_multicore_npu_{os.getuid()}_{device}.lock"
+        lock = locks.enter_context(path.open("a", encoding="utf-8"))
+        while True:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() - started >= lease_timeout:
+                    raise TimeoutError(f"Device lease timeout for {case_name}: {devices}") from exc
+                time.sleep(0.2)
+        lock_files.append(lock)
+    return lock_files
+
+
 def run_multicore_case(
     file_name: str, case_name: str, num_proc: int = 1, timeout: float = 1200,
     *, num_devices: int | None = None, device_timeout: float | None = None,
@@ -76,20 +95,7 @@ def run_multicore_case(
     started = time.monotonic()
     print(f"Multicore {case_name}: waiting for devices={devices}", flush=True)
     with ExitStack() as locks:
-        lock_files = []
-        # A fixed order prevents deadlock when two allocations partly overlap.
-        for device in sorted(devices):
-            path = Path(tempfile.gettempdir()) / f"hp_multicore_npu_{os.getuid()}_{device}.lock"
-            lock = locks.enter_context(path.open("a", encoding="utf-8"))
-            while True:
-                try:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as exc:
-                    if time.monotonic() - started >= lease_timeout:
-                        raise TimeoutError(f"Device lease timeout for {case_name}: {devices}") from exc
-                    time.sleep(0.2)
-            lock_files.append(lock)
+        lock_files = _lock_devices(devices, locks, started, lease_timeout, case_name)
         print(
             f"Multicore {case_name}: acquired devices={devices}, waited={time.monotonic() - started:.3f}s", flush=True,
         )

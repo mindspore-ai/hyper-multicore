@@ -248,8 +248,8 @@ def _check_mega_gate_checkpoint_accumulation() -> None:
         torch.npu.synchronize()
         with patch.object(
             ops,
-            "_mega_gate_route",
-            wraps=ops._mega_gate_route,  # pylint: disable=protected-access
+            "mega_gate_route",
+            wraps=ops.mega_gate_route,
         ) as launch:
             actual = checkpoint(gate, hidden, mask, use_reentrant=False)
             torch.npu.synchronize()
@@ -777,7 +777,7 @@ def _check_mega_gate_route_score_operation_order(tokens: int, experts: int) -> N
     runtime = plan.route_diagnostics.runtime_config_tensor
     runtime_view = _offset_byte_view(runtime, 4)
     diagnostic_view = _offset_byte_view(runtime, TASK_DUMP_ALIGNMENT)
-    outputs = ops._mega_gate_route(  # pylint: disable=protected-access
+    outputs = ops.mega_gate_route(
         logits,
         correction_bias,
         correction_bias,
@@ -813,7 +813,7 @@ def _check_mega_gate_route_grad_operation_order(top_k: int) -> None:
     diagnostics = plan.route_grad_k1_diagnostics if top_k == 1 else plan.route_grad_diagnostics
     runtime_view = _offset_byte_view(diagnostics.runtime_config_tensor, 4)
     diagnostic_view = _offset_byte_view(diagnostics.runtime_config_tensor, TASK_DUMP_ALIGNMENT)
-    actual = ops._mega_gate_route_grad(  # pylint: disable=protected-access
+    actual = ops.mega_gate_route_grad(
         logits.detach(), scores.detach(), selected.detach(), denominator.detach(),
         indices, upstream, runtime_view, diagnostic_view,
         top_k=top_k, routed_scaling_factor=_SCALING,
@@ -844,7 +844,7 @@ def _check_mega_gate_route_grad_batch_parity(tokens: int, top_k: int) -> None:
     plan = gate._plan(logits)  # pylint: disable=protected-access
     diagnostics = plan.route_grad_k1_diagnostics if top_k == 1 else plan.route_grad_diagnostics
     with torch.no_grad():
-        actual = ops._mega_gate_route_grad(  # pylint: disable=protected-access
+        actual = ops.mega_gate_route_grad(
             logits.detach(), scores.detach(), selected.detach(), denominator.detach(),
             indices, gradient,
             diagnostics.runtime_config_tensor, diagnostics.runtime_config_tensor,
@@ -892,7 +892,7 @@ def _check_mega_gate_route_grad_extremes() -> None:
 
     def _run_route_grad() -> torch.Tensor:
         with torch.no_grad():
-            result = ops._mega_gate_route_grad(  # pylint: disable=protected-access
+            result = ops.mega_gate_route_grad(
                 reference_logits.detach(),
                 route_scores.detach(),
                 selected_scores.detach(),

@@ -8,7 +8,7 @@ THE OPEN SOURCE SOFTWARE IN THIS PRODUCT IS DISTRIBUTED IN THE HOPE THAT IT WILL
 Dependency scope and versions
 
 Source incorporated into native artifacts (versions are locked in
-hyper_multicore/_build/dependencies.lock.json):
+sdk/third_party/manifests/dependencies.lock.json):
 - ops-nn v9.1.0.pre and v9.2.0:
   selected RMSNorm/SwiGLU primitives from v9.1.0.pre and SiTUGLU forward and
   backward kernels, MXFP8 dual-axis quantization and SwiGLU GroupQuant

@@ -1,0 +1,23 @@
+python_root = "modules/mega_gate"
+capabilities = ["parameter_precision"]
+wheel_label = "gate"
+wrapper = "gate"
+symbols = ["mega_gate_route", "mega_gate_route_grad"]
+schemas = ["mega_gate_route", "mega_gate_route_out", "mega_gate_route_grad"]
+api_sources = ["hyper_mega_gate_grad/op_host/op_api/linear_index/linear_index.cpp"]
+required_sources = [
+    "hyper_mega_gate/op_kernel/route_pipeline.h",
+    "hyper_mega_gate/op_host/hyper_mega_gate_route_def.cpp",
+    "hyper_mega_gate/op_kernel/hyper_mega_gate_route.cpp",
+    "hyper_mega_gate_grad/op_kernel/route_grad_pipeline.h",
+    "hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_def.cpp",
+    "hyper_mega_gate_grad/op_host/op_api/linear_index/linear_index.cpp",
+    "hyper_mega_gate_grad/op_kernel/hyper_mega_gate_route_grad.cpp",
+]
+
+mounts = [
+    { asset = "linear_index.api", into = ["hyper_mega_gate_grad/op_host/op_api/linear_index"] },
+]
+
+[extensions]
+wire = "_wire_gate.inc"

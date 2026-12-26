@@ -28,7 +28,7 @@ def test_recorder_mode_preserves_complete_bounded_records(tmp_path, cube, lightw
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("A C++ compiler is required for the actual-header recorder test")
-    header = native_source(Path("hyper_multicore/ops/runtime/cycle_trace_recorder.h"), tmp_path)
+    header = native_source(Path("sdk/include/hmc_sdk/runtime/cycle_trace_recorder.h"), tmp_path)
     (tmp_path / "runtime_config.hpp").write_text("#pragma once\n")
     (tmp_path / "kernel_operator.h").write_text(r'''
 #pragma once

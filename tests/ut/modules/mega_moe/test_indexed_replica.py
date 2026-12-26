@@ -27,6 +27,9 @@ from hyper_multicore.experimental import (
     HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
 )
+from hyper_multicore import _collective
+from hyper_multicore.modules.mega_moe import heap_manager, transport
+from hyper_multicore.modules.mega_moe.heap_manager import _HeapManager
 from hyper_multicore.modules.mega_moe import spec as spec_module
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _reduction_span
@@ -36,6 +39,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_
 from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
+from hyper_multicore.modules.mega_moe.hot_replica.bf16 import native as replica_native
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources, _fused_stores, _indexed_records
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
     MXGradientStorage, pack_mx_gradient_return, replica_qp_count,
@@ -44,6 +48,7 @@ from hyper_multicore.modules.mega_moe.transport import bind_runtime_transport
 from hyper_multicore.modules.mega_moe.module import _check_indexed_scratch
 from hyper_multicore.modules.mega_moe.resources import _MegaMoeExecutionResources
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.scheduler import TaskDescC, TaskType
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
 
@@ -386,7 +391,7 @@ def test_indexed_replica_qp_partition(queues: int, dual: bool) -> None:
                        precision='mxfp8', architecture=3510, dispatch_mode='push', transport_engine='udma',
                        fuse_token_permute=True, fuse_token_unpermute=True, forward_dispatch_dtype='mxfp8',
                        device_replica_planner=True)
-    with patch('hyper_multicore.modules.mega_moe.transport._runtime_transport', return_value=('udma', queues)), \
+    with patch('hyper_multicore.modules.mega_moe.transport.runtime_transport', return_value=('udma', queues)), \
             patch('hyper_multicore.modules.mega_moe.transport.require_queue_backend'):
         spec = bind_runtime_transport(spec, dual_qp=None, paired_put=None)
     assert spec.udma_dual_qp is dual and spec.pair_peer_puts is dual
@@ -484,3 +489,49 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
             expected = {t for j, t in enumerate(ids) if not spec.indexed_home_experts <=
                         (j // (len(ids) // groups)) % spec.local_experts < spec.local_experts - keep}
             assert set(ids).intersection(indices) == expected
+
+
+def test_replica_edges_use_current_root_and_epoch():
+    """Probe through the real heap lease, including a failed probe and a restart."""
+    tensor, group = torch.empty(1, 64, dtype=torch.bfloat16), object()
+    with patch.object(heap_manager.shmem, "root_members", return_value=(2, 5)):
+        manager = _HeapManager(group, tensor)
+    full = ((True, True), None)
+    with patch.object(torch.distributed, "get_rank", return_value=0) as rank, \
+            patch.object(replica_native, "_local_mte_peers", return_value=full[0]) as probe, \
+            patch.object(_collective, "exchange") as exchange:
+        exchange.side_effect = [[full], [full, ((False, True), None)], [full, full]]
+        with pytest.raises(RuntimeError, match="SHMEM Root"):
+            replica_native.a5_mte_edges(tensor, manager)
+        expected = ((True, False), (False, True))
+        assert replica_native.a5_mte_edges(tensor, manager) == expected
+        assert replica_native.a5_mte_edges(tensor, manager) == expected
+        assert probe.call_count == 2
+        manager.epoch += 1
+        assert replica_native.a5_mte_edges(tensor, manager) == ()
+        assert probe.call_count == 3
+        rank.assert_called_with(group)
+        probe.assert_called_with(tensor, 0, 2)
+
+
+@pytest.mark.parametrize("replica_wire,pull,flags,expected", [
+    # Fixed wire values keep this test independent of the Python flag definitions.
+    pytest.param(True, False, 0x290, (0, 5), id="striped-reserved"),
+    pytest.param(True, False, 0x2F0, (0, 5), id="packed-striped-reserved"),
+    pytest.param(True, False, 0x070, (0,), id="packed-only"),
+    pytest.param(True, False, 0x090, (0, 1), id="striped-unreserved"),
+    pytest.param(True, True, 0x2F0, (0,), id="replica-get"),
+    pytest.param(False, False, 0x030, (0, 1), id="ordinary-dual"),
+    pytest.param(False, False, 0x090, (0,), id="ordinary-follower"),
+])
+def test_replica_transport_channel_owners(replica_wire, pull, flags, expected):
+    """Separate packed offsets and striped PUTs from ordinary dual and paired transfers."""
+    task = TaskDescC()
+    task.task_type = TaskType.TASK_SHMEM_GET_MEM if pull else TaskType.TASK_SHMEM_PUT_MEM_SIGNAL
+    task.task_split_num, task.task_index, task.extra_value_1 = 2, 1, flags
+    cfg = SimpleNamespace(all_tasks=[task])
+    spec = SimpleNamespace(ep_size=2, rank_id=0, transport_engine="udma")
+    actual = []
+    with patch.object(transport, "validate_channel_owners", side_effect=actual.extend):
+        transport.validate_transport_owners(cfg, spec, [[], [0]], replica_wire=replica_wire)
+    assert actual == [(1, qp, 1) for qp in expected]

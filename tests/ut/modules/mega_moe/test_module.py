@@ -29,7 +29,7 @@ from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
-from hyper_multicore import MegaMoeNumericsOptions, _automatic, _collective, SwiGLUParameters
+from hyper_multicore import MegaMoeNumericsOptions, _automatic, _collective, shmem, SwiGLUParameters
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe import module as mega_moe_module
 from hyper_multicore.modules.mega_moe import resources as common_resources
@@ -50,7 +50,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _exact_geometry, HOME_PREFIX
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
-from hyper_multicore.scheduler.config import TaskSplitValue
+from hyper_multicore.modules.mega_moe.topology import TaskSplitValue
 from tests.common.mark_utils import arg_mark
 
 
@@ -418,7 +418,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             (None, True, {"shared_single_axis": True}, None),
         )
 
-        def peer_agreement(reports, value, *, peer_has_ub, group):
+        def peer_agreement(reports: list, value: tuple, *, peer_has_ub: bool, group: str) -> None:
             """Vote on the capability for the same configuration on each rank."""
             assert group == "ep"
             manifest, _, failure = value
@@ -439,7 +439,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 patch.object(common_resources, "_workspace_layout") as layout,
                 patch.object(common_resources, "_get_heap_manager", return_value=manager) as acquire,
                 patch.object(common_resources._collective, "collective_call", side_effect=lambda call, **_: call()),
-                patch.object(common_transport.shmem, "debug_state",
+                patch.object(shmem, "debug_state",
                              return_value={"config": {"data_engine": "mte_udma", "udma_qp_count": 2}}),
                 patch.object(common_transport, "require_queue_backend"),
                 patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan", autospec=True) as plan,
@@ -622,7 +622,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         self.assertIs(ordinary._resource_group, tuned._resource_group)
         self.assertIs(tuned._resource_group, peer._resource_group)
         binding = SimpleNamespace(dtype=torch.bfloat16)
-        self.assertEqual(ordinary._resource_signature(binding), tuned._resource_signature(binding))
+        self.assertEqual(ordinary.resource_signature(binding), tuned.resource_signature(binding))
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -891,7 +891,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True
             ),
             patch.object(torch, "npu", Mock(is_current_stream_capturing=Mock(return_value=False)), create=True),
-            patch.object(experts, "_get_execution_resources", return_value=resources),
+            patch.object(experts, "execution_resources", return_value=resources),
             patch.object(
                 common_invocation, "prepare_topk_route", return_value=route
             ) as mock_prepare,
@@ -969,7 +969,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         with (
             patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True),
             patch.object(torch, "npu", Mock(is_current_stream_capturing=Mock(return_value=False)), create=True),
-            patch.object(experts, "_get_execution_resources", return_value=resources),
+            patch.object(experts, "execution_resources", return_value=resources),
             patch.object(common_invocation, "prepare_topk_route", side_effect=_prepare),
             patch.object(bf16_execution, "execute_mega_moe_with_permutation", return_value=hidden) as mock_execute,
             patch.object(bf16_execution, "restore_topk_output") as mock_restore,
@@ -1008,7 +1008,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         with (
             patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True),
             patch.object(torch, "npu", Mock(is_current_stream_capturing=Mock(return_value=False)), create=True),
-            patch.object(experts, "_get_execution_resources", return_value=resources),
+            patch.object(experts, "execution_resources", return_value=resources),
             patch.object(common_invocation, "prepare_topk_route", return_value=route),
             patch.object(bf16_execution, "execute_mega_moe_with_permutation", return_value=hidden) as execute,
             patch.object(bf16_execution, "restore_topk_output") as restore,
@@ -1040,7 +1040,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True
             ),
             patch.object(
-                experts, "_create_execution_resources"
+                experts, "create_execution_resources"
             ) as mock_create_resources,
             self.assertRaisesRegex(ValueError, "expert_weights must have EIO shapes"),
         ):
@@ -1052,7 +1052,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                                 torch.zeros((4, 15, 8), dtype=torch.bfloat16)),
             )
         with (patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True),
-              patch.object(experts, "_create_execution_resources", mock_create_resources)):
+              patch.object(experts, "create_execution_resources", mock_create_resources)):
             for weights, error in ((None, ValueError),
                                    ((torch.zeros(4, 16, 16), torch.zeros(4, 8, 16)), TypeError)):
                 with self.assertRaises(error):
@@ -1062,10 +1062,10 @@ class TestMegaMoeExperts(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    @patch.object(MegaMoeExperts, "_register_runtime_release", return_value=None)
+    @patch.object(MegaMoeExperts, "runtime_owner", return_value=None)
     def test_shared_layers_create_once_and_close_after_last_owner(
         self,
-        mock_register_runtime_release: Mock,
+        mock_runtime_owner: Mock,
     ) -> None:
         """Feature: MegaMoe public API and resource lifecycle.
 
@@ -1095,14 +1095,14 @@ class TestMegaMoeExperts(unittest.TestCase):
         shared_group = layers[0]._resource_group
         with patch.object(
             MegaMoeExperts,
-            "_create_execution_resources",
+            "create_execution_resources",
             return_value=resources,
         ) as mock_create_resources:
             resolved = [
-                layer._get_execution_resources(input_tensor) for layer in layers
+                layer.execution_resources(input_tensor) for layer in layers
             ]
-        mock_register_runtime_release.assert_called_once()
-        self.assertIs(mock_register_runtime_release.call_args.args[-1], resources)
+        mock_runtime_owner.assert_called_once()
+        self.assertIs(mock_runtime_owner.call_args.args[-1], resources)
 
         self.assertTrue(shared_group.shared)
         self.assertEqual(len(shared_group.members), len(layers))
@@ -1202,7 +1202,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=bound),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_transport.shmem, "debug_state", return_value=state),
+                    patch.object(shmem, "debug_state", return_value=state),
                     patch.object(common_transport, "require_queue_backend") as require_queue,
                     patch.object(bf16_resources, "build_mega_moe_plan") as build_plan,
                 ):
@@ -1229,7 +1229,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 with (
                     patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(spec, **{option: True})),
                     patch.object(common_resources, "_get_heap_manager", return_value=manager),
-                    patch.object(common_transport.shmem, "debug_state",
+                    patch.object(shmem, "debug_state",
                                  return_value={"config": {"data_engine": "mte"}}),
                     patch.object(common_resources._MegaMoeExecutionResources, "_initial_plan") as build_plan,
                     self.assertRaisesRegex(RuntimeError, "MXFP8 Dispatch requires the UDMA runtime"),

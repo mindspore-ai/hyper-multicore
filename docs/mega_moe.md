@@ -75,7 +75,7 @@ output = experts(
 ### 执行预设
 
 `MegaMoeExperts(...)` 和 `MegaMoeExperts(..., preset="aiv_bound")` 等价。
-[预设文件](../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml)随 wheel 安装。
+[预设文件](../operators/mega_moe/python/presets/aiv_bound.yaml)随 wheel 安装。
 每个进程在首个适用的执行器构造时读取一次。后续实例复用解析结果，前反向只使用已确定的配置。
 文件按构造参数分组，`numerics_options` 管理归并顺序，`tuning_options` 管理通信和路由优化，
 `tuning_options.scheduler` 管理调度。表中的值为实例构造完成后的有效值，选项对象中可继承的字段以 `None` 表示未指定。
@@ -154,8 +154,17 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 
 ## 平台与功能支持
 
-表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
-产品系列、SoC 构建目标与 NPU 架构的对应关系见 [SoC 选择](build.md#soc-选择)。
+先按 `precision` 选择专家计算路径。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
+另见[所有组件的硬件支持](../src/hyper_multicore/README.md#硬件支持)和 [SoC 选择](build.md#soc-选择)。
+
+| 专家计算 | Atlas A2系列产品 | Atlas A3系列产品 | Ascend 950PR&950DT系列产品 | 权重与入口 |
+| --- | --- | --- | --- | --- |
+| `"bf16"` | 支持 | 支持 | 支持 | Eager 和 FX 均支持前反向 |
+| `"mxfp8"` | 不支持 | 不支持 | 支持 | Eager 路由专家的矩阵权重前向读取 col，反向读取 row。无此精度的 FX 入口 |
+| `"block_fp8"` | 不支持 | 不支持 | 支持 | Eager 和 FX 均支持路由专家前反向，两个入口的权重约定不同 |
+
+[FX 联合图](#接入-pytorch-fx-联合图)要求 FC2 前加权且不使用专家放置。
+[Block FP8](#block-fp8-路由专家) 复用 MX 设备程序，只支持路由专家。下面的细分表仅适用于 BF16 和普通 MXFP8。
 
 | 用户能力 | Atlas A2系列产品（BF16） | Atlas A3系列产品（BF16） | Ascend 950PR&950DT系列产品（BF16） | Ascend 950PR&950DT系列产品（MXFP8） |
 | --- | --- | --- | --- | --- |
@@ -431,7 +440,7 @@ MegaMoeExperts.share_execution_resources(layer.mlp.experts.executor for layer in
 
 已使用 FX 前反向联合图的模型，在专家模块的 forward 中调用
 `experts.forward_fx(hidden_states, topk_ids, topk_weights, expert_weights=weights)`。
-使用 BF16 或 Block FP8，选择 FC2 前加权，并关闭 HotReplica。执行器须在图捕获及所有回放期间存活。
+使用 BF16 或 Block FP8，选择 FC2 前加权，并关闭专家放置（包括 HotReplica 和 MoonEP）。执行器须在图捕获及所有回放期间存活。
 权重布局沿用[输入与权重](#输入与权重)。
 
 Block FP8 的 FX 入口接收 BF16 EIO 权重，前向和反向分别对权重执行块量化。
@@ -665,6 +674,9 @@ scheduler = MegaMoeSchedulerOptions(
 ### Block FP8 路由专家
 
 Ascend 950 上可设置 `precision="block_fp8"`，复用 MXFP8 执行计划，仅支持路由专家。
-调用方提供 32×32 块量化的 EIO 权重。逻辑形状为 [E,M,N] 时，连续的 E4M3FN
+Eager 调用方提供 32×32 块量化的 EIO 权重。逻辑形状为 [E,M,N] 时，连续的 E4M3FN
 `qdata` 由前反向共享，前向读取 `scale2` [E,M/64,N,2]，反向读取 `scale1` [E,M,N/64,2]。
 两组 scale 均为 uint8 E8M0，M 和 N 必须是 64 的倍数。
+
+[`forward_fx`](#接入-pytorch-fx-联合图) 在调用内部对 BF16 EIO 权重执行 `torch_npu.npu_dynamic_block_mx_quant`，无需调用方预先挂载块量化数据。
+这两种入口均可选择 Push 或 Pull。不能设置 `shared_intermediate_size` 或传入共享专家权重。

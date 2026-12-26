@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hyper-multicore-sdk"
+version = "0.1.0.dev0"
+description = "HyperMulticore component contracts, native toolchain and runtime packaging"
+requires-python = ">=3.10"
+dependencies = ["tomli>=2; python_version < '3.11'"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[project.scripts]
+hmc-sdk = "hmc_sdk.cli:main"
+
+[project.optional-dependencies]
+delivery = ["wheel>=0.38"]

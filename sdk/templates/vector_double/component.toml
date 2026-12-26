@@ -1,0 +1,35 @@
+namespace = "example"
+name = "vector_double"
+version = "1"
+sdk_api = "1"
+targets = ["arch22", "arch35"]
+requires = []
+exports = [{public_name="vector_double", module="torch.vector_double", symbol="vector_double"}]
+
+[native]
+wrapper = "vector_double"
+symbols = ["vector_double"]
+schemas = ["sdk_vector_double"]
+
+[sources]
+python = ["torch/vector_double.py"]
+torch = ["torch/csrc/vector_double.cpp"]
+include_dirs = ["ops/sdk_vector_double"]
+
+[[programs]]
+entry = "forward"
+executor = "pipeline"
+layout = "runtime-v1"
+protocol = "local"
+host_entry = "SdkVectorDouble"
+device_entry = "sdk_vector_double"
+host_sources = [
+    "ops/sdk_vector_double/op_host/sdk_vector_double_def.cpp",
+    "ops/sdk_vector_double/op_host/sdk_vector_double_tiling.cpp",
+    "ops/sdk_vector_double/op_host/op_api/aclnn_sdk_vector_double.cpp",
+]
+device_sources = ["ops/sdk_vector_double/op_kernel/sdk_vector_double.cpp"]
+ports = [
+    {name="x", access="read", dtype="fp32", shape=[32], layout="ND", alignment_bytes=4},
+    {name="y", access="write", dtype="fp32", shape=[32], layout="ND", alignment_bytes=4},
+]

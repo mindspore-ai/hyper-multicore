@@ -56,7 +56,8 @@ class TestDiagnosticCall(unittest.TestCase):
         Expectation: Native failure cancels only the selected call.
         """
         call = DiagnosticCall(LaunchArguments(None, None, None, None))
-        with mock.patch.object(call, "cancel") as cancel, mock.patch.object(call, "complete") as complete:
+        with (mock.patch.object(call, "cancel", side_effect=RuntimeError("cleanup")) as cancel,
+              mock.patch.object(call, "complete") as complete):
             with self.assertRaisesRegex(RuntimeError, "native failure"):
                 with call:
                     raise RuntimeError("native failure")

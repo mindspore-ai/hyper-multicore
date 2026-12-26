@@ -310,3 +310,15 @@ def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None
         " debug " in line or " info " in line
         for line in default_contents.splitlines()
     ), default_contents
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level1",
+    card_mark="allcards",
+    essential_mark="unessential",
+)
+def test_binding_independent_module_owners(monkeypatch) -> None:
+    """Release distinct leases independently even when two modules share one owner."""
+    _set_unique_bootstrap_endpoint(monkeypatch)
+    _run(_LIFECYCLE_WORKER, "test_binding_independent_module_owners", num_proc=2)

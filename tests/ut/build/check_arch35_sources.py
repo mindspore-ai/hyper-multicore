@@ -17,16 +17,20 @@
 # The assertions verify internal ownership and the native ABI.
 # pylint: disable=protected-access
 import hashlib
-import importlib
-from pathlib import Path
+import importlib.util
 import sys
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "hyper_multicore/_build"))
-ASSEMBLE = importlib.import_module("assemble_multicore_source")
+SPEC = importlib.util.spec_from_file_location(
+    "_hyper_multicore_bootstrap", ROOT / "sdk/_build/_hyper_multicore_bootstrap.py")
+BOOTSTRAP = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = BOOTSTRAP
+SPEC.loader.exec_module(BOOTSTRAP)
+ASSEMBLE = BOOTSTRAP.load_module("assemble_multicore_source")
 
 
 class SourceAdapters(unittest.TestCase):

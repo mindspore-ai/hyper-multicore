@@ -114,12 +114,12 @@ flowchart LR
 
 ## 后端实现说明与源码索引
 
-A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 MXFP8 Push / Pull 在设备上选择 K64 区间，按投影预取权重，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../hyper_multicore/_build/dependencies.lock.json)
+A3 BF16 MTE Push/Pull 的 bank 以 BF16 专家记录为容量单位。BF16 partial 分配约 `2L`，FP32 partial 分配约 `3L`，两种协议的 guest 上限均为 `L`。副本 Pull 按有效行数切分 GET。A5 MXFP8 Push / Pull 在设备上选择 K64 区间，按投影预取权重，FP32 梯度回传使用独立的 UDMA helper 队列。 [依赖锁](../../sdk/third_party/manifests/dependencies.lock.json)
 
 | 职责 | 当前入口 |
 | --- | --- |
-| 实验接口 / Planner 合同 | [experimental](../../hyper_multicore/experimental/__init__.py)、[planner/api.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/api.py) |
-| 内置策略与 Native 搜索 | [planner/hot_replica.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/hot_replica.py)、[planner/receive.py](../../hyper_multicore/modules/mega_moe/hot_replica/planner/receive.py) |
-| 物化校验与资源准入 | [placement.py](../../hyper_multicore/modules/mega_moe/hot_replica/placement.py)、[bf16/resources.py](../../hyper_multicore/modules/mega_moe/hot_replica/bf16/resources.py) |
-| 投影就绪与梯度回传 | [bf16/pipeline.py](../../hyper_multicore/modules/mega_moe/hot_replica/bf16/pipeline.py)、[replica_gradient_bands.h](../../hyper_multicore/ops/common/mega_moe/replica_gradient_bands.h) |
-| 重算记录 | [checkpoint.py](../../hyper_multicore/modules/mega_moe/hot_replica/checkpoint.py) |
+| 实验接口 / Planner 合同 | [experimental](../../src/hyper_multicore/experimental/__init__.pyi)、[planner/api.py](../../operators/mega_moe/python/hot_replica/planner/api.py) |
+| 内置策略与 Native 搜索 | [planner/hot_replica.py](../../operators/mega_moe/python/hot_replica/planner/hot_replica.py)、[planner/receive.py](../../operators/mega_moe/python/hot_replica/planner/receive.py) |
+| 物化校验与资源准入 | [placement.py](../../operators/mega_moe/python/hot_replica/placement.py)、[bf16/resources.py](../../operators/mega_moe/python/hot_replica/bf16/resources.py) |
+| 投影就绪与梯度回传 | [bf16/pipeline.py](../../operators/mega_moe/python/hot_replica/bf16/pipeline.py)、[replica_gradient_bands.h](../../operators/mega_moe/native/common/mega_moe/replica_gradient_bands.h) |
+| 重算记录 | [checkpoint.py](../../operators/mega_moe/python/hot_replica/checkpoint.py) |

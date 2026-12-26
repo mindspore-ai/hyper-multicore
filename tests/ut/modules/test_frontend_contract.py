@@ -53,7 +53,7 @@ class TestFrontendContracts(unittest.TestCase):
                     get_size.assert_called_once_with(group)
                     self.assertEqual(layer.ep_size, size)
                     self.assertEqual(layer.local_experts, 4 // size)
-                    self.assertIs(layer._root_group(), group)  # pylint: disable=protected-access
+                    self.assertIs(layer.resource_root(), group)
                     with self.assertRaisesRegex(TypeError, "ep_size"):
                         # pylint: disable-next=unexpected-keyword-arg
                         MegaMoeExperts(**options, ep_group=group, ep_size=size, tuning_options=tuning_options)

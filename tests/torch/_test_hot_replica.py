@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Ascend 910_93 HotReplica placement and checkpoint regression."""
+from __future__ import annotations
+
+from typing import Sequence
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import timedelta
@@ -409,7 +412,8 @@ def test_compact_replica_backward():
         ids[:hot_rows, 0] = 3 * home + (rows[:hot_rows] + 1) % 4
         ids = ids.to(device, dtype=torch.int32)
 
-        def sample(*shape):
+        def sample(*shape: Sequence) -> torch.Tensor:
+            """Sample a BF16 tensor for this device."""
             return (torch.randn(shape, device=device, dtype=torch.bfloat16) * .02).requires_grad_()
 
         x = sample(tokens, hidden)

@@ -23,6 +23,8 @@ import unittest
 from pathlib import Path
 
 import hyper_multicore
+from tests.common.native_sources import native_includes
+from tests.common.mark_utils import arg_mark
 from hyper_multicore.diagnostics.common.runtime import DeviceDiagnosticMode
 from hyper_multicore.tasks.gmm import GroupedMatmulTaskMode
 from hyper_multicore.tasks.alltoall import ShmemTaskPartition
@@ -47,16 +49,15 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.gen_runtime_data imp
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import (
     build_forward_graph,
 )
+from hyper_multicore.modules.mega_moe.rank_plan import configure_ready_handshake, event_workspace_bytes
+from hyper_multicore.modules.mega_moe.topology import TaskSplitValue
 from hyper_multicore.scheduler.config import (
     EVENT_PAIR_FLAG,
     MIN_CUBE_WORKER_CAPACITY,
     RuntimeConfigC,
     TaskDescC,
-    TaskSplitValue,
     TaskType,
-    configure_ready_handshake,
     event_pair,
-    event_workspace_bytes,
 )
 from hyper_multicore.scheduler.runtime import (
     RUNTIME_HEADER_BYTES,
@@ -70,7 +71,6 @@ from hyper_multicore.scheduler.runtime import (
 from hyper_multicore.scheduler.worker_queues import (
     FIFO_CANDIDATE_QUEUE_LAYOUT, MAX_READY_LOOKAHEAD, PRIORITY_QUEUE_LAYOUT, install_worker_queues,
 )
-from tests.common.mark_utils import arg_mark
 
 FORMER_TASK_LIMIT = 25600
 
@@ -219,14 +219,23 @@ class TestRuntimeCppReader(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hp-runtime-reader-") as directory:
             library = Path(directory) / "runtime_reader.so"
             (Path(directory) / "kernel_operator.h").write_text("#pragma once\n", encoding="utf-8")
-            # CI unpacks tests separately from the installed package and its headers.
+            # Read wire constants from the package under test.
             include_root = Path(hyper_multicore.__file__).resolve().parent.parent
+            # Generate a check for every public legacy opcode, including reserved entries.
+            checks = "".join(
+                f"static_assert(static_cast<uint32_t>(MulticoreRuntime::TaskType::{item.name}) == {int(item)});\n"
+                for item in TaskType
+            )
             subprocess.run([
                 compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                "-I", directory, "-I", str(include_root),
-                str(Path(__file__).with_name("runtime_reader.cpp")), "-o", str(library),
-            ], check=True)
+                "-I", directory, *native_includes(include_root, Path(directory)),
+                "-I", str(Path(__file__).parent), "-x", "c++", "-", "-o", str(library),
+            ], input='#include "runtime_reader.cpp"\n' + checks, text=True, check=True)
             cls.reader = ctypes.CDLL(str(library))
+        cls.reader.valid_program_storage.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+        cls.reader.valid_program_storage.restype = ctypes.c_bool
+        cls.reader.worker_publishes.argtypes = [ctypes.c_uint32]
+        cls.reader.worker_publishes.restype = ctypes.c_bool
         cls.reader.valid_runtime.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
         cls.reader.valid_runtime.restype = ctypes.c_bool
         cls.reader.valid_ready_runtime.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32]
@@ -308,6 +317,19 @@ class TestRuntimeCppReader(unittest.TestCase):
                     with self.subTest(kind=kind, flags=flags, stride=stride):
                         self.assertEqual(self.reader.valid_moe_task(ctypes.byref(task), position), valid)
 
+    def test_queue_id_and_program_opcode_bounds(self) -> None:
+        """Reject negative queue IDs and tasks belonging to another program."""
+        self.reader.valid_task_id.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        self.reader.valid_task_id.restype = ctypes.c_bool
+        for task_id, valid in ((0, True), (15, True), (16, False), (-1, False)):
+            self.assertEqual(self.reader.valid_task_id(task_id, 16), valid)
+        self.reader.valid_moe_task.argtypes = [ctypes.POINTER(TaskDescC), ctypes.c_uint32]
+        self.reader.valid_moe_task.restype = ctypes.c_bool
+        for kind, valid in ((TaskType.TASK_TERMINATE, True), (TaskType.TASK_BEGIN_TASK_GRAPH, True),
+                            (TaskType.TASK_MATMUL, False), (TaskType.TASK_MHC_POST, False), (0xFFFFFFFF, False)):
+            task = TaskDescC(task_type=kind)
+            self.assertEqual(self.reader.valid_moe_task(ctypes.byref(task), 0), valid)
+
     def test_probability_layout_matches_cpp(self) -> None:
         """Read scalar plane units and parameter ports from the production native ABI."""
         values = (ctypes.c_uint32 * 8)()
@@ -331,6 +353,27 @@ class TestRuntimeCppReader(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
+    def test_program_storage_and_completion_ownership(self) -> None:
+        """Exercise production readers and the distributed completion predicate."""
+        image = serialize_runtime_config(allocate_runtime_config(17, local_experts=3))
+        runtime = ctypes.create_string_buffer(image)
+        tiling = (ctypes.c_uint64 * 11)()
+        tiling[9], tiling[10] = len(image), 4096
+        self.assertTrue(self.reader.valid_program_storage(runtime, tiling, False))
+        self.assertFalse(self.reader.valid_program_storage(runtime, tiling, True))
+        tiling[9] -= 1
+        tiling[1], tiling[2], tiling[6], tiling[7] = 2, 6, len(image), 4096
+        self.assertFalse(self.reader.valid_program_storage(runtime, tiling, False))
+        self.assertTrue(self.reader.valid_program_storage(runtime, tiling, True))
+        for slot, bad_value in ((1, 0), (1, 2**32 + 2), (2, 0), (2, 1), (2, 4), (2, 7),
+                                (6, len(image) - 1), (7, 4095), (7, 2**64 - 1)):
+            good = tiling[slot]
+            tiling[slot] = bad_value
+            self.assertFalse(self.reader.valid_program_storage(runtime, tiling, True))
+            tiling[slot] = good
+        for task_type in TaskType:
+            self.assertEqual(self.reader.worker_publishes(task_type), task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL)
+
     def test_launch_bounds_preserve_native_tiling_and_use_real_storage(self) -> None:
         """Feature: Graph-owned runtime storage validation.
 
@@ -388,6 +431,8 @@ class TestRuntimeCppReader(unittest.TestCase):
         buffer = ctypes.create_string_buffer(image)
         events = len(cfg.all_event_num_triggers)
         self.assertTrue(self.reader.valid_runtime(buffer, len(image), events * 4))
+        self.assertFalse(self.reader.valid_runtime(None, len(image), events * 4))
+        self.assertFalse(self.reader.valid_runtime(ctypes.byref(buffer, 1), len(image), events * 4))
         observed = TaskDescC()
         self.reader.read_task(buffer, index, ctypes.byref(observed))
         self.assertEqual(bytes(observed), record)
@@ -560,6 +605,11 @@ class TestRuntimeCppReader(unittest.TestCase):
         image = ctypes.create_string_buffer(data)
         queue_end = self.reader.vector_task_indexs_end(image)
         self.assertTrue(self.reader.bind_vector_task_queue(image, queue_end, 2))
+        self.assertFalse(self.reader.bind_vector_task_queue(None, queue_end, 2))
+        self.assertFalse(self.reader.bind_vector_task_queue(ctypes.byref(image, 1), queue_end, 2))
+        stale = bytearray(data)
+        struct.pack_into("<I", stale, RuntimeConfigC.protocol_version.offset, 0xFFFFFFFF)
+        self.assertFalse(self.reader.bind_vector_task_queue(ctypes.create_string_buffer(bytes(stale)), queue_end, 2))
         self.assertFalse(self.reader.bind_vector_task_queue(image, queue_end - 1, 2))
         self.assertFalse(self.reader.bind_vector_task_queue(image, RUNTIME_HEADER_BYTES - 1, 2))
 
