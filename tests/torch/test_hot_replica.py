@@ -52,6 +52,13 @@ def test_placement_checkpoint_and_close(monkeypatch, tmp_path, dispatch_mode, la
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_bf16_moon_activation_replay(monkeypatch, tmp_path):
+    """Compare selective and full BF16 graphs on two A3 devices."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    _run(monkeypatch, tmp_path, "test_bf16_moon_activation_replay")
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_nonreentrant_checkpoint_replay(monkeypatch, tmp_path):
     """Exercise non-reentrant layout reuse and all-rank input rejection on two A3 devices."""
     _run(monkeypatch, tmp_path, "test_nonreentrant_checkpoint_replay")

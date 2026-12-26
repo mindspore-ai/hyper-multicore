@@ -24,12 +24,13 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
-    BasePlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PlacementRequest,
+    BasePlanner, BF16MoonEPPlanner, ExpertPlacement, HotReplicaPlanner, MegaMoeSchedulerOptions,
+    MegaMoeTuningOptions, MergedOutput, PlacementRequest,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint, wrap_checkpoint
@@ -235,6 +236,50 @@ def test_placement_checkpoint_and_close():
             del out
         assert pool.closed
         _receipt(rank, dispatch_mode=dispatch_mode, layout=layout, route_replays=1, skipped_recomputes=1)
+
+
+def test_bf16_moon_activation_replay():
+    """Compare a real guest transfer and all gradients against the full BF16 graph."""
+    with _ep() as (rank, device):
+        torch.manual_seed(818 + rank)
+        tokens, hidden, intermediate = 1024, 2048, 2048
+
+        def sample(*dims):
+            return torch.randn(*dims, dtype=torch.bfloat16, device=device) * .02
+
+        ids = (torch.arange(tokens, device=device) % 4 == 0).int().view(tokens, 1)
+        inputs = (sample(tokens, hidden), torch.rand(tokens, 1, device=device),
+                  sample(1, hidden, 2 * intermediate), sample(1, intermediate, hidden))
+        leaves = tuple(t.requires_grad_() for t in inputs)
+        upstream = sample(tokens, hidden)
+        numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
+        scheduler = MegaMoeSchedulerOptions(batch_experts=False)
+        with closing(_expert(hidden, intermediate, 1, 1, BF16MoonEPPlanner(), numerics=numerics,
+                             scheduler=scheduler, dispatch_mode="push")) as op:
+            saved = []
+
+            def run(x, probs, up, down):
+                def routed():
+                    return op(x, ids, probs, expert_weights=(up, down))
+
+                def shared():
+                    return x * x
+
+                if saved:
+                    return saved[0].replay(routed, shared)
+                output, record = MergedOutput.capture(routed, shared)
+                saved.append(record)
+                return output
+
+            x, probs, up, down = leaves
+            expected = op(x, ids, probs, expert_weights=(up, down)) + x * x
+            reference = (expected.detach(), *torch.autograd.grad(expected, leaves, upstream))
+            with set_checkpoint_early_stop(False):
+                actual = checkpoint(run, *leaves, use_reentrant=False)
+            observed = (actual.detach(), *torch.autograd.grad(actual, leaves, upstream))
+            assert saved[0].consumed
+            _compare(observed, reference, rtol=.02, atol=.002)
+        _receipt(rank, activation_replays=1)
 
 
 def test_nonreentrant_checkpoint_replay():

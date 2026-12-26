@@ -168,11 +168,14 @@ def _build_fwd_ops(tsv, specs, *, dispatch_sv, up_proj_sv, swiglu_sv,
     return dispatch, up_proj, activation, down_proj, combine
 
 
+DEFAULT_DOWN_PROJ_SPLIT = 4096
+
+
 def build_forward_graph(tsv: TaskSplitValue, *,
                         dispatch_sv:  int = 128,
                         up_proj_sv:   int = 4096,
                         swiglu_sv:    int = 128,
-                        down_proj_sv: int = 4096,
+                        down_proj_sv: int = DEFAULT_DOWN_PROJ_SPLIT,
                         combine_sv:   int = 128,
                         hidden_size:       int = 7168,
                         intermediate_size: int = 2048,
@@ -180,7 +183,8 @@ def build_forward_graph(tsv: TaskSplitValue, *,
                         num_cube_cores:    int = DEFAULT_CORE_SPEC.num_cube_cores,
                         activation_parameters: SwiGLUParameters | SiTUGLUParameters | None = None,
                         expert_weight_layout: str = "EIO",
-                        apply_probs_before_fc2: bool = False) -> ComputeGraph:
+                        apply_probs_before_fc2: bool = False,
+                        activation_only: bool = False) -> ComputeGraph:
     """Build the MoE-FFN forward DAG: dispatch -> up_proj -> activation -> down_proj -> combine.
 
     Operator execution order and param_positions (C++ memory slots):
@@ -196,6 +200,7 @@ def build_forward_graph(tsv: TaskSplitValue, *,
         up_proj_sv: tile size for up-projection GMM (cube cores).
         swiglu_sv: tile size for SwiGLU (vector cores).
         down_proj_sv: tile size for down-projection GMM (cube cores).
+        activation_only: Stop after activation when replaying a recorded checkpoint.
         combine_sv: tile size for combine AllToAll (vector cores).
         hidden_size: model hidden dimension.
         intermediate_size: FFN intermediate dimension after activation.
@@ -221,11 +226,11 @@ def build_forward_graph(tsv: TaskSplitValue, *,
     graph = ComputeGraph()
     graph.task_validator = validate_task_options
     (graph.add_op(dispatch).add_op(up_proj)
-          .add_op(activation, alias="activation").add_op(down_proj).add_op(combine)
-          .add_edge(dispatch,  up_proj)
-          .add_edge(up_proj,   activation)
-          .add_edge(activation, down_proj)
-          .add_edge(down_proj, combine))
+          .add_op(activation, alias="activation")
+          .add_edge(dispatch, up_proj).add_edge(up_proj, activation))
+    if not activation_only:
+        (graph.add_op(down_proj).add_op(combine)
+              .add_edge(activation, down_proj).add_edge(down_proj, combine))
     if apply_probs_before_fc2:
         declare_probability_dataflow(graph, tsv.ep * tsv.per_rank_seq,
                                      activation_op=activation,

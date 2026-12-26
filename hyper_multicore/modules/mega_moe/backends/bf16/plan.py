@@ -41,7 +41,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.gen_runtime_data imp
     build_config_for_rank as build_forward_config,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import (
-    build_forward_graph,
+    DEFAULT_DOWN_PROJ_SPLIT, build_forward_graph,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import (
     get_down_proj_tiling_bytes,
@@ -86,6 +86,7 @@ class MegaMoePlan:
     w1_grad_tiling: Any
     w2_grad_tiling: Any
     swiglu_grad_tiling: Any
+    activation_only: bool = False
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
@@ -180,14 +181,18 @@ def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int
 
 def _build_runtime_artifacts(
     spec: MegaMoeSpec, weight_grad_dtype: torch.dtype | None = None, *,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, activation_only: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     """Build forward/backward graphs and their serialized RuntimeConfig objects."""
     explicit_queues = _uses_explicit_queues(spec)
+    if activation_only and (spec.architecture != 2201 or spec.dispatch_mode != "push"
+                            or not spec.apply_probs_before_fc2 or spec.intermediate_size < 2048
+                            or spec.precision != "bf16" or spec.batch_experts):
+        raise ValueError("Activation replay requires dense arch22 BF16 Push with pre-FC2 weighting")
     task_values = _build_task_values(spec)
     dispatch_split, combine_split = _communication_splits(spec, explicit_queues)
     forward_graph = build_forward_graph(
-        task_values,
+        task_values, activation_only=activation_only,
         dispatch_sv=dispatch_split,
         swiglu_sv=spec.swiglu_split,
         combine_sv=combine_split,
@@ -323,7 +328,7 @@ def _prepare_diagnostics(
 
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, activation_only: bool = False,
 ) -> MegaMoePlan:
     """Build trimmed dense forward/backward runtime images without fusion slots.
 
@@ -333,6 +338,7 @@ def build_mega_moe_plan(
         weight_grad_dtype: Keep partial expert weight gradients in FP32.
         replica_pipeline: Use one GMM group per split weight destination.
         reserve_merge_workers: Give the even AIV lanes to owner gradient consumers.
+        activation_only: Rebuild backward inputs without running FC2 and Combine.
 
     Returns:
         Rank-local forward and backward runtime resources.
@@ -344,7 +350,8 @@ def build_mega_moe_plan(
     if reserve_merge_workers and not replica_pipeline:
         raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
-        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
+        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers,
+        activation_only=activation_only)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(
         spec, forward_graph, forward_config, backward_graph, backward_config, device, replica_pipeline=replica_pipeline,
     )
@@ -358,6 +365,7 @@ def build_mega_moe_plan(
     }
     return MegaMoePlan(
         spec=spec,
+        activation_only=activation_only,
         event_counter_bytes=forward_config.event_capacity * 4,
         weight_grad_dtype=weight_grad_dtype,
         reuse_backward_dispatch=can_reuse_backward_dispatch(
@@ -378,7 +386,11 @@ def build_mega_moe_plan(
             device,
         ),
         down_proj_tiling=_tensor_from_bytes(
-            get_down_proj_tiling_bytes(forward_graph.get_op("down_proj").split_value, **gmm_options),
+            # Keep the native ABI's valid tiling argument even if no FC2 task reads it.
+            get_down_proj_tiling_bytes(
+                DEFAULT_DOWN_PROJ_SPLIT if activation_only else forward_graph.get_op("down_proj").split_value,
+                **gmm_options,
+            ),
             device,
         ),
         backward_graph=backward_graph,

@@ -26,6 +26,7 @@ import torch
 
 from hyper_multicore import _collective
 
+from hyper_multicore.modules.mega_moe.backends.bf16.selective import invocation_plan
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError, _WorkspaceLayout
 from hyper_multicore.modules.mega_moe.route import (
     PlacementWire, PlacementWireCache, RouteMetadata, _host_count_metadata, _upload_route_tensor,
@@ -37,10 +38,12 @@ from hyper_multicore.modules.mega_moe.spec import (
 from ..checkpoint import is_checkpointing
 from ..placement import _LoweredPlacement, remap_expert_ids, validate_lowered_ids, validate_quotas
 from ..planner.api import BasePlanner, PlacementRequest
+from ..planner.bf16_moonep import BF16MoonEPPlanner
 from ..planner.hot_replica import HotReplicaPlanner, replica_slot_budget
 from ..planner.plan import ExpertExecutionPlan, ExpertReplicaConfig
 from ..planner.receive import ReplicaCost, receive_limit
 from ..mx_gradient import MXGradientPool
+from .agreement import signatures_agree
 from .bank import ExpertWeightBinding, ReplicaExecutionMode, SharedExpertPool
 from .pipeline import ReplicaPipeline, fused_replica_slots, supports_bounded_placement, supports_pipeline
 
@@ -222,6 +225,21 @@ def _release_mega_bank(owner):
             owner.pool = None
 
 
+def _validated_plan(planner: BasePlanner, request: PlacementRequest, slots: int) -> ExpertExecutionPlan | None:
+    """Keep arbitrary planners and subclasses on the public quota contract."""
+    if type(planner) is BF16MoonEPPlanner and slots == 1:  # pylint: disable=unidiomatic-typecheck
+        # This frozen built-in reads only its alignment option and source counts.
+        # All device lowering, capacity checks and agreement stay outside the cache.
+        key = (planner.configuration_key(), slots, request.rank, request.counts_by_source)
+        return invocation_plan(key, lambda: planner.validated_plan(request))
+    result = planner.plan(request)
+    if result is None:
+        return None
+    if isinstance(planner, HotReplicaPlanner):
+        slots = replica_slot_budget(slots, planner.replica_slots_per_rank)
+    return validate_quotas(result, request, slots=slots)
+
+
 class PlacementResources:
     """Select BF16 routes and own their lazy expert bank."""
 
@@ -301,30 +319,28 @@ class PlacementResources:
         """Converge bad quotas and verify that every EP rank will execute the same dispatch."""
         placement, signature, failure = None, None, None
         try:
-            result = planner.plan(request)
-            if result is not None:
-                spec = self.parent.spec
-                slots = spec.local_experts
-                if isinstance(planner, HotReplicaPlanner):
-                    slots = replica_slot_budget(slots, planner.replica_slots_per_rank)
-                plan = validate_quotas(result, request, slots=slots)
-                if plan is not None:
-                    peak = max(plan.destination_loads)
-                    if limit is not None and peak > limit:
-                        raise ValueError(f"Expert placement exceeds receive limit {limit} rows")
-                    width = plan.config.replica_slots_per_rank
-                    geometry = render_geometry(plan, spec, ids.device, 0, borrowed=width, prepare_metadata=False)
-                    placement = geometry.lower(hidden, ids, inverse)
-                    validate_lowered_ids(ids, placement.virtual_ids, plan, spec.rank_id)
-                    counts_digest = sha256(plan.dispatch_counts_bytes).digest()
-                    signature = (width, placement.copies_by_rank, counts_digest)
+            spec = self.parent.spec
+            plan = _validated_plan(planner, request, spec.local_experts)
+            if plan is not None:
+                peak = max(plan.destination_loads)
+                if limit is not None and peak > limit:
+                    raise ValueError(f"Expert placement exceeds receive limit {limit} rows")
+                width = plan.config.replica_slots_per_rank
+                geometry = render_geometry(plan, spec, ids.device, 0, borrowed=width, prepare_metadata=False)
+                placement = geometry.lower(hidden, ids, inverse)
+                validate_lowered_ids(ids, placement.virtual_ids, plan, spec.rank_id)
+                counts_digest = sha256(plan.dispatch_counts_bytes).digest()
+                signature = (width, placement.copies_by_rank, counts_digest)
             if mandatory and placement is None:
                 raise ValueError(f"No expert placement found within receive limit {limit} rows")
         except Exception as error:  # pylint: disable=broad-exception-caught
             failure = error
         report = None if failure is None else _collective.failure_report(failure)
+        group = self.parent.spec.ep_group
+        if signatures_agree(signature, report, group=group, device=hidden.device):
+            return placement
         results = _collective.exchange(
-            (signature, report), group=self.parent.spec.ep_group, failure_prefix="HotReplica planner agreement",
+            (signature, report), group=group, failure_prefix="HotReplica planner agreement",
         )
         signatures, failures = zip(*results)
         if any(failures):

@@ -190,7 +190,8 @@ class MegaMoeTuningOptions:
             defaults to automatic placement. For MoonEPPlanner this option overrides
             only the automatic bounded_device reservation. Omit it in exact mode.
         expert_placement: None keeps experts on their home ranks. Ascend910_93 BF16 uses
-            a host planner. Ascend950 MXFP8 Push and Pull require HotReplicaPlanner or MoonEPPlanner
+            a host planner such as BF16MoonEPPlanner for one home expert per rank.
+            Ascend950 MXFP8 Push and Pull require HotReplicaPlanner or MoonEPPlanner
             and FP32 weight gradients. Exact routing reads back placed sizes for dynamic
             allocation. Only bounded_device requires a source token ceiling.
             For MXFP8 HotReplicaPlanner set device_route_receive_factor to infer the guest slots

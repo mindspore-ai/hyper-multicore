@@ -18,6 +18,7 @@ from typing import Any
 import torch
 from ...resources import _MegaMoeExecutionResources
 from .plan import build_mega_moe_plan
+from .selective import current_replay
 
 class BF16Resources(_MegaMoeExecutionResources):
     """Own and reuse the BF16 execution plans for one workspace."""
@@ -62,11 +63,16 @@ class BF16Resources(_MegaMoeExecutionResources):
             key = (key, route_experts)
         if replica_pipeline:
             key = (key, replica_pipeline, reserve_merge_workers)
+        replay = current_replay()
+        if replay is not None:
+            key = (key, "activation_only")
         plan = self._plans.get(key)
         if plan is None or plan.spec.plan_tokens < tokens:
             spec = self.route_spec(route_experts)
             schedule_tokens = min(bucket, self._token_capacity)
             options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
+            if replay is not None:
+                options["activation_only"] = True
             if replica_pipeline:
                 if spec.batch_experts:
                     spec = replace(spec, batch_experts=False)

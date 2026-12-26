@@ -21,6 +21,7 @@ from ...hot_replica.checkpoint import ActivationReservation
 from ...route import PreparedTopKRoute, restore_topk_output
 
 from .autograd import _CheckpointedMegaMoeFunction, execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
+from .selective import bind_invocation
 
 if TYPE_CHECKING:
     from .resources import BF16Resources
@@ -33,7 +34,7 @@ def forward(
     route: PreparedTopKRoute,
 ) -> torch.Tensor:
     """Launch BF16 experts over the route prepared by the frontend."""
-    del module
+    bind_invocation(module)
     pull = resources.spec.dispatch_mode == "pull"
     before_fc2 = resources.spec.apply_probs_before_fc2
     binding = route.weight_binding
@@ -42,6 +43,10 @@ def forward(
         plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden_flat.device, **plan_options)
     else:
         plan = route.forward_preparation[0]
+    if getattr(plan, "activation_only", False) and (
+        not torch.is_grad_enabled() or route.checkpoint_record is not None
+    ):
+        raise RuntimeError("Selective replay requires a non-reentrant checkpoint without another replay tape")
     options = {} if binding is None else {"weight_binding": binding}
     record = route.checkpoint_record
     if not torch.is_grad_enabled():

@@ -134,6 +134,7 @@ FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unsha
 在支持专家放置的 BF16 和 MXFP8 路径上，可通过 `MegaMoeTuningOptions(expert_placement=planner)` 配置 HotReplica。
 普通调用默认 Pull。配置专家放置后默认 Push，显式 `dispatch_mode="pull"` 需要与支持副本 Pull 的制品配合。
 模型仍提供逻辑专家参数和原始路由，放置策略负责本轮的副本分配。见 [HotReplica 指南](hot_replica.md)。
+单原属专家的 BF16 Push 配置和选择性回放见 [B77 路由与重算](b77_bf16_megamoe.md)。
 
 ### 训练框架回调
 

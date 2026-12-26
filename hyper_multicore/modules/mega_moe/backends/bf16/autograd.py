@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore._loader import load_torch_npu
+from .selective import replay_output
 from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.torch import ops as multicore_ops
 
@@ -371,7 +372,12 @@ def _save_forward_state(
             permutation_inputs += (output, probs)
         ctx.topk_dtype = topk_weights.dtype
         if spec.apply_probs_before_fc2:
-            output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
+            if getattr(plan, "activation_only", False):
+                # The wrapper consumes the real checkpoint result. Never read
+                # the uninitialized combine buffer in this replay-only graph.
+                output = replay_output(ctx.token_rows, spec.hidden_size, output)
+            else:
+                output = _restore_unweighted_output(output, permutation_inputs[0], spec.top_k)
         elif ctx.source_rows:
             output = load_torch_npu().npu_moe_token_unpermute(output, permutation_inputs[0], probs=probs)
         else:
