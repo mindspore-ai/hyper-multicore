@@ -64,6 +64,15 @@ class Runtime final {
    */
   Status ValidateShutdown();
 
+  /** @brief Validate device ownership locally before Root peers agree to reconnect. */
+  Status ValidateReconnect() const;
+
+  /** @brief Reconnect all Root peers after device restart. A failed reconnect is terminal. */
+  Status Reconnect();
+
+  /** @brief Retire the full local heap without collective free or finalize. */
+  Status AbortLocal(const std::vector<AllocationView> &buffers);
+
   /**
    * @brief Collectively allocate one symmetric-memory range from the Root WORLD Heap.
    *
@@ -117,6 +126,7 @@ class Runtime final {
   Runtime &operator=(Runtime &&) = delete;
 
  private:
+  void ClearInstanceLocked();
   Runtime() = default;
   ~Runtime() = default;
 

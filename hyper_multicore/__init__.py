@@ -33,9 +33,48 @@ if TYPE_CHECKING:
 __all__ = [
     "SiTUGLUParameters", "SwiGLUParameters",
     "MegaGate", "MegaMhc", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
-    "MegaKernelDiagnostics", "mark_process_terminating",
+    "MegaKernelDiagnostics", "mark_process_terminating", "reset", "abort_local", "reinitialize",
     "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
 ]
+
+
+def abort_local(*, recovery_id: int) -> None:
+    """Retire MXFP8 MegaMoE locally, after externally isolating all old device and peer writes.
+
+    Call on every participant in its original ACL context before restarting the device.
+    The controller must collect all successes independently of the retired group.
+    A new recovery requires a strictly increasing nonnegative integer id.
+    """
+    from hyper_multicore.modules.mega_moe.recovery import retire_root  # pylint: disable=import-outside-toplevel
+
+    retire_root(recovery_id)
+
+
+def reinitialize(*, recovery_id: int) -> None:
+    """Rebuild locally retired MXFP8 MegaMoE collectively after device and HCCL recovery.
+
+    Pass the matching abort_local id on the same ordered Root. Replay only after
+    every domain succeeds. Any failure requires a process restart.
+    """
+    from hyper_multicore.modules.mega_moe.recovery import rebuild_root  # pylint: disable=import-outside-toplevel
+
+    rebuild_root(recovery_id)
+
+
+def reset(*, recovery_id: int) -> None:
+    """Collectively recover MXFP8 MegaMoE after a device restart.
+
+    Stop submissions and isolate all old local and peer writes first. The original
+    devices, memory mappings and Root group must be usable. All members pass the
+    same nonnegative recovery_id, increasing it for each new recovery. Repeating
+    the last completed id collectively is a no-op. Old graphs cannot run backward.
+
+    Raises:
+        RuntimeError: Recovery failed. Do not replay on a failed Root.
+    """
+    from hyper_multicore.modules.mega_moe.recovery import reset_root  # pylint: disable=import-outside-toplevel
+
+    reset_root(recovery_id)
 
 
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name

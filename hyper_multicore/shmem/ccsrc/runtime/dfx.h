@@ -28,6 +28,8 @@ enum class DfxOperation : uint8_t {
   Free,
   Barrier,
   Shutdown,
+  Reconnect,
+  AbortLocal,
 };
 
 /** @brief Boundary at which the latest Runtime operation failed. */

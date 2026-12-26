@@ -126,6 +126,10 @@ const char *OperationName(DfxOperation operation) noexcept {
       return "Free";
     case DfxOperation::Barrier:
       return "Barrier";
+    case DfxOperation::AbortLocal:
+      return "AbortLocal";
+    case DfxOperation::Reconnect:
+      return "Reconnect";
     case DfxOperation::Shutdown:
       return "Shutdown";
   }

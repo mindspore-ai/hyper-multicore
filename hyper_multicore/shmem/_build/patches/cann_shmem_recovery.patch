@@ -1,0 +1,3826 @@
+diff --git a/include/host/init/shmem_host_init.h b/include/host/init/shmem_host_init.h
+index bdfaad9..dab55d9 100644
+--- a/include/host/init/shmem_host_init.h
++++ b/include/host/init/shmem_host_init.h
+@@ -314,6 +314,12 @@ ACLSHMEM_HOST_API int aclshmemx_init_attr_with_buffers(
+  *        directly, which releases a specific instance by id without an explicit
+  *        context switch.
+  *
++ *        If collective heap cleanup fails, all PEs must retry finalize
++ *        before reinitializing the instance. After a failed initialization
++ *        leaves local cleanup pending, select the same instance and check
++ *        aclshmemx_init_status(). If it reports ACLSHMEM_STATUS_SHM_CREATED,
++ *        call finalize locally to finish cleanup before retrying initialization.
++ *
+  * @return Returns 0 on success or an error code on failure
+  */
+ ACLSHMEM_HOST_API int aclshmem_finalize(void);
+@@ -325,6 +331,8 @@ ACLSHMEM_HOST_API int aclshmem_finalize(void);
+  *        active), then finalizes it. After finalization, if the destroyed
+  *        instance was non-zero, the context falls back to instance 0.
+  *        Recommended for multi-instance scenarios.
++ *        See aclshmem_finalize() for recovery after incomplete initialization
++ *        or heap cleanup.
+  *
+  * @param instance_id the unique identifier of the instance to finalize.
+  * @return Returns 0 on success or an error code on failure
+@@ -332,6 +340,27 @@ ACLSHMEM_HOST_API int aclshmem_finalize(void);
+ ACLSHMEM_HOST_API int aclshmemx_finalize(uint64_t instance_id);
+ #define shmemx_finalize aclshmemx_finalize
+
++/**
++ * @brief Releases the active local SHMEM instance without collective synchronization.
++ * Select the target with aclshmemx_instance_ctx_set() before calling this API.
++ * Destroying a nonzero instance switches the active context to instance 0.
++ * @return ACLSHMEM_SUCCESS on success, or a nonzero error code.
++ * @note The target instance must use non-MPI bootstrap. Other instances may remain active.
++ * Serialize instance selection and abort together against context switches and
++ * host operations that use the active instance.
++ * Stop work on application streams, ensure that no in-flight device work or peer
++ * can still access the target's heap, and keep its device context current.
++ * Abort forcibly destroys the instance's default stream.
++ * Validation and default-stream destruction failures leave heap teardown unstarted.
++ * If team, heap or backend cleanup fails, the instance is no longer usable and
++ * collective finalize is rejected. Select the same instance and retry abort
++ * before reinitializing it. Resources already released are skipped on retry.
++ * Bootstrap shutdown can report an error after the backend has been released.
++ * In this case the instance context is still retired.
++ * Total abort time depends on the local resource cleanup.
++ */
++ACLSHMEM_HOST_API int aclshmemx_abort(void);
++
+ /**
+  * @brief returns the major and minor version.
+  *
+@@ -399,6 +428,38 @@ ACLSHMEM_HOST_API aclshmem_instance_ctx* aclshmemx_instance_ctx_get();
+  */
+ ACLSHMEM_HOST_API int aclshmemx_instance_ctx_set(uint64_t instance_id);
+
++/**
++ * @brief Collectively rebuild data channels on the selected ACLSHMEM instance.
++ *
++ * One call rebuilds the data channels. Call it after WORLD-wide isolation of old kernels, DMA, retries and
++ * inbound writes and verification of retained mappings, in identical instance order
++ * on every PE. Keep submissions frozen until every communication library and instance has succeeded
++ * on every PE. Successful RECONNECT preserves symmetric allocations, teams, and Bootstrap.
++ * The caller is responsible for restoring application data and deciding which operations to replay.
++ * All PEs must select the same instance and call resume with the same mode in the same order. When threads
++ * share a process, serialize instance selection and resume with other operations on the current instance.
++ * On failure, keep WORLD submissions frozen and finalize the affected initialized instance on all PEs.
++ *
++ * The following configurations return ACLSHMEM_NOT_SUPPORTED:
++ * - Instances initialized with SDMA, including mixed engine configurations and Ascend 950 CMO-only use.
++ * - ROCE on an instance other than instance 0.
++ * - Multi-PE UDMA or ROCE instances without a library-managed device heap, with caller-provided device
++ *   buffers, or with an allocated host heap (D2H).
++ *
++ * Platform and engine availability (subject to runtime and topology support):
++ * - Ascend A2 and A3 (Ascend910B build): MTE, ROCE (IN_DIE), and MTE + ROCE.
++ * - Ascend 950: MTE, UDMA, ROCE (XSCALE or HNS_1825), and MTE combined with either network engine.
++ * - ROCE requires RDMA support enabled at build time. UDMA is available on Ascend 950.
++ * - RDMA + UDMA on Ascend 950 uses the existing composite transport; asymmetric connection failures
++ *   may cause mismatched collective calls.
++ * The instance and heap restrictions above apply to all platforms.
++ *
++ * @param mode [in] ACLSHMEMX_RESUME_RECONNECT. The reserved ACLSHMEMX_RESUME_KEEP_LINK mode returns
++ *        ACLSHMEM_NOT_SUPPORTED.
++ * @return ACLSHMEM_SUCCESS on success or a negative ACLSHMEM error code on failure.
++ */
++ACLSHMEM_HOST_API int aclshmemx_resume(aclshmemx_resume_mode_t mode);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/host/shmem_host_def.h b/include/host/shmem_host_def.h
+index e7fe34f..1329687 100644
+--- a/include/host/shmem_host_def.h
++++ b/include/host/shmem_host_def.h
+@@ -101,6 +101,14 @@ enum aclshmem_error_code_t : int {
+ };
+ #define shmem_error_code_t aclshmem_error_code_t
+
++/**
++ * @brief In-place fault recovery modes for aclshmemx_resume().
++ */
++enum aclshmemx_resume_mode_t : unsigned int {
++    ACLSHMEMX_RESUME_RECONNECT = 1U, ///< Replace data channels within a frozen WORLD.
++    ACLSHMEMX_RESUME_KEEP_LINK = 0U, ///< Reserved; not supported in this implementation.
++};
++
+ /**
+  * @brief init flags
+  */
+@@ -118,7 +126,7 @@ enum aclshmemx_bootstrap_t : unsigned int {
+  */
+ enum aclshmemx_init_status_t {
+     ACLSHMEM_STATUS_NOT_INITIALIZED = 0, ///< Uninitialized.
+-    ACLSHMEM_STATUS_SHM_CREATED,         ///< Shared memory heap creation is complete.
++    ACLSHMEM_STATUS_SHM_CREATED,         ///< Instance is unusable while initialization or cleanup is incomplete.
+     ACLSHMEM_STATUS_IS_INITIALIZED,      ///< Initialization is complete.
+     ACLSHMEM_STATUS_INVALID = INT_MAX,   ///< Invalid status code.
+ };
+diff --git a/src/host/entity/mem_entity_base.h b/src/host/entity/mem_entity_base.h
+index a4347c0..d06247e 100644
+--- a/src/host/entity/mem_entity_base.h
++++ b/src/host/entity/mem_entity_base.h
+@@ -21,7 +21,7 @@ namespace shm {
+ class MemEntity {
+ public:
+     virtual int32_t Initialize(const hybm_options* options) noexcept = 0;
+-    virtual void UnInitialize() noexcept = 0;
++    virtual int32_t UnInitialize() noexcept = 0;
+
+     virtual int32_t ReserveMemorySpace(void** reservedMem) noexcept = 0;
+     virtual int32_t UnReserveMemorySpace() noexcept = 0;
+@@ -44,7 +44,8 @@ public:
+
+     virtual int32_t SetExtraContext(const void* context, uint32_t size) noexcept = 0;
+
+-    virtual void Unmap() noexcept = 0;
++    virtual int32_t Unmap() noexcept = 0;
++    virtual int32_t CloseTransport() noexcept = 0;
+     virtual int32_t Mmap() noexcept = 0;
+     virtual bool SdmaReaches(uint32_t remoteRank) const noexcept = 0;
+     virtual hybm_data_op_type CanReachDataOperators(uint32_t remoteRank) const noexcept = 0;
+diff --git a/src/host/entity/mem_entity_default.cpp b/src/host/entity/mem_entity_default.cpp
+index 29dd059..79aefcb 100644
+--- a/src/host/entity/mem_entity_default.cpp
++++ b/src/host/entity/mem_entity_default.cpp
+@@ -21,6 +21,9 @@
+ #include "mem_entity_default.h"
+ #include "mem_entity_inter.h"
+ #include "utils/exception/shmem_exception_report.h"
++#if defined(ACLSHMEM_UNIT_TEST)
++#include "recovery/shmem_resume.h"
++#endif
+
+ namespace shm {
+
+@@ -31,7 +34,10 @@ MemEntityDefault::MemEntityDefault(int id) noexcept : id_(id), initialized(false
+ MemEntityDefault::~MemEntityDefault()
+ {
+     SHM_LOG_INFO("Deconstruct MemEntity begin, try to release resource.");
+-    ReleaseResources();
++    const auto status = ReleaseResources();
++    if (status != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("MemEntity destructor could not release resources: " << status);
++    }
+ }
+
+ int32_t MemEntityDefault::Initialize(const hybm_options* options) noexcept { return Initialize(options, nullptr); }
+@@ -90,10 +96,10 @@ int32_t MemEntityDefault::SetThreadAclDevice()
+     return ACLSHMEM_SUCCESS;
+ }
+
+-void MemEntityDefault::UnInitialize() noexcept
++int32_t MemEntityDefault::UnInitialize() noexcept
+ {
+     SHM_LOG_INFO("MemEntity UnInitialize begin, try to release resource.");
+-    ReleaseResources();
++    return ReleaseResources();
+ }
+
+ int32_t MemEntityDefault::ReserveMemorySpace(void** reservedMem) noexcept
+@@ -126,15 +132,12 @@ int32_t MemEntityDefault::ReserveMemorySpace(void** reservedMem) noexcept
+ int32_t MemEntityDefault::UnReserveMemorySpace() noexcept
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (!initialized) {
+-        SHM_LOG_INFO("the object is not initialized, please check whether Initialize is called.");
+-        return ACLSHMEM_NOT_INITED;
+-    }
++    return UnReserveMemorySpaceLocked();
++}
+
+-    if (transportManager_) {
+-        transportManager_->CloseDevice();
+-        transportManager_ = nullptr;
+-    }
++int32_t MemEntityDefault::UnReserveMemorySpaceLocked() noexcept
++{
++    ACLSHMEM_CHECK_RET(CloseTransportLocked());
+
+     int32_t firstError = ACLSHMEM_SUCCESS;
+     if (hbmSegment_ != nullptr) {
+@@ -488,19 +491,111 @@ int32_t MemEntityDefault::SetExtraContext(const void* context, uint32_t size) no
+     return UpdateHybmDeviceInfo(size);
+ }
+
+-void MemEntityDefault::Unmap() noexcept
++int32_t MemEntityDefault::PrepareTransportForReconnect(hybm_mem_slice_t slice)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (transportManager_ || !hbmSegment_ || !hbmSegment_->GetMemSlice(slice)) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    try {
++#if defined(ACLSHMEM_UNIT_TEST)
++        (void)recovery::observe_recovery_stage_for_test("factory");
++#endif
++        transportManager_ = transport::TransportManager::CreateForDataOpType(options_.bmDataOpType);
++    } catch (const std::bad_alloc&) {
++        return ACLSHMEM_MALLOC_FAILED;
++    }
++    return transportManager_ ? ACLSHMEM_SUCCESS : ACLSHMEM_NOT_SUPPORTED;
++}
++
++int32_t MemEntityDefault::ReopenTransport(
++    hybm_mem_slice_t slice, EntityExportInfo& endpoint, SliceExportTransportKey& key)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!transportManager_ || !hbmSegment_) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    auto memory = hbmSegment_->GetMemSlice(slice);
++    if (!memory) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    transportOptions_.reconnect = true;
++#if defined(ACLSHMEM_UNIT_TEST)
++    (void)recovery::observe_recovery_stage_for_test("open-device");
++#endif
++    ACLSHMEM_CHECK_RET(transportManager_->OpenDevice(transportOptions_));
++    transport::TransportMemoryRegion mr{};
++    mr.addr = memory->vAddress_;
++    mr.size = memory->size_;
++    mr.flags = transport::REG_MR_FLAG_HBM;
++    mr.access = transport::REG_MR_ACCESS_FLAG_BOTH_READ_WRITE;
++    ACLSHMEM_CHECK_RET(transportManager_->RegisterMemoryRegion(mr));
++    key = SliceExportTransportKey(HBM_SLICE_EXPORT_INFO_MAGIC, options_.rankId, mr.addr);
++    ACLSHMEM_CHECK_RET(transportManager_->QueryMemoryKey(mr.addr, key.key));
++    const auto& nic = transportManager_->GetNic();
++    if (nic.size() >= sizeof(endpoint.nic)) {
++        return ACLSHMEM_INVALID_VALUE;
++    }
++    endpoint.rankId = options_.rankId;
++    endpoint.role = static_cast<uint16_t>(options_.role);
++    std::copy(nic.begin(), nic.end(), endpoint.nic);
++    return ACLSHMEM_SUCCESS;
++}
++
++int32_t MemEntityDefault::ConnectTransport(const transport::HybmTransPrepareOptions& peers)
++{
++    if (!transportManager_ || peers.options.size() != options_.rankCount) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    const auto ret = transportManager_->ConnectWithOptions(peers);
++    if (ret != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("Reconnect failed, transport status=" << ret);
++        return ret;
++    }
++    const auto info = transportManager_->GetDeviceInfo();
++    if ((options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_RDMA) && !info.rdmaInfoAddress) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++#if defined(ACLSHMEM_UNIT_TEST)
++    if (info.rdmaInfoAddress != 0) {
++        (void)recovery::observe_recovery_stage_for_test("rdma-connected");
++    }
++#endif
++    return ACLSHMEM_SUCCESS;
++}
++
++int32_t MemEntityDefault::CloseTransport() noexcept
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    return CloseTransportLocked();
++}
++
++int32_t MemEntityDefault::CloseTransportLocked() noexcept
++{
++    if (transportManager_ != nullptr) {
++        const auto status = transportManager_->CloseDevice();
++        if (status != ACLSHMEM_SUCCESS) {
++            return status;
++        }
++        transportManager_ = nullptr;
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
++int32_t MemEntityDefault::Unmap() noexcept
+ {
+     if (!initialized) {
+         SHM_LOG_INFO("the object is not initialized, please check whether Initialize is called.");
+-        return;
++        return ACLSHMEM_SUCCESS;
+     }
+
+     if (hbmSegment_ != nullptr) {
+-        hbmSegment_->Unmap();
++        ACLSHMEM_CHECK_RET(hbmSegment_->Unmap());
+     }
+     if (dramSegment_ != nullptr) {
+-        dramSegment_->Unmap();
++        ACLSHMEM_CHECK_RET(dramSegment_->Unmap());
+     }
++    return ACLSHMEM_SUCCESS;
+ }
+
+ int32_t MemEntityDefault::Mmap() noexcept
+@@ -617,10 +712,49 @@ int MemEntityDefault::LoadExtendLibrary() noexcept
+     return ACLSHMEM_SUCCESS;
+ }
+
++uint64_t MemEntityDefault::GetHybmDeviceInfoAddress() const noexcept
++{
++    const uint64_t base = HYBM_DEVICE_META_ADDR;
++    if (base == 0U) {
++        return 0U;
++    }
++    return base + HYBM_DEVICE_GLOBAL_META_SIZE + id_ * HYBM_DEVICE_PRE_META_SIZE;
++}
++
++int32_t MemEntityDefault::ValidateHybmDeviceInfo(uint32_t rankId, uint32_t rankSize) const noexcept
++{
++    const auto addr = GetHybmDeviceInfoAddress();
++    if (addr == 0U) {
++        SHM_LOG_ERROR("HybmDeviceMeta address is invalid for entity=" << id_);
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    HybmDeviceMeta info{};
++    const auto ret = DlAclApi::AclrtMemcpy(
++        &info, sizeof(info), reinterpret_cast<const void*>(addr), sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST);
++    if (ret != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("Failed to read HybmDeviceMeta for entity=" << id_ << ", ret=" << ret);
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (info.entityId != static_cast<uint32_t>(id_) || info.rankId != rankId || info.rankSize != rankSize ||
++        info.symmetricSize == 0U) {
++        SHM_LOG_ERROR(
++            "HybmDeviceMeta mismatch for entity=" << id_ << ", dev_entity=" << info.entityId
++                                                  << ", dev_rank=" << info.rankId << ", dev_size=" << info.rankSize
++                                                  << ", dev_sym=" << info.symmetricSize);
++        return ACLSHMEM_INNER_ERROR;
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
+ int MemEntityDefault::UpdateHybmDeviceInfo(uint32_t extCtxSize) noexcept
+ {
+     HybmDeviceMeta info{};
+-    auto addr = HYBM_DEVICE_META_ADDR + HYBM_DEVICE_GLOBAL_META_SIZE + id_ * HYBM_DEVICE_PRE_META_SIZE;
++    const auto addr = GetHybmDeviceInfoAddress();
++    if (addr == 0U) {
++        SHM_LOG_ERROR("HybmDeviceMeta address is invalid for entity=" << id_);
++        return ACLSHMEM_INNER_ERROR;
++    }
+
+     SetHybmDeviceInfo(info);
+     info.extraContextSize = extCtxSize;
+@@ -905,7 +1039,6 @@ Result MemEntityDefault::InitTransManager()
+     auto ret = transportManager_->OpenDevice(transportOptions_);
+     if (ret != 0) {
+         SHM_LOG_ERROR("Failed to open device, ret: " << ret);
+-        transportManager_ = nullptr;
+     }
+     return ret;
+ }
+@@ -970,19 +1103,14 @@ void* MemEntityDefault::GetReservedMemoryPtr(hybm_mem_type memType) noexcept
+     return nullptr;
+ }
+
+-void MemEntityDefault::ReleaseResources()
++int32_t MemEntityDefault::ReleaseResources() noexcept
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (!initialized) {
+-        return;
+-    }
+-    if (transportManager_) {
+-        transportManager_->CloseDevice();
+-        transportManager_ = nullptr;
+-    }
++    ACLSHMEM_CHECK_RET(CloseTransportLocked());
+     hbmSegment_.reset();
+     dramSegment_.reset();
+     initialized = false;
++    return ACLSHMEM_SUCCESS;
+ }
+
+ } // namespace shm
+diff --git a/src/host/entity/mem_entity_default.h b/src/host/entity/mem_entity_default.h
+index e948d10..878d4fe 100644
+--- a/src/host/entity/mem_entity_default.h
++++ b/src/host/entity/mem_entity_default.h
+@@ -47,7 +47,7 @@ public:
+
+     int32_t Initialize(const hybm_options* options) noexcept override;
+     int32_t Initialize(const hybm_options* options, const transport::TransportOptions* transport_options) noexcept;
+-    void UnInitialize() noexcept override;
++    int32_t UnInitialize() noexcept override;
+
+     int32_t ReserveMemorySpace(void** reservedMem) noexcept override;
+     int32_t UnReserveMemorySpace() noexcept override;
+@@ -70,7 +70,17 @@ public:
+     int32_t SetExtraContext(const void* context, uint32_t size) noexcept override;
+
+     int32_t Mmap() noexcept override;
+-    void Unmap() noexcept override;
++    int32_t Unmap() noexcept override;
++    int32_t CloseTransport() noexcept override;
++    int32_t PrepareTransportForReconnect(hybm_mem_slice_t slice);
++    int32_t ReopenTransport(hybm_mem_slice_t slice, EntityExportInfo& endpoint, SliceExportTransportKey& key);
++    int32_t ConnectTransport(const transport::HybmTransPrepareOptions& peers);
++    int32_t PublishTransport() noexcept { return UpdateHybmDeviceInfo(0); }
++    int32_t ValidateHybmDeviceInfo(uint32_t rankId, uint32_t rankSize) const noexcept;
++    bool HasUdmaTransportInfo() const noexcept
++    {
++        return transportManager_ != nullptr && transportManager_->GetDeviceInfo().udmaInfoAddress != 0U;
++    }
+
+     bool CheckAddressInEntity(const void* ptr, uint64_t length) const noexcept override;
+     bool SdmaReaches(uint32_t remoteRank) const noexcept override;
+@@ -81,6 +91,7 @@ public:
+ private:
+     static int CheckOptions(const hybm_options* options) noexcept;
+     int LoadExtendLibrary() noexcept;
++    uint64_t GetHybmDeviceInfoAddress() const noexcept;
+     int UpdateHybmDeviceInfo(uint32_t extCtxSize) noexcept;
+     void SetHybmDeviceInfo(HybmDeviceMeta& info);
+
+@@ -94,7 +105,9 @@ private:
+     Result InitDramSegment();
+     Result InitTransManager();
+
+-    void ReleaseResources();
++    int32_t ReleaseResources() noexcept;
++    int32_t CloseTransportLocked() noexcept;
++    int32_t UnReserveMemorySpaceLocked() noexcept;
+     int32_t SetThreadAclDevice();
+
+ private:
+diff --git a/src/host/entity/mem_entity_entry.cpp b/src/host/entity/mem_entity_entry.cpp
+index 65f07f9..1fd5909 100644
+--- a/src/host/entity/mem_entity_entry.cpp
++++ b/src/host/entity/mem_entity_entry.cpp
+@@ -176,36 +176,43 @@ HYBM_API void hybm_uninit(void)
+
+ HYBM_API hybm_entity_t hybm_create_entity(uint16_t id, const hybm_options* options, uint32_t flags)
+ {
+-    return hybm_create_entity_with_transport_options(id, options, nullptr, flags);
++    hybm_entity_t entity = nullptr;
++    if (hybm_create_entity_with_transport_options(id, options, nullptr, flags, entity) != ACLSHMEM_SUCCESS) {
++        if (entity != nullptr) {
++            const auto status = hybm_destroy_entity(entity, flags);
++            if (status != ACLSHMEM_SUCCESS) {
++                SHM_LOG_ERROR("entity initialization rollback failed: " << status);
++            }
++        }
++        return nullptr;
++    }
++    return entity;
+ }
+
+-hybm_entity_t hybm_create_entity_with_transport_options(
+-    uint16_t id, const hybm_options* options, const transport::TransportOptions* transport_options, uint32_t flags)
++int32_t hybm_create_entity_with_transport_options(
++    uint16_t id, const hybm_options* options, const transport::TransportOptions* transport_options, uint32_t flags,
++    hybm_entity_t& result)
+ {
+     auto& factory = shm::MemEntityFactory::Instance();
+     auto entity = factory.GetOrCreateEngine(id, flags);
+     if (entity == nullptr) {
+         SHM_LOG_ERROR("create entity failed.");
+-        return nullptr;
+-    }
+-
+-    auto ret = entity->Initialize(options, transport_options);
+-    if (ret != 0) {
+-        shm::MemEntityFactory::Instance().RemoveEngine(entity.get());
+-        SHM_LOG_ERROR("initialize entity failed: " << ret);
+-        return nullptr;
++        return ACLSHMEM_SMEM_ERROR;
+     }
+
+-    return entity.get();
++    // The caller owns cleanup even when Initialize only partially succeeds.
++    result = entity.get();
++    return entity->Initialize(options, transport_options);
+ }
+
+-HYBM_API void hybm_destroy_entity(hybm_entity_t e, uint32_t flags)
++HYBM_API int32_t hybm_destroy_entity(hybm_entity_t e, uint32_t flags)
+ {
+-    SHM_ASSERT_RET_VOID(e != nullptr);
++    SHM_ASSERT_RETURN(e != nullptr, ACLSHMEM_INVALID_PARAM);
+     auto entity = shm::MemEntityFactory::Instance().FindEngineByPtr(e);
+-    SHM_ASSERT_RET_VOID(entity != nullptr);
+-    entity->UnInitialize();
++    SHM_ASSERT_RETURN(entity != nullptr, ACLSHMEM_INVALID_PARAM);
++    ACLSHMEM_CHECK_RET(entity->UnInitialize());
+     shm::MemEntityFactory::Instance().RemoveEngine(e);
++    return ACLSHMEM_SUCCESS;
+ }
+
+ HYBM_API int32_t hybm_reserve_mem_space(hybm_entity_t e, uint32_t flags, void** reservedMem)
+@@ -385,10 +392,16 @@ HYBM_API int32_t hybm_set_extra_context(hybm_entity_t e, const void* context, ui
+     return ACLSHMEM_SUCCESS;
+ }
+
+-HYBM_API void hybm_unmap(hybm_entity_t e, uint32_t flags)
++int32_t hybm_close_transport(hybm_entity_t e)
+ {
+-    SHM_ASSERT_RET_VOID(e != nullptr);
+     auto entity = shm::MemEntityFactory::Instance().FindEngineByPtr(e);
+-    SHM_ASSERT_RET_VOID(entity != nullptr);
+-    entity->Unmap();
++    return entity == nullptr ? ACLSHMEM_INVALID_PARAM : entity->CloseTransport();
++}
++
++HYBM_API int32_t hybm_unmap(hybm_entity_t e, uint32_t flags)
++{
++    SHM_ASSERT_RETURN(e != nullptr, ACLSHMEM_INVALID_PARAM);
++    auto entity = shm::MemEntityFactory::Instance().FindEngineByPtr(e);
++    SHM_ASSERT_RETURN(entity != nullptr, ACLSHMEM_INVALID_PARAM);
++    return entity->Unmap();
+ }
+diff --git a/src/host/entity/mem_entity_entry.h b/src/host/entity/mem_entity_entry.h
+index 0448df4..8ac984a 100644
+--- a/src/host/entity/mem_entity_entry.h
++++ b/src/host/entity/mem_entity_entry.h
+@@ -39,9 +39,9 @@ void hybm_uninit(void);
+  */
+ hybm_entity_t hybm_create_entity(uint16_t id, const hybm_options* options, uint32_t flags);
+
+-hybm_entity_t hybm_create_entity_with_transport_options(
+-    uint16_t id, const hybm_options* options, const shm::transport::TransportOptions* transport_options,
+-    uint32_t flags);
++int32_t hybm_create_entity_with_transport_options(
++    uint16_t id, const hybm_options* options, const shm::transport::TransportOptions* transport_options, uint32_t flags,
++    hybm_entity_t& result);
+
+ /**
+  * @brief Destroy HyBM entity
+@@ -49,7 +49,7 @@ hybm_entity_t hybm_create_entity_with_transport_options(
+  * @param e                [in] entity created by hybm_create_entity
+  * @param flags            [in] optional flags, default value 0
+  */
+-void hybm_destroy_entity(hybm_entity_t e, uint32_t flags);
++int32_t hybm_destroy_entity(hybm_entity_t e, uint32_t flags);
+
+ /**
+  * @brief Reserve virtual memory space at local side
+@@ -204,6 +204,7 @@ int32_t hybm_set_extra_context(hybm_entity_t e, const void* context, uint32_t si
+  * @param e                 [in] entity created by hybm_create_entity
+  * @param flags             [in] optional flags, default value 0
+  */
+-void hybm_unmap(hybm_entity_t e, uint32_t flags);
++int32_t hybm_unmap(hybm_entity_t e, uint32_t flags);
++int32_t hybm_close_transport(hybm_entity_t e);
+
+ #endif // MEM_FABRIC_HYBRID_HYBM_BIG_MEM_C_H
+diff --git a/src/host/init/backends/shmem_init_backend.cpp b/src/host/init/backends/shmem_init_backend.cpp
+index 2201a08..05c19c7 100644
+--- a/src/host/init/backends/shmem_init_backend.cpp
++++ b/src/host/init/backends/shmem_init_backend.cpp
+@@ -86,6 +86,7 @@ int aclshmemi_init_backend::bind_aclshmem_entity(
+     int instance_id = attr->instance_id;
+     entity_member* elem = new entity_member;
+     elem->entity_attr = attr;
++    elem->enabled_engine_mask = static_cast<uint32_t>(attr->option_attr.data_op_engine_type);
+     elem->entity_host_state = state;
+     elem->entity_device_state = static_cast<aclshmem_device_host_state_t*>(
+         std::calloc(1, sizeof(aclshmem_device_host_state_t) + sizeof(aclshmemi_device_quiet_state_t)));
+@@ -155,6 +156,16 @@ int aclshmemi_init_backend::get_qp_net_layer(
+     return hybm_get_qp_net_layer(it->second->hbm_entity, engine, peer, qp_idx, net_layer);
+ }
+
++const entity_member* aclshmemi_init_backend::get_entity_member(uint64_t instance_id)
++{
++    std::lock_guard<std::mutex> lock(entity_map_mutex_);
++    const auto it = entity_map_.find(instance_id);
++    if (it == entity_map_.end()) {
++        return nullptr;
++    }
++    return it->second;
++}
++
+ int aclshmemi_init_backend::release_aclshmem_entity(uint64_t instance_id)
+ {
+     std::lock_guard<std::mutex> lock(entity_map_mutex_);
+@@ -165,6 +176,10 @@ int aclshmemi_init_backend::release_aclshmem_entity(uint64_t instance_id)
+         return ACLSHMEM_INNER_ERROR;
+     }
+     entity_member* elem = it->second;
++    if (elem->hbm_entity != nullptr || elem->dram_entity != nullptr) {
++        SHM_LOG_ERROR("Cannot release backend state while heap entities still exist.");
++        return ACLSHMEM_INNER_ERROR;
++    }
+
+     if (elem->entity_host_state != nullptr) {
+         elem->entity_host_state->is_aclshmem_created = false;
+@@ -293,21 +308,12 @@ int aclshmemi_init_backend::create_entity(aclshmem_mem_type_t mem_type)
+     std::string defaultNic = "10002";
+     std::copy_n(defaultNic.c_str(), defaultNic.size() + 1, options.nic);
+     transport_options.nic = defaultNic;
+-    auto entity_id = instance_id << 1;
+-    if (mem_type == HOST_SIDE) {
+-        elem->dram_entity = hybm_create_entity_with_transport_options(entity_id + 1, &options, &transport_options, 0);
+-        if (elem->dram_entity == nullptr) {
+-            SHM_LOG_ERROR("create host dram entity failed");
+-            return ACLSHMEM_SMEM_ERROR;
+-        }
+-        return ACLSHMEM_SUCCESS;
+-    }
+-
+-    elem->hbm_entity = hybm_create_entity_with_transport_options(entity_id, &options, &transport_options, 0);
+-    if (elem->hbm_entity == nullptr) {
+-        SHM_LOG_ERROR("create device hbm entity failed");
+-        return ACLSHMEM_SMEM_ERROR;
+-    }
++    const bool host_heap = mem_type == HOST_SIDE;
++    const auto entity_id = (instance_id << 1) + (host_heap ? 1 : 0);
++    auto& entity = host_heap ? elem->dram_entity : elem->hbm_entity;
++    ACLSHMEM_CHECK_RET(
++        hybm_create_entity_with_transport_options(entity_id, &options, &transport_options, 0, entity),
++        "Failed to initialize heap entity", ACLSHMEM_SMEM_ERROR);
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -827,6 +833,7 @@ int aclshmemi_init_backend::remove_heap(aclshmem_mem_type_t mem_type)
+         return ACLSHMEM_SUCCESS;
+     }
+
++    ACLSHMEM_CHECK_RET(hybm_close_transport(entity));
+     auto host_state = elem->entity_host_state;
+     auto device_state = elem->entity_device_state;
+     if (host_state == nullptr || device_state == nullptr) {
+@@ -836,38 +843,55 @@ int aclshmemi_init_backend::remove_heap(aclshmem_mem_type_t mem_type)
+     }
+
+     if (host_state->p2p_device_heap_base != nullptr) {
++        if (device_state->p2p_device_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->p2p_device_heap_base));
++            device_state->p2p_device_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->p2p_device_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->p2p_device_heap_base));
+         host_state->p2p_device_heap_base = nullptr;
+     }
+     if (host_state->rdma_device_heap_base != nullptr) {
++        if (device_state->rdma_device_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->rdma_device_heap_base));
++            device_state->rdma_device_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->rdma_device_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->rdma_device_heap_base));
+         host_state->rdma_device_heap_base = nullptr;
+     }
+     if (host_state->sdma_device_heap_base != nullptr) {
++        if (device_state->sdma_device_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->sdma_device_heap_base));
++            device_state->sdma_device_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->sdma_device_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->sdma_device_heap_base));
+         host_state->sdma_device_heap_base = nullptr;
+     }
+     if (host_state->p2p_host_heap_base != nullptr) {
++        if (device_state->p2p_host_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->p2p_host_heap_base));
++            device_state->p2p_host_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->p2p_host_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->p2p_host_heap_base));
+         host_state->p2p_host_heap_base = nullptr;
+     }
+     if (host_state->rdma_host_heap_base != nullptr) {
++        if (device_state->rdma_host_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->rdma_host_heap_base));
++            device_state->rdma_host_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->rdma_host_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->rdma_host_heap_base));
+         host_state->rdma_host_heap_base = nullptr;
+     }
+     if (host_state->sdma_host_heap_base != nullptr) {
++        if (device_state->sdma_host_heap_base != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtFree(device_state->sdma_host_heap_base));
++            device_state->sdma_host_heap_base = nullptr;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFreeHost(host_state->sdma_host_heap_base));
+-        ACLSHMEM_CHECK_RET(aclrtFree(device_state->sdma_host_heap_base));
+         host_state->sdma_host_heap_base = nullptr;
+     }
+
+-    hybm_unmap(entity, 0);
+-    return ACLSHMEM_SUCCESS;
++    return hybm_unmap(entity, 0);
+ }
+
+ int aclshmemi_init_backend::release_heap(aclshmem_mem_type_t mem_type)
+@@ -891,29 +915,8 @@ int aclshmemi_init_backend::release_heap(aclshmem_mem_type_t mem_type)
+         return ACLSHMEM_SUCCESS;
+     }
+
+-    int32_t firstError = ACLSHMEM_SUCCESS;
+-
+-    // release reserved_mem
+-    const bool useUserBufferHeap = mem_type == DEVICE_SIDE && elem->user_buffer_heap_input != nullptr;
+-    if (reserved_mem != nullptr || useUserBufferHeap) {
+-        auto ret = hybm_unreserve_mem_space(entity, 0, reserved_mem);
+-        if (ret != 0) {
+-            SHM_LOG_INFO("unreserve mem space failed: " << ret);
+-            firstError = ret;
+-        }
+-        if (useUserBufferHeap) {
+-            const int32_t gateStatus =
+-                aclshmemi_collective_status_gate(ret, elem->entity_host_state->npes, elem->entity_boot_handle);
+-            if (firstError == ACLSHMEM_SUCCESS && gateStatus != ACLSHMEM_SUCCESS) {
+-                firstError = gateStatus;
+-            }
+-        }
+-    } else {
+-        SHM_LOG_DEBUG("reserved_mem not reserved, skip release.");
+-    }
+-
+-    // release entity resource
+-    hybm_destroy_entity(entity, 0);
++    ACLSHMEM_CHECK_RET(hybm_unreserve_mem_space(entity, 0, reserved_mem));
++    ACLSHMEM_CHECK_RET(hybm_destroy_entity(entity, 0));
+     if (mem_type == HOST_SIDE) {
+         elem->dram_slice = nullptr;
+         elem->dram_gva = nullptr;
+@@ -923,7 +926,7 @@ int aclshmemi_init_backend::release_heap(aclshmem_mem_type_t mem_type)
+         elem->hbm_gva = nullptr;
+         elem->hbm_entity = nullptr;
+     }
+-    return firstError;
++    return ACLSHMEM_SUCCESS;
+ }
+
+ int aclshmemi_init_backend::aclshmemi_control_barrier_all() { return g_boot_handle.barrier(&g_boot_handle); }
+diff --git a/src/host/init/backends/shmemi_init_backend.h b/src/host/init/backends/shmemi_init_backend.h
+index 115e0df..3a064a0 100644
+--- a/src/host/init/backends/shmemi_init_backend.h
++++ b/src/host/init/backends/shmemi_init_backend.h
+@@ -47,6 +47,7 @@ typedef struct entity_member {
+     aclshmem_device_host_state_t* entity_device_state;
+     uint32_t rdma_qp_num{1};
+     uint32_t sdma_qp_num{1};
++    uint32_t enabled_engine_mask{0};
+     shm::transport::UdmaQpConfig udma_qp_config{};
+ } entity_member;
+
+@@ -75,6 +76,7 @@ public:
+     int release_aclshmem_entity(uint64_t instance_id);
+     int get_qp_net_layer(
+         uint64_t instance_id, data_op_engine_type_t engine, uint32_t peer, uint32_t qp_idx, uint32_t& net_layer);
++    const entity_member* get_entity_member(uint64_t instance_id);
+
+ private:
+     int reach_info_init(void*& gva);
+diff --git a/src/host/init/shmem_init.cpp b/src/host/init/shmem_init.cpp
+index 91a8531..a953759 100644
+--- a/src/host/init/shmem_init.cpp
++++ b/src/host/init/shmem_init.cpp
+@@ -30,6 +30,7 @@
+ #include "prof/prof_util.h"
+ #include "shmemi_scope_guard.h"
+ #include "utils/exception/shmem_exception_report.h"
++#include "recovery/shmem_resume.h"
+ #include "utils/under_api/dl_api.h"
+ #include "utils/under_api/dl_acl_api.h"
+ #include "utils/under_api/dl_hcomm_api.h"
+@@ -108,13 +109,23 @@ static bool g_qp_config_frozen = false;
+
+ // Instance context used to store global_resources
+ struct aclshmem_context {
++    shm::recovery::ResumeState recovery;
+     uint64_t instance_id = 0;
++    bool local_abort_supported = false;
++    bool abort_in_progress = false;
++    bool finalize_in_progress = false;
++    bool finalize_heaps_released = false;
++    bool finalize_backend_released = false;
++    bool init_rollback_pending = false;
++    bool rollback_team_pending = false;
++    bool device_state_initialized = false;
+
+     aclshmem_device_host_state_t state = ACLSHMEM_DEVICE_HOST_STATE_INITIALIZER;
+     aclshmem_host_state_t host_state = {nullptr, DEFAULT_TEVENT, DEFAULT_BLOCK_NUM};
++    aclshmemi_team_context team_context{};
+
+     void* bootstrap_plugin_hdl = nullptr;
+-    aclshmemi_bootstrap_handle_t boot_handle;
++    aclshmemi_bootstrap_handle_t boot_handle{};
+
+     std::shared_ptr<memory_manager> dev_mem_manager = nullptr;
+     std::shared_ptr<memory_manager> host_mem_manager = nullptr;
+@@ -947,10 +958,16 @@ int32_t aclshmemi_signal_finalize()
+     return ACLSHMEM_SUCCESS;
+ }
+
+-int32_t aclshmemi_signal_init()
++size_t aclshmemi_signal_region_size()
+ {
+     constexpr size_t align_size = 512;
+-    g_state.signal_addr = (uint64_t)aclshmem_malloc(align_size);
++    return align_size;
++}
++
++int32_t aclshmemi_signal_init()
++{
++    const size_t signal_size = aclshmemi_signal_region_size();
++    g_state.signal_addr = (uint64_t)aclshmem_malloc(signal_size);
+     if (g_state.signal_addr == 0) {
+         SHM_LOG_ERROR("malloc signal failed.");
+         return ACLSHMEM_INNER_ERROR;
+@@ -1161,6 +1178,7 @@ int aclshmemx_instance_ctx_set_impl(uint64_t instance_id)
+         current_context->dev_mem_manager = aclshmemi_memory_manager;
+         current_context->host_mem_manager = aclshmemi_host_memory_manager;
+         aclshmemi_exception_report_save_context(current_context->exception_report_context);
++        aclshmemi_team_switch_context(current_context->team_context, new_context->team_context);
+
+         // Set Global_vars by new_context
+         g_state = new_context->state;
+@@ -1185,9 +1203,81 @@ enum class InitHeapMode : uint8_t {
+     USER_BUFFER_HEAP,
+ };
+
++static int32_t aclshmemi_release_instance_heaps(bool collective)
++{
++    for (auto heap : {DEVICE_SIDE, HOST_SIDE}) {
++        if (collective && heap == HOST_SIDE && !check_support_d2h()) {
++            break;
++        }
++        int32_t status = init_manager->remove_heap(heap);
++        if (collective) {
++            status = aclshmemi_collective_status_gate(status, g_state.npes, &g_boot_handle);
++        }
++        ACLSHMEM_CHECK_RET(status);
++        status = init_manager->release_heap(heap);
++        if (collective) {
++            status = aclshmemi_collective_status_gate(status, g_state.npes, &g_boot_handle);
++        }
++        ACLSHMEM_CHECK_RET(status);
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
++#ifdef ACLSHMEM_UNIT_TEST
++static thread_local bool fail_next_backend_release = false;
++
++void aclshmemi_fail_next_backend_release_for_test() { fail_next_backend_release = true; }
++#endif
++
++static int32_t aclshmemi_release_instance_backend(aclshmem_context& context)
++{
++    if (context.device_state_initialized) {
++        const auto status = init_manager->finalize_device_state();
++        // On dev the entity layer owns pending metadata retirement after the backend drops its reference.
++        context.device_state_initialized = false;
++        ACLSHMEM_CHECK_RET(status);
++    }
++#ifdef ACLSHMEM_UNIT_TEST
++    if (fail_next_backend_release) {
++        fail_next_backend_release = false;
++        return ACLSHMEM_INNER_ERROR;
++    }
++#endif
++    return init_manager->release_aclshmem_entity(context.instance_id);
++}
++
++static int32_t aclshmemi_rollback_instance_resources(aclshmem_context& context)
++{
++    if (g_state_host.default_stream != nullptr) {
++        ACLSHMEM_CHECK_RET(aclrtDestroyStreamForce(g_state_host.default_stream));
++        g_state_host.default_stream = nullptr;
++    }
++    if (context.rollback_team_pending) {
++        ACLSHMEM_CHECK_RET(aclshmemi_team_finalize(false));
++        context.rollback_team_pending = false;
++    }
++    memory_manager_destroy();
++    ACLSHMEM_CHECK_RET(aclshmemi_release_instance_heaps(false));
++    return aclshmemi_release_instance_backend(context);
++}
++
++static void aclshmemi_put_init_manager(bool reset_config)
++{
++    if (--g_init_manager_count == 0) {
++        delete init_manager;
++        init_manager = nullptr;
++    }
++    if (init_manager == nullptr && reset_config) {
++        g_rdma_qp_config = shm::transport::TransportOptions::RdmaQpConfig{};
++        g_udma_qp_config = shm::transport::UdmaQpConfig{};
++        g_sdma_qp_config = shm::transport::SdmaQpConfig{};
++        g_qp_config_frozen = false;
++    }
++}
++
+ static int32_t aclshmemi_init_attr_impl(
+     aclshmemx_bootstrap_t bootstrap_flags, aclshmemx_init_attr_t* attributes, InitHeapMode heap_mode,
+-    const void* buffer_descs, size_t buffer_count)
++    const void* buffer_descs, size_t buffer_count, int32_t& cleanup_status)
+ {
+     std::lock_guard<std::mutex> lock(g_aclshmem_ctx_mutex);
+     SHM_ASSERT_RETURN(attributes != nullptr, ACLSHMEM_INVALID_PARAM);
+@@ -1198,54 +1288,51 @@ static int32_t aclshmemi_init_attr_impl(
+     // Multi-instance create ctx. Only install rollback for newly created
+     // instances — re-init of an existing instance must not destroy it on failure.
+     bool is_new_instance = (id != 0 && aclshmem_ctx_domain.find(id) == aclshmem_ctx_domain.end());
++    const uint64_t previous_instance_id = g_instance_ctx->id;
+     ACLSHMEM_CHECK_RET(aclshmemi_instance_ctx_create(attributes));
+-    auto ctx_guard = shm::utils::make_scope_guard(static_cast<void*>(nullptr), [id, is_new_instance](void*) {
+-        if (is_new_instance) {
+-            (void)aclshmemi_instance_ctx_destroy(id);
+-        }
+-    });
++    auto ctx_guard =
++        shm::utils::make_scope_guard(static_cast<void*>(nullptr), [id, is_new_instance, previous_instance_id](void*) {
++            if (is_new_instance && !aclshmem_resource_domain.at(id)->init_rollback_pending) {
++                (void)aclshmemi_instance_ctx_destroy(id);
++            }
++            if (g_instance_ctx->id != previous_instance_id) {
++                (void)aclshmemx_instance_ctx_set_impl(previous_instance_id);
++            }
++        });
+     ACLSHMEM_CHECK_RET(aclshmemx_instance_ctx_set_impl(id));
++    // A rejected re-init must never install rollback for the live instance.
++    auto& context = *aclshmem_resource_domain.at(id);
++    ACLSHMEM_CHECK_RET(
++        context.init_rollback_pending || aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED,
++        "SHMEM has been initialized, do not call init interface repeatedly!", ACLSHMEM_INNER_ERROR);
+
+     bool init_succeeded = false;
+     bool bootstrap_initialized = false;
+     bool backend_counted = false;
+     bool entity_bound = false;
+-    bool device_state_initialized = false;
+-    bool heap_reserved = false;
+     auto init_abort_guard = shm::utils::make_scope_guard(static_cast<void*>(nullptr), [&](void*) {
+         if (init_succeeded) {
+             return;
+         }
+
+         SHM_LOG_WARN("ACL SHMEM initialization failed; releasing partial resources without synchronization.");
+-        memory_manager_destroy();
++        g_state.is_aclshmem_initialized = false;
+         if (init_manager != nullptr && entity_bound) {
+-            if (heap_reserved) {
+-                (void)init_manager->remove_heap();
+-            }
+-            (void)init_manager->release_heap();
+-            if (device_state_initialized) {
+-                (void)init_manager->finalize_device_state();
+-            }
+-            (void)init_manager->release_aclshmem_entity(id);
++            cleanup_status = aclshmemi_rollback_instance_resources(context);
+         }
+         if (bootstrap_initialized) {
+             aclshmemi_bootstrap_finalize();
+         }
+-        if (backend_counted) {
+-            --g_init_manager_count;
+-            if (g_init_manager_count == 0) {
+-                delete init_manager;
+-                init_manager = nullptr;
+-            }
++        if (cleanup_status != ACLSHMEM_SUCCESS) {
++            context.init_rollback_pending = true;
++            g_state.is_aclshmem_created = true;
++            SHM_LOG_ERROR("Initialization rollback is incomplete, retry with finalize, ret=" << cleanup_status);
++        } else if (backend_counted) {
++            aclshmemi_put_init_manager(false);
+         }
+-        g_state.is_aclshmem_initialized = false;
+     });
+
+     // config init
+-    ACLSHMEM_CHECK_RET(
+-        aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED,
+-        "SHMEM has been initialized, do not call init interface repeatedly!", ACLSHMEM_INNER_ERROR);
+     ACLSHMEM_CHECK_RET(aclshmemx_set_log_level(aclshmem_log::ERROR_LEVEL));
+     ACLSHMEM_CHECK_RET(
+         use_user_buffer_heap ? check_user_buffer_heap_attr(attributes) : check_attr(attributes),
+@@ -1312,7 +1399,7 @@ static int32_t aclshmemi_init_attr_impl(
+         g_rdma_qp_config.qpNum, g_sdma_qp_config.qpNum));
+     entity_bound = true;
+     ACLSHMEM_CHECK_RET(init_manager->init_device_state());
+-    device_state_initialized = true;
++    context.device_state_initialized = true;
+     auto exception_guard =
+         shm::utils::make_scope_guard(static_cast<void*>(nullptr), [](void*) { aclshmemi_exception_report_finalize(); });
+     ACLSHMEM_CHECK_RET(aclshmemi_exception_report_apply_deferred_config(attributes->option_attr.data_op_engine_type));
+@@ -1322,7 +1409,6 @@ static int32_t aclshmemi_init_attr_impl(
+     } else {
+         ACLSHMEM_CHECK_RET(reserve_status);
+     }
+-    heap_reserved = true;
+     ACLSHMEM_CHECK_RET(init_manager->setup_heap());
+
+     // shmem submodules init
+@@ -1331,12 +1417,15 @@ static int32_t aclshmemi_init_attr_impl(
+
+     if (check_support_d2h()) {
+         // only reserve dramp heap, skip setup_heap for host dram, setup heap when malloc on host
+-        ACLSHMEM_CHECK_RET(init_manager->reserve_heap(HOST_SIDE));
++        // Reserve can create an entity before failing to reserve its address space.
++        const int32_t host_reserve_status = init_manager->reserve_heap(HOST_SIDE);
++        ACLSHMEM_CHECK_RET(aclshmemi_collective_status_gate(host_reserve_status, attributes->n_pes, &g_boot_handle));
+     }
+     uint32_t aiv_count = 0;
+     const int32_t core_sync_config_status = query_vector_core_count(aiv_count);
+     ACLSHMEM_CHECK_RET(aclshmemi_collective_status_gate(core_sync_config_status, g_state.npes, &g_boot_handle));
+     ACLSHMEM_CHECK_RET(aclshmemi_signal_init());
++    context.rollback_team_pending = true;
+     ACLSHMEM_CHECK_RET(aclshmemi_team_init(g_state.mype, g_state.npes, aiv_count));
+     ACLSHMEM_CHECK_RET(aclshmemi_sync_init());
+     g_state.is_aclshmem_initialized = true;
+@@ -1348,8 +1437,11 @@ static int32_t aclshmemi_init_attr_impl(
+     ACLSHMEM_CHECK_RET(update_device_state());
+     ACLSHMEM_CHECK_RET(aclshmemi_control_barrier_all());
+     SHM_LOG_INFO("The ACLSHMEM pe: " << aclshmem_my_pe() << " init success.");
++    current_context->second->local_abort_supported =
++        (bootstrap_flags & ACLSHMEMX_INIT_WITH_UNIQUEID) != 0 || (bootstrap_flags & ACLSHMEMX_INIT_WITH_MPI) == 0;
+     exception_guard.release();
+     init_succeeded = true;
++    context.rollback_team_pending = false;
+     // Phase 2: publish the effective mode exactly when the freeze takes effect, so a failed
+     // attempt never leaks its configuration.
+     g_udma_qp_config.sharedJettyEnabled = shared_jetty_effective;
+@@ -1364,7 +1456,10 @@ static int32_t aclshmemi_init_attr_impl(
+
+ int32_t aclshmemx_init_attr(aclshmemx_bootstrap_t bootstrap_flags, aclshmemx_init_attr_t* attributes)
+ {
+-    return aclshmemi_init_attr_impl(bootstrap_flags, attributes, InitHeapMode::DEFAULT_HEAP, nullptr, 0);
++    int32_t cleanup_status = ACLSHMEM_SUCCESS;
++    const auto status =
++        aclshmemi_init_attr_impl(bootstrap_flags, attributes, InitHeapMode::DEFAULT_HEAP, nullptr, 0, cleanup_status);
++    return cleanup_status == ACLSHMEM_SUCCESS ? status : cleanup_status;
+ }
+
+ int32_t aclshmemx_init_attr_with_buffers(
+@@ -1379,11 +1474,14 @@ int32_t aclshmemx_init_attr_with_buffers(
+     return ACLSHMEM_NOT_SUPPORTED;
+ #else
+     SHM_ASSERT_RETURN(attributes != nullptr, ACLSHMEM_INVALID_PARAM);
+-    return aclshmemi_init_attr_impl(bootstrap_flags, attributes, InitHeapMode::USER_BUFFER_HEAP, buffers, buffer_count);
++    int32_t cleanup_status = ACLSHMEM_SUCCESS;
++    const auto status = aclshmemi_init_attr_impl(
++        bootstrap_flags, attributes, InitHeapMode::USER_BUFFER_HEAP, buffers, buffer_count, cleanup_status);
++    return cleanup_status == ACLSHMEM_SUCCESS ? status : cleanup_status;
+ #endif
+ }
+
+-static int32_t aclshmemi_finalize_impl(uint64_t instance_id)
++static int32_t aclshmemi_finalize_impl(uint64_t instance_id, bool collective = true)
+ {
+     // Only switch context when finalizing a non-active instance; finalizing the
+     // currently active instance needs no switch (globals already hold its state).
+@@ -1401,22 +1499,69 @@ static int32_t aclshmemi_finalize_impl(uint64_t instance_id)
+         return ACLSHMEM_SUCCESS;
+     }
+
+-    if (g_init_manager_count == 1) {
+-        aclshmemi_exception_report_finalize();
++    auto* context = aclshmem_resource_domain.at(instance_id);
++    if (context->init_rollback_pending) {
++        ACLSHMEM_CHECK_RET(aclshmemi_rollback_instance_resources(*context));
++        context->init_rollback_pending = false;
++        aclshmemi_put_init_manager(g_qp_config_frozen);
++        return aclshmemi_instance_ctx_destroy(instance_id);
++    }
++    if (collective && context->abort_in_progress) {
++        return ACLSHMEM_NOT_SUPPORTED;
++    }
++    if (!g_state.is_aclshmem_created && !context->abort_in_progress && !context->finalize_in_progress) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    if (!collective) {
++        if (g_state_host.default_stream != nullptr) {
++            ACLSHMEM_CHECK_RET(aclrtDestroyStreamForce(g_state_host.default_stream));
++            g_state_host.default_stream = nullptr;
++        }
++        context->abort_in_progress = true;
++        g_state.is_aclshmem_initialized = false;
+     }
+
+-    ACLSHMEM_CHECK_RET(aclshmemi_control_barrier_all());
++    if (!context->finalize_in_progress) {
++        // A failed finalization may already have destroyed part of the instance.
++        context->recovery.retired = true;
++        if (g_init_manager_count == 1) {
++            aclshmemi_exception_report_finalize();
++        }
++        if (collective) {
++            ACLSHMEM_CHECK_RET(aclshmemi_control_barrier_all());
++        }
++        ACLSHMEM_CHECK_RET(aclshmemi_team_finalize(collective));
++        if (collective) {
++            ACLSHMEM_CHECK_RET(aclshmemi_signal_finalize());
++        } else {
++            // Signal and team buffers within the symmetric heap are reclaimed with it.
++            g_state.signal_addr = 0;
++        }
++        memory_manager_destroy();
++        g_state.is_aclshmem_initialized = false;
++        context->finalize_in_progress = true;
++        context->recovery = {};
++    }
+
+-    // shmem submodules finalize
+-    ACLSHMEM_CHECK_RET(aclshmemi_team_finalize());
+-    ACLSHMEM_CHECK_RET(aclshmemi_signal_finalize());
+-    memory_manager_destroy();
++    if (!context->finalize_heaps_released) {
++        ACLSHMEM_CHECK_RET(aclshmemi_release_instance_heaps(collective));
++        context->finalize_heaps_released = true;
++    }
+
+-    // From this point onward the runtime submodules are no longer usable.  Keep
+-    // is_aclshmem_created set until every destructive heap-cleanup step has
+-    // completed, so a cleanup failure is reported as SHM_CREATED rather than as
+-    // a fully initialized (or fully finalized) instance.
+-    g_state.is_aclshmem_initialized = false;
++    // Every rank reaches this gate, even if it already released its local backend.
++    int32_t backend_status = ACLSHMEM_SUCCESS;
++    if (!context->finalize_backend_released) {
++        backend_status = aclshmemi_release_instance_backend(*context);
++        context->finalize_backend_released = backend_status == ACLSHMEM_SUCCESS;
++    }
++    if (collective) {
++        backend_status = aclshmemi_collective_status_gate(backend_status, g_state.npes, &g_boot_handle);
++        if (backend_status != ACLSHMEM_SUCCESS) {
++            // Keep initialization blocked until all ranks finish backend cleanup.
++            g_state.is_aclshmem_created = true;
++        }
++    }
++    ACLSHMEM_CHECK_RET(backend_status);
+
+     int32_t firstCleanupStatus = ACLSHMEM_SUCCESS;
+     auto recordCleanupStatus = [&](int32_t status, const char* operation) {
+@@ -1429,39 +1574,22 @@ static int32_t aclshmemi_finalize_impl(uint64_t instance_id)
+         }
+     };
+
+-    // shmem basic finalize
+-    const int32_t removeStatus = init_manager->remove_heap();
+-    recordCleanupStatus(removeStatus, "remove_heap");
+-    recordCleanupStatus(
+-        aclshmemi_collective_status_gate(removeStatus, g_state.npes, &g_boot_handle),
+-        "collective remove_heap status gate");
+-    recordCleanupStatus(init_manager->release_heap(), "release_heap");
+-    recordCleanupStatus(init_manager->finalize_device_state(), "finalize_device_state");
+-    if (check_support_d2h()) {
+-        recordCleanupStatus(init_manager->remove_heap(HOST_SIDE), "remove host heap");
+-        recordCleanupStatus(init_manager->release_heap(HOST_SIDE), "release host heap");
+-    }
+-    recordCleanupStatus(init_manager->release_aclshmem_entity(instance_id), "release ACLSHMEM entity");
+-    if (g_state_host.default_stream != nullptr) {
+-        auto ret = aclrtSynchronizeStream(g_state_host.default_stream);
+-        recordCleanupStatus(ret, "synchronize default stream");
+-        ret = aclrtDestroyStream(g_state_host.default_stream);
+-        recordCleanupStatus(ret, "destroy default stream");
+-        g_state_host.default_stream = nullptr;
+-    }
++    if (collective) {
++        if (g_state_host.default_stream != nullptr) {
++            auto ret = aclrtSynchronizeStream(g_state_host.default_stream);
++            recordCleanupStatus(ret, "synchronize default stream");
++            ret = aclrtDestroyStream(g_state_host.default_stream);
++            recordCleanupStatus(ret, "destroy default stream");
++            g_state_host.default_stream = nullptr;
++        }
+
+-    // Synchronize all ranks before destroying the store, so that no rank
+-    // can start the next init while another rank's store is still alive.
+-    recordCleanupStatus(aclshmemi_control_barrier_all(), "finalize control barrier");
++        // Synchronize all ranks before destroying the store, so that no rank
++        // can start the next init while another rank's store is still alive.
++        recordCleanupStatus(aclshmemi_control_barrier_all(), "finalize control barrier");
++    }
+     aclshmemi_bootstrap_finalize();
+
+-    // Only when the process has no instance, release init_manager.
+-    g_init_manager_count--;
+-    const bool is_last_instance = (g_init_manager_count == 0);
+-    if (is_last_instance) {
+-        delete init_manager;
+-        init_manager = nullptr;
+-    }
++    aclshmemi_put_init_manager(true);
+     if (firstCleanupStatus == ACLSHMEM_SUCCESS) {
+         SHM_LOG_INFO("The pe: " << aclshmem_my_pe() << " finalize success.");
+     } else {
+@@ -1469,13 +1597,13 @@ static int32_t aclshmemi_finalize_impl(uint64_t instance_id)
+             "The pe: " << aclshmem_my_pe() << " completed finalize cleanup with error: " << firstCleanupStatus);
+     }
+     g_state.is_aclshmem_initialized = false;
++    context->abort_in_progress = false;
++    context->finalize_in_progress = false;
++    context->finalize_heaps_released = false;
++    context->finalize_backend_released = false;
++    g_state.is_aclshmem_created = false;
++    context->local_abort_supported = false;
+     recordCleanupStatus(aclshmemi_instance_ctx_destroy(instance_id), "destroy instance context");
+-    if (is_last_instance) {
+-        g_rdma_qp_config = shm::transport::TransportOptions::RdmaQpConfig{};
+-        g_udma_qp_config = shm::transport::UdmaQpConfig{};
+-        g_sdma_qp_config = shm::transport::SdmaQpConfig{};
+-        g_qp_config_frozen = false;
+-    }
+     return firstCleanupStatus;
+ }
+
+@@ -1486,6 +1614,22 @@ int32_t aclshmemx_finalize(uint64_t instance_id)
+     return aclshmemi_finalize_impl(instance_id);
+ }
+
++int32_t aclshmemx_abort(void)
++{
++    std::lock_guard<std::mutex> lock(g_aclshmem_ctx_mutex);
++    const uint64_t instance_id = g_instance_ctx->id;
++    const auto context = aclshmem_resource_domain.find(instance_id);
++    if (context == aclshmem_resource_domain.end() || init_manager == nullptr ||
++        (!g_state.is_aclshmem_initialized && !context->second->abort_in_progress &&
++         !context->second->finalize_in_progress)) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    if (!context->second->local_abort_supported) {
++        return ACLSHMEM_NOT_SUPPORTED;
++    }
++    return aclshmemi_finalize_impl(instance_id, false);
++}
++
+ int32_t aclshmem_finalize(void)
+ {
+     SHM_LOG_INFO("aclshmem_finalize called.");
+@@ -1627,3 +1771,20 @@ void aclshmemx_get_prof(aclshmem_prof_pe_t** out_profs, bool verbose)
+     }
+     prof_data_print(&current_context->second->host_profs, &g_state, out_profs, verbose);
+ }
++
++int aclshmemx_resume(aclshmemx_resume_mode_t mode)
++{
++    std::lock_guard<std::mutex> lock(g_aclshmem_ctx_mutex);
++    if (!g_instance_ctx || !init_manager || !g_state.is_aclshmem_initialized) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    const auto it = aclshmem_resource_domain.find(g_instance_ctx->id);
++    if (it == aclshmem_resource_domain.end() || it->second == nullptr) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    auto& context = *it->second;
++    if (context.finalize_in_progress || context.abort_in_progress) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    return shm::recovery::public_resume_status(shm::recovery::reconnect_locked(context.recovery, mode));
++}
+diff --git a/src/host/init/shmemi_init.h b/src/host/init/shmemi_init.h
+index 33718ab..ef451dd 100644
+--- a/src/host/init/shmemi_init.h
++++ b/src/host/init/shmemi_init.h
+@@ -28,6 +28,7 @@ extern aclshmemi_init_backend* init_manager;
+ extern aclshmem_instance_ctx* g_instance_ctx;
+
+ int32_t aclshmemi_control_barrier_all();
++size_t aclshmemi_signal_region_size();
+ int32_t is_alloc_size_symmetric(size_t size);
+ bool aclshmemi_user_buffer_heap_engine_supported(data_op_engine_type_t engine);
+
+diff --git a/src/host/mem/heap/hybm_acl_device_mem_segment.cpp b/src/host/mem/heap/hybm_acl_device_mem_segment.cpp
+index 350d993..3c2b9c6 100644
+--- a/src/host/mem/heap/hybm_acl_device_mem_segment.cpp
++++ b/src/host/mem/heap/hybm_acl_device_mem_segment.cpp
+@@ -181,8 +181,7 @@ Result AclMemSegmentDevice::UnReserveMemorySpace() noexcept
+     if (options_.userBufferHeapInput != nullptr) {
+         return ReleaseUserBufferHeapResources();
+     }
+-    FreeMemory();
+-    return ACLSHMEM_SUCCESS;
++    return FreeMemory();
+ }
+
+ Result AclMemSegmentDevice::AllocLocalMemory(uint64_t size, std::shared_ptr<MemSlice>& slice) noexcept
+@@ -370,8 +369,12 @@ Result AclMemSegmentDevice::ReleaseSliceMemory(const std::shared_ptr<MemSlice>&
+         SHM_LOG_ERROR("input slice(magic:" << std::hex << slice->magic_ << ") not match.");
+         return ACLSHMEM_INVALID_PARAM;
+     }
+-    auto res = aclrtUnmapMem(reinterpret_cast<void*>(slice->vAddress_));
+-    SHM_LOG_INFO("unmap slice(idx:" << slice->index_ << "), size: " << slice->size_ << " return:" << res);
++    if (pos->second.mapped) {
++        ACLSHMEM_CHECK_RET(
++            aclrtUnmapMem(reinterpret_cast<void*>(slice->vAddress_)), "Failed to unmap local slice",
++            ACLSHMEM_DL_FUNC_FAILED);
++        pos->second.mapped = false;
++    }
+
+     slices_.erase(pos);
+     return ACLSHMEM_SUCCESS;
+@@ -744,13 +747,11 @@ Result AclMemSegmentDevice::Unmap() noexcept
+         SHM_LOG_INFO("no need to share, skip unmap");
+         return ACLSHMEM_SUCCESS;
+     }
+-    for (auto va : mappedMem_) {
+-        int32_t ret = aclrtUnmapMem(reinterpret_cast<void*>(va));
+-        if (ret != 0) {
+-            SHM_LOG_ERROR("aclrtUnmapMem memory failed:" << ret);
+-        }
++    while (!mappedMem_.empty()) {
++        const auto mapping = mappedMem_.begin();
++        ACLSHMEM_CHECK_RET(aclrtUnmapMem(reinterpret_cast<void*>(*mapping)));
++        mappedMem_.erase(mapping);
+     }
+-    mappedMem_.clear();
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -808,11 +809,14 @@ bool AclMemSegmentDevice::MemoryInRange(const void* begin, uint64_t size) const
+     if (options_.userBufferHeapInput != nullptr) {
+         return ResolveUserBufferHeapRange(begin, size, nullptr, nullptr);
+     }
+-    if (begin < globalVirtualAddress_) {
++    const auto begin_addr = reinterpret_cast<uintptr_t>(begin);
++    const auto base_addr = reinterpret_cast<uintptr_t>(globalVirtualAddress_);
++    if (begin_addr < base_addr) {
+         return false;
+     }
+
+-    if (static_cast<const uint8_t*>(begin) + size >= globalVirtualAddress_ + totalVirtualSize_) {
++    const uint64_t offset = static_cast<uint64_t>(begin_addr - base_addr);
++    if (size > totalVirtualSize_ || offset > totalVirtualSize_ - size) {
+         return false;
+     }
+
+@@ -870,9 +874,9 @@ void AclMemSegmentDevice::UnmapUserBufferTarget(uint64_t target, Result& firstEr
+     if (position != mappedMem_.end()) {
+         if (aclrtUnmapMem(reinterpret_cast<void*>(target)) != ACL_SUCCESS) {
+             recordError(ACLSHMEM_DL_FUNC_FAILED);
+-        } else {
+-            mappedMem_.erase(position);
++            return;
+         }
++        mappedMem_.erase(position);
+     }
+     auto imported = retainedImportedHandles_.find(target);
+     if (imported != retainedImportedHandles_.end()) {
+@@ -886,7 +890,7 @@ void AclMemSegmentDevice::UnmapUserBufferTarget(uint64_t target, Result& firstEr
+
+ void AclMemSegmentDevice::UnmapUserBufferRank(uint32_t rank, size_t wireCount, Result& firstError) noexcept
+ {
+-    if (rank >= reservedVirtualAddresses_.size()) {
++    if (rank >= reservedVirtualAddresses_.size() || reservedVirtualAddresses_[rank] == 0) {
+         return;
+     }
+     for (size_t segment = wireCount; segment > 0; --segment) {
+@@ -907,7 +911,7 @@ void AclMemSegmentDevice::ReleaseUserBufferLocalHandle(Result& firstError) noexc
+     }
+ }
+
+-void AclMemSegmentDevice::ReleaseUserBufferAddresses(Result& firstError) noexcept
++void AclMemSegmentDevice::ReleaseReservedAddresses(Result& firstError) noexcept
+ {
+     if (!reservedVirtualAddresses_.empty()) {
+         if (socType_ == AscendSocType::ASCEND_950) {
+@@ -952,6 +956,7 @@ Result AclMemSegmentDevice::ReleaseUserBufferHeapResources() noexcept
+         }
+     }
+     UnmapUserBufferRank(options_.rankId, wireCount, firstError);
++    ACLSHMEM_CHECK_RET(firstError);
+
+     slices_.clear();
+     allocatedSize_ = 0;
+@@ -959,41 +964,38 @@ Result AclMemSegmentDevice::ReleaseUserBufferHeapResources() noexcept
+     imports_.clear();
+     importMap_.clear();
+     ReleaseUserBufferLocalHandle(firstError);
+-    ReleaseUserBufferAddresses(firstError);
++    ACLSHMEM_CHECK_RET(firstError);
++    ReleaseReservedAddresses(firstError);
++    ACLSHMEM_CHECK_RET(firstError);
+     globalVirtualAddress_ = nullptr;
+     totalVirtualSize_ = 0;
+     return firstError;
+ }
+
+-void AclMemSegmentDevice::FreeMemory() noexcept
++Result AclMemSegmentDevice::FreeMemory() noexcept
+ {
++    Result firstError = ACLSHMEM_SUCCESS;
+     while (!slices_.empty()) {
+         auto slice = slices_.begin()->second.slice;
+-        ReleaseSliceMemory(slice);
++        ACLSHMEM_CHECK_RET(ReleaseSliceMemory(slice));
+     }
+
+     if (local_handle_ != nullptr) {
+         auto ret = aclrtFreePhysical(local_handle_);
+         if (ret != 0) {
+             SHM_LOG_ERROR("aclrtFreePhysical failed. ret: " << ret);
+-            return;
++            return ACLSHMEM_DL_FUNC_FAILED;
+         }
++        local_handle_ = nullptr;
+     }
+
+     allocatedSize_ = 0;
+     sliceCount_ = 0;
+-    if (globalVirtualAddress_ != nullptr) {
+-        if (socType_ == AscendSocType::ASCEND_950 && !reservedVirtualAddresses_.empty()) {
+-            aclrtReleaseMemAddress(reinterpret_cast<void*>(reservedVirtualAddresses_[0]));
+-        } else {
+-            for (auto reserved : reservedVirtualAddresses_) {
+-                aclrtReleaseMemAddress(reinterpret_cast<void*>(reserved));
+-            }
+-        }
+-        reservedVirtualAddresses_.clear();
+-        totalVirtualSize_ = 0;
+-        globalVirtualAddress_ = nullptr;
+-    }
++    ReleaseReservedAddresses(firstError);
++    ACLSHMEM_CHECK_RET(firstError);
++    totalVirtualSize_ = 0;
++    globalVirtualAddress_ = nullptr;
++    return ACLSHMEM_SUCCESS;
+ }
+
+ bool AclMemSegmentDevice::CanMapRemote(const HbmExportInfo& rmi) noexcept
+diff --git a/src/host/mem/heap/hybm_device_mem_segment.h b/src/host/mem/heap/hybm_device_mem_segment.h
+index 8a2acab..cbb7127 100644
+--- a/src/host/mem/heap/hybm_device_mem_segment.h
++++ b/src/host/mem/heap/hybm_device_mem_segment.h
+@@ -102,7 +102,7 @@ public:
+     static void LogUnreachableSummary(uint32_t unreachableCnt, bool anySuspicious) noexcept;
+
+ protected:
+-    void FreeMemory() noexcept;
++    Result FreeMemory() noexcept;
+     Result SetMemAccess() noexcept;
+     Result FindAvaliableVirtualAddr(uint64_t size, uint64_t& baseVa) noexcept;
+     Result ReserveEachPeMemorySpace(size_t reserveAlignedSize, size_t totalReservedSize, uint64_t expectSt) noexcept;
+@@ -150,7 +150,7 @@ public:
+     static void GetDeviceInfo(uint32_t& sdId, uint32_t& serverId, uint32_t& superPodId) noexcept;
+
+ protected:
+-    void FreeMemory() noexcept;
++    Result FreeMemory() noexcept;
+     Result SetMemAccess() noexcept;
+     Result FindAvaliableVirtualAddr(uint64_t size, uint64_t& baseVa) noexcept;
+     Result ReserveEachPeMemorySpace(size_t reserveAlignedSize, size_t totalReservedSize, uint64_t expectSt) noexcept;
+@@ -163,7 +163,7 @@ private:
+     void UnmapUserBufferTarget(uint64_t target, Result& firstError) noexcept;
+     void UnmapUserBufferRank(uint32_t rank, size_t wireCount, Result& firstError) noexcept;
+     void ReleaseUserBufferLocalHandle(Result& firstError) noexcept;
+-    void ReleaseUserBufferAddresses(Result& firstError) noexcept;
++    void ReleaseReservedAddresses(Result& firstError) noexcept;
+     bool ResolveUserBufferHeapRange(
+         const void* address, uint64_t length, uint32_t* rankId, uint32_t* segmentIndex) const noexcept;
+     uint64_t ExternalBytes() const noexcept;
+diff --git a/src/host/mem/heap/hybm_drv_device_mem_segment.cpp b/src/host/mem/heap/hybm_drv_device_mem_segment.cpp
+index 29eedef..b73e6ea 100644
+--- a/src/host/mem/heap/hybm_drv_device_mem_segment.cpp
++++ b/src/host/mem/heap/hybm_drv_device_mem_segment.cpp
+@@ -79,8 +79,7 @@ Result MemSegmentDevice::ReserveMemorySpace(void** address) noexcept
+ Result MemSegmentDevice::UnReserveMemorySpace() noexcept
+ {
+     SHM_LOG_INFO("un-reserve memory space.");
+-    FreeMemory();
+-    return ACLSHMEM_SUCCESS;
++    return FreeMemory();
+ }
+
+ Result MemSegmentDevice::FindAvaliableVirtualAddr(uint64_t size, uint64_t& baseVa) noexcept
+@@ -145,6 +144,7 @@ Result MemSegmentDevice::ReleaseSliceMemory(const std::shared_ptr<MemSlice>& sli
+
+     auto res = drv::HalGvaFree(slice->vAddress_, slice->size_);
+     SHM_LOG_INFO("free slice(idx:" << slice->index_ << "), size: " << slice->size_ << " return:" << res);
++    ACLSHMEM_CHECK_RET(res);
+
+     slices_.erase(pos);
+     return ACLSHMEM_SUCCESS;
+@@ -329,13 +329,11 @@ Result MemSegmentDevice::Mmap() noexcept
+
+ Result MemSegmentDevice::Unmap() noexcept
+ {
+-    for (auto va : mappedMem_) {
+-        int32_t ret = drv::HalGvaClose(va, 0);
+-        if (ret != 0) {
+-            SHM_LOG_ERROR("HalGvaClose memory failed:" << ret);
+-        }
++    while (!mappedMem_.empty()) {
++        const auto mapping = mappedMem_.begin();
++        ACLSHMEM_CHECK_RET(drv::HalGvaClose(*mapping, 0));
++        mappedMem_.erase(mapping);
+     }
+-    mappedMem_.clear();
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -386,31 +384,34 @@ std::shared_ptr<MemSlice> MemSegmentDevice::GetMemSlice(hybm_mem_slice_t slice)
+
+ bool MemSegmentDevice::MemoryInRange(const void* begin, uint64_t size) const noexcept
+ {
+-    if (begin < globalVirtualAddress_) {
++    const auto begin_addr = reinterpret_cast<uintptr_t>(begin);
++    const auto base_addr = reinterpret_cast<uintptr_t>(globalVirtualAddress_);
++    if (begin_addr < base_addr) {
+         return false;
+     }
+
+-    if (static_cast<const uint8_t*>(begin) + size >= globalVirtualAddress_ + totalVirtualSize_) {
++    const uint64_t offset = static_cast<uint64_t>(begin_addr - base_addr);
++    if (size > totalVirtualSize_ || offset > totalVirtualSize_ - size) {
+         return false;
+     }
+
+     return true;
+ }
+
+-void MemSegmentDevice::FreeMemory() noexcept
++Result MemSegmentDevice::FreeMemory() noexcept
+ {
+     while (!slices_.empty()) {
+         auto slice = slices_.begin()->second.slice;
+-        ReleaseSliceMemory(slice);
++        ACLSHMEM_CHECK_RET(ReleaseSliceMemory(slice));
+     }
+
+     allocatedSize_ = 0;
+     sliceCount_ = 0;
+     if (globalVirtualAddress_ != nullptr) {
+-        for (auto reserved : reservedVirtualAddresses_) {
+-            auto ret = drv::HalGvaUnreserveMemory((uint64_t)reserved);
+-            if (ret != 0) {
+-                SHM_LOG_ERROR("HalGvaUnreserveMemory failed: " << ret);
++        for (auto& reserved : reservedVirtualAddresses_) {
++            if (reserved != 0) {
++                ACLSHMEM_CHECK_RET(drv::HalGvaUnreserveMemory(static_cast<uint64_t>(reserved)));
++                reserved = 0;
+             }
+         }
+
+@@ -418,6 +419,7 @@ void MemSegmentDevice::FreeMemory() noexcept
+         totalVirtualSize_ = 0;
+         globalVirtualAddress_ = nullptr;
+     }
++    return ACLSHMEM_SUCCESS;
+ }
+
+ bool MemSegmentDevice::CanMapRemote(const HbmExportInfo& rmi) noexcept
+diff --git a/src/host/mem/heap/hybm_mem_segment.h b/src/host/mem/heap/hybm_mem_segment.h
+index adad3bc..69b277d 100644
+--- a/src/host/mem/heap/hybm_mem_segment.h
++++ b/src/host/mem/heap/hybm_mem_segment.h
+@@ -27,6 +27,7 @@ class MemSegment;
+ using MemSegmentPtr = std::shared_ptr<MemSegment>;
+
+ struct MemSliceStatus {
++    bool mapped = true;
+     std::shared_ptr<MemSlice> slice;
+     void* handle;
+
+diff --git a/src/host/mem/heap/hybm_vmm_based_segment.cpp b/src/host/mem/heap/hybm_vmm_based_segment.cpp
+index 8d9de98..9977488 100644
+--- a/src/host/mem/heap/hybm_vmm_based_segment.cpp
++++ b/src/host/mem/heap/hybm_vmm_based_segment.cpp
+@@ -75,6 +75,7 @@ Result HybmVmmBasedSegment::ReserveEachPeMemorySpace(
+             currentAddr += reserveAlignedSize;
+         }
+         singleReservation_ = true;
++        totalVirtualSize_ = totalReservedSize;
+         return ACLSHMEM_SUCCESS;
+     }
+
+@@ -140,15 +141,18 @@ Result HybmVmmBasedSegment::UnReserveMemorySpace() noexcept
+ {
+     while (!slices_.empty()) {
+         auto slice = slices_.begin()->second.slice;
+-        ReleaseSliceMemory(slice);
++        ACLSHMEM_CHECK_RET(ReleaseSliceMemory(slice));
+     }
+     allocatedSize_ = 0;
+     sliceCount_ = 0;
+     if (singleReservation_ && !reservedVirtualAddresses_.empty()) {
+-        DlAclApi::AclrtReleaseMemAddress(reinterpret_cast<void*>(reservedVirtualAddresses_[0]));
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtReleaseMemAddress(reinterpret_cast<void*>(reservedVirtualAddresses_[0])));
+     } else {
+         for (auto& va : reservedVirtualAddresses_) {
+-            DlAclApi::AclrtReleaseMemAddress(reinterpret_cast<void*>(va));
++            if (va != 0) {
++                ACLSHMEM_CHECK_RET(DlAclApi::AclrtReleaseMemAddress(reinterpret_cast<void*>(va)));
++                va = 0;
++            }
+         }
+     }
+     reservedVirtualAddresses_.clear();
+@@ -184,21 +188,21 @@ Result HybmVmmBasedSegment::AllocLocalMemory(uint64_t size, std::shared_ptr<MemS
+     allocatedSize_ += size;
+     slice = std::make_shared<MemSlice>(sliceCount_++, MEM_TYPE_DEVICE_HBM, MEM_PT_TYPE_GVM, allocAddr, size);
+     SHM_ASSERT_RETURN(slice != nullptr, ACLSHMEM_MALLOC_FAILED);
+-    slices_.emplace(slice->index_, MemSliceStatus(slice, reinterpret_cast<void*>(handle)));
++    auto& status = slices_.emplace(slice->index_, MemSliceStatus(slice, reinterpret_cast<void*>(handle))).first->second;
++    status.mapped = false;
+
+     MemShareHandle sHandle = {};
+     ret = ExportInner(slice, sHandle);
+     if (ret != ACLSHMEM_SUCCESS) {
+         SHM_LOG_ERROR("export failed: " << ret);
+-        DlHalApi::HalMemRelease(handle);
+         return ACLSHMEM_INNER_ERROR;
+     }
+     ret = DlHalApi::HalMemMap(reinterpret_cast<void*>(allocAddr), size, 0, handle, 0);
+     if (ret != ACLSHMEM_SUCCESS) {
+         SHM_LOG_ERROR("HalMemMap failed: " << ret);
+-        DlHalApi::HalMemRelease(handle);
+         return ACLSHMEM_DL_FUNC_FAILED;
+     }
++    status.mapped = true;
+     SHM_LOG_DEBUG("alloc mem success, addr:0x" << std::hex << allocAddr << " size:0x" << size);
+     return ACLSHMEM_SUCCESS;
+ }
+@@ -225,11 +229,11 @@ Result HybmVmmBasedSegment::ReleaseSliceMemory(const std::shared_ptr<MemSlice>&
+         return ACLSHMEM_INVALID_PARAM;
+     }
+
+-    auto res = DlHalApi::HalMemUnmap(reinterpret_cast<void*>(slice->vAddress_));
+-    SHM_LOG_INFO("unmap slice(idx:" << slice->index_ << "), size: " << slice->size_ << " return:" << res);
+-
+-    res = DlHalApi::HalMemRelease(reinterpret_cast<drv_mem_handle_t*>(pos->second.handle));
+-    SHM_LOG_INFO("release slice(idx:" << slice->index_ << "), size: " << slice->size_ << " return:" << res);
++    if (pos->second.mapped) {
++        ACLSHMEM_CHECK_RET(DlHalApi::HalMemUnmap(reinterpret_cast<void*>(slice->vAddress_)));
++        pos->second.mapped = false;
++    }
++    ACLSHMEM_CHECK_RET(DlHalApi::HalMemRelease(reinterpret_cast<drv_mem_handle_t*>(pos->second.handle)));
+
+     slices_.erase(pos);
+     return ACLSHMEM_SUCCESS;
+@@ -383,7 +387,9 @@ Result HybmVmmBasedSegment::Mmap() noexcept
+         }
+
+         auto remoteAddress = reservedVirtualAddresses_[im.rankId];
+-        if (mappedMem_.find(remoteAddress) != mappedMem_.end()) {
++        auto existing = mappedMem_.find(remoteAddress);
++        if (existing != mappedMem_.end()) {
++            SHM_VALIDATE_RETURN(existing->second.mapped, "remote mapping cleanup is pending", ACLSHMEM_INNER_ERROR);
+             SHM_LOG_INFO("remote slice on rank(" << im.rankId << ") has maped: " << (void*)remoteAddress);
+             continue;
+         }
+@@ -403,18 +409,27 @@ Result HybmVmmBasedSegment::Mmap() noexcept
+             "HalMemImport memory failed:" << ret << " local sdid:" << sdid_ << " remote ssid:" << im.sdid,
+             ACLSHMEM_INNER_ERROR);
+
++        auto& mapping = mappedMem_.emplace(remoteAddress, ImportedMapping{handle, false}).first->second;
+         ret = DlHalApi::HalMemMap(reinterpret_cast<void*>(remoteAddress), im.size, 0, handle, 0);
+         if (ret != ACLSHMEM_SUCCESS) {
+             SHM_LOG_ERROR("HalMemMap memory failed:" << ret);
+-            DlHalApi::HalMemRelease(handle);
+             return ACLSHMEM_INNER_ERROR;
+         }
+-        mappedMem_.emplace(remoteAddress, handle);
++        mapping.mapped = true;
+     }
+     imports_.clear();
+     return ACLSHMEM_SUCCESS;
+ }
+
++Result HybmVmmBasedSegment::ReleaseImportedMapping(uint64_t address, ImportedMapping& mapping) noexcept
++{
++    if (mapping.mapped) {
++        ACLSHMEM_CHECK_RET(DlHalApi::HalMemUnmap(reinterpret_cast<void*>(address)));
++        mapping.mapped = false;
++    }
++    return DlHalApi::HalMemRelease(mapping.handle);
++}
++
+ Result HybmVmmBasedSegment::Unmap() noexcept
+ {
+     if (!options_.shared) {
+@@ -422,11 +437,11 @@ Result HybmVmmBasedSegment::Unmap() noexcept
+         return ACLSHMEM_SUCCESS;
+     }
+
+-    for (auto pd : mappedMem_) {
+-        DlHalApi::HalMemUnmap(reinterpret_cast<void*>(pd.first));
+-        DlHalApi::HalMemRelease(pd.second);
++    while (!mappedMem_.empty()) {
++        const auto mapping = mappedMem_.begin();
++        ACLSHMEM_CHECK_RET(ReleaseImportedMapping(mapping->first, mapping->second));
++        mappedMem_.erase(mapping);
+     }
+-    mappedMem_.clear();
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -446,15 +461,9 @@ Result HybmVmmBasedSegment::RemoveImported(const std::vector<uint32_t>& ranks) n
+     for (auto& rank : ranks) {
+         uint64_t addr = reinterpret_cast<uint64_t>(globalVirtualAddress_) + reserveAlignedSize * rank;
+         auto it = mappedMem_.lower_bound(addr);
+-        auto st = it;
+         while (it != mappedMem_.end() && (*it).first < addr + reserveAlignedSize) {
+-            DlHalApi::HalMemUnmap(reinterpret_cast<void*>((*it).first));
+-            DlHalApi::HalMemRelease((*it).second);
+-            it++;
+-        }
+-
+-        if (st != it) {
+-            mappedMem_.erase(st, it);
++            ACLSHMEM_CHECK_RET(ReleaseImportedMapping(it->first, it->second));
++            it = mappedMem_.erase(it);
+         }
+     }
+     return ACLSHMEM_SUCCESS;
+diff --git a/src/host/mem/heap/hybm_vmm_based_segment.h b/src/host/mem/heap/hybm_vmm_based_segment.h
+index 25e609b..3cb826c 100644
+--- a/src/host/mem/heap/hybm_vmm_based_segment.h
++++ b/src/host/mem/heap/hybm_vmm_based_segment.h
+@@ -72,7 +72,12 @@ private:
+
+     std::map<uint16_t, MemSliceStatus> slices_;
+     std::map<uint16_t, std::string> exportMap_;
+-    std::map<uint64_t, drv_mem_handle_t*> mappedMem_;
++    struct ImportedMapping {
++        drv_mem_handle_t* handle;
++        bool mapped = true;
++    };
++    static Result ReleaseImportedMapping(uint64_t address, ImportedMapping& mapping) noexcept;
++    std::map<uint64_t, ImportedMapping> mappedMem_;
+     std::map<uint16_t, MemExportInfo> importMap_;
+ };
+ } // namespace shm
+diff --git a/src/host/python_wrapper/pyshmem.cpp b/src/host/python_wrapper/pyshmem.cpp
+index 1366b8e..155f4ba 100644
+--- a/src/host/python_wrapper/pyshmem.cpp
++++ b/src/host/python_wrapper/pyshmem.cpp
+@@ -236,6 +236,10 @@ void DefineShmemAttr(py::module_& m)
+         .value("MPI", ACLSHMEMX_INIT_WITH_MPI)
+         .value("UNIQUEID", ACLSHMEMX_INIT_WITH_UNIQUEID);
+
++    py::enum_<aclshmemx_resume_mode_t>(m, "ResumeMode")
++        .value("KEEP_LINK", ACLSHMEMX_RESUME_KEEP_LINK)
++        .value("RECONNECT", ACLSHMEMX_RESUME_RECONNECT);
++
+     py::enum_<data_op_engine_type_t>(m, "OpEngineType")
+         .value("MTE", ACLSHMEM_DATA_OP_MTE)
+         .value("SDMA", ACLSHMEM_DATA_OP_SDMA)
+@@ -507,6 +511,31 @@ Arguments:
+     instance_id(int): Instance ID to finalize. Must be in range [0, 254].
+     )");
+
++    m.def(
++        "aclshmemx_abort", &aclshmemx_abort, py::call_guard<py::gil_scoped_release>(),
++        R"(
++Release the active local instance without collective synchronization.
++
++Select the instance first and serialize selection and abort with other active-instance operations.
++Use non-MPI bootstrap, keep the device context current, and ensure that application work and peer
++access to the heap have stopped. Abort forcibly destroys the default stream. If local cleanup fails,
++retry abort for the same instance before reinitializing; a bootstrap shutdown error may be returned
++when the context has already been retired. Returns the native status code.
++    )");
++
++    m.def(
++        "aclshmemx_resume", &aclshmemx_resume, py::call_guard<py::gil_scoped_release>(), py::arg("mode"),
++        R"(
++Collectively rebuild the active instance's data channels.
++
++All PEs must stop submissions, isolate old computation and communication, keep retained mappings valid,
++and select the same instance and mode in matching order. Serialize instance selection and resume with
++other active-instance operations. ResumeMode.RECONNECT preserves symmetric allocations and teams on
++success. ResumeMode.KEEP_LINK is reserved and returns ACLSHMEM_NOT_SUPPORTED. Keep submissions frozen
++until all related instances and libraries succeed. On failure, keep submissions frozen and finalize the
++affected initialized instance on all PEs. Returns the native status code.
++    )");
++
+     m.def(
+         "aclshmemx_set_qp_num", &aclshmemx_set_qp_num, py::call_guard<py::gil_scoped_release>(), py::arg("engine"),
+         py::arg("qp_num"), R"(
+diff --git a/src/host/recovery/mte_resume.cpp b/src/host/recovery/mte_resume.cpp
+new file mode 100644
+index 0000000..347b41d
+--- /dev/null
++++ b/src/host/recovery/mte_resume.cpp
+@@ -0,0 +1,148 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++#include "recovery/mte_resume.h"
++
++#include <cstddef>
++
++#include "dl_acl_api.h"
++#include "entity/mem_entity_def.h"
++#include "entity/mem_entity_entry.h"
++#include "entity/mem_entity_factory.h"
++#include "init/shmemi_init.h"
++#include "shmemi_host_common.h"
++#include "team/shmemi_team.h"
++
++namespace shm {
++namespace recovery {
++
++static bool hybm_check_address_in_entity(hybm_entity_t handle, const void* ptr, uint64_t length)
++{
++    auto entity = MemEntityFactory::Instance().FindEngineByPtr(handle);
++    return entity && entity->CheckAddressInEntity(ptr, length);
++}
++
++int32_t validate_mte_for_resume(
++    uint64_t instance_id, const aclshmem_device_host_state_t& state, const aclshmem_host_state_t& host_state,
++    const entity_member* entity_elem)
++{
++    if (entity_elem == nullptr || entity_elem->hbm_entity == nullptr || entity_elem->hbm_gva == nullptr) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " missing HBM entity or GVA mapping.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (state.heap_base == nullptr || state.heap_size == 0U || state.npes <= 0 || state.npes > ACLSHMEM_MAX_PES ||
++        state.mype < 0 || state.mype >= state.npes) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " invalid heap or rank metadata.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (state.sync_pool == 0U || state.sync_counter == 0U || state.core_sync_pool == 0U ||
++        state.core_sync_counter == 0U || state.signal_addr == 0U) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " library-private sync/signal buffers invalid.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    // Confirm local default stream is quiesced before inspecting/mutating state.
++    if (host_state.default_stream != nullptr) {
++        const int32_t sync_ret = DlAclApi::AclrtSynchronizeStream(host_state.default_stream);
++        if (sync_ret != ACLSHMEM_SUCCESS) {
++            SHM_LOG_ERROR(
++                "[RESUME][MTE] instance=" << instance_id
++                                          << " default stream synchronize failed before resume, ret=" << sync_ret);
++            return ACLSHMEM_INNER_ERROR;
++        }
++    }
++
++    // Check the recorded local heap address range; mapping validity is a caller precondition.
++    // For user-buffer heaps (multi-segment layout), validate each registered user segment and the
++    // library-owned tail segment (containing sync_pool) individually since ResolveUserBufferHeapRange
++    // requires each query to stay within a single segment.
++    if (entity_elem->user_buffer_heap_input != nullptr) {
++        const auto* base_bytes = static_cast<const uint8_t*>(state.heap_base);
++        for (const auto& entry : entity_elem->user_buffer_heap_input->entries) {
++            if (entry.size == 0U || entry.segment_offset > state.heap_size ||
++                entry.size > state.heap_size - entry.segment_offset ||
++                !hybm_check_address_in_entity(entity_elem->hbm_entity, base_bytes + entry.segment_offset, entry.size)) {
++                SHM_LOG_ERROR(
++                    "[RESUME][MTE] instance=" << instance_id << " user-buffer segment no longer valid in entity.");
++                return ACLSHMEM_INNER_ERROR;
++            }
++        }
++        const size_t signal_bytes = aclshmemi_signal_region_size();
++        if (!hybm_check_address_in_entity(
++                entity_elem->hbm_entity, reinterpret_cast<const void*>(state.sync_pool), SYNC_POOL_SIZE) ||
++            !hybm_check_address_in_entity(
++                entity_elem->hbm_entity, reinterpret_cast<const void*>(state.sync_counter), SYNC_COUNTERS_SIZE) ||
++            !hybm_check_address_in_entity(
++                entity_elem->hbm_entity, reinterpret_cast<const void*>(state.signal_addr), signal_bytes)) {
++            SHM_LOG_ERROR(
++                "[RESUME][MTE] instance=" << instance_id << " sync or signal range is invalid in user-buffer entity.");
++            return ACLSHMEM_INNER_ERROR;
++        }
++    } else if (!hybm_check_address_in_entity(entity_elem->hbm_entity, state.heap_base, state.heap_size)) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " local symmetric heap no longer valid in entity.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    // Check cached peer addresses are present; this does not prove their mappings remain valid.
++    if (state.p2p_device_heap_base == nullptr) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " p2p_device_heap_base table is null.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    for (int32_t pe = 0; pe < state.npes; ++pe) {
++        if ((state.topo_list[pe] & ACLSHMEM_TRANSPORT_MTE) == 0U) {
++            continue;
++        }
++        if (state.p2p_device_heap_base[pe] == nullptr) {
++            SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " missing P2P heap base for MTE peer=" << pe);
++            return ACLSHMEM_INNER_ERROR;
++        }
++    }
++
++    // The HBM entity owns both its ID and the runtime device metadata address.
++    auto entity = MemEntityFactory::Instance().FindEngineByPtr(entity_elem->hbm_entity);
++    if (!entity) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " HBM entity no longer exists.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    return entity->ValidateHybmDeviceInfo(static_cast<uint32_t>(state.mype), static_cast<uint32_t>(state.npes));
++}
++
++int32_t reset_mte_for_resume(
++    uint64_t instance_id, const aclshmem_device_host_state_t& state, const aclshmem_host_state_t& host_state)
++{
++    // Reset library-private team sync pool (both even and odd generation banks), sync counters,
++    // intra-NPU core sync pool/counter, and instance-0 team exchange rounds/buffer.
++    int32_t ret = aclshmemi_team_reset_for_resume(instance_id);
++    if (ret != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " failed to reset team sync state, ret=" << ret);
++        return ret;
++    }
++
++    // Reset library-private signal buffer to initial zero value.
++    const size_t signal_bytes = aclshmemi_signal_region_size();
++    ret = DlAclApi::AclrtMemset(reinterpret_cast<void*>(state.signal_addr), signal_bytes, 0, signal_bytes);
++    if (ret != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][MTE] instance=" << instance_id << " failed to reset signal_addr, ret=" << ret);
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    if (host_state.default_stream != nullptr) {
++        ret = DlAclApi::AclrtSynchronizeStream(host_state.default_stream);
++        if (ret != ACLSHMEM_SUCCESS) {
++            SHM_LOG_ERROR(
++                "[RESUME][MTE] instance=" << instance_id << " stream sync after MTE reset failed, ret=" << ret);
++            return ACLSHMEM_INNER_ERROR;
++        }
++    }
++
++    return ACLSHMEM_SUCCESS;
++}
++
++} // namespace recovery
++} // namespace shm
+diff --git a/src/host/recovery/mte_resume.h b/src/host/recovery/mte_resume.h
+new file mode 100644
+index 0000000..945b0a2
+--- /dev/null
++++ b/src/host/recovery/mte_resume.h
+@@ -0,0 +1,35 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++#ifndef ACLSHMEMI_RECOVERY_MTE_RESUME_H
++#define ACLSHMEMI_RECOVERY_MTE_RESUME_H
++
++#include <cstdint>
++
++#include "host/shmem_host_def.h"
++#include "host_device/shmem_common_types.h"
++#include "init/backends/shmemi_init_backend.h"
++
++namespace shm {
++namespace recovery {
++
++// Check recorded address ranges, cached peer bases and device metadata, and synchronize the private stream.
++// The caller must guarantee that retained mappings and memory remain valid and old work is isolated.
++int32_t validate_mte_for_resume(
++    uint64_t instance_id, const aclshmem_device_host_state_t& state, const aclshmem_host_state_t& host_state,
++    const entity_member* entity_elem);
++
++// Phase 2: reset library-private barrier/sync/signal slots and rounds to consistent initial values across all PEs.
++int32_t reset_mte_for_resume(
++    uint64_t instance_id, const aclshmem_device_host_state_t& state, const aclshmem_host_state_t& host_state);
++
++} // namespace recovery
++} // namespace shm
++
++#endif // ACLSHMEMI_RECOVERY_MTE_RESUME_H
+diff --git a/src/host/recovery/shmem_resume.cpp b/src/host/recovery/shmem_resume.cpp
+new file mode 100644
+index 0000000..d31f154
+--- /dev/null
++++ b/src/host/recovery/shmem_resume.cpp
+@@ -0,0 +1,266 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++#include "recovery/shmem_resume.h"
++
++#include <array>
++#include <new>
++#include <vector>
++#include "dl_acl_api.h"
++#include "entity/mem_entity_factory.h"
++#include "init/shmemi_init.h"
++#include "init/shmemi_user_buffer_heap.h"
++#include "recovery/mte_resume.h"
++#include "shmemi_host_common.h"
++#include "utils/exception/shmem_exception_report.h"
++
++namespace shm {
++namespace recovery {
++namespace {
++struct Proposal {
++    uint64_t instance;
++    uint32_t mode;
++    uint32_t engines;
++    uint32_t udma_qps;
++};
++
++struct Peer {
++    EntityExportInfo endpoint{};
++    SliceExportTransportKey key{};
++};
++
++struct UdmaRoute {
++    int32_t status;
++    uint32_t layer;
++};
++
++int32_t capture_udma_routes(uint64_t instance_id, uint32_t qp_count, std::vector<UdmaRoute>& routes)
++{
++    size_t index = 0;
++    for (int32_t peer = 0; peer < g_state.npes; ++peer) {
++        if (peer == g_state.mype) {
++            continue;
++        }
++        for (uint32_t qp = 0; qp < qp_count; ++qp) {
++            uint32_t layer = 0;
++            int32_t ret = init_manager->get_qp_net_layer(instance_id, ACLSHMEM_DATA_OP_UDMA, peer, qp, layer);
++            if (ret != ACLSHMEM_SUCCESS && ret != ACLSHMEM_INVALID_VALUE) {
++                return ret;
++            }
++            routes[index++] = {ret, ret == ACLSHMEM_SUCCESS ? layer : 0U};
++        }
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
++#if defined(ACLSHMEM_UNIT_TEST)
++thread_local RecoveryStatusHook g_recovery_status_hook = nullptr;
++#endif
++
++int32_t recovery_status_gate(const char* stage, int32_t status)
++{
++#if defined(ACLSHMEM_UNIT_TEST)
++    status = observe_recovery_stage_for_test(stage, status);
++#endif
++    const int32_t result = aclshmemi_collective_status_gate(public_resume_status(status), g_state.npes, &g_boot_handle);
++    if (result != ACLSHMEM_SUCCESS) {
++        SHM_LOG_ERROR("Reconnect stage " << stage << " failed, local=" << status << ", world=" << result);
++    }
++    return public_resume_status(result);
++}
++
++int32_t agree_recovery_plan(Proposal local)
++{
++    // Protected by the instance mutex. No allocation before the first collective.
++    static std::array<Proposal, ACLSHMEM_MAX_PES> proposals{};
++    if (g_boot_handle.allgather(&local, proposals.data(), sizeof(local), &g_boot_handle) != 0) {
++        return ACLSHMEM_BOOTSTRAP_ERROR;
++    }
++    for (int pe = 0; pe < g_state.npes; ++pe) {
++        const auto& other = proposals[pe];
++        if (other.instance != local.instance || other.mode != local.mode || other.engines != local.engines ||
++            other.udma_qps != local.udma_qps) {
++            return ACLSHMEM_INVALID_PARAM;
++        }
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
++int32_t prepare_reconnect_peers(const std::vector<Peer>& peers, transport::HybmTransPrepareOptions& options)
++try {
++    for (size_t rank = 0; rank < peers.size(); ++rank) {
++        const auto& peer = peers[rank];
++        if (peer.endpoint.rankId != rank || peer.key.rankId != rank || !peer.key.address ||
++            peer.endpoint.version != EXPORT_INFO_VERSION || peer.endpoint.magic != ENTITY_EXPORT_INFO_MAGIC ||
++            peer.key.magic != HBM_SLICE_EXPORT_INFO_MAGIC || peer.endpoint.nic[sizeof(peer.endpoint.nic) - 1] != 0) {
++            return ACLSHMEM_INNER_ERROR;
++        }
++        auto& target = options.options[rank];
++        target.nic = peer.endpoint.nic;
++        target.role = static_cast<hybm_role_type>(peer.endpoint.role);
++        target.memKeys.emplace_back(peer.key.key);
++    }
++    return ACLSHMEM_SUCCESS;
++} catch (const std::bad_alloc&) {
++    return ACLSHMEM_MALLOC_FAILED;
++}
++
++int32_t rebuild_transport(MemEntityDefault& entity, hybm_mem_slice_t slice, std::vector<Peer>& peers)
++{
++    ACLSHMEM_CHECK_RET(recovery_status_gate("retire", entity.CloseTransport()));
++    ACLSHMEM_CHECK_RET(recovery_status_gate("create", entity.PrepareTransportForReconnect(slice)));
++    Peer local{};
++    ACLSHMEM_CHECK_RET(recovery_status_gate("register", entity.ReopenTransport(slice, local.endpoint, local.key)));
++    if (g_boot_handle.allgather(&local, peers.data(), sizeof(local), &g_boot_handle) != 0) {
++        return ACLSHMEM_BOOTSTRAP_ERROR;
++    }
++    transport::HybmTransPrepareOptions options;
++    ACLSHMEM_CHECK_RET(recovery_status_gate("exchange", prepare_reconnect_peers(peers, options)));
++    return recovery_status_gate("connect", entity.ConnectTransport(options));
++}
++
++int32_t publish_recovery_state(MemEntityDefault& entity, const entity_member& elem, bool network)
++{
++    (void)elem;
++    if (network) {
++        ACLSHMEM_CHECK_RET(entity.PublishTransport());
++    }
++    ACLSHMEM_CHECK_RET(update_device_state());
++    if (g_state_host.default_stream != nullptr) {
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtSynchronizeStream(g_state_host.default_stream));
++    }
++    return ACLSHMEM_SUCCESS;
++}
++} // namespace
++
++#if defined(ACLSHMEM_UNIT_TEST)
++void set_recovery_status_hook_for_test(RecoveryStatusHook hook) { g_recovery_status_hook = hook; }
++
++int32_t observe_recovery_stage_for_test(const char* stage, int32_t status)
++{
++    return g_recovery_status_hook ? g_recovery_status_hook(stage, status) : status;
++}
++#endif
++
++int32_t public_resume_status(int32_t status)
++{
++    switch (status) {
++        case ACLSHMEM_SUCCESS:
++        case ACLSHMEM_INVALID_PARAM:
++        case ACLSHMEM_INVALID_VALUE:
++        case ACLSHMEM_SMEM_ERROR:
++        case ACLSHMEM_INNER_ERROR:
++        case ACLSHMEM_NOT_INITED:
++        case ACLSHMEM_BOOTSTRAP_ERROR:
++        case ACLSHMEM_TIMEOUT_ERROR:
++        case ACLSHMEM_MALLOC_FAILED:
++        case ACLSHMEM_DL_FUNC_FAILED:
++        case ACLSHMEM_INNER_TIMEOUT:
++        case ACLSHMEM_UNDER_API_UNLOAD:
++        case ACLSHMEM_NOT_SUPPORTED:
++            return status;
++        default:
++            return ACLSHMEM_INNER_ERROR;
++    }
++}
++
++int32_t reconnect_locked(ResumeState& state, aclshmemx_resume_mode_t mode)
++{
++    if (!g_boot_handle.allgather || g_boot_handle.npes != g_state.npes || g_state.npes <= 0 ||
++        g_state.npes > ACLSHMEM_MAX_PES) {
++        return ACLSHMEM_BOOTSTRAP_ERROR;
++    }
++    const auto id = g_instance_ctx->id;
++    const auto* elem = init_manager->get_entity_member(id);
++    const uint32_t engines = elem ? elem->enabled_engine_mask : 0U;
++    const uint32_t udma_qps = elem && (engines & ACLSHMEM_DATA_OP_UDMA) ? elem->udma_qp_config.qpNum : 0U;
++    ACLSHMEM_CHECK_RET(agree_recovery_plan({id, static_cast<uint32_t>(mode), engines, udma_qps}));
++    if (mode != ACLSHMEMX_RESUME_RECONNECT) {
++        return ACLSHMEM_NOT_SUPPORTED;
++    }
++    const bool network = g_state.npes > 1 && (engines & (ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE));
++    auto entity = elem ? MemEntityFactory::Instance().FindEngineByPtr(elem->hbm_entity) : nullptr;
++    int32_t status = ACLSHMEM_SUCCESS;
++    if (!entity || !elem->entity_device_state || state.retired) {
++        status = ACLSHMEM_INNER_ERROR;
++    } else if (
++        (engines & ACLSHMEM_DATA_OP_SDMA) || (id && (engines & ACLSHMEM_DATA_OP_ROCE)) ||
++        // D2H reserves an empty entity at init. Only a materialized host slice has its own live channels.
++        (network && (!elem->hbm_slice || elem->user_buffer_heap_input || elem->dram_slice))) {
++        status = ACLSHMEM_NOT_SUPPORTED;
++    }
++    ACLSHMEM_CHECK_RET(recovery_status_gate("state", status));
++
++    std::vector<Peer> peers;
++    std::vector<UdmaRoute> previous_routes;
++    std::vector<UdmaRoute> new_routes;
++    try {
++        if (network) {
++            peers.resize(g_state.npes);
++        }
++        if (network && (engines & ACLSHMEM_DATA_OP_UDMA)) {
++            const auto count = static_cast<size_t>(g_state.npes - 1) * elem->udma_qp_config.qpNum;
++            previous_routes.resize(count);
++            new_routes.resize(count);
++            status = capture_udma_routes(id, elem->udma_qp_config.qpNum, previous_routes);
++        }
++        if (status == ACLSHMEM_SUCCESS) {
++            status = validate_mte_for_resume(id, g_state, g_state_host, elem);
++        }
++    } catch (const std::bad_alloc&) {
++        status = ACLSHMEM_MALLOC_FAILED;
++    }
++    ACLSHMEM_CHECK_RET(recovery_status_gate("precheck", status));
++
++    // The report path holds this lock while dereferencing device metadata. Withdraw
++    // both addresses before retiring any transport resource and keep reports blocked
++    // until publication or failure, including on every early return.
++    std::lock_guard<std::mutex> report_lock(aclshmemi_exception_report_mutex());
++    if (network) {
++        aclshmemi_exception_report_set_udma_info_address(0);
++        g_state.qp_info = 0;
++    }
++    // From here a partial failure requires finalization. Never issue a second destroy on retry.
++    state.retired = true;
++    if (network) {
++        ACLSHMEM_CHECK_RET(rebuild_transport(*entity, elem->hbm_slice, peers));
++    }
++    if (network && (engines & ACLSHMEM_DATA_OP_UDMA)) {
++        status = capture_udma_routes(id, elem->udma_qp_config.qpNum, new_routes);
++        if (status == ACLSHMEM_SUCCESS) {
++            bool needs_udma_info = false;
++            for (size_t i = 0; i < previous_routes.size(); ++i) {
++                if (previous_routes[i].status != new_routes[i].status ||
++                    previous_routes[i].layer != new_routes[i].layer) {
++                    const size_t peer_ordinal = i / udma_qps;
++                    const size_t peer =
++                        peer_ordinal >= static_cast<size_t>(g_state.mype) ? peer_ordinal + 1 : peer_ordinal;
++                    SHM_LOG_ERROR(
++                        "Reconnect route changed: instance="
++                        << id << ", peer=" << peer << ", qp=" << (i % udma_qps)
++                        << ", old status=" << previous_routes[i].status << ", new status=" << new_routes[i].status
++                        << ", old layer=" << previous_routes[i].layer << ", new layer=" << new_routes[i].layer);
++                    status = ACLSHMEM_INNER_ERROR;
++                    break;
++                }
++                needs_udma_info |= new_routes[i].status == ACLSHMEM_SUCCESS;
++            }
++            if (status == ACLSHMEM_SUCCESS && needs_udma_info && !entity->HasUdmaTransportInfo()) {
++                status = ACLSHMEM_INNER_ERROR;
++            }
++        }
++        ACLSHMEM_CHECK_RET(recovery_status_gate("route", status));
++    }
++    ACLSHMEM_CHECK_RET(recovery_status_gate("sync", reset_mte_for_resume(id, g_state, g_state_host)));
++    ACLSHMEM_CHECK_RET(recovery_status_gate("publish", publish_recovery_state(*entity, *elem, network)));
++    state.retired = false;
++    return ACLSHMEM_SUCCESS;
++}
++} // namespace recovery
++} // namespace shm
+diff --git a/src/host/recovery/shmem_resume.h b/src/host/recovery/shmem_resume.h
+new file mode 100644
+index 0000000..69a6e0a
+--- /dev/null
++++ b/src/host/recovery/shmem_resume.h
+@@ -0,0 +1,39 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++#ifndef ACLSHMEMI_RECOVERY_SHMEM_RESUME_H
++#define ACLSHMEMI_RECOVERY_SHMEM_RESUME_H
++
++#include <cstdint>
++
++#include "host/shmem_host_def.h"
++
++namespace shm {
++namespace recovery {
++
++// Must be accessed while holding g_aclshmem_ctx_mutex so the active instance cannot be switched or finalized.
++// retired is set once the old channels start being destroyed and is cleared only by a complete rebuild, so a
++// partial failure never issues a second destroy and requires finalization.
++struct ResumeState {
++    bool retired{false};
++};
++
++int32_t public_resume_status(int32_t status);
++int32_t reconnect_locked(ResumeState& state, aclshmemx_resume_mode_t mode);
++
++#if defined(ACLSHMEM_UNIT_TEST)
++using RecoveryStatusHook = int32_t (*)(const char* stage, int32_t status);
++void set_recovery_status_hook_for_test(RecoveryStatusHook hook);
++int32_t observe_recovery_stage_for_test(const char* stage, int32_t status = ACLSHMEM_SUCCESS);
++#endif
++
++} // namespace recovery
++} // namespace shm
++
++#endif // ACLSHMEMI_RECOVERY_SHMEM_RESUME_H
+diff --git a/src/host/team/shmem_team.cpp b/src/host/team/shmem_team.cpp
+index 3457905..707cc6d 100644
+--- a/src/host/team/shmem_team.cpp
++++ b/src/host/team/shmem_team.cpp
+@@ -35,6 +35,7 @@ void aclshmemi_team_fail_next_device_update_for_test()
+ #endif
+
+ namespace {
++size_t g_core_sync_pool_size = 0;
+
+ constexpr uint32_t core_sync_stride_for_aiv_count(uint32_t aiv_count)
+ {
+@@ -122,6 +123,10 @@ inline int32_t device_team_update(int team_idx, aclshmemx_team_t* host_team_ptr)
+         ACL_MEMCPY_HOST_TO_DEVICE);
+     if (ret != 0) {
+         SHM_LOG_ERROR("memcpy device team info failed, ret: " << ret);
++        if (team_idx == ACLSHMEM_TEAM_WORLD) {
++            g_state.team_pools[team_idx] = static_cast<aclshmemx_team_t*>(team_ptr);
++            return ret;
++        }
+         ACLSHMEM_CHECK_RET(aclrtFree(team_ptr));
+         return ACLSHMEM_INNER_ERROR;
+     }
+@@ -140,13 +145,11 @@ int32_t aclshmemi_team_init_sync_pool()
+ {
+     g_state.sync_pool = (uint64_t)aclshmem_malloc(SYNC_POOL_SIZE);
+     if (g_state.sync_pool == 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("malloc sync pool failed.");
+         return ACLSHMEM_INNER_ERROR;
+     }
+     auto ret = aclrtMemset((void*)g_state.sync_pool, SYNC_POOL_SIZE, 0, SYNC_POOL_SIZE);
+     if (ret != 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("memset sync pool failed. ret=" << ret);
+         return ACLSHMEM_INNER_ERROR;
+     }
+@@ -157,13 +160,11 @@ int32_t aclshmemi_team_init_sync_counter()
+ {
+     g_state.sync_counter = (uint64_t)aclshmem_malloc(SYNC_COUNTERS_SIZE);
+     if (g_state.sync_counter == 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("malloc sync counter failed.");
+         return ACLSHMEM_INNER_ERROR;
+     }
+     auto ret = aclrtMemset((void*)g_state.sync_counter, SYNC_COUNTERS_SIZE, 0, SYNC_COUNTERS_SIZE);
+     if (ret != 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("memset sync counter failed.");
+         return ACLSHMEM_INNER_ERROR;
+     }
+@@ -180,16 +181,15 @@ int32_t aclshmemi_team_init_core_sync_pool(uint32_t aiv_count)
+     size_t core_sync_pool_size = static_cast<size_t>(aiv_count) * core_sync_stride * ACLSHMEM_SYNCBIT_SIZE;
+     auto ret = aclrtMalloc((void**)&(g_state.core_sync_pool), core_sync_pool_size, ACL_MEM_MALLOC_HUGE_FIRST);
+     if (ret != 0 || g_state.core_sync_pool == 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("malloc core sync pool failed.");
+         return ACLSHMEM_INNER_ERROR;
+     }
+     ret = aclrtMemset((void*)g_state.core_sync_pool, core_sync_pool_size, 0, core_sync_pool_size);
+     if (ret != 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("memset core sync pool failed.");
+         return ACLSHMEM_INNER_ERROR;
+     }
++    g_core_sync_pool_size = core_sync_pool_size;
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -198,14 +198,12 @@ int32_t aclshmemi_team_init_core_sync_counter()
+     auto ret =
+         aclrtMalloc((void**)&(g_state.core_sync_counter), ACLSHMEM_CORE_SYNC_COUNTER_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
+     if (ret != 0 || g_state.core_sync_counter == 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("malloc core sync counter failed, ret=" << ret);
+         return ACLSHMEM_INNER_ERROR;
+     }
+     ret = aclrtMemset(
+         (void*)g_state.core_sync_counter, ACLSHMEM_CORE_SYNC_COUNTER_SIZE, 0, ACLSHMEM_CORE_SYNC_COUNTER_SIZE);
+     if (ret != 0) {
+-        aclshmemi_team_finalize();
+         SHM_LOG_ERROR("memset core sync counter failed, ret=" << ret);
+         return ACLSHMEM_INNER_ERROR;
+     }
+@@ -238,7 +236,6 @@ int32_t aclshmemi_team_init(int32_t rank, int32_t size, uint32_t aiv_count)
+     aclshmemi_team_populate_pe_mappings_from_constant_stride(&aclshmem_team_world);
+     int ret = device_team_update(ACLSHMEM_TEAM_WORLD, &aclshmem_team_world);
+     if (ret != 0) {
+-        aclshmemi_team_finalize();
+         return ret;
+     }
+
+@@ -273,24 +270,43 @@ int32_t first_free_idx_fetch()
+     return -1;
+ }
+
+-int32_t aclshmemi_team_finalize()
++void aclshmemi_team_switch_context(aclshmemi_team_context& current, const aclshmemi_team_context& next)
++{
++    std::lock_guard<std::recursive_mutex> lock(g_team_mutex);
++    current.pool = g_aclshmem_team_pool;
++    current.mask = g_team_mask;
++    current.core_sync_pool_size = g_core_sync_pool_size;
++    g_aclshmem_team_pool = next.pool;
++    g_team_mask = next.mask;
++    g_core_sync_pool_size = next.core_sync_pool_size;
++}
++
++int32_t aclshmemi_team_finalize(bool collective)
+ {
+     std::lock_guard<std::recursive_mutex> lock(g_team_mutex);
+     /* Destroy all undestroyed teams */
+     int team_size = g_instance_ctx->id == 0 ? ACLSHMEM_MAX_TEAMS : 1;
+     for (int32_t i = 0; i < team_size; i++) {
+         aclshmem_team_t team = i;
+-        if (is_valid_team(team)) {
++        if (!collective && g_state.team_pools[team] != nullptr) {
++            // Local teardown starts after access has stopped. The instance's device state is discarded with the heap.
++            ACLSHMEM_CHECK_RET(aclrtFree(g_state.team_pools[team]));
++            g_state.team_pools[team] = nullptr;
++        } else if (collective && is_valid_team(team)) {
+             aclshmem_team_destroy(team);
+         }
+     }
+
+     if (g_state.sync_counter != 0) {
+-        aclshmem_free(reinterpret_cast<void*>(g_state.sync_counter));
++        if (collective) {
++            aclshmem_free(reinterpret_cast<void*>(g_state.sync_counter));
++        }
+         g_state.sync_counter = 0;
+     }
+     if (g_state.sync_pool != 0) {
+-        aclshmem_free(reinterpret_cast<void*>(g_state.sync_pool));
++        if (collective) {
++            aclshmem_free(reinterpret_cast<void*>(g_state.sync_pool));
++        }
+         g_state.sync_pool = 0;
+     }
+     if (g_state.core_sync_counter != 0) {
+@@ -308,8 +324,48 @@ int32_t aclshmemi_team_finalize()
+     if (g_instance_ctx->id == 0) {
+         g_team_mask.reset();
+     }
++    g_core_sync_pool_size = 0;
+     return 0;
+ }
++
++int32_t aclshmemi_team_reset_for_resume(uint64_t instance_id)
++{
++    std::lock_guard<std::recursive_mutex> lock(g_team_mutex);
++    if (g_state.sync_pool == 0 || g_state.sync_counter == 0 || g_state.core_sync_pool == 0 ||
++        g_state.core_sync_counter == 0) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " sync buffers are not initialized.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    // Zero BOTH even and odd generation banks of sync_pool, plus all team sync counters.
++    if (aclrtMemset(reinterpret_cast<void*>(g_state.sync_pool), SYNC_POOL_SIZE, 0, SYNC_POOL_SIZE) != ACL_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " failed to reset sync_pool.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (aclrtMemset(reinterpret_cast<void*>(g_state.sync_counter), SYNC_COUNTERS_SIZE, 0, SYNC_COUNTERS_SIZE) !=
++        ACL_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " failed to reset sync_counter.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    const size_t core_sync_pool_size = g_core_sync_pool_size;
++    if (core_sync_pool_size == 0) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " invalid core_sync_pool_size=0.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (aclrtMemset(reinterpret_cast<void*>(g_state.core_sync_pool), core_sync_pool_size, 0, core_sync_pool_size) !=
++        ACL_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " failed to reset core_sync_pool.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (aclrtMemset(
++            reinterpret_cast<void*>(g_state.core_sync_counter), ACLSHMEM_CORE_SYNC_COUNTER_SIZE, 0,
++            ACLSHMEM_CORE_SYNC_COUNTER_SIZE) != ACL_SUCCESS) {
++        SHM_LOG_ERROR("[RESUME][TEAM] instance=" << instance_id << " failed to reset core_sync_counter.");
++        return ACLSHMEM_INNER_ERROR;
++    }
++
++    return ACLSHMEM_SUCCESS;
++}
+ void aclshmemi_team_populate_from_world_pe_mapping(aclshmemx_team_t* team)
+ {
+     for (int i = 0; i < team->size; i++) {
+diff --git a/src/host/team/shmemi_team.h b/src/host/team/shmemi_team.h
+index 3dc03d6..fb8827b 100644
+--- a/src/host/team/shmemi_team.h
++++ b/src/host/team/shmemi_team.h
+@@ -10,12 +10,24 @@
+ #ifndef SHMEMI_TEAM_H
+ #define SHMEMI_TEAM_H
+
+-#include "stdint.h"
++#include <bitset>
++#include <cstddef>
++#include <cstdint>
+ #include "host_device/shmem_common_types.h"
+
++struct aclshmemi_team_context {
++    aclshmemx_team_t* pool = nullptr;
++    size_t core_sync_pool_size = 0;
++    std::bitset<ACLSHMEM_MAX_TEAMS> mask;
++};
++
++void aclshmemi_team_switch_context(aclshmemi_team_context& current, const aclshmemi_team_context& next);
++
+ int32_t aclshmemi_team_init(int32_t rank, int32_t size, uint32_t aiv_count);
+
+-int32_t aclshmemi_team_finalize();
++int32_t aclshmemi_team_finalize(bool collective = true);
++
++int32_t aclshmemi_team_reset_for_resume(uint64_t instance_id);
+
+ void aclshmemi_team_populate_from_world_pe_mapping(aclshmemx_team_t* team);
+
+diff --git a/src/host/transport/composite_transport_manager.cpp b/src/host/transport/composite_transport_manager.cpp
+index 5f1a62a..c353056 100644
+--- a/src/host/transport/composite_transport_manager.cpp
++++ b/src/host/transport/composite_transport_manager.cpp
+@@ -11,7 +11,11 @@
+ #include "composite_transport_manager.h"
+
+ #include <algorithm>
++#include <new>
+ #include <utility>
++
++#include "init/shmemi_init.h"
++#include "init/shmemi_user_buffer_heap.h"
+ #include "shmemi_logger.h"
+
+ namespace shm {
+@@ -33,36 +37,40 @@ TransManagerPtr CompositeTransportManager::GetManager(TransportType type) const
+     return managers_[static_cast<size_t>(type)];
+ }
+
+-void CompositeTransportManager::CloseManagersReverse()
+-{
+-    for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+-        auto index = static_cast<size_t>(*it);
+-        if (managers_[index] != nullptr) {
+-            (void)managers_[index]->CloseDevice();
+-            managers_[index] = nullptr;
+-        }
+-    }
+-    connected_ = false;
+-}
+-
+ Result CompositeTransportManager::OpenDevice(const TransportOptions& options)
+ {
++    auto synchronize_status = [&](Result status) {
++        if (options.reconnect && options.rankCount > 1) {
++            return aclshmemi_collective_status_gate(status, options.rankCount, &g_boot_handle);
++        }
++        return status;
++    };
+     for (auto type : order_) {
+-        auto manager = managerFactory_(type);
+-        if (manager == nullptr) {
++        TransManagerPtr manager;
++        Result create_status = ACLSHMEM_SUCCESS;
++        try {
++            manager = managerFactory_(type);
++            if (manager == nullptr) {
++                create_status = ACLSHMEM_NOT_SUPPORTED;
++            }
++        } catch (const std::bad_alloc&) {
++            create_status = ACLSHMEM_MALLOC_FAILED;
++        }
++        auto ret = synchronize_status(create_status);
++        if (ret != ACLSHMEM_SUCCESS) {
+             SHM_LOG_ERROR("create transport manager failed, type: " << type);
+-            CloseManagersReverse();
+-            return ACLSHMEM_NOT_SUPPORTED;
++            (void)CloseDevice();
++            return ret;
+         }
+
+-        auto ret = manager->OpenDevice(options);
++        auto& slot = managers_[static_cast<size_t>(type)];
++        slot = std::move(manager);
++        ret = synchronize_status(slot->OpenDevice(options));
+         if (ret != ACLSHMEM_SUCCESS) {
+             SHM_LOG_ERROR("open transport manager failed, type: " << type << ", ret: " << ret);
+-            (void)manager->CloseDevice();
+-            CloseManagersReverse();
++            (void)CloseDevice();
+             return ret;
+         }
+-        managers_[static_cast<size_t>(type)] = std::move(manager);
+     }
+     return ACLSHMEM_SUCCESS;
+ }
+@@ -77,9 +85,12 @@ Result CompositeTransportManager::CloseDevice()
+         }
+         auto ret = managers_[index]->CloseDevice();
+         if (ret != ACLSHMEM_SUCCESS && result == ACLSHMEM_SUCCESS) {
++            SHM_LOG_ERROR("close transport manager failed, type: " << *it << ", ret: " << ret);
+             result = ret;
+         }
+-        managers_[index] = nullptr;
++        if (ret == ACLSHMEM_SUCCESS) {
++            managers_[index] = nullptr;
++        }
+     }
+     connected_ = false;
+     return result;
+diff --git a/src/host/transport/composite_transport_manager.h b/src/host/transport/composite_transport_manager.h
+index 2c3edc8..6017868 100644
+--- a/src/host/transport/composite_transport_manager.h
++++ b/src/host/transport/composite_transport_manager.h
+@@ -47,7 +47,6 @@ public:
+
+ private:
+     TransManagerPtr GetManager(TransportType type) const;
+-    void CloseManagersReverse();
+
+ private:
+     std::array<TransManagerPtr, TT_BUTT> managers_{};
+diff --git a/src/host/transport/device_rdma/device_qp_manager.h b/src/host/transport/device_rdma/device_qp_manager.h
+index f3189fa..ddc91db 100644
+--- a/src/host/transport/device_rdma/device_qp_manager.h
++++ b/src/host/transport/device_rdma/device_qp_manager.h
+@@ -24,20 +24,20 @@ namespace device {
+
+ class DeviceQpManager {
+ public:
+-    DeviceQpManager(uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet,
+-                    hybm_role_type role) noexcept;
++    DeviceQpManager(
++        uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet, hybm_role_type role) noexcept;
+     virtual ~DeviceQpManager() = default;
+
+-    virtual int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo> &ranks) noexcept = 0;
+-    virtual int SetLocalMemories(const MemoryRegionMap &mrs) noexcept = 0;
+-    virtual int Startup(void *rdma) noexcept = 0;
+-    virtual void Shutdown() noexcept = 0;
++    virtual int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo>& ranks) noexcept = 0;
++    virtual int SetLocalMemories(const MemoryRegionMap& mrs) noexcept = 0;
++    virtual int Startup(void* rdma) noexcept = 0;
++    virtual int Shutdown() noexcept = 0;
+     virtual int WaitingConnectionReady() noexcept;
+-    virtual const void *GetQpInfoAddress() const noexcept;
+-    virtual void *GetQpHandleWithRankId(uint32_t rankId) const noexcept = 0;
++    virtual const void* GetQpInfoAddress() const noexcept;
++    virtual void* GetQpHandleWithRankId(uint32_t rankId) const noexcept = 0;
+
+ protected:
+-    void *CreateLocalSocket() noexcept;
++    void* CreateLocalSocket() noexcept;
+     int CreateServerSocket() noexcept;
+     void DestroyServerSocket() noexcept;
+
+@@ -47,10 +47,10 @@ protected:
+     const uint32_t rankCount_;
+     const hybm_role_type rankRole_;
+     mf_sockaddr deviceAddress_;
+-    void *serverSocketHandle_{nullptr};
++    void* serverSocketHandle_{nullptr};
+ };
+-}
+-}
+-}
++} // namespace device
++} // namespace transport
++} // namespace shm
+
+-#endif  // MF_HYBRID_DEVICE_QP_MANAGER_H
++#endif // MF_HYBRID_DEVICE_QP_MANAGER_H
+diff --git a/src/host/transport/device_rdma/device_rdma_transport_manager.cpp b/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
+index e3f56d2..0a0cea7 100644
+--- a/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
++++ b/src/host/transport/device_rdma/device_rdma_transport_manager.cpp
+@@ -7,6 +7,7 @@
+  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+  * See LICENSE in the root of the software repository for the full text of the License.
+  */
++#include <algorithm>
+ #include "mem_entity_def.h"
+ #include "shmemi_logger.h"
+ #include "dl_acl_api.h"
+@@ -123,9 +124,14 @@ Result RdmaTransportManager::OpenDevice(const TransportOptions& options)
+ Result RdmaTransportManager::CloseDevice()
+ {
+     if (qpManager_ != nullptr) {
+-        qpManager_->Shutdown();
++        ACLSHMEM_CHECK_RET(qpManager_->Shutdown());
+         qpManager_ = nullptr;
+     }
++    while (!registerMRS_.empty()) {
++        auto it = registerMRS_.begin();
++        ACLSHMEM_CHECK_RET(DlHccpApi::RaDeregisterMR(rdmaHandle_, it->second.mrHandle));
++        registerMRS_.erase(it);
++    }
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -322,6 +328,14 @@ const void* RdmaTransportManager::GetQpInfo() const
+ bool RdmaTransportManager::PrepareOpenDevice(
+     uint32_t userId, uint32_t phyId, uint32_t rankCount, net_addr_t& deviceIp, void*& rdmaHandle)
+ {
++    {
++        std::lock_guard<std::mutex> lock(raMutex_);
++        const auto it = raInstances_.find(phyId);
++        if (it != raInstances_.end() && it->second.deinitFailed) {
++            SHM_LOG_ERROR("phyId=" << phyId << " previous RA deinitialization failed; refusing reuse.");
++            return false;
++        }
++    }
+     // If can get rdmaHandle, maybe the device has been opened, can try get rdmaHandle directly.
+     bool referenced = false;
+     if (TryGetRdmaHandleAndReferenceManagedRa(phyId, rdmaHandle, referenced)) {
+@@ -365,12 +379,19 @@ bool RdmaTransportManager::PrepareOpenDevice(
+ bool RdmaTransportManager::TryGetRdmaHandleAndReferenceManagedRa(uint32_t phyId, void*& rdmaHandle, bool& referenced)
+ {
+     referenced = false;
++    rdmaHandle = nullptr;
+     std::lock_guard<std::mutex> lock(raMutex_);
++    auto it = raInstances_.find(phyId);
++    if (it != raInstances_.end() && (it->second.reinitialize || it->second.deinitFailed)) {
++        // HCCP may still return an rdev handle after RA deinitialization.
++        // Retain this marker until a complete initialization has succeeded.
++        return false;
++    }
+     if (DlHccpApi::RaRdevGetHandle(phyId, rdmaHandle) != 0) {
++        rdmaHandle = nullptr;
+         return false;
+     }
+
+-    auto it = raInstances_.find(phyId);
+     if (rdmaHandle != nullptr && it != raInstances_.end() && it->second.refCount != 0) {
+         ++it->second.refCount;
+         it->second.rdmaHandle = rdmaHandle;
+@@ -403,6 +424,9 @@ bool RdmaTransportManager::RaInit(uint32_t phyId)
+ {
+     std::lock_guard<std::mutex> lock(raMutex_);
+     auto& state = raInstances_[phyId];
++    if (state.deinitFailed) {
++        return false;
++    }
+     if (state.refCount != 0) {
+         ++state.refCount;
+         SHM_LOG_INFO("phyId=" << phyId << " ra already initialized, ref=" << state.refCount << ".");
+@@ -419,6 +443,10 @@ bool RdmaTransportManager::RaInit(uint32_t phyId)
+     auto ret = DlHccpApi::RaInit(initConfig);
+     if (ret != 0) {
+         SHM_LOG_WARN("phyId=" << phyId << " Hccp Init RA failed: " << ret);
++        if (state.reinitialize) {
++            // A failed reinitialization cannot be interpreted as externally owned RA.
++            return false;
++        }
+         // maybe hccl have already initialized ra, wait 3s then return true.
+         std::this_thread::sleep_for(WAIT_TIME);
+         state.refCount = 1;
+@@ -429,6 +457,7 @@ bool RdmaTransportManager::RaInit(uint32_t phyId)
+     SHM_LOG_DEBUG("phyId=" << phyId << " ra init success.");
+     state.refCount = 1;
+     state.selfOwned = true;
++    state.reinitialize = false;
+     return true;
+ }
+
+@@ -463,12 +492,19 @@ void RdmaTransportManager::RaDeinit(uint32_t phyId)
+     auto ret = DlHccpApi::RaDeinit(deinitConfig);
+     if (ret != 0) {
+         SHM_LOG_WARN("phyId=" << phyId << " Hccp Deinit RA failed: " << ret);
++        it->second.deinitFailed = true;
++        return;
+     } else {
+         SHM_LOG_DEBUG("phyId=" << phyId << " ra deinit success.");
+     }
+
+-    raInstances_.erase(it);
+-    if (raInstances_.empty()) {
++    // Keep a tombstone so a stale non-null HCCP handle cannot bypass RaInit.
++    it->second = RaResourceState{};
++    it->second.reinitialize = true;
++    const bool active = std::any_of(raInstances_.begin(), raInstances_.end(), [](const auto& entry) {
++        return entry.second.refCount != 0 || entry.second.deinitFailed;
++    });
++    if (!active) {
+         tsdOpened_ = false;
+     }
+ }
+@@ -477,7 +513,7 @@ void RdmaTransportManager::ResetOpenDeviceState(uint32_t phyId)
+ {
+     std::lock_guard<std::mutex> lock(raMutex_);
+     auto it = raInstances_.find(phyId);
+-    if (it != raInstances_.end() && it->second.refCount == 0) {
++    if (it != raInstances_.end() && it->second.refCount == 0 && !it->second.reinitialize && !it->second.deinitFailed) {
+         raInstances_.erase(it);
+     }
+     if (raInstances_.empty()) {
+diff --git a/src/host/transport/device_rdma/device_rdma_transport_manager.h b/src/host/transport/device_rdma/device_rdma_transport_manager.h
+index 3be561e..e5af7e2 100644
+--- a/src/host/transport/device_rdma/device_rdma_transport_manager.h
++++ b/src/host/transport/device_rdma/device_rdma_transport_manager.h
+@@ -46,9 +46,12 @@ public:
+     const void* GetQpInfo() const override;
+
+ private:
++    friend class RdmaRaLifecycleTest;
+     struct RaResourceState {
+         uint32_t refCount{0};
+         bool selfOwned{false};
++        bool reinitialize{false};
++        bool deinitFailed{false};
+         bool deviceIpRetired{false};
+         net_addr_t retiredIp{};
+         void* rdmaHandle{nullptr};
+diff --git a/src/host/transport/device_rdma/device_rdma_transport_manager_v2.cpp b/src/host/transport/device_rdma/device_rdma_transport_manager_v2.cpp
+index 3f19037..bd3a2bc 100644
+--- a/src/host/transport/device_rdma/device_rdma_transport_manager_v2.cpp
++++ b/src/host/transport/device_rdma/device_rdma_transport_manager_v2.cpp
+@@ -19,6 +19,9 @@
+ #include "init/shmemi_init.h"
+ #include "transport/topo/topo_reader.h"
+ #include "device_rdma_transport_manager_v2.h"
++#if defined(ACLSHMEM_UNIT_TEST)
++#include "recovery/shmem_resume.h"
++#endif
+
+ #include <chrono>
+ #include <cstring>
+@@ -377,43 +380,43 @@ Result RdmaTransportManagerV2::CreateEndpoint()
+     return ACLSHMEM_SUCCESS;
+ }
+
+-void RdmaTransportManagerV2::DestroyEndpoint()
++Result RdmaTransportManagerV2::DestroyEndpoint()
+ {
+-    if (atomicMemHandle_ != nullptr && endpointHandle_ != nullptr) {
+-        HcommResult hret = DlHcommApi::HcommMemUnreg(endpointHandle_, atomicMemHandle_);
+-        if (hret != 0) {
+-            SHM_LOG_WARN("rank[" << rankId_ << "] HcommMemUnreg for atomic memory failed: " << hret);
+-        }
++    if (atomicMemHandle_ != nullptr) {
++        ACLSHMEM_CHECK_RET(DlHcommApi::HcommMemUnreg(endpointHandle_, atomicMemHandle_));
+         atomicMemHandle_ = nullptr;
+         atomicLkey_ = 0;
+     }
+
+     if (endpointHandle_ != nullptr) {
+-        HcommResult hret = DlHcommApi::HcommEndpointDestroy(endpointHandle_);
+-        if (hret != 0) {
+-            SHM_LOG_WARN("rank[" << rankId_ << "] HcommEndpointDestroy failed: " << hret);
+-        }
++        ACLSHMEM_CHECK_RET(DlHcommApi::HcommEndpointDestroy(endpointHandle_));
+         endpointHandle_ = nullptr;
+     }
+
+     if (atomicSharedMemory_ != nullptr) {
+-        DlAclApi::AclrtFree(atomicSharedMemory_);
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(atomicSharedMemory_));
+         atomicSharedMemory_ = nullptr;
+     }
+
+     if (qpInfo_ != nullptr) {
+-        DlAclApi::AclrtFree(reinterpret_cast<void*>(qpInfo_));
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(qpInfo_));
+         qpInfo_ = nullptr;
+     }
++    return ACLSHMEM_SUCCESS;
+ }
+
+ Result RdmaTransportManagerV2::CloseDevice()
+ {
+-    DlHcommApi::HcommChannelDestroy(reinterpret_cast<const ChannelHandle*>(channelPtrs_.data()), channelPtrs_.size());
+-    channelPtrs_.clear();
++    if (!channelPtrs_.empty()) {
++        ACLSHMEM_CHECK_RET(DlHcommApi::HcommChannelDestroy(
++            reinterpret_cast<const ChannelHandle*>(channelPtrs_.data()), channelPtrs_.size()));
++        channelPtrs_.clear();
++    }
+
+-    ClearAllRegisterMRs();
+-    DestroyEndpoint();
++    while (!registeredMRs_.empty()) {
++        ACLSHMEM_CHECK_RET(UnregisterMemoryRegion(registeredMRs_.begin()->first));
++    }
++    ACLSHMEM_CHECK_RET(DestroyEndpoint());
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -855,8 +858,56 @@ void RdmaTransportManagerV2::FillQpPostSettingCopyInfo(AiQpRMAQueueInfo*& copyIn
+     copyInfo->mr = (RdmaMemRegionInfo*)(void*)pointer;
+ }
+
++Result RdmaTransportManagerV2::ResetQueueIndexMirrors(const AiQpRMAQueueInfo& info)
++try {
++    std::vector<uint64_t> addresses;
++    for (uint32_t peer = 0; peer < rankCount_; ++peer) {
++        if (peer == rankId_) {
++            continue;
++        }
++        for (uint32_t qp = 0; qp < qpNum_; ++qp) {
++            const auto index = static_cast<uint64_t>(peer) * qpNum_ + qp;
++            const auto& sq = info.sq[index];
++            const auto& scq = info.scq[index];
++            const auto& rcq = info.rcq[index];
++            if (!sq.headAddr || !sq.tailAddr || !scq.tailAddr) {
++                SHM_LOG_ERROR(
++                    "rank[" << rankId_ << "] missing RDMA queue index address for peer=" << peer << ", qp=" << qp);
++                return ACLSHMEM_INNER_ERROR;
++            }
++            for (auto address : {sq.headAddr, sq.tailAddr, scq.headAddr, scq.tailAddr, rcq.headAddr, rcq.tailAddr}) {
++                if (address != 0) {
++                    if (address % alignof(uint32_t) != 0) {
++                        SHM_LOG_ERROR("rank[" << rankId_ << "] unaligned RDMA queue index address");
++                        return ACLSHMEM_INNER_ERROR;
++                    }
++#if defined(ACLSHMEM_UNIT_TEST)
++                    (void)recovery::observe_recovery_stage_for_test("rdma-index-address");
++#endif
++                    addresses.push_back(address);
++                }
++            }
++        }
++    }
++    std::sort(addresses.begin(), addresses.end());
++    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
++    const uint32_t initialIndex = 0;
++    for (auto address : addresses) {
++        auto ret = DlAclApi::AclrtMemcpy(
++            reinterpret_cast<void*>(address), sizeof(initialIndex), &initialIndex, sizeof(initialIndex),
++            ACL_MEMCPY_HOST_TO_DEVICE);
++        if (ret != ACLSHMEM_SUCCESS) {
++            SHM_LOG_ERROR("rank[" << rankId_ << "] initialize RDMA queue index failed: " << ret);
++            return ACLSHMEM_INNER_ERROR;
++        }
++    }
++    return ACLSHMEM_SUCCESS;
++} catch (const std::bad_alloc&) {
++    return ACLSHMEM_MALLOC_FAILED;
++}
++
+ Result RdmaTransportManagerV2::FillRdmaInfo()
+-{
++try {
+     std::vector<uint8_t> qpInfoBuffer(qpInfoSize_);
+     auto copyInfo = (AiQpRMAQueueInfo*)(void*)qpInfoBuffer.data();
+
+@@ -868,6 +919,13 @@ Result RdmaTransportManagerV2::FillRdmaInfo()
+         return ret;
+     }
+
++    // Initialize the new queues' GM index mirrors before publishing the table.
++    // Channel creation may reuse the backing memory across QP generations.
++    ret = ResetQueueIndexMirrors(*copyInfo);
++    if (ret != ACLSHMEM_SUCCESS) {
++        return ret;
++    }
++
+     PrintHostInfo(*copyInfo);
+
+     FillQpPostSettingCopyInfo(copyInfo);
+@@ -879,6 +937,8 @@ Result RdmaTransportManagerV2::FillRdmaInfo()
+     }
+     SHM_LOG_INFO("rank[" << rankId_ << "] copy qp info success");
+     return ACLSHMEM_SUCCESS;
++} catch (const std::bad_alloc&) {
++    return ACLSHMEM_MALLOC_FAILED;
+ }
+
+ Result RdmaTransportManagerV2::GetRdmaInfoFromChannelEntity(
+diff --git a/src/host/transport/device_rdma/device_rdma_transport_manager_v2.h b/src/host/transport/device_rdma/device_rdma_transport_manager_v2.h
+index 3ad1cb0..6c9e5ed 100644
+--- a/src/host/transport/device_rdma/device_rdma_transport_manager_v2.h
++++ b/src/host/transport/device_rdma/device_rdma_transport_manager_v2.h
+@@ -60,12 +60,13 @@ public:
+ private:
+     Result CreateEndpoint();
+     Result InitActualListenPort();
+-    void DestroyEndpoint();
++    Result DestroyEndpoint();
+     Result BuildEndpointDesc(EndpointDesc& desc);
+     void ClearAllRegisterMRs();
+     int CheckPrepareOptions(const HybmTransPrepareOptions& options);
+     void PrintHostInfo(AiQpRMAQueueInfo& copyInfo);
+     Result FillRdmaInfo();
++    Result ResetQueueIndexMirrors(const AiQpRMAQueueInfo& info);
+     void CopyAiWQInfo(struct AiQpRMAWQ& dest, const SqContext& src) noexcept;
+     void CopyAiCQInfo(struct AiQpRMACQ& dest, const CqContext& src) noexcept;
+     bool ReserveRdmaInfoSpace() noexcept;
+diff --git a/src/host/transport/device_rdma/dynamic_ranks_qp_manager.cpp b/src/host/transport/device_rdma/dynamic_ranks_qp_manager.cpp
+index 4388aa1..1206482 100644
+--- a/src/host/transport/device_rdma/dynamic_ranks_qp_manager.cpp
++++ b/src/host/transport/device_rdma/dynamic_ranks_qp_manager.cpp
+@@ -146,7 +146,7 @@ int DynamicRanksQpManager::Startup(void* rdma) noexcept
+     return ACLSHMEM_SUCCESS;
+ }
+
+-void DynamicRanksQpManager::Shutdown() noexcept { CloseServices(); }
++int DynamicRanksQpManager::Shutdown() noexcept { return CloseServices(); }
+
+ void* DynamicRanksQpManager::GetQpHandleWithRankId(uint32_t rankId) const noexcept
+ {
+@@ -678,7 +678,7 @@ void DynamicRanksQpManager::ProcessUpdateRemoteMrTask() noexcept
+     }
+ }
+
+-void DynamicRanksQpManager::CloseServices() noexcept
++int DynamicRanksQpManager::CloseServices() noexcept
+ {
+     if (backGroundThread_ != nullptr) {
+         managerRunning_.store(false);
+@@ -687,16 +687,18 @@ void DynamicRanksQpManager::CloseServices() noexcept
+         backGroundThread_ = nullptr;
+     }
+
+-    std::vector<HccpSocketCloseInfo> socketCloseInfos;
+     for (auto it = connections_.begin(); it != connections_.end(); ++it) {
+         if (it->second.qpHandle != nullptr) {
+             auto ret = DlHccpApi::RaQpDestroy(it->second.qpHandle);
+             if (ret != 0) {
+                 SHM_LOG_WARN("destroy QP to server: " << it->first << " failed: " << ret);
++                return ret;
+             }
+             it->second.qpHandle = nullptr;
+         }
+-
++    }
++    std::vector<HccpSocketCloseInfo> socketCloseInfos;
++    for (auto it = connections_.begin(); it != connections_.end(); ++it) {
+         if (it->second.socketFd != nullptr) {
+             HccpSocketCloseInfo info;
+             info.handle = it->second.socketHandle;
+@@ -724,6 +726,7 @@ void DynamicRanksQpManager::CloseServices() noexcept
+     }
+     connections_.clear();
+     DestroyServerSocket();
++    return ACLSHMEM_SUCCESS;
+ }
+
+ std::vector<lite_mr_info> DynamicRanksQpManager::GenerateLocalLiteMrs() noexcept
+diff --git a/src/host/transport/device_rdma/dynamic_ranks_qp_manager.h b/src/host/transport/device_rdma/dynamic_ranks_qp_manager.h
+index b4cb412..c761bdf 100644
+--- a/src/host/transport/device_rdma/dynamic_ranks_qp_manager.h
++++ b/src/host/transport/device_rdma/dynamic_ranks_qp_manager.h
+@@ -26,15 +26,16 @@ namespace device {
+
+ class DynamicRanksQpManager : public DeviceQpManager {
+ public:
+-    DynamicRanksQpManager(uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet,
+-                          bool server) noexcept;
++    DynamicRanksQpManager(
++        uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet,
++        bool server) noexcept;
+     ~DynamicRanksQpManager() noexcept override;
+
+-    int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo> &ranks) noexcept override;
+-    int SetLocalMemories(const MemoryRegionMap &mrs) noexcept override;
+-    int Startup(void *rdma) noexcept override;
+-    void Shutdown() noexcept override;
+-    void *GetQpHandleWithRankId(uint32_t rankId) const noexcept override;
++    int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo>& ranks) noexcept override;
++    int SetLocalMemories(const MemoryRegionMap& mrs) noexcept override;
++    int Startup(void* rdma) noexcept override;
++    int Shutdown() noexcept override;
++    void* GetQpHandleWithRankId(uint32_t rankId) const noexcept override;
+
+ private:
+     void BackgroundProcess() noexcept;
+@@ -45,48 +46,51 @@ private:
+     int ProcessQueryQpStateTask() noexcept;
+     void ProcessUpdateLocalMrTask() noexcept;
+     void ProcessUpdateRemoteMrTask() noexcept;
+-    void CloseServices() noexcept;
+-    int CreateConnectInfos(std::unordered_map<uint32_t, mf_sockaddr> &r, std::vector<HccpSocketConnectInfo> &c,
+-        ClientConnectSocketTask &currTask);
+-    void Parse2SocketInfo(std::unordered_map<net_addr_t, uint32_t> &ip2rank, std::vector<HccpSocketInfo> &socketInfos,
+-        std::vector<IpType> &types);
+-    int32_t GetSocketConn(std::vector<HccpSocketInfo> &socketInfos, QueryConnectionStateTask &currTask,
+-        std::unordered_map<net_addr_t, uint32_t> &ip2rank,
+-        std::unordered_set<uint32_t> &connectedRanks, std::vector<IpType> &types);
++    int CloseServices() noexcept;
++    int CreateConnectInfos(
++        std::unordered_map<uint32_t, mf_sockaddr>& r, std::vector<HccpSocketConnectInfo>& c,
++        ClientConnectSocketTask& currTask);
++    void Parse2SocketInfo(
++        std::unordered_map<net_addr_t, uint32_t>& ip2rank, std::vector<HccpSocketInfo>& socketInfos,
++        std::vector<IpType>& types);
++    int32_t GetSocketConn(
++        std::vector<HccpSocketInfo>& socketInfos, QueryConnectionStateTask& currTask,
++        std::unordered_map<net_addr_t, uint32_t>& ip2rank, std::unordered_set<uint32_t>& connectedRanks,
++        std::vector<IpType>& types);
+
+     std::vector<lite_mr_info> GenerateLocalLiteMrs() noexcept;
+     std::vector<lite_mr_info> GenerateRemoteLiteMrs(uint32_t rankId) noexcept;
+-    bool HasNewMemoryRegion(const MemoryRegionMap &currentMemoryMap, const MemoryRegionMap &lastMemoryMap) noexcept;
+-    void GenDiffInfoChangeRanks(const std::unordered_map<uint32_t, ConnectRankInfo> &last,
+-                                std::unordered_map<uint32_t, mf_sockaddr> &addedRanks,
+-                                std::unordered_set<uint32_t> &addMrRanks) noexcept;
+-    void GenTaskFromChangeRanks(const std::unordered_map<uint32_t, mf_sockaddr> &addedRanks,
+-                                const std::unordered_set<uint32_t> &addMrRanks) noexcept;
+-    static void SetQpHandleRegisterMr(void *qpHandle, const std::vector<lite_mr_info> &mrs, bool local) noexcept;
+-    void InitializeWhiteList(std::vector<HccpSocketWhiteListInfo> &whitelist,
+-                             std::unordered_map<uint32_t, net_addr_t> remotes) noexcept;
+-    int BatchConnectWithRetry(std::vector<HccpSocketConnectInfo> connectInfos,
+-        ClientConnectSocketTask &currTask, std::unordered_map<uint32_t, mf_sockaddr> &remotes) noexcept;
+-    void ProcessSocketConnectionsByIP(uint32_t getSize, std::vector<HccpSocketInfo> &socketInfos,
+-                                      std::unordered_map<net_addr_t, uint32_t> &ip2rank,
+-                                      std::vector<IpType> &types,
+-                                      std::unordered_set<uint32_t> &connectedRanks,
+-                                      uint32_t &successCount);
++    bool HasNewMemoryRegion(const MemoryRegionMap& currentMemoryMap, const MemoryRegionMap& lastMemoryMap) noexcept;
++    void GenDiffInfoChangeRanks(
++        const std::unordered_map<uint32_t, ConnectRankInfo>& last,
++        std::unordered_map<uint32_t, mf_sockaddr>& addedRanks, std::unordered_set<uint32_t>& addMrRanks) noexcept;
++    void GenTaskFromChangeRanks(
++        const std::unordered_map<uint32_t, mf_sockaddr>& addedRanks,
++        const std::unordered_set<uint32_t>& addMrRanks) noexcept;
++    static void SetQpHandleRegisterMr(void* qpHandle, const std::vector<lite_mr_info>& mrs, bool local) noexcept;
++    void InitializeWhiteList(
++        std::vector<HccpSocketWhiteListInfo>& whitelist, std::unordered_map<uint32_t, net_addr_t> remotes) noexcept;
++    int BatchConnectWithRetry(
++        std::vector<HccpSocketConnectInfo> connectInfos, ClientConnectSocketTask& currTask,
++        std::unordered_map<uint32_t, mf_sockaddr>& remotes) noexcept;
++    void ProcessSocketConnectionsByIP(
++        uint32_t getSize, std::vector<HccpSocketInfo>& socketInfos, std::unordered_map<net_addr_t, uint32_t>& ip2rank,
++        std::vector<IpType>& types, std::unordered_set<uint32_t>& connectedRanks, uint32_t& successCount);
+
+ private:
+     struct ConnectionChannel {
+         net_addr_t remoteIp;
+-        void *socketHandle;
+-        void *socketFd{nullptr};
+-        void *qpHandle{nullptr};
++        void* socketHandle;
++        void* socketFd{nullptr};
++        void* qpHandle{nullptr};
+         bool qpConnectCalled{false};
+         int qpStatus{-1};
+
+         explicit ConnectionChannel(const net_addr_t ip) : ConnectionChannel{ip, nullptr} {}
+-        ConnectionChannel(net_addr_t ip, void *sock) : remoteIp{ip}, socketHandle{sock} {}
++        ConnectionChannel(net_addr_t ip, void* sock) : remoteIp{ip}, socketHandle{sock} {}
+     };
+
+-    void *rdmaHandle_{nullptr};
++    void* rdmaHandle_{nullptr};
+     std::unordered_map<uint32_t, ConnectRankInfo> currentRanksInfo_;
+     MemoryRegionMap currentLocalMrs_;
+     std::atomic<bool> managerRunning_{false};
+@@ -95,11 +99,11 @@ private:
+     std::shared_ptr<std::thread> backGroundThread_;
+     ConnectionTasks connectionTasks_;
+     std::unordered_map<uint32_t, ConnectionChannel> connections_;
+-    std::vector<ConnectionChannel *> connectionView_;
++    std::vector<ConnectionChannel*> connectionView_;
+     uint32_t userDeviceId_{0};
+ };
+-}
+-}
+-}
++} // namespace device
++} // namespace transport
++} // namespace shm
+
+-#endif  // MF_HYBRID_DYNAMIC_RANKS_QP_MANAGER_H
++#endif // MF_HYBRID_DYNAMIC_RANKS_QP_MANAGER_H
+diff --git a/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp b/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
+index 6f84c01..d5826ee 100644
+--- a/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
++++ b/src/host/transport/device_rdma/fixed_ranks_qp_manager.cpp
+@@ -109,16 +109,21 @@ int FixedRanksQpManager::Startup(void* rdma) noexcept
+     return ACLSHMEM_SUCCESS;
+ }
+
+-void FixedRanksQpManager::Shutdown() noexcept
++int FixedRanksQpManager::Shutdown() noexcept
+ {
+-    CloseServices();
++    const auto status = CloseServices();
++    if (status != ACLSHMEM_SUCCESS) {
++        return status;
++    }
+     if (qpInfo_ != nullptr) {
+         auto ret = DlAclApi::AclrtFree(qpInfo_);
+         if (ret != 0) {
+             SHM_LOG_WARN(rankId_ << " free qpInfo device memory failed: " << ret);
++            return ret;
+         }
+         qpInfo_ = nullptr;
+     }
++    return ACLSHMEM_SUCCESS;
+ }
+
+ int FixedRanksQpManager::WaitingConnectionReady() noexcept
+@@ -707,7 +712,7 @@ void FixedRanksQpManager::CopyAiCQInfo(struct AiQpRMACQ& dest, const ai_data_pla
+     }
+ }
+
+-void FixedRanksQpManager::CloseServices() noexcept
++int FixedRanksQpManager::CloseServices() noexcept
+ {
+     if (serverConnectThread_ != nullptr) {
+         serverConnectThread_->join();
+@@ -719,33 +724,33 @@ void FixedRanksQpManager::CloseServices() noexcept
+         clientConnectThread_ = nullptr;
+     }
+
+-    CloseServerConnections();
+-    SHM_LOG_INFO(rankId_ << " server connections closed.");
+-
+-    CloseClientConnections();
+-    SHM_LOG_INFO(rankId_ << " client connections closed.");
++    const auto serverStatus = CloseServerConnections();
++    const auto clientStatus = CloseClientConnections();
++    return serverStatus == ACLSHMEM_SUCCESS ? clientStatus : serverStatus;
+ }
+
+-void FixedRanksQpManager::CloseClientConnections() noexcept { CloseConnections(clientConnections_); }
++int FixedRanksQpManager::CloseClientConnections() noexcept { return CloseConnections(clientConnections_); }
+
+-void FixedRanksQpManager::CloseServerConnections() noexcept
++int FixedRanksQpManager::CloseServerConnections() noexcept
+ {
+     DestroyServerSocket();
+-    CloseConnections(serverConnections_);
++    return CloseConnections(serverConnections_);
+ }
+
+-void FixedRanksQpManager::CloseConnections(std::unordered_map<uint32_t, ConnectionChannel>& connections) noexcept
++int FixedRanksQpManager::CloseConnections(std::unordered_map<uint32_t, ConnectionChannel>& connections) noexcept
+ {
+-    std::vector<HccpSocketCloseInfo> socketCloseInfos;
+     for (auto it = connections.begin(); it != connections.end(); ++it) {
+         if (it->second.qpHandles[CONN_QP_AI_CORE] != nullptr) {
+             auto ret = DlHccpApi::RaQpDestroy(it->second.qpHandles[CONN_QP_AI_CORE]);
+             if (ret != 0) {
+                 SHM_LOG_WARN(rankId_ << " destroy AI QP to server: " << it->first << " failed: " << ret);
++                return ret;
+             }
+             it->second.qpHandles[CONN_QP_AI_CORE] = nullptr;
+         }
+-
++    }
++    std::vector<HccpSocketCloseInfo> socketCloseInfos;
++    for (auto it = connections.begin(); it != connections.end(); ++it) {
+         if (it->second.socketFd != nullptr) {
+             HccpSocketCloseInfo info;
+             info.handle = it->second.socketHandle;
+@@ -783,6 +788,7 @@ void FixedRanksQpManager::CloseConnections(std::unordered_map<uint32_t, Connecti
+     }
+
+     connections.clear();
++    return ACLSHMEM_SUCCESS;
+ }
+ } // namespace device
+ } // namespace transport
+diff --git a/src/host/transport/device_rdma/fixed_ranks_qp_manager.h b/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
+index 08687c9..0b29824 100644
+--- a/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
++++ b/src/host/transport/device_rdma/fixed_ranks_qp_manager.h
+@@ -21,68 +21,66 @@ namespace device {
+
+ class FixedRanksQpManager : public DeviceQpManager {
+ public:
+-    FixedRanksQpManager(uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet) noexcept;
++    FixedRanksQpManager(
++        uint32_t userDeviceId, uint32_t deviceId, uint32_t rankId, uint32_t rankCount, mf_sockaddr devNet) noexcept;
+     ~FixedRanksQpManager() noexcept override;
+
+-    int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo> &ranks) noexcept override;
+-    int SetLocalMemories(const MemoryRegionMap &mrs) noexcept override;
+-    int Startup(void *rdma) noexcept override;
+-    void Shutdown() noexcept override;
++    int SetRemoteRankInfo(const std::unordered_map<uint32_t, ConnectRankInfo>& ranks) noexcept override;
++    int SetLocalMemories(const MemoryRegionMap& mrs) noexcept override;
++    int Startup(void* rdma) noexcept override;
++    int Shutdown() noexcept override;
+     int WaitingConnectionReady() noexcept override;
+-    const void *GetQpInfoAddress() const noexcept override;
+-    void *GetQpHandleWithRankId(uint32_t rankId) const noexcept override;
++    const void* GetQpInfoAddress() const noexcept override;
++    void* GetQpHandleWithRankId(uint32_t rankId) const noexcept override;
+
+ private:
+     enum ConnQpType : uint32_t {
+-        CONN_QP_AI_CORE,  // AI core使用的QP
+-        CONN_QP_STARS,    // Host侧使用STARS驱动的QP
++        CONN_QP_AI_CORE, // AI core使用的QP
++        CONN_QP_STARS,   // Host侧使用STARS驱动的QP
+         CONN_QP_COUNT
+     };
+-    enum ConnSide : uint32_t {
+-        CONN_SERVER_SIDE,
+-        CONN_CLIENT_SIDE,
+-        CONN_MAX_SIDE
+-    };
++    enum ConnSide : uint32_t { CONN_SERVER_SIDE, CONN_CLIENT_SIDE, CONN_MAX_SIDE };
+
+     struct ConnectionChannel {
+         net_addr_t remoteIp;
+-        void *socketHandle;
+-        void *socketFd{nullptr};
+-        void *qpHandles[CONN_QP_COUNT]{};
++        void* socketHandle;
++        void* socketFd{nullptr};
++        void* qpHandles[CONN_QP_COUNT]{};
+         HccpAiQpInfo aiQpInfo{};
+         int qpStatus{-1};
+
+         explicit ConnectionChannel(const net_addr_t ip) : ConnectionChannel{ip, nullptr} {}
+-        ConnectionChannel(net_addr_t ip, void *sock) : remoteIp{ip}, socketHandle{sock} {}
++        ConnectionChannel(net_addr_t ip, void* sock) : remoteIp{ip}, socketHandle{sock} {}
+     };
+
+     bool ReserveQpInfoSpace() noexcept;
+     int StartServerSide() noexcept;
+     int StartClientSide() noexcept;
+     int GenerateWhiteList() noexcept;
+-    int WaitConnectionsReady(std::unordered_map<uint32_t, ConnectionChannel> &connections) noexcept;
+-    int CreateQpWaitingReady(std::unordered_map<uint32_t, ConnectionChannel> &connections, ConnQpType qpType, ConnSide side) noexcept;
+-    int CreateOneQp(ConnQpType qpType, ConnectionChannel &channel) noexcept;
++    int WaitConnectionsReady(std::unordered_map<uint32_t, ConnectionChannel>& connections) noexcept;
++    int CreateQpWaitingReady(
++        std::unordered_map<uint32_t, ConnectionChannel>& connections, ConnQpType qpType, ConnSide side) noexcept;
++    int CreateOneQp(ConnQpType qpType, ConnectionChannel& channel) noexcept;
+     int FillQpInfo(ConnQpType qpType) noexcept;
+-    void CopyAiWQInfo(struct AiQpRMAWQ &dest, const struct ai_data_plane_wq &src, DBMode dbMode, uint32_t sl) noexcept;
+-    void CopyAiCQInfo(struct AiQpRMACQ &dest, const ai_data_plane_cq &source, DBMode dbMode) noexcept;
+-    void CloseServices() noexcept;
+-    void CloseClientConnections() noexcept;
+-    void CloseServerConnections() noexcept;
+-    void CloseConnections(std::unordered_map<uint32_t, ConnectionChannel> &connections) noexcept;
++    void CopyAiWQInfo(struct AiQpRMAWQ& dest, const struct ai_data_plane_wq& src, DBMode dbMode, uint32_t sl) noexcept;
++    void CopyAiCQInfo(struct AiQpRMACQ& dest, const ai_data_plane_cq& source, DBMode dbMode) noexcept;
++    int CloseServices() noexcept;
++    int CloseClientConnections() noexcept;
++    int CloseServerConnections() noexcept;
++    int CloseConnections(std::unordered_map<uint32_t, ConnectionChannel>& connections) noexcept;
+     void InitClientConnectThread();
+-    void FillQpPreSettingCopyInfo(AiQpRMAQueueInfo *&copyInfo);
+-    void FillQpPostSettingCopyInfo(AiQpRMAQueueInfo *&copyInfo);
++    void FillQpPreSettingCopyInfo(AiQpRMAQueueInfo*& copyInfo);
++    void FillQpPostSettingCopyInfo(AiQpRMAQueueInfo*& copyInfo);
+
+ private:
+     std::atomic<bool> started_{false};
+     std::atomic<int> serverConnectResult{-1};
+     std::atomic<int> clientConnectResult{-1};
+     uint32_t qpInfoSize_{0};
+-    void *rdmaHandle_{nullptr};
++    void* rdmaHandle_{nullptr};
+     std::unordered_map<uint32_t, ConnectRankInfo> currentRanksInfo_;
+     MemoryRegionMap currentLocalMrs_;
+-    AiQpRMAQueueInfo *qpInfo_{nullptr};
++    AiQpRMAQueueInfo* qpInfo_{nullptr};
+     std::shared_ptr<std::thread> clientConnectThread_;
+     std::shared_ptr<std::thread> serverConnectThread_;
+     std::unordered_map<uint32_t, ConnectionChannel> clientConnections_;
+@@ -91,8 +89,8 @@ private:
+     uint8_t trafficClass_{0};
+     uint8_t serviceLevel_{0};
+ };
+-}
+-}
+-}
++} // namespace device
++} // namespace transport
++} // namespace shm
+
+-#endif  // MF_HYBRID_FIXED_RANKS_QP_MANAGER_H
++#endif // MF_HYBRID_FIXED_RANKS_QP_MANAGER_H
+diff --git a/src/host/transport/device_sdma/device_sdma_transport_manager.cpp b/src/host/transport/device_sdma/device_sdma_transport_manager.cpp
+index 1de2fb4..dbdb36b 100644
+--- a/src/host/transport/device_sdma/device_sdma_transport_manager.cpp
++++ b/src/host/transport/device_sdma/device_sdma_transport_manager.cpp
+@@ -30,12 +30,9 @@ namespace shm {
+ namespace transport {
+ namespace device {
+
+-sdma_op_res_info_t SdmaTransportManager::op_res_info_ = {};
+-void* SdmaTransportManager::op_res_info_device_ptr_ = nullptr;
+-std::vector<host_stream_info_t> SdmaTransportManager::streams_;
+-
+ Result SdmaTransportManager::OpenDevice(const TransportOptions& options)
+ {
++    auto rollback = utils::make_scope_guard(this, [](SdmaTransportManager* manager) { manager->CloseDevice(); });
+     mype_ = options.rankId;
+     npes_ = options.rankCount;
+
+@@ -64,7 +61,13 @@ Result SdmaTransportManager::OpenDevice(const TransportOptions& options)
+         LaunchSdmaAicpuKernel(reinterpret_cast<uint64_t>(op_res_info_device_ptr_), op_res_info_.workspace_addr));
+
+     SHM_LOG_DEBUG(mype_ << " init sdma success.");
++    // Publish non-owning handles together with the workspace used by device notify records.
++    g_state.sdma_workspace_addr = op_res_info_.workspace_addr;
++    for (size_t i = 0; i < ACLSHMEM_MAX_AIV_PER_NPU; ++i) {
++        g_state_host.notify_arr[i] = notify_arr_[i];
++    }
+     inited_ = true;
++    rollback.release();
+     return ACLSHMEM_SUCCESS;
+ }
+
+@@ -77,11 +80,11 @@ Result SdmaTransportManager::CreateNotifyIds(uint32_t channel_num)
+
+     // 获取NotifyId存储区的起始地址
+     uint32_t* notify_id_base = reinterpret_cast<uint32_t*>(
+-        reinterpret_cast<uint8_t*>(g_state.sdma_workspace_addr) + ACLSHMEM_STARS_NOTIFY_ADDR_OFFSET);
++        reinterpret_cast<uint8_t*>(op_res_info_.workspace_addr) + ACLSHMEM_STARS_NOTIFY_ADDR_OFFSET);
+     for (uint32_t i = 0; i < channel_num; i++) {
+-        g_state_host.notify_arr[i] = nullptr;
+-        ACLSHMEM_CHECK_RET(aclrtCreateNotify(&g_state_host.notify_arr[i], 0));
+-        ACLSHMEM_CHECK_RET(aclrtGetNotifyId(g_state_host.notify_arr[i], &notify_ids[i]));
++        notify_arr_[i] = nullptr;
++        ACLSHMEM_CHECK_RET(aclrtCreateNotify(&notify_arr_[i], 0));
++        ACLSHMEM_CHECK_RET(aclrtGetNotifyId(notify_arr_[i], &notify_ids[i]));
+     }
+     ACLSHMEM_CHECK_RET(aclrtMemcpy(
+         notify_id_base, channel_num * sizeof(uint32_t), notify_ids, channel_num * sizeof(uint32_t),
+@@ -112,14 +115,12 @@ Result SdmaTransportManager::CreateStarsStreams(int32_t channel_num)
+         int ret = aclrtStreamGetId(stream, &stream_id);
+         if (ret != 0) {
+             SHM_LOG_ERROR(mype_ << " get stream id " << i << " failed");
+-            ACLSHMEM_CHECK_RET(aclrtDestroyStream(stream));
+             return ACLSHMEM_INNER_ERROR;
+         }
+         uint32_t sq_id = 0;
+         ret = DlRtApi::RtStreamGetSqid(stream, &sq_id);
+         if (ret != 0) {
+             SHM_LOG_ERROR(mype_ << " get sqid " << i << " failed");
+-            ACLSHMEM_CHECK_RET(aclrtDestroyStream(stream));
+             return ACLSHMEM_INNER_ERROR;
+         }
+         uint32_t cq_id = 0;
+@@ -127,14 +128,12 @@ Result SdmaTransportManager::CreateStarsStreams(int32_t channel_num)
+         ret = DlRtApi::RtStreamGetCqid(stream, &cq_id, &logic_cq_id);
+         if (ret != 0) {
+             SHM_LOG_ERROR(mype_ << " get cqid " << i << " failed");
+-            ACLSHMEM_CHECK_RET(aclrtDestroyStream(stream));
+             return ACLSHMEM_INNER_ERROR;
+         }
+         void* ctx = nullptr;
+         ret = aclrtGetCurrentContext(&ctx);
+         if (ret != 0) {
+             SHM_LOG_ERROR(mype_ << " get context " << i << " failed");
+-            ACLSHMEM_CHECK_RET(aclrtDestroyStream(stream));
+             return ACLSHMEM_INNER_ERROR;
+         }
+         streams_[i].ctx_ = reinterpret_cast<uint64_t>(ctx);
+@@ -155,8 +154,8 @@ Result SdmaTransportManager::MallocSdmaWorkspace(size_t workspace_size)
+ {
+     void* sdma_workspace;
+     ACLSHMEM_CHECK_RET(aclrtMalloc(&sdma_workspace, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST));
++    op_res_info_.workspace_addr = reinterpret_cast<uint64_t>(sdma_workspace);
+     ACLSHMEM_CHECK_RET(aclrtMemset(sdma_workspace, workspace_size, 0, workspace_size));
+-    g_state.sdma_workspace_addr = reinterpret_cast<uint64_t>(sdma_workspace);
+     SHM_LOG_INFO(mype_ << " malloc sdma_workspace success.");
+     return ACLSHMEM_SUCCESS;
+ }
+@@ -166,12 +165,11 @@ Result SdmaTransportManager::CopyHostOpResToDevice()
+     void* streams_device_ptr = nullptr;
+     size_t streams_size = streams_.size() * sizeof(host_stream_info_t);
+     ACLSHMEM_CHECK_RET(aclrtMalloc(&streams_device_ptr, streams_size, ACL_MEM_MALLOC_HUGE_FIRST));
++    op_res_info_.streams_addr = reinterpret_cast<uint64_t>(streams_device_ptr);
+     ACLSHMEM_CHECK_RET(
+         aclrtMemcpy(streams_device_ptr, streams_size, streams_.data(), streams_size, ACL_MEMCPY_HOST_TO_DEVICE));
+
+     op_res_info_.size = streams_.size();
+-    op_res_info_.streams_addr = reinterpret_cast<uint64_t>(streams_device_ptr);
+-    op_res_info_.workspace_addr = g_state.sdma_workspace_addr;
+
+     size_t op_res_size = sizeof(op_res_info_);
+     ACLSHMEM_CHECK_RET(aclrtMalloc(&op_res_info_device_ptr_, op_res_size, ACL_MEM_MALLOC_HUGE_FIRST));
+@@ -263,30 +261,37 @@ Result SdmaTransportManager::LaunchSdmaAicpuKernel(uint64_t streams_addr, uint64
+
+ Result SdmaTransportManager::CloseDevice()
+ {
+-    if (!inited_) {
+-        SHM_LOG_WARN(mype_ << " sdma not initialized");
+-        return ACLSHMEM_SUCCESS;
++    constexpr int32_t stream_timeout_ms = 1000;
++    for (auto& stream : streams_) {
++        if (stream.stream_) {
++            auto handle = reinterpret_cast<void*>(stream.stream_);
++            ACLSHMEM_CHECK_RET(aclrtSynchronizeStreamWithTimeout(handle, stream_timeout_ms));
++            ACLSHMEM_CHECK_RET(aclrtDestroyStream(handle));
++            stream.stream_ = 0;
++        }
+     }
+     if (op_res_info_.streams_addr) {
+-        (void)aclrtFree(reinterpret_cast<void*>(op_res_info_.streams_addr));
++        ACLSHMEM_CHECK_RET(aclrtFree(reinterpret_cast<void*>(op_res_info_.streams_addr)));
+         op_res_info_.streams_addr = 0;
+     }
+     if (op_res_info_device_ptr_) {
+-        (void)aclrtFree(op_res_info_device_ptr_);
++        ACLSHMEM_CHECK_RET(aclrtFree(op_res_info_device_ptr_));
+         op_res_info_device_ptr_ = nullptr;
+     }
+     if (op_res_info_.workspace_addr) {
+-        (void)aclrtFree(reinterpret_cast<void*>(op_res_info_.workspace_addr));
+-    }
+-    for (auto& stream : streams_) {
+-        if (stream.stream_) {
+-            (void)aclrtDestroyStream(reinterpret_cast<void*>(stream.stream_));
++        ACLSHMEM_CHECK_RET(aclrtFree(reinterpret_cast<void*>(op_res_info_.workspace_addr)));
++        if (g_state.sdma_workspace_addr == op_res_info_.workspace_addr) {
++            g_state.sdma_workspace_addr = 0;
+         }
++        op_res_info_.workspace_addr = 0;
+     }
+     for (size_t i = 0; i < ACLSHMEM_MAX_AIV_PER_NPU; i++) {
+-        if (g_state_host.notify_arr[i]) {
+-            (void)aclrtDestroyNotify(g_state_host.notify_arr[i]);
+-            g_state_host.notify_arr[i] = nullptr;
++        if (notify_arr_[i]) {
++            ACLSHMEM_CHECK_RET(aclrtDestroyNotify(notify_arr_[i]));
++            if (g_state_host.notify_arr[i] == notify_arr_[i]) {
++                g_state_host.notify_arr[i] = nullptr;
++            }
++            notify_arr_[i] = nullptr;
+         }
+     }
+     streams_.clear();
+diff --git a/src/host/transport/device_sdma/device_sdma_transport_manager.h b/src/host/transport/device_sdma/device_sdma_transport_manager.h
+index b441325..67f3199 100644
+--- a/src/host/transport/device_sdma/device_sdma_transport_manager.h
++++ b/src/host/transport/device_sdma/device_sdma_transport_manager.h
+@@ -83,9 +83,10 @@ private:
+     uint32_t mype_{0};
+     uint32_t npes_{1};
+
+-    static sdma_op_res_info_t op_res_info_;
+-    static void* op_res_info_device_ptr_;
+-    static std::vector<host_stream_info_t> streams_;
++    sdma_op_res_info_t op_res_info_{};
++    void* op_res_info_device_ptr_{nullptr};
++    std::vector<host_stream_info_t> streams_;
++    void* notify_arr_[ACLSHMEM_MAX_AIV_PER_NPU] = {};
+ };
+ } // namespace device
+ } // namespace transport
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+index 7f292bf..3261aa3 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -391,11 +391,7 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+     return ACLSHMEM_SUCCESS;
+ }
+
+-Result UdmaTransportManager::CloseDevice()
+-{
+-    CleanupResources();
+-    return ACLSHMEM_SUCCESS;
+-}
++Result UdmaTransportManager::CloseDevice() { return CleanupResources(); }
+
+ Result UdmaTransportManager::RegisterMemoryRegion(const TransportMemoryRegion& mr)
+ {
+@@ -487,9 +483,9 @@ Result UdmaTransportManager::UnregisterMemoryRegion(uint64_t addr)
+     }
+
+     auto& hcomm_handles = hcomm_pos->second;
+-    if (!channel_handles_.empty() || udma_info_dev_ != nullptr) {
+-        DestroyChannels();
+-        FreeDeviceInfo();
++    if (!channel_handles_.empty() || udma_info_dev_ != nullptr || connected_) {
++        ACLSHMEM_CHECK_RET(DestroyChannels());
++        ACLSHMEM_CHECK_RET(FreeDeviceInfo());
+         connected_ = false;
+     }
+     Result result = ACLSHMEM_SUCCESS;
+@@ -1008,15 +1004,16 @@ void UdmaTransportManager::PrintSharedJettyGrouping(
+     }
+ }
+
+-void UdmaTransportManager::FreeQueueStateBuffers()
++Result UdmaTransportManager::FreeQueueStateBuffers()
+ {
+     for (auto& queue_state_dev : queue_state_dev_list_) {
+         if (queue_state_dev != nullptr) {
+-            (void)DlAclApi::AclrtFree(queue_state_dev);
++            ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(queue_state_dev));
+             queue_state_dev = nullptr;
+         }
+     }
+     queue_state_dev_list_.clear();
++    return ACLSHMEM_SUCCESS;
+ }
+
+ Result UdmaTransportManager::CopyEidTableToDevice(const std::vector<uint8_t>& eid_table_host)
+@@ -2174,30 +2171,31 @@ void UdmaTransportManager::UnregisterUdmaQpSanitizerRegions()
+ }
+ #endif
+
+-void UdmaTransportManager::FreeDeviceInfo()
++Result UdmaTransportManager::FreeDeviceInfo()
+ {
+     if (udma_info_dev_ != nullptr) {
+-        (void)DlAclApi::AclrtFree(udma_info_dev_);
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(udma_info_dev_));
+         udma_info_dev_ = nullptr;
+     }
+     if (eid_dev_ != nullptr) {
+-        (void)DlAclApi::AclrtFree(eid_dev_);
++        ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(eid_dev_));
+         eid_dev_ = nullptr;
+     }
+     for (auto& amo_dev : amo_dev_list_) {
+         if (amo_dev != nullptr) {
+-            (void)DlAclApi::AclrtFree(amo_dev);
++            ACLSHMEM_CHECK_RET(DlAclApi::AclrtFree(amo_dev));
+             amo_dev = nullptr;
+         }
+     }
+     amo_dev_list_.clear();
+     // Slots sharing a jetty share one buffer, so freeing the list once covers every state_addr handed
+     // to the data plane.
+-    FreeQueueStateBuffers();
++    ACLSHMEM_CHECK_RET(FreeQueueStateBuffers());
+     udma_info_size_ = 0;
++    return ACLSHMEM_SUCCESS;
+ }
+
+-void UdmaTransportManager::DestroyChannels()
++Result UdmaTransportManager::DestroyChannels()
+ {
+ #if defined(ACLSHMEM_MSSANITIZER_BUILD)
+     // mssanitizer: withdraw the UDMA SQ/CQ ring/doorbell regions BEFORE the HCOMM channels
+@@ -2215,18 +2213,19 @@ void UdmaTransportManager::DestroyChannels()
+             DlHcommApi::HcommChannelDestroy(channel_handles_.data(), static_cast<uint32_t>(channel_handles_.size()));
+         if (hcomm_ret != 0) {
+             SHM_LOG_WARN("HcommChannelDestroy failed, ret = " << hcomm_ret);
++            return hcomm_ret;
+         }
+     }
+     channel_handles_.clear();
+     SHM_LOG_INFO("Destroy hcomm channels success.");
++    return ACLSHMEM_SUCCESS;
+ }
+
+-void UdmaTransportManager::CleanupResources()
++Result UdmaTransportManager::CleanupResources()
+ {
+     // Order matters: all channels on an endpoint must be gone before the HcommEndpointDestroy loop
+     // below, which is what HCOMM's CheckEndpointDestroy requires.
+-    DestroyChannels();
+-    FreeDeviceInfo();
++    ACLSHMEM_CHECK_RET(DestroyChannels());
+
+ #if defined(ACLSHMEM_MSSANITIZER_BUILD)
+     // DestroyChannels() already withdrew the UDMA SQ/CQ regions and dropped the registrar, so
+@@ -2235,42 +2234,39 @@ void UdmaTransportManager::CleanupResources()
+     udma_qp_regions_registered_ = false;
+ #endif
+
+-    for (const auto& mem_by_addr : mem_record_map_) {
+-        for (const auto& mem_entry : mem_by_addr.second) {
+-            auto endpoint_it = endpoint_handle_map_.find(mem_entry.first);
+-            if (endpoint_it == endpoint_handle_map_.end() || endpoint_it->second == nullptr ||
+-                mem_entry.second == nullptr) {
+-                continue;
+-            }
+-            auto hcomm_ret = DlHcommApi::HcommMemUnreg(endpoint_it->second, mem_entry.second);
+-            if (hcomm_ret != 0) {
+-                SHM_LOG_WARN(
+-                    "HcommMemUnreg failed for EID index " << mem_entry.first.eid_index << ", qpSlot "
+-                                                          << mem_entry.first.qp_slot << ", ret = " << hcomm_ret);
++    while (!mem_record_map_.empty()) {
++        auto memory = mem_record_map_.begin();
++        auto& registrations = memory->second;
++        while (!registrations.empty()) {
++            const auto registration = registrations.begin();
++            if (registration->second != nullptr) {
++                const auto endpoint = endpoint_handle_map_.find(registration->first);
++                if (endpoint == endpoint_handle_map_.end() || endpoint->second == nullptr) {
++                    return ACLSHMEM_INNER_ERROR;
++                }
++                ACLSHMEM_CHECK_RET(DlHcommApi::HcommMemUnreg(endpoint->second, registration->second));
+             }
++            registrations.erase(registration);
+         }
++        mem_region_size_map_.erase(memory->first);
++        mem_record_map_.erase(memory);
+     }
+-    mem_record_map_.clear();
+     mem_region_size_map_.clear();
+-    SHM_LOG_INFO("Unregister memory success.");
+
+-    for (const auto& endpoint_entry : endpoint_handle_map_) {
+-        if (endpoint_entry.second == nullptr) {
+-            continue;
+-        }
+-        auto ret = DlHcommApi::HcommEndpointDestroy(endpoint_entry.second);
+-        if (ret != 0) {
+-            SHM_LOG_WARN(
+-                "HcommEndpointDestroy failed for EID index " << endpoint_entry.first.eid_index << ", qpSlot "
+-                                                             << endpoint_entry.first.qp_slot << ", ret = " << ret);
++    while (!endpoint_handle_map_.empty()) {
++        const auto endpoint = endpoint_handle_map_.begin();
++        if (endpoint->second != nullptr) {
++            ACLSHMEM_CHECK_RET(DlHcommApi::HcommEndpointDestroy(endpoint->second));
+         }
++        endpoint_handle_map_.erase(endpoint);
+     }
+-    endpoint_handle_map_.clear();
++    ACLSHMEM_CHECK_RET(FreeDeviceInfo());
+     peer_routes_.clear();
+     endpoint_desc_map_.clear();
+     endpoint_listen_port_map_.clear();
+     channel_handles_.clear();
+     connected_ = false;
++    return ACLSHMEM_SUCCESS;
+ }
+
+ } // namespace device
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
+index 0808523..656f5e0 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.h
++++ b/src/host/transport/device_udma/device_udma_transport_manager.h
+@@ -229,7 +229,7 @@ private:
+     void FillWqCtx(const SqContext& sq_context, uint32_t dst_pe, aclshmemi_udma_wq_ctx_t& dst_wq) const;
+     void FillCqCtx(const CqContext& cq_context, aclshmemi_udma_cq_ctx_t& dst_cq) const;
+     // Release all queue state buffers and clear the list. Also used by the mid-fill failure path.
+-    void FreeQueueStateBuffers();
++    Result FreeQueueStateBuffers();
+     // Distinct local endpoint keys this peer's channels egress on: one per QP route on the direct
+     // build, the default route otherwise. Shared by the grouping log's expected/actual sides.
+     void AppendRouteEndpointKeys(const PeerRouteInfo& routes, std::vector<EndpointKey>& keys) const;
+@@ -247,10 +247,10 @@ private:
+     void RegisterUdmaQpSanitizerRegions(const aclshmemi_aiv_udma_info_t& copy_info);
+     void UnregisterUdmaQpSanitizerRegions();
+ #endif
+-    void FreeDeviceInfo();
+-    void DestroyChannels();
++    Result FreeDeviceInfo();
++    Result DestroyChannels();
+     Result CheckPrepareOptions(const HybmTransPrepareOptions& options);
+-    void CleanupResources();
++    Result CleanupResources();
+     // Relay-only helper (only reached when ACLSHMEM_UDMA_RELAY_ENABLED == true).
+     // Resolve (local egress EID, remote target EID) for relay slot (actual_pe, relay_pe).
+     // skip=true for the meaningless diagonal (actual == relay, actual != me).
+diff --git a/src/host/transport/transport_def.h b/src/host/transport/transport_def.h
+index 0f6bc30..4c1e3e1 100644
+--- a/src/host/transport/transport_def.h
++++ b/src/host/transport/transport_def.h
+@@ -59,6 +59,7 @@ struct SdmaQpConfig {
+ };
+
+ struct TransportOptions {
++    bool reconnect = false;
+     uint32_t rankId;
+     uint32_t rankCount;
+     uint32_t protocol;
+diff --git a/src/host/utils/exception/shmem_exception_report.cpp b/src/host/utils/exception/shmem_exception_report.cpp
+index 31cadd6..9692f69 100644
+--- a/src/host/utils/exception/shmem_exception_report.cpp
++++ b/src/host/utils/exception/shmem_exception_report.cpp
+@@ -480,6 +480,8 @@ int aclshmemx_enable_exception_report(
+     return ret;
+ }
+
++std::mutex& aclshmemi_exception_report_mutex() { return g_exception_report_mutex; }
++
+ int aclshmemx_report_exception(void)
+ {
+     std::lock_guard<std::mutex> lock(g_exception_report_mutex);
+diff --git a/src/host/utils/exception/shmem_exception_report.h b/src/host/utils/exception/shmem_exception_report.h
+index 0c19903..f31b6e8 100644
+--- a/src/host/utils/exception/shmem_exception_report.h
++++ b/src/host/utils/exception/shmem_exception_report.h
+@@ -12,9 +12,13 @@
+
+ #include <stdbool.h>
+ #include <cstdint>
++#include <mutex>
+ #include "host/utils/shmem_host_exception.h"
+ #include "host_device/shmem_common_types.h"
+
++// Serializes recovery resource retirement with explicit diagnostic snapshots.
++std::mutex& aclshmemi_exception_report_mutex();
++
+ enum aclshmemi_exception_report_mode_t : uint32_t {
+     ACLSHMEMI_EXCEPTION_REPORT_MODE_OFF = 0,
+     ACLSHMEMI_EXCEPTION_REPORT_MODE_INFO,
+diff --git a/src/python/shmem/__init__.py b/src/python/shmem/__init__.py
+index e9d2c99..b5f44d4 100644
+--- a/src/python/shmem/__init__.py
++++ b/src/python/shmem/__init__.py
+@@ -293,13 +293,13 @@ def _import_bindings():
+     """Import pybind11 bindings.  Requires _load_native() to have succeeded."""
+     from ._pyshmem import (  # noqa: E402
+         aclshmem_init, aclshmem_get_unique_id, aclshmem_init_using_unique_id,
+-        aclshmem_finalize, aclshmemx_finalize, aclshmem_malloc, aclshmem_free,
++        aclshmem_finalize, aclshmemx_finalize, aclshmemx_abort, aclshmemx_resume, aclshmem_malloc, aclshmem_free,
+         aclshmemx_set_attr_uniqueid_args, aclshmemx_init_attr,
+         aclshmemx_instance_ctx_get, aclshmemx_instance_ctx_set,
+         aclshmemx_malloc, aclshmemx_calloc, aclshmemx_align, aclshmemx_free,
+         aclshmem_ptr, aclshmemx_get_heap_base, aclshmemx_set_qp_num, my_pe, pe_count, set_conf_store_tls_key, team_split_strided,
+         team_split_2d, team_translate_pe,
+-        team_destroy, InitAttr, InitMode, OpEngineType,
++        team_destroy, InitAttr, InitMode, ResumeMode, OpEngineType,
+         InitStatus, aclshmem_calloc, aclshmem_align, aclshmemx_init_status, get_ffts_config,
+         team_my_pe, team_n_pes,
+         aclshmemx_set_mte_config, aclshmemx_set_sdma_config,
+@@ -361,6 +361,8 @@ __all__ = [
+     'aclshmem_init_using_unique_id',
+     'aclshmem_finalize',
+     'aclshmemx_finalize',
++    'aclshmemx_abort',
++    'aclshmemx_resume',
+     'aclshmemx_set_attr_uniqueid_args',
+     'aclshmemx_init_attr',
+     'aclshmemx_instance_ctx_get',
+@@ -386,6 +388,7 @@ __all__ = [
+     'team_destroy',
+     'InitAttr',
+     'InitMode',
++    'ResumeMode',
+     'InitStatus',
+     'OpEngineType',
+     'RuntimeConfig',

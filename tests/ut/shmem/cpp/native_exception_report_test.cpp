@@ -27,6 +27,7 @@ using hyper_multicore::shmem::runtime::Runtime;
 struct FakeHost {
   int32_t device{0};
   bool active{false};
+  bool reconnect_fails{false};
   bool report_after_finalize{false};
   bool supports_callback{true};
   bool dump_succeeds{true};
@@ -113,6 +114,16 @@ runtime::Status initialize(const InitOptions &) {
   return {};
 }
 
+runtime::Status reconnect() {
+  if (fake_host.reconnect_fails) return {ErrorCode::CannError, -4, "transport retired"};
+  return {};
+}
+
+runtime::Status abort_local(uintptr_t) {
+  fake_host.active = false;
+  return {};
+}
+
 runtime::Status finalize() {
   fake_host.active = false;
   return {};
@@ -139,7 +150,7 @@ bool report_exception() {
 }
 
 void barrier_on_stream(const runtime::StreamView &) {}
-runtime::Result<uintptr_t> allocate(uint64_t) { throw std::logic_error("unexpected allocation"); }
+runtime::Result<uintptr_t> allocate(uint64_t) { return runtime::Result<uintptr_t>::Success(0x1000); }
 runtime::Result<uintptr_t> aligned_allocate(uint64_t, uint64_t) { throw std::logic_error("unexpected allocation"); }
 void free_memory(uintptr_t) { throw std::logic_error("unexpected free"); }
 
@@ -153,6 +164,28 @@ int main() {
   try {
     test_reporting();
     test_failure_and_restart();
+    start(ExceptionReport::Debug);
+    auto &runtime = Runtime::Instance();
+    const auto first = runtime.Allocate({64, 0}).value();
+    check(runtime.AbortLocal({}).error_code != ErrorCode::Ok, "retired incomplete ownership");
+    check(fake_host.active, "called abort on incomplete manifest");
+    check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code == ErrorCode::Ok, "abort failed");
+    check(!fake_host.active, "abort did not retire instance");
+    start(ExceptionReport::Debug);
+    const auto second = runtime.Allocate({64, 0}).value();
+    check(first.allocation_id < second.allocation_id, "allocation identity reused");
+    check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code != ErrorCode::Ok,
+          "retired a new allocation through a stale handle");
+    fake_host.device = 1;
+    check(runtime.ValidateReconnect().error_code != ErrorCode::Ok, "accepted mismatched device");
+    fake_host.device = 0;
+    check(runtime.ValidateReconnect().error_code == ErrorCode::Ok, "rejected restored device");
+    check(runtime.Reconnect().error_code == ErrorCode::Ok, "reconnect failed");
+    fake_host.reconnect_fails = true;
+    check(runtime.Reconnect().error_code == ErrorCode::CannError, "lost reconnect failure");
+    check(runtime.Reconnect().error_code == ErrorCode::InvalidState, "retried retired transport");
+    runtime.ReportException();
+    check(fake_host.reports == 0, "read invalid transport during reporting");
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
