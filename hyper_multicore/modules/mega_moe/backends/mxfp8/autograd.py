@@ -135,6 +135,19 @@ def _resolve_backward_weights(ctx):
 
 def _prepare_backward(ctx):
     """Resolve current physical weights and restore saved state before submission."""
+    if getattr(ctx, "managed_weights", None) is not None:
+        ctx.managed_weights.begin_backward()
+        saved = ctx.saved_tensors
+        weight1, weight2 = ctx.managed_weights.acquire(None)
+        options = {}
+        if getattr(ctx.execution_metadata, "exact_physical", False):
+            take = getattr(ctx.managed_weights, "take_zeroed_grads", None)
+            if take is not None:
+                gradients = take()
+                if gradients is not None:
+                    _validate_gradient_storage(gradients, (), (weight1, weight2))
+                    options["zeroed_grads"] = gradients
+        return weight1, weight2, None, options, None, saved
     weight1, weight2, shared_weights, replay = _resolve_backward_weights(ctx)
     saved = ctx.saved_tensors
     external = None
@@ -170,7 +183,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         root2: torch.Tensor,
         route: PreparedTopKRoute,
         probs: torch.Tensor,
-        weights: MXFP8ForwardWeights,
+        weights: MXFP8ForwardWeights | tuple[torch.Tensor, torch.Tensor],
         execution: Any,
         grad_enabled: bool,
         shared_root1: torch.Tensor | None,
@@ -181,14 +194,21 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         direct_weight_grad: bool,
     ) -> torch.Tensor:
         """Run the MX graph and retain this invocation when gradients are required."""
-        del root1, root2, shared_root1, shared_root2  # Explicit tensor inputs carry the weight gradients.
-        ctx.weight1, ctx.weight2 = weights.bindings
+        ctx.managed_weights = route.weight_binding if isinstance(weights, tuple) else None
+        del shared_root1, shared_root2  # Explicit tensor inputs carry the shared weight gradients.
         ctx.shared_weights = shared_weights.bindings if shared_weights is not None else None
         retain_backward = grad_enabled and any(ctx.needs_input_grad)
-        state = execution.forward(
-            hidden, route, probs, *weights.physical,
-            retain_backward, shared_weights.physical if shared_weights is not None else None,
-        )
+        if ctx.managed_weights is None:
+            ctx.weight1, ctx.weight2 = weights.bindings
+            physical = weights.physical
+        else:
+            physical = ctx.managed_weights.acquire((root1, root2))
+        try:
+            state = execution.forward(hidden, route, probs, *physical, retain_backward,
+                                      shared_weights.physical if shared_weights is not None else None)
+        finally:
+            if ctx.managed_weights is not None:
+                ctx.managed_weights.release()
         ctx.execution = execution
         ctx.weight_grad_buffers = weight_grad_buffers
         ctx.execution_metadata = state.metadata
@@ -212,9 +232,18 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
         completed = False
         try:
             weight1, weight2, shared_weights, replay, external, saved = _prepare_backward(ctx)
-            dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
-                gradient, saved, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
-            )
+            managed = ctx.managed_weights
+            try:
+                dx, dp, dw1, dw2, shared_grads = ctx.execution.backward(
+                    gradient, saved, ctx.execution_metadata, weight1, weight2, shared_weights, **replay,
+                )
+                if managed is not None:
+                    dw1, dw2 = managed.gradients((dw1, dw2), None)
+            finally:
+                if managed is not None:
+                    managed.release()
+            if managed is not None:
+                managed.finish_backward()
             dw_shared1, dw_shared2 = None, None
             if external is not None:
                 external[2]()
@@ -222,7 +251,7 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
             elif shared_grads is not None:
                 dw_shared1, dw_shared2 = (grad.reshape(binding.root.shape).to(dtype=binding.root.dtype)
                                           for binding, grad in zip(ctx.shared_weights, shared_grads))
-            if dw1 is not None:
+            if dw1 is not None and managed is None:
                 dw1 = dw1.reshape(ctx.weight1.root.shape).to(dtype=ctx.weight1.root.dtype)
                 dw2 = dw2.reshape(ctx.weight2.root.shape).to(dtype=ctx.weight2.root.dtype)
             completed = True
@@ -232,6 +261,8 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
                 # Preparation may already have consumed a one-shot restore handle.
                 ctx.backward_failed = True
                 ctx.routed_up_restore = None
+                if ctx.managed_weights is not None:
+                    ctx.managed_weights.fail()
             # The native autograd task owns the retain_graph flag.
             if ctx.workspace is not None and (
                 not completed or not torch._C._autograd._get_current_graph_task_keep_graph()  # pylint: disable=protected-access
@@ -243,7 +274,7 @@ def execute_mxfp8_experts(
     hidden: torch.Tensor,
     route: PreparedTopKRoute,
     probs: torch.Tensor,
-    weights: MXFP8ForwardWeights,
+    weights: MXFP8ForwardWeights | tuple[torch.Tensor, torch.Tensor],
     execution: Any,
     *,
     shared_weights: MXFP8ForwardWeights | None = None,
@@ -256,9 +287,11 @@ def execute_mxfp8_experts(
     Pass checked forward views without retaining them for backward.
     Keep the trainable roots as explicit autograd inputs.
     """
-    first, second = weights.bindings
+    roots = weights if isinstance(weights, tuple) else tuple(
+        binding.root for binding in weights.bindings
+    )
     shared_roots = tuple(binding.root for binding in shared_weights.bindings) if shared_weights else (None, None)
     return _MXFP8ExpertsFunction.apply(
-        hidden, first.root, second.root, route, probs, weights, execution, torch.is_grad_enabled(),
+        hidden, *roots, route, probs, weights, execution, torch.is_grad_enabled(),
         *shared_roots, shared_weights, weight_grad_buffers, routed_up_offload, direct_weight_grad,
     )

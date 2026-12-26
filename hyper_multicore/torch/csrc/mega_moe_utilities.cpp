@@ -727,8 +727,8 @@ std::pair<at::Tensor, at::Tensor> RouteMetadata(
   return {offsets, sizes};
 }
 
-template <bool Moon>
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
+template <bool Moon, bool External = false>
+auto CapacityReplicaRoute(
     const at::Tensor& payload, const at::Tensor& nodes, const at::Tensor& edges,
     int64_t rank, int64_t ub, int64_t cap, int64_t source_cap, int64_t top_k, int64_t hidden_size,
     int64_t receive_percent, int64_t slots, bool prefix, bool preserve_token_order) {
@@ -754,13 +754,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
   const auto aligned = [](int64_t value) { return (value + 7) / 8 * 8; };
   TORCH_CHECK(slots > 0 && slots <= experts / peers,
               "invalid device replica slot budget");
+  TORCH_CHECK(!External || (!prefix && preserve_token_order), "External MoonEP requires source order");
   TORCH_CHECK(!Moon || (!prefix && peers * slots == experts && top_k == 8),
               "MoonEP requires Top8, full guest slots and source order");
   const auto columns = experts + peers * slots;
   TORCH_CHECK(columns <= INT32_MAX / peers - 18, "replica table exceeds INT32");
   const auto width = columns + 3;
   const auto shared = aligned(experts) + aligned(edges.numel()) + 6 * aligned(peers);
-  const auto decision = shared + aligned(experts + 3) + aligned(3 * peers) + (Moon ? 4 : 3) * aligned(peers * slots);
+  const auto decision = shared + aligned(experts + 3) + aligned(3 * peers) + (Moon ? 4 : 3) * aligned(peers * slots)
+                        + (External ? aligned(experts) : 0);
   const auto render = aligned(experts + 3) + aligned(experts) + 2 * aligned(peers) +
                       2 * aligned(width) + aligned(5 * experts) + 8 * peers + aligned(columns);
   // Only the source redistribution requires extra scratch. Both prefix layouts keep two transfer waves.
@@ -790,13 +792,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
             static_cast<uint8_t*>(nodes.data_ptr()), static_cast<uint8_t*>(edges.data_ptr()),
             static_cast<uint8_t*>(wire.data_ptr()), static_cast<uint8_t*>(copies.data_ptr()),
             static_cast<uint8_t*>(mapping.data_ptr()), peers, experts / peers, rank, cap, source_cap, top_k,
-            receive_percent, words * 4, slots, Moon ? 2 : bands);
+            receive_percent, words * 4, slots, External ? 4 : (Moon ? 2 : bands));
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
   };
   at_npu::native::OpCommand::RunOpApi("HmcCapacityReplicaPlan", run);
-  auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
-                                         receive_percent, bands, slots);
-  return {wire, copies, offsets, sizes};
+  if constexpr (External) {
+    // The external owner renders its own token IDs. No MegaMoE offsets
+    // or capacity validation may consume a failed placement.
+    return std::make_tuple(wire, copies);
+  } else {
+    auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
+                                           receive_percent, bands, slots);
+    return std::make_tuple(wire, copies, offsets, sizes);
+  }
 }
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
@@ -804,6 +812,9 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
         "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix, "
         "bool preserve_token_order=False) "
         "-> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("moonep_device_plan(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
+        "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix, "
+        "bool preserve_token_order) -> (Tensor, Tensor)");
   m.def("moonep_replica_route(Tensor payload, Tensor nodes, Tensor edges, int rank, int ub, int cap, "
         "int max_source_tokens, int top_k, int hidden_size, int receive_percent, int slots, bool prefix, "
         "bool preserve_token_order=False) "
@@ -813,6 +824,7 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
   m.impl("capacity_replica_route_k64", CapacityReplicaRoute<false>);
+  m.impl("moonep_device_plan", CapacityReplicaRoute<false, true>);
   m.impl("moonep_replica_route", CapacityReplicaRoute<true>);
   m.impl("mx_top8_rows", &TopEightNpu<false>);
   m.impl("mx_top8_ordered_sum", [](const at::Tensor& rows, const at::Tensor& mapping) {

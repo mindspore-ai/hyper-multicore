@@ -329,6 +329,37 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertIs(result[2], execution.intermediates.grad_weight2)
         context.workspace.release.assert_called_once_with(stream=context.workspace.lease_stream)
 
+    def test_managed_backward_borrows_current_weights_and_delivers_physical_gradients(self) -> None:
+        """A restored external lease owns the physical operands and dW delivery."""
+        tensor = torch.ones(1)
+        physical = tuple(torch.full((3, 1, 1), value) for value in (2., 3.))
+        context = Mock(managed=True, needs_input_grad=(False,) * 11)
+        context.plan.spec.dispatch_mode = "push"
+        context.plan.spec.apply_probs_before_fc2 = False
+        context.saved_tensors = (tensor, tensor, tensor, None, None, *(tensor,) * 8)
+        events = []
+        binding = context.weight_binding
+        binding.begin_backward.side_effect = lambda: events.append("begin")
+        binding.acquire.side_effect = lambda _home: events.append("acquire") or physical
+        binding.gradients.side_effect = lambda *_args: events.append("deliver") or (None, None)
+        binding.release.side_effect = lambda: events.append("release")
+        binding.finish_backward.side_effect = lambda: events.append("finish")
+        execution = function_module._BackwardExecution(
+            dispatch=tensor, grad_x=tensor, event_counters=Mock(), gmm_workspace=None, swiglu_workspace=None,
+            intermediates=function_module._BackwardIntermediates(*physical, tensor, tensor, tensor),
+        )
+        with (
+            patch.object(function_module, "_prepare_backward_execution", return_value=execution) as prepare,
+            patch.object(function_module, "_launch_backward_kernel", side_effect=lambda *_a, **_kw: events.append("B")),
+            patch.object(function_module, "_restore_input_gradient", return_value=tensor),
+            patch.object(function_module, "_release_completed_graph"),
+        ):
+            result = _MegaMoeFunction.backward(context, tensor)
+        self.assertIs(prepare.call_args.args[2].weight1, physical[0])
+        binding.gradients.assert_called_once_with(physical, (None, None))
+        self.assertEqual(events, ["begin", "acquire", "B", "deliver", "release", "finish"])
+        self.assertEqual(result[1:], (None,) * 10)
+
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
     def test_deferred_backward_keeps_local_owned_storage_after_workspace_reuse(self) -> None:

@@ -37,7 +37,7 @@ from ..module import MulticoreModule
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.graph import register_executor as _register_fx_executor
-from .invocation import prepare_expert_invocation
+from .invocation import PreparedExpertInvocation, prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .hot_replica.planner.api import BasePlanner
@@ -49,6 +49,7 @@ from .spec import (
     _COMMUNICATION_SPLIT,
     _align_capacity,
     _capacity_factor,
+    _device_route_capacity,
     _grow_source_capacity,
     _resolve_capacity_factors,
 )
@@ -413,12 +414,18 @@ def _expert_specification(
     transport, indexed,
 ):
     """Bind validated constructor options into immutable execution choices."""
+    for name in ("initial_token_capacity", "initial_receive_capacity"):
+        value = getattr(tuning, name)
+        if value is not None and (tuning.dispatch_mode != "push" or type(value) is not int or value <= 0
+                                  or _align_capacity(value) * max(hidden_size, top_k) > 2**31 - 1):
+            raise ValueError(f"{name} requires Push and a positive row count within INT32 offsets")
     return {
         'recompute': recompute,
         "route_mode": tuning.route_mode,
         "fuse_route_metadata": _resolve_route_fusion(tuning, compute_split, indexed),
         "device_route_token_bound": tuning.device_route_token_bound,
-        "local_num_tokens": _COMMUNICATION_SPLIT,
+        "local_num_tokens": _align_capacity(tuning.initial_token_capacity or _COMMUNICATION_SPLIT),
+        "initial_receive_capacity": _align_capacity(tuning.initial_receive_capacity or 0),
         "max_local_num_tokens": None,
         "max_receive_rows": None,
         "device_replica_planner": precision == "mxfp8" and placement_options["hot_replica"],
@@ -714,16 +721,16 @@ class MegaMoeExperts(MulticoreModule):
         """Keep lifecycle coordination within this module's EP group."""
         return self._ep_group
 
-    def _infer_weight_layout(self, shape1: tuple[int, ...], shape2: tuple[int, ...]) -> str:
+    def _infer_weight_layout(self, shape1: tuple[int, ...], shape2: tuple[int, ...], shapes) -> str:
         """Classify the first pair using both logical shapes, including square matrices."""
         actual = (shape1, shape2)
-        if actual == self._weight_shapes["EIO"]:
+        if actual == shapes["EIO"]:
             return "EIO"
-        if actual == self._weight_shapes["EOI"]:
+        if actual == shapes["EOI"]:
             return "EOI"
         raise _InvalidExpertWeights(
-            f"expert_weights must have EIO shapes {self._weight_shapes['EIO']} or "
-            f"EOI shapes {self._weight_shapes['EOI']}, got {actual}.")
+            f"expert_weights must have EIO shapes {shapes['EIO']} or "
+            f"EOI shapes {shapes['EOI']}, got {actual}.")
 
     @staticmethod
     def _validate_weight_storage(hidden_states, weight1, weight2, layout):
@@ -742,7 +749,7 @@ class MegaMoeExperts(MulticoreModule):
         ):
             raise _InvalidExpertWeights("EOI expert weights must be contiguous for zero-copy execution.")
 
-    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple) -> Any:
+    def _validate_tensors(self, hidden_states: torch.Tensor, expert_weights: tuple, *, home_experts=None) -> Any:
         """Validate activation and parameter metadata before acquiring resources."""
         if hidden_states.dtype != torch.bfloat16 or not getattr(hidden_states, "is_npu", False):
             raise TypeError("MegaMoeExperts requires BF16 NPU hidden states.")
@@ -751,7 +758,7 @@ class MegaMoeExperts(MulticoreModule):
             shape1, shape2 = tuple(weight1.shape), tuple(weight2.shape)
         except (AttributeError, TypeError, ValueError) as error:
             raise _InvalidExpertWeights("expert_weights must contain two tensors") from error
-        if self.precision in ("mxfp8", "block_fp8"):
+        if self.precision in ("mxfp8", "block_fp8") and home_experts is None:
             try:
                 prepared = self._backend.prepare_weights(self, expert_weights, hidden_states)
                 if self._planner is not None and (weight1.dtype != torch.float32 or weight2.dtype != torch.float32):
@@ -762,12 +769,18 @@ class MegaMoeExperts(MulticoreModule):
                 self._pending_layout = "EIO"
                 self._resource_group.compatibility_key = (self._base_compatibility_key, "EIO")
             return prepared
+        shapes = self._weight_shapes
+        if home_experts is not None:
+            if not 0 < home_experts <= self.local_experts:
+                raise ValueError("Prepared MegaMoE home experts exceed the physical slot table")
+            shapes = {name: tuple((home_experts, *shape[1:]) for shape in pair)
+                      for name, pair in shapes.items()}
         resources = self._resource_group.resources
         if resources is None:
-            layout = self._infer_weight_layout(shape1, shape2)
+            layout = self._infer_weight_layout(shape1, shape2, shapes)
         else:
             layout = resources.spec.expert_weight_layout
-            expected_weight1, expected_weight2 = self._weight_shapes[layout]
+            expected_weight1, expected_weight2 = shapes[layout]
             if shape1 != expected_weight1:
                 raise _InvalidExpertWeights(
                     f"gate_up_weight must have shape {expected_weight1}, got {shape1}.")
@@ -775,6 +788,8 @@ class MegaMoeExperts(MulticoreModule):
                 raise _InvalidExpertWeights(
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
+        if self.precision == "mxfp8" and layout != "EIO":
+            raise ValueError("Prepared MXFP8 roots require EIO layout")
         if resources is None:
             self._pending_layout = layout
             self._resource_group.compatibility_key = (self._base_compatibility_key, layout)
@@ -851,6 +866,31 @@ class MegaMoeExperts(MulticoreModule):
                 group.compatibility_key = (self._base_compatibility_key, None)
             return hidden_states.reshape(-1, self.hidden_size), None, None
 
+    @torch.no_grad()
+    def prepare_indexed_push(self, hidden: torch.Tensor):
+        """Prepare an already bound fixed-size MXFP8 Push while external counts are in flight.
+
+        The caller passes this single-use result to the matching prepared invocation.
+        First bind, dynamic routes and workspace growth use ordinary demand preparation.
+        """
+        resources = self._resource_group.resources
+        if resources is None or self._resource_closed:
+            return None
+        spec = resources.spec
+        bound = spec.device_route_token_bound
+        if (not bound or spec.route_mode != "bounded_device" or spec.dispatch_mode != "push"
+                or not spec.fuse_token_permute or spec.precision != "mxfp8"
+                or hidden.dtype != torch.bfloat16 or hidden.device.type != "npu"
+                or hidden.shape[-1] != spec.hidden_size or hidden.numel() > bound * spec.hidden_size):
+            return None
+        tokens = _align_capacity(bound)
+        capacity = _device_route_capacity(spec, bound)
+        workspace = resources.workspace
+        if (workspace.expert_buffer is None or workspace.expert_capacity < capacity
+                or workspace.routed_slots < tokens * spec.top_k or workspace.device != hidden.device):
+            return None
+        return resources.prepare_indexed_push(tokens, capacity, hidden)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -862,6 +902,7 @@ class MegaMoeExperts(MulticoreModule):
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_grad_buffers: Callable | None = None,
         routed_up_offload: Callable | None = None,
+        prepared: PreparedExpertInvocation | None = None,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -882,6 +923,9 @@ class MegaMoeExperts(MulticoreModule):
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.
             routed_up_offload: Optional MXFP8 callback for the saved routed GMM1 output. It
                 returns a zero-argument restore callback or None to keep the tensor resident.
+            prepared: Externally admitted physical route and weight binding for BF16 or indexed MXFP8 Push.
+                The module is sized by physical slot count. The caller supplies the original
+                home weights to retain their autograd edges.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
@@ -893,6 +937,51 @@ class MegaMoeExperts(MulticoreModule):
         if routed_up_offload is not None and self.precision == "bf16":
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
+        if prepared is not None:
+            if self.precision == "block_fp8":
+                raise ValueError("Prepared MegaMoE requires BF16 or MXFP8 expert weights")
+            if shared_expert_weights is not None or callbacks:
+                raise ValueError("Prepared MegaMoE does not support shared experts or MXFP8 callbacks")
+            spec = self._resource_group.specification
+            if spec["fuse_route_metadata"] and (
+                    not isinstance(prepared, PreparedExpertInvocation) or prepared.counts_by_source is not None
+                    or prepared.host_summary_rows is not None or prepared.forward_preparation is not None
+                    or self.precision != "mxfp8" or spec["route_mode"] != "bounded_device"
+                    or spec["device_route_token_bound"] is None):
+                raise ValueError("Prepared MegaMoE requires fuse_route_metadata=False for external routing")
+            if not spec["fuse_route_metadata"] and prepared.counts_by_source is None:
+                raise ValueError("Prepared MegaMoE without fused metadata requires counts_by_source")
+            if (spec["dispatch_mode"] != "push"
+                    or (self.precision != "mxfp8" and spec["route_mode"] != "exact")
+                    or (self.precision == "mxfp8" and not spec["fuse_token_permute"])
+                    or self._planner is not None or tokens_per_expert is not None):
+                raise ValueError("Prepared MegaMoE requires exact BF16 Push or indexed MXFP8 Push without internal routing")
+            try:
+                hidden_flat = hidden_states.reshape(-1, self.hidden_size)
+                if topk_weights.shape != prepared.virtual_ids.shape:
+                    raise ValueError("Prepared MegaMoE scores must preserve source token/choice shape")
+                if spec["fuse_route_metadata"]:
+                    _validate_topk_shapes(hidden_flat.shape[0], self.top_k, prepared.virtual_ids, topk_weights)
+                    self._validate_fused_route(hidden_flat, prepared.virtual_ids, topk_weights, None)
+                self._validate_tensors(hidden_flat, expert_weights, home_experts=prepared.weight_binding.home_experts)
+            except (ValueError, TypeError, RuntimeError) as error:
+                if spec["fuse_route_metadata"]:
+                    self._reject_fused_input(hidden_states, error)
+                raise
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Prepared MegaMoE requires eager execution")
+            resources = self._get_execution_resources(hidden_flat)
+            if spec["fuse_route_metadata"]:
+                with prepare_expert_invocation(hidden_flat, prepared.virtual_ids, topk_weights, None,
+                                               expert_weights, resources) as fused:
+                    route = replace(fused, weight_binding=prepared.weight_binding)
+            else:
+                route = (prepared.prepare(hidden_flat, resources, topk_weights)
+                         if self.precision == "mxfp8" else prepared.prepare(hidden_flat, resources))
+            return self._backend.forward(
+                self, hidden_states, hidden_flat, prepared.virtual_ids, topk_weights, expert_weights, resources, route,
+                managed=True,
+            )
         with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
                                       tokens_per_expert, expert_weights, shared_expert_weights,
                                       framework_callbacks=callbacks) as (

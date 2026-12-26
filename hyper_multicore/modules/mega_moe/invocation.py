@@ -14,7 +14,7 @@
 # ============================================================================
 """Per-invocation routing and leases shared by all expert precision backends."""
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
@@ -23,9 +23,14 @@ from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from .heap_manager import _HeapCapacityError
 from .hot_replica.checkpoint import agree_replay, route_record
 from .route import (
-    _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INVALID_WEIGHT_MASK, _TENSOR_DUMP_MASK, PreparedTopKRoute,
+    _CHECKPOINT_MASK, _FRAMEWORK_CALLBACKS_MASK, _INDEXED_SOURCE_MASK, _INVALID_WEIGHT_MASK, _MXFP8_SOURCE_MASK,
+    _TENSOR_DUMP_MASK, PreparedTopKRoute,
     _SHARED_TILING_ERROR_MASK, _SharedTilingError, _materialize_route_permutation, prepare_topk_route,
+    RouteMetadata, _RouteSummary, _compute_route_metadata, _permute_topk_input,
+    _summarize_dynamic_rows, _summarize_host_route,
+    _bind_metadata_views, _build_device_metadata, _publish_indexed_records,
 )
+from .spec import _align_capacity, _device_route_capacity
 
 if TYPE_CHECKING:
     from .hot_replica.planner.api import BasePlanner
@@ -51,6 +56,147 @@ def _route_participation_mask(
             w1, w2 = shared_expert_weights
             mask |= int(w1.requires_grad) << 12 | int(w2.requires_grad) << 13
     return mask | _TENSOR_DUMP_MASK if tensor_dump else mask
+
+@dataclass
+class PreparedExpertInvocation:
+    """A group-admitted physical Push route and its externally managed weights.
+
+    Counts are source-by-physical-expert INT32, or None for bounded indexed
+    MXFP8 Push with device-fused route metadata. Device counts come with
+    one host summary per source. IDs are in the original token/choice order.
+    The caller must agree on the route, input validity and autograd
+    participation across the entire EP group.
+    """
+
+    virtual_ids: torch.Tensor
+    counts_by_source: torch.Tensor | None
+    weight_binding: Any
+    # Accelerator-resident counts come with the already transferred validation rows.
+    host_summary_rows: list[list[int]] | None = None
+    _metadata: RouteMetadata | None = field(init=False, default=None)
+    _summary: _RouteSummary | None = field(init=False, default=None)
+    _header: tuple | None = field(init=False, default=None)
+    _host_table: torch.Tensor | None = field(init=False, default=None)
+    forward_preparation: Any = field(init=False, default=None, repr=False)
+
+    def _consume_preparation(self, resources, stream, tokens, capacity):
+        """Do not retain scratch on the checkpoint tape or reuse a stale SHMEM view."""
+        item, self.forward_preparation = self.forward_preparation, None
+        if item is None:
+            return None
+        owner, receive, producer, source, rows, payload = item
+        if (owner is resources and receive is resources.workspace.expert_buffer and producer == stream
+                and (source, rows) == (tokens, capacity)):
+            return payload
+        return None
+
+    @torch.no_grad()
+    def prepare(self, hidden: torch.Tensor, resources: "_MegaMoeExecutionResources",
+                probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
+        """Compile the admitted discrete route once and permute the current activations."""
+        spec = resources.spec
+        counts, ids = self.counts_by_source, self.virtual_ids
+        expected_device = torch.device("cpu") if self.host_summary_rows is None else hidden.device
+        if (counts.device != expected_device or counts.dtype != torch.int32
+                or counts.shape != (spec.ep_size, spec.num_experts)
+                or ids.device != hidden.device or ids.shape != (hidden.shape[0], spec.top_k)
+                or ids.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Prepared MegaMoE route does not match the execution topology")
+        if self._summary is None:
+            if self.host_summary_rows is None:
+                rows = [[0, sum(row) // spec.top_k, 0, *row] for row in counts.tolist()]
+                summary = _summarize_host_route(rows, spec)
+            else:
+                rows = self.host_summary_rows
+                # Like the dynamic route summary, an optional eighth field
+                # records the minimum load across all physical slots on a rank.
+                fields = len(rows[0]) if rows else 0
+                if len(rows) != spec.ep_size or fields not in (7, 8) or any(len(row) != fields for row in rows):
+                    raise ValueError("Prepared MegaMoE requires uniform seven- or eight-field summaries")
+                active = fields == 8 and rows[spec.rank_id][7] > 0
+                summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
+            if rows[spec.rank_id][1] != hidden.shape[0]:
+                raise ValueError("Prepared MegaMoE counts disagree with the local token extent")
+            self._summary = summary
+            self._header = tuple(tuple(row[:3]) for row in rows)
+        summary = self._summary
+        if spec.fuse_token_permute:
+            return self._prepare_indexed(hidden, resources, probabilities, counts, ids, summary)
+        resources.prepare_auto_workspace(summary.plan_tokens, summary.maximum)
+        if self._metadata is None:
+            # The external planner already supplied the physical matrix. The
+            # offsets compiler needs no collective header or padded device copy.
+            table = counts
+            if table.device != hidden.device:
+                table = table.pin_memory().to(hidden.device, non_blocking=True)
+            metadata = _compute_route_metadata(table[spec.rank_id], table, None, spec, summary.capacity)
+            self._metadata = metadata.with_active_experts(
+                summary.all_experts_active, hidden.shape[0], summary.plan_tokens,
+            )
+        routed, inverse = _permute_topk_input(hidden, ids)
+        return PreparedTopKRoute(
+            routed_tokens=routed, unpermute_mapping=inverse, tokens_per_expert=counts[spec.rank_id],
+            metadata=self._metadata, maximum_received_slots=summary.maximum, weight_binding=self.weight_binding,
+        )
+
+    def _prepare_indexed(self, hidden, resources, probabilities, counts, ids, summary):
+        """Compile indexed Push records from the admitted physical table without a count collective."""
+        spec, workspace = resources.spec, resources.workspace
+        if probabilities is None:
+            raise ValueError("Prepared indexed Push requires routing probabilities")
+        if summary.maximum > (2**31 - 1) // spec.hidden_size:
+            raise ValueError("Prepared MegaMoE receive offsets exceed INT32")
+        bounded = spec.route_mode == "bounded_device"
+        if bounded:
+            # Every rank has the same admitted source lengths, including uneven CP
+            # partitions. A local length alone would give inconsistent scale offsets.
+            source_max = max(row[1] for row in self._header)
+            bound = spec.device_route_token_bound
+            if bound is None:
+                bound = source_max
+            capacity = _device_route_capacity(spec, bound)
+            if source_max > bound or summary.maximum > capacity:
+                raise ValueError("Prepared MegaMoE route exceeds the common source or receive bound")
+            plan_tokens = max(128, _align_capacity(bound))
+            if plan_tokens * max(spec.hidden_size, spec.top_k) > 2**31 - 1:
+                raise ValueError("Prepared MegaMoE source bound exceeds INT32 offsets")
+        else:
+            capacity = max(128, _align_capacity(summary.maximum))
+            plan_tokens = summary.plan_tokens
+            bound = plan_tokens
+        resources.prepare_auto_workspace(plan_tokens, capacity)
+        stream = torch.npu.current_stream(hidden.device)
+        source_mask = _INDEXED_SOURCE_MASK | _MXFP8_SOURCE_MASK
+        if self._host_table is None:
+            header = torch.tensor([(0, n, source_mask) for _, n, _ in self._header], dtype=torch.int32)
+            # The host planner already owns the physical counts. Transfer one immutable
+            # descriptor on both original forward and replay, without a device concat.
+            host = torch.cat((header, counts), dim=1) if counts.device.type == "cpu" else header
+            self._host_table = host.pin_memory()
+        table = self._host_table.to(hidden.device, non_blocking=True)
+        if counts.device.type == "cpu":
+            counts = table[:, 3:]
+        else:
+            table = torch.cat((table, counts), dim=1)
+        flat_ids = ids.flatten()
+        mapping = torch.empty_like(flat_ids, dtype=torch.int32)
+        views, scratch, storage, bounds = _build_device_metadata(
+            spec, table, hidden, hidden.shape[0], capacity if bounded else max(1, summary.maximum),
+            workspace, flat_ids, probabilities, mapping, True, False, False, True,
+            stream, 0, spec.compute_split or 0, bound,
+        )
+        order = views.pop() if spec.reduction_cores else None
+        records = _publish_indexed_records(workspace, False, storage, bounds, spec.compute_split or 0,
+                                           flat_ids.numel(), stream)
+        metadata = _bind_metadata_views(views, capacity, hidden.shape[0], plan_tokens, spec.hidden_size,
+                                        summary, (table, scratch), stream)
+        return PreparedTopKRoute(
+            routed_tokens=None, unpermute_mapping=mapping, tokens_per_expert=counts[spec.rank_id],
+            metadata=metadata, reduction_mapping=order, caller_stream=stream,
+            maximum_received_slots=summary.maximum, weight_binding=self.weight_binding,
+            launch_scratch=scratch, indexed_dispatch=True, dispatch_records=records,
+            forward_preparation=self._consume_preparation(resources, stream, plan_tokens, capacity),
+        )
 
 
 def _pull_plan_callback(resources, prepare_execution, hidden, probs, weights, weight_error):

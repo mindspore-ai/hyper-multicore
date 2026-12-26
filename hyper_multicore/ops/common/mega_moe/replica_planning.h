@@ -6,7 +6,7 @@
 #include "replica_validation.h"
 #include "guest_bands.h"
 #include "replica_cuts.h"
-#include "moon_ep_plan.h"
+#include "moon_device_plan.h"
 
 namespace hyper_multicore::moe_route {
 // The host passes the same band layout to placement and offset construction.
@@ -14,6 +14,7 @@ namespace hyper_multicore::moe_route {
 constexpr int32_t kSpreadBands = 1;
 constexpr int32_t kMoonEP = 2;
 constexpr int32_t kOrderedBands = 3;
+constexpr int32_t kExternalMoon = 4;
 
 // Read the same columns from each source, padding each UB row to eight words.
 __aicore__ inline void LoadReplicaColumns(LocalTensor<int32_t> out, GM_ADDR input, int32_t offset,
@@ -286,10 +287,17 @@ __aicore__ inline void DecideReplicaPlan(
     const auto ids = copies[peer_stride];
     hyper_multicore::moe_route::ReplicaCapacityPlan<LocalTensor<int32_t>> plan{
         ids, ids[pitch], ids[2 * pitch], peers, home, slots};
-    if (policy == kMoonEP) {
+    if (policy == kMoonEP || policy == kExternalMoon) {
         hyper_multicore::moe_route::MoonEPPlan<LocalTensor<int32_t>> moon{
             totals, logical, ids[3 * pitch], loads, loads[peer_stride], loads[2 * peer_stride], plan};
-        if (!moon.Build(static_cast<int32_t>(sum), access)) AscendC::Trap();
+        if (policy == kExternalMoon) {
+            const auto limit = ReplicaReceiveLimit(sum, peers, receive_percent, cap);
+            MoonDevicePlan<LocalTensor<int32_t>> external{moon, nodes, access, loads[3 * peer_stride], limit};
+            external.Build(static_cast<int32_t>(sum));
+            Store(copy_table, copies, peers);
+        } else if (!moon.Build(static_cast<int32_t>(sum), access)) {
+            AscendC::Trap();
+        }
         remap.SetValue(0, -1);
         Store(expanded, ids, count);
         Store(expanded + pitch * sizeof(int32_t), plan.begin, count);

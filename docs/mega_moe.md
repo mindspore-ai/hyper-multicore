@@ -206,6 +206,46 @@ AIV0、AIV1 共同执行 `QuantXRow`。要让共享 BMM1 参与提前调度，�
 33 字节，额外舍入可能改变路由 dW1。共享全量重算时可复用本次重算的 X 行表示。调度选项
 `early_replay_quant_experts` 只控制列量化顺序。
 
+### 外部框架管理副本权重
+
+BF16 Push 和 indexed MXFP8 Push 支持通过 `prepared=PreparedExpertInvocation(virtual_ids, counts_by_source, weight_binding)`
+向 `MegaMoeExperts.forward` 提交一次已经在 EP 组内校验的物理路由。模块用包含所有 home 和 guest
+槽的全组专家数初始化。调用仍传递本 rank 真实的 home 参数和可微 scores。INT32 counts 的行对应 EP 源 rank，列对应物理专家 ID。设备计数表须同时提供每个源 rank 的
+七字段 Host 摘要。字段依次为错误码、源 token 数、参与标记、该源分配总行数、最小列计数、最大列计数和
+同编号目的 rank 从所有来源接收的行数。可统一追加第八字段，表示该目的 rank 各物理槽接收行数的最小值，
+包含未使用的槽。大于零时反向可跳过空专家梯度清零。外部 BF16 Push 直接从设备物理计数矩阵生成偏移，
+无需补集合通信表头或从 Host 再次上传计数。调用方须保证摘要与物理矩阵对应同一次分配。
+设备上的 virtual_ids 保留原 source token 和 Top-K 次序。
+调用方负责在提交前对齐输入、错误状态和梯度参与。每个原始调用持有独立的 prepared 对象，重算可复用其
+离散路由，并使用本次输入重新做 token permutation。
+
+如果外部框架只提供物理 ID 和权重绑定，可将 `counts_by_source=None`，由设备根据本次 ID 生成路由元数据。
+该模式仅支持 indexed MXFP8 Push，要求 `route_mode="bounded_device"`、`fuse_route_metadata=True`
+并配置统一的 `device_route_token_bound`。不能同时提供外部摘要或预制排列。框架须根据最坏物理路由选择
+`device_route_receive_factor`，并在重算时保留相同的物理 ID 和权重绑定。
+
+显式传入外部计数时，BF16 Push 保持 `exact`。indexed MXFP8 Push 可选 `bounded_device`，沿用外部已校验的
+物理计数，不再调用内置 planner 或额外收集计数。请显式设置 `fuse_route_metadata=False`。
+对于已均衡的物理路由，设置 `device_route_receive_factor=1.0`。`device_route_token_bound` 指定全组一致的单卡源 token
+上限，省略时采用已提交摘要的最大源长度。接收容量为该上限乘 Top-K 后向上对齐到 128 行。
+外部规划器须保证每个目的端收量不超过此容量。源长度或收量越界会在提交前报错。
+两种 Push 均可设置 `initial_token_capacity` 和 `initial_receive_capacity` 预留通信工作区，
+按 128 行对齐，后续允许扩容。初始预留不改变实际专家计数。
+
+对于已绑定、上界固定的 indexed MXFP8 Push，外部调用方可在等待路由控制信息时调用
+`module.prepare_indexed_push(hidden)`。将结果赋给本次 `prepared.forward_preparation`，
+并在同一设备、同一流中消费。首次绑定和扩容时返回空值，走按需准备。事件计数器始终在消费时
+初始化。预分配结果只消费一次，重算和工作区重建后不能复用。
+
+`weight_binding.home_experts` 声明本 rank 的真实参数行数。`acquire(owner_weights)` 在当前执行流等待调用方
+已提交的权重，并返回完整、连续的物理权重表。`release()` 在最后一次读取提交后调用，调用方可以延续重算期间
+的租约。真实反向先调用 `begin_backward()`，融合 kernel 提交后调用
+`gradients((dW1, dW2), owner_weights)`，回调在当前流取得物理槽梯度。此模式反向重新借用物理权重，
+梯度回调的 owner_weights 为两个空值。调用方在转移 dW 到其他流前须建立设备依赖，并将 home 梯度返回
+给 autograd，或由外部所有者消费并返回 `(None, None)`。`finish_backward()` 在释放权重后调用。
+`finish_forward(requires_backward)` 按原生输出的梯度需求完成无梯度调用。反向失败时调用 `fail()`；
+前向失败由创建 binding 的调用方处理。内部 adaptive placement 与该入口互斥。
+
 ### 精度支持
 
 MXFP8 计算仅支持 Ascend 950PR&950DT系列产品，H 与 I 均须为 64 的正整数倍。
@@ -668,3 +708,67 @@ Ascend 950 上可设置 `precision="block_fp8"`，复用 MXFP8 执行计划，�
 调用方提供 32×32 块量化的 EIO 权重。逻辑形状为 [E,M,N] 时，连续的 E4M3FN
 `qdata` 由前反向共享，前向读取 `scale2` [E,M/64,N,2]，反向读取 `scale1` [E,M,N/64,2]。
 两组 scale 均为 uint8 E8M0，M 和 N 必须是 64 的倍数。
+
+### 外部 MoonEP 设备规划
+
+当训练框架负责副本权重和梯度通信时，可单独使用设备规划接口。每个 EP 组绑定一次，
+各卡按相同的 rank 顺序提交当前微批已校验的 INT32 路由计数。每个源的 token 数
+不得超过 `token_bound`，一个 token 的 Top-K 专家不得重复。
+
+```python
+from hyper_multicore.experimental import MoonEPDevicePlanner
+
+planner = MoonEPDevicePlanner(replica_slots_per_rank=1).bind_device(
+    ep_size=16, num_experts=16, top_k=6, hidden_size=5120,
+    token_bound=4096, receive_factor=1.3, device=device,
+    rank_nodes=(0,) * 8 + (1,) * 8,
+)
+placement = planner.plan(counts_by_source, rank)
+```
+
+`dispatch_counts` 按源卡、目标卡、物理槽位排列，后两维展平。每张卡的本地槽位在前。
+`copies_by_rank` 给出目标卡各副本槽位的逻辑专家编号，空位为 -1。
+`rank_loads` 是每张目标卡的接收行数。设备标量 `status` 为 0 时才能消费结果，
+为 1 表示本次搜索未找到可行方案，此时首个槽位标记为 -2，所有卡应在通信前拒绝该方案。
+可将状态并入已有的控制信息回读。若 `planner.requires_status_check(local_rows)` 返回
+False，则在约定输入范围内由全连接拓扑、完整副本预算和舍入余量保证可构造，
+其中 `local_rows` 是当前卡的 token 数乘以 Top-K。
+
+规划首先按实时组均值与系数计算向上取整的行数上限。优先通过单次迁移消除超载，
+比较候选迁移后的跨节点收发峰值与跨节点副本数，再在已有链路上平衡负载。
+负载上限满足后，用每卡总行数加上最长专家分片行数估计计算尾部。先调整已有副本
+的切分位置，再尝试配对尚未参与迁移的卡。只有在不提高当前跨节点单向收发峰值、
+且有机会缩短计算尾部时才新增副本。已配对的卡决定计算瓶颈后，停止增加副本。
+每份副本按等量计价，未建模实际链路带宽和融合梯度通信的其他流量。
+若贪心匹配失败，按供需重新分配，允许发送方转为接收方。所有内部切分保持 64 行对齐，
+因此严格均衡、有限槽位或受限拓扑下可能失败。规划不发起通信，也不要求 Top8。
+内置的有序 Top8 执行策略仍由 `MoonEPPlanner` 选择。
+
+### External MoonEP readiness scheduling
+
+`hyper_multicore.experimental.MoonEPReadinessPlanner` inherits the device
+planner binding and composes its bound native planner. It accepts the same
+geometry and vote format. It scores complete EP placements on the device.
+It neither transfers weights nor reads the previous microbatch.
+
+The model uses one queue per directed source to destination link. Each
+expert slot waits for arrivals and earlier compute. Its Combine tail
+includes remaining rows on each return link. The forward estimate uses
+one row of compute per token assignment. The backward estimate uses two
+for dX and dW. Weight reads and reloads delay endpoint readiness separately.
+The exposed gradient cost is the positive part of the reverse transfer
+minus a supplied overlap budget. These are row equivalents, not measured
+hardware timings. Setting the budget to zero assumes no hidden return.
+The objective adds the slowest forward and backward completions, which
+can occur on different ranks.
+
+Candidates include native placement, reverting eligible isolated pairs,
+all-local execution within capacity, and moving intact single-destination
+guest intervals among isolated receivers. The latter preserves the
+original inter-server traffic. A topology policy can additionally propose
+a cross-server permutation before scoring. Invalid native search status is
+preserved. Candidate ranking does not guarantee a globally optimal schedule.
+For a bound NPU vote stream the planner captures only the fixed ranking
+operations after warmup. Votes, HCCL and weight access remain outside the
+graph. Other streams use eager evaluation. Use one binding per serialized
+execution service.

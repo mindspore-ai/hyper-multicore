@@ -76,6 +76,24 @@ class HotReplicaPlanner(BasePlanner):
             settings.append("preserve_token_order=True")
         return ",".join(settings)
 
+    def bind_device(self, *, ep_size: int, num_experts: int, top_k: int, hidden_size: int,
+                    token_bound: int, receive_factor: float, device, rank_nodes=(), mte_edges=()):
+        """Bind a reusable K64 planner without constructing MegaMoeExperts or a weight bank.
+
+        Call plan(counts_by_source, rank) with a validated INT32 [EP, experts]
+        histogram on the same device. Each source row must count distinct Top-K
+        choices from at most token_bound tokens. All ranks must use the same
+        ordered histogram and topology. The caller owns all collectives.
+        """
+        from ..mx_fixed_route import K64DevicePlanner  # Keep experimental imports device independent.
+
+        if self.cross_node_cost is not None:
+            raise ValueError("K64 device placement does not support cross_node_cost")
+        return K64DevicePlanner(
+            ep_size, num_experts, top_k, hidden_size, token_bound, receive_factor,
+            self.replica_slots_per_rank, device, rank_nodes, mte_edges,
+        )
+
     def _resource_options(self, num_experts: int, ep_size: int) -> dict[str, int | float | None]:
         """Freeze the effective configuration used by MegaMoE resource sharing."""
         slots = self.replica_slots_per_rank

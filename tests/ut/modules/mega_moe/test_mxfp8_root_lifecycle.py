@@ -14,7 +14,7 @@
 # ============================================================================
 """Backward must resolve freshly gathered physical storage on the original root."""
 from types import SimpleNamespace
-from unittest.mock import Mock, PropertyMock
+from unittest.mock import Mock, PropertyMock, patch
 import weakref
 
 import pytest
@@ -26,7 +26,142 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import (
     MXFP8ForwardState, _offload_activations, _restore_up, execute_mxfp8_experts,
 )
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
-from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding, MXFP8PhysicalWeight
+from hyper_multicore.modules.mega_moe import invocation
+
+
+@pytest.mark.parametrize("mode,bound,plan,maximum", [
+    ("exact", None, 128, 2), ("bounded_device", None, 128, 128), ("bounded_device", 257, 384, 384),
+])
+def test_prepared_indexed_push_uses_the_admitted_counts(mode, bound, plan, maximum):
+    """Compile the external physical table directly with actual source and receive sizes."""
+    counts = torch.tensor([[1, 0, 1, 0], [0, 0, 1, 0]], dtype=torch.int32)
+    ids = torch.tensor([[0], [2]], dtype=torch.int32)
+    hidden = torch.zeros((2, 64))
+    probabilities = torch.ones((2, 1))
+    prepared = invocation.PreparedExpertInvocation(ids, counts, object())
+    spec = SimpleNamespace(ep_size=2, local_experts=2, num_experts=4, rank_id=0,
+                           auto_tokens=True, reduction_cores=0, device_route_receive_factor=1.0,
+                           top_k=1, hidden_size=64, fuse_token_permute=True, compute_split=None,
+                           route_mode=mode, device_route_token_bound=bound)
+    resources = SimpleNamespace(spec=spec, workspace=object(), prepare_auto_workspace=Mock())
+    metadata = SimpleNamespace(combine_size=torch.zeros(4, dtype=torch.int32))
+    records = torch.empty(4, dtype=torch.int32)
+    with (
+        patch.object(torch.Tensor, 'pin_memory', lambda tensor: tensor),
+        patch.object(torch.npu, 'current_stream', return_value=object()),
+        patch.object(invocation, '_build_device_metadata', return_value=(None, None, None, None)) as build,
+        patch.object(invocation, '_bind_metadata_views', return_value=metadata),
+        patch.object(invocation, '_publish_indexed_records', return_value=records),
+    ):
+        route = prepared.prepare(hidden, resources, probabilities)
+        descriptor = prepared._host_table
+        prepared.prepare(hidden, resources, probabilities)
+        assert prepared._host_table is descriptor
+    resources.prepare_auto_workspace.assert_called_with(plan, plan)
+    table = build.call_args.args[1]
+    torch.testing.assert_close(table[:, 3:], counts)
+    assert table[:, 1].tolist() == [2, 1]
+    assert table[:, 2].tolist() == [3 << 14, 3 << 14]
+    assert build.call_args.args[4] == maximum
+    assert build.call_args.args[11] is False
+    assert build.call_args.args[-1] == (plan if mode == "exact" else bound or 2)
+    assert route.maximum_received_slots == 2
+    assert route.indexed_dispatch
+    assert route.dispatch_records is records
+
+
+@pytest.mark.parametrize("bound", [127, 128, 2**30])
+def test_prepared_push_rejects_source_receive_or_offset_overflow(bound):
+    """All ranks reject from the shared counts before workspace allocation."""
+    counts = torch.tensor([[128, 0, 0, 0], [128, 0, 0, 0]], dtype=torch.int32)
+    prepared = invocation.PreparedExpertInvocation(torch.zeros(128, 1, dtype=torch.int32), counts, object())
+    spec = SimpleNamespace(ep_size=2, local_experts=2, num_experts=4, rank_id=1,
+                           auto_tokens=True, reduction_cores=0, device_route_receive_factor=1.0,
+                           top_k=1, hidden_size=64, fuse_token_permute=True,
+                           route_mode="bounded_device", device_route_token_bound=bound)
+    resources = SimpleNamespace(spec=spec, workspace=object(), prepare_auto_workspace=Mock())
+    with pytest.raises(ValueError, match="exceeds"):
+        prepared.prepare(torch.zeros(128, 64), resources, torch.ones(128, 1))
+    resources.prepare_auto_workspace.assert_not_called()
+
+
+@pytest.mark.parametrize("minimum", [None, 0, 1])
+def test_prepared_bf16_push_keeps_exact_local_capacity(minimum):
+    """A3 can reuse the supplied host summary without reading device counts."""
+    counts = torch.tensor([[1, 0, 1, 0], [0, 0, 1, 0]], dtype=torch.int32)
+    rows = [[0, 2, 0, 2, 0, 1, 1], [0, 1, 0, 1, 0, 1, 2]]
+    if minimum is not None:
+        if minimum:
+            counts[1] = torch.tensor([0, 1, 0, 0])
+            rows[0][6], rows[1][6] = 2, 1
+        rows[0].append(minimum)
+        rows[1].append(0)
+    prepared = invocation.PreparedExpertInvocation(torch.tensor([[0], [2]]), counts, object(), rows)
+    spec = SimpleNamespace(ep_size=2, local_experts=2, num_experts=4, rank_id=0,
+                           auto_tokens=True, reduction_cores=0, device_route_receive_factor=1.0,
+                           top_k=1, hidden_size=64, fuse_token_permute=False, route_mode="exact")
+    resources = SimpleNamespace(spec=spec, workspace=object(), prepare_auto_workspace=Mock())
+    hidden = torch.zeros(2, 64, dtype=torch.bfloat16)
+    metadata = Mock()
+    metadata.with_active_experts.return_value.combine_size = torch.zeros(4, dtype=torch.int32)
+    with (
+        patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Unexpected readback")),
+        patch.object(invocation, "_compute_route_metadata", return_value=metadata) as build,
+        patch.object(torch.nn.functional, "pad", side_effect=AssertionError("Unexpected count padding")),
+        patch.object(invocation, "_permute_topk_input", return_value=(hidden, None)),
+    ):
+        route = prepared.prepare(hidden, resources)
+    resources.prepare_auto_workspace.assert_called_once_with(128, 2)
+    assert build.call_args.args[1] is counts
+    assert build.call_args.args[-1] == (2 if minimum else 1)
+    assert metadata.with_active_experts.call_args.args[0] is bool(minimum)
+    assert route.maximum_received_slots == 2
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_managed_buffers_are_taken_only_after_exact_physical_acquire(exact):
+    binding = Mock()
+    buffers = (torch.zeros(2, 3, 4), torch.zeros(2, 4, 3))
+    binding.acquire.return_value = tuple(MXFP8PhysicalWeight(t.shape) for t in buffers)
+    binding.take_zeroed_grads.return_value = buffers
+    ctx = SimpleNamespace(managed_weights=binding, saved_tensors=(),
+                          execution_metadata=SimpleNamespace(exact_physical=exact))
+    options = autograd._prepare_backward(ctx)[3]
+    if exact:
+        assert options["zeroed_grads"] is buffers
+        assert [call[0] for call in binding.method_calls] == ["begin_backward", "acquire", "take_zeroed_grads"]
+        binding.take_zeroed_grads.return_value = (buffers[0], buffers[0].view_as(buffers[1]))
+        with pytest.raises(ValueError, match="must not overlap"):
+            autograd._prepare_backward(ctx)
+    else:
+        assert not options
+        binding.take_zeroed_grads.assert_not_called()
+
+
+def test_managed_mx_uses_external_weights_and_delivers_physical_gradients():
+    """The external owner holds forward and backward leases around the native consumers."""
+    hidden, scores = torch.ones(2, 64, requires_grad=True), torch.ones(2, 1, requires_grad=True)
+    home = tuple(torch.empty(1, 64, 64, requires_grad=True) for _ in range(2))
+    physical_gradients = tuple(torch.ones(2, 64, 64) for _ in range(2))
+    binding = Mock()
+    forward_weights, backward_weights = (object(), object()), (object(), object())
+    binding.acquire.side_effect = [forward_weights, backward_weights]
+    binding.gradients.return_value = (None, None)
+    route = SimpleNamespace(weight_binding=binding)
+    execution = SimpleNamespace(
+        forward=Mock(return_value=MXFP8ForwardState(hidden.detach().clone(), (), None)),
+        backward=Mock(return_value=(torch.ones_like(hidden), torch.ones_like(scores), *physical_gradients, None)),
+    )
+
+    execute_mxfp8_experts(hidden, route, scores, home, execution).sum().backward()
+    assert execution.forward.call_args.args[3:5] == forward_weights
+    assert execution.backward.call_args.args[3:5] == backward_weights
+    assert binding.gradients.call_args.args[0] == physical_gradients
+    assert [call[0] for call in binding.method_calls] == [
+        'acquire', 'release', 'begin_backward', 'acquire', 'gradients', 'release', 'finish_backward',
+    ]
+    assert all(weight.grad is None for weight in home)
 
 
 def physical(root, shape):
@@ -230,7 +365,7 @@ def test_framework_preparation_failure_releases_graph(failure):
 @pytest.mark.parametrize("failure", ["shared_forward", "saved_tensors"])
 def test_framework_preparation_releases_graph_on_shared_replay_or_saved_tensor_errors(failure):
     """Apply the same pre-submit checks and cleanup to other preparation errors."""
-    context = Mock(routed_up_restore=None, backward_failed=False)
+    context = Mock(routed_up_restore=None, backward_failed=False, managed_weights=None)
     context.execution.resources.spec.recompute.shared = "full"
     context.shared_weights = Mock(), Mock()
     error = ValueError(f"missing {failure}")
@@ -401,3 +536,21 @@ def test_reject_invalid_routed_up_rows(rows):
     state = MXFP8ForwardState(up, (up,), None, routed_up=up, routed_up_rows=rows)
     with pytest.raises(ValueError, match="local rows"):
         _offload_activations(None, state, None)
+
+
+def test_indexed_preparation_is_single_use_and_rejects_stale_workspace():
+    """Only the original invocation on the same stream may consume preallocated views."""
+    item = invocation.PreparedExpertInvocation(None, None, None)
+    resources = SimpleNamespace(workspace=SimpleNamespace(expert_buffer=object()))
+    stream, result = object(), object()
+    saved = (resources, resources.workspace.expert_buffer, stream, 128, 256, result)
+    item.forward_preparation = saved
+    assert item._consume_preparation(resources, stream, 128, 256) is result
+    assert item._consume_preparation(resources, stream, 128, 256) is None
+    for args in [(object(), 128, 256), (stream, 256, 256), (stream, 128, 512)]:
+        item.forward_preparation = saved
+        assert item._consume_preparation(resources, *args) is None
+        assert item.forward_preparation is None
+    resources.workspace.expert_buffer = object()
+    item.forward_preparation = saved
+    assert item._consume_preparation(resources, stream, 128, 256) is None
