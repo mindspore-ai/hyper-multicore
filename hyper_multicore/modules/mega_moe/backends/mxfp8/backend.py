@@ -156,6 +156,8 @@ class _MXResources(_MegaMoeExecutionResources):
         """Reject incompatible native builds before exchanging route counts."""
         if self.spec.fuse_token_permute:
             _require_mxfp8_capability("indexed_replica")
+            if self.spec.forward_dispatch_dtype == "bf16":
+                _require_mxfp8_capability("indexed_replica_bf16")
             if self.spec.indexed_moonep and self.spec.fuse_route_metadata:
                 _require_mxfp8_capability("indexed_moonep")
             if self.spec.udma_dual_qp:

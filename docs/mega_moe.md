@@ -99,7 +99,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 
 显式选项按字段覆盖预设，包括 `False`、`0`、`"bf16"` 和 `"default"`。
 普通路由下，`MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16")` 只切换方向与 X 通信精度。
-使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 或 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，仅有界设备路由的 MXFP8 索引 Push 继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 `forward_dispatch_dtype="bf16"` 时使用基础配置。MoonEPPlanner 的输出和 dX 始终按 Top8 选择顺序归约。
+使用 [HotReplicaPlanner](hot_replica.md#有界-mxfp8-索引-push) 或 [MoonEPPlanner](hot_replica.md#moonepplanner) 时，仅有界 Push 且前向传输 MXFP8 时继承此预设。省略方向与前向精度时默认选择该路径，显式选择 Pull 或 `forward_dispatch_dtype="bf16"` 时使用基础配置。有界 Push 下，前向 X 或反向 dY 任一设为 MXFP8 即使用索引执行器。MoonEPPlanner 的输出和 dX 始终按 Top8 选择顺序归约。
 `priority.shared` 整张映射覆盖，传入 `{}` 使两个方向都后置。显式传入的非法组合仍会报错。
 
 **迁移已有训练配置时请核对数值和容量。** 前向 X 通信从 BF16 切换为 MXFP8 后，FC1 及反向计算的输入可能变化。归并顺序也可能改变输出和 dX。
@@ -186,7 +186,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 | 索引 Push | X、dY 分别可选 BF16 或 MXFP8 | 精确或有界 | 仅 MXFP8 前向通信 |
 | 普通 Push | BF16 / BF16 | 精确 | — |
 | HotReplica Push / Pull | BF16 / BF16 | 精确或有界 | — |
-| HotReplica 索引 Push | MXFP8 / BF16 或 MXFP8 / MXFP8 | 有界 | UDMA 下可开启 |
+| HotReplica 索引 Push | BF16 / MXFP8、MXFP8 / BF16 或 MXFP8 / MXFP8 | 有界 | 仅 MXFP8 前向通信 |
 
 普通MXFP8 专家计算使用 UDMA 和 FC2 前加权时，Pull 和 Push 自动使用索引 Dispatch 和核内输出恢复。
 前向 BF16 的 Push 也遵循这一规则。普通 Push 用于不满足索引条件的配置。MXFP8 通信要求索引 Dispatch。

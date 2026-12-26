@@ -591,6 +591,7 @@ def test_mxfp8_replica_training():
                         expected_qps = int(os.environ.get("HYPER_MULTICORE_SHMEM_UDMA_QP_NUM", "8"))
                         assert shmem.debug_state()["config"]["udma_qp_count"] == expected_qps
                     modes.append((dispatch, mode, replay))
+    _check_mixed_replica_dispatch(options, fixtures, x, probs, dy, roots)
     shared = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
                    for shape in ((2 * width, h), (h, width)))
     options["shared_intermediate_size"] = width
@@ -607,8 +608,22 @@ def test_mxfp8_replica_training():
                               x, probs, dy, roots, tokens, shared)
         _check_indexed_placement(options, tuning, dense, fixtures, x, probs, dy, roots, shared)
     _check_indexed_moon(options, tuning, x, dy, roots, shared)
-    write_evidence({"mxfp8_replica_training": modes, "shared_full": True, "indexed_replay": True, "moon_top8": True})
+    write_evidence({"mxfp8_replica_training": modes, "shared_full": True, "indexed_replay": True,
+                    "moon_top8": True, "bf16_x_mxfp8_dy": True})
     dist.destroy_process_group()
+
+
+def _check_mixed_replica_dispatch(options, fixtures, x, probs, dy, roots):
+    """Use the shortest BF16 Push operand list and compare against matching ordinary Pull."""
+    wire = MegaMoeTuningOptions(dispatch_mode="pull", forward_dispatch_dtype="bf16", backward_dispatch_dtype="mxfp8")
+    with closing(MegaMoeExperts(**options, preset=None, tuning_options=wire)) as reference:
+        for fusion in (False, True):
+            tuning = replace(wire, dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=len(x),
+                             expert_placement=HotReplicaPlanner(), device_route_receive_factor=2.0,
+                             fuse_route_metadata=fusion)
+            policy = MegaMoeRecomputeOptions(permute=fusion)
+            with closing(MegaMoeExperts(**options, tuning_options=tuning, recompute_options=policy)) as replica:
+                _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, len(x))
 
 
 def _check_indexed_placement(options, tuning, reference, fixtures, x, probs, dy, roots, shared):
@@ -659,7 +674,11 @@ def _check_indexed_moon(options, tuning, x, dy, roots, shared):
         for dtype in ("bf16", "mxfp8"):
             variant = replace(tuning, backward_dispatch_dtype=dtype, input_replay_dtype=dtype)
             _compare_fused_routes(options, variant, batches, roots, shared)
-    assert len(actual) == len(expected) == 4
+        # BF16 forward keeps standalone planning by default. Exercise fusion explicitly.
+        mixed = replace(tuning, forward_dispatch_dtype="bf16", backward_dispatch_dtype="mxfp8",
+                        fuse_route_metadata=True)
+        _compare_fused_routes(options, mixed, batches, roots, shared)
+    assert len(actual) == len(expected) == 6
     for index, ((counts, copies), (ref_counts, ref_copies)) in enumerate(zip(actual, expected, strict=True)):
         assert torch.equal(copies, ref_copies) and torch.equal(counts, ref_counts)
         borrowed = (copies >= 0).sum(1).max().item()
