@@ -543,6 +543,37 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.assertTrue(_lifecycle._runtime_is_healthy())
         self.native._reconnect.assert_not_called()
 
+    def test_rebuild_rejects_local_dispatch_abort(self) -> None:
+        """A pending device abort must prevent bootstrap even after local retirement."""
+        self._check_dispatch_abort(0)
+
+    def test_rebuild_rejects_peer_dispatch_abort(self) -> None:
+        """A healthy rank must not bootstrap while its peer fails dispatch validation."""
+        self._check_dispatch_abort(1)
+
+    def _check_dispatch_abort(self, failed_rank: int) -> None:
+        _lifecycle.acquire()
+        self.native._debug_state.return_value["root_rank"] = 0
+        snapshot = _lifecycle._abort_local(())
+        self.native._initialize.reset_mock()
+        self.native._get_unique_id.reset_mock()
+        error = "Cannot recover with pending PTA dispatch status=107022"
+
+        def gather(output, value, **_kwargs):
+            output[:] = [value, (None, ("RuntimeError", error), False) if failed_rank else (None, None, False)]
+
+        self.dist.all_gather_object.side_effect = gather
+        if failed_rank == 0:
+            self.native._validate_dispatch.side_effect = RuntimeError(error)
+        restore = Mock()
+        with self.assertRaisesRegex(RuntimeError, rf"Preflight.*root_rank={failed_rank}.*107022"):
+            _lifecycle._reinitialize(snapshot, 2, (), restore)
+        self.native._validate_dispatch.assert_called_once()
+        self.native._get_unique_id.assert_not_called()
+        self.native._initialize.assert_not_called()
+        restore.assert_not_called()
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+
     def test_rebuild_rejects_changed_root(self) -> None:
         """An ordered rank change cannot reuse existing execution owners."""
         _lifecycle.acquire()
