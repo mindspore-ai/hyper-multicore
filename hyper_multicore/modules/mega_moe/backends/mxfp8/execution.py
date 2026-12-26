@@ -649,9 +649,10 @@ class MXFP8Execution:
         if route.forward_preparation is None:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings, retain_backward=retain_backward)
-            # Whole-expert exact Push knows the local rows, even with a separate token permutation.
-            # The cached plan and transport still use the symmetric capacity. Backward follows the saved up shape.
-            if spec.dispatch_mode == "push" and spec.route_mode == "exact" and spec.compute_split is None:
+            # Exact indexed Push already knows this rank's live rows. Only the transport views and
+            # the cached plan need the symmetric high-water mark. Backward follows the saved up shape.
+            if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
+                    and spec.compute_split is None):
                 capacity = route.metadata.expert_capacity
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,
                                                 save_x_columns=plan.forward.host.save_x_columns)
@@ -739,7 +740,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, up.shape[0], device, prepared.origin,
+                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
             )
             shared = None
             if shared_weights is not None:
