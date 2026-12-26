@@ -28,6 +28,11 @@ constexpr uint32_t MX_GMM_PREZEROED_OUTPUT = 2;
 constexpr uint32_t MX_GMM_WAVE_VERSION = 2;
 constexpr uint32_t MX_GMM_WAVE_FIRST = 1U << 2;
 constexpr uint32_t MX_GMM_WAVE_SECOND = 2U << 2;
+constexpr uint32_t MX_GMM_WAVE_INDEX_SHIFT = 2;
+constexpr uint32_t MX_GMM_WAVE_INDEX_MASK = 0xFU << MX_GMM_WAVE_INDEX_SHIFT;
+constexpr uint32_t MX_GMM_WAVE_COUNT_SHIFT = 6;
+constexpr uint32_t MX_GMM_WAVE_COUNT_MASK = 0xFU << MX_GMM_WAVE_COUNT_SHIFT;
+constexpr uint32_t MX_GMM_WAVE_MAX = 8;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -48,6 +53,23 @@ static_assert(offsetof(MxGmmDescriptor, group_list_offset) == 120, "MX group off
 #else
 #define MX_DESCRIPTOR_INLINE inline
 #endif
+
+MX_DESCRIPTOR_INLINE uint32_t DecodeMxGmmWaveCount(uint32_t flags) {
+  const uint32_t count = (flags & MX_GMM_WAVE_COUNT_MASK) >> MX_GMM_WAVE_COUNT_SHIFT;
+  return count == 0 ? 2U : count;
+}
+
+MX_DESCRIPTOR_INLINE uint32_t DecodeMxGmmWaveIndex(uint32_t flags) {
+  const uint32_t index_plus1 = (flags & MX_GMM_WAVE_INDEX_MASK) >> MX_GMM_WAVE_INDEX_SHIFT;
+  return index_plus1 == 0 ? UINT32_MAX : index_plus1 - 1U;
+}
+
+MX_DESCRIPTOR_INLINE uint32_t EncodeMxGmmWaveFlags(uint32_t wave_idx, uint32_t wave_count) {
+  if (wave_count == 2) {
+    return (wave_idx + 1U) << MX_GMM_WAVE_INDEX_SHIFT;
+  }
+  return ((wave_idx + 1U) << MX_GMM_WAVE_INDEX_SHIFT) | (wave_count << MX_GMM_WAVE_COUNT_SHIFT);
+}
 
 MX_DESCRIPTOR_INLINE bool IsMxGmmTileShapeValid(const MxGmmDescriptor& r) {
   if (r.base_m == 64) {
@@ -79,9 +101,12 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
 
 MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replica) {
   const uint32_t flags = r.flags;
+  const uint32_t wave_idx = DecodeMxGmmWaveIndex(flags);
+  const uint32_t wave_count = DecodeMxGmmWaveCount(flags);
+  const bool wave_bits_clean = !(flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_INDEX_MASK | MX_GMM_WAVE_COUNT_MASK));
   const bool wave = replica && r.version == MX_GMM_WAVE_VERSION && r.layout != static_cast<uint32_t>(MxLayout::TN)
-    && (flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
-        flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_SECOND));
+    && (flags & MX_GMM_DYNAMIC_GROUP) && wave_bits_clean
+    && wave_count >= 2 && wave_count <= MX_GMM_WAVE_MAX && wave_idx < wave_count;
   // The ordinary worker only supports whole groups. Only a replica TN
   // projection can rely on empty outputs having been cleared at launch.
   const bool prezeroed = replica && r.layout == static_cast<uint32_t>(MxLayout::TN);
@@ -100,12 +125,11 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool 
 }
 MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end) {
   if (r.version == MX_GMM_WAVE_VERSION) {
-    const uint64_t split = start + MxRowWaveCut(end - start);
-    if (r.flags & MX_GMM_WAVE_FIRST) {
-      end = split;
-    } else {
-      start = split;
-    }
+    uint64_t rel_begin = 0, rel_end = 0;
+    MxRowWaveSlice(end - start, DecodeMxGmmWaveIndex(r.flags), DecodeMxGmmWaveCount(r.flags), rel_begin, rel_end);
+    const uint64_t orig_start = start;
+    start = orig_start + rel_begin;
+    end = orig_start + rel_end;
   }
   const uint64_t expert = r.group_list_offset / 8;
   const uint64_t output_bytes = r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4;

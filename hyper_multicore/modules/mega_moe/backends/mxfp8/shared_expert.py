@@ -227,7 +227,8 @@ def _add_forward_stages(spec, rows, retain_backward, buffer, quant, matmul, tile
               axes=MxQuantAxes.COLUMN, suffix='_col', tail=not prioritize_x_col)
 
 
-def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles, *, replay_up):
+def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles, *, replay_up,
+                         decouple_da=False):
     """Add shared expert backward dependencies to the graph."""
     h, width = spec.hidden_size, spec.shared_intermediate_size
     grad_bytes = 4 if spec.partial_weight_grad_dtype == 'float32' else 2
@@ -265,6 +266,10 @@ def _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tile
             da_done = matmul(Backward.DA, dy[:2], w2, da, quant_dy)
             matmul(Backward.DW2, dy[2:], a_col, dw2, (ready, quant_dy))
             da_done = (da_done, up)
+        elif decouple_da:
+            # dA reads dY and W2 only; keep activation restore off the dX critical path.
+            da_done = matmul(Backward.DA, dy[:2], w2, da, quant_dy)
+            matmul(Backward.DW2, dy[2:], a_col, dw2, ready)
         else:
             da_done = gradients((Backward.DW2, dy[2:], a_col, dw2), (Backward.DA, dy[:2], w2, da), ready)
         swiglu = quant(Backward.SWIGLU_GRAD_QUANT, MX_SWIGLU_GRAD_TASK, 2 * width, (gate_up, da), du, da_done)
@@ -344,7 +349,7 @@ def _add_shared_ready_gate(graph, spec, forward, head_only, cubes, ops, cube_ops
         graph.add_edge(ready, join)
 
 
-def _shared_gradient_stages(matmuls, candidates, compute_split, cube_matmul, reduce_matmul, matmul,
+def _shared_gradient_stages(matmuls, candidates, cube_matmul, reduce_matmul, matmul,
                             weight_grad, input_grad, after):
     """Order shared input and weight gradients around their matrix reduction."""
     dw, dw_lhs, dw_rhs, dw_out = weight_grad
@@ -356,7 +361,7 @@ def _shared_gradient_stages(matmuls, candidates, compute_split, cube_matmul, red
         partial = cube_matmul(grad, grad_lhs, grad_rhs, grad_out, after)
         cube_matmul(dw, dw_lhs, dw_rhs, dw_out, partial)
         return reduce_matmul(grad, grad_out, partial)
-    if (compute_split is not None and grad in candidates and dw in candidates
+    if (grad in candidates and dw in candidates
             and not matmuls[grad].native_cubes and not matmuls[dw].native_cubes):
         # Dense input gradients can run before their independent weight gradients.
         grad_done = matmul(grad, grad_lhs, grad_rhs, grad_out, after)
@@ -392,10 +397,8 @@ def _link_stage(graph, op, after):
         graph.add_edge(source, op)
 
 
-def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, clamp_bits, tilings, *, head_only):
-    """Build local Dense BMM and quantization stages with the selected tail dependency."""
-    cubes = spec.num_cube_cores
-    matmuls = tilings.matmuls_for(spec, forward)
+def _shared_priorities(spec, forward, matmuls):
+    """Select the endpoint and shared work eligible to run before routed weights."""
     endpoint = spec.shared_stage_endpoints[0 if forward else 1]
     stages = tuple(Forward if forward else Backward)
     candidates = set(stages[:stages.index(endpoint) + 1]) if endpoint is not None else set()
@@ -404,6 +407,14 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         candidates.update((Forward.QUANT_X, Forward.UP))
     protect_routed_weights = (not forward and spec.compute_split is not None and endpoint == Backward.DX
                               and not any(tiling.native_cubes for tiling in matmuls.values()))
+    return endpoint, candidates, replay_up, protect_routed_weights
+
+
+def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, clamp_bits, tilings, *, head_only):
+    """Build local Dense BMM and quantization stages with the selected tail dependency."""
+    cubes = spec.num_cube_cores
+    matmuls = tilings.matmuls_for(spec, forward)
+    endpoint, candidates, replay_up, protect_routed_weights = _shared_priorities(spec, forward, matmuls)
     buffers = {}
 
     def buffer(name, shape, dtype_size=2):
@@ -479,10 +490,13 @@ def add_shared_expert(graph, spec, forward, tensors, quant_table, bmms, quants, 
         _add_forward_stages(spec, rows, tilings.backward is not None, buffer, quant, matmul, tiles,
                             prioritize_x_col=endpoint == Forward.DOWN)
     else:
-        gradients = functools.partial(_shared_gradient_stages, matmuls, candidates, spec.compute_split,
-                            cube_matmul, reduce_matmul, matmul)
+        gradients = functools.partial(_shared_gradient_stages, matmuls, candidates,
+                                      cube_matmul, reduce_matmul, matmul)
         join_tiles = functools.partial(_join_shared_tiles, graph, ops, candidate_ops)
-        _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles, replay_up=replay_up)
+        decouple_da=(Backward.DA in candidates and Backward.DW2 in candidates
+                     and not matmuls[Backward.DA].native_cubes and not matmuls[Backward.DW2].native_cubes)
+        _add_backward_stages(spec, rows, buffer, quant, matmul, gradients, join_tiles, tiles,
+                             replay_up=replay_up, decouple_da=decouple_da)
     _add_shared_ready_gate(graph, spec, forward, head_only, cubes, ops, cube_ops, candidate_ops)
     for op in ops:
         graph.add_op(op)

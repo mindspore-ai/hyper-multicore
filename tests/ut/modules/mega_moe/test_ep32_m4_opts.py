@@ -1,0 +1,507 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Exercise EP32 queue schedules, restore partitioning and forward-wave dependencies."""
+from dataclasses import replace
+import struct
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from hyper_multicore import SwiGLUParameters
+from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
+from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import (
+    _BACKWARD_OPTIONS, _FORWARD_OPTIONS, _PLAN_OPTIONS, _queue_environment, _schedule_forward,
+)
+from hyper_multicore.modules.mega_moe.backends.mxfp8.ep32_queue_opts import (
+    apply_bwd_cube_opts,
+    apply_early_last_guest,
+    apply_fwd_lookahead,
+    apply_fwd_swiglu_share,
+    apply_reserve_prefetch_helpers,
+    apply_single_axis_activation,
+    apply_spread_self_combine,
+)
+from hyper_multicore.modules.mega_moe.backends.mxfp8.forward_waves import (
+    expand_forward_slot_waves,
+    forward_wave_extra_events,
+    resolve_forward_wave_config,
+)
+from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import _home_queues, _queue_image, with_home_queues
+from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
+from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
+    _worker_layout,
+    finalize_backward_vector_schedule,
+    task_ranges,
+)
+from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
+from hyper_multicore.modules.mega_moe.spec import MegaMoeRecomputeOptions, MegaMoeSpec
+from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES
+from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
+
+
+def _ep32_spec(tokens=8192):
+    return MegaMoeSpec(
+        ep_size=32, rank_id=0, local_num_tokens=tokens,
+        hidden_size=3584, intermediate_size=1792, num_experts=32 * 13, top_k=8,
+        num_cube_cores=32, dispatch_split=4096, combine_split=4096,
+        receive_capacity=10 * tokens, max_receive_rows=10 * tokens,
+        precision="mxfp8", architecture=3510, dispatch_mode="push",
+        ready_depth=8, prioritize_routed=True, apply_probs_before_fc2=True,
+        fuse_token_permute=True, fuse_token_unpermute=True,
+        fuse_backward_epilogue=True, transport_engine="udma",
+        udma_dual_qp=True, pair_peer_puts=True,
+        indexed_home_experts=8, device_replica_planner=True,
+        fuse_route_metadata=True, route_mode="bounded_device",
+        device_route_token_bound=tokens, device_route_receive_factor=1.25,
+        initial_capacity_factor=1.0, ep_group=None,
+        forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+        input_replay_dtype="mxfp8", partial_weight_grad_dtype="float32",
+        reduction_cores=64, shared_intermediate_size=1792,
+        shared_stage_endpoints=("down", "dx"),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="activation"),
+    )
+
+
+def test_m4_forward_composition_with_waves_k2():
+    """Verify the two-wave task dependencies after all forward queue transforms."""
+    spec = _ep32_spec(8192)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    sw_range = task_ranges(host.graph)["swiglu_quant"]
+    for tid in sw_range:
+        assert host.config.all_tasks[tid].extra_value_1 == MxQuantAxes.ROW
+        assert host.config.all_tasks[tid].num_outputs == 2
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    with patch.dict("os.environ", {
+        "HYPER_MULTICORE_MX_FWD_GUEST_WAVES": "2",
+        "HYPER_MULTICORE_MX_FWD_WAVE_SCOPE": "all",
+    }):
+        waved = expand_forward_slot_waves(host, spec)
+    assert waved.config.schedule_info["mx_fwd_waves"] == 2
+    # All cloned swiglu_quant tasks keep ROW axis and num_outputs=2.
+    for tid in range(waved.config.task_num):
+        t = waved.config.all_tasks[tid]
+        if tid in sw_range or waved.config.diagnostic_task_aliases.get(tid) in sw_range:
+            assert (t.extra_value_1 & 0xFF) == MxQuantAxes.ROW
+            assert t.num_outputs == 2
+    # Verify slot 12 appears before slot 7 on cube lane 0 Up queue.
+    up_range = task_ranges(host.graph)["up"]
+    aliases = waved.config.diagnostic_task_aliases
+    cubes, vectors, _, _ = _worker_layout(waved.config, 32)
+    seen = []
+    for tid in cubes[0]:
+        orig = aliases.get(tid, tid)
+        if orig in up_range:
+            s = (waved.config.all_tasks[orig].task_index // 32) % 13
+            if s not in seen:
+                seen.append(s)
+    assert seen == [0, 1, 2, 3, 4, 5, 6, 12, 7, 8, 9, 10, 11]
+    # Verify spread moved home slots 0..6 self Combine off vector 1.
+    cb_range = task_ranges(host.graph)["combine"]
+    parts = len(cb_range) // 416
+    moved = {cb_range.start + j * parts for j in range(7)}
+    assert moved.isdisjoint(vectors[1])
+    # Verify diagnostic contract passes on SINGLE_AXIS_ACT=1 + waves.
+    validate_mega_kernel_diagnostic_contract(host.graph, host.config, host.buffer_count)
+    validate_mega_kernel_diagnostic_contract(waved.graph, waved.config, waved.buffer_count)
+
+
+def test_forward_waves_auto_gating():
+    """Enable automatic waves only on the supported indexed configurations."""
+    with patch.dict("os.environ", {"HYPER_MULTICORE_MX_FWD_GUEST_WAVES": "auto"}):
+        assert resolve_forward_wave_config() == (-1, "all")
+        assert forward_wave_extra_events(13) > 0
+        s4 = _ep32_spec(4096)
+        t4 = prepare_shared_tilings(s4, 0, "cpu", with_backward=True)
+        h4 = build_mxfp8_runtime(s4, forward=True, shared_tilings=t4)
+        assert expand_forward_slot_waves(h4, s4).config.schedule_info.get("mx_fwd_waves", 0) == 0
+        s8 = _ep32_spec(8192)
+        t8 = prepare_shared_tilings(s8, 0, "cpu", with_backward=True)
+        h8 = build_mxfp8_runtime(s8, forward=True, shared_tilings=t8)
+        assert expand_forward_slot_waves(h8, s8).config.schedule_info["mx_fwd_waves"] == 2
+
+
+@pytest.mark.parametrize("share,expected_moved", [("1", 6 * 32), ("2", 13 * 32)])
+@pytest.mark.parametrize("waves", ["0", "2"])
+def test_fwd_swiglu_share_composition(share, expected_moved, waves):
+    """Check activation ownership after borrowing communication workers."""
+    spec = _ep32_spec(8192)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    with patch.dict("os.environ", {
+        "HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE": share,
+        "HYPER_MULTICORE_MX_FWD_GUEST_WAVES": waves,
+        "HYPER_MULTICORE_MX_FWD_WAVE_SCOPE": "all",
+    }):
+        shared = apply_fwd_swiglu_share(host, spec)
+        assert shared.config.schedule_info["mx_fwd_swiglu_moved"] == expected_moved
+        waved = expand_forward_slot_waves(shared, spec)
+        validate_mega_kernel_diagnostic_contract(waved.graph, waved.config, waved.buffer_count)
+
+
+@pytest.mark.parametrize("tokens", [4096, 8192])
+def test_m4_backward_axes_spread_and_even_restore(tokens):
+    """Check quantization axes, restore partitions and self-combine placement."""
+    spec = _ep32_spec(tokens)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    ra_range = task_ranges(host.graph)["restore_activation"]
+    for tid in ra_range:
+        assert host.config.all_tasks[tid].extra_value_1 == MxQuantAxes.COLUMN
+        assert host.config.all_tasks[tid].num_outputs == 2
+    host = apply_spread_self_combine(host, spec)
+    out = with_home_queues(host, spec)
+    restore = task_ranges(out.graph)["backward_restore_dx"]
+    # Verify contiguous exact coverage of [0, tokens) across all 64 restore descriptors.
+    spans = []
+    for tid in restore:
+        d = out.config.all_tasks[tid]
+        assert d.task_type == TaskType.TASK_MX_RESTORE_DX
+        w, ex = divmod(tokens, d.task_split_num)
+        b = d.task_index * w + min(d.task_index, ex)
+        e = b + w + int(d.task_index < ex)
+        spans.append((b, e))
+    spans.sort()
+    assert spans[0][0] == 0 and spans[-1][1] == tokens
+    assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+
+
+def _decode_queue_image(image, cfg_template):
+    off = RUNTIME_HEADER_BYTES + 4 * (cfg_template.event_capacity + 2 * cfg_template.task_capacity)
+    layout, table = struct.unpack_from("<II", image, 40)
+    assert table == off
+    queues = [struct.unpack_from("<6I", image, table + i * 24) for i in range(96)]
+    return layout, queues
+
+
+@pytest.mark.parametrize("mode", ["shared", "early", "all"])
+@pytest.mark.parametrize("waves", ["0", "2"])
+def test_m7p_reserve_prefetch_helpers_forward(mode, waves):
+    """Keep prefetch work on the reserved workers for each wave configuration."""
+    spec = _ep32_spec(8192)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    assert host.config.worker_queues[0].ready_depth == 16
+    with patch.dict("os.environ", {
+        "HYPER_MULTICORE_MX_FWD_GUEST_WAVES": waves,
+        "HYPER_MULTICORE_MX_FWD_WAVE_SCOPE": "all",
+        "HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS": mode,
+    }):
+        waved = expand_forward_slot_waves(host, spec)
+        _, vecs_before, _, _ = _worker_layout(waved.config, 32)
+        before_set = set(t for q in vecs_before for t in q)
+        reserved = apply_reserve_prefetch_helpers(waved, spec)
+        assert reserved.config.schedule_info["mx_reserved_prefetch_helpers"] == mode
+        assert reserved.config.schedule_info["mx_reserved_prefetch_moved"] > 0
+        _, vecs_after, _, _ = _worker_layout(reserved.config, 32)
+        aliases, sw_range, sw_parts = _check_forward_helpers(reserved, mode, vecs_after, spec)
+        if mode == "early":
+            # Verify slots 2..12 are still present on at least one helper.
+            helper_slots = {
+                (reserved.config.all_tasks[aliases.get(tid, tid)].task_index // sw_parts) % spec.local_experts
+                for i in (0, 2, 4, 6) for tid in vecs_after[i]
+                if aliases.get(tid, tid) in sw_range
+            }
+            assert helper_slots and min(helper_slots) >= 2
+        after_set = set(t for q in vecs_after for t in q)
+        assert after_set == before_set
+        assert sum(len(q) for q in vecs_after) == sum(len(q) for q in vecs_before)
+        validate_mega_kernel_diagnostic_contract(reserved.graph, reserved.config, reserved.buffer_count)
+
+
+@pytest.mark.parametrize("mode", ["shared", "early", "all"])
+@pytest.mark.parametrize("tokens", [4096, 8192])
+def test_m7p_bwd_cube_opts_and_home_views(mode, tokens):
+    """Preserve matrix dependencies in the normal and home-only schedules."""
+    spec = _ep32_spec(tokens)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = fuse_input_replay(host, spec)
+    host = finalize_backward_vector_schedule(host, spec)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    with patch.dict("os.environ", {
+        "HYPER_MULTICORE_MX_BWD_CUBE_DEPTH": "28",
+        "HYPER_MULTICORE_MX_BWD_EARLY_GUEST_DW": "1",
+        "HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS": mode,
+    }):
+        opted = apply_bwd_cube_opts(host, spec)
+        assert opted.config.worker_queues[0].ready_depth == 28
+        rg = task_ranges(opted.graph)
+        _check_guest_dw(opted, rg)
+        out = with_home_queues(opted, spec)
+    _, active_vecs, active_cands, active_fifo = _worker_layout(out.config, 32)
+    _check_backward_helpers(out, spec, rg, mode, active_vecs)
+    _check_restore_tails(rg, active_vecs, active_cands, active_fifo)
+    _check_home_queues(out, opted, spec, mode)
+    _, opted_vecs, _, _ = _worker_layout(opted.config, 32)
+    assert set(t for q in active_vecs for t in q) == set(t for q in opted_vecs for t in q)
+    assert sum(len(q) for q in active_vecs) == sum(len(q) for q in opted_vecs)
+
+
+@pytest.mark.parametrize("waves,expect_comm", [("2", 0), ("0", 0)])
+def test_m8c_fwd_lookahead(waves, expect_comm):
+    """Check lookahead depth on communication and compute queues."""
+    spec = _ep32_spec(8192)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    with patch.dict("os.environ", {
+        "HYPER_MULTICORE_MX_FWD_GUEST_WAVES": waves,
+        "HYPER_MULTICORE_MX_FWD_WAVE_SCOPE": "all",
+        "HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS": "shared",
+    }, clear=False):
+        waved = expand_forward_slot_waves(host, spec)
+        reserved = apply_reserve_prefetch_helpers(waved, spec)
+        looked = apply_fwd_lookahead(reserved, spec)
+    assert looked.config.worker_queues[0].ready_depth == 64
+    assert looked.config.worker_queues[0].poll_interval_us == 2
+    assert looked.config.schedule_info["mx_fwd_cube_depth"] == 64
+    assert looked.config.schedule_info["mx_fwd_math_depth"] == 64
+    assert looked.config.schedule_info["mx_fwd_comm_depth"] == expect_comm
+    assert looked.config.schedule_info["mx_queue_poll_us"] == 2
+    for lane in range(32):
+        assert looked.config.worker_queues[32 + 2 * lane].ready_depth == 64
+        assert looked.config.worker_queues[32 + 2 * lane].poll_interval_us == 2
+        assert looked.config.worker_queues[32 + 2 * lane + 1].ready_depth == expect_comm
+        assert looked.config.worker_queues[32 + 2 * lane + 1].poll_interval_us == 2
+    validate_mega_kernel_diagnostic_contract(looked.graph, looked.config, looked.buffer_count)
+
+
+def test_m8c_fwd_lookahead_respects_paired_combine():
+    """Preserve paired combine order when scanning ready tasks."""
+    spec = _ep32_spec(8192)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    cb = task_ranges(host.graph)["combine"]
+    with patch.dict("os.environ", {"HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS": "shared"}, clear=False):
+        reserved = apply_reserve_prefetch_helpers(host, spec)
+        reserved.config.all_tasks[cb[0]].extra_value_1 |= 0x40
+        looked = apply_fwd_lookahead(reserved, replace(spec, pair_peer_puts=False))
+    assert looked.config.schedule_info["mx_fwd_comm_depth"] == 0
+    for lane in range(32):
+        assert looked.config.worker_queues[32 + 2 * lane + 1].ready_depth == 0
+
+
+def test_m10_bwd_queue_opts_and_home_queues():
+
+    """Verify ready depths after the backward queue transformations."""
+    spec = replace(
+        _ep32_spec(8192),
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="none"),
+        backward_dispatch_dtype="mxfp8",
+        input_replay_dtype="mxfp8",
+        pair_peer_puts=True,
+        udma_dual_qp=True,
+    )
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = fuse_input_replay(host, spec)
+    host = finalize_backward_vector_schedule(host, spec)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    tuned = apply_bwd_cube_opts(host, spec)
+    assert tuned.config.schedule_info["mx_bwd_cube_depth"] == 28
+    assert tuned.config.schedule_info["mx_bwd_math_depth"] == 48
+    assert tuned.config.schedule_info["mx_bwd_math_cand_depth"] == 28
+    assert tuned.config.schedule_info["mx_bwd_comm_depth"] == 32
+    assert tuned.config.schedule_info["mx_queue_poll_us"] == 2
+    for lane in range(32):
+        assert tuned.config.worker_queues[lane].ready_depth == 28
+        assert tuned.config.worker_queues[lane].poll_interval_us == 2
+        assert tuned.config.worker_queues[32 + 2 * lane].ready_depth == 48
+        assert tuned.config.worker_queues[32 + 2 * lane].poll_interval_us == 2
+        assert tuned.config.worker_candidate_depths[32 + 2 * lane] == 28
+        assert tuned.config.worker_queues[32 + 2 * lane + 1].ready_depth == 32
+        assert tuned.config.worker_queues[32 + 2 * lane + 1].poll_interval_us == 2
+    validate_mega_kernel_diagnostic_contract(tuned.graph, tuned.config, tuned.buffer_count)
+
+    home_cfg = _home_queues(tuned, spec)
+    assert home_cfg is not None
+    assert all(q.poll_interval_us == 2 for q in home_cfg.worker_queues)
+
+    # Paired combine disables bwd comm lookahead.
+    paired_host = apply_spread_self_combine(apply_single_axis_activation(
+        finalize_backward_vector_schedule(fuse_input_replay(
+            build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings), spec), spec), spec), spec)
+    cb = task_ranges(paired_host.graph)["combine"]
+    paired_host.config.all_tasks[cb[0]].extra_value_1 |= 0x40
+    paired_tuned = apply_bwd_cube_opts(replace(paired_host), replace(spec, pair_peer_puts=False))
+    assert paired_tuned.config.schedule_info["mx_bwd_comm_depth"] == 0
+    for lane in range(32):
+        assert paired_tuned.config.worker_queues[32 + 2 * lane + 1].ready_depth == 0
+
+
+def test_m12_sort_fwd_cube_flag():
+
+    """Limit the forward matrix sort flag to compatible placements."""
+    parent = SimpleNamespace(spec=_ep32_spec(8192))
+    with patch.dict("os.environ", {}, clear=False):
+        r = MXPlacementResources(parent, replica_slots_per_rank=5, dedicated_bank=False,
+                                 receive_percent=125, rank_nodes=(0,) * 32, mte_edges=None)
+        assert r.sort_fwd_cube is True
+    with patch.dict("os.environ", {"HYPER_MULTICORE_MX_SORT_FWD_CUBE": "0"}, clear=False):
+        r0 = MXPlacementResources(parent, replica_slots_per_rank=5, dedicated_bank=False,
+                                  receive_percent=125, rank_nodes=(0,) * 32, mte_edges=None)
+        assert r0.sort_fwd_cube is False
+    with patch.dict("os.environ", {"HYPER_MULTICORE_MX_SORT_FWD_CUBE": "bad"}, clear=False):
+        with pytest.raises(ValueError, match="HYPER_MULTICORE_MX_SORT_FWD_CUBE"):
+            MXPlacementResources(parent, replica_slots_per_rank=5, dedicated_bank=False,
+                                 receive_percent=125, rank_nodes=(0,) * 32, mte_edges=None)
+
+
+@pytest.mark.parametrize("waves,scope,rows,shared", [
+    ("2", "all", 8192, False), ("2", "all", 4096, False),
+    ("auto", "guest", 8192, False), ("auto", "all", 4096, True),
+    ("0", "all", 8192, True), ("2", "guest", 8192, True),
+])
+def test_forward_wave_combine_workers_own_no_home_wave_producers(monkeypatch, waves, scope, rows, shared):
+    """A blocking Combine may wait for a later Down wave before its ready queue resumes."""
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_GUEST_WAVES", waves)
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_WAVE_SCOPE", scope)
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE", "0")
+    spec = replace(_ep32_spec(rows), balanced_indexed_push=True,
+                   activation_parameters=SwiGLUParameters(fp32=True, clamp_limit=10.0))
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = _schedule_forward(build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings), spec)
+    cfg = host.config
+    _, vectors, _, _ = _worker_layout(cfg, spec.num_cube_cores)
+    moved = sum(cfg.all_tasks[tid].task_type == TaskType.TASK_MX_SWIGLU_QUANT
+                for queue in vectors[1::2] for tid in queue)
+    assert moved == (64 if shared else 0)
+    if not shared:
+        assert cfg.schedule_info["mx_fwd_waves"] == 2
+        assert cfg.schedule_info["mx_fwd_wave_scope"] == "all"
+    validate_mega_kernel_diagnostic_contract(host.graph, cfg, host.buffer_count)
+
+
+@pytest.mark.parametrize("name,forward,backward", [
+    ("SINGLE_AXIS_ACT", True, True), ("EARLY_LAST_GUEST", True, False),
+    ("SPREAD_SELF_COMBINE", True, True), ("EVEN_RESTORE", False, True),
+    ("FWD_GUEST_WAVES", True, False), ("BWD_CUBE_DEPTH", False, True),
+])
+def test_queue_cache_keys_distinguish_overrides(monkeypatch, name, forward, backward):
+    """Check the outer plan key as well as per-phase template keys."""
+    key = "HYPER_MULTICORE_MX_" + name
+    monkeypatch.delenv(key, raising=False)
+    options = (_PLAN_OPTIONS, _FORWARD_OPTIONS, _BACKWARD_OPTIONS)
+    initial = [_queue_environment(names) for names in options]
+    monkeypatch.setenv(key, "0")
+    changed = [_queue_environment(names) for names in options]
+    assert [a != b for a, b in zip(initial, changed)] == [True, forward, backward]
+    monkeypatch.delenv(key)
+    assert initial == [_queue_environment(names) for names in options]
+
+
+def _check_forward_helpers(reserved, mode, vecs_after, spec):
+    """Keep early or shared work off the prefetch helpers."""
+    rg = task_ranges(reserved.graph)
+    aliases = getattr(reserved.config, "diagnostic_task_aliases", None) or {}
+    shared_set = {t for name, r in rg.items() if name.startswith("shared_") for t in r}
+    sw_range = rg["swiglu_quant"]
+    sw_parts = len(sw_range) // spec.local_experts
+    for i in (0, 2, 4, 6):
+        if mode == "all":
+            assert vecs_after[i] == []
+        else:
+            assert vecs_after[i]  # routed work retained on helpers
+            for tid in vecs_after[i]:
+                orig = aliases.get(tid, tid)
+                assert orig not in shared_set
+                if mode == "early" and orig in sw_range:
+                    slot = (reserved.config.all_tasks[orig].task_index // sw_parts) % spec.local_experts
+                    assert slot >= 2
+    return aliases, sw_range, sw_parts
+
+
+def _check_guest_dw(opted, rg):
+    """Check the final guest heads both routed gradient queues."""
+    cubes, _, cands, _ = _worker_layout(opted.config, 32)
+    dw2_set, dw1_set = set(rg["dw2"]), set(rg["dw1"])
+    for lane in range(32):
+        dw_in_cand = [t for t in cubes[lane] if t in cands and (t in dw2_set or t in dw1_set)]
+        slots = [(opted.config.all_tasks[t].task_index // 32) % 13 for t in dw_in_cand]
+        assert slots[:2] == [12, 12]
+        assert dw_in_cand[0] in dw2_set and dw_in_cand[1] in dw1_set
+
+
+def _check_backward_helpers(out, spec, rg, mode, active_vecs):
+    """Check reserved lanes and the earliest assigned routed slots."""
+    shared_set = {t for name, r in rg.items() if name.startswith("shared_") for t in r}
+    early_stages = ("quant_dy", "restore_activation", "swiglu_grad_quant", "restore_input_quant")
+    early_info = {n: (rg[n], len(rg[n]) // spec.local_experts) for n in early_stages if n in rg}
+    for i in (0, 2, 4, 6):
+        if mode == "all":
+            assert not active_vecs[i]
+            continue
+        assert active_vecs[i]
+        assert shared_set.isdisjoint(active_vecs[i])
+        if mode == "early":
+            for stage_range, parts in early_info.values():
+                slots = [(out.config.all_tasks[tid].task_index // parts) % spec.local_experts
+                         for tid in active_vecs[i] if tid in stage_range]
+                assert all(slot >= 2 for slot in slots)
+
+
+def _check_restore_tails(rg, active_vecs, active_cands, active_fifo):
+    """Ensure restore tasks remain last in every queue region."""
+    tail = set(rg["backward_restore_dx"]) | set(rg["routed_cube_done"])
+    for lane in range(4, 32):
+        q = active_vecs[2 * lane]
+        regions = (
+            [t for t in q if t not in active_cands and t not in active_fifo],
+            [t for t in q if t in active_cands],
+            [t for t in q if t in active_fifo],
+        )
+        for reg in regions:
+            tail_pos = [pos for pos, t in enumerate(reg) if t in tail]
+            if tail_pos:
+                first_tail = tail_pos[0]
+                assert all(t in tail for t in reg[first_tail:])
+
+
+def _check_home_queues(out, opted, spec, mode):
+    """Validate both serialized home-only and single-copy queue images."""
+    _, ext = out.config.runtime_extension
+    home_bytes = _queue_image(_home_queues(opted, spec))
+    assert ext[:len(home_bytes)] == home_bytes
+    pad = -len(home_bytes) % 64
+    single_bytes = ext[len(home_bytes) + pad:]
+    _, home_q = _decode_queue_image(home_bytes, out.config)
+    _, single_q = _decode_queue_image(single_bytes, out.config)
+    assert any(home_q[32 + i][1] > home_q[32 + i][0] for i in (0, 2, 4, 6))
+    if mode == "all":
+        assert all(single_q[32 + i][1] == single_q[32 + i][0] for i in (0, 2, 4, 6))
+    else:
+        # single view preserves routed work on helpers while keeping shared moved off.
+        assert any(single_q[32 + i][1] > single_q[32 + i][0] for i in (0, 2, 4, 6))

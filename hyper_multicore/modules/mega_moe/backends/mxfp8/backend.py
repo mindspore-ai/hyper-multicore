@@ -15,6 +15,7 @@
 """MX experts reuse the managed MoE lifecycle and precision-independent transport."""
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -41,9 +42,14 @@ from .input_pipeline import fuse_input_replay
 from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
 from .indexed_queues import use_balanced_indexed_push, with_home_queues
+from .ep32_queue_opts import (
+    apply_bwd_cube_opts, apply_early_last_guest, apply_fwd_lookahead, apply_fwd_swiglu_share,
+    apply_reserve_prefetch_helpers, apply_single_axis_activation, apply_spread_self_combine,
+)
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
+from .forward_waves import expand_forward_slot_waves, resolve_forward_wave_config
 from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
@@ -197,6 +203,43 @@ class _MXResources(_MegaMoeExecutionResources):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
 
 
+def _home_slot_waves(spec: MegaMoeSpec) -> bool:
+    """Keep the producers of later Down waves off their blocking Combine workers."""
+    waves, scope = resolve_forward_wave_config()
+    enabled = spec.local_num_tokens >= 8192 if waves == -1 else waves > 1
+    return bool(enabled and scope == "all" and spec.indexed_home_experts and spec.compute_split is None)
+
+
+_QUEUE_OPTIONS = ("SINGLE_AXIS_ACT", "SPREAD_SELF_COMBINE", "RESERVE_PREFETCH_HELPERS", "QUEUE_POLL_US")
+_FORWARD_OPTIONS = _QUEUE_OPTIONS + ("EARLY_LAST_GUEST", "FWD_GUEST_WAVES", "FWD_WAVE_SCOPE", "FWD_CUBE_DEPTH",
+                                    "FWD_MATH_DEPTH", "FWD_COMM_DEPTH", "FWD_SWIGLU_SHARE")
+_BACKWARD_OPTIONS = _QUEUE_OPTIONS + ("EVEN_RESTORE", "BWD_CUBE_DEPTH", "BWD_MATH_DEPTH", "BWD_MATH_CAND_DEPTH",
+                                     "BWD_COMM_DEPTH", "BWD_EARLY_GUEST_DW", "BWD_EARLY_LAST_GUEST")
+_PLAN_OPTIONS = tuple(dict.fromkeys(_FORWARD_OPTIONS + _BACKWARD_OPTIONS))
+
+
+def _queue_environment(names):
+    """Distinguish unset, empty and explicit overrides on cached plan and template lookups."""
+    return tuple(os.environ.get("HYPER_MULTICORE_MX_" + name) for name in names)
+
+
+def _schedule_forward(host, spec):
+    """Keep Combine workers independent from unfinished home waves."""
+    # Combine can enter after Down0 and wait in the kernel for Down1.
+    # Its AIV must never own a pending SwiGLU partition needed by Down1.
+    home_waves = _home_slot_waves(spec)
+    if spec.balanced_indexed_push and not home_waves:
+        host = share_forward_tail(host, spec)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_early_last_guest(host, spec)
+    host = apply_spread_self_combine(host, spec)
+    if not home_waves:
+        host = apply_fwd_swiglu_share(host, spec)
+    host = expand_forward_slot_waves(host, spec)
+    host = apply_reserve_prefetch_helpers(host, spec)
+    return apply_fwd_lookahead(host, spec)
+
+
 class Resources(_MXResources):
     """Build ordinary routed and shared plans."""
 
@@ -209,7 +252,7 @@ class Resources(_MXResources):
                                       retain_backward=retain_backward)
         buffers = _prepare_forward_buffers(self.workspace, plan.spec, capacity, rows,
                                            save_x_columns=plan.forward.host.save_x_columns)
-        events = self.workspace.prepare_event_counters(forward=True)
+        events = self.workspace.prepare_event_counters(forward=True, counter_bytes=plan.forward.event_capacity * 4)
         return plan, (buffers, events)
 
     def reject_fused_route(self, hidden: torch.Tensor, error: Exception) -> None:
@@ -245,7 +288,9 @@ class Resources(_MXResources):
             topology = tuple((stage, tiling.native_cubes) for stage, tiling in matmuls.items())
             retain_columns = ((spec.shared_single_axis or spec.forward_dispatch_dtype == "mxfp8")
                               and shared_tilings.backward is not None)
-            template_key = spec.local_num_tokens, spec.receive_capacity, is_forward, retain_columns, topology
+            queue_key = _queue_environment(_FORWARD_OPTIONS if is_forward else _BACKWARD_OPTIONS)
+            template_key = (spec.local_num_tokens, spec.receive_capacity, is_forward,
+                            retain_columns, topology, queue_key)
             template = self._shared_templates.get(template_key)
             if template is not None:
                 self._shared_templates.move_to_end(template_key)
@@ -254,12 +299,15 @@ class Resources(_MXResources):
             template_key = None
         host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
                                     retain_backward=retain_backward)
-        if is_forward and spec.balanced_indexed_push:
-            host = share_forward_tail(host, spec)
-        if not is_forward:
+        if is_forward:
+            host = _schedule_forward(host, spec)
+        else:
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             host = finalize_backward_vector_schedule(host, spec)
+            host = apply_single_axis_activation(host, spec)
+            host = apply_spread_self_combine(host, spec)
+            host = apply_bwd_cube_opts(host, spec)
             if spec.indexed_home_experts:
                 events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
                 host = replace(with_home_queues(host, spec), gradient_ready_events=events)
@@ -306,12 +354,13 @@ class Resources(_MXResources):
             capacity = limit
         # Checkpoint replay needs saved columns even if a no-grad plan was cached first.
         need_backward = retain_backward if shared_tilings is None else shared_tilings.backward is not None
-        key = (coverage, capacity, need_backward if shared_tilings is None else shared_tilings.plan_key())
+        queue_key = _queue_environment(_PLAN_OPTIONS) if self.spec.dispatch_mode == "push" else ()
+        key = (coverage, capacity, need_backward if shared_tilings is None else shared_tilings.plan_key(), queue_key)
         plan = self._plans.get(key)
         if plan is not None:
             self._plans.move_to_end(key)
             return plan
-        spec = self._plan_spec(coverage, capacity) if plan is None else plan.spec
+        spec = self._plan_spec(coverage, capacity)
         fuse_expert_replay = (spec.recompute.permute and spec.compute_split is None
                               and (spec.dispatch_mode == 'pull' or spec.fuse_token_permute))
         fuse_wave_replay = uses_wave_input_replay(spec)

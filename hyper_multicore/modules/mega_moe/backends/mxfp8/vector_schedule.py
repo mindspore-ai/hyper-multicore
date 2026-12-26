@@ -112,6 +112,14 @@ def share_forward_tail(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     return _share_partitions(host, spec, 'swiglu_quant', 2)
 
 
+def _can_borrow_forward(cfg, comm, ranges, candidates, fifo):
+    """Borrow only a transport queue without a pre-existing deferred region."""
+    return (candidates | fifo).isdisjoint(comm) and all(
+        t in ranges['dispatch'] or t in ranges['combine'] or cfg.all_tasks[t].task_type == TaskType.TASK_TERMINATE
+        for t in comm
+    )
+
+
 def _share_partitions(host, spec, stage, count):
     cfg, cores = host.config, spec.num_cube_cores
     ranges = task_ranges(host.graph)
@@ -132,9 +140,7 @@ def _share_partitions(host, spec, stage, count):
     for source in range(0, len(vectors), 2):
         target = source + 1
         math, comm = vectors[source], vectors[target]
-        if forward and (not (candidates | fifo).isdisjoint(comm) or any(
-                t not in ranges['dispatch'] and t not in ranges['combine']
-                and cfg.all_tasks[t].task_type != TaskType.TASK_TERMINATE for t in comm)):
+        if forward and not _can_borrow_forward(cfg, comm, ranges, candidates, fifo):
             return host
         borrowed = _late_partitions(cfg, math, comm, partitions, cores, count)
         windows = _communication_windows(cfg, comm, ranges, candidates, fifo, count, replay_ready)
@@ -142,16 +148,19 @@ def _share_partitions(host, spec, stage, count):
             return host
         prefix, depth = windows
 
-        # Drain Dispatch first. Ready math precedes deferred X
-        # quantization, while Combine and RestoreDx retain their original FIFO.
+        # Drain both Dispatch stages first. Ready deferred X quantization runs
+        # ahead of borrowed SwiGLU gradients so dW1 is not starved, while
+        # Combine and RestoreDx retain their original FIFO.
         selected = set(borrowed)
         vectors[source] = [t for t in math if t not in selected]
         primary = sum(t not in candidates and t not in fifo for t in vectors[source])
         depths[source] = max(1, min(depths[source], primary))
-        vectors[target] = comm[:prefix] + borrowed + comm[prefix:]
+        deferred = [t for t in comm[prefix:] if t in candidates]
+        rest = [t for t in comm[prefix:] if t not in candidates]
+        vectors[target] = comm[:prefix] + deferred + borrowed + rest
         depths[target] = 1
         candidates.update(selected)
-        fifo.update(t for t in comm[prefix:] if t not in candidates)
+        fifo.update(rest)
         candidate_depths[cores + target] = depth
 
     result = install_worker_queues(

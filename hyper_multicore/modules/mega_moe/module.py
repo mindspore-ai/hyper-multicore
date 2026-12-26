@@ -959,7 +959,7 @@ class MegaMoeExperts(MulticoreModule):
             prepare_execution=prepare_execution, prepare_local=prepare_local, **shared,
         ) as route:
             if shared_weights is not None:
-                route = replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)
+                route = route.with_shared(shared_tilings, shared_weights)
             yield hidden_flat, weights, resources, route
 
     def _create_execution_resources(

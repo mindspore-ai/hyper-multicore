@@ -7,6 +7,7 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <acl/acl.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -868,11 +869,14 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   const int64_t slots = copies.size(1);
   const int64_t words = 16 + home + slots + 4 * copies.size(0);
   TORCH_CHECK(packet.numel() == 64 + (groups ? 24 + 16 * words : 0), "MX command size mismatch");
-  std::vector<at::Tensor> inputs{packet, copies};
-  inputs.insert(inputs.end(), values.begin(), values.end());
-  if (groups) inputs.push_back(*groups);
-  std::vector<uint8_t*> data(7, nullptr);
-  for (size_t i = 0; i < inputs.size(); ++i) {
+  std::array<at::Tensor, 7> inputs;
+  size_t count = 0;
+  inputs[count++] = packet;
+  inputs[count++] = copies;
+  for (const auto& v : values) inputs[count++] = v;
+  if (groups) inputs[count++] = *groups;
+  std::array<uint8_t*, 7> data{};
+  for (size_t i = 0; i < count; ++i) {
     data[i] = static_cast<uint8_t*>(inputs[i].data_ptr());
     for (size_t j = 0; j < i; ++j) at::assert_no_overlap(inputs[i], inputs[j]);
   }

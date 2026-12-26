@@ -24,26 +24,48 @@ using AscendC::WaitFlag;
 
 __aicore__ inline int64_t Aligned(int64_t n) { return (n + 7) / 8 * 8; }
 template <typename T>
-__aicore__ inline void Load(LocalTensor<T> local, GM_ADDR address, int64_t count) {
+__aicore__ inline void LoadAsync(LocalTensor<T> local, GM_ADDR address, int64_t count) {
     GlobalTensor<T> global;
     global.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
     DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
     DataCopyPadExtParams<T> pad{false, 0, 0, 0};
     DataCopyPad(local, global, copy, pad);
+}
+
+__aicore__ inline void WaitLoad() {
     SetFlag<HardEvent::MTE2_S>(0);
     WaitFlag<HardEvent::MTE2_S>(0);
 }
 
 template <typename T>
-__aicore__ inline void Store(GM_ADDR address, LocalTensor<T> local, int64_t count) {
-    GlobalTensor<T> global;
-    global.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
+__aicore__ inline void Load(LocalTensor<T> local, GM_ADDR address, int64_t count) {
+    LoadAsync(local, address, count);
+    WaitLoad();
+}
+
+__aicore__ inline void BeginStore() {
     SetFlag<HardEvent::S_MTE3>(0);
     WaitFlag<HardEvent::S_MTE3>(0);
+}
+
+template <typename T>
+__aicore__ inline void StoreAsync(GM_ADDR address, LocalTensor<T> local, int64_t count) {
+    GlobalTensor<T> global;
+    global.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
     DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
     DataCopyPad(global, local, copy);
+}
+
+__aicore__ inline void WaitStore() {
     SetFlag<HardEvent::MTE3_S>(0);
     WaitFlag<HardEvent::MTE3_S>(0);
+}
+
+template <typename T>
+__aicore__ inline void Store(GM_ADDR address, LocalTensor<T> local, int64_t count) {
+    BeginStore();
+    StoreAsync(address, local, count);
+    WaitStore();
 }
 
 // Each remote peer keeps its records until this invocation finishes.

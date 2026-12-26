@@ -43,7 +43,7 @@ struct ReplicaCuts {
         return rows <= cap && int64_t{rows} + longest <= bound;
     }
 
-    HMC_MOE_INLINE void Adjust(Tensor copies, int32_t peers) {
+    HMC_MOE_INLINE void IndexGuests(Tensor copies, int32_t peers) {
         for (int32_t p = 0; p < peers; ++p) {
             int32_t rows = 0, longest = 0;
             for (int32_t e = p * home; e < (p + 1) * home; ++e) {
@@ -68,8 +68,13 @@ struct ReplicaCuts {
                 next.SetValue(g, -1);
             }
         }
+    }
+
+    HMC_MOE_INLINE void Adjust(Tensor copies, int32_t peers) {
+        IndexGuests(copies, peers);
         for (int32_t p = 0; p < peers; ++p) {
             int32_t rows = base.GetValue(p), cap = 0;
+            int64_t lo = 0;
             for (int32_t e = p * home; e < (p + 1) * home; ++e) {
                 int32_t n = totals.GetValue(e);
                 for (int32_t g = first.GetValue(e); g >= 0; g = next.GetValue(g)) {
@@ -77,6 +82,8 @@ struct ReplicaCuts {
                     const int32_t moved = n - cut;
                     const int32_t load = base.GetValue(g) + moved;
                     if (load > cap) cap = load;
+                    const int64_t min_g = int64_t{base.GetValue(g)} + largest.GetValue(g) + 1;
+                    if (min_g > lo) lo = min_g;
                     rows -= moved;
                     n = cut;
                 }
@@ -84,7 +91,8 @@ struct ReplicaCuts {
             if (!cap) continue;
             if (rows > cap) cap = rows;
             // The accepted plan witnesses feasibility at twice its peak.
-            int64_t lo = 0, hi = 2LL * cap;
+            int64_t hi = 2LL * cap;
+            if (lo > hi) lo = hi;
             while (lo < hi) {
                 const int64_t mid = (lo + hi) / 2;
                 if (Fit<false>(p, cap, mid)) hi = mid;
@@ -140,14 +148,16 @@ struct ReplicaCuts {
         }
     }
 
-    HMC_MOE_INLINE bool CanExchange(Tensor nodes, Tensor access, int32_t peers, int32_t local,
+    template <class Access>
+    HMC_MOE_INLINE bool CanExchange(Tensor nodes, Access access, int32_t peers, int32_t local,
                                     int32_t p, int32_t q, int32_t a, int32_t b) {
         return b >= 0 && local != nodes.GetValue(q) && local != nodes.GetValue(b / home) &&
                access.GetValue((a / home) * peers + q) && access.GetValue((b / home) * peers + p) &&
                PreservesOrder(p, q) && PreservesOrder(q, p);
     }
 
-    HMC_MOE_INLINE int32_t ChooseExchange(Tensor copies, Tensor nodes, Tensor access, Tensor incoming,
+    template <class Access>
+    HMC_MOE_INLINE int32_t ChooseExchange(Tensor copies, Tensor nodes, Access access, Tensor incoming,
                                          int32_t peers, int32_t p, int32_t a, int32_t cap, int64_t bound) {
         const int32_t local = nodes.GetValue(p);
         const int32_t left = incoming.GetValue(p);
@@ -175,7 +185,8 @@ struct ReplicaCuts {
         return best;
     }
 
-    HMC_MOE_INLINE void Exchange(Tensor copies, Tensor nodes, Tensor access, Tensor incoming, int32_t peers) {
+    template <class Access>
+    HMC_MOE_INLINE void Exchange(Tensor copies, Tensor nodes, Access access, Tensor incoming, int32_t peers) {
         int32_t cap = 0;
         int64_t bound = 0;
         MeasureGuests(copies, incoming, peers, cap, bound);

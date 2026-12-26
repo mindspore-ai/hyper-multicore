@@ -272,6 +272,11 @@ class KernelWorkerBase {
     return index;
   }
 
+  __aicore__ inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t, DeviceDiagnosticMode,
+                                                  CycleTraceRecorder &) {
+    return view.begin;
+  }
+
   __aicore__ inline void ProcessWorkerQueue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     const uint32_t index = CurrentWorkerIndex();
     const WorkerQueue view = getWorkerQueue(queue_config_, index);
@@ -284,7 +289,8 @@ class KernelWorkerBase {
         ? getWorkerQueueField(queue_config_, index, 1) : 1;
     const uint32_t fifo_count = layout == FIFO_CANDIDATE_WORKER_QUEUES
         ? view.end - getWorkerQueueField(queue_config_, index, 2) : 0;
-    RunWorkerQueue(execution, view.begin, view.end, view.stride, view.ready_depth, split, candidate_depth, fifo_count);
+    const uint32_t start = static_cast<Derived *>(this)->RunCustomQueuePrefix(view, split, mode, recorder);
+    RunWorkerQueue(execution, start, view.end, view.stride, view.ready_depth, split, candidate_depth, fifo_count);
   }
 
   __aicore__ inline bool LoadReadyHandshakeMeta(ReadyHandshakeMeta *meta) {

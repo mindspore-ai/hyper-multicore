@@ -383,17 +383,18 @@ def _defer_input_columns(stages, vectors, fifo):
             fifo.update(tasks)
 
 
-def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
-                          shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
-                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1, bf16_replica_helpers=False):
-    """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
-    if spec.schedule_policy == 'auto':
-        spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
-    stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
-    describe_schedule_policy(spec.schedule_policy)
-    phase = spec.forward_schedule if forward else spec.backward_schedule
-    cube_order = (phase.cube.order if phase is not None else None) or spec.schedule_policy
-    vector_order = (phase.vector.order if phase is not None else None) or spec.schedule_policy
+def _shared_restore_activation_tasks(graph):
+    """Locate shared activation-restore task IDs without hardcoding offsets."""
+    offset = 0
+    for op in graph.topological_sort():
+        if op.name == 'shared_restore_activation':
+            return range(offset, offset + op.task_num)
+        offset += op.task_num
+    return range(0)
+
+
+def _expert_math_queues(stages, spec, forward, wave_transfers, cube_order, vector_order):
+    """Leave routed descriptors as templates only when token waves own execution."""
     templates = ()
     if spec.schedule_policy == TOKEN_WAVE:
         # Wave workers use routed math descriptors as templates. Their physical
@@ -407,15 +408,140 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
                  else [list(queue) for queue in stages.builder_cubes])
         math = (_two_expert_vector_queues(stages) if vector_order == TWO_EXPERT_PIPELINE
                 else _builder_vector_queues(stages))
+    return cubes, math, templates
+
+
+@dataclass(frozen=True)
+class _SharedPriorities:
+    """Shared producers, deferred weight candidates and primary-queue promotion."""
+
+    producers: set
+    vectors: set
+    weights: set
+    promote: bool
+    window: set
+    fifo: set
+
+
+def _shared_priorities(cfg, spec, shared_candidates, weight_candidates, shared_output_event, shared_ready_depth):
+    """Keep dX producers visible while routed dW is still in flight."""
     producers = _shared_cube_producers(cfg, shared_candidates, shared_output_event) if weight_candidates else set()
-    window_candidates = set(weight_candidates) | producers
+    shared_vectors = set()
+    shared_weight_cubes = set()
+    promote_shared_primary = False
+    if producers and shared_output_event != EVENT_INVALID_ID and shared_ready_depth == 1:
+        # Promote shared vector producers and shared weight cubes out of FIFO so
+        # neither stalls behind routed work or RoutedCubeDone.
+        shared_vectors = {tid for tid in shared_candidates
+                          if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_VECTOR}
+        shared_weight_cubes = {tid for tid in shared_candidates
+                               if cfg.all_tasks[tid].task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE} - producers
+        promote_shared_primary = (spec.ready_depth or 0) > 1
+    window_candidates = set(weight_candidates) | shared_weight_cubes | (
+        set() if promote_shared_primary else producers | shared_vectors)
     if shared_ready_depth > 1:
         window_candidates.update(shared_candidates)
+    fifo = set(shared_candidates) - window_candidates - (
+        producers | shared_vectors if promote_shared_primary else set())
+    return _SharedPriorities(producers, shared_vectors, shared_weight_cubes, promote_shared_primary,
+                             window_candidates, fifo)
+
+
+def _defer_weight_queues(cfg, cubes, weight_candidates):
+    """Order independent dW candidates by expert before shared candidates are inserted."""
     if weight_candidates:
         for queue in cubes:
             weights = [tid for tid in queue if tid in weight_candidates]
             queue[:] = [tid for tid in queue if tid not in weight_candidates]
             queue.extend(sorted(weights, key=lambda tid: cfg.all_tasks[tid].task_index))
+
+
+def _append_tails(cfg, spec, cubes, vectors, tail_tasks, vector_epilogue):
+    """Place restores and epilogues on the same lanes that own their row partitions."""
+    for task_id in tail_tasks:
+        task = cfg.all_tasks[task_id]
+        lane = task.task_index % spec.num_cube_cores
+        on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
+        queue = cubes[lane] if on_cube else vectors[2 * lane]
+        queue.append(task_id)
+    for task_id in vector_epilogue:
+        task = cfg.all_tasks[task_id]
+        # Half-width restores use only AIV0. Full-width epilogues use both AIVs.
+        stride = len(vectors) // task.task_split_num
+        vectors[stride * task.task_index].append(task_id)
+
+
+def _order_shared_cubes(cubes, plan, weight_candidates):
+    """Run dX producers first, followed by ordinary work and both dW groups."""
+    if not plan.producers:
+        return
+    if not plan.promote:
+        for queue in cubes:
+            queue.sort(key=lambda tid: tid not in plan.producers)
+        return
+
+    def _priority(tid):
+        if tid in plan.producers:
+            return 0
+        if tid in plan.weights:
+            return 2
+        if tid in weight_candidates:
+            return 3
+        return 1
+
+    for queue in cubes:
+        queue.sort(key=_priority)
+
+
+def _order_shared_vectors(graph, vectors, plan):
+    """Keep shared activation restore behind the shared dX dependencies."""
+    if not plan.vectors:
+        return
+    shared_restore = set(_shared_restore_activation_tasks(graph))
+    for queue in vectors:
+        if plan.promote:
+            queue.sort(key=lambda tid: 2 if tid not in plan.vectors else int(tid in shared_restore))
+        elif not (shared_restore & plan.vectors).isdisjoint(queue):
+            queue.sort(key=lambda tid: tid in shared_restore)
+
+
+def _primary_depths(depth, cubes, vectors, plan):
+    """Make room in primary lookahead for promoted shared work on math lanes."""
+    if not plan.promote:
+        return depth, [depth if i % 2 == 0 else 0 for i in range(len(vectors))]
+    extra = max(sum(tid in plan.producers for tid in q) for q in cubes)
+    vector_depths = [min(MAX_READY_LOOKAHEAD, depth + sum(tid in plan.vectors for tid in queue))
+                     if i % 2 == 0 else 0 for i, queue in enumerate(vectors)]
+    return min(MAX_READY_LOOKAHEAD, depth + extra), vector_depths
+
+
+def _candidate_depths(cubes, vectors, plan, shared_ready_depth):
+    """Limit the candidate region by its actual length on each engine."""
+    if shared_ready_depth > 1:
+        return [shared_ready_depth] * (len(cubes) + len(vectors))
+    cube = 1
+    if plan.window:
+        cube = min(MAX_READY_LOOKAHEAD, max(sum(t in plan.window for t in q) for q in cubes))
+    vector = [1] * len(vectors)
+    if not plan.promote:
+        vector = [max(1, min(MAX_READY_LOOKAHEAD, sum(t in plan.vectors for t in q))) for q in vectors]
+    return [cube] * len(cubes) + vector
+
+
+def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred_cubes=(), tail_tasks=(),
+                          shared_candidates=(), weight_candidates=(), shared_output_event=EVENT_INVALID_ID,
+                          vector_epilogue=(), wave_transfers=(), shared_ready_depth=1, bf16_replica_helpers=False):
+    """Compile a policy over fixed QP0 owners and serialize the existing queue ABI."""
+    if spec.schedule_policy == 'auto':
+        spec = replace(spec, schedule_policy=TWO_EXPERT_PIPELINE)
+    stages = _expert_stages(graph, spec, forward, cfg, cube_path, deferred_cubes)
+    describe_schedule_policy(spec.schedule_policy)
+    phase = spec.forward_schedule if forward else spec.backward_schedule
+    cube_order = (phase.cube.order if phase is not None else None) or spec.schedule_policy
+    vector_order = (phase.vector.order if phase is not None else None) or spec.schedule_policy
+    cubes, math, templates = _expert_math_queues(stages, spec, forward, wave_transfers, cube_order, vector_order)
+    plan = _shared_priorities(cfg, spec, shared_candidates, weight_candidates, shared_output_event, shared_ready_depth)
+    _defer_weight_queues(cfg, cubes, weight_candidates)
     communication = [tid for tid in cfg.vector_task_indices[:cfg.task_index_num[1]]
                      if tid not in wave_transfers
                      and cfg.all_tasks[tid].task_type in (*TRANSPORT_TASKS, TaskType.TASK_TERMINATE)]
@@ -424,33 +550,17 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     vectors = transport_queues(cfg, spec, communication)
     for queue, compute in zip(vectors, math):
         queue.extend(compute)
-    for task_id in tail_tasks:
-        task = cfg.all_tasks[task_id]
-        lane = task.task_index % spec.num_cube_cores
-        on_cube = task.task_aicore_type == TaskAiCoreType.TASK_AICORE_CUBE
-        queue = cubes[lane] if on_cube else vectors[2 * lane]
-        queue.append(task_id)
-    if producers:
-        # Unlock shared Vector work and dX restore while routed dW can still run.
-        for queue in cubes:
-            queue.sort(key=lambda tid: tid not in producers)
-    for task_id in vector_epilogue:
-        task = cfg.all_tasks[task_id]
-        # Half-width restores use only AIV0. Full-width epilogues use both AIVs.
-        stride = len(vectors) // task.task_split_num
-        vectors[stride * task.task_index].append(task_id)
-    depth = spec.ready_depth or 0
-    candidate_depth = min(MAX_READY_LOOKAHEAD, max(
-        sum(tid in window_candidates for tid in queue) for queue in cubes)) if window_candidates else 1
-    candidate_depths = ([shared_ready_depth] * (len(cubes) + len(vectors)) if shared_ready_depth > 1
-                        else [candidate_depth] * len(cubes) + [1] * len(vectors))
-    fifo = set(shared_candidates) - window_candidates
-    _defer_input_columns(stages, vectors, fifo)
+    _append_tails(cfg, spec, cubes, vectors, tail_tasks, vector_epilogue)
+    _order_shared_cubes(cubes, plan, weight_candidates)
+    _order_shared_vectors(graph, vectors, plan)
+    cube_depth, vector_depths = _primary_depths(spec.ready_depth or 0, cubes, vectors, plan)
+    candidate_depths = _candidate_depths(cubes, vectors, plan, shared_ready_depth)
+    _defer_input_columns(stages, vectors, plan.fifo)
     result = install_worker_queues(
-        cfg, cubes, vectors, cube_ready_depth=depth,
-        vector_ready_depths=[depth if i % 2 == 0 else 0 for i in range(2 * stages.cores)],
-        candidate_tasks=window_candidates, candidate_depths=candidate_depths,
-        fifo_candidates=fifo, template_tasks=templates,
+        cfg, cubes, vectors, cube_ready_depth=cube_depth,
+        vector_ready_depths=vector_depths,
+        candidate_tasks=plan.window, candidate_depths=candidate_depths,
+        fifo_candidates=plan.fifo, template_tasks=templates,
     )
     result.schedule_info = {'policy': spec.schedule_policy, 'precision': spec.precision,
                             'phase': 'forward' if forward else 'backward',
