@@ -53,9 +53,9 @@
      }
 -    if (validCols == ubRowLen_ && realRows == ubRowCount_) {
 -        ComputeSwigluFullTile<false>(actAddr, gateAddr, swigluAddr);
-+    // All supported MX widths contain complete 64-lane vectors, even on the last tile.
-+    // Use the compact vector loop for column replay as well as dual-axis output.
-+    if (validCols % VF_LEN_FP32 == 0) {
++    // Only SiTUGLU needs the vector path on partial tiles. Keep SwiGLU's masked tail.
++    if ((validCols == ubRowLen_ && realRows == ubRowCount_) ||
++        (!hasClamp && situBeta_ > 0.0f && validCols % VF_LEN_FP32 == 0)) {
 +        if (validCols < ubRowLen_) {
 +            // Quantization scans whole UB rows. Keep padding in its own vector loop.
 +            PadZeroM(swigluAddr, static_cast<uint32_t>(realRows * ubRowLen_));
