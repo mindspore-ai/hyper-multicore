@@ -26,7 +26,10 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
+from types import ModuleType
+from urllib.parse import urljoin
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from packaging.utils import canonicalize_name
@@ -92,6 +95,38 @@ def _shmem_cpp_test_sources(root: Path) -> list[Path]:
     return sorted(path for path in (root / "tests/ut/shmem/cpp").glob("*.cpp") if path.is_file())
 
 
+def _checkout_commit(root: Path) -> str | None:
+    """Read the checkout revision without inheriting an enclosing repository."""
+    if not (root / ".git").exists():
+        return None
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=False, capture_output=True)
+    return result.stdout.decode().strip() if result.returncode == 0 else None
+
+
+def package_readme(root: Path, build_commit: str | None) -> str:
+    """Point PyPI readers at the source revision used to build this distribution."""
+    revision = build_commit or _checkout_commit(root) or f"v{COMPONENT_VERSION}"
+    repo = "mindspore-ai/hyper-multicore"
+    files = f"https://github.com/{repo}/blob/{revision}/"
+    images = f"https://raw.githubusercontent.com/{repo}/{revision}/"
+
+    def link(match: re.Match) -> str:
+        """Use raw image bytes and browsable source pages for other destinations."""
+        prefix, target = match.groups()
+        base = images if prefix.startswith(("!", "src")) else files
+        # PyPI prefixes fragment links but leaves explicit HTML anchor IDs unchanged.
+        if target.startswith("#"):
+            target = "README.md" + target
+        return prefix + urljoin(base, target)
+
+    text = (root / "README.md").read_text(encoding="utf-8")
+    parts = re.split(r"(^```[^\n]*\n.*?^```[ \t]*$)", text, flags=re.MULTILINE | re.DOTALL)
+    destinations = re.compile(r'(!?\[[^\]\n]*\]\(|\b(?:href|src|srcset)=")([^\s)"]+)')
+    for index in range(0, len(parts), 2):
+        parts[index] = destinations.sub(link, parts[index])
+    return "".join(parts)
+
+
 def _source_identity(root: Path) -> dict:
     """Hash build inputs and record the checkout commit."""
     inputs = {}
@@ -110,19 +145,14 @@ def _source_identity(root: Path) -> dict:
         inputs[name] = _sha256(root / name)
     for path in _shmem_cpp_test_sources(root):
         inputs[path.relative_to(root).as_posix()] = _sha256(path)
-    build_commit = None
-    if (root / ".git").exists():
-        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=False, capture_output=True)
-        if result.returncode == 0:
-            build_commit = result.stdout.decode().strip()
     return {
-        "build_commit": build_commit,
+        "build_commit": _checkout_commit(root),
         "source_sha256": hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest(),
     }
 
 
 @contextmanager
-def identity_phase(timings, name):
+def identity_phase(timings: dict[str, float], name: str) -> Iterator[None]:
     """Diagnostic timings never enter artifact fingerprints."""
     started = time.monotonic()
     try:
@@ -146,7 +176,8 @@ def validate_build_python() -> None:
         raise ValueError(f"Native builds require Python {PYTHON_REQUIRES}; found {version}")
 
 
-def build_identity(root: Path, soc_list: str, *, source=None, timings=None, expected_versions=None) -> dict:
+def build_identity(root: Path, soc_list: str, *, source: dict | None = None,
+                   timings: dict[str, float] | None = None, expected_versions: dict | None = None) -> dict:
     """Record the installed framework and actual build inputs without cache certification."""
     timings = {} if timings is None else timings
     validate_build_python()
@@ -177,7 +208,9 @@ def cann_identity(cann_root: Path) -> dict:
     }
 
 
-def identity_metadata(root, soc_list, torch, torch_version, pta_version, source):
+def identity_metadata(root: Path, soc_list: str, torch: ModuleType, torch_version: str,
+                      pta_version: str, source: dict) -> dict:
+    """Collect source and toolchain metadata for one native build."""
     return {
         "schema_version": 1,
         "component_version": COMPONENT_VERSION,
@@ -355,7 +388,7 @@ def main() -> None:
         validate_payload(args.output, json.loads((args.output / "build_info.json").read_text(encoding="utf-8")))
 
 
-def installed_packages():
+def installed_packages() -> list[dict[str, str]]:
     """Observe actual distributions for provenance, without enforcing a dependency lock."""
     return sorted([{"name": canonicalize_name(d.metadata["Name"]), "version": d.version}
                    for d in metadata.distributions() if d.metadata["Name"]], key=lambda p: (p["name"], p["version"]))

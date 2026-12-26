@@ -9,6 +9,7 @@
 
 <p align="center"><strong>English</strong> | <a href="README.zh.md">简体中文</a></p>
 <p align="center">
+  <a href="#performance">Performance</a> &emsp;·&emsp;
   <a href="#installation">Installation</a> &emsp;·&emsp;
   <a href="#quick-start">Quick Start</a> &emsp;·&emsp;
   <a href="#documentation">Documentation</a> &emsp;·&emsp;
@@ -22,9 +23,17 @@ HyperMultiCore is a MegaKernel programming framework for Ascend NPUs. It combine
 in a single kernel launch so that different cores can work on different blocks of data concurrently.
 
 For example, in a mixture-of-experts (MoE) layer, an expert can start processing a block of tokens
-while other tokens are still in transit. HyperMultiCore provides PyTorch components for
-[expert routing](docs/mega_gate.md), [expert computation](docs/mega_moe.md) and
-[mixing four residual streams](docs/mega_mhc.md).
+while other tokens are still in transit.
+
+---
+
+## 🧩 Supported MegaKernels
+
+| MegaKernel | PyTorch API | What it does | Atlas A3 Series | Ascend 950PR & 950DT Series |
+| --- | --- | --- | :---: | :---: |
+| [MegaGate](docs/mega_gate.md) | `MegaGate` | Selects the top-k experts for each token and computes their routing weights. | ✅ | ✅ |
+| [MegaMoE](docs/mega_moe.md) | `MegaMoeExperts` | Dispatches tokens, runs the selected experts, and combines their outputs. | ✅ | ✅ |
+| [MegaMHC](docs/mega_mhc.md) | `MegaMhc` | Mixes four residual streams and applies RMSNorm to the result. | ✅ | ✅ |
 
 ---
 
@@ -48,11 +57,19 @@ HyperMultiCore separates what each operator computes from when and where it runs
 
 ---
 
+<a id="performance"></a>
+
+## 📊 Performance Highlight
+
+![DeepSeek-V4.1-Flash throughput rose 18.34% with MegaMoE and 26.91% with all three components. Separate component tests measured forward plus backward speedups of 1.501× for MegaMoE, 1.215× for MegaGate and 1.365× for MegaMHC. PanGu 16K throughput rose 12.95% with MegaMoE and 19.13% with MegaMoE plus HotReplica on 256 NPUs. On 64 NPUs, HotReplica led Native and MoonEP in all eight load imbalance ranges.](docs/images/performance.png)
+
+---
+
 ## 📣 Latest News
 
 - **Dec 19, 2026** · [HotReplica](docs/hot_replica.md) dynamically balances the workload by replicating busy experts on NPUs with spare capacity.
-- **Nov 24, 2026** · MegaMoE helps [openPangu reach 51% MFU in low-precision training on Ascend 950 SuperPoDs](https://mp.weixin.qq.com/s/5i5cyaUayNmtfPwQL4skQw).
-- **Oct 30, 2026** · [MegaGate](docs/mega_gate.md) and [MegaMHC](docs/mega_mhc.md) support [DeepSeek-V4.1 multimodal training with 1M-token sequences](https://mp.weixin.qq.com/s/2BrZTKjLDkIWmnC3cDLTiQ). With MegaMoE, they [sped up continued training by 26.9%](https://www.mindspore.cn/version-updates/zh/2_11) on 64 NPUs.
+- **Nov 24, 2026** · [openPangu reached 51% model FLOPs utilization (MFU)](https://mp.weixin.qq.com/s/5i5cyaUayNmtfPwQL4skQw) with MegaMoE in low-precision training on Ascend 950 SuperPoDs.
+- **Oct 30, 2026** · [MegaGate](docs/mega_gate.md) and [MegaMHC](docs/mega_mhc.md) support [DeepSeek-V4.1 multimodal training with 1M-token sequences](https://mp.weixin.qq.com/s/2BrZTKjLDkIWmnC3cDLTiQ). On 64 NPUs, enabling MegaMoE, MegaGate, and MegaMHC together [increased training throughput by 26.9%](https://www.mindspore.cn/version-updates/zh/2_11).
 
 ---
 
@@ -60,16 +77,18 @@ HyperMultiCore separates what each operator computes from when and where it runs
 
 ## 🛠️ Installation
 
-Install HyperMultiCore from [PyPI](https://pypi.org/project/hyper-multicore/) in a Linux environment with an Ascend NPU
-and compatible versions of PyTorch, `torch-npu`, CANN and the driver.
+Use Linux, Python 3.10 or later, an Ascend NPU, and compatible versions of PyTorch, `torch-npu`, CANN, and the driver.
+Check [PyPI](https://pypi.org/project/hyper-multicore/#files) for a wheel matching your Python version and platform.
 Activate your Python environment and run the following commands in Bash, replacing the CANN path with your own.
 
 ```bash
 source /path/to/cann/set_env.sh
 pip install hyper-multicore
 source "$(command -v hyper_multicore_set_env.bash)"
+hyper_multicore_build_info
 ```
 
+The last command checks package integrity and displays the build and runtime environments.
 Run both `source` commands in each new shell before importing PyTorch or `torch_npu`.
 
 To build from source, see the [build guide](docs/build.md#默认构建).
@@ -80,11 +99,66 @@ To build from source, see the [build guide](docs/build.md#默认构建).
 
 ## 🚀 Quick Start
 
-Keep your router, shared expert and trainable weights. Replace the layer’s `native_experts` method call
-with `MegaMoeExperts` to handle token dispatch, expert computation and result combination.
+### Run MegaGate on one NPU
 
-This example uses BF16, unclipped SwiGLU and routing weights applied after the down projection.
-The layer owns the [local expert weights](docs/mega_moe.md#输入与权重) with gate and up packed together.
+Route 128 tokens to four experts each. The outputs are logits for all 33 experts, routing weights, and expert indices.
+
+```python
+import torch
+import torch_npu
+
+from hyper_multicore import MegaGate
+
+device = torch.device("npu:0")
+gate = MegaGate(
+    hidden_size=128,
+    num_experts=33,
+    top_k=4,
+    scoring_func="sqrtsoftplus",
+    routed_scaling_factor=1.0,
+).to(device=device, dtype=torch.bfloat16)
+hidden_states = torch.randn(2, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+logits, routing_weights, expert_indices = gate(hidden_states)
+print(logits.shape, routing_weights.shape, expert_indices.shape)
+# torch.Size([128, 33]) torch.Size([128, 4]) torch.Size([128, 4])
+```
+
+### Run MegaMoE on two NPUs
+
+You need two available NPUs and a working HCCL environment. The wheel omits the [example script](examples/mega_moe_minimal.py).
+For a PyPI install, the commands below download the matching release’s script into a temporary directory
+so Python imports the installed package. Adjust the device IDs as needed.
+
+```bash
+(
+    set -e
+    cd "$(mktemp -d)"
+    version=$(python -c 'from importlib.metadata import version; print(version("hyper-multicore").split("+")[0])')
+    repo=mindspore-ai/hyper-multicore
+    curl -fLO "https://raw.githubusercontent.com/$repo/v$version/examples/mega_moe_minimal.py"
+    ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 mega_moe_minimal.py
+)
+```
+
+The script checks for finite outputs and verifies that gradients exist. On success, rank 0 prints JSON
+with the following fields, plus `rank_max_fwd_bwd_ms`, `median_ms`, and `build_info`. The timings are for diagnostics only.
+
+```json
+{
+  "world_size": 2,
+  "shape": {"tokens": 128, "hidden_size": 512, "intermediate_size": 128, "experts": 8, "top_k": 2, "warmup": 0, "iterations": 1},
+  "performance_acceptance": false
+}
+```
+
+### Integrate MegaMoE into an existing model
+
+Keep your router, shared expert, and trainable weights. Replace the call to `native_experts` with a call to
+`MegaMoeExperts`, which dispatches tokens, runs the selected experts, and combines their outputs.
+
+This example uses BF16 and unclipped SwiGLU. Routing weights scale the output of the down projection.
+The MoE layer owns the [local expert weights](docs/mega_moe.md#输入与权重) and stores the gate and up projection weights in a single tensor.
 Pass the initialized expert-parallel group (`ep_group`) and the global expert count (`num_experts`).
 
 ```diff
@@ -115,7 +189,7 @@ Pass the initialized expert-parallel group (`ep_group`) and the global expert co
 
 💡 For compatible layers that run in sequence, create one `MegaMoeExperts` at the model level and let each layer call it with its own `expert_weights`.
 
-[Model integration and weight migration](examples/README.md#moe只替换路由专家执行) · [Two-NPU example](examples/README.md#运行单层-moe-示例)
+[Model integration and weight migration](examples/README.md#moe只替换路由专家执行)
 
 ---
 
@@ -141,15 +215,13 @@ Most guides are in Chinese.
 
 ## 📄 Technical Reports
 
-1. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+[1] Z. Jin et al., “HyperParallel-MoE: Multi-core interleaved scheduling for fast MoE training on Ascend NPUs,” 2026, arXiv:2605.23764 (<https://arxiv.org/abs/2605.23764>).
 
 ---
 
 ## Acknowledgments
 
-We thank the following partners and projects for their contributions and support.
-
-- [Cheng Li’s Lab, University of Science and Technology of China (USTC)](https://ustc-mlsys.github.io)
+We thank [USTC-MLSys Lab](https://ustc-mlsys.github.io) for its contributions to HyperMultiCore.
 
 ---
 

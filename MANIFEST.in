@@ -7,6 +7,7 @@ recursive-include scripts *.py *.sh *.bash
 recursive-include tests *.py *.cpp *.h *.hpp *.md
 recursive-include examples *.py *.md *.sh
 recursive-include docs *.md *.svg
+include docs/images/performance.png docs/images/performance.zh.png
 prune docs/migration
 prune build
 prune dist

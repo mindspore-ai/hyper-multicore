@@ -294,6 +294,28 @@ class BuildChecks(unittest.TestCase):
         })
         self.assertEqual(SOC_SELECTION.read_device_ub_bytes(self.root, "x86_64"), {})
 
+    def test_package_readme_links_to_build_revision_and_raw_images(self):
+        """Keep source links usable outside GitHub without rewriting example code."""
+        readme = write(self.root / "README.md", (
+            '<a href="README.zh.md">中文</a> <a href="#install">Install</a>\n'
+            '<source srcset="dark.svg"><img src="light.svg">\n'
+            '[Guide](docs/build.md#默认构建) ![Chart](chart.svg) [PyPI](https://pypi.org/)\n'
+            '```text\n[example](relative)\n```\n'
+        ))
+        original = readme.read_text(encoding="utf-8")
+        text = ARTIFACTS.package_readme(self.root, "abc123")
+        repo = "mindspore-ai/hyper-multicore"
+        files = f"https://github.com/{repo}/blob/abc123/"
+        images = f"https://raw.githubusercontent.com/{repo}/abc123/"
+        self.assertEqual(text, (
+            f'<a href="{files}README.zh.md">中文</a> <a href="{files}README.md#install">Install</a>\n'
+            f'<source srcset="{images}dark.svg"><img src="{images}light.svg">\n'
+            f'[Guide]({files}docs/build.md#默认构建) ![Chart]({images}chart.svg) [PyPI](https://pypi.org/)\n'
+            '```text\n[example](relative)\n```\n'
+        ))
+        self.assertEqual(readme.read_text(encoding="utf-8"), original)
+        self.assertIn(f"/blob/v{ARTIFACTS.COMPONENT_VERSION}/", ARTIFACTS.package_readme(self.root, None))
+
     def test_native_test_changes_update_identity_and_stop_publication(self):
         """Freeze the contents and membership of the compiled SHMEM test sources."""
         for name in ("setup.py", "MANIFEST.in", "build.sh", "requirements.txt"):
