@@ -78,7 +78,7 @@ assert 'torch_npu' not in sys.modules
         """
         self.assertCountEqual(multicore.__all__, [
             "MegaMhc", "MegaGate", "MegaMoeExperts", "MegaMoeNumericsOptions", "MegaMoeRecomputeOptions",
-            "MegaKernelDiagnostics", "mark_process_terminating", "abort_local", "reinitialize",
+            "MegaKernelDiagnostics", "mark_process_terminating", "hold_for_recovery", "abort_local", "reinitialize",
             "SwiGLUParameters", "SiTUGLUParameters",
             "prepare_mega_kernel_diagnostics", "validate_mega_kernel_diagnostic_contract",
         ])

@@ -17,6 +17,7 @@ import os
 import json
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # pylint: disable=unused-import
 
+import hyper_multicore as hmc
 from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SwiGLUParameters, shmem
 from hyper_multicore.experimental import (
     CubeScheduleOptions, HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
@@ -550,6 +552,76 @@ def _check_replica_routes(reference, replica, fixtures, x, probs, dy, roots, bou
             torch.testing.assert_close(value, target, atol=0.003 if len(ids) else 0, rtol=0.03)
 
 
+def _retire_asynchronously(layer, store, rid):
+    """Delay one rank until every other rank has retired without an old-Root collective."""
+    rank = dist.get_rank()
+    peers = range(dist.get_world_size())
+    timeout = timedelta(seconds=60)
+    torch.npu.synchronize()
+    store.set(f"drained/{rid}/{rank}", "1")
+    store.wait([f"drained/{rid}/{r}" for r in peers], timeout)
+    if rank == rid % len(peers):
+        store.wait([f"retired/{rid}/{r}" for r in peers if r != rank], timeout)
+    hmc.abort_local(recovery_id=rid)
+    with pytest.raises(RuntimeError, match="recovery"):
+        layer.close()
+    store.set(f"retired/{rid}/{rank}", "1")
+    store.wait([f"retired/{rid}/{r}" for r in peers], timeout)
+
+
+def test_mxfp8_step_recovery():
+    """Compare the same inputs and weights before and after two independent recoveries."""
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']))
+    if not mxfp8_test_device_supported():
+        return
+    torch.use_deterministic_algorithms(True)
+    dist.init_process_group('hccl')
+    start_shmem_lifetime()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    store = dist.FileStore(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"] + ".fence", world)
+    device = torch.device('npu', torch.npu.current_device())
+    torch.manual_seed(6170 + rank)
+    h, width, local, topk, tokens = 512, 256, 8, 8, 512
+    shapes = ((local, h, 2 * width), (local, width, h), (2 * width, h), (h, width))
+    roots = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                  for shape in shapes)
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.randn(tokens, topk, device=device).softmax(-1).requires_grad_()
+    dy = torch.randn_like(x)
+    ids = _balanced_ids(tokens, topk, world, local * world, rank)
+    counts = torch.bincount(ids.flatten(), minlength=local * world).to(device)
+    ids = ids.to(device)
+    batch = (x, ids, probs, dy, counts, roots[:2], roots[2:])
+    tuning = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=tokens,
+                                 expert_placement=HotReplicaPlanner(), device_route_receive_factor=1.25,
+                                 forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8")
+    layer = MegaMoeExperts(
+        hidden_size=h, intermediate_size=width, num_experts=local * world, top_k=topk, precision="mxfp8",
+        ep_group=dist.group.WORLD, shared_intermediate_size=width, activation=SwiGLUParameters(clamp_limit=10.0),
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+        recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True, shared="full"), tuning_options=tuning,
+    )
+    expected = tuple(v.detach().cpu() for v in _outputs_and_grads(layer, *batch))
+    assert all(torch.isfinite(v).all() for v in expected)
+    for rid in (1, 2):
+        stale = layer(x, ids, probs, expert_weights=roots[:2], shared_expert_weights=roots[2:],
+                      tokens_per_expert=counts)
+        release = hmc.hold_for_recovery()
+        _retire_asynchronously(layer, store, rid)
+        hmc.reinitialize(recovery_id=rid)
+        with pytest.raises(RuntimeError, match="recovery"):
+            layer.close()
+        release()
+        with pytest.raises(RuntimeError, match="invalidated by reset"):
+            torch.autograd.grad(stale, x, dy)
+        for actual, reference in zip(_outputs_and_grads(layer, *batch), expected, strict=True):
+            replayed = actual.detach().cpu().contiguous().view(torch.uint8)
+            assert torch.equal(replayed, reference.contiguous().view(torch.uint8))
+    write_evidence({"rank": rank, "recoveries": 2, "bitwise": True})
+    layer.close()
+    dist.destroy_process_group()
+
+
 def test_mxfp8_replica_training():
     """Force capacity repair, then return to the balanced placement on the same plan."""
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
@@ -800,23 +872,23 @@ def _check_mxfp8_replay(*, fuse_permutations):
                    for shape in ((2 * width, h), (h, width)))
     physical = [_quantize(root.detach().to(torch.bfloat16)) for root in (*roots, *shared)]
 
-    def axes():
+    def _axes():
         for root, data in zip((*roots, *shared), physical):
             root.row_data, root.row_scale, root.col_data, root.col_scale = (value.clone() for value in data)
 
     fixtures = _mxfp8_replay_fixtures(rank, world, h, local, topk, device, fuse_permutations)
 
-    def invoke(module, fixture):
+    def _invoke(module, fixture):
         hidden, ids, probs, dy, counts = fixture
         hidden, probs = hidden.detach().clone().requires_grad_(), probs.detach().clone().requires_grad_()
-        axes()
+        _axes()
         output = module(hidden, ids, probs, tokens_per_expert=counts,
                         expert_weights=roots, shared_expert_weights=shared)
         return output, hidden, probs, dy
 
-    def gradients(invocation):
+    def _gradients(invocation):
         output, hidden, probs, dy = invocation
-        axes()
+        _axes()
         return (output.detach(), *torch.autograd.grad(output, (hidden, probs, *roots, *shared), dy))
 
     configurations = (('pull', True), ('push', True)) if fuse_permutations else (
@@ -831,10 +903,10 @@ def _check_mxfp8_replay(*, fuse_permutations):
                     apply_probs_before_fc2=weighted, partial_weight_grad_dtype="float32"),
             }
             with _replay_pair(options, mode, fuse_permutations) as (baseline, candidate, bitwise):
-                expected = [gradients(invoke(baseline, fixture)) for fixture in fixtures]
-                pending = [invoke(candidate, fixture) for fixture in fixtures]
+                expected = [_gradients(_invoke(baseline, fixture)) for fixture in fixtures]
+                pending = [_invoke(candidate, fixture) for fixture in fixtures]
                 for index in reversed(range(len(pending))):
-                    actual = gradients(pending[index])
+                    actual = _gradients(pending[index])
                     _compare_replay_gradients(actual, expected[index], bitwise=bitwise)
                 reports.append({'mode': mode, 'before_fc2': weighted, 'pending_replay': True, 'passed': True})
         key = 'mxfp8_permutation_fusion' if fuse_permutations else 'mxfp8_selective_recompute'

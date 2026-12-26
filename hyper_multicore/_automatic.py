@@ -72,6 +72,7 @@ class _Cleanup:
         self.dependencies: set[Any] = set()
         self.installed = False
         self.terminating = False
+        self.recovery_holds: set[object] = set()
         self.root_group: Any = None
 
     def terminate(self) -> None:
@@ -88,6 +89,11 @@ class _Cleanup:
 
     def close(self) -> None:
         """Keep both the callback and communication available if release fails."""
+        if self.recovery_holds:
+            # A dependent process group is going away. Neither the old Root nor
+            # a partially rebuilt one can participate in collective cleanup.
+            self.terminate()
+            return
         if self.callback is not None and not self.skip_cleanup():
             # Older workers may only reach this boundary after an asynchronous fault.
             _report_exception()
@@ -144,13 +150,59 @@ def mark_process_terminating() -> None:
 
 def skip_cleanup() -> bool:
     """Check for a terminal worker at an explicit module cleanup boundary."""
-    return _CLEANUP.skip_cleanup()
+    if _CLEANUP.skip_cleanup():
+        return True
+    if _CLEANUP.recovery_holds:
+        raise RuntimeError("Cannot close modules during SHMEM recovery")
+    return False
+
+
+def hold_for_recovery() -> Callable[[], None]:
+    """Block module execution and collective cleanup until the controller permits replay.
+
+    Acquire once on the first local fault or STOP, before testing DMA isolation.
+    This process-local hold neither touches the device nor drains outstanding writes.
+
+    Returns:
+        A one-shot release callback. Call only after all domains can retry, including
+        retries that retained the original heap. On failure leave the hold in place
+        and restart the worker.
+    """
+    require_running()
+    token = object()
+    _CLEANUP.recovery_holds.add(token)
+
+    def release() -> None:
+        """A stale controller callback cannot unlock another incident or a retired heap."""
+        if _CLEANUP.terminating:
+            raise RuntimeError("Cannot resume a terminating process")
+        if _CLEANUP.recovery_holds != {token}:
+            raise RuntimeError("Stale controller release or unfinished SHMEM recovery")
+        _CLEANUP.recovery_holds.remove(token)
+
+    return release
+
+
+def suspend_for_recovery() -> None:
+    """Fence submissions and collective cleanup until the Root is rebound."""
+    if _CLEANUP.terminating:
+        raise RuntimeError("Cannot recover a terminating process")
+    _CLEANUP.recovery_holds.add("shmem")
+
+
+def resume_after_recovery() -> None:
+    """A shutdown during recovery permanently invalidates this process."""
+    if _CLEANUP.terminating:
+        raise RuntimeError("Process group shutdown interrupted recovery")
+    _CLEANUP.recovery_holds.remove("shmem")
 
 
 def require_running() -> None:
     """Reject further use of resources left for process teardown."""
     if _CLEANUP.terminating:
         raise RuntimeError("Multicore process is terminating; execution requires a process restart")
+    if _CLEANUP.recovery_holds:
+        raise RuntimeError("Cannot execute modules during SHMEM recovery")
 
 
 def register(callback: Callable[[], None], root_group: Any) -> None:

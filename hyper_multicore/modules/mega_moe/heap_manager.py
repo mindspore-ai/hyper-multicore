@@ -562,11 +562,13 @@ class _HeapManager:
             _RestartAgreement(self.epoch, tuple(agreements)),
         )
 
-    def retire(self) -> tuple[_lifecycle._RetiredHeap, tuple[_RestartBinding, ...], _RestartAgreement]:
+    def retire(
+        self, recovery_id: int,
+    ) -> tuple[_lifecycle._RetiredHeap, tuple[_RestartBinding, ...], _RestartAgreement]:
         """Keep the layout and binding order, retiring all physical allocations together."""
         layouts = [entry.layout for entry in self.entries]
         replacements, bindings, agreement = self._describe_restart(layouts)
-        snapshot = _lifecycle._abort_local(replacements)  # pylint: disable=protected-access
+        snapshot = _lifecycle._abort_local(replacements, recovery_id)  # pylint: disable=protected-access
         return snapshot, bindings, agreement
 
     def rebind(self, result: _lifecycle._RestartResult, bindings: tuple[_RestartBinding, ...]) -> None:

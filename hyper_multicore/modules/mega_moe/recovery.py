@@ -82,24 +82,26 @@ def _reset_protocol(heap, config):
 
 
 @contextmanager
-def _recovering(heap, recovery_id: int):
+def _recovering(recovery_id: int):
     """Fence off all normal submissions and cleanup after a failed transition."""
-    _automatic.require_running()
-    with heap.access(recovery=True):
-        try:
+    _automatic.suspend_for_recovery()
+    heap = None
+    try:
+        heap = active_heap()
+        with heap.access(recovery=True):
             if isinstance(recovery_id, bool) or not isinstance(recovery_id, int) or recovery_id < 0:
                 raise ValueError("recovery_id must be a nonnegative integer")
-            yield
-        except BaseException:
+            yield heap
+    except BaseException:
+        if heap is not None:
             heap.state = "failed"
-            _automatic.mark_process_terminating()
-            raise
+        _automatic.mark_process_terminating()
+        raise
 
 
 def retire_root(recovery_id: int) -> None:
     """Retire a whole local Root without waiting for a peer or the old device streams."""
-    heap = active_heap()
-    with _recovering(heap, recovery_id):
+    with _recovering(recovery_id) as heap:
         if heap.pending_recovery is not None:
             if heap.pending_recovery.recovery_id == recovery_id:
                 return
@@ -108,7 +110,7 @@ def retire_root(recovery_id: int) -> None:
             raise ValueError("Local abort requires a new recovery_id")
         groups = _groups(heap)
         signature = _signature(groups)
-        snapshot, bindings, agreement = heap.retire()
+        snapshot, bindings, agreement = heap.retire(recovery_id)
         for group in groups:
             group.resources.reset_execution()
         heap.pending_recovery = _PendingRecovery(recovery_id, snapshot, bindings, signature, agreement)
@@ -116,8 +118,7 @@ def retire_root(recovery_id: int) -> None:
 
 def rebuild_root(recovery_id: int) -> None:
     """Rebind existing layers to a freshly bootstrapped heap in the frozen order."""
-    heap = active_heap()
-    with _recovering(heap, recovery_id):
+    with _recovering(recovery_id) as heap:
         pending = heap.pending_recovery
         if pending is None or pending.recovery_id != recovery_id:
             raise RuntimeError("Reinitialize requires a matching local abort")
@@ -134,3 +135,4 @@ def rebuild_root(recovery_id: int) -> None:
         )
         heap.pending_recovery = None
         heap.last_recovery_id = recovery_id
+        _automatic.resume_after_recovery()
