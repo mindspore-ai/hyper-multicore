@@ -279,7 +279,7 @@ def test_binding_init_timeout_injection(monkeypatch) -> None:
     essential_mark="unessential",
 )
 def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None:
-    """CANN and HP DEBUG logs share a file, and default ERROR filters lower levels."""
+    """CANN and HP share a file and default to INFO in the worker log directory."""
     monkeypatch.delenv("SHMEM_LOG_TO_STDOUT", raising=False)
     # CANN SHMEM rejects group- or world-writable log directories, including under umask 0002.
     debug_path = tmp_path / "debug"
@@ -305,17 +305,17 @@ def test_binding_native_log_path_and_levels(monkeypatch, tmp_path: Path) -> None
     ), init_log
     assert any("[Initialize|Complete]" in line for line in events), init_log
 
-    default_path = tmp_path / "default"
-    default_path.mkdir(mode=0o700)
+    default_path = tmp_path / "shmem"
     monkeypatch.delenv("SHMEM_LOG_LEVEL")
-    monkeypatch.setenv("SHMEM_LOG_PATH", str(default_path))
+    monkeypatch.delenv("SHMEM_LOG_PATH")
+    monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", str(tmp_path))
     _set_unique_bootstrap_endpoint(monkeypatch)
     _run(_LIFECYCLE_WORKER, "test_binding_single_process_without_distributed")
 
     default_contents = "\n".join(
         path.read_text(encoding="utf-8") for path in default_path.glob("aclshmem_*.log")
     )
-    assert not any(
-        " debug " in line or " info " in line
-        for line in default_contents.splitlines()
-    ), default_contents
+    info_lines = [line for line in default_contents.splitlines() if " info " in line]
+    assert any("[Initialize|Complete]" in line for line in info_lines), default_contents
+    assert any("[SHM_SHMEM " in line for line in info_lines), default_contents
+    assert not any(" debug " in line for line in default_contents.splitlines()), default_contents

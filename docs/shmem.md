@@ -404,13 +404,23 @@ flowchart TB
 | `HYPER_MULTICORE_SHMEM_UDMA_QP_NUM` | Ascend 950 的 `mte_udma` 默认 2，含 MXFP8 HotReplica 的 MegaMoE 首次建组默认 8，其余默认 1 | 允许 1、2、4、5、8、16、32。多 QP 要求 Ascend 950 和 `mte_udma`。[MXFP8 HotReplica](hot_replica.md#ascend-950-mxfp8) 至少需要 2 个，所有 rank 必须一致。 |
 | `HYPER_MULTICORE_SHMEM_DATA_ENGINE` | `ascend950` 为 `mte_udma`，`ascend910b`、`ascend910_93` 为 `mte` | 数据搬移引擎。两种后端都支持 `mte`，只有 `ascend950` 支持 `mte_udma`。 |
 | `SHMEM_EXCEPTION_REPORT` | `DEBUG` | `mte_udma` 故障采集模式，可选 `DEBUG`、`INFO`、`OFF`。与普通日志级别独立 |
-| `SHMEM_LOG_LEVEL` | `ERROR` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
+| `SHMEM_LOG_LEVEL` | `INFO` | CANN及HP SHMEM日志级别：`DEBUG`、`INFO`、`WARN`、`ERROR`或`FATAL` |
 | `SHMEM_LOG_TO_STDOUT` | `0` | `1`输出到stdout且不落盘；其他值使用文件sink |
 | `SHMEM_LOG_PATH` | 自动选择 | CANN及HP SHMEM日志的统一落盘目录 |
 
-使用文件日志时，`set_env.bash` 优先保留非空的 `SHMEM_LOG_PATH`。未指定时，脚本依次尝试在
-`ASCEND_PROCESS_LOG_PATH`、`MA_LOG_DIR` 下创建 `shmem.XXXXXXXX` 随机子目录，供同一 worker 的各进程共用。
-两者均不可用时，SHMEM 使用默认目录 `${HOME}/shmem/log`。
+镜像可以在 `.bashrc` 中加载 `set_env.bash`。该脚本只设置运行环境，不创建 SHMEM 日志目录。
+未读取 `.bashrc` 的作业仍需在启动脚本中加载运行环境。
+
+每个进程在首次加载 SHMEM 绑定时配置日志。此时若未设置 `SHMEM_LOG_LEVEL`，HMC 将其设为 `INFO`，
+使 HMC 和 CANN 在 SHMEM 初始化及重建时使用相同的日志级别。自定义配置须在首次加载前设置。
+
+- `SHMEM_LOG_TO_STDOUT=1` 时只输出到标准输出，不创建日志目录。
+- 使用文件日志时，优先保留用户指定的非空 `SHMEM_LOG_PATH`。
+- 未指定路径时，HMC 依次尝试创建或复用 `${ASCEND_PROCESS_LOG_PATH}/shmem`、`${MA_LOG_DIR}/shmem`，
+  并将选定目录写入当前进程的 `SHMEM_LOG_PATH`。同一 worker 的各 rank 共用目录，CANN 按进程写文件。
+  新目录权限为 `0700`。已有目录须由当前用户或 root 所有，当前进程可写且可进入，组和其他用户均不可写。
+  HMC 跳过不符合条件的目录和符号链接，不修改其权限。
+  两个根目录均未设置或不可用时，由 CANN 使用默认目录 `${HOME}/shmem/log`。
 
 在各 rank 启动前设置相同的引擎配置，并在 SHMEM 生命周期内保持不变。未显式设置时，MegaMoE
 沿用已初始化的 SHMEM 引擎。`ascend950` 的 `mte_udma` 配置 2 个 UDMA QP。`mte` 模式不启用 UDMA，
@@ -424,7 +434,7 @@ PE编号，不一定等于Torch global rank；归属未知时省略rank。初始
 ACL逻辑设备编号，不表示机器上的物理卡号。HP初始化失败汇总行保留符号化Native错误名、数值码
 和精简HBM快照，但不嵌入`cann_detail`；原始CANN日志、异常和`debug_state()`提供完整诊断。
 
-启动进程前将 `SHMEM_LOG_LEVEL` 设为 `INFO` 或 `DEBUG`，按同一 PID、同一次初始化的顺序查看以下记录。
+默认的 `INFO` 级别会记录以下初始化阶段。排查时按 PID 和初始化顺序查看。
 
 | HMC 日志 | 已到达的位置 |
 | --- | --- |

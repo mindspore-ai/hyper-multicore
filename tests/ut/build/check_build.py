@@ -467,30 +467,18 @@ while not Path(sys.argv[1]).exists():
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("HP-NATIVE-PAYLOAD-MISSING", result.stderr)
 
-    def test_activation_selects_shmem_log_directory(self):
-        """ModelArts workers get private directories without overriding user or SDK defaults."""
+    def test_activation_leaves_shmem_logging_to_runtime(self):
+        """Sourcing the activation script must not select or create a worker log path."""
         _, script, _ = self._activation_fixture()
         logs = self.root / "worker logs"
-        process = logs / "process_log/worker-1"
-        roots = {"ASCEND_PROCESS_LOG_PATH": str(process), "MA_LOG_DIR": str(logs)}
-
-        def activate(**settings):
-            env = {"PATH": os.environ["PATH"], "RANK": "7", **settings}
-            command = 'source "$1"; source "$1"; printenv SHMEM_LOG_PATH || true'
-            return subprocess.check_output(["bash", "-euc", command, "activation", str(script)], env=env,
-                                           text=True, stderr=subprocess.PIPE).strip()
-
-        self.assertEqual(activate(), "")
-        self.assertEqual(activate(**roots, SHMEM_LOG_PATH="/custom"), "/custom")
-        self.assertEqual(activate(**roots, SHMEM_LOG_TO_STDOUT="1"), "")
+        env = {"PATH": os.environ["PATH"], "ASCEND_PROCESS_LOG_PATH": str(logs / "worker-1"), "MA_LOG_DIR": str(logs)}
+        command = 'source "$1"; source "$1"; printf "%s|%s" "${SHMEM_LOG_PATH-}" "${SHMEM_LOG_LEVEL-}"'
+        custom = {"SHMEM_LOG_PATH": "/custom", "SHMEM_LOG_LEVEL": "ERROR"}
+        for settings, expected in (({}, "|"), (custom, "/custom|ERROR")):
+            result = subprocess.run(["bash", "-euc", command, "activation", str(script)],
+                                    env={**env, **settings}, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, expected)
         self.assertFalse(logs.exists())
-        workers = {Path(activate(**roots)) for _ in range(2)}
-        self.assertEqual(len(workers), 2)
-        self.assertEqual(workers, set(process.glob("shmem.*")))
-        self.assertTrue(all(path.is_dir() for path in workers))
-        self.assertEqual(Path(activate(MA_LOG_DIR=str(logs))).parent, logs)
-        self.assertEqual(Path(activate(ASCEND_PROCESS_LOG_PATH=str(script), MA_LOG_DIR=str(logs))).parent, logs)
-        self.assertEqual(activate(MA_LOG_DIR=str(script)), "")
 
     def _sdk_fixture(self, directory):
         """Use real locked Git objects and recording tools in an isolated SDK project."""

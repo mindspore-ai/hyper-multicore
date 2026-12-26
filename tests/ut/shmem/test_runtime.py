@@ -14,7 +14,10 @@
 # ============================================================================
 """Unit tests for the private SHMEM reference-counted lifecycle."""
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -23,6 +26,41 @@ import torch
 from hyper_multicore import _collective
 from hyper_multicore.shmem import _lifecycle, _runtime
 from tests.common.mark_utils import arg_mark
+
+
+class TestRuntimeLogging(unittest.TestCase):
+    """Exercise worker log selection independently of the native binding."""
+
+    # pylint: disable=protected-access
+
+    def test_worker_directory(self) -> None:
+        """Ranks share the process log directory and skip unusable roots."""
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
+            process = Path(root) / "worker logs"
+            os.environ.update(ASCEND_PROCESS_LOG_PATH=str(process), MA_LOG_DIR=root)
+            for _ in range(2):
+                _runtime._configure_logging()
+                self.assertEqual(os.environ.pop("SHMEM_LOG_PATH"), str(process / "shmem"))
+            self.assertEqual(os.environ["SHMEM_LOG_LEVEL"], "INFO")
+            self.assertEqual((process / "shmem").stat().st_mode & 0o777, 0o700)
+            (process / "shmem").chmod(0o770)
+            _runtime._configure_logging()
+            self.assertEqual(os.environ.pop("SHMEM_LOG_PATH"), str(Path(root) / "shmem"))
+            os.environ["MA_LOG_DIR"] = __file__
+            _runtime._configure_logging()
+            self.assertNotIn("SHMEM_LOG_PATH", os.environ)
+
+    def test_explicit_path_and_stdout(self) -> None:
+        """Keep user paths unchanged and avoid directory creation for stdout."""
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"MA_LOG_DIR": root}, clear=True):
+            os.environ.update(SHMEM_LOG_PATH="/custom", SHMEM_LOG_LEVEL="ERROR")
+            _runtime._configure_logging()
+            self.assertEqual(os.environ.pop("SHMEM_LOG_PATH"), "/custom")
+            self.assertEqual(os.environ["SHMEM_LOG_LEVEL"], "ERROR")
+            os.environ["SHMEM_LOG_TO_STDOUT"] = "1"
+            _runtime._configure_logging()
+            self.assertNotIn("SHMEM_LOG_PATH", os.environ)
+            self.assertFalse((Path(root) / "shmem").exists())
 
 
 class TestExceptionReport(unittest.TestCase):
