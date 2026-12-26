@@ -456,6 +456,128 @@ def _validate_replacements(
     return tuple(current_manifest), tuple(target_manifest)
 
 
+def _reconnect(*, recovery_id: int, last_id: int | None, preflight: Callable, restore: Callable) -> None:
+    """Keep live allocations and agree on every stage before replaying on the same Root."""
+    global _runtime_invalidated  # pylint: disable=global-statement
+    with _lock:
+        if _runtime_invalidated or not _users:
+            raise RuntimeError("Reconnect requires an active, healthy SHMEM Runtime")
+        native = _load_native()
+        torch, dist = _torch_modules()
+
+        def validate():
+            if _users != 1 or not dist.is_initialized() or not _root_uses_distributed:
+                raise RuntimeError("Reconnect requires exclusive ownership of the original distributed Root")
+            if isinstance(recovery_id, bool) or not isinstance(recovery_id, int) or recovery_id < 0:
+                raise ValueError("recovery_id must be a nonnegative integer")
+            if last_id is not None and recovery_id < last_id:
+                raise ValueError("recovery_id precedes the last completed recovery")
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Cannot reconnect during graph capture")
+            native._validate_reconnect()  # pylint: disable=protected-access
+            state = native._debug_state()  # pylint: disable=protected-access
+            return recovery_id, last_id, preflight(state)
+
+        def finish():
+            restore()
+            torch.npu.synchronize(_device_index)
+
+        def stage(name, operation):
+            _reconfiguration_stage(operation, action=f"HMC reset rid={recovery_id}", stage=name, root_group=_root_group)
+
+        try:
+            stage("preflight", validate)
+            if last_id == recovery_id:
+                return
+            stage("reconnect", native._reconnect)  # pylint: disable=protected-access
+            stage("restore", finish)
+        except BaseException:
+            _runtime_invalidated = True
+            raise
+
+
+@dataclass(frozen=True)
+class _RetiredHeap:
+    """Rank-local snapshot with no references to the retired allocation storage."""
+
+    rank: int
+    config: dict
+    targets: tuple[_AllocationSpec, ...]
+    manifest: tuple
+
+
+def _abort_local(replacements: tuple[_AllocationReplacement, ...]) -> _RetiredHeap:
+    """Retire the sole user's isolated instance without synchronizing or contacting a peer."""
+    global _runtime_invalidated  # pylint: disable=global-statement
+    with _lock:
+        if _runtime_invalidated or _users != 1 or not _root_uses_distributed:
+            raise RuntimeError("Local abort requires an exclusively owned distributed Root")
+        native = _load_native()
+        state = native._debug_state()  # pylint: disable=protected-access
+        config = state["config"]
+        manifest = _validate_replacements(replacements, state, config["heap_size_bytes"])
+        snapshot = _RetiredHeap(state["root_rank"], config, tuple(r.target for r in replacements), manifest)
+        _runtime_invalidated = True
+        native._abort_local([r.current for r in replacements])  # pylint: disable=protected-access
+        return snapshot
+
+
+def _reinitialize(snapshot: _RetiredHeap, recovery_id: int, manifest: tuple, restore: Callable) -> None:
+    """Create a new instance on the restored Root and converge before publishing its allocations."""
+    global _runtime_invalidated  # pylint: disable=global-statement
+    with _lock:
+        if not _runtime_invalidated or _users != 1:
+            raise RuntimeError("Reinitialize requires a locally retired Root")
+        native = _load_native()
+        torch, dist = _torch_modules()
+        config = snapshot.config
+        action = f"HMC reinitialize rid={recovery_id}"
+
+        def stage(name, operation):
+            _reconfiguration_stage(operation, action=action, stage=name, root_group=_root_group)
+
+        def validate():
+            if _describe_root(_root_group, dist) != (snapshot.rank, _root_ranks):
+                raise RuntimeError("Root membership changed after local abort")
+            if torch.npu.current_device() != _device_index or torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Reinitialize requires the original device outside graph capture")
+            native._validate_dispatch()  # pylint: disable=protected-access
+            return recovery_id, manifest, snapshot.manifest, config
+
+        def initialize():
+            native._initialize(  # pylint: disable=protected-access
+                snapshot.rank, _root_size, unique_id, config["heap_size_bytes"], config["udma_qp_count"],
+            )
+            state = native._debug_state()  # pylint: disable=protected-access
+            if state["device_index"] != _device_index or state["config"] != config:
+                raise RuntimeError("SHMEM configuration changed during reinitialization")
+
+        def bind():
+            restore(_RestartResult(tuple(tensors), {}), config)
+            torch.npu.synchronize(_device_index)
+
+        stage("Preflight", validate)
+        unique_id = _subgroup_unique_id(native, dist, _root_group, snapshot.rank, _root_ranks)
+        stage("Initialize", initialize)
+        # Only this thread can enter _api.empty while the lifecycle lock is held.
+        _runtime_invalidated = False
+        tensors = []
+        try:
+            stage("Allocate", lambda: tensors.extend(_allocate_targets(snapshot.targets)))
+            stage("Bind", bind)
+        except BaseException:
+            _runtime_invalidated = True
+            raise
+
+
+def _allocate_targets(targets):
+    """Allocate symmetric tensors in the previously agreed physical order."""
+    from . import _api  # pylint: disable=import-outside-toplevel
+
+    for target in targets:
+        yield _api.empty(target.shape, dtype=target.dtype, alignment=target.alignment_bytes)
+
+
 def _restart(
     *,
     heap_size_bytes: int,
@@ -606,14 +728,7 @@ def _restart(
 
             def restore_allocations() -> None:
                 """Create replacement Tensors in their declared order."""
-                replacement_tensors.extend(
-                    _api.empty(
-                        replacement.target.shape,
-                        dtype=replacement.target.dtype,
-                        alignment=replacement.target.alignment_bytes,
-                    )
-                    for replacement in replacements
-                )
+                replacement_tensors.extend(_allocate_targets(r.target for r in replacements))
 
             stages_ms["restore_ms"] = run_stage(
                 "RestoreAllocations",

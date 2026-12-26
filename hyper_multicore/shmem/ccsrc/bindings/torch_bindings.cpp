@@ -9,6 +9,7 @@
  */
 
 #include <ATen/ATen.h>
+#include <acl/acl_rt.h>
 #include <c10/core/Device.h>
 #include <c10/core/StorageImpl.h>
 #include <c10/util/Optional.h>
@@ -38,6 +39,8 @@
 #include "torch_npu/csrc/aten/common/from_blob.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+
+#include "torch_npu/csrc/framework/OpCommand.h"
 
 namespace py = pybind11;
 
@@ -94,6 +97,8 @@ std::string_view ToString(State state) {
       return "Uninitialized";
     case State::Ready:
       return "Ready";
+    case State::ReconnectFailed:
+      return "ReconnectFailed";
     case State::ShutdownFailed:
       return "ShutdownFailed";
   }
@@ -120,6 +125,10 @@ std::string_view ToString(DfxOperation operation) {
       return "free";
     case DfxOperation::Barrier:
       return "barrier";
+    case DfxOperation::AbortLocal:
+      return "abort_local";
+    case DfxOperation::Reconnect:
+      return "reconnect";
     case DfxOperation::Shutdown:
       return "shutdown";
   }
@@ -462,17 +471,30 @@ at::Tensor Empty(const std::vector<int64_t> &shape, c10::ScalarType dtype, const
  * @post Success zeroes the shared Storage, so the Tensor and every alias stop exposing the freed address.
  * @note Shape metadata stays intact; later SHMEM calls and repeated frees are rejected before enqueue.
  */
-void Free(const at::Tensor &tensor) {
-  const AllocationView view = TensorView(tensor);
+void InvalidateStorage(const at::Tensor &tensor, uint64_t allocation_id) {
   c10::StorageImpl *storage = tensor.storage().unsafeGetStorageImpl();
-  RequireRuntimeOk(Runtime::Instance().Free(view), DfxOperation::Free);
-  StorageAssociations::Instance().MarkReleased(storage, view.allocation_id);
-  // The symmetric Allocation has already been released collectively by Runtime::Free.
+  StorageAssociations::Instance().MarkReleased(storage, allocation_id);
   // Clear only the Storage's view of the old address; do not enter Torch allocator-backed
   // resize logic. MarkReleased must precede the swap so the displaced DataPtr's deleter
   // observes Released and skips the orphan report.
   storage->set_data_ptr(at::DataPtr(nullptr, nullptr, nullptr, tensor.device()));
   storage->set_nbytes(0);
+}
+
+void Free(const at::Tensor &tensor) {
+  const AllocationView view = TensorView(tensor);
+  RequireRuntimeOk(Runtime::Instance().Free(view), DfxOperation::Free);
+  InvalidateStorage(tensor, view.allocation_id);
+}
+
+void AbortLocal(const std::vector<at::Tensor> &tensors) {
+  // Pin every Storage through retirement. A partial SDK failure may have unmapped the heap.
+  std::vector<AllocationView> views;
+  views.reserve(tensors.size());
+  for (const auto &tensor : tensors) views.push_back(TensorView(tensor));
+  const auto status = Runtime::Instance().AbortLocal(views);
+  for (size_t i = 0; i < tensors.size(); ++i) InvalidateStorage(tensors[i], views[i].allocation_id);
+  RequireOk(status, DfxOperation::AbortLocal);
 }
 
 /**
@@ -711,6 +733,25 @@ void AllGather(const at::Tensor &output, const at::Tensor &input) {
   }
 }
 
+void ValidateDispatch() {
+  // PTA dispatches kernels on a different host thread. Observe its error before
+  // the first replay, without consuming a pending device failure.
+  auto pending = std::make_shared<std::atomic<int>>(-1);
+  at_npu::native::OpCommand::RunOpApi("HmcValidateReconnect", [pending]() -> int {
+    pending->store(aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL));
+    return 0;
+  }, true);
+  const int error = pending->load();
+  if (error != 0) {
+    throw std::runtime_error("Cannot recover with pending PTA dispatch status=" + std::to_string(error));
+  }
+}
+
+void ValidateReconnect() {
+  RequireOk(Runtime::Instance().ValidateReconnect(), DfxOperation::Reconnect);
+  ValidateDispatch();
+}
+
 void ValidateShutdown() {
   RequireOk(Runtime::Instance().ValidateShutdown(), DfxOperation::Shutdown, DfxPhase::Validation);
 }
@@ -819,6 +860,12 @@ PYBIND11_MODULE(hyper_multicore_shmem_torch, module) {
   module.def("_debug_state", &bindings::DebugState);
   module.def("_report_exception", [] { bindings::Runtime::Instance().ReportException(); },
              py::call_guard<py::gil_scoped_release>());
+  module.def("_validate_dispatch", &bindings::ValidateDispatch, py::call_guard<py::gil_scoped_release>());
+  module.def("_validate_reconnect", &bindings::ValidateReconnect, py::call_guard<py::gil_scoped_release>());
+  module.def("_reconnect",
+             [] { bindings::RequireOk(bindings::Runtime::Instance().Reconnect(), bindings::DfxOperation::Reconnect); },
+             py::call_guard<py::gil_scoped_release>());
+  module.def("_abort_local", &bindings::AbortLocal, py::arg("allocations"), py::call_guard<py::gil_scoped_release>());
   module.def("_validate_shutdown", &bindings::ValidateShutdown);
   module.def("_shutdown",
              [] { bindings::RequireOk(bindings::Runtime::Instance().Shutdown(), bindings::DfxOperation::Shutdown); },

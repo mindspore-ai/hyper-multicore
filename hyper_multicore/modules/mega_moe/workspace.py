@@ -420,6 +420,20 @@ class MegaMoeWorkspace:
             if tuple(tensor.shape) != target.shape or tensor.dtype != target.dtype:
                 raise RuntimeError("SHMEM restart returned an unexpected Allocation specification")
 
+    def reset_protocol(self) -> None:
+        """Retire events and clear both directions before any peer can signal a new epoch."""
+        self.route_cache = self.route_header_cache = self.route_preparation_stream = None
+        self.planned_route_cache = None
+        self.route_cache_probe_after = 0
+        self.probability_views = self.mx_receive_views = self.shared_forward_scratch = None
+        self.completion_stream = self.lease_stream = None
+        self.used = False
+        if self.completion_event is not None:
+            self.completion_event = torch.npu.Event()
+            self.forward_event_counters.zero_()
+            self.backward_event_counters.zero_()
+            self.forward_ready_initialized = self.backward_ready_initialized = True
+
     def track_graph(self, context: Any) -> None:
         """Retain a weak lease while this context can still run backward.
 
