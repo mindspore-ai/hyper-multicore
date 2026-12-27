@@ -122,6 +122,7 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 | `shared_expert_weights` | 可选二元组 | 配置共享专家时传入其本地 gate/up、down 权重 |
 | `weight_grad_buffers` | 可选 MXFP8 回调 | 由训练框架提供当前反向的 FP32 权重梯度目标 |
 | `routed_up_offload` | 可选 MXFP8 回调 | 由训练框架管理路由专家 FC1 输出的换出与恢复 |
+| `stable_recompute_shapes` | 布尔值，默认 `False` | 普通 MXFP8 Push 共享工作区时，保持[重算所需的激活形状](#资源共享与关闭)稳定 |
 
 返回值的 shape 和 dtype 与 `hidden_states` 一致。EP 成员须采用一致的梯度参与策略。
 
@@ -415,6 +416,14 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 跨 stream 执行时由调用方建立输入依赖。并发执行的层使用独立资源。
 执行器支持 non-reentrant checkpoint 和 `retain_graph=True`。
 MXFP8 反向失败后，须重新执行 forward，再对新输出求梯度。
+
+普通 MXFP8 Push 默认按工作区接收容量分配私有激活。后续层因路由偏载扩容时，先前层即使按相同路由重算，
+也可能因保存的张量形状变化而触发 PyTorch checkpoint 校验错误。遇到这种共享场景，在首次前向和重算时
+都向 `forward` 传入 `stable_recompute_shapes=True`，并保证两次路由相同。私有激活按本次本卡接收行数
+向上对齐到 128 行，通信工作区仍可扩容。该选项只对本次调用生效。
+
+开启此选项要求普通 MXFP8 Push 使用精确路由和整专家调度。索引分发、Token Wave、专家放置、
+Pull 及其他精度均不支持，传入 `True` 时会抛出 `ValueError`。
 
 通常由运行时在 EP 组销毁或进程正常退出时回收资源。需要提前释放时调用 `close()`，
 共享资源在最后一个成员关闭后释放。关闭前完成在途调用及待执行的反向，各 EP 成员同序关闭。

@@ -29,7 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
-from ...spec import _COMMUNICATION_SPLIT
+from ...spec import _COMMUNICATION_SPLIT, _align_capacity
 
 
 @dataclass(frozen=True)
@@ -439,10 +439,12 @@ class MXFP8Execution:
 
     replica = False
 
-    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings: Any = None) -> None:
+    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings: Any = None,
+                 stable_recompute_shapes: bool = False) -> None:
         """Bind the execution to the backend resources for this invocation."""
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
+        self.stable_recompute_shapes = stable_recompute_shapes
         self.shared_tilings = shared_tilings
         self.binding = None
         self._profile_scope = None
@@ -590,11 +592,14 @@ class MXFP8Execution:
                       w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
         return shared
 
-    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, origin):
+    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, prepared):
         """Bind preweighted forward operands when selected."""
+        origin = prepared.origin
         probabilities = probs
         if spec.apply_probs_before_fc2:
             if origin is None:
+                if self.stable_recompute_shapes:
+                    capacity = prepared.up.shape[0]
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
             if probs.numel() and not route.indexed_dispatch:
                 probabilities = probs.float().contiguous()
@@ -654,6 +659,10 @@ class MXFP8Execution:
             if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
                     and spec.compute_split is None):
                 capacity = route.metadata.expert_capacity
+            elif self.stable_recompute_shapes:
+                # Keep the symmetric transport and plan. A later layer can grow
+                # the workspace before this exact route is replayed.
+                capacity = _align_capacity(route.metadata.expert_capacity)
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,
                                                 save_x_columns=plan.forward.host.save_x_columns)
             events = None
@@ -740,7 +749,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, prepared.origin,
+                buffers, spec, workspace, probs, route, capacity, device, prepared,
             )
             shared = None
             if shared_weights is not None:

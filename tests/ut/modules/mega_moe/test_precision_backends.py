@@ -81,6 +81,7 @@ def test_mx_passes_current_roots_and_prepared_route_to_autograd():
     with (patch.object(mx_backend, 'MXFP8Execution') as execution,
           patch.object(mx_backend, 'execute_mxfp8_experts') as run):
         result = mx_backend.forward(layer, hidden, flat, ids, probs, roots, resources, route)
-        execution.assert_called_once_with(resources, nograd_no_clone=True, shared_tilings=None)
+        execution.assert_called_once_with(resources, nograd_no_clone=True, shared_tilings=None,
+                                          stable_recompute_shapes=False)
         run.assert_called_once_with(hidden, route, probs, roots, execution.return_value)
         assert result is run.return_value

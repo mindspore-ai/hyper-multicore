@@ -856,6 +856,14 @@ class MegaMoeExperts(MulticoreModule):
                 group.compatibility_key = (self._base_compatibility_key, None)
             return hidden_states.reshape(-1, self.hidden_size), None, None
 
+    def _validate_stable_recompute_shapes(self) -> None:
+        """Require exact receive counts before allocating private whole-expert buffers."""
+        spec = self._resource_group.specification
+        if (self.precision != "mxfp8" or spec["dispatch_mode"] != "push"
+                or spec["route_mode"] != "exact" or spec["compute_split"] is not None
+                or spec["fuse_token_permute"] or self._planner is not None):
+            raise ValueError("stable_recompute_shapes requires ordinary whole-expert MXFP8 exact Push")
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -867,6 +875,7 @@ class MegaMoeExperts(MulticoreModule):
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_grad_buffers: Callable | None = None,
         routed_up_offload: Callable | None = None,
+        stable_recompute_shapes: bool = False,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -887,12 +896,19 @@ class MegaMoeExperts(MulticoreModule):
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.
             routed_up_offload: Optional MXFP8 callback for the saved routed GMM1 output. It
                 returns a zero-argument restore callback or None to keep the tensor resident.
+            stable_recompute_shapes: Size private MXFP8 activations from this call's exact
+                Push rows. Pass True on both the original forward and its checkpoint replay
+                when serial layers share a growing workspace. Requires identical routing.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
+        if not isinstance(stable_recompute_shapes, bool):
+            raise TypeError("stable_recompute_shapes must be a boolean")
+        if stable_recompute_shapes:
+            self._validate_stable_recompute_shapes()
         if weight_grad_buffers is not None and self.precision == "bf16":
             raise ValueError("Weight gradient destinations require MXFP8 MegaMoE")
         if routed_up_offload is not None and self.precision == "bf16":
@@ -909,6 +925,8 @@ class MegaMoeExperts(MulticoreModule):
                 shared["weight_grad_buffers"] = weight_grad_buffers
             if routed_up_offload is not None:
                 shared["routed_up_offload"] = routed_up_offload
+            if stable_recompute_shapes:
+                shared["stable_recompute_shapes"] = True
             return self._backend.forward(
                 self, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route, **shared,
             )

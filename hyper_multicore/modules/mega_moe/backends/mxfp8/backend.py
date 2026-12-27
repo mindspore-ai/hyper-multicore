@@ -357,11 +357,13 @@ def forward(
     shared_tilings: SharedMatmulTilings | None = None,
     weight_grad_buffers: Callable | None = None,
     routed_up_offload: Callable | None = None,
+    stable_recompute_shapes: bool = False,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
-                               shared_tilings=shared_tilings)
+                               shared_tilings=shared_tilings,
+                               stable_recompute_shapes=stable_recompute_shapes)
     args = (hidden_states, route, topk_weights, weights, execution)
     extras = {}
     if weight_grad_buffers is not None:
