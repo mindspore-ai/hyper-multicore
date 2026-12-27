@@ -626,7 +626,22 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
                          product((False, True), (torch.float32, torch.bfloat16), (False, True)))
 def test_probability_conversion_follows_its_first_consumer(weighted, dtype, strided, monkeypatch):
     """A post-FC2 probability copy must not block core launch; pre-FC2 needs it."""
-    spec = replace(_spec(apply_probs_before_fc2=weighted), local_num_tokens=2)
+    _exercise_probability_conversion(weighted, dtype, strided, monkeypatch)
+
+
+@pytest.mark.parametrize("stable,expected", [(False, 512), (True, 128)])
+def test_stable_recompute_shapes_size_preweighted_activation(stable, expected, monkeypatch):
+    """Save the preweighted FC2 input with the private FC1 row count on ordinary Push."""
+    state = _exercise_probability_conversion(True, torch.float32, False, monkeypatch,
+                                             dispatch_mode="push", stable=stable)
+    up, origin = state.saved_tensors[4], state.saved_tensors[-1]
+    assert up.shape[0] == expected
+    assert origin.shape == (expected, up.shape[1] // 2)
+
+
+def _exercise_probability_conversion(weighted, dtype, strided, monkeypatch, *, dispatch_mode="pull", stable=False):
+    """Exercise the forward adapter and record when each probability consumer runs."""
+    spec = replace(_spec(apply_probs_before_fc2=weighted), local_num_tokens=2, dispatch_mode=dispatch_mode)
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
     routed = hidden.repeat_interleave(spec.top_k, dim=0)
     planes = torch.empty((4,), dtype=torch.float32)
@@ -634,16 +649,21 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 probabilities=lambda _: probability_buffer,
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
+    if dispatch_mode == "push":
+        workspace.expert_capacity = spec.receive_capacity
+        workspace.expert_buffer = hidden.new_empty((spec.receive_capacity, spec.hidden_size))
+        workspace.claim, workspace.release, workspace.lease_stream = Mock(), Mock(), None
     plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
         gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
     metadata = RouteMetadata(offsets, offsets, sizes, offsets, offsets, sizes,
-                             torch.tensor([1, 2, 3, 4]), 128, local_num_tokens=2, plan_tokens=2)
+                             torch.tensor([1, 2, 3, 4]), 4 if dispatch_mode == "push" else 128,
+                             local_num_tokens=2, plan_tokens=2)
     route = SimpleNamespace(metadata=metadata, routed_tokens=routed, indexed_dispatch=False,
                             unpermute_mapping=torch.arange(4, dtype=torch.int32), forward_preparation=None,
-                            launch_scratch=None)
+                            launch_scratch=None, caller_stream=None)
     weight = SimpleNamespace(col_data=torch.empty(1), col_scale=torch.empty(1))
     probabilities = torch.tensor([[.25, .75], [.5, .5]], dtype=dtype)
     if strided:
@@ -671,7 +691,7 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
             assert kwargs['probs'].is_contiguous()
         return hidden.clone()
 
-    adapter = execution.MXFP8Execution(resources)
+    adapter = execution.MXFP8Execution(resources, stable_recompute_shapes=stable)
     monkeypatch.setattr(torch.Tensor, 'float', _convert)
     monkeypatch.setattr(adapter, '_launch', lambda *args: history.append('core'))
     monkeypatch.setattr(execution.torch_npu, 'npu_scatter_nd_update_', _scatter, raising=False)
@@ -685,3 +705,4 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
     torch.testing.assert_close(state.saved_tensors[6], expected)
     assert state.saved_tensors[6].is_contiguous()
     assert state.metadata.probs_dtype == dtype
+    return state

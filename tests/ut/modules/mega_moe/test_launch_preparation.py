@@ -510,20 +510,6 @@ def test_dynamic_push_launch_cache_reuses_buckets_and_rebuilds_evicted_bounds(st
         assert serialize.call_count == (11 if stable else 1)
 
 
-@pytest.mark.parametrize("stable,expected", [(False, 8192), (True, 4224)])
-def test_stable_recompute_shapes_size_preweighted_activation(stable, expected):
-    """The optional FC2 input saved before probability multiplication follows the private activations."""
-    spec = replace(specification(), apply_probs_before_fc2=True)
-    workspace = Mock()
-    prepared = SimpleNamespace(origin=None, up=torch.empty((4224, 1), device="meta"))
-    executor = execution.MXFP8Execution(None, stable_recompute_shapes=stable)
-    # pylint: disable-next=protected-access
-    origin, _ = executor._bind_forward_probabilities(
-        [], spec, workspace, torch.empty(0), None, 8192, prepared.up.device, prepared,
-    )
-    assert origin.shape == (expected, spec.intermediate_size)
-
-
 def _push_layer(precision):
     return MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision=precision,
                           tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))

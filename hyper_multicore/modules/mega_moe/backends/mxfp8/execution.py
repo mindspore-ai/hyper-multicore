@@ -592,14 +592,11 @@ class MXFP8Execution:
                       w1=w1.row_data, w1_scale=w1.row_scale, w2=w2.row_data, w2_scale=w2.row_scale)
         return shared
 
-    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, prepared):
+    def _bind_forward_probabilities(self, buffers, spec, workspace, probs, route, capacity, device, origin):
         """Bind preweighted forward operands when selected."""
-        origin = prepared.origin
         probabilities = probs
         if spec.apply_probs_before_fc2:
             if origin is None:
-                if self.stable_recompute_shapes:
-                    capacity = prepared.up.shape[0]
                 origin = torch.empty((capacity, spec.intermediate_size), dtype=torch.bfloat16, device=device)
             if probs.numel() and not route.indexed_dispatch:
                 probabilities = probs.float().contiguous()
@@ -749,7 +746,7 @@ class MXFP8Execution:
                 weight1.col_scale, weight2.col_scale, plan.forward.gmm, plan.forward.quant,
             ]
             origin, probabilities = self._bind_forward_probabilities(
-                buffers, spec, workspace, probs, route, capacity, device, prepared,
+                buffers, spec, workspace, probs, route, up.shape[0], device, prepared.origin,
             )
             shared = None
             if shared_weights is not None:
