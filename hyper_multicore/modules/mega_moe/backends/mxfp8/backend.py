@@ -154,6 +154,18 @@ class _MXResources(_MegaMoeExecutionResources):
         self._plans.clear()
         self._shared_templates.clear()
 
+    def reset_execution(self) -> None:
+        """Invalidate retained backward contexts and rebuild device plans lazily."""
+        for ctx in tuple(self.workspace.graphs):
+            ctx.execution = None
+            ctx.routed_up_restore = None
+            ctx.execution_metadata = None
+            ctx.workspace = None
+            self.workspace.release_graph(ctx)
+        self._plans.clear()
+        self._shared_templates.clear()
+        self.placement.invalidate_route()
+
     def _check_replica_backend(self):
         """Reject incompatible native builds before exchanging route counts."""
         if self.spec.fuse_token_permute:

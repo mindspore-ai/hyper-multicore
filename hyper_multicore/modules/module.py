@@ -203,6 +203,13 @@ class _MulticoreResourceManager:
         """Order native owners by collective binding rather than local construction."""
         return sorted((group for group in groups if group.resources is not None), key=lambda group: group.binding_id)
 
+    def recovery_groups(self) -> list[_ExecutionResourceGroup]:
+        """Snapshot materialized resources once per binding while submissions are stopped."""
+        bound = self._bound_groups(self._groups.values())
+        if not bound or any(group.closing for group in bound):
+            raise RuntimeError("Reset requires bound resources with no pending close")
+        return bound
+
     def _validate_collective_close(self, bound: list[_ExecutionResourceGroup]) -> None:
         """Require matching idle resources on every rank before release."""
         manifest = tuple((group.binding_id, group.resources.lifecycle_signature()) for group in bound)

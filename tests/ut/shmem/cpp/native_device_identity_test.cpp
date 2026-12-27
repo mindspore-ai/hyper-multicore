@@ -36,6 +36,8 @@ static_assert(!BackendSupportsDevice(3002));
 constexpr int32_t kDeviceIndex = 3;
 aclError g_device_status = ACL_SUCCESS;
 aclError g_arch_status = ACL_SUCCESS;
+aclError g_context_status = ACL_SUCCESS;
+int g_context = 0;
 int64_t g_npu_arch = 3510;
 char g_device_soc_name[64] = {};
 bool g_null_soc = false;
@@ -57,6 +59,7 @@ void test_identity_values() {
     check(identity.ok(), "device identity query failed");
     g_device_soc_name[0] = '!';
     check(identity.value().device_index == kDeviceIndex, "wrong device index");
+    check(identity.value().context == reinterpret_cast<uintptr_t>(&g_context), "wrong ACL context");
     check(identity.value().npu_arch == device.arch, "wrong NPU architecture");
     check(identity.value().device_soc_name == device.soc, "SoC name was rewritten or not owned");
   }
@@ -79,6 +82,14 @@ void test_query_failures() {
         "failed architecture query was not identified");
   g_arch_status = ACL_SUCCESS;
 
+  g_context_status = ACL_ERROR_INVALID_PARAM;
+  const auto context_failure = query_device_identity();
+  check(!context_failure.ok() && context_failure.error().cann_error_code == g_context_status,
+        "context query failure was ignored");
+  g_context_status = ACL_SUCCESS;
+  const auto status = hyper_multicore::shmem::cann::host::abort_local(0);
+  check(status.error_code == ErrorCode::InvalidState, "local abort accepted a foreign context");
+
   g_device_soc_name[0] = '\0';
   for (bool null_soc : {false, true}) {
     g_null_soc = null_soc;
@@ -89,6 +100,11 @@ void test_query_failures() {
 }
 
 }  // namespace
+
+extern "C" aclError aclrtGetCurrentContext(aclrtContext *context) {
+  *context = &g_context;
+  return g_context_status;
+}
 
 extern "C" aclError aclrtGetDevice(int32_t *device_id) {
   *device_id = kDeviceIndex;

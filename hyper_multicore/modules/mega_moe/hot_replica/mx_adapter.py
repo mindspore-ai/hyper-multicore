@@ -286,6 +286,10 @@ class MXPlacementResources:
             weight_binding=MXBindings(placement, self.pool.prefetch, self.pool, bands, strict_top8=moon),
         )
 
+    def invalidate_route(self) -> None:
+        """Discard device descriptors from before the restart."""
+        self._device_route = None
+
     def can_close(self):
         """Check whether saved graphs still reference the FP32 return bank."""
         return self.pool is None or self.pool.can_close()
