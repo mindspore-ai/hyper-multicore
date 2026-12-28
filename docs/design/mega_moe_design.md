@@ -257,24 +257,26 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 启用激活重算时，前向只生成行量化结果，反向重放时再生成列量化结果。FP32 SwiGLU 保留加权前的
 FP32 激活用于路由概率梯度计算，权重梯度沿用原来的累加精度和归并顺序。
 
-各 rank 在构建执行资源前设置相同的环境变量。修改后需重新构建资源。
+默认预设 `aiv_bound` 的 [ep32_hot_replica](../../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml)
+适用于以下配置，所有条件须同时满足。
 
-- `HYPER_MULTICORE_MX_FWD_GUEST_WAVES` 默认 `0`，关闭分波。可指定 `2`、`4` 或 `8`。
+- EP32，256 个逻辑专家，Top8，每卡 8 个本地专家和 5 个副本槽位。输入上界 8192 token，接收系数 1.25。
+- 隐藏维 3584，路由与共享专家中间维均为 1792。开启 FP32 SwiGLU、FC2 前加权、路由输入和激活重算。
+- HotReplica 自动调度、融合设备路由、索引 Push，前向、反向和输入重放均走 MXFP8。
+  Dispatch 和 Combine 分片均为 4096 行，按整专家调度。
+
+此时共享专家默认保留 FC1 输出，反向重算激活。调用方显式指定的 `shared` 始终优先。
+预设覆盖全部 13 个槽位，前向分两波，规划器填充级别为 3。工作区按相同波数预留事件。
+其他配置沿用原有的关闭分波、填充级别 2 和共享激活保留策略。
+
+诊断时可在构造执行器前对所有 rank 设置相同的环境变量覆盖预设。修改后需重新构建资源。
+
+- `HYPER_MULTICORE_MX_FWD_GUEST_WAVES` 可指定 `0`、`2`、`4` 或 `8`，其中 `0` 关闭分波。
   `auto` 在本地 token 数至少为 8192 时对全部槽位启用两波，其余情况关闭。
-- `HYPER_MULTICORE_MX_FWD_WAVE_SCOPE` 在显式指定波数时生效。`guest`（默认）只覆盖副本槽位，
-  `all` 同时覆盖本地专家和副本槽位。
+- `HYPER_MULTICORE_MX_FWD_WAVE_SCOPE` 可选 `guest`（仅副本槽位）或 `all`（全部槽位）。
 - `HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL` 控制融合副本规划器在原匹配前尝试的接收上限。
-  `0` 关闭额外尝试，`1` 增加 108%，`2`（默认）再增加 105%，`3` 再增加 103%。
+  `0` 关闭额外尝试，`1` 增加 108%，`2` 再增加 105%，`3` 再增加 103%。
   在容量约束允许时先尝试较小的上限，未找到匹配则回到原有匹配过程。
-
-以下为 256 个逻辑专家、EP32、每卡 8 个本地专家和 5 个副本槽位的一组实验配置。
-分波会增加部分工作区开销，建议同时检查稳定窗口内的耗时和显存峰值。
-
-```bash
-export HYPER_MULTICORE_MX_FWD_GUEST_WAVES=2
-export HYPER_MULTICORE_MX_FWD_WAVE_SCOPE=all
-export HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL=3
-```
 
 ### 队列诊断
 

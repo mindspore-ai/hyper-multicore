@@ -31,6 +31,7 @@ from hyper_multicore.scheduler.config import (
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_DYNAMIC_GROUP, MxGmmDescriptor
+from ...spec import BASE_INDEXED, IndexedPushDefaults
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -62,15 +63,15 @@ def encode_wave_combine_extra(wave_count: int, down_wave_base: int) -> int:
     return WAVE_COMBINE_FLAG | (wave_count << 24) | down_wave_base
 
 
-def resolve_forward_wave_config() -> tuple[int, str]:
-    """Read forward wave configuration from environment (0 disables, 'auto' enables K=2 all at >=8192 tok)."""
-    raw = os.environ.get("HYPER_MULTICORE_MX_FWD_GUEST_WAVES", "0").strip().lower()
+def resolve_forward_wave_config(defaults: IndexedPushDefaults = BASE_INDEXED) -> tuple[int, str]:
+    """Use the same preset and optional overrides for queue ownership and workspace sizing."""
+    raw = os.environ.get("HYPER_MULTICORE_MX_FWD_GUEST_WAVES", str(defaults.fwd_guest_waves)).strip().lower()
     if raw == "auto":
         return -1, "all"
     waves = int(raw) if raw else 0
     if waves not in (0, 2, 4, 8):
         raise ValueError(f"HYPER_MULTICORE_MX_FWD_GUEST_WAVES must be 0, 2, 4, 8, or 'auto'; got {raw!r}")
-    scope = os.environ.get("HYPER_MULTICORE_MX_FWD_WAVE_SCOPE", "guest").strip().lower()
+    scope = os.environ.get("HYPER_MULTICORE_MX_FWD_WAVE_SCOPE", defaults.fwd_wave_scope).strip().lower()
     if scope not in ("guest", "all"):
         raise ValueError(f"HYPER_MULTICORE_MX_FWD_WAVE_SCOPE must be 'guest' or 'all'; got {scope!r}")
     return waves, scope
@@ -439,7 +440,7 @@ def expand_forward_slot_waves(
     Combine task per (peer, slot, fragment) with per-wave Down waits.
     """
     if waves is None or scope is None:
-        env_waves, env_scope = resolve_forward_wave_config()
+        env_waves, env_scope = resolve_forward_wave_config(spec.indexed_defaults)
         waves = env_waves if waves is None else waves
         scope = env_scope if scope is None else scope
     if waves == -1:

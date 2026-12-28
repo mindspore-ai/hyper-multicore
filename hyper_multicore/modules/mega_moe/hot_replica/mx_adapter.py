@@ -160,6 +160,16 @@ def _indexed_records(ids, probabilities, spec, planner, wire):
     return mapping, storage[start:end], views[-1] if spec.reduction_cores else None
 
 
+def _sort_enabled(stage: str, default: bool) -> bool:
+    key = "HYPER_MULTICORE_MX_SORT_FWD_" + stage
+    value = os.environ.get(key, str(default)).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{key} must be 0/1, got {value!r}")
+
+
 class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
@@ -185,32 +195,14 @@ class MXPlacementResources:
         self.receive_percent = receive_percent
         self.nodes = rank_nodes
         self.mte_edges = mte_edges
-        # Env-gatable EP32 K64 source quota (2=single-borrower K64, 0=interval cuts)
-        # and local 6-row UB batched push (3=fwd+bwd, 2=bwd, 1=fwd, 0=disabled).
-        self.indexed_policy = int(os.environ.get("HYPER_MULTICORE_MX_INDEXED_POLICY", "2"))
-        self.indexed_burst = int(os.environ.get("HYPER_MULTICORE_MX_LOCAL_BURST", "3"))
-        self.indexed_tight_fill = int(os.environ.get("HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL", "2"))
-        raw_sort = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_DISPATCH", "1").strip().lower()
-        if raw_sort in ("1", "true", "yes", "on"):
-            self.sort_fwd_dispatch = True
-        elif raw_sort in ("0", "false", "no", "off"):
-            self.sort_fwd_dispatch = False
-        else:
-            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_DISPATCH must be 0/1; got {raw_sort!r}")
-        raw_cmb = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_COMBINE", "1").strip().lower()
-        if raw_cmb in ("1", "true", "yes", "on"):
-            self.sort_fwd_combine = True
-        elif raw_cmb in ("0", "false", "no", "off"):
-            self.sort_fwd_combine = False
-        else:
-            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_COMBINE must be 0/1; got {raw_cmb!r}")
-        raw_cube = os.environ.get("HYPER_MULTICORE_MX_SORT_FWD_CUBE", "1").strip().lower()
-        if raw_cube in ("1", "true", "yes", "on"):
-            self.sort_fwd_cube = True
-        elif raw_cube in ("0", "false", "no", "off"):
-            self.sort_fwd_cube = False
-        else:
-            raise ValueError(f"HYPER_MULTICORE_MX_SORT_FWD_CUBE must be 0/1; got {raw_cube!r}")
+        defaults = parent.spec.indexed_defaults
+        self.indexed_policy = int(os.environ.get("HYPER_MULTICORE_MX_INDEXED_POLICY", defaults.indexed_policy))
+        self.indexed_burst = int(os.environ.get("HYPER_MULTICORE_MX_LOCAL_BURST", defaults.local_burst))
+        self.indexed_tight_fill = int(os.environ.get("HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL",
+                                                     defaults.planner_tight_fill))
+        self.sort_fwd_dispatch = _sort_enabled("DISPATCH", defaults.sort_fwd_dispatch)
+        self.sort_fwd_combine = _sort_enabled("COMBINE", defaults.sort_fwd_combine)
+        self.sort_fwd_cube = _sort_enabled("CUBE", defaults.sort_fwd_cube)
         if self.indexed_policy not in (0, 1, 2):
             raise ValueError(f"HYPER_MULTICORE_MX_INDEXED_POLICY must be 0, 1 or 2; got {self.indexed_policy}")
         if self.indexed_burst not in (0, 1, 2, 3):

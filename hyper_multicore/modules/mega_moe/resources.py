@@ -351,7 +351,7 @@ class _MegaMoeExecutionResources:
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts", "auto_indexed_schedule",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "receive_percent",
-                  "hot_replica", "planner_key", "replica_bank", "recompute")
+                  "hot_replica", "planner_key", "replica_bank", "recompute", "indexed_defaults")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

@@ -535,6 +535,41 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
             assert set(ids).intersection(indices) == expected
 
 
+@pytest.mark.parametrize("shared,expected", [
+    (None, "activation"), ("none", "none"), ("full", "full"), ("activation", "activation"),
+])
+def test_ep32_preset_preserves_explicit_shared_replay(monkeypatch, shared, expected):
+    """The model only has to request routed replay and FP32 activation."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = _replica_options(forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                              input_replay_dtype="mxfp8", device_route_receive_factor=1.25)
+    replay = MegaMoeRecomputeOptions(permute=True, activation=True, shared=shared)
+    activation = SwiGLUParameters(fp32=True, clamp_limit=10.0)
+    with closing(_replica_layer(tuning, recompute_options=replay, activation=activation)) as layer:
+        spec = layer.specification
+        assert spec["recompute"].shared == expected and replay.shared == shared
+        assert (spec["dispatch_mode"], spec["dispatch_split"], spec["combine_split"]) == ("push", 4096, 4096)
+        defaults = spec["indexed_defaults"]
+        assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (2, "all", 3)
+
+
+@pytest.mark.parametrize("preset,rows,fp32,activation", [
+    (None, 8192, True, True), ("aiv_bound", 4096, True, True), ("aiv_bound", 8192, False, True),
+    ("aiv_bound", 8192, True, False),
+])
+def test_ep32_preset_scope(monkeypatch, preset, rows, fp32, activation):
+    """Explicit opt-out, small bounds and other compute paths keep the original defaults."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = _replica_options(forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                              input_replay_dtype="mxfp8", device_route_receive_factor=1.25,
+                              device_route_token_bound=rows, fuse_route_metadata=True)
+    replay = MegaMoeRecomputeOptions(permute=True, activation=activation)
+    with closing(_replica_layer(tuning, recompute_options=replay, preset=preset,
+                                activation=SwiGLUParameters(fp32=fp32))) as layer:
+        assert layer.specification["recompute"].shared == "none"
+        assert layer.specification["indexed_defaults"] == spec_module.BASE_INDEXED
+
+
 @pytest.mark.parametrize("early,automatic", [(None, True), (0, False), (2, False), (8, False)])
 def test_indexed_preset_respects_replay_override(monkeypatch, early, automatic):
     """A caller-provided count wins even if it equals the usual preset value."""

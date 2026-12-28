@@ -52,7 +52,7 @@ from .spec import (
     _grow_source_capacity,
     _resolve_capacity_factors,
 )
-from .preset import DEFAULT_PRESET, apply_tuning_defaults, resolve_preset
+from .preset import DEFAULT_PRESET, apply_tuning_defaults, resolve_indexed_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
 from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
@@ -155,7 +155,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         validate_mxfp8_activation(activation_parameters)
     elif isinstance(activation_parameters, SwiGLUParameters) and activation_parameters.fp32:
         raise ValueError("SwiGLUParameters.fp32 requires MXFP8 experts")
-    return numerics, tuning, scheduler, activation_parameters, transport, indexed
+    return numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults
 
 
 def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
@@ -250,9 +250,10 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
     recompute = MegaMoeRecomputeOptions() if recompute_options is None else recompute_options
     if not isinstance(recompute, MegaMoeRecomputeOptions):
         raise TypeError('recompute_options must be MegaMoeRecomputeOptions or None')
-    if precision != 'mxfp8' and any((recompute.permute, recompute.activation, recompute.shared != "none")):
+    shared_replay = recompute.shared not in (None, "none")
+    if precision != 'mxfp8' and any((recompute.permute, recompute.activation, shared_replay)):
         raise ValueError('Selective MegaMoE recomputation requires MXFP8')
-    if recompute.shared != "none" and shared_intermediate_size is None:
+    if shared_replay and shared_intermediate_size is None:
         raise ValueError('Shared activation recomputation requires a fused shared expert')
     return recompute
 
@@ -508,7 +509,7 @@ class MegaMoeExperts(MulticoreModule):
         Construct another executor to change them.
         """
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
-        numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
+        numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,
             shared=shared_intermediate_size is not None,
         )
@@ -548,6 +549,9 @@ class MegaMoeExperts(MulticoreModule):
             _resolve_mx_receive_bound(specification, planner)
             if specification["fuse_route_metadata"]:
                 _check_indexed_scratch(specification, tuning_options.fuse_route_metadata)
+        indexed_defaults = resolve_indexed_defaults(specification, defaults.ep32_hot_replica)
+        specification["indexed_defaults"] = indexed_defaults
+        specification["recompute"] = recompute.with_shared_default(indexed_defaults.shared_recompute)
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(

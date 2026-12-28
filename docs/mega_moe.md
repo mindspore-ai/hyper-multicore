@@ -82,7 +82,11 @@ output = experts(
 
 `aiv_bound` 针对 AIV 计算受限的整专家 MXFP8 索引 Dispatch，需要 UDMA 和 FC2 前加权。
 BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础值。
-模型决定是否融合共享专家、是否重算以及是否使用设备路由，预设不改变这些选择。
+模型决定是否融合共享专家、是否重算路由输入和激活、是否使用设备路由。
+对于[符合条件的 EP32 HotReplica 训练](design/mega_moe_design.md#mxfp8-前向分波与副本填充)，
+预设的 `ep32_hot_replica` 部分还提供共享激活重算、全槽双波和规划器填充级别 3。
+复用原有的 FP32 SwiGLU、MXFP8 传输及重算参数即可，无需在训练脚本中另行设置调度环境变量。
+显式传入的 `shared` 优先，其他布局省略该选项时保留共享激活。
 
 | 配置 | 基础值 | `aiv_bound` |
 | --- | --- | --- |
@@ -392,7 +396,7 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 | --- | --- | --- |
 | `permute` | `False` | 在反向恢复路由专家输入 |
 | `activation` | `False` | 在反向根据保存的 FC1 输出恢复路由专家激活 |
-| `shared` | `"none"` | `"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
+| `shared` | `None`，继承预设 | `"none"` 保留共享激活，`"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
 
 使用 `shared="full"` 时，框架需在反向提供共享 FC1 重放所需的前向权重。
 融合共享专家时，普通 MXFP8 索引 Push 和 HotReplica 索引 Push 均可显式设置

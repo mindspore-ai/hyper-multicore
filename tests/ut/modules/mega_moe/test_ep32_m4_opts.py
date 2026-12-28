@@ -49,6 +49,8 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
     task_ranges,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import MXPlacementResources
+from hyper_multicore.modules.mega_moe.preset import resolve_preset
+from hyper_multicore.modules.mega_moe.workspace import _event_counter_bytes
 from hyper_multicore.modules.mega_moe.spec import MegaMoeRecomputeOptions, MegaMoeSpec
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES
@@ -76,6 +78,33 @@ def _ep32_spec(tokens=8192):
         shared_stage_endpoints=("down", "dx"),
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="activation"),
     )
+
+
+def test_preset_forward_workspace_and_overrides(monkeypatch):
+    """K2 workspace sizing and queue ownership follow one per-layer preset."""
+    for name in (*_PLAN_OPTIONS, "PLANNER_TIGHT_FILL"):
+        monkeypatch.delenv("HYPER_MULTICORE_MX_" + name, raising=False)
+    defaults = resolve_preset("aiv_bound", indexed=True, whole_expert=True).ep32_hot_replica
+    base = replace(_ep32_spec(), balanced_indexed_push=True, activation_parameters=SwiGLUParameters(fp32=True))
+    spec = replace(base, indexed_defaults=defaults)
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = _schedule_forward(build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings), spec)
+    cfg = host.config
+    assert cfg.schedule_info["mx_fwd_waves"] == 2
+    assert cfg.schedule_info["mx_fwd_wave_scope"] == "all"
+    _, vectors, _, _ = _worker_layout(cfg, spec.num_cube_cores)
+    assert not any(cfg.all_tasks[tid].task_type == TaskType.TASK_MX_SWIGLU_QUANT
+                   for queue in vectors[1::2] for tid in queue)
+    assert _event_counter_bytes(base) < 4 * cfg.event_capacity <= _event_counter_bytes(spec)
+    parent = SimpleNamespace(spec=spec)
+    args = {"replica_slots_per_rank": 5, "dedicated_bank": False, "receive_percent": 125,
+            "rank_nodes": (0,) * 32, "mte_edges": None}
+    assert MXPlacementResources(parent, **args).indexed_tight_fill == 3
+    monkeypatch.setenv("HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL", "0")
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_GUEST_WAVES", "0")
+    assert MXPlacementResources(parent, **args).indexed_tight_fill == 0
+    assert _event_counter_bytes(spec) == _event_counter_bytes(base)
+    assert resolve_forward_wave_config(defaults)[0] == 0
 
 
 def test_m4_forward_composition_with_waves_k2():

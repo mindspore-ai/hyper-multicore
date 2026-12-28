@@ -205,7 +205,7 @@ class _MXResources(_MegaMoeExecutionResources):
 
 def _home_slot_waves(spec: MegaMoeSpec) -> bool:
     """Keep the producers of later Down waves off their blocking Combine workers."""
-    waves, scope = resolve_forward_wave_config()
+    waves, scope = resolve_forward_wave_config(spec.indexed_defaults)
     enabled = spec.local_num_tokens >= 8192 if waves == -1 else waves > 1
     return bool(enabled and scope == "all" and spec.indexed_home_experts and spec.compute_split is None)
 

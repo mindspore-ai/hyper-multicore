@@ -23,6 +23,7 @@ from hyper_multicore.scheduler.config import RuntimeConfigC, TaskType
 from hyper_multicore.scheduler.runtime import copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, install_worker_queues
 from hyper_multicore.tasks.quantization_mxfp8 import MX_SWIGLU_TASK, MxQuantAxes
+from ...spec import BASE_INDEXED, IndexedPushDefaults
 from ...transport import TRANSPORT_TASKS, validate_peer_pairs, validate_transport_owners
 from .vector_schedule import _worker_layout, task_ranges, transport_prefix_ready
 
@@ -173,7 +174,8 @@ def apply_early_last_guest(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtim
     depths = [q.ready_depth for q in cfg.worker_queues]
     if len(set(depths[:cubes])) != 1 or any(v != 0 for v in depths[cubes + 1::2]):
         return host
-    cube_depth = _queue_depth("FWD_CUBE_DEPTH", 16, minimum=1, empty=depths[0])
+    depth = spec.indexed_defaults.fwd_cube_depth
+    cube_depth = _queue_depth("FWD_CUBE_DEPTH", 16 if depth is None else depth, minimum=1, empty=depths[0])
     result = install_worker_queues(
         cfg, cube_queues, vector_queues, cube_ready_depth=cube_depth,
         vector_ready_depths=depths[cubes:], candidate_tasks=candidates,
@@ -314,7 +316,8 @@ class _ShareQueues:
 
 def apply_fwd_swiglu_share(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Borrow upper Forward SwigluQuant partitions onto paired odd comm AIVs (env-gated)."""
-    raw = os.environ.get("HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE", "0").strip().lower()
+    default = spec.indexed_defaults.fwd_swiglu_share
+    raw = os.environ.get("HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE", str(default)).strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return host
     if not _ep32_slot_layout(spec) or spec.forward_dispatch_dtype != "mxfp8":
@@ -368,8 +371,8 @@ def _split_regions(queue: list[int], candidates: set[int], fifo: set[int]) -> li
     return [primary, cand, fifo_part]
 
 
-def _resolve_reserve_helpers_mode() -> str | None:
-    raw = os.environ.get("HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS", "shared").strip().lower()
+def _resolve_reserve_helpers_mode(default: str) -> str | None:
+    raw = os.environ.get("HYPER_MULTICORE_MX_RESERVE_PREFETCH_HELPERS", default).strip().lower()
     if raw in ("0", "false", "no", "off"):
         return None
     if raw in ("shared", "early"):
@@ -474,7 +477,7 @@ def _has_prefetch_helpers(spec):
 
 def apply_reserve_prefetch_helpers(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Move selected work off even math AIVs 0, 2, 4, 6 so weight prefetch never stalls consumers."""
-    mode = _resolve_reserve_helpers_mode()
+    mode = _resolve_reserve_helpers_mode(spec.indexed_defaults.reserve_prefetch_helpers)
     if mode is None:
         return host
     if not _has_prefetch_helpers(spec):
@@ -565,8 +568,8 @@ def _rotate_bwd_early_last_guest(cfg, spec: MegaMoeSpec, rg: dict[str, range],
     return True
 
 
-def _resolve_queue_poll_us() -> int:
-    raw = os.environ.get("HYPER_MULTICORE_MX_QUEUE_POLL_US", "2").strip()
+def _resolve_queue_poll_us(default: int) -> int:
+    raw = os.environ.get("HYPER_MULTICORE_MX_QUEUE_POLL_US", str(default)).strip()
     poll_us = int(raw) if raw else 2
     if not 1 <= poll_us <= 100:
         raise ValueError(f"HYPER_MULTICORE_MX_QUEUE_POLL_US must be in 1..100; got {raw!r}")
@@ -584,14 +587,14 @@ def _queue_depth(name, default, *, minimum=0, empty=0):
 
 class _BackwardOptions:
     """Resolved depths and guest priorities for backward queue construction."""
-    def __init__(self) -> None:
+    def __init__(self, defaults: IndexedPushDefaults = BASE_INDEXED) -> None:
         """Read and validate overrides before installing any backward queues."""
-        self.cube = _queue_depth("BWD_CUBE_DEPTH", 28)
-        self.math = _queue_depth("BWD_MATH_DEPTH", 48)
-        self.candidate = _queue_depth("BWD_MATH_CAND_DEPTH", 28)
-        self.comm = _queue_depth("BWD_COMM_DEPTH", 32)
-        self.poll = _resolve_queue_poll_us()
-        self.early_dw = _env_enabled("HYPER_MULTICORE_MX_BWD_EARLY_GUEST_DW", True)
+        self.cube = _queue_depth("BWD_CUBE_DEPTH", defaults.bwd_cube_depth)
+        self.math = _queue_depth("BWD_MATH_DEPTH", defaults.bwd_math_depth)
+        self.candidate = _queue_depth("BWD_MATH_CAND_DEPTH", defaults.bwd_math_cand_depth)
+        self.comm = _queue_depth("BWD_COMM_DEPTH", defaults.bwd_comm_depth)
+        self.poll = _resolve_queue_poll_us(defaults.queue_poll_us)
+        self.early_dw = _env_enabled("HYPER_MULTICORE_MX_BWD_EARLY_GUEST_DW", defaults.bwd_early_guest_dw)
         self.rotate = _env_enabled("HYPER_MULTICORE_MX_BWD_EARLY_LAST_GUEST", False)
 
     def enabled(self) -> bool:
@@ -645,7 +648,7 @@ def _backward_depths(options, cfg, rg, vectors, regions, depths, lookahead):
 
 def apply_bwd_cube_opts(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Tune Backward Cube/Math/Comm lookahead, poll interval, and prioritize guest slot 12 Dw2/Dw1."""
-    options = _BackwardOptions()
+    options = _BackwardOptions(spec.indexed_defaults)
     if not options.enabled() or not _ep32_slot_layout(spec) or _has_fixed_queues(host.config):
         return host
     cfg = host.config
@@ -695,9 +698,11 @@ def apply_fwd_lookahead(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     rg = task_ranges(host.graph)
     if not {"up", "swiglu_quant", "combine"}.issubset(rg):
         return host
-    cube_depth = _queue_depth("FWD_CUBE_DEPTH", 64, minimum=1, empty=64)
-    math_depth = _queue_depth("FWD_MATH_DEPTH", 64, minimum=1, empty=64)
-    comm_depth = _queue_depth("FWD_COMM_DEPTH", 0)
+    defaults = spec.indexed_defaults
+    depth = defaults.fwd_cube_depth
+    cube_depth = _queue_depth("FWD_CUBE_DEPTH", 64 if depth is None else depth, minimum=1, empty=64)
+    math_depth = _queue_depth("FWD_MATH_DEPTH", defaults.fwd_math_depth, minimum=1, empty=64)
+    comm_depth = _queue_depth("FWD_COMM_DEPTH", defaults.fwd_comm_depth)
     cubes, vectors, candidates, fifo = _worker_layout(cfg, 32)
     pair_role_mask = 0xC0
     has_paired_combine = any((cfg.all_tasks[t].extra_value_1 & pair_role_mask) != 0 for t in rg["combine"])
@@ -714,7 +719,7 @@ def apply_fwd_lookahead(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
         if not has_paired_combine and comm_depth > 0:
             vector_depths[comm_idx] = min(MAX_READY_LOOKAHEAD, comm_depth)
             applied_comm = vector_depths[comm_idx]
-    poll_us = _resolve_queue_poll_us()
+    poll_us = _resolve_queue_poll_us(defaults.queue_poll_us)
     out = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=cube_depth,
         vector_ready_depths=vector_depths, candidate_tasks=candidates,

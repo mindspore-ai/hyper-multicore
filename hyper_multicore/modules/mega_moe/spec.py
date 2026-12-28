@@ -89,6 +89,35 @@ def expert_event_layout(
 
 
 @dataclass(frozen=True)
+class IndexedPushDefaults:
+    """Defaults for indexed planning, slot waves and queues before diagnostic overrides."""
+
+    shared_recompute: str = "none"
+    indexed_policy: int = 2
+    local_burst: int = 3
+    planner_tight_fill: int = 2
+    sort_fwd_dispatch: bool = True
+    sort_fwd_combine: bool = True
+    sort_fwd_cube: bool = True
+    fwd_guest_waves: int = 0
+    fwd_wave_scope: str = "guest"
+    fwd_swiglu_share: int = 0
+    fwd_cube_depth: int | None = None
+    fwd_math_depth: int = 64
+    fwd_comm_depth: int = 0
+    reserve_prefetch_helpers: str = "shared"
+    bwd_cube_depth: int = 28
+    bwd_math_depth: int = 48
+    bwd_math_cand_depth: int = 28
+    bwd_comm_depth: int = 32
+    queue_poll_us: int = 2
+    bwd_early_guest_dw: bool = True
+
+
+BASE_INDEXED = IndexedPushDefaults()
+
+
+@dataclass(frozen=True)
 class MegaMoeSpec:
     """Shape, capacity, topology, and Device core limits bound on first use."""
 
@@ -153,6 +182,13 @@ class MegaMoeSpec:
     indexed_home_experts: int = 0
     indexed_moonep: bool = False
     balanced_indexed_push: bool = False
+    indexed_defaults: IndexedPushDefaults = BASE_INDEXED
+
+    def __post_init__(self) -> None:
+        """Normalize omitted replay modes for directly constructed backend specs too."""
+        if self.recompute.shared is None:
+            policy = self.recompute.with_shared_default(self.indexed_defaults.shared_recompute)
+            object.__setattr__(self, "recompute", policy)
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -380,6 +416,7 @@ def bind_mega_moe_spec(
         rank_id=rank_id,
         num_cube_cores=core_spec.num_cube_cores,
         indexed_moonep=specification.get("indexed_moonep", False),
+        indexed_defaults=specification.get("indexed_defaults", BASE_INDEXED),
         reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
         partial_weight_grad_dtype=specification.get("partial_weight_grad_dtype"),
