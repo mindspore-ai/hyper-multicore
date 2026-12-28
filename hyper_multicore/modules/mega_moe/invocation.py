@@ -197,6 +197,12 @@ def _reject_active_replica_dump(route: PreparedTopKRoute) -> None:
 def _restore_checkpoint_route(record, hidden, ids, resources, prepare_workspace, tensor_dump):
     """Reuse agreed descriptors, publishing a fresh permutation if recompute is required."""
     route = replace(record.route, checkpoint_record=record, tensor_dump=tensor_dump)
+    binding = route.weight_binding
+    if binding is not None:
+        # The binding is part of the immutable route saved by the checkpoint.
+        # Mark only this binding for the next replay.  ReplicaPipeline still
+        # requires its resident token to match before reusing the bank.
+        binding.replay_weight_reuse = bool(record.weight_reuse)
     _reject_active_replica_dump(route)
     if tensor_dump:
         record.allow_activation = False

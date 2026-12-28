@@ -355,6 +355,7 @@ class ExpertWeightBinding:
     token: object = field(default_factory=object)
     transfers: tuple = ()
     gradient_storage: tuple = ()
+    replay_weight_reuse: bool = False
     execution_mode: InitVar[ReplicaExecutionMode] = ReplicaExecutionMode.STAGED
     fused_slots: InitVar[int | None] = None
 
