@@ -14,7 +14,10 @@
 # ============================================================================
 """Exercise EP32 queue schedules, restore partitioning and forward-wave dependencies."""
 from dataclasses import replace
+from pathlib import Path
+import shutil
 import struct
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -189,8 +192,21 @@ def test_fwd_swiglu_share_composition(share, expected_moved, waves):
         validate_mega_kernel_diagnostic_contract(waved.graph, waved.config, waved.buffer_count)
 
 
+@pytest.fixture(scope="module")
+def _restore_checker(tmp_path_factory):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("A C++ compiler is required to check the device row partition")
+    source = Path(__file__).with_name("mx_restore_rows_test.cpp")
+    include = source.resolve().parents[4] / "hyper_multicore" / "ops"
+    executable = tmp_path_factory.mktemp("restore") / "check_rows"
+    subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{include}", str(source), "-o", str(executable)], check=True, timeout=30)
+    return executable
+
+
 @pytest.mark.parametrize("tokens", [4096, 8192])
-def test_m4_backward_axes_spread_and_even_restore(tokens):
+def test_m4_backward_axes_spread_and_even_restore(tokens, _restore_checker):
     """Check quantization axes, restore partitions and self-combine placement."""
     spec = _ep32_spec(tokens)
     tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
@@ -203,18 +219,12 @@ def test_m4_backward_axes_spread_and_even_restore(tokens):
     host = apply_spread_self_combine(host, spec)
     out = with_home_queues(host, spec)
     restore = task_ranges(out.graph)["backward_restore_dx"]
-    # Verify contiguous exact coverage of [0, tokens) across all 64 restore descriptors.
-    spans = []
-    for tid in restore:
-        d = out.config.all_tasks[tid]
-        assert d.task_type == TaskType.TASK_MX_RESTORE_DX
-        w, ex = divmod(tokens, d.task_split_num)
-        b = d.task_index * w + min(d.task_index, ex)
-        e = b + w + int(d.task_index < ex)
-        spans.append((b, e))
-    spans.sort()
-    assert spans[0][0] == 0 and spans[-1][1] == tokens
-    assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+    tasks = [out.config.all_tasks[tid] for tid in restore]
+    assert all(d.task_type == TaskType.TASK_MX_RESTORE_DX for d in tasks)
+    assert sorted(d.task_split_num for d in tasks) == [48] * 32 + [96] * 32
+    # Exercise the device helper for every runtime length with the real queue descriptors.
+    descriptors = "".join(f"{d.task_index} {d.task_split_num}\n" for d in tasks)
+    subprocess.run([str(_restore_checker)], input=f"{tokens}\n{descriptors}", text=True, check=True, timeout=30)
 
 
 def _decode_queue_image(image, cfg_template):

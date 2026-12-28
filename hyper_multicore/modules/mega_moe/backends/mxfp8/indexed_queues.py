@@ -152,18 +152,21 @@ def _release_readers(vectors, ranges, candidates, fifo, balanced):
 
 def _rebalance_restore(cfg, groups, restore, n):
     """Repartition restore rows on a private copy and check exact coverage."""
+    # PartitionRestoreRows repeats this split with the actual launch rows.
+    width, extra = divmod(n, len(groups))
     cursor = 0
     for position, tasks in enumerate(groups):
+        first = position * width + min(position, extra)
+        chunk, tail = divmod(width + int(position < extra), len(tasks))
         for j, tid in enumerate(tasks):
             desc = cfg.all_tasks[tid]
             if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != 8
                     or desc.task_split_num != 64 or desc.task_index != tid - restore.start):
                 return False
             desc.task_index = position * len(tasks) + j
-            desc.task_split_num = 48 * len(tasks)
-            width, extra = divmod(n, desc.task_split_num)
-            begin = desc.task_index * width + min(desc.task_index, extra)
-            end = begin + width + int(desc.task_index < extra)
+            desc.task_split_num = len(groups) * len(tasks)
+            begin = first + j * chunk + min(j, tail)
+            end = begin + chunk + int(j < tail)
             if cursor != begin or end <= begin:
                 return False
             cursor = end

@@ -3,6 +3,7 @@
 #pragma once
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
+#include "common/mega_moe/contracts/mx_restore_rows.h"
 
 // This is the task-local tiling of the locked CANN PermuteGrad provider.
 struct MoeTokenPermuteGradTilingData {
@@ -241,10 +242,9 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
   const uint64_t rows = RestoredRows(routes, top_k, hidden, launch->buffer_bytes[output]);
   const uint64_t worker = task.task_index, workers = task.task_split_num;
-  const uint64_t chunk = rows / workers, remainder = rows % workers;
-  const uint64_t length = chunk + (worker < remainder);
+  const auto part = PartitionRestoreRows(rows, worker, workers, launch->reduction_span && launch->cube_count == 32);
+  const uint64_t first = part.first, length = part.length;
   if (length == 0) return;
-  const uint64_t first = worker * chunk + (worker < remainder ? worker : remainder);
   auto input = buffers[task.inputs[0].input_position];
   if (launch->reduction_span) {
 #ifdef HMC_MX_INDEXED_BACKWARD
@@ -284,7 +284,8 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   }
 #endif
 
-    RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker, chunk, remainder);
+    RestoreSlotOrder(input, buffers[mapping], buffers[output], hidden, top_k, routes, worker,
+                     rows / workers, rows % workers);
   }
   if (task.num_inputs == 3) {
     const uint64_t begin = first * hidden;
