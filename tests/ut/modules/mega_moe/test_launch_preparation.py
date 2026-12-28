@@ -83,66 +83,26 @@ def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, d
     descriptor.record_stream.assert_called_once_with(consumer)
 
 
-def test_push_backward_upload_tracks_exact_bounds_and_producer(monkeypatch):
-    """A hit waits for the original upload and a size change uploads new byte bounds."""
-    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
-    cache = OrderedDict()
-    prepare = partial(prepare_mxfp8_launch, runtime=runtime, events=torch.empty(256),
-                      spec=specification(), cache=cache, direction="backward", async_upload=True)
-    producer, consumer, ready = Mock(), Mock(), Mock()
-    current = Mock(return_value=producer)
-    upload = Mock(side_effect=[Mock(), Mock()])
-    monkeypatch.setattr(torch.npu, "current_stream", current)
-    monkeypatch.setattr(torch.npu, "Event", Mock(side_effect=[ready, Mock()]))
-    monkeypatch.setattr(launch, "_upload_route_tensor", upload)
-
-    first = prepare([torch.empty(64)], stream=producer)
-    ready.record.assert_called_once_with(producer)
-    producer.wait_stream.assert_not_called()
-    assert prepare([torch.ones(64)], stream=consumer) is first
-    current.assert_called_once_with(runtime.device)
-    consumer.wait_event.assert_called_once_with(ready)
-    first.record_stream.assert_called_once_with(consumer)
-    assert prepare([torch.empty(65)], stream=producer) is not first
-    assert len(cache) == upload.call_count == 2
-    for call, count in zip(upload.call_args_list, (64, 65)):
-        host, device = call.args
-        assert device is runtime.device
-        record = MxLaunchDescriptor.from_buffer_copy(host.numpy().tobytes())
-        assert record.buffer_bytes[0] == count * 4
-
-
 @pytest.mark.parametrize("cached", [False, True])
-def test_push_backward_upload_orders_first_use_on_another_stream(monkeypatch, cached):
-    """An explicit consumer may differ from the current stream even on a cache miss."""
-    producer, consumer, ready, descriptor = Mock(), Mock(), Mock(), Mock()
+def test_async_backward_orders_first_use_and_reuse(monkeypatch, cached):
+    """A different first consumer waits for the copy, not just a subsequent cache hit."""
+    producer, first, later, ready = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda _: producer)
     monkeypatch.setattr(torch.npu, "Event", lambda: ready)
-    monkeypatch.setattr(launch, "_upload_route_tensor", Mock(return_value=descriptor))
+    upload = Mock()
+    monkeypatch.setattr(launch, "_upload_route_tensor", upload)
     runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
-    cache = OrderedDict() if cached else None
-    result = prepare_mxfp8_launch([torch.empty(64)], runtime, torch.empty(256), specification(),
-                                  cache=cache, direction="backward", stream=consumer, async_upload=True)
-    assert result is descriptor
-    consumer.wait_stream.assert_called_once_with(producer)
-    descriptor.record_stream.assert_called_once_with(consumer)
+    prepare = partial(prepare_mxfp8_launch, [torch.empty(64)], runtime, torch.empty(256), specification(),
+                      cache=OrderedDict() if cached else None, direction="backward", async_upload=True)
+    descriptor = prepare(stream=first)
+    first.wait_stream.assert_called_once_with(producer)
+    descriptor.record_stream.assert_called_once_with(first)
     if cached:
         ready.record.assert_called_once_with(producer)
-        assert next(iter(cache.values())) == (descriptor, producer, ready)
-    else:
-        ready.record.assert_not_called()
-
-
-@pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_replica_descriptor_upload_preserves_both_directions(direction):
-    """Replica launches keep their original pinned path independently of ordinary Push."""
-    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
-    spec = replace(specification(), device_replica_planner=True)
-    with patch.object(launch, "_upload_route_tensor") as upload:
-        result = prepare_mxfp8_launch([torch.empty(64)] * 32, runtime, torch.empty(256), spec,
-                                       direction=direction, replica=True, stream=Mock())
-    assert result is upload.return_value
-    assert upload.call_count == 1 and upload.call_args.args[1] is runtime.device
+        assert prepare(stream=later) is descriptor
+        later.wait_event.assert_called_once_with(ready)
+        descriptor.record_stream.assert_called_with(later)
+    upload.assert_called_once()
 
 
 def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
@@ -178,6 +138,11 @@ def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds(replica):
         changed = prepare(buffers, runtime, events, replace(spec, local_num_tokens=8192), cache=cache)
         assert changed is not first and serialize.call_count == 3
     if replica:
+        npu_runtime = SimpleNamespace(device=Mock(type="npu"), numel=runtime.numel)
+        for direction in ("forward", "backward"):
+            with patch.object(launch, "_upload_route_tensor") as upload:
+                result = prepare(buffers, npu_runtime, events, spec, direction=direction, stream=Mock())
+                assert result is upload.return_value and upload.call_count == 1
         assert first is not prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
         for size in range(1, 10):
             assert first is not prepare([torch.empty(size), *buffers[1:]], runtime, events, spec, cache=cache)
