@@ -26,6 +26,11 @@ hyper_multicore/_build/dependencies.lock.json):
   These four repositories use CANN Open Software License Agreement Version 2.0;
   their license texts are reproduced below.
 
+Engram device kernels:
+- hyper_multicore/ops/hyper_mega_engram/op_kernel/mega_engram.asc adapts
+  MaskedGate and MaskedGateGrad (Copyright (c) 2026 Huawei Technologies Co., Ltd.).
+  The CANN Open Software License Agreement Version 2.0 is reproduced below.
+
 Framework headers incorporated by compiling the Torch/SHMEM adapters:
 - PyTorch and torch-npu headers come from the selected framework installation.
 - pybind11 headers are supplied by Torch's include/pybind11 tree, not selected

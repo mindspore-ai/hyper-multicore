@@ -29,7 +29,7 @@ NPU 用例位于 `torch/`：
 - `test_*.py` 是 pytest 收集入口，负责环境准备、设备需求和启动 worker。
 - `_test_*.py` 是实际设备 worker，负责创建输入、执行算子和断言；由 launcher 指定运行。
 - `shmem/` 按相同方式组织通信测试。
-- `benchmark_mega_mhc.py` 和 `benchmark_mega_mhc_grad.py` 是独立精度对照脚本，
+- `benchmark_mega_mhc.py`、`benchmark_mega_mhc_grad.py` 和 [MegaEngram 全尺寸基准](../docs/mega_engram.md#精度与性能验证)是独立对照脚本，
   不属于 pytest 自动收集的套件。运行 `pytest tests/torch` 不会执行它们。
 
 launcher 及其顶层导入必须保持轻量，不导入 Torch、torch-npu 或 HyperMulticore。
@@ -143,6 +143,7 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令直接运行�
 
 | 入口 | 需要的 NPU | 主要覆盖 |
 | --- | --- | --- |
+| [test_mega_engram.py](torch/test_mega_engram.py) | 1 | 分块投影、掩码门控、相消与近零校正、四项梯度 |
 | [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图、符号解析并发和 Tensor dump |
 | [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
