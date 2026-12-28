@@ -14,7 +14,7 @@
 # ============================================================================
 """Immutable launch bounds must not retain a previous invocation's operands."""
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 import ctypes
@@ -24,6 +24,9 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
+from hyper_multicore import MegaMoeExperts
+from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
@@ -80,6 +83,28 @@ def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, d
     descriptor.record_stream.assert_called_once_with(consumer)
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_async_backward_orders_first_use_and_reuse(monkeypatch, cached):
+    """A different first consumer waits for the copy, not just a subsequent cache hit."""
+    producer, first, later, ready = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: producer)
+    monkeypatch.setattr(torch.npu, "Event", lambda: ready)
+    upload = Mock()
+    monkeypatch.setattr(launch, "_upload_route_tensor", upload)
+    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+    prepare = partial(prepare_mxfp8_launch, [torch.empty(64)], runtime, torch.empty(256), specification(),
+                      cache=OrderedDict() if cached else None, direction="backward", async_upload=True)
+    descriptor = prepare(stream=first)
+    first.wait_stream.assert_called_once_with(producer)
+    descriptor.record_stream.assert_called_once_with(first)
+    if cached:
+        ready.record.assert_called_once_with(producer)
+        assert prepare(stream=later) is descriptor
+        later.wait_event.assert_called_once_with(ready)
+        descriptor.record_stream.assert_called_with(later)
+    upload.assert_called_once()
+
+
 def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
     """Keep live descriptors valid after cache eviction."""
     cache=OrderedDict()
@@ -113,6 +138,11 @@ def test_cache_hit_avoids_reserializing_but_tracks_changed_bounds(replica):
         changed = prepare(buffers, runtime, events, replace(spec, local_num_tokens=8192), cache=cache)
         assert changed is not first and serialize.call_count == 3
     if replica:
+        npu_runtime = SimpleNamespace(device=Mock(type="npu"), numel=runtime.numel)
+        for direction in ("forward", "backward"):
+            with patch.object(launch, "_upload_route_tensor") as upload:
+                result = prepare(buffers, npu_runtime, events, spec, direction=direction, stream=Mock())
+                assert result is upload.return_value and upload.call_count == 1
         assert first is not prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
         for size in range(1, 10):
             assert first is not prepare([torch.empty(size), *buffers[1:]], runtime, events, spec, cache=cache)
@@ -316,8 +346,8 @@ def test_capability_rechecks_only_failures(monkeypatch, name):
     require.cache_clear()
     provider, capability = SimpleNamespace(), Mock(side_effect=[False, True])
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[25, 34, 34, 34]))
-    with pytest.raises(RuntimeError, match="expected 34, found 25"):
+    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[34, 35, 35, 35]))
+    with pytest.raises(RuntimeError, match="expected 35, found 34"):
         require(name)
     with pytest.raises(RuntimeError, match="provider lacks"):
         require(name)
@@ -403,7 +433,7 @@ def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch
     require.cache_clear()
     provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 35)
     try:
         with pytest.raises(RuntimeError, match="command staging"):
             require("indexed_replica")
@@ -443,3 +473,129 @@ def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, 
                                                        retain_backward=True)
     prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
     assert result == (plan, prepare.return_value, None, 0)
+
+
+def _ordinary_push_buffers(local_rows, capacity, stable):
+    """Exercise the real private allocations with shape-only tensors and a symmetric dispatch buffer."""
+    spec = replace(specification(), receive_capacity=capacity)
+    route = SimpleNamespace(forward_preparation=None, indexed_dispatch=False,
+                            metadata=SimpleNamespace(expert_capacity=max(1, local_rows),
+                                                     plan_tokens=spec.local_num_tokens))
+    dispatch = torch.empty((capacity, spec.hidden_size), device="meta", dtype=torch.bfloat16)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
+    resources = SimpleNamespace(plan_for_capacity=Mock(return_value=plan),
+                                workspace=SimpleNamespace(expert_buffer=dispatch))
+    executor = execution.MXFP8Execution(resources, stable_recompute_shapes=stable)
+    rows = dispatch[:spec.local_num_tokens]
+    # pylint: disable-next=protected-access
+    _, prepared, _, _ = executor._prepare_forward_plan(route, resources, spec, capacity, rows, True)
+    resources.plan_for_capacity.assert_called_once_with(capacity, rows.device, tokens=spec.local_num_tokens,
+                                                       shared_tilings=None, retain_backward=True)
+    assert prepared.dispatch is dispatch
+    return [prepared.dispatch, *prepared.x, *prepared.activation, prepared.up, prepared.down]
+
+
+@pytest.mark.parametrize("local_rows,expected", [(0, 128), (4065, 4096), (4096, 4096), (4097, 4224)])
+def test_stable_recompute_shapes_survive_workspace_growth(local_rows, expected):
+    """Replaying the same route preserves private shapes while the dispatch storage grows."""
+    first = _ordinary_push_buffers(local_rows, 4224, True)
+    replay = _ordinary_push_buffers(local_rows, 7168, True)
+    assert first[0].shape[0] == 4224 and replay[0].shape[0] == 7168
+    assert first[-2].shape[0] == first[-1].shape[0] == expected
+    assert [buf.shape for buf in first[1:]] == [buf.shape for buf in replay[1:]]
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_dynamic_push_launch_cache_reuses_buckets_and_rebuilds_evicted_bounds(stable):
+    """Hit within a bucket and serialize exact byte bounds after growth or LRU eviction."""
+    cache = OrderedDict()
+    spec = replace(specification(), receive_capacity=8192)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    events = torch.empty(256, dtype=torch.uint8)
+
+    def _submit(local_rows):
+        buffers = _ordinary_push_buffers(local_rows, spec.receive_capacity, stable)
+        descriptor = prepare_mxfp8_launch(buffers, runtime, events, spec, cache=cache)
+        record = MxLaunchDescriptor.from_buffer_copy(descriptor.numpy().tobytes())
+        assert record.buffer_count == len(buffers)
+        assert list(record.buffer_bytes[:len(buffers)]) == [buf.numel() * buf.element_size() for buf in buffers]
+        return descriptor
+
+    with patch.object(launch, "serialize_mx_launch_metadata", wraps=launch.serialize_mx_launch_metadata) as serialize:
+        first = _submit(4096)
+        second = _submit(4097)
+        assert (second is not first) == stable
+        for _ in range(2):
+            for rows in range(4096, 4106):
+                assert _submit(rows) is (first if rows == 4096 else second)
+        assert serialize.call_count == (2 if stable else 1)
+        # Eight fresh buckets evict both original entries. Default Push retains a single high-water key.
+        for offset in range(8):
+            _submit(4225 + offset * 128)
+        assert len(cache) == (8 if stable else 1)
+        assert (_submit(4096) is not first) == stable
+        assert serialize.call_count == (11 if stable else 1)
+
+
+def _push_layer(precision):
+    return MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=8, top_k=2, precision=precision,
+                          tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))
+
+
+@pytest.mark.parametrize("precision", ["mxfp8", "block_fp8"])
+def test_stable_recompute_shapes_is_per_invocation(precision):
+    """Only a stable MXFP8 backward uploads asynchronously, even on a shared execution backend."""
+    stream = Mock()
+    # Force a miss for each invocation so cached descriptors cannot hide a change in upload policy.
+    resources = SimpleNamespace(launch_cache=None, workspace=SimpleNamespace(lease_stream=stream))
+    invocation = nullcontext((None, None, resources, None))
+    with (closing(_push_layer(precision)) as layer, patch.object(layer, "_prepare_invocation", return_value=invocation),
+          patch.object(backend, "execute_mxfp8_experts") as execute):
+        # Both public formats resolve to the same MXFP8 schedule.
+        # pylint: disable-next=protected-access
+        config = layer._resource_group.specification
+        assert layer.precision == precision and config["precision"] == "mxfp8"
+        spec = SimpleNamespace(**config, rank_id=0, num_cube_cores=32, indexed_home_experts=0)
+        if precision == "mxfp8":
+            layer(None, None, None, expert_weights=(None, None), stable_recompute_shapes=True)
+        layer(None, None, None, expert_weights=(None, None))
+        runners = [call.args[4] for call in execute.call_args_list]
+        expected_modes = [True, False] if precision == "mxfp8" else [False]
+        assert [runner.stable_recompute_shapes for runner in runners] == expected_modes
+        runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+        plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
+        with (patch.object(torch.npu, "current_stream", return_value=stream),
+              patch.object(execution, "mx_profile_capture_enabled", return_value=False),
+              patch.object(execution, "launch_mxfp8_experts") as submit,
+              patch.object(launch, "_upload_route_tensor") as upload, patch.object(torch.Tensor, "to") as copy):
+            for runner in runners:
+                for direction in ("forward", "backward"):
+                    # pylint: disable-next=protected-access
+                    runner._launch([torch.empty(64)], plan, torch.empty(256), direction=direction)
+                    expected = upload if runner.stable_recompute_shapes and direction == "backward" else copy
+                    assert submit.call_args.args[4] is expected.return_value
+
+
+@pytest.mark.parametrize("precision,overrides,planner", [
+    ("bf16", {}, None),
+    ("block_fp8", {}, None),
+    ("mxfp8", {"dispatch_mode": "pull"}, None),
+    ("mxfp8", {"route_mode": "bounded_device"}, None),
+    ("mxfp8", {"compute_split": 128}, None),
+    ("mxfp8", {"fuse_token_permute": True}, None),
+    ("mxfp8", {}, object()),
+])
+def test_stable_recompute_shapes_rejects_unsupported_paths_before_binding(precision, overrides, planner):
+    """Validate the effective execution mode before acquiring any shared resource."""
+    # pylint: disable-next=protected-access
+    with (closing(_push_layer(precision)) as layer, patch.dict(layer._resource_group.specification, overrides),
+          patch.object(layer, "_planner", planner), patch.object(layer, "_prepare_invocation") as prepare):
+        with pytest.raises(ValueError, match="ordinary whole-expert MXFP8 exact Push"):
+            layer(None, None, None, expert_weights=(None, None), stable_recompute_shapes=True)
+        prepare.assert_not_called()
+
+
+def test_stable_recompute_shapes_requires_boolean():
+    """Avoid accepting a truthy non-boolean as an opt-in."""
+    with closing(_push_layer("mxfp8")) as layer, pytest.raises(TypeError, match="stable_recompute_shapes"):
+        layer(None, None, None, expert_weights=(None, None), stable_recompute_shapes=1)

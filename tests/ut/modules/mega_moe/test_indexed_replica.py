@@ -22,7 +22,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+from hyper_multicore import (
+    MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SiTUGLUParameters, SwiGLUParameters,
+)
 from hyper_multicore.experimental import (
     HotReplicaPlanner, MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
@@ -63,11 +65,11 @@ def _replica_options(**overrides):
     return replace(tuning, **overrides)
 
 
-def _replica_layer(tuning, *, preweight=True, reduction=None, **kwargs):
+def _replica_layer(tuning, *, preweight=True, reduction=None, shared_width=1792, **kwargs):
     with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=32):
         return _InspectableExperts(
             hidden_size=3584, intermediate_size=1792, num_experts=256, top_k=8, precision="mxfp8",
-            shared_intermediate_size=1792, tuning_options=tuning,
+            shared_intermediate_size=shared_width, tuning_options=tuning,
             numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=preweight, token_reduction=reduction,
                                                     partial_weight_grad_dtype="float32"),
             **kwargs)
@@ -125,14 +127,18 @@ def test_replica_keeps_base_transport(monkeypatch, options, preweight, engine):
 
 @pytest.mark.parametrize("fusion", [None, True, False])
 @pytest.mark.parametrize("dy,replay", [("bf16", "bf16"), ("bf16", "mxfp8"), ("mxfp8", "bf16"), ("mxfp8", "mxfp8")])
-def test_moon_indexed_push(monkeypatch, fusion, dy, replay):
+@pytest.mark.parametrize("activation", [None, SiTUGLUParameters(beta=4.0, linear_beta=25.0)])
+def test_moon_indexed_push(monkeypatch, fusion, dy, replay, activation):
     """Keep the MoonEP reservation and one serial reduction segment, even for ragged inputs."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     tuning = _replica_options(expert_placement=MoonEPPlanner(), forward_dispatch_dtype="mxfp8",
                               backward_dispatch_dtype=dy, input_replay_dtype=replay, fuse_route_metadata=fusion)
-    policy = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
-    with closing(_replica_layer(tuning, recompute_options=policy)) as layer:
+    shared_width = 1792 if activation is None else None
+    policy = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full" if shared_width else "none")
+    with closing(_replica_layer(tuning, activation=activation, shared_width=shared_width,
+                                recompute_options=policy)) as layer:
         config = layer.specification
+        assert config["shared_intermediate_size"] == shared_width
         assert config["replica_slots_per_rank"] == 8 and config["max_receive_rows"] == 66552
         assert config["receive_percent"] == 200 and config["device_route_receive_factor"] is None
         assert config["fuse_route_metadata"] is (fusion is not False)
@@ -145,6 +151,7 @@ def test_moon_indexed_push(monkeypatch, fusion, dy, replay):
               patch.object(spec_module, "get_device_core_spec", return_value=cores),
               patch.object(spec_module, "query_npu_arch", return_value=3510)):
             spec = spec_module.bind_mega_moe_spec(config, SimpleNamespace(device=None, dtype=torch.bfloat16))
+        assert spec.activation_parameters == (SwiGLUParameters() if activation is None else activation)
         assert spec.indexed_moonep and spec.recompute == policy
         assert _reduction_span(spec, torch.empty(129 * 8)) == 129 * 8
 

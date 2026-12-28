@@ -22,7 +22,7 @@ class MegaMoeRecomputeOptions:
     """Discard routed input/activation axes or shared activation axes until backward.
 
     Permute recompute repeats token expansion, Dispatch and input column quantization.
-    Activation recompute repeats SwiGLU and quantization from retained FC1 output.
+    Activation recompute repeats the selected GLU and quantization from retained FC1 output.
     Routed replay does not run FC1/FC2. The shared mode selects retained activations
     (none), SwiGLU and quantization replay (activation), or shared FC1 and activation
     replay (full). Full uses the current forward weight axis. No replay retains a

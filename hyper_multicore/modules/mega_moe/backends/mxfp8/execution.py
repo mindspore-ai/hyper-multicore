@@ -29,7 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
-from ...spec import _COMMUNICATION_SPLIT
+from ...spec import _COMMUNICATION_SPLIT, _align_capacity
 
 
 @dataclass(frozen=True)
@@ -439,10 +439,12 @@ class MXFP8Execution:
 
     replica = False
 
-    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings: Any = None) -> None:
+    def __init__(self, resources: Any, *, nograd_no_clone: bool = True, shared_tilings: Any = None,
+                 stable_recompute_shapes: bool = False) -> None:
         """Bind the execution to the backend resources for this invocation."""
         self.resources = resources
         self.nograd_no_clone = nograd_no_clone
+        self.stable_recompute_shapes = stable_recompute_shapes
         self.shared_tilings = shared_tilings
         self.binding = None
         self._profile_scope = None
@@ -467,6 +469,9 @@ class MXFP8Execution:
         """Bind the operand layout before either the diagnostic or normal launch."""
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache,
                                  direction=direction, replica=self.replica)
+        if self.stable_recompute_shapes and direction == "backward":
+            # Per-invocation row counts can change the backward descriptor on every call.
+            prepare_launch = partial(prepare_launch, async_upload=True)
         if self.replica:
             extra = len(runtime.host.shared_buffer_names) + 2 * runtime.host.replica_replay
             if extra:
@@ -654,6 +659,10 @@ class MXFP8Execution:
             if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
                     and spec.compute_split is None):
                 capacity = route.metadata.expert_capacity
+            elif self.stable_recompute_shapes:
+                # Keep the symmetric transport and plan. A later layer can grow
+                # the workspace before this exact route is replayed.
+                capacity = _align_capacity(route.metadata.expert_capacity)
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,
                                                 save_x_columns=plan.forward.host.save_x_columns)
             events = None

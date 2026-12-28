@@ -44,6 +44,8 @@ assert SiTUGLUParameters(beta=1.0).linear_beta == 0.0
 assert options.apply_probs_before_fc2 is False
 assert 'torch_npu' not in sys.modules
 assert 'hyper_multicore.modules.mega_moe.module' not in sys.modules
+assert 'hyper_multicore.modules.mega_moe.backends.mxfp8.activation' not in sys.modules
+assert 'hyper_multicore.tasks.quantization_mxfp8' not in sys.modules
 """
         result = subprocess.run(
             [sys.executable, "-c", code], check=False, capture_output=True, text=True,

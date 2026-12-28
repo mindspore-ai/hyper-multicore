@@ -177,6 +177,7 @@ class _MXResources(_MegaMoeExecutionResources):
         # Capability rejection participates in the common construction collective.
         if self.spec.architecture != 3510:
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
+        require_mxfp8_backend()
         if self.spec.device_replica_planner:
             self._check_replica_backend()
             return
@@ -184,7 +185,6 @@ class _MXResources(_MegaMoeExecutionResources):
             validate_token_wave_device(self.spec)
         if self.spec.reduction_cores and self.spec.num_experts - 1 > 2**24:
             raise ValueError("expert_order_fp32 requires expert IDs exactly representable in FP32")
-        require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
 
@@ -357,11 +357,13 @@ def forward(
     shared_tilings: SharedMatmulTilings | None = None,
     weight_grad_buffers: Callable | None = None,
     routed_up_offload: Callable | None = None,
+    stable_recompute_shapes: bool = False,
 ) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
     execution = MXFP8Execution(resources, nograd_no_clone=module.nograd_no_clone,
-                               shared_tilings=shared_tilings)
+                               shared_tilings=shared_tilings,
+                               stable_recompute_shapes=stable_recompute_shapes)
     args = (hidden_states, route, topk_weights, weights, execution)
     extras = {}
     if weight_grad_buffers is not None:

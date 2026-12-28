@@ -18,7 +18,6 @@ from hashlib import sha256
 from itertools import chain
 from typing import Any
 
-from hyper_multicore.modules.mega_moe.numerics import validate_mxfp8_activation
 from hyper_multicore.scheduler.config import (ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, TaskAiCoreType,
     TaskDescC, TaskSplitValue, TaskType,
     event_pair, init_task_split_value, configure_ready_handshake, validate_runtime_config)
@@ -29,11 +28,12 @@ from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType, Shm
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
 from hyper_multicore.tasks.quantization_mxfp8 import (MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
-from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
+from .activation import prepare_activation
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
+from .diagnostics import activation_stage_name
 from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
 from ...probability_abi import MX_REPLICA_POSITION_FORWARD, MX_REPLICA_POSITION_BACKWARD
@@ -158,6 +158,7 @@ def declare_received_scale(dispatch, scale, mode):
 def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
                  inputs: list[int], outputs: list[int], fill: Any, workers: int,
                  op_type: OpType = OpType.GMM, *, diagnostic_parameter_position=None) -> None:
+    label = activation_stage_name(name, fill.activation) if isinstance(fill, Mxfp8QuantFillConfig) else None
     graph.add_op(OperatorNode(
         name=name, op_type=op_type, inputs=[specs[index] for index in inputs],
         outputs=[specs[index] for index in outputs], param_positions=inputs + outputs,
@@ -165,6 +166,7 @@ def _add_compute(graph: ComputeGraph, name: str, specs: dict[int, TensorSpec],
             split_inputs=None, split_output_dims=[0] * len(outputs),
             task_num_fn=lambda tsv: tsv.single_rank_expert_num * workers,
         ), tiling_position=-1, fill_config=fill, diagnostic_parameter_position=diagnostic_parameter_position,
+        diagnostic_stage_name=label,
     ))
 
 
@@ -406,7 +408,7 @@ def _bind_indexed_guest(fill, home, forward, name):
         fill.guest_weights = (home, port, port + 1, base + 4)
 
 
-def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
+def _populate_routed_graph(graph, spec, specs, gmms, quants, activation, forward, quantize_source,
                            requantize_dy, wave_replay, overlap_weights, independent_activation, save_x_columns):
     """Build the routed DAG while preserving tensor slots and runtime ordering."""
     wave_rows = spec.compute_split
@@ -418,7 +420,7 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
         if kind == MX_QUANT_TASK:
             fill = Mxfp8QuantFillConfig(kind, columns, vectors, first, quants)
         else:
-            fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, clamp_bits)
+            fill = Mxfp8SwiGLUFillConfig(kind, columns, vectors, first, quants, activation)
         if spec.apply_probs_before_fc2 and kind != MX_QUANT_TASK:
             fill.probability_position, fill.origin_position = probability_positions(forward)
             fill.probability_stride = probability_stride(spec)
@@ -650,9 +652,7 @@ def _validate_wave_mode(spec):
 
 def _configure_routed_execution(spec, forward, wave_rows, retain_backward):
     """Select payload quantization, Wave replay and the routed event capacity."""
-    activation_parameters = spec.activation_parameters
-    validate_mxfp8_activation(activation_parameters)
-    clamp_bits = encode_activation_bound(activation_parameters.clamp_limit, name="clamp_limit")
+    activation = prepare_activation(spec.activation_parameters, shared=spec.shared_intermediate_size is not None)
     transport_dtype = spec.forward_dispatch_dtype if forward else spec.backward_dispatch_dtype
     quantize_source = transport_dtype == "mxfp8"
     requantize_dy = not forward and quantize_source
@@ -668,7 +668,7 @@ def _configure_routed_execution(spec, forward, wave_rows, retain_backward):
                            compute_stages=compute_stages,
                            replay_events=spec.num_experts + spec.local_experts if wave_replay else 0,
                            dispatch_mode=spec.dispatch_mode)
-    return clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns
+    return activation, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns
 
 
 def _shared_row_layout(spec, has_shared_expert, shared_tilings, forward):
@@ -790,7 +790,7 @@ def build_mxfp8_runtime(
     _validate_wave_mode(spec)
     wave_rows = spec.compute_split
     epilogue = spec.fuse_backward_epilogue and not forward
-    clamp_bits, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns = (
+    activation, quantize_source, requantize_dy, wave_replay, wave_push, values, save_x_columns = (
         _configure_routed_execution(spec, forward, wave_rows, retain_backward)
     )
     has_shared_expert = include_shared and spec.shared_intermediate_size is not None
@@ -803,7 +803,7 @@ def build_mxfp8_runtime(
     _add_transport(graph, specs, forward=forward, dispatch_split=spec.dispatch_split,
                    combine_split=spec.combine_split, quantize_source=quantize_source)
     predecessors, routed_names, replay_slot = _populate_routed_graph(
-        graph, spec, specs, gmms, quants, clamp_bits, forward, quantize_source,
+        graph, spec, specs, gmms, quants, activation, forward, quantize_source,
         requantize_dy, wave_replay, overlap_weights, independent_activation, save_x_columns,
     )
     glist, qtable = (6, 26) if forward else (19, 32)
@@ -812,7 +812,7 @@ def build_mxfp8_runtime(
     shared_candidate_ops = frozenset()
     if has_shared_expert:
         shared_buffers, shared_candidate_ops, shared_scratch_bytes = add_shared_expert(
-            graph, spec, forward, specs, specs[qtable], bmms, quants, clamp_bits, shared_tilings,
+            graph, spec, forward, specs, specs[qtable], bmms, quants, activation, shared_tilings,
             head_only=head_only,
         )
     restore_workers = _restore_worker_count(spec, epilogue, overlap_weights)

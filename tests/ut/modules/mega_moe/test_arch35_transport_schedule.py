@@ -14,11 +14,14 @@
 # ============================================================================
 """Check complete real expert DAGs and QP0 ownership without device execution."""
 from dataclasses import replace
+import struct
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from hyper_multicore import SiTUGLUParameters, SwiGLUParameters
+from hyper_multicore.diagnostics.common.graph import operator_stage_name
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
 from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_graph
 from hyper_multicore.modules.mega_moe.backends.mxfp8.replica_input_pipeline import fuse_replica_input_replay
@@ -267,6 +270,42 @@ def test_segmented_dispatch_has_no_prefix_dependencies(forward):
     assert "mx_guest_bands" not in run.config.schedule_info
     with pytest.raises(ValueError, match="unsplit"):
         replica_graph.build_mxfp8_runtime(spec, forward=forward, home_experts=6, guest_bands=True, stripe=False)
+
+
+@pytest.mark.parametrize("activation, error", [
+    (SwiGLUParameters(clamp_limit=3., clamp_after_silu=True), "clamp only before SiLU"),
+    (SiTUGLUParameters(beta=1.e-40), "beta and its reciprocal"),
+    (SiTUGLUParameters(beta=4., linear_beta=1.e38), "linear_beta and its reciprocal"),
+    (None, "MXFP8 requires SwiGLU or SiTUGLU"),
+])
+def test_mx_graphs_reject_invalid_activation(activation, error):
+    """Direct graph construction must enforce the same bounds on both schedules."""
+    routed = replace(_mx_spec(8, "push"), activation_parameters=activation)
+    replica = replace(_replica_spec(8), activation_parameters=activation)
+    with pytest.raises(ValueError, match=error):
+        build_mxfp8_runtime(routed, forward=True)
+    with pytest.raises(ValueError, match=error):
+        replica_graph.build_mxfp8_runtime(replica, forward=False, home_experts=6, guest_bands=True, stripe=True)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_replica_situ_descriptors(weighted):
+    """Guest and home activations, including replay, carry both bounds without changing row waves."""
+    spec = replace(_replica_spec(8), num_experts=80, apply_probs_before_fc2=weighted,
+                   activation_parameters=SiTUGLUParameters(beta=4., linear_beta=25.),
+                   recompute=MegaMoeRecomputeOptions(activation=True))
+    for forward in (False, True):
+        runtime = replica_graph.build_mxfp8_runtime(spec, forward=forward, home_experts=8, guest_bands=True,
+                                                    stripe=True)
+        stage = 'swiglu_quant' if forward else 'swiglu_grad_quant'
+        assert operator_stage_name(runtime.graph.get_op(stage)) == ('SiTUGLUQuant' if forward else 'SiTUGLUGradQuant')
+        records = list(struct.iter_unpack('<IHH8IfIIfIf', runtime.quant_descriptors))
+        assert {r[9] for r in records} == ({143, 145} if forward else {143, 145, 146})
+        for r in records:
+            activated = r[9] != 143
+            assert (r[14], r[16]) == ((4., 25.) if activated else (0., 0.))
+            assert bool(r[12]) == (weighted and activated)
+            assert r[1] == (6 if activated else 2) + 2 * bool(r[15]) + bool(r[12])
 
 
 @pytest.mark.parametrize("dispatch,bands", [("push", True), ("push", False), ("pull", False)])

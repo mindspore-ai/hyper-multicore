@@ -1,0 +1,287 @@
+--- a/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
++++ b/activation/swiglu_group_quant_with_dual_axis/op_kernel/arch35/swiglu_group_quant_mx_kernel.h
+@@ -25,6 +25,7 @@
+ #define FLOAT_OVERFLOW_MODE_CTRL 60
+ 
+ #include "kernel_operator.h"
++#include "common/mega_moe/adapters/arch35/quantization/situ_mxfp8.h"
+ #include "kernel_tiling/kernel_tiling.h"
+ #include "../../inc/platform.h"
+ #include "../../inc/kernel_utils.h"
+@@ -187,7 +188,7 @@
+     __aicore__ inline SwigluGroupQuantMxKernel(const SwigluGroupQuantMxTilingData* tilingData, TPipe* pipe,
+                                                float clampLimit = 0.0F, float alpha = 1.0F, float bias = 0.0F,
+                                                uint32_t flags = 0U, uint32_t weightType = 2U,
+-                                               int64_t logicalBlockIndex = -1)
++                                               int64_t logicalBlockIndex = -1, float beta = 0.0f, float linearBeta = 0.0f)
+         : tilingData_(tilingData),
+           pipe_(pipe),
+           clampLimit_(clampLimit),
+@@ -195,7 +196,7 @@
+           bias_(bias),
+           flags_(flags),
+           weightType_(weightType),
+-          logicalBlockIndex_(logicalBlockIndex){};
++          logicalBlockIndex_(logicalBlockIndex), situBeta_(beta), situLinearBeta_(linearBeta){};
+     __aicore__ inline ~SwigluGroupQuantMxKernel()
+     {
+         if (shareOrigin_) {
+@@ -231,9 +232,10 @@
+     __aicore__ inline void ComputeSwiglu(uint16_t dataLen, uint16_t blockCount, __ubuf__ xDtype* actAddr,
+                                          __ubuf__ xDtype* gateAddr, __ubuf__ xDtype* swigluOutAddr,
+                                          uint32_t alignDim1Out);
+-    template <bool packedTile = false>
++    template <bool packedTile, bool useSiTU>
+     __aicore__ inline void ComputeSwigluFullTile(__ubuf__ xDtype* actAddr, __ubuf__ xDtype* gateAddr,
+-                                                 __ubuf__ xDtype* swigluOutAddr, uint16_t rows = DOUBLE_BLOCK_SIZE);
++                                                 __ubuf__ xDtype* swigluOutAddr, uint16_t rows,
++                                                 uint16_t validCols = ONCE_ROW_LEN);
+     template <typename weightDtype, bool hasWeight, bool outputOrigin>
+     __aicore__ inline void ApplyWeightAndSaveOrigin(const LocalTensor<xDtype>& activation,
+                                                     const LocalTensor<xDtype>& origin,
+@@ -296,6 +298,7 @@
+     // base variables
+     bool writeRowOutput_ = true;
+     int64_t logicalBlockIndex_ = -1;
++    float situBeta_, situLinearBeta_;
+     int64_t blockIdx_ = 0;
+     bool packed384_ = false;
+     int64_t ubRowLen_ = 0;        // 256 normally; 384 for packed tiles
+@@ -701,8 +704,19 @@
+         actAddr = (__ubuf__ xDtype*)xLocal[inHalfSize_].GetPhyAddr();
+         gateAddr = (__ubuf__ xDtype*)xLocal.GetPhyAddr();
+     }
+-    if (validCols == ubRowLen_ && realRows == ubRowCount_) {
+-        ComputeSwigluFullTile<false>(actAddr, gateAddr, swigluAddr);
++    // Only SiTUGLU needs the vector path on partial tiles. Keep SwiGLU's masked tail.
++    if ((validCols == ubRowLen_ && realRows == ubRowCount_) ||
++        (!hasClamp && situBeta_ > 0.0f && validCols % VF_LEN_FP32 == 0)) {
++        if (validCols < ubRowLen_) {
++            // Quantization scans whole UB rows. Keep padding in its own vector loop.
++            PadZeroM(swigluAddr, static_cast<uint32_t>(realRows * ubRowLen_));
++            PipeBarrier<PIPE_V>();
++        }
++        if (!hasClamp && situBeta_ > 0.0f) {
++            ComputeSwigluFullTile<false, true>(actAddr, gateAddr, swigluAddr, realRows, validCols);
++        } else {
++            ComputeSwigluFullTile<false, false>(actAddr, gateAddr, swigluAddr, realRows, validCols);
++        }
+     } else {
+         ComputeSwiglu(static_cast<uint16_t>(validCols), static_cast<uint16_t>(realRows), actAddr, gateAddr, swigluAddr,
+                       alignedCols);
+@@ -738,7 +752,11 @@
+             actAddr += ubRowLen_;
+         }
+         const uint16_t chunkRows = static_cast<uint16_t>(realRows - row < BLOCK_SIZE ? realRows - row : BLOCK_SIZE);
+-        ComputeSwigluFullTile<true>(actAddr, gateAddr, swigluAddr + row * ubRowLen_, chunkRows);
++        if (!hasClamp && situBeta_ > 0.0f) {
++            ComputeSwigluFullTile<true, true>(actAddr, gateAddr, swigluAddr + row * ubRowLen_, chunkRows);
++        } else {
++            ComputeSwigluFullTile<true, false>(actAddr, gateAddr, swigluAddr + row * ubRowLen_, chunkRows);
++        }
+         inQueue_.template FreeTensor(xLocal);
+     }
+ }
+@@ -968,21 +986,24 @@
+ // preserving the common path's SwiGLU arithmetic and output layout.
+ template <typename xDtype, typename y1Dtype, uint64_t mode, AscendC::RoundMode roundMode, uint64_t scaleAlg,
+           uint64_t isGroupIdx, bool hasAttrs, bool hasClamp, typename SecondAxisPolicy>
+-template <bool packedTile>
++template <bool packedTile, bool useSiTU>
+ __aicore__ inline void
+ SwigluGroupQuantMxKernel<xDtype, y1Dtype, mode, roundMode, scaleAlg, isGroupIdx, hasAttrs, hasClamp,
+                          SecondAxisPolicy>::ComputeSwigluFullTile(__ubuf__ xDtype* actAddr, __ubuf__ xDtype* gateAddr,
+-                                                                  __ubuf__ xDtype* swigluOutAddr, uint16_t rows)
+-{
+-    const uint16_t fullTileRows = packedTile ? rows : static_cast<uint16_t>(DOUBLE_BLOCK_SIZE);
++                                                                  __ubuf__ xDtype* swigluOutAddr, uint16_t rows,
++                                                                  uint16_t validCols)
++{
+     constexpr uint32_t fullTileCols = packedTile ? PACKED_COLS : ONCE_ROW_LEN;
+-    constexpr uint32_t inputRowStride = packedTile ? DIGIT_TWO * fullTileCols : fullTileCols;
++    const uint32_t inputRowStride = packedTile ? DIGIT_TWO * fullTileCols : validCols;
+     static_assert(fullTileCols % VF_LEN_FP32 == 0,
+                   "The full-tile column count must contain an integral number of vector registers");
+-    constexpr uint16_t fullTileVfs = static_cast<uint16_t>(fullTileCols / VF_LEN_FP32);
++    const uint16_t validVfs = (packedTile ? fullTileCols : validCols) / VF_LEN_FP32;
+     float clampLimit = clampLimit_;
+     float alpha = alpha_;
+     float bias = bias_;
++    const float beta = useSiTU ? situBeta_ : 0.0f, linearBeta = useSiTU ? situLinearBeta_ : 0.0f;
++    const float invBeta = beta > 0.0f ? 1.0f / beta : 0.0f;
++    const float invLinearBeta = linearBeta > 0.0f ? 1.0f / linearBeta : 0.0f;
+ 
+     __VEC_SCOPE__
+     {
+@@ -998,16 +1019,21 @@
+         Reg::RegTensor<xDtype> outTReg;
+         Reg::MaskReg mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+ 
+-        for (uint16_t row = 0; row < fullTileRows; row++) {
+-            for (uint16_t vf = 0; vf < fullTileVfs; vf++) {
++        for (uint16_t row = 0; row < rows; row++) {
++            for (uint16_t vf = 0; vf < validVfs; vf++) {
+                 Reg::AddrReg srcOffset = Reg::CreateAddrReg<xDtype>(row, inputRowStride, vf, VF_LEN_FP32);
+                 Reg::LoadAlign<xDtype, Reg::LoadDist::DIST_UNPACK_B16>(vregAct, actAddr, srcOffset);
+                 Reg::LoadAlign<xDtype, Reg::LoadDist::DIST_UNPACK_B16>(vregGate, gateAddr, srcOffset);
+                 Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(vregActF, vregAct, mask);
+                 Reg::Cast<float, xDtype, CAST_X_TO_FP32_ZERO>(vregGateF, vregGate, mask);
+-                SwigluGroupQuantAxis1::ActivationCoreWithScratch<xDtype, hasClamp, hasAttrs>(
+-                    outFReg, vregActF, vregGateF, negReg, expReg, addsReg, sigmoidReg, vregGateF, mask, clampLimit,
+-                    alpha, bias);
++                if constexpr (useSiTU) {
++                    MulticoreMx::Situ::Forward(outFReg, vregActF, vregGateF, mask,
++                                               beta, invBeta, linearBeta, invLinearBeta);
++                } else {
++                    SwigluGroupQuantAxis1::ActivationCoreWithScratch<xDtype, hasClamp, hasAttrs>(
++                        outFReg, vregActF, vregGateF, negReg, expReg, addsReg, sigmoidReg, vregGateF, mask, clampLimit,
++                        alpha, bias);
++                }
+                 Reg::Cast<xDtype, float, CAST_FP32_TO_FP16_BF16>(outTReg, outFReg, mask);
+                 Reg::AddrReg outOffset = Reg::CreateAddrReg<xDtype>(row, fullTileCols, vf, VF_LEN_FP32);
+                 Reg::StoreAlign<xDtype, Reg::StoreDist::DIST_PACK_B32>(swigluOutAddr, outTReg, outOffset, mask);
+--- a/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
++++ b/activation/swiglu_backward_group_quant_with_dual_axis/op_kernel/arch35/swiglu_backward_group_quant_with_dual_axis_regbase.h
+@@ -19,6 +19,7 @@
+ #define FLOAT_OVERFLOW_MODE_CTRL 60
+ 
+ #include "kernel_operator.h"
++#include "common/mega_moe/adapters/arch35/quantization/situ_mxfp8.h"
+ #include "lib/reduce/reduce.h"
+ #include "kernel_tiling/kernel_tiling.h"
+ #include "../../inc/platform.h"
+@@ -82,8 +83,8 @@
+ public:
+     __aicore__ inline SwigluBackwardGroupQuantWithDualAxisMxBase(
+         const SwigluBackwardGroupQuantWithDualAxisMxTilingData* tilingData, TPipe* pipe,
+-        int64_t logicalBlockIndex = -1)
+-        : tilingData_(tilingData), pipe_(pipe), logicalBlockIndex_(logicalBlockIndex){};
++        int64_t logicalBlockIndex = -1, float beta = 0.0f, float linearBeta = 0.0f)
++        : tilingData_(tilingData), pipe_(pipe), logicalBlockIndex_(logicalBlockIndex), situBeta_(beta), situLinearBeta_(linearBeta){};
+     __aicore__ inline void Init(GM_ADDR x, GM_ADDR gradY, GM_ADDR weight, GM_ADDR yOrigin, GM_ADDR groupIndex,
+                                 GM_ADDR gradX, GM_ADDR gradWeight, GM_ADDR y1, GM_ADDR mxScale1, GM_ADDR y2,
+                                 GM_ADDR mxScale2);
+@@ -96,6 +97,7 @@
+     __aicore__ inline void CopyIn(int64_t absRowStart, int64_t colOffsetAB, int64_t calcRow, int64_t calcColAB);
+     __aicore__ inline void CopyInGradY(int64_t absRowStart, int64_t colOffsetAB, int64_t calcRow, int64_t calcColAB);
+     __aicore__ inline void CopyInWeight(int64_t absRowStart, int64_t calcRow);
++    template <bool useSiTU>
+     __aicore__ inline void ComputeSwigluBackward(uint16_t dataLenAB, uint16_t blockCount, __ubuf__ xDtype* actAddr,
+                                                  __ubuf__ xDtype* gateAddr, __ubuf__ xDtype* gradYAddr,
+                                                  __ubuf__ xDtype* gradXAddr, uint32_t rowWidth,
+@@ -175,6 +177,7 @@
+     GlobalTensor<uint8_t> mxScaleGm2_;
+ 
+     int64_t logicalBlockIndex_ = -1;
++    float situBeta_, situLinearBeta_;
+     int64_t blockIdx_ = 0;
+     int64_t ubRowLen_ = 0;
+     int64_t ubRowLenTail_ = 0;
+@@ -384,8 +387,14 @@
+             const uint32_t calcPadRowAlign = ops::CeilDiv(calcRow, DOUBLE_BLOCK_SIZE) * DOUBLE_BLOCK_SIZE;
+             const uint32_t rowWidth = ops::CeilDiv(calcColAB * DIGIT_TWO, static_cast<int64_t>(VF_LEN_B16)) *
+                                       VF_LEN_B16;
+-            ComputeSwigluBackward(static_cast<uint16_t>(calcColAB), static_cast<uint16_t>(calcRow), actAddr, gateAddr,
+-                                  gradYAddr, gradXAddr, rowWidth, weightAddr);
++            // Select once per tile. A clamped task always uses SwiGLU.
++            if (!hasClampLimit && situBeta_ > 0.0f) {
++                ComputeSwigluBackward<true>(static_cast<uint16_t>(calcColAB), static_cast<uint16_t>(calcRow), actAddr, gateAddr,
++                                            gradYAddr, gradXAddr, rowWidth, weightAddr);
++            } else {
++                ComputeSwigluBackward<false>(static_cast<uint16_t>(calcColAB), static_cast<uint16_t>(calcRow), actAddr, gateAddr,
++                                            gradYAddr, gradXAddr, rowWidth, weightAddr);
++            }
+             inQueue_.template FreeTensor(xLocal);
+             gradYQueue_.template FreeTensor(gradYLocal);
+             if constexpr (hasWeight) {
+@@ -520,6 +529,7 @@
+ 
+ template <typename xDtype, typename y1Dtype, typename weightDtype, uint64_t mode, bool hasGroupIndex, bool hasWeight,
+           bool hasClampLimit>
++template <bool useSiTU>
+ __aicore__ inline void SwigluBackwardGroupQuantWithDualAxisMxBase<
+     xDtype, y1Dtype, weightDtype, mode, hasGroupIndex, hasWeight,
+     hasClampLimit>::ComputeSwigluBackward(uint16_t dataLenAB, uint16_t blockCount, __ubuf__ xDtype* actAddr,
+@@ -535,6 +545,9 @@
+     const uint16_t dim1TailTimes = dim1Tail > 0 ? 1 : 0;
+     const uint32_t validRowWidth = dataLenAB * DIGIT_TWO;
+     uint32_t paddingLen = rowWidth - validRowWidth;
++    const float beta = useSiTU ? situBeta_ : 0.0f, linearBeta = useSiTU ? situLinearBeta_ : 0.0f;
++    const float invBeta = beta > 0.0f ? 1.0f / beta : 0.0f;
++    const float invLinearBeta = linearBeta > 0.0f ? 1.0f / linearBeta : 0.0f;
+ 
+     __VEC_SCOPE__
+     {
+@@ -596,38 +609,45 @@
+                     Reg::Compare<float, CMPMODE::GE>(maskBn, regB, regNegLimit, mask);
+                     Reg::Mins(regA, regA, limit_, mask);
+                 }
++                if constexpr (!useSiTU) {
+-                Reg::Muls(regSig, regA, -alpha_, mask);
+-                Reg::Exp(regSig, regSig, mask);
+-                Reg::Adds(regSig, regSig, 1.0f, mask);
+-                Reg::Duplicate(regOne, 1.0f, mask);
+-                Reg::Div(regSig, regOne, regSig, mask);
++                    Reg::Muls(regSig, regA, -alpha_, mask);
++                    Reg::Exp(regSig, regSig, mask);
++                    Reg::Adds(regSig, regSig, 1.0f, mask);
++                    Reg::Duplicate(regOne, 1.0f, mask);
++                    Reg::Div(regSig, regOne, regSig, mask);
++                }
+ 
+                 if constexpr (hasClampLimit) {
+                     Reg::Mins(regB, regB, limit_, mask);
+                     Reg::Maxs(regB, regB, -limit_, mask);
+                 }
+-                Reg::Adds(regB, regB, bias_, mask);
+-
+-                // Match the Ascend950 clipped_swiglu_grad order: gradY * A * sigmoid(A).
+-                Reg::Mul(regDb, regGrad, regA, mask);
+-                Reg::Mul(regDb, regDb, regSig, mask);
+-                if constexpr (hasClampLimit) {
+-                    Reg::Select<float>(regDb, regDb, regZero, maskB);
+-                    Reg::Select<float>(regDb, regDb, regZero, maskBn);
+-                }
+-
+-                Reg::Muls(regTmp, regSig, -1.0f, mask);
+-                Reg::Adds(regTmp, regTmp, 1.0f, mask);
+-                Reg::Mul(regTmp, regTmp, regA, mask);
+-                Reg::Muls(regTmp, regTmp, alpha_, mask);
+-                Reg::Adds(regTmp, regTmp, 1.0f, mask);
+-                // clipped_swiglu_grad computes ((1 - sigmoid) * A * alpha + 1)
+-                // * sigmoid * (B + bias) * upstream_grad in this order.
+-                Reg::Mul(regTmp, regTmp, regSig, mask);
+-                Reg::Mul(regTmp, regTmp, regB, mask);
+-                Reg::Mul(regDa, regTmp, regGrad, mask);
+-                if constexpr (hasClampLimit) {
+-                    Reg::Select<float>(regDa, regDa, regZero, maskA);
++                if constexpr (useSiTU) {
++                    MulticoreMx::Situ::Backward(regDa, regDb, regA, regB, regGrad, mask,
++                                                beta, invBeta, linearBeta, invLinearBeta);
++                } else {
++                    Reg::Adds(regB, regB, bias_, mask);
++
++                    // Match the Ascend950 clipped_swiglu_grad order: gradY * A * sigmoid(A).
++                    Reg::Mul(regDb, regGrad, regA, mask);
++                    Reg::Mul(regDb, regDb, regSig, mask);
++                    if constexpr (hasClampLimit) {
++                        Reg::Select<float>(regDb, regDb, regZero, maskB);
++                        Reg::Select<float>(regDb, regDb, regZero, maskBn);
++                    }
++
++                    Reg::Muls(regTmp, regSig, -1.0f, mask);
++                    Reg::Adds(regTmp, regTmp, 1.0f, mask);
++                    Reg::Mul(regTmp, regTmp, regA, mask);
++                    Reg::Muls(regTmp, regTmp, alpha_, mask);
++                    Reg::Adds(regTmp, regTmp, 1.0f, mask);
++                    // clipped_swiglu_grad computes ((1 - sigmoid) * A * alpha + 1)
++                    // * sigmoid * (B + bias) * upstream_grad in this order.
++                    Reg::Mul(regTmp, regTmp, regSig, mask);
++                    Reg::Mul(regTmp, regTmp, regB, mask);
++                    Reg::Mul(regDa, regTmp, regGrad, mask);
++                    if constexpr (hasClampLimit) {
++                        Reg::Select<float>(regDa, regDa, regZero, maskA);
++                    }
+                 }
+ 
+                 Reg::AddrReg outOffset = Reg::CreateAddrReg<xDtype>(row, rowWidth, col, VF_LEN_FP32);

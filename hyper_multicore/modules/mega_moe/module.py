@@ -28,9 +28,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore import shmem
-from hyper_multicore.modules.mega_moe.numerics import (
-    MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters, validate_mxfp8_activation,
-)
+from hyper_multicore.modules.mega_moe.numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 from ..module import MulticoreModule
@@ -88,12 +86,17 @@ def _validate_precision_schedule(precision, scheduler):
 
 
 def _resolve_activation_parameters(
-    activation: SwiGLUParameters | SiTUGLUParameters | None,
+    precision: str, activation: SwiGLUParameters | SiTUGLUParameters | None, *, shared: bool,
 ) -> SwiGLUParameters | SiTUGLUParameters:
-    """Resolve the default and validate the selected activation type."""
+    """Resolve the default and reject unsupported activations before creating resources."""
     activation_parameters = SwiGLUParameters() if activation is None else activation
     if not isinstance(activation_parameters, (SwiGLUParameters, SiTUGLUParameters)):
         raise TypeError("activation must be SwiGLUParameters, SiTUGLUParameters or None")
+    if precision == "mxfp8":
+        # Keep MX quantization tasks out of BF16-only models.
+        # pylint: disable-next=import-outside-toplevel
+        from .backends.mxfp8.activation import prepare_activation
+        prepare_activation(activation_parameters, shared=shared)
     return activation_parameters
 
 
@@ -136,12 +139,14 @@ def _shared_preparations(resources, shared_tilings, hidden_flat):
     return prepare_execution, prepare_local
 
 
-def _execution_precision(precision, shared_intermediate_size):
+def _execution_precision(precision, shared_intermediate_size, activation):
     """Block FP8 changes routed weight storage while retaining the MX schedule."""
     if precision != "block_fp8":
         return precision
     if shared_intermediate_size is not None:
         raise ValueError("Block FP8 currently supports routed experts only")
+    if isinstance(activation, SiTUGLUParameters):
+        raise ValueError("Block FP8 does not support SiTUGLU")
     return "mxfp8"
 
 
@@ -180,9 +185,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         replay=recompute.permute and (tuning.dispatch_mode == "pull" or indexed),
     )
     _validate_precision_schedule(precision, scheduler)
-    activation_parameters = _resolve_activation_parameters(activation)
-    if precision == "mxfp8":
-        validate_mxfp8_activation(activation_parameters)
+    activation_parameters = _resolve_activation_parameters(precision, activation, shared=shared)
     return numerics, tuning, scheduler, activation_parameters, transport, indexed
 
 
@@ -522,7 +525,9 @@ class MegaMoeExperts(MulticoreModule):
                 May be omitted for a standalone single-rank process.
             precision: ``"bf16"`` for standard weights or ``"mxfp8"`` / ``"block_fp8"`` for external MX roots.
             activation: Immutable algorithm parameters. None selects ordinary SwiGLU.
-                SiTUGLUParameters requires an arch22 or arch35 BF16 backend.
+                SiTUGLUParameters supports BF16 on arch22 and arch35 with an intermediate
+                size divisible by 16. MXFP8 SiTUGLU requires arch35, both sizes divisible
+                by 64 and no fused shared expert. Block FP8 supports only SwiGLU.
             numerics_options: Probability placement, token reduction and partial-gradient precision.
                 None uses after-FC2 probability weighting and native partial dW.
             tuning_options: Public experimental tuning controls, imported from
@@ -536,7 +541,7 @@ class MegaMoeExperts(MulticoreModule):
         Construct another executor to change them.
         """
         self._weight_precision = precision
-        precision = _execution_precision(precision, shared_intermediate_size)
+        precision = _execution_precision(precision, shared_intermediate_size, activation)
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
         numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,
@@ -851,6 +856,14 @@ class MegaMoeExperts(MulticoreModule):
                 group.compatibility_key = (self._base_compatibility_key, None)
             return hidden_states.reshape(-1, self.hidden_size), None, None
 
+    def _validate_stable_recompute_shapes(self) -> None:
+        """Require exact receive counts before allocating private whole-expert buffers."""
+        spec = self._resource_group.specification
+        if (self.precision != "mxfp8" or spec["dispatch_mode"] != "push"
+                or spec["route_mode"] != "exact" or spec["compute_split"] is not None
+                or spec["fuse_token_permute"] or self._planner is not None):
+            raise ValueError("stable_recompute_shapes requires ordinary whole-expert MXFP8 exact Push")
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -862,6 +875,7 @@ class MegaMoeExperts(MulticoreModule):
         shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_grad_buffers: Callable | None = None,
         routed_up_offload: Callable | None = None,
+        stable_recompute_shapes: bool = False,
     ) -> torch.Tensor:
         """Route token states through the configured experts.
 
@@ -882,12 +896,19 @@ class MegaMoeExperts(MulticoreModule):
                 FP32 partial dW writes directly into the destinations and requires a zero bitmask.
             routed_up_offload: Optional MXFP8 callback for the saved routed GMM1 output. It
                 returns a zero-argument restore callback or None to keep the tensor resident.
+            stable_recompute_shapes: Size private MXFP8 activations from this call's exact
+                Push rows. Pass True on both the original forward and its checkpoint replay
+                when serial layers share a growing workspace. Requires identical routing.
 
         Note:
             Returns the input shape and dtype. EOI noncontiguity raises ValueError;
             graph capture raises RuntimeError. Both transports require eager execution;
             trusted counts must match ``topk_ids`` without rebuilding the histogram.
         """
+        if not isinstance(stable_recompute_shapes, bool):
+            raise TypeError("stable_recompute_shapes must be a boolean")
+        if stable_recompute_shapes:
+            self._validate_stable_recompute_shapes()
         if weight_grad_buffers is not None and self.precision == "bf16":
             raise ValueError("Weight gradient destinations require MXFP8 MegaMoE")
         if routed_up_offload is not None and self.precision == "bf16":
@@ -904,6 +925,8 @@ class MegaMoeExperts(MulticoreModule):
                 shared["weight_grad_buffers"] = weight_grad_buffers
             if routed_up_offload is not None:
                 shared["routed_up_offload"] = routed_up_offload
+            if stable_recompute_shapes:
+                shared["stable_recompute_shapes"] = True
             return self._backend.forward(
                 self, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route, **shared,
             )

@@ -28,6 +28,7 @@ from hyper_multicore.diagnostics import dumper, profiler
 设备、形状、精度与分布式要求见各特性文档；SHMEM 由需要通信的实现内部使用，不提供独立用户接口。
 多层 MegaMoE 模型接入时，兼容的串行专家执行器需要在首次 forward 前显式调用
 `MegaMoeExperts.share_execution_resources(...)` 以复用 workspace，见[资源共享与关闭](../docs/mega_moe.md#资源共享与关闭)。
+普通 MXFP8 Push 需要跨层共享并执行 checkpoint 重算时，可在前向和重算时传入 `stable_recompute_shapes=True`。
 
 ## 接口稳定性
 

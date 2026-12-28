@@ -66,7 +66,7 @@ __aicore__ inline void ExecuteMxSwiGLU(const MxQuantDescriptor& r, AscendC::TPip
   SwigluGroupQuantMx::SwigluGroupQuantMxKernel<
     bfloat16_t, fp8_e4m3fn_t, TPL_MODE_ROTATE, AscendC::RoundMode::CAST_RINT, 1,
     TPL_NO_GROUP_INDEX, Clamp, Clamp, Axis>
-    op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, flags, 2U, r.worker_index);
+    op(&tiling, &pipe, r.clamp_limit, 1.0f, 0.0f, flags, 2U, r.worker_index, r.beta, r.linear_beta);
   op.Init(source, probs.weights, nullptr, row, row_scale, column, column_scale, probs.origin);
   op.template Process<false>();
 }
@@ -85,7 +85,7 @@ __aicore__ inline void ExecuteMxSwiGLUGrad(const MxQuantDescriptor& r, AscendC::
   }
   SwigluBackwardGroupQuantWithDualAxisMx::SwigluBackwardGroupQuantWithDualAxisMxBase<
     bfloat16_t, fp8_e4m3fn_t, float, TPL_MODE_ROTATE, false, Weighted, Clamp>
-    op(&tiling, &pipe, r.worker_index);
+    op(&tiling, &pipe, r.worker_index, r.beta, r.linear_beta);
   op.Init(source, gradient, probs.weights, probs.origin, nullptr, nullptr, probs.gradient,
           row, row_scale, column, column_scale);
   op.template Process<false>();
@@ -157,9 +157,9 @@ __aicore__ inline void ExecuteMxQuant(const MxQuantDescriptor& r, GM_ADDR source
     AscendC::Trap();
     return;
   }
-  const int64_t cut = r.reserved ? MxRowWaveCut(rows) : rows;
-  const int64_t begin = r.reserved == 2 ? cut : 0;
-  const int64_t count = r.reserved == 2 ? rows - cut : cut;
+  const int64_t cut = r.row_wave ? MxRowWaveCut(rows) : rows;
+  const int64_t begin = r.row_wave == 2 ? cut : 0;
+  const int64_t count = r.row_wave == 2 ? rows - cut : cut;
   const int64_t start = base + begin;
   if (packed_input || column == nullptr) {
     if (column || column_scale || r.task_type != MX_QUANT_TASK || count < 0 || start < 0) {

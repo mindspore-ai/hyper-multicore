@@ -28,7 +28,9 @@ import torch.distributed as dist
 import torch_npu
 
 from hyper_multicore._loader import query_npu_arch
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions
+from hyper_multicore import (
+    MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, SiTUGLUParameters, SwiGLUParameters,
+)
 from hyper_multicore.diagnostics.profiler import profile as mega_kernel_profile
 from hyper_multicore.experimental import MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
@@ -594,6 +596,155 @@ def _check_expert_order(tokens, width, hidden=512, *, compare_native=True):
     for name, value in actual.items():
         check = compare_bytes(name, value, expected[name])
         assert check["bitwise"] and value.isfinite().all(), check
+
+
+def _decoded_mx_axes(value):
+    """Decode RCEIL row/column scales independently, trimming the final partial token block."""
+    data, scales, columns, col_scales = _quantize(value.contiguous().npu())
+    rows, width = value.shape
+
+    def _unpack(quantized, expanded):
+        raw = quantized.view(torch.uint8).cpu().view(torch.float8_e4m3fn).float()
+        return torch.ldexp(raw, expanded.int() - 127)
+
+    row_scale = scales.cpu().reshape(rows, -1).repeat_interleave(32, dim=1)
+    column_scale = col_scales.cpu().transpose(1, 2).reshape(-1, width).repeat_interleave(32, dim=0)[:rows]
+    return _unpack(data, row_scale), _unpack(columns, column_scale)
+
+
+def _situ_reference(x, dy, beta, linear, weighted):
+    """Identity FC1 exposes gate and up in dx. FC2 pads its input with zeros."""
+    width = x.shape[-1] // 2
+    x_row, x_col = _decoded_mx_axes(x)
+    dy_row, dy_col = _decoded_mx_axes(dy)
+    gate, up = x_row.requires_grad_().chunk(2, -1)
+    if linear is None:
+        activated = torch.nn.functional.silu(gate) * up
+    else:
+        bounded = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+        # Some host FP32 tanh implementations round the entire near-zero fixture to zero.
+        up_prime = (linear * torch.tanh(up.double() / linear)).float() if linear > 0 else up
+        if linear == 1.e10:
+            torch.testing.assert_close(up_prime, up, rtol=0.0, atol=0.0)
+        activated = bounded * up_prime
+    da = dy_row[:, :width]
+    grads = torch.autograd.grad(activated, (gate, up), da * 0.5 if weighted else da)
+    origin = activated.detach().bfloat16()
+    a_row, a_col = _decoded_mx_axes(origin * 0.5 if weighted else origin)
+    du_row, du_col = _decoded_mx_axes(torch.cat(grads, -1).bfloat16())
+    dp = (da * (origin.float() if weighted else a_row)).sum(dim=-1, keepdim=True)
+    return (torch.nn.functional.pad(a_row, (0, width)), du_row, dp,
+            (x_col.T @ du_col).bfloat16().float(), (a_col.T @ dy_col).bfloat16().float())
+
+
+def _check_situ_boundaries(width, linear, replay, weighted, tokens=65, beta=4.):
+    """Cover saturation, small inputs, a partial tile and a cold expert."""
+    gate = torch.tensor([8., -2., 1., -8., 0., 0.015625, 0.5, 4.]).repeat(tokens, width // 8)
+    up = torch.tensor([24., -4., -24., 2., 1., -1., 6., 8.]).repeat(tokens, width // 8)
+    if linear == 1.e-30:
+        # Keep separate MX groups below and above saturation so dUp cannot be identically zero.
+        up[:, :width // 2] *= linear / 8.
+    x = torch.cat((gate, up), 1).bfloat16()
+    dy = torch.ones_like(x)
+    dy[:, 1::3] *= -0.5
+    _check_situ_identity(x, dy, linear, replay, weighted, beta)
+
+
+def _check_situ_identity(x, dy, linear, replay, weighted, beta=4.):
+    """Compare identity projections and all routed gradients with autograd."""
+    tokens, h = x.shape
+    width = h // 2
+    expected = _situ_reference(x, dy, beta, linear, weighted)
+    if linear == 1.e-30:
+        assert expected[1][:, width:].count_nonzero().item() > 0
+    weights = tuple(_weight_root(torch.eye(h)[:size].repeat(2, 1, 1).bfloat16().npu(), torch.bfloat16)
+                    for size in (h, width))
+    ids = torch.zeros(tokens, 1, device="npu", dtype=torch.int32)
+    probs = torch.full((tokens, 1), 0.5 if weighted else 1., device="npu", requires_grad=True)
+    activation = None if linear is None else SiTUGLUParameters(beta=beta, linear_beta=linear)
+    with closing(MegaMoeExperts(
+            hidden_size=h, intermediate_size=width, num_experts=2, top_k=1, preset=None,
+            precision="mxfp8", activation=activation,
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=weighted),
+            recompute_options=MegaMoeRecomputeOptions(activation=replay),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))) as layer:
+        y, dx, dp, dw1, dw2 = _outputs_and_grads(
+            layer, x.npu().requires_grad_(), ids, probs, dy.npu(), None, weights)
+        assert not dw1[1].count_nonzero().item() and not dw2[1].count_nonzero().item()
+        actual = (y, dx, dp, dw1[0], dw2[0])
+        for name, value, target in zip(_ROUTED_NAMES, actual, expected, strict=True):
+            # These fixed samples are exact except for reassociation in the dP reduction.
+            tol = 1.e-5 if name == "dprobs" else 0.0
+            torch.testing.assert_close(value.detach().float().cpu(), target, rtol=tol, atol=0.0,
+                                       msg=lambda error, key=name: (
+                                           f"{key}, I={width}, T={tokens}, beta={beta}, "
+                                           f"linear_beta={linear} {error}"))
+
+
+def test_mxfp8_swiglu_clamp_gradient():
+    """Identity projections expose dGate and dUp at the end of a full 32-row group."""
+    # pylint: disable-next=import-outside-toplevel
+    from tests.common.multicore._mega_moe_utils import mxfp8_test_device_supported, write_evidence
+
+    torch.npu.set_device(0)
+    if not mxfp8_test_device_supported():
+        return
+    tokens, width, limit = 33, 256, 3.0
+    hidden = width * 2
+    rng = torch.Generator().manual_seed(615 + tokens)
+    x = (torch.randint(-16, 17, (tokens, hidden), generator=rng) / 2.).bfloat16()
+    dy = (torch.randint(-4, 5, x.shape, generator=rng) / 4.).bfloat16()
+    gate, up = x.chunk(2, dim=-1)
+    # Use strict inequalities to avoid assuming a derivative at the clamp boundary.
+    clipped = torch.cat((gate > limit, up.abs() > limit), dim=-1)
+    ids = torch.zeros(tokens, 1, device="npu", dtype=torch.int32)
+    probs = torch.ones(tokens, 1, device="npu", requires_grad=True)
+    weights = tuple(_weight_root(torch.eye(hidden)[:size].repeat(2, 1, 1).bfloat16().npu(), torch.bfloat16)
+                    for size in (hidden, width))
+    with closing(MegaMoeExperts(
+            hidden_size=hidden, intermediate_size=width, num_experts=2, top_k=1, preset=None,
+            precision="mxfp8", activation=SwiGLUParameters(clamp_limit=limit),
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=False),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))) as layer:
+        result = _outputs_and_grads(layer, x.npu().requires_grad_(), ids, probs, dy.npu(), None, weights)
+    dx = result[1].detach().cpu()
+    assert dx.isfinite().all() and dx[~clipped].count_nonzero()
+    assert not dx[clipped].count_nonzero(), (dx.ne(0) & clipped).nonzero()[:8]
+    write_evidence({"clipped_swiglu_gradient": True})
+
+
+def test_mxfp8_situglu():
+    """Compare the fused activation and both gradient axes against independent autograd."""
+    # pylint: disable-next=import-outside-toplevel
+    from tests.common.multicore._mega_moe_utils import mxfp8_test_device_supported, write_evidence
+
+    torch.npu.set_device(0)
+    if not mxfp8_test_device_supported():
+        return
+    cases = [(128, 25., False, False), (128, 25., True, False), (128, 0., True, False),
+             (192, 25., True, False), (384, 25., True, False), (256, 25., True, True),
+             (128, None, True, False)]
+    # A partial row tile with a full column tile previously zeroed row 47, columns 240:244.
+    cases.append((256, 25., False, False, 63))
+    # The bound is normal FP32, but squaring it before differentiating underflows.
+    cases.append((128, 1.e-30, True, False))
+    # At |up / linear_beta| < 1e-8, a naive exponential tanh would erase the up branch.
+    cases.append((128, 1.e10, True, True))
+    # Change only gate beta in the 128-wide routed replay case to catch a hard-coded Kimi bound.
+    cases.append((128, 25., True, False, 65, 2.))
+    for case in cases:
+        _check_situ_boundaries(*case)
+
+    # Cross both the 64-row and 256-column tile boundaries. Repeated rows can hide a wrong stride.
+    tokens, width = 97, 320
+    rng = torch.Generator().manual_seed(47320)
+    x = torch.randint(1, 3, (tokens, 2 * width), generator=rng).bfloat16()
+    dy = torch.randint(1, 3, x.shape, generator=rng).bfloat16()
+    tails = []
+    for replay in (False, True):
+        _check_situ_identity(x, dy, linear=25., replay=replay, weighted=False)
+        tails.append((tokens, width, replay))
+    write_evidence({"mxfp8_situglu": cases, "tail_tiles": tails})
 
 
 def test_mxfp8_selective_oracle():
