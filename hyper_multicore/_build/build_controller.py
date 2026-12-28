@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 from . import artifacts as HELPERS, framework_environments as FRAMEWORK
-from . import vendor_cache as VENDOR
+from . import native_cache, vendor_cache as VENDOR
 from . import command_runner as CONSOLE, build_workspace as WORKSPACE
 from ._bootstrap import load_module
 from .command_runner import message
@@ -116,6 +116,7 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
     env = adapter_environment(python, isolated=run.isolated)
     architectures = sorted({str(sdk["npu_arch"]) for sdk in sdks.values()})
     definitions = [
+        f"-DHP_MEGAMOE_ONLY={int(getattr(args, 'a5_megamoe', False))}",
         f"-DHP_ROUTE_SORT_HEADERS={common.parent / 'route-sort-headers'}",
         f"-DHP_MULTICORE_VENDOR_ROOT={common / 'lib/vendors/hyper_multicore_nn'}",
         f"-DHP_MULTICORE_NPU_ARCHS={';'.join(architectures)}",
@@ -249,16 +250,13 @@ def _build(args, run: BuildContext, transaction: SourceGuard) -> BuildResult:
     run_id = run.run_id
     with measured(run.events, "framework-preparation"):
         _, pythons, identities = prepare_frameworks(args, run)
-    with measured(run.events, "common-compilation"):
-        common, sdk = build_common(args, run, Path(sys.executable).absolute())
+    restored = restore_native(args, run, pythons[0], identities[0])
+    if restored is None:
+        payload, info, records = compile_native(args, run, transaction, pythons, identities)
+    else:
+        payload, info = restored
+        records = info["variants"]
     transaction.check_source()
-    with measured(run.events, "adapter-phase"):
-        outputs, records = build_adapters(args, run, pythons, identities, common, sdk, transaction)
-    with measured(run.events, "payload-assembly-validation"):
-        payload, info = assemble_payload(args, run_id, identities, outputs, records, common, sdk)
-    if run.vendor_requests:
-        info["vendor_sources"] = [{k: r[k] for k in ("soc", "origin", "reused")} for r in run.vendor_requests]
-        write_json(payload / "build_info.json", info)
     wheel = None if args.native_only else package_wheel(pythons[0], run, payload, info, transaction)
     transaction.check_source()
     if wheel is not None:
@@ -272,11 +270,61 @@ def _build(args, run: BuildContext, transaction: SourceGuard) -> BuildResult:
     return BuildResult(selected, pythons, len(records), started)
 
 
+def operator_profile(args: argparse.Namespace) -> str:
+    """Use the same operator selection at compilation, reuse and packaging."""
+    return "a5-megamoe" if getattr(args, "a5_megamoe", False) else "full"
+
+
+def restore_native(
+    args: argparse.Namespace, run: BuildContext, python: Path, identity: dict,
+) -> tuple[Path, dict] | None:
+    """Local-framework builds may reuse binaries, never the Python package or wheel."""
+    if not getattr(args, "native_cache", None):
+        return None
+    profile = operator_profile(args)
+    cache = native_cache.private_directory(args.native_cache)
+    run.cache_slot = cache / native_cache.cache_key(ROOT, identity, profile)
+    payload = NATIVE / "staging" / run.run_id / "hyper_multicore"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    with measured(run.events, "native-cache-lookup"):
+        info = None if args.clean else native_cache.restore(run.cache_slot, payload, identity, profile)
+    run.cache_hit = info is not None
+    message(f"Native snapshot {run.cache_slot.name[:16]}: {'hit' if run.cache_hit else 'miss'}")
+    if not run.cache_hit:
+        return None
+    adapter, = info["variants"]
+    for name, sdk in info["architectures"].items():
+        env = shmem_environment(adapter_environment(python), payload, sdk)
+        planner = payload / MANIFEST.HOT_REPLICA_HOST_PLANNER
+        load_backend(python, payload / "adapters" / adapter["id"], payload, sdk, name, run, env,
+                     adapter["id"], planner if planner.is_file() else None)
+    return payload, info
+
+
+def compile_native(args: argparse.Namespace, run: BuildContext, transaction: SourceGuard,
+                   pythons: list[Path], identities: list[dict]) -> tuple[Path, dict, list[dict]]:
+    """Build and validate all device and host layers on a cache miss."""
+    run_id = run.run_id
+    with measured(run.events, "common-compilation"):
+        common, sdk = build_common(args, run, Path(sys.executable).absolute())
+    transaction.check_source()
+    with measured(run.events, "adapter-phase"):
+        outputs, records = build_adapters(args, run, pythons, identities, common, sdk, transaction)
+    with measured(run.events, "payload-assembly-validation"):
+        payload, info = assemble_payload(args, run_id, identities, outputs, records, common, sdk)
+    if run.vendor_requests:
+        info["vendor_sources"] = [{k: r[k] for k in ("soc", "origin", "reused")} for r in run.vendor_requests]
+        write_json(payload / "build_info.json", info)
+    return payload, info, records
+
+
 def finish_maintenance(args: argparse.Namespace, run: BuildContext, result: BuildResult) -> None:
     """The artifact transaction committed; reclamation can no longer invalidate its result."""
     pythons, frameworks, started = result.pythons, result.frameworks, result.started
     maintenance_started = time.monotonic()
     try:
+        if run.cache_slot and not run.cache_hit:
+            native_cache.publish(run.cache_slot, result.payload)
         VENDOR.publish(ROOT, run.vendor_requests)
         run.events.extend({"stage": "vendor-cache-publication", "soc": r["soc"],
                            "elapsed_seconds": r["publish_seconds"]}
@@ -369,7 +417,8 @@ def prepare_matrix_environments(
 
 def build_progress_summary(args: argparse.Namespace, run: BuildContext, frameworks: int, elapsed: float) -> None:
     """Report actual work instead of cross-build cache decisions."""
-    message(f"Build succeeded in {elapsed:.1f}s; built common resources and {frameworks} framework variants")
+    action = "reused" if run.cache_hit else "built"
+    message(f"Build succeeded in {elapsed:.1f}s; {action} common resources and {frameworks} framework variants")
     if run.vendor_requests:
         reused = sum(r["reused"] for r in run.vendor_requests)
         message(f"Vendor snapshots: reused {reused}, compiled {len(run.vendor_requests) - reused}; SDK/ops rebuilt")
@@ -390,6 +439,11 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                HP_NATIVE_WORK_ROOT=str(directory / "work"), HP_SHMEM_WORK_ROOT=str(NATIVE / "sdk" / platform.machine()),
                HP_SHMEM_HANDOFF=str(directory / "sdk.json"))
     origin = _source_identity(ROOT)
+    if getattr(args, "native_cache", None):
+        env["HP_LOCKED_SOURCE_CACHE"] = str(args.native_cache / "deps")
+    else:
+        env.pop("HP_LOCKED_SOURCE_CACHE", None)
+    env["HP_MEGAMOE_ONLY"] = str(int(operator_profile(args) == "a5-megamoe"))
     env.update(HP_VENDOR_CACHE_ROOT=str(NATIVE), HP_VENDOR_ORIGIN=json.dumps(origin))
     if getattr(args, "clean", False):
         env["HP_VENDOR_CACHE_CLEAN"] = "1"
@@ -636,9 +690,11 @@ def assemble_payload(
         "architectures": {name: {**sdk, **backends[name]} for name, sdk in architectures.items()},
         "device_ub_bytes": read_device_ub_bytes(Path(identities[0]["cann_root"]), identities[0]["host_arch"]),
         "build_mode": "all" if args.all else "current",
+        "operator_profile": operator_profile(args),
         "variants": records,
         "artifact_version": (
-            HELPERS.COMPONENT_VERSION if args.all else HELPERS.artifact_version(identities[0]["pta_version"])
+            HELPERS.COMPONENT_VERSION if args.all
+            else HELPERS.artifact_version(identities[0]["pta_version"], operator_profile(args))
         ),
         "requested_target_ids": [v["id"] for v in records],
         "reference_cann": identities[0].get("reference_cann"),
@@ -700,14 +756,24 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true",
                         help="Build every configured framework target; adapter concurrency follows --jobs")
-    parser.add_argument("--soc-list", default=DEFAULT_SOC_LIST)
+    parser.add_argument("--soc-list")
+    parser.add_argument("--a5-megamoe", action="store_true",
+                        help="Build only MegaMoE operators for ascend950 with the installed framework")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(),
                         help="Compiler job budget, shared by concurrent adapters")
+    parser.add_argument("--native-cache", type=Path,
+                        help="Private absolute directory for shared native snapshots (installed framework only)")
     parser.add_argument("--clean", action="store_true")
     parser.add_argument("--tests", choices=("on", "off"),
                         help="Run lightweight build source checks (default: on with --all, otherwise off)")
     parser.add_argument("--native-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.native_cache and (args.all or not args.native_cache.is_absolute()):
+        parser.error("--native-cache requires an absolute directory and cannot be combined with --all")
+    if args.a5_megamoe and (args.all or args.soc_list not in (None, "ascend950")):
+        parser.error("--a5-megamoe targets the installed framework on ascend950 only")
+    if args.soc_list is None:
+        args.soc_list = "ascend950" if args.a5_megamoe else DEFAULT_SOC_LIST
     args.tests = args.all if args.tests is None else args.tests == "on"
     if args.jobs < 1:
         parser.error("--jobs must be positive")

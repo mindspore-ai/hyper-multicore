@@ -49,6 +49,7 @@ BUILD = BOOTSTRAP.load_module("build_controller")
 PUBLICATION = BOOTSTRAP.load_module("build_publication")
 FRAMEWORK = BOOTSTRAP.load_module("framework_environments")
 VENDOR = BOOTSTRAP.load_module("vendor_cache")
+CACHE = BOOTSTRAP.load_module("native_cache")
 WORKSPACE = BOOTSTRAP.load_module("build_workspace")
 ARTIFACTS = BOOTSTRAP.load_module("artifacts")
 MERGE = BOOTSTRAP.load_module("merge_multicore_vendors")
@@ -888,6 +889,65 @@ time.sleep(30)
         self.assertEqual(unrelated.read_text(), "fixture")
         self.assertEqual(external.read_text(), "fixture")
         self.assertTrue(link.is_symlink())
+
+    def test_megamoe_profile_is_scoped_to_950(self):
+        """Operator pruning is explicit and cannot silently produce a reduced release."""
+        args = BUILD.parse_arguments(["--a5-megamoe"])
+        self.assertEqual(args.architectures, {"arch35": ["ascend950"]})
+        self.assertEqual(BUILD.operator_profile(args), "a5-megamoe")
+        self.assertEqual(BUILD.operator_profile(BUILD.parse_arguments([])), "full")
+        self.assertNotEqual(ARTIFACTS.artifact_version("2.12.0"), ARTIFACTS.artifact_version("2.12.0", "a5-megamoe"))
+        for flags in (["--a5-megamoe", "--all"], ["--a5-megamoe", "--soc-list", "ascend910_93"],
+                      ["--native-cache", "relative"], ["--native-cache", str(self.root), "--all"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                BUILD.parse_arguments(flags)
+
+    def test_native_snapshot_identity_across_worktrees(self):
+        """Runtime-only edits reuse compiled code, native inputs and different targets do not."""
+        first, other = self.root / "one", self.root / "two"
+        for root in (first, other):
+            write(root / "build.sh")
+            write(root / "hyper_multicore/ops/kernel.h")
+            write(root / "hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml", root.name)
+        abi = {"torch_version": "2.12.0", "build_commit": "old"}
+        with patch.object(VENDOR, "tool_inputs", return_value={}):
+            key = CACHE.cache_key(first, abi, "full")
+            self.assertEqual(key, CACHE.cache_key(other, dict(abi, build_commit="new"), "full"))
+            self.assertNotEqual(key, CACHE.cache_key(other, abi, "a5-megamoe"))
+            self.assertNotEqual(key, CACHE.cache_key(first, dict(abi, torch_version="2.13.0"), "full"))
+            with patch.dict(os.environ, CXXFLAGS="-g"):
+                self.assertNotEqual(key, CACHE.cache_key(first, abi, "full"))
+            write(other / "hyper_multicore/ops/kernel.h", "changed")
+            self.assertNotEqual(key, CACHE.cache_key(other, abi, "full"))
+
+    def test_native_snapshot_copy_is_private_and_rejects_damage(self):
+        """A bad entry must never reach the loader or erase unrelated data."""
+        slot = CACHE.private_directory(self.root / "cache") / "entry"
+        src = self.root / "original"
+        target = self.root / "restored"
+        identity = {"build_commit": "old", "source_sha256": "src", "build_fingerprint": "bin"}
+        write(src / "build_info.json", json.dumps(dict(identity, operator_profile="full", build_mode="current")))
+        write(src / "lib/a.so", "original")
+        CACHE.publish(slot, src)
+        with patch.object(ARTIFACTS, "validate_payload") as verify:
+            hit = CACHE.restore(slot, target, dict(identity, build_commit="new"), "full")
+            self.assertEqual(hit["native_cache"]["origin"], identity)
+            self.assertEqual(hit["build_commit"], "new")
+            write(target / "lib/a.so", "modified")
+            self.assertEqual((slot / "payload/lib/a.so").read_text(), "original")
+            write(slot / "payload/lib/a.so", "corrupt")
+            self.assertIsNone(CACHE.restore(slot, self.root / "rejected", identity, "full"))
+            verify.assert_called_once()
+        CACHE.publish(slot, src)
+        self.assertEqual((slot / "payload/lib/a.so").read_text(), "original")
+        extra = write(slot / "manual")
+        with self.assertRaises(ValueError):
+            CACHE.publish(slot, src)
+        self.assertTrue(extra.is_file())
+        linked = self.root / "linked"
+        linked.symlink_to(slot.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            CACHE.private_directory(linked)
 
     def test_vendor_reuse_rejects_changed_source_and_corrupt_output(self):
         """An intact snapshot is reusable; local header edits and damaged kernels are misses."""

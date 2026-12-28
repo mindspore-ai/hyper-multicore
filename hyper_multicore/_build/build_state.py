@@ -53,4 +53,6 @@ class BuildContext:
                                  scratch=native / "staging" / self.run_id / "tool-output")
         self.frameworks = {}
         self.vendor_requests = []
+        self.cache_slot = None
+        self.cache_hit = False
         self.isolated = False

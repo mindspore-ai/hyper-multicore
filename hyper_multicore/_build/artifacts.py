@@ -27,6 +27,8 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from collections.abc import Iterator
+from types import ModuleType
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from packaging.utils import canonicalize_name
@@ -51,16 +53,18 @@ _VENDOR_OPERATORS = (
 )
 
 
-def artifact_version(pta_version: str) -> str:
+def artifact_version(pta_version: str, profile: str = "full") -> str:
     """Return the component version tagged with the actual PTA distribution version.
 
     Args:
         pta_version: Full installed torch-npu version, preserving post releases.
+        profile: Operator selection for a local build.
 
     Returns:
         Component version with a safe local label; the original PTA version remains in metadata.
     """
-    return str(Version(f"{COMPONENT_VERSION}+pt.{version_label(pta_version)}"))
+    suffix = ".a5.megamoe" if profile == "a5-megamoe" else ""
+    return str(Version(f"{COMPONENT_VERSION}+pt.{version_label(pta_version)}{suffix}"))
 
 
 def torch_op_plugin_version(torch_root: Path) -> str:
@@ -101,7 +105,7 @@ def _source_identity(root: Path) -> dict:
                 path.name == "hyper_multicore_build_info"
                 or path.suffix
                 in {".py", ".asc", ".cpp", ".cc", ".h", ".hpp", ".sh", ".bash",
-                    ".patch", ".json", ".ini", ".cmake", ".txt"}
+                    ".patch", ".json", ".yaml", ".yml", ".ini", ".cmake", ".txt"}
             ):
                 if any(part in {"lib", "__pycache__"} for part in path.relative_to(root).parts):
                     continue
@@ -122,7 +126,7 @@ def _source_identity(root: Path) -> dict:
 
 
 @contextmanager
-def identity_phase(timings, name):
+def identity_phase(timings: dict | None, name: str) -> Iterator[None]:
     """Diagnostic timings never enter artifact fingerprints."""
     started = time.monotonic()
     try:
@@ -146,7 +150,8 @@ def validate_build_python() -> None:
         raise ValueError(f"Native builds require Python {PYTHON_REQUIRES}; found {version}")
 
 
-def build_identity(root: Path, soc_list: str, *, source=None, timings=None, expected_versions=None) -> dict:
+def build_identity(root: Path, soc_list: str, *, source: dict | None = None, timings: dict | None = None,
+                   expected_versions: dict | None = None) -> dict:
     """Record the installed framework and actual build inputs without cache certification."""
     timings = {} if timings is None else timings
     validate_build_python()
@@ -177,7 +182,9 @@ def cann_identity(cann_root: Path) -> dict:
     }
 
 
-def identity_metadata(root, soc_list, torch, torch_version, pta_version, source):
+def identity_metadata(root: Path, soc_list: str, torch: ModuleType, torch_version: str, pta_version: str,
+                      source: dict) -> dict:
+    """Record the active native ABI, toolchain and source revision."""
     return {
         "schema_version": 1,
         "component_version": COMPONENT_VERSION,
@@ -242,7 +249,15 @@ def _kernel_index_resources(kernel_root: Path, index: Path, device_arch: str) ->
     return required
 
 
-def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) -> None:
+def _profile_operators(profile: str, soc_list: list[str]) -> tuple[str, ...]:
+    if profile not in ("full", "a5-megamoe") or (profile == "a5-megamoe" and soc_list != ["ascend950"]):
+        raise RuntimeError(f"Invalid operator profile {profile} for {soc_list}")
+    if profile == "a5-megamoe":
+        return ("hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_moe_mxfp8", "hyper_mega_moe_mxfp8_grad")
+    return _VENDOR_OPERATORS
+
+
+def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str, profile: str = "full") -> None:
     """Apply the vendor build's required runtime-resource checks at packaging time."""
     if (
         not isinstance(soc_list, list)
@@ -258,10 +273,11 @@ def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) 
         vendor / f"op_tiling/lib/linux/{host_arch}/libcust_opmaster_rt2.0.so",
         root / f"lib/vendors/hyper_multicore_nn/op_proto/lib/linux/{host_arch}/libcust_opsproto_rt2.0.so",
     ]
+    operators = _profile_operators(profile, soc_list)
     for soc in soc_list:
         indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
         required = [*host_libraries, vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
-        for operator in _VENDOR_OPERATORS:
+        for operator in operators:
             index = vendor / f"kernel/config/{soc}/{operator}.json"
             required.append(index)
             indexes.append(index)
@@ -293,7 +309,7 @@ def validate_payload(root: Path, info: dict) -> None:
             raise RuntimeError(f"Missing native payload file: {relative}")
     if (root / "lib/framework").exists() or (root / "shmem/lib/framework").exists():
         raise RuntimeError("Expected only the shared Torch adapter in each variant; stale framework layout")
-    _validate_vendor_resources(root, info.get("soc_list"), info.get("host_arch"))
+    _validate_vendor_resources(root, info.get("soc_list"), info.get("host_arch"), info.get("operator_profile", "full"))
     if "ascend950" in info["soc_list"]:
         tiler = root / TYPED_MXFP8_TILER_LIBRARY
         if not tiler.is_file() or not tiler.stat().st_size:
@@ -304,7 +320,8 @@ def validate_payload(root: Path, info: dict) -> None:
     except (OSError, ValueError, KeyError) as error:
         raise RuntimeError(str(error)) from error
     expected_version = (
-        COMPONENT_VERSION if info.get("build_mode") == "all" else artifact_version(info["variants"][0]["pta_version"])
+        COMPONENT_VERSION if info.get("build_mode") == "all"
+        else artifact_version(info["variants"][0]["pta_version"], info.get("operator_profile", "full"))
     )
     if info["artifact_version"] != expected_version:
         raise RuntimeError("Payload version does not match its framework matrix")
@@ -355,7 +372,7 @@ def main() -> None:
         validate_payload(args.output, json.loads((args.output / "build_info.json").read_text(encoding="utf-8")))
 
 
-def installed_packages():
+def installed_packages() -> list[dict]:
     """Observe actual distributions for provenance, without enforcing a dependency lock."""
     return sorted([{"name": canonicalize_name(d.metadata["Name"]), "version": d.version}
                    for d in metadata.distributions() if d.metadata["Name"]], key=lambda p: (p["name"], p["version"]))

@@ -45,30 +45,38 @@ set(OP_SCHEMA_SOURCES
     ${FWD_HOST}/hyper_mega_moe_infershape.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_def.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_infershape.cpp
-    ${MHC_HOST}/hyper_mega_mhc_def.cpp
-    ${MHC_HOST}/hyper_mega_mhc_infershape.cpp
-    ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_def.cpp
-    ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_infershape.cpp
-    ${GATE_HOST}/hyper_mega_gate_route_def.cpp
-    ${GATE_HOST}/hyper_mega_gate_route_infershape.cpp
-    ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_def.cpp
-    ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_infershape.cpp
     ${MX_HOST}/hyper_mega_moe_mxfp8_def.cpp
     ${MX_GRAD_HOST}/hyper_mega_moe_mxfp8_grad_def.cpp
 )
+if(NOT HP_MEGAMOE_ONLY)
+    list(APPEND OP_SCHEMA_SOURCES
+        ${MHC_HOST}/hyper_mega_mhc_def.cpp
+        ${MHC_HOST}/hyper_mega_mhc_infershape.cpp
+        ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_def.cpp
+        ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_infershape.cpp
+        ${GATE_HOST}/hyper_mega_gate_route_def.cpp
+        ${GATE_HOST}/hyper_mega_gate_route_infershape.cpp
+        ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_def.cpp
+        ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_infershape.cpp
+    )
+endif()
 set(OP_TILING_SOURCES
     ${FWD_HOST}/hyper_mega_moe_tiling.cpp
     ${BWD_HOST}/hyper_mega_moe_grad_tiling.cpp
-    ${MHC_HOST}/hyper_mega_mhc_tiling.cpp
-    ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling.cpp
-    ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling_arch35.cpp
-    ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_tiling.cpp
-    ${MHC_GRAD_TILING}/mhc_pre_sinkhorn_backward_arch22_tiling.cpp
-    ${GATE_HOST}/hyper_mega_gate_route_tiling.cpp
-    ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_tiling.cpp
     ${MX_HOST}/hyper_mega_moe_mxfp8_tiling.cpp
     ${MX_GRAD_HOST}/hyper_mega_moe_mxfp8_grad_tiling.cpp
 )
+if(NOT HP_MEGAMOE_ONLY)
+    list(APPEND OP_TILING_SOURCES
+        ${MHC_HOST}/hyper_mega_mhc_tiling.cpp
+        ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling.cpp
+        ${MHC_HOST}/mhc_pre_sinkhorn_tiling/mhc_pre_sinkhorn_tiling_arch35.cpp
+        ${MHC_GRAD_HOST}/hyper_mega_mhc_grad_tiling.cpp
+        ${MHC_GRAD_TILING}/mhc_pre_sinkhorn_backward_arch22_tiling.cpp
+        ${GATE_HOST}/hyper_mega_gate_route_tiling.cpp
+        ${GATE_GRAD_HOST}/hyper_mega_gate_route_grad_tiling.cpp
+    )
+endif()
 
 include_directories(${MX_HOST} ${MX_GRAD_HOST} ${HP_MULTICORE_SOURCE_ROOT})
 
@@ -115,17 +123,21 @@ set(ACLNN_SOURCES
     ${FWD_HOST}/op_api/hyper_mega_moe.cpp
     ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.cpp
     ${BWD_HOST}/op_api/hyper_mega_moe_grad.cpp
-    ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.cpp
-    ${MHC_HOST}/op_api/hyper_mega_mhc.cpp
-    ${MHC_GRAD_HOST}/op_api/aclnn_hyper_mega_mhc_grad.cpp
-    ${MHC_GRAD_HOST}/op_api/hyper_mega_mhc_grad.cpp
-    ${GATE_HOST}/op_api/hyper_mega_gate_route.cpp
-    ${GATE_HOST}/op_api/aclnn_hyper_mega_gate_route.cpp
-    ${GATE_GRAD_HOST}/op_api/aclnn_hyper_mega_gate_route_grad.cpp
-    ${GATE_GRAD_HOST}/op_api/hyper_mega_gate_route_grad.cpp
-    ${GATE_GRAD_HOST}/op_api/hyper_mega_gate_route_grad_post.cpp
-    ${GATE_GRAD_HOST}/op_api/linear_index/linear_index.cpp
 )
+if(NOT HP_MEGAMOE_ONLY)
+    list(APPEND ACLNN_SOURCES
+        ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.cpp
+        ${MHC_HOST}/op_api/hyper_mega_mhc.cpp
+        ${MHC_GRAD_HOST}/op_api/aclnn_hyper_mega_mhc_grad.cpp
+        ${MHC_GRAD_HOST}/op_api/hyper_mega_mhc_grad.cpp
+        ${GATE_HOST}/op_api/hyper_mega_gate_route.cpp
+        ${GATE_HOST}/op_api/aclnn_hyper_mega_gate_route.cpp
+        ${GATE_GRAD_HOST}/op_api/aclnn_hyper_mega_gate_route_grad.cpp
+        ${GATE_GRAD_HOST}/op_api/hyper_mega_gate_route_grad.cpp
+        ${GATE_GRAD_HOST}/op_api/hyper_mega_gate_route_grad_post.cpp
+        ${GATE_GRAD_HOST}/op_api/linear_index/linear_index.cpp
+    )
+endif()
 list(APPEND ACLNN_SOURCES
     ${MX_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8.cpp
     ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.cpp)
@@ -204,15 +216,21 @@ hp_enable_elf_hardening(cust_optiling)
 npu_op_package_add(${package_name}
     LIBRARY cust_optiling cust_opapi cust_op_proto
 )
-npu_op_package_add(${package_name}
-    TYPE ACLNN
-    FILES
-        ${MX_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8.h
-        ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.h
-        ${FWD_HOST}/op_api/aclnn_hyper_mega_moe.h
-        ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.h
+set(ACLNN_HEADERS
+    ${MX_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8.h
+    ${MX_GRAD_HOST}/op_api/aclnn_hyper_mega_moe_mxfp8_grad.h
+    ${FWD_HOST}/op_api/aclnn_hyper_mega_moe.h
+    ${BWD_HOST}/op_api/aclnn_hyper_mega_moe_grad.h
+)
+if(NOT HP_MEGAMOE_ONLY)
+    list(APPEND ACLNN_HEADERS
         ${MHC_HOST}/op_api/aclnn_hyper_mega_mhc.h
         ${MHC_GRAD_HOST}/op_api/aclnn_hyper_mega_mhc_grad.h
         ${GATE_HOST}/op_api/aclnn_hyper_mega_gate_route.h
         ${GATE_GRAD_HOST}/op_api/aclnn_hyper_mega_gate_route_grad.h
+    )
+endif()
+npu_op_package_add(${package_name}
+    TYPE ACLNN
+    FILES ${ACLNN_HEADERS}
 )

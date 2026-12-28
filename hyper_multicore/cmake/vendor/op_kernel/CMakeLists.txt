@@ -46,36 +46,37 @@ npu_op_kernel_sources(ascendc_kernels
     SOC_SERIES ${ASCEND_COMPUTE_UNIT}
 )
 npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMhc
-    KERNEL_DIR ./hyper_mega_mhc/op_kernel
-    KERNEL_FILE hyper_mega_mhc.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
     OP_TYPE HyperMegaMoeGrad
     KERNEL_DIR ./hyper_mega_moe_grad/op_kernel
     KERNEL_FILE hyper_mega_moe_grad.cpp
     SOC_SERIES ${ASCEND_COMPUTE_UNIT}
 )
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMhcGrad
-    KERNEL_DIR ./hyper_mega_mhc_grad/op_kernel
-    KERNEL_FILE hyper_mega_mhc_grad.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaGateRoute
-    KERNEL_DIR ./hyper_mega_gate/op_kernel
-    KERNEL_FILE hyper_mega_gate_route.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaGateRouteGrad
-    KERNEL_DIR ./hyper_mega_gate_grad/op_kernel
-    KERNEL_FILE hyper_mega_gate_route_grad.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-
+if(NOT HP_MEGAMOE_ONLY)
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaMhc
+        KERNEL_DIR ./hyper_mega_mhc/op_kernel
+        KERNEL_FILE hyper_mega_mhc.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+    )
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaMhcGrad
+        KERNEL_DIR ./hyper_mega_mhc_grad/op_kernel
+        KERNEL_FILE hyper_mega_mhc_grad.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+    )
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaGateRoute
+        KERNEL_DIR ./hyper_mega_gate/op_kernel
+        KERNEL_FILE hyper_mega_gate_route.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+    )
+    npu_op_kernel_sources(ascendc_kernels
+        OP_TYPE HyperMegaGateRouteGrad
+        KERNEL_DIR ./hyper_mega_gate_grad/op_kernel
+        KERNEL_FILE hyper_mega_gate_route_grad.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+    )
+endif()
 
 if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
     npu_op_kernel_sources(ascendc_kernels

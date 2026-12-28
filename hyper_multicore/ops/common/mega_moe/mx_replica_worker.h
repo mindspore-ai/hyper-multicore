@@ -306,7 +306,8 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       if (task.outputs[i].input_position >= buffer_count) AscendC::Trap();
   }
 
-  __aicore__ inline void ExecuteComputeKernel(TaskDesc task) {
+  // The queue has multiple call sites. Emit the replica task switch only once.
+  __aicore__ __attribute__((noinline)) void ExecuteComputeKernel(TaskDesc task) {
     auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(input_list[TILING_IDX]);
     ValidateTaskPorts(task, launch->buffer_count);
     switch (task.task_type) {

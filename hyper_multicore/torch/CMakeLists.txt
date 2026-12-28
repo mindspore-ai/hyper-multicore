@@ -114,16 +114,17 @@ add_library(hyper_multicore_torch SHARED
     csrc/mega_moe_utilities.cpp
     ${UTILITY_OBJECTS}
     csrc/registration.cpp
-    csrc/registration_mhc.cpp
-    csrc/mega_mhc.cpp
     csrc/mega_moe.cpp
     csrc/mega_moe_grad.cpp
     csrc/moe_token_permute_grad.cpp
     csrc/moe_token_permute_out.cpp
     csrc/mega_moe_unpermute.cpp
-    csrc/mega_gate_registration.cpp
-    csrc/mega_gate.cpp
     csrc/mega_moe_mxfp8.cpp)
+if(NOT HP_MEGAMOE_ONLY)
+    target_sources(hyper_multicore_torch PRIVATE
+        csrc/registration_mhc.cpp csrc/mega_mhc.cpp
+        csrc/mega_gate_registration.cpp csrc/mega_gate.cpp)
+endif()
 foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
     target_compile_definitions(hyper_multicore_torch PRIVATE "HMC_UTILITY_ARCH${utility_arch}=1")
 endforeach()

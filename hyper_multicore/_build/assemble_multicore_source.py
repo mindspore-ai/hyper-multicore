@@ -88,6 +88,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--ops-nn-source")
     parser.add_argument("--ops-transformer-source", required=True)
     parser.add_argument("--architecture", choices=("arch22", "arch35"))
+    parser.add_argument("--megamoe-only", action="store_true")
     parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
     parser.add_argument("--work-dir", required=True)
@@ -164,14 +165,15 @@ def main() -> int:
         ops_transformer_source,
         transformer_mhc_copy,
         transformer_revisions["mhc"]["commit"],
-        _OPS_TRANSFORMER_MHC_PATHS,
+        ("common/include",) if args.megamoe_only else _OPS_TRANSFORMER_MHC_PATHS,
     )
     situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
     _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
     _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
     _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"], architecture=args.architecture)
-    _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
+    if not args.megamoe_only:
+        _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
 
     source_root = work_dir / "source"
     _compose_hyper_multicore_ops(
@@ -179,6 +181,7 @@ def main() -> int:
         ops_nn_copy,
         transformer_copy,
         transformer_mhc_copy,
+        megamoe_only=args.megamoe_only,
     )
     for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
         kernel = source_root / operator / "op_kernel"
@@ -202,7 +205,7 @@ def main() -> int:
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_swiglu_grad": swiglu_grad,
             "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
         })
-    _require_assembled_files(source_root)
+    _require_assembled_files(source_root, megamoe_only=args.megamoe_only)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
 
@@ -355,6 +358,7 @@ def _compose_hyper_multicore_ops(
     ops_nn_copy: Path,
     transformer_copy: Path,
     transformer_mhc_copy: Path,
+    *, megamoe_only: bool = False,
 ) -> None:
     """Compose HP operator code with selected adapted upstream kernel sources."""
     shutil.copytree(_MULTICORE_OPS / "runtime", source_root / "runtime")
@@ -372,6 +376,8 @@ def _compose_hyper_multicore_ops(
         source_root / "ops_transformer_common",
     )
     for operator_name in _HYPER_OPERATORS:
+        if megamoe_only and not operator_name.startswith("hyper_mega_moe"):
+            continue
         operator_root = source_root / operator_name
         shutil.copytree(_MULTICORE_OPS / operator_name, operator_root)
         if operator_name == "hyper_mega_gate":
@@ -401,6 +407,8 @@ def _compose_hyper_multicore_ops(
         ops_nn_copy / "activation" / "swi_glu_grad" / "op_kernel",
         source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad",
     )
+    if megamoe_only:
+        return
     mhc_root = source_root / "hyper_mega_mhc"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_mhc", mhc_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", mhc_root / "op_kernel" / "runtime")
@@ -442,7 +450,7 @@ def _compose_hyper_multicore_ops(
     )
 
 
-def _require_assembled_files(source_root: Path) -> None:
+def _require_assembled_files(source_root: Path, *, megamoe_only: bool = False) -> None:
     """Reject incomplete source closures before invoking the CANN toolchain."""
     required_paths = (
         source_root / "hyper_mega_moe" / "op_host" / "hyper_mega_moe_def.cpp",
@@ -487,6 +495,9 @@ def _require_assembled_files(source_root: Path) -> None:
         / "arch22"
         / "mhc_pre_grad_kernel.h",
     )
+    if megamoe_only:
+        required_paths = tuple(path for path in required_paths if not path.relative_to(source_root).parts[0].startswith(
+            ("hyper_mega_gate", "hyper_mega_mhc")))
     missing = [str(path) for path in required_paths if not path.is_file()]
     if missing:
         raise ValueError(f"Incomplete Multicore operator source closure: {missing}")
