@@ -861,6 +861,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   }
 
   // Keep a single dispatch body across the ready, prefix and fallback queue loops.
+  // Mixed kernels link AIC and AIV in one ELF. Their dispatch bodies use
+  // different instructions and must not resolve to the same weak symbol.
+#ifdef __DAV_CUBE__
+  template <bool CubeDispatch = true>
+#else
+  template <bool CubeDispatch = false>
+#endif
   __aicore__ __attribute__((noinline)) void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
                                           CycleTraceRecorder *recorder) {
     const auto launch = Launch();

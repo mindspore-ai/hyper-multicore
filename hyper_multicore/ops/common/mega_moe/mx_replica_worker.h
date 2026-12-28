@@ -307,6 +307,13 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
   }
 
   // The queue has multiple call sites. Emit the replica task switch only once.
+  // Mixed kernels link AIC and AIV in one ELF. Their dispatch bodies use
+  // different instructions and must not resolve to the same weak symbol.
+#ifdef __DAV_CUBE__
+  template <bool CubeDispatch = true>
+#else
+  template <bool CubeDispatch = false>
+#endif
   __aicore__ __attribute__((noinline)) void ExecuteComputeKernel(TaskDesc task) {
     auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(input_list[TILING_IDX]);
     ValidateTaskPorts(task, launch->buffer_count);
