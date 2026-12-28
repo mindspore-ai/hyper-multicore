@@ -1000,6 +1000,10 @@ def _execute_mega_moe_without_autograd(
             # This stream has consumed the guest operands, including both
             # projection-ready events, so their prefix can now be captured.
             weight_binding.save_snapshot((weight1, weight2))
+            # Keep the proof with the checkpoint route.  Recompute can avoid
+            # restoring the same snapshot when no other binding replaced the
+            # resident bank in the meantime.
+            route.checkpoint_record.weight_reuse = True
         return _finish_no_grad_output(execution, route, plan, topk_weights, save_activation)
     finally:
         if acquired:

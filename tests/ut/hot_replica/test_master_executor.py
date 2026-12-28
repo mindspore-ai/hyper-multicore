@@ -187,10 +187,13 @@ def test_fused_bank_rebuilds_flags_and_restores_a_retained_binding(home, layout)
         with patch.object(pool.pipeline, "_publish_weights") as publish:
             pool.pipeline.begin(pool.weights, binding, backward=False)
             pool.pipeline.begin(pool.weights, binding, backward=True)
+        binding.replay_weight_reuse = True
+        pool.pipeline.begin(pool.weights, binding, backward=False)
         publish.assert_not_called()
         assert all(torch.equal(tensor[:home], saved) for tensor, saved in zip(pool.weights, binding.snapshot[0]))
-        assert binding.weight_epoch == 1 and binding.gradient_epoch == 2
+        assert binding.weight_epoch == 1 and binding.gradient_epoch == 3
         assert pool.statistics["fused_snapshot_restores"] == 1
+        assert pool.statistics["fused_replay_weight_hits"] == 1
 
 @pytest.mark.parametrize(("receive_percent", "expected_rows"), ((None, 61440), (120, 59008)))
 def test_first_shared_push_bank_respects_the_preferred_receive_limit(

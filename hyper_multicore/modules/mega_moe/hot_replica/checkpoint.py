@@ -50,6 +50,11 @@ class ReplayRecord:
     input_versions: tuple[int, int] | None = None
     activation: Any = None
     allow_activation: bool = False
+    # A fused HotReplica forward may leave the same guest weights resident in
+    # the bank until checkpoint recomputation.  This flag is a proof attached
+    # to the route record, rather than a global cache permission.  The replay
+    # path still checks the binding token before it skips a transfer.
+    weight_reuse: bool = False
 
 
 @dataclass

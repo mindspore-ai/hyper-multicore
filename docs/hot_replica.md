@@ -2,6 +2,13 @@
 
 HotReplica（热点专家副本）根据本次 MoE 路由负载，在空闲 EP rank 上临时复制热点专家权重并分担其 token 计算，从而降低最繁忙 rank 的执行耗时。它不改变逻辑专家、Top-K 语义或参数归属：专家参数、优化器状态与 checkpoint 仍归原属 rank，训练梯度归回原属专家。算法及执行协议见 [HotReplica 设计](design/hot_replica_design.md)，基础接口见 [MegaMoE](mega_moe.md)。
 
+DeepSeek V4.1 S4 的 MoonEP/HotReplica 性能证据和收益分级见 [MoonEP 优化收益汇总](moonep_optimization_report.zh.md)，代码补丁的逐项迁移结论见 [MoonEP 代码修改清单](moonep_code_inventory.zh.md)。这些报告是特定 128 卡、CANN 9.1、BF16 短程实验的历史记录，不能替代当前平台的支持矩阵和同批复测。
+
+检查点重算时，BF16 融合 HotReplica 会优先复用紧邻前向已经驻留的副本权重。该优化只在路由
+重放成功、绑定 token 仍与副本 bank 的 resident 状态一致时生效，失配会自动走原有快照恢复
+和权重发布路径。
+可通过运行时统计中的 `fused_replay_weight_hits` 观察命中次数。
+
 ## 快速开始
 
 在多 rank BF16 MegaMoE 中通过实验性调优配置启用（下例假设 EP 组及模型参数已初始化）：

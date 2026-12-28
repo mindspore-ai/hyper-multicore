@@ -187,7 +187,13 @@ class ReplicaPipeline:
         ready = self.storage[3 * rank_lines:3 * rank_lines + 2 * pool.local_experts * _LINE_WORDS]
         ready = ready.view(2, pool.local_experts, _LINE_WORDS)
         bank = pool.leased_banks
-        if not backward or self.resident is not binding.token:
+        resident = self.resident is binding.token
+        replay_hit = not backward and resident and binding.replay_weight_reuse
+        # A checkpoint record authorizes one recompute only. Consume the
+        # authorization before checking the resident token so a later forward
+        # cannot inherit a stale proof from an earlier replay.
+        binding.replay_weight_reuse = False
+        if not replay_hit and (not backward or not resident):
             self.resident = None
             snapshot = binding.snapshot
             if snapshot is None:
@@ -199,6 +205,9 @@ class ReplicaPipeline:
                 stats["fused_snapshot_restores"] = stats.get("fused_snapshot_restores", 0) + 1
             binding.weight_epoch = self.epoch
             self.resident = binding.token
+        elif replay_hit:
+            stats = pool.statistics
+            stats["fused_replay_weight_hits"] = stats.get("fused_replay_weight_hits", 0) + 1
         else:
             stats = pool.statistics
             stats["fused_backward_resident_hits"] = stats.get("fused_backward_resident_hits", 0) + 1
