@@ -71,7 +71,7 @@
             "commit": "814ce56c09d6bac1a99364a71a421ef7c1abf519",
             "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
             "git_archive_tar_sha256": "c60a1b0926704fb7f6a2c34b4ae9b4d192f8f6ceced02e66ad96cf7a94721ec4",
-            "resolution": "CANN 9.2.0 source for the Ascend950 MXFP8 dynamic dual-axis quantization and SwiGLU GroupQuant tasks",
+            "resolution": "CANN 9.2.0 sources for MXFP8 quantization, dense SwiGLU backward and batch matmul",
             "patches": [
               {
                 "path": "hyper_multicore/ops/patches/mx_quant_logical_workers.patch",
@@ -114,30 +114,6 @@
                 "architectures": [
                   "arch35"
                 ]
-              },
-              {
-                "path": "hyper_multicore/ops/patches/mx_swiglu_tile_order.patch",
-                "sha256": "a585ecf981f7de291d965f7b09a05ab0138a7d8413e3367dc94c577fc3df5908",
-                "purpose": "Order UB producer/consumer transitions and tile writeback in fused MXFP8 SwiGLU",
-                "architectures": [
-                  "arch35"
-                ]
-              },
-              {
-                "path": "hyper_multicore/ops/patches/swiglu_mx_quant_axis_policy.patch",
-                "sha256": "756b078fe97ce8a8eddc2a9971ccf19892df64ebe6429b42f4a118f828bdf7fb",
-                "purpose": "Select the saved row or column representation in fused MXFP8 SwiGLU",
-                "architectures": [
-                  "arch35"
-                ]
-              },
-              {
-                "path": "hyper_multicore/ops/patches/mx_replica_tile_order.patch",
-                "sha256": "34568ed5eccc7d987c3a5fd930f04a8ff7da9a03c64edda5bc5a6aeef56178ab",
-                "purpose": "Keep indexed tile fences by default and specialize the full dual-axis replica workers",
-                "architectures": [
-                  "arch35"
-                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
@@ -174,17 +150,59 @@
             "tree": "ce1d3d3a05e58e7d5f5ae1a60d6815c708a5a621",
             "version": "v9.2.0"
           },
-          "mxfp8_swiglu_grad": {
-            "commit": "dd746f626ccdf4741a8f3905ce2dc11767d4c12c",
-            "version": "dd746f626c",
+          "mxfp8_activation": {
+            "commit": "35afc2e0765cae82596e6856358f6b63d8db16d7",
+            "version": "35afc2e076",
             "tag_object": null,
-            "fetch_ref": "dd746f626ccdf4741a8f3905ce2dc11767d4c12c",
-            "tree": "330d467f0501d8ecaafafcd7e5fc633388407590",
-            "git_archive_tar_sha256": "b44bb84f000afd65a3e153fc8093fec6ec791f2416f8ab3b14609ea8191d17b6",
+            "fetch_ref": "35afc2e0765cae82596e6856358f6b63d8db16d7",
+            "tree": "e67041cb70c893ce7fda7ea2087a688847924d9c",
+            "git_archive_tar_sha256": "2ab7d937afc7af917da5bac188034ab69d2ab57db0a6b505b746426bd9acadcc",
             "architectures": [
               "arch35"
             ],
-            "resolution": "Arch35 routed SwiGLU dual-axis backward with batched probability gradient reduction"
+            "resolution": "Arch35 grouped SwiGLU quantization and SiTUGLU register math for forward and backward",
+            "patches": [
+              {
+                "path": "hyper_multicore/ops/patches/mx_swiglu_tile_order.patch",
+                "sha256": "a585ecf981f7de291d965f7b09a05ab0138a7d8413e3367dc94c577fc3df5908",
+                "purpose": "Order UB producer/consumer transitions and tile writeback in fused MXFP8 SwiGLU",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/swiglu_mx_quant_axis_policy.patch",
+                "sha256": "756b078fe97ce8a8eddc2a9971ccf19892df64ebe6429b42f4a118f828bdf7fb",
+                "purpose": "Select the saved row or column representation in fused MXFP8 SwiGLU",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_replica_tile_order.patch",
+                "sha256": "34568ed5eccc7d987c3a5fd930f04a8ff7da9a03c64edda5bc5a6aeef56178ab",
+                "purpose": "Keep indexed tile fences by default and specialize the full dual-axis replica workers",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/situ_mx_quant.patch",
+                "sha256": "059788eeda765b6e923746b96ae13de37f114984e4138048b72829026576c604",
+                "purpose": "Fuse SiTUGLU and its gradient in the MXFP8 GroupQuant vector stages before BF16 rounding",
+                "architectures": [
+                  "arch35"
+                ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/situ_group_registers.patch",
+                "sha256": "436f527fc71cbe8be2e85c134b3fd594b9700fe455e32cafb379da8c352943b8",
+                "purpose": "Expose the register inputs and outputs before standalone group loads, weighting and stores",
+                "architectures": [
+                  "arch35"
+                ]
+              }
+            ]
           }
         }
       },
@@ -233,7 +251,9 @@
                 "path": "hyper_multicore/ops/patches/moe_unpermute_expert_order.patch",
                 "sha256": "9d36131c2030f819c1f220bbfced8b392283553e3c53df5fc90acc6bd1d0c018",
                 "purpose": "Preserve segmented FP32 addition order in the full-load token reduction",
-                "architectures": ["arch35"]
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "architectures": [
