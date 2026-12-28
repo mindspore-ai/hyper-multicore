@@ -52,7 +52,7 @@ from .spec import (
     _grow_source_capacity,
     _resolve_capacity_factors,
 )
-from .preset import DEFAULT_PRESET, apply_tuning_defaults, resolve_indexed_defaults, resolve_preset
+from .preset import DEFAULT_PRESET, apply_tuning_defaults, resolve_preset
 from .recompute import MegaMoeRecomputeOptions
 from .transport import requested_transport
 from .schedule import TOKEN_WAVE, resolve_compute_split, resolve_shared_stage_endpoints, validate_schedule_options
@@ -155,7 +155,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         validate_mxfp8_activation(activation_parameters)
     elif isinstance(activation_parameters, SwiGLUParameters) and activation_parameters.fp32:
         raise ValueError("SwiGLUParameters.fp32 requires MXFP8 experts")
-    return numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults
+    return numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults.indexed_push
 
 
 def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
@@ -509,10 +509,11 @@ class MegaMoeExperts(MulticoreModule):
         Construct another executor to change them.
         """
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
-        numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults = _resolve_expert_options(
+        numerics, tuning, scheduler, activation_parameters, transport, indexed, push = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,
             shared=shared_intermediate_size is not None,
         )
+        recompute = recompute.with_shared_default(push.shared_recompute, fused=shared_intermediate_size is not None)
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, precision, shared_intermediate_size,
         )
@@ -549,9 +550,8 @@ class MegaMoeExperts(MulticoreModule):
             _resolve_mx_receive_bound(specification, planner)
             if specification["fuse_route_metadata"]:
                 _check_indexed_scratch(specification, tuning_options.fuse_route_metadata)
-        indexed_defaults = resolve_indexed_defaults(specification, defaults.ep32_hot_replica)
-        specification["indexed_defaults"] = indexed_defaults
-        specification["recompute"] = recompute.with_shared_default(indexed_defaults.shared_recompute)
+            # Only replica plans expand local experts into slots and reserve wave events.
+            specification["indexed_defaults"] = push
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(

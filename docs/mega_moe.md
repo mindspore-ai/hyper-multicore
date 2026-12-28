@@ -83,10 +83,9 @@ output = experts(
 `aiv_bound` 针对 AIV 计算受限的整专家 MXFP8 索引 Dispatch，需要 UDMA 和 FC2 前加权。
 BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础值。
 模型决定是否融合共享专家、是否重算路由输入和激活、是否使用设备路由。
-对于[符合条件的 EP32 HotReplica 训练](design/mega_moe_design.md#mxfp8-前向分波与副本填充)，
-预设的 `ep32_hot_replica` 部分还提供共享激活重算、全槽双波和规划器填充级别 3。
-复用原有的 FP32 SwiGLU、MXFP8 传输及重算参数即可，无需在训练脚本中另行设置调度环境变量。
-显式传入的 `shared` 优先，其他布局省略该选项时保留共享激活。
+预设的 [`indexed_push`](design/mega_moe_design.md#mxfp8-前向分波与副本填充) 部分提供共享激活重算、
+全槽双波和规划器填充级别 3。各项在对应功能可用时生效，无需额外的训练脚本或调度环境变量。
+融合共享专家时，显式传入的 `shared` 优先。没有共享专家时不启用共享重算。
 
 | 配置 | 基础值 | `aiv_bound` |
 | --- | --- | --- |
@@ -98,6 +97,9 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 | 输出和 dX 归并 | `default` | `expert_order_fp32` |
 | 有界设备路由 | 独立准备，接收系数 1.25 | 融合准备，接收系数 1.25 |
 | 共享专家提前调度 | 后置 | 前向到 `down`，反向到 `dx` |
+| 融合共享专家的激活 | 保留 | 反向重算 |
+| 索引 Push 前向分波 | 关闭 | 所有槽位两波 |
+| 副本规划器填充级别 | 2 | 3 |
 | 输入重算提前列量化 | 0 | 路由优先且窗口为 8 时取 2 |
 | 反向通信 AIV 借核 | `default` | `swiglu_grad_quant` |
 

@@ -39,6 +39,6 @@ class MegaMoeRecomputeOptions:
         if self.shared not in (None, "none", "activation", "full"):
             raise ValueError("MegaMoE shared recompute must be none, activation, or full")
 
-    def with_shared_default(self, mode: str) -> "MegaMoeRecomputeOptions":
+    def with_shared_default(self, mode: str, *, fused: bool) -> "MegaMoeRecomputeOptions":
         """Resolve shared replay once without overriding a caller's retention policy."""
-        return replace(self, shared=mode) if self.shared is None else self
+        return replace(self, shared=mode if fused else "none") if self.shared is None else self

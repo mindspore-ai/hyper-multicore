@@ -187,7 +187,8 @@ class MegaMoeSpec:
     def __post_init__(self) -> None:
         """Normalize omitted replay modes for directly constructed backend specs too."""
         if self.recompute.shared is None:
-            policy = self.recompute.with_shared_default(self.indexed_defaults.shared_recompute)
+            policy = self.recompute.with_shared_default(
+                self.indexed_defaults.shared_recompute, fused=self.shared_intermediate_size is not None)
             object.__setattr__(self, "recompute", policy)
 
     @property

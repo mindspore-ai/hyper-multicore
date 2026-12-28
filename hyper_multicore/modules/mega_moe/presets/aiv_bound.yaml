@@ -1,7 +1,7 @@
 # MegaMoeExperts.__init__(preset="aiv_bound")
 # Routed replay and explicit shared replay are always model-owned.
-# The EP32 section fills omitted values for the bounded indexed HotReplica schedule.
-ep32_hot_replica:
+# The selected preset supplies defaults. Each backend applies only the options it supports.
+indexed_push:
   shared_recompute: activation
   indexed_policy: 2
   local_burst: 3

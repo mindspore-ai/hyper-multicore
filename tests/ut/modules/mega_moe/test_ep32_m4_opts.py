@@ -87,7 +87,7 @@ def test_preset_forward_workspace_and_overrides(monkeypatch):
     """K2 workspace sizing and queue ownership follow one per-layer preset."""
     for name in (*_PLAN_OPTIONS, "PLANNER_TIGHT_FILL"):
         monkeypatch.delenv("HYPER_MULTICORE_MX_" + name, raising=False)
-    defaults = resolve_preset("aiv_bound", indexed=True, whole_expert=True).ep32_hot_replica
+    defaults = resolve_preset("aiv_bound", indexed=True, whole_expert=True).indexed_push
     base = replace(_ep32_spec(), balanced_indexed_push=True, activation_parameters=SwiGLUParameters(fp32=True))
     spec = replace(base, indexed_defaults=defaults)
     tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
@@ -192,8 +192,9 @@ def test_fwd_swiglu_share_composition(share, expected_moved, waves):
         validate_mega_kernel_diagnostic_contract(waved.graph, waved.config, waved.buffer_count)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", name="restore_checker")
 def _restore_checker(tmp_path_factory):
+    """Compile the device row helper once for both queue capacities."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("A C++ compiler is required to check the device row partition")
@@ -206,7 +207,7 @@ def _restore_checker(tmp_path_factory):
 
 
 @pytest.mark.parametrize("tokens", [4096, 8192])
-def test_m4_backward_axes_spread_and_even_restore(tokens, _restore_checker):
+def test_m4_backward_axes_spread_and_even_restore(tokens, restore_checker):
     """Check quantization axes, restore partitions and self-combine placement."""
     spec = _ep32_spec(tokens)
     tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
@@ -224,7 +225,7 @@ def test_m4_backward_axes_spread_and_even_restore(tokens, _restore_checker):
     assert sorted(d.task_split_num for d in tasks) == [48] * 32 + [96] * 32
     # Exercise the device helper for every runtime length with the real queue descriptors.
     descriptors = "".join(f"{d.task_index} {d.task_split_num}\n" for d in tasks)
-    subprocess.run([str(_restore_checker)], input=f"{tokens}\n{descriptors}", text=True, check=True, timeout=30)
+    subprocess.run([str(restore_checker)], input=f"{tokens}\n{descriptors}", text=True, check=True, timeout=30)
 
 
 def _decode_queue_image(image, cfg_template):

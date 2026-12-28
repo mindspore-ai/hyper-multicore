@@ -257,17 +257,12 @@ MoE 跨 rank 的 source-ready/read-complete 协议由
 启用激活重算时，前向只生成行量化结果，反向重放时再生成列量化结果。FP32 SwiGLU 保留加权前的
 FP32 激活用于路由概率梯度计算，权重梯度沿用原来的累加精度和归并顺序。
 
-默认预设 `aiv_bound` 的 [ep32_hot_replica](../../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml)
-适用于以下配置，所有条件须同时满足。
+[默认预设 `aiv_bound`](../../hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml) 适用于整专家 MXFP8 索引 Dispatch。
+其中的 `indexed_push` 与其他预设项使用同一选择逻辑，无需指定 EP 规模、专家数、隐藏维度、token 上界或 SwiGLU 精度。
 
-- EP32，256 个逻辑专家，Top8，每卡 8 个本地专家和 5 个副本槽位。输入上界 8192 token，接收系数 1.25。
-- 隐藏维 3584，路由与共享专家中间维均为 1792。开启 FP32 SwiGLU、FC2 前加权、路由输入和激活重算。
-- HotReplica 自动调度、融合设备路由、索引 Push，前向、反向和输入重放均走 MXFP8。
-  Dispatch 和 Combine 分片均为 4096 行，按整专家调度。
-
-此时共享专家默认保留 FC1 输出，反向重算激活。调用方显式指定的 `shared` 始终优先。
-预设覆盖全部 13 个槽位，前向分两波，规划器填充级别为 3。工作区按相同波数预留事件。
-其他配置沿用原有的关闭分波、填充级别 2 和共享激活保留策略。
+- 融合共享专家时默认保留 FC1 输出，反向重算激活。显式传入的 `shared` 优先。未融合共享专家时不启用共享重算。
+- 支持分波的索引 Push 对本地和副本槽位使用两波，工作区按相同波数预留事件。规划器默认使用填充级别 3。
+- `preset=None` 或未选择该预设时，基础配置关闭分波、使用填充级别 2 并保留共享激活。
 
 诊断时可在构造执行器前对所有 rank 设置相同的环境变量覆盖预设。修改后需重新构建资源。
 

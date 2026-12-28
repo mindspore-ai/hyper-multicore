@@ -538,8 +538,8 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
 @pytest.mark.parametrize("shared,expected", [
     (None, "activation"), ("none", "none"), ("full", "full"), ("activation", "activation"),
 ])
-def test_ep32_preset_preserves_explicit_shared_replay(monkeypatch, shared, expected):
-    """The model only has to request routed replay and FP32 activation."""
+def test_preset_preserves_explicit_shared_replay(monkeypatch, shared, expected):
+    """Shared replay inherits the preset unless the caller requests a specific mode."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     tuning = _replica_options(forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
                               input_replay_dtype="mxfp8", device_route_receive_factor=1.25)
@@ -557,8 +557,8 @@ def test_ep32_preset_preserves_explicit_shared_replay(monkeypatch, shared, expec
     (None, 8192, True, True), ("aiv_bound", 4096, True, True), ("aiv_bound", 8192, False, True),
     ("aiv_bound", 8192, True, False),
 ])
-def test_ep32_preset_scope(monkeypatch, preset, rows, fp32, activation):
-    """Explicit opt-out, small bounds and other compute paths keep the original defaults."""
+def test_indexed_preset_scope(monkeypatch, preset, rows, fp32, activation):
+    """Only the existing preset selection controls defaults, independent of bounds, precision and routed replay."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     tuning = _replica_options(forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
                               input_replay_dtype="mxfp8", device_route_receive_factor=1.25,
@@ -566,8 +566,31 @@ def test_ep32_preset_scope(monkeypatch, preset, rows, fp32, activation):
     replay = MegaMoeRecomputeOptions(permute=True, activation=activation)
     with closing(_replica_layer(tuning, recompute_options=replay, preset=preset,
                                 activation=SwiGLUParameters(fp32=fp32))) as layer:
-        assert layer.specification["recompute"].shared == "none"
-        assert layer.specification["indexed_defaults"] == spec_module.BASE_INDEXED
+        spec = layer.specification
+        if preset is None:
+            assert spec["recompute"].shared == "none"
+            assert spec["indexed_defaults"] == spec_module.BASE_INDEXED
+        else:
+            assert spec["recompute"].shared == "activation"
+            defaults = spec["indexed_defaults"]
+            assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (2, "all", 3)
+
+
+@pytest.mark.parametrize("shared_width", [None, 512])
+def test_indexed_preset_other_layout(monkeypatch, shared_width):
+    """Use the same preset with EP8, other dimensions and no routed replay."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")
+    tuning = _replica_options(device_route_token_bound=2048, device_route_receive_factor=1.5)
+    with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=8), closing(
+        _InspectableExperts(hidden_size=1024, intermediate_size=512, num_experts=64, top_k=8, precision="mxfp8",
+                            shared_intermediate_size=shared_width, tuning_options=tuning, numerics_options=numerics)
+    ) as layer:
+        spec = layer.specification
+        assert spec["recompute"].shared == ("activation" if shared_width else "none")
+        assert not spec["recompute"].permute and not spec["recompute"].activation
+        assert spec["indexed_defaults"].fwd_guest_waves == 2
+        assert spec["indexed_defaults"].planner_tight_fill == 3
 
 
 @pytest.mark.parametrize("early,automatic", [(None, True), (0, False), (2, False), (8, False)])
