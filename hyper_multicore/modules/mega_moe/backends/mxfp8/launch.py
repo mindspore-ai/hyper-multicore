@@ -109,13 +109,25 @@ def _reuse_launch_bounds(cache, key, cached, stream):
     return tensor
 
 
+def _upload_launch_bounds_async(host, device, stream):
+    """Order first use on the consumer stream and return the actual upload stream."""
+    # The pinned copy uses the current stream. A distinct workspace stream must
+    # wait for this first use even when the caller disabled the descriptor cache.
+    producer = torch.npu.current_stream(device)
+    tensor = _upload_route_tensor(host, device)
+    if producer != stream:
+        stream.wait_stream(producer)
+        tensor.record_stream(stream)
+    return tensor, producer
+
+
 def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          events: torch.Tensor, spec: MegaMoeSpec, *,
                          cache: OrderedDict | None = None, direction: str = 'forward',
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
                          source_quant_event: int = 0, row_plan: MxRowPlan = MxRowPlan(),
                          route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
-                         stream=None,
+                         stream=None, async_upload: bool = False,
                          replica: bool = False, replica_operands: int = 0) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
@@ -153,8 +165,12 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         source_quant_event=source_quant_event, indexed_push=indexed_push, replica=replica,
         replica_operands=replica_operands)
     host = torch.frombuffer(bytearray(metadata), dtype=torch.uint8)
-    tensor = _upload_route_tensor(host, runtime.device) if replica else host.to(device=runtime.device)
-    _cache_launch_bounds(cache, key, tensor, stream)
+    if async_upload and runtime.device.type == "npu":
+        tensor, producer = _upload_launch_bounds_async(host, runtime.device, stream)
+    else:
+        tensor = _upload_route_tensor(host, runtime.device) if replica else host.to(device=runtime.device)
+        producer = stream
+    _cache_launch_bounds(cache, key, tensor, producer)
     return tensor
 
 

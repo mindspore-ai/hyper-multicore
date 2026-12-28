@@ -83,6 +83,68 @@ def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, d
     descriptor.record_stream.assert_called_once_with(consumer)
 
 
+def test_push_backward_upload_tracks_exact_bounds_and_producer(monkeypatch):
+    """A hit waits for the original upload and a size change uploads new byte bounds."""
+    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+    cache = OrderedDict()
+    prepare = partial(prepare_mxfp8_launch, runtime=runtime, events=torch.empty(256),
+                      spec=specification(), cache=cache, direction="backward", async_upload=True)
+    producer, consumer, ready = Mock(), Mock(), Mock()
+    current = Mock(return_value=producer)
+    upload = Mock(side_effect=[Mock(), Mock()])
+    monkeypatch.setattr(torch.npu, "current_stream", current)
+    monkeypatch.setattr(torch.npu, "Event", Mock(side_effect=[ready, Mock()]))
+    monkeypatch.setattr(launch, "_upload_route_tensor", upload)
+
+    first = prepare([torch.empty(64)], stream=producer)
+    ready.record.assert_called_once_with(producer)
+    producer.wait_stream.assert_not_called()
+    assert prepare([torch.ones(64)], stream=consumer) is first
+    current.assert_called_once_with(runtime.device)
+    consumer.wait_event.assert_called_once_with(ready)
+    first.record_stream.assert_called_once_with(consumer)
+    assert prepare([torch.empty(65)], stream=producer) is not first
+    assert len(cache) == upload.call_count == 2
+    for call, count in zip(upload.call_args_list, (64, 65)):
+        host, device = call.args
+        assert device is runtime.device
+        record = MxLaunchDescriptor.from_buffer_copy(host.numpy().tobytes())
+        assert record.buffer_bytes[0] == count * 4
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_push_backward_upload_orders_first_use_on_another_stream(monkeypatch, cached):
+    """An explicit consumer may differ from the current stream even on a cache miss."""
+    producer, consumer, ready, descriptor = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: producer)
+    monkeypatch.setattr(torch.npu, "Event", lambda: ready)
+    monkeypatch.setattr(launch, "_upload_route_tensor", Mock(return_value=descriptor))
+    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+    cache = OrderedDict() if cached else None
+    result = prepare_mxfp8_launch([torch.empty(64)], runtime, torch.empty(256), specification(),
+                                  cache=cache, direction="backward", stream=consumer, async_upload=True)
+    assert result is descriptor
+    consumer.wait_stream.assert_called_once_with(producer)
+    descriptor.record_stream.assert_called_once_with(consumer)
+    if cached:
+        ready.record.assert_called_once_with(producer)
+        assert next(iter(cache.values())) == (descriptor, producer, ready)
+    else:
+        ready.record.assert_not_called()
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_replica_descriptor_upload_preserves_both_directions(direction):
+    """Replica launches keep their original pinned path independently of ordinary Push."""
+    runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+    spec = replace(specification(), device_replica_planner=True)
+    with patch.object(launch, "_upload_route_tensor") as upload:
+        result = prepare_mxfp8_launch([torch.empty(64)] * 32, runtime, torch.empty(256), spec,
+                                       direction=direction, replica=True, stream=Mock())
+    assert result is upload.return_value
+    assert upload.call_count == 1 and upload.call_args.args[1] is runtime.device
+
+
 def test_launch_cache_is_bounded_and_eviction_preserves_live_descriptors():
     """Keep live descriptors valid after cache eviction."""
     cache=OrderedDict()
@@ -515,14 +577,38 @@ def _push_layer(precision):
                           tuning_options=MegaMoeTuningOptions(dispatch_mode="push"))
 
 
-def test_stable_recompute_shapes_is_per_invocation():
-    """Opting in for one forward does not modify subsequent invocations on the same layer."""
-    with (closing(_push_layer("mxfp8")) as layer,
-          patch.object(layer, "_prepare_invocation", return_value=nullcontext((None, None, None, None))),
+@pytest.mark.parametrize("precision", ["mxfp8", "block_fp8"])
+def test_stable_recompute_shapes_is_per_invocation(precision):
+    """Only a stable MXFP8 backward uploads asynchronously, even on a shared execution backend."""
+    stream = Mock()
+    # Force a miss for each invocation so cached descriptors cannot hide a change in upload policy.
+    resources = SimpleNamespace(launch_cache=None, workspace=SimpleNamespace(lease_stream=stream))
+    invocation = nullcontext((None, None, resources, None))
+    with (closing(_push_layer(precision)) as layer, patch.object(layer, "_prepare_invocation", return_value=invocation),
           patch.object(backend, "execute_mxfp8_experts") as execute):
-        layer(None, None, None, expert_weights=(None, None), stable_recompute_shapes=True)
+        # Both public formats resolve to the same MXFP8 schedule.
+        # pylint: disable-next=protected-access
+        config = layer._resource_group.specification
+        assert layer.precision == precision and config["precision"] == "mxfp8"
+        spec = SimpleNamespace(**config, rank_id=0, num_cube_cores=32, indexed_home_experts=0)
+        if precision == "mxfp8":
+            layer(None, None, None, expert_weights=(None, None), stable_recompute_shapes=True)
         layer(None, None, None, expert_weights=(None, None))
-        assert [call.args[4].stable_recompute_shapes for call in execute.call_args_list] == [True, False]
+        runners = [call.args[4] for call in execute.call_args_list]
+        expected_modes = [True, False] if precision == "mxfp8" else [False]
+        assert [runner.stable_recompute_shapes for runner in runners] == expected_modes
+        runtime = SimpleNamespace(device=Mock(type="npu"), numel=lambda: 128)
+        plan = SimpleNamespace(runtime=runtime, event_capacity=64, wave=None, spec=spec)
+        with (patch.object(torch.npu, "current_stream", return_value=stream),
+              patch.object(execution, "mx_profile_capture_enabled", return_value=False),
+              patch.object(execution, "launch_mxfp8_experts") as submit,
+              patch.object(launch, "_upload_route_tensor") as upload, patch.object(torch.Tensor, "to") as copy):
+            for runner in runners:
+                for direction in ("forward", "backward"):
+                    # pylint: disable-next=protected-access
+                    runner._launch([torch.empty(64)], plan, torch.empty(256), direction=direction)
+                    expected = upload if runner.stable_recompute_shapes and direction == "backward" else copy
+                    assert submit.call_args.args[4] is expected.return_value
 
 
 @pytest.mark.parametrize("precision,overrides,planner", [

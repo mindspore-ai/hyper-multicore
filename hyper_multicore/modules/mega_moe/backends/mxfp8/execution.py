@@ -469,6 +469,9 @@ class MXFP8Execution:
         """Bind the operand layout before either the diagnostic or normal launch."""
         prepare_launch = partial(prepare_mxfp8_launch, cache=self.resources.launch_cache,
                                  direction=direction, replica=self.replica)
+        if self.stable_recompute_shapes and direction == "backward":
+            # Per-invocation row counts can change the backward descriptor on every call.
+            prepare_launch = partial(prepare_launch, async_upload=True)
         if self.replica:
             extra = len(runtime.host.shared_buffer_names) + 2 * runtime.host.replica_replay
             if extra:
