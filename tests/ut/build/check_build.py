@@ -91,9 +91,14 @@ class _HandoffCommands:
         if command[:2] == ["cmake", "-S"] and command[2].endswith("/torch"):
             build_dir = Path(command[command.index("-B") + 1])
             write(build_dir / "torch_cxx_standard.txt", "20")
+        if kwargs.get("label", "").startswith("compile-hot_replica-device-"):
+            output = Path(command[command.index("--output-dir") + 1])
+            write(output / "libhmc_hot_replica_kernels.so", command[command.index("--npu-arch") + 1])
         if self.fail_vendor and kwargs.get("label", "").startswith("vendor-"):
             raise RuntimeError("vendor failed")
         if kwargs.get("label") == "common-prepare":
+            for backend in self.handoff:
+                (Path(kwargs["env"]["HP_COMPONENT_ROOT"]) / "shmem/lib" / backend).mkdir(parents=True)
             write(Path(kwargs["env"]["HP_SHMEM_HANDOFF"]), json.dumps({"architectures": self.handoff}))
             return json.dumps({"ops_nn_source": "nn", "ops_transformer_source": "transformer",
                                "host_input_identity": "f" * 64, "pending": list(self.handoff)})
@@ -282,8 +287,7 @@ class BuildChecks(unittest.TestCase):
             self.assertEqual(record[key]["soc"], soc)
             self.assertEqual(record[key]["planner"], "host/_replica_host.so")
             device = common / f"shmem/lib/{backend}/hot_replica"
-            common_call = next(call for call in replica_calls if "--npu-arch" in call and str(device) in call)
-            self.assertEqual(common_call[common_call.index("--npu-arch") + 1], arch)
+            self.assertEqual((device / "libhmc_hot_replica_kernels.so").read_text(), arch)
             adapter = next(call for call in replica_calls if "--device-root" in call and str(device) in call)
             self.assertEqual(adapter[adapter.index("--cxx-standard") + 1], "20")
 
@@ -304,10 +308,11 @@ class BuildChecks(unittest.TestCase):
     def test_backend_handoff_reaches_bindings_and_rejects_mismatch(self):
         """Share Torch once and compile every requested binding against its own SDK."""
         previous_common = None
-        for socs, mismatch in (("ascend910b,ascend910_93,ascend950", False),
-                               ("ascend910_93", False), ("ascend950", False),
-                               ("ascend950", True)):
-            args = BUILD.parse_arguments(["--soc-list", socs, "--jobs", "1"])
+        for socs, mismatch, jobs in (("ascend910b,ascend910_93,ascend950", False, 1),
+                                     ("ascend910b,ascend910_93,ascend950", False, 9),
+                                     ("ascend910_93", False, 1), ("ascend950", False, 1),
+                                     ("ascend950", True, 1)):
+            args = BUILD.parse_arguments(["--all", "--soc-list", socs, "--jobs", str(jobs)])
             handoff = {name: {"install_root": str(self.root / name),
                               "sdk_soc_type": BUILD.ARCHITECTURES[name]["sdk_soc_type"],
                               "soc_list": selected, "toolchain_key": "fixture"}
@@ -319,7 +324,7 @@ class BuildChecks(unittest.TestCase):
             identity = {"python_abi": "cp310", "host_arch": "aarch64", "torch_version": "2.12.0",
                         "pta_version": "2.12.0.post3", "torch_cxx11_abi": True,
                         "build_fingerprint": "f" * 64, "source_sha256": "f" * 64, "build_commit": "fixture"}
-            with self.subTest(socs=socs, mismatch=mismatch), \
+            with self.subTest(socs=socs, mismatch=mismatch, jobs=jobs), \
                     patch.multiple(BUILD, ROOT=self.root, NATIVE=self.root / "native", _source_identity=lambda _: {},
                                    adapter_environment=lambda *a, **kw: {}, validate_elf=lambda *a: None,
                                    load_backend=lambda *a: None), \
@@ -338,12 +343,95 @@ class BuildChecks(unittest.TestCase):
                 BUILD.build_shared_host_planner(Path(sys.executable), identity["host_arch"], args, run, common)
                 _, record = BUILD.build_framework(Path(sys.executable), identity, common, sdks, args, run)
                 self._assert_framework_artifacts(commands, record, sdks, common)
-                if len(sdks) == 2:
+                if jobs > 1:
+                    vendor_jobs = [int(c[-1]) for c in commands.calls if "vendor" in c]
+                    self.assertEqual(sum(vendor_jobs), jobs - 1)
+                    adapter_jobs = [int(c[c.index("--parallel") + 1]) for c in commands.calls if "--parallel" in c]
+                    self.assertEqual(adapter_jobs[0], jobs)
+                    self.assertEqual(sorted(adapter_jobs[1:]), [4, 5])
+                    self.assertEqual(sum(c[0] == "ctest" for c in commands.calls), 2)
+                elif len(sdks) == 2:
                     commands.calls.clear()
                     commands.fail_vendor = True
                     with self.assertRaises(RuntimeError):
                         BUILD.build_common(args, run, Path(sys.executable))
                     self.assertFalse(any("merge" in call for call in commands.calls))
+
+    def test_matrix_keeps_probe_order_while_compiling_common(self):
+        """Finish environments out of order and require both inputs before building any adapter."""
+        args = BUILD.parse_arguments(["--all", "--jobs", "8"])
+        run = BUILD.BuildContext(self.root, self.root / "native")
+        targets = FRAMEWORK.load_targets(ROOT / "hyper_multicore/_build/frameworks.lock.json")[:3]
+        ready = threading.Barrier(3, timeout=5)
+        third = threading.Event()
+        order = []
+
+        def prepare(target: dict, *_args: Any, identity_probe: Any) -> Path:
+            """The first two environments must overlap CANN, and the last must run before the first returns."""
+            index = targets.index(target)
+            if index < 2:
+                ready.wait()
+            if index == 0:
+                self.assertTrue(third.wait(5))
+            python = self.root / target["id"] / "bin/python"
+            packages = identity_probe(python, {"torch": target["torch_version"]})
+            self.assertEqual(packages, [target["id"]])
+            write(python.parent.parent / "ready.json", json.dumps({"request": target}))
+            order.append(index)
+            if index == 2:
+                third.set()
+            return python
+
+        def probe(python: Path, *_args: Any, expected: dict, **_kwargs: Any) -> Any:
+            """Keep the version identity and package record tied to the selected interpreter."""
+            return BUILD.PreparedFramework(python, expected, [python.parent.parent.name])
+
+        def common(*_args: Any) -> tuple:
+            """Do not allow the framework phase to precede all compilation."""
+            ready.wait()
+            return self.root, {}
+
+        def adapters(selected: Any, context: Any, pythons: list, identities: list, *_rest: Any) -> tuple:
+            """The matrix must keep order and all corresponding version metadata."""
+            self.assertIs(selected, args)
+            self.assertIs(context, run)
+            self.assertEqual(order, [1, 2, 0])
+            self.assertEqual([p.parent.parent.name for p in pythons], [t["id"] for t in targets])
+            for target, identity in zip(targets, identities):
+                self.assertEqual(identity["torch"], target["torch_version"])
+                self.assertEqual(identity["framework_environment"]["installed_packages"], [target["id"]])
+            return [], []
+
+        with patch.dict(os.environ, ASCEND_HOME_PATH=str(self.root)), \
+                patch.object(FRAMEWORK, "load_targets", return_value=targets), \
+                patch.object(FRAMEWORK, "prepare_environment", prepare), \
+                patch.multiple(BUILD, probe_identity=probe, build_common=common, build_adapters=adapters,
+                               _source_identity=lambda _: {}, assemble_payload=lambda *_: (self.root, {})):
+            BUILD.prepare_native(args, run, SimpleNamespace(check_source=lambda: None))
+
+    def test_matrix_failure_cancels_common_before_publication(self):
+        """A failed framework probe must stop a running compiler and prevent assembly."""
+        args = BUILD.parse_arguments(["--all", "--jobs", "8"])
+        run = BUILD.BuildContext(self.root, self.root / "native")
+        started = threading.Event()
+        stopped = threading.Event()
+
+        def common(*_args: Any) -> None:
+            """Wait for the framework error to cancel the parallel step."""
+            started.set()
+            if run.commands.cancelled.wait(5):
+                stopped.set()
+
+        def frameworks(*_args: Any) -> None:
+            """Fail only after the independent step has started."""
+            self.assertTrue(started.wait(5))
+            raise ValueError("bad framework")
+
+        with patch.multiple(BUILD, prepare_frameworks=frameworks, build_common=common), \
+                patch.object(BUILD, "build_adapters") as adapters, self.assertRaisesRegex(ValueError, "bad framework"):
+            BUILD.prepare_native(args, run, None)
+        self.assertTrue(stopped.is_set())
+        adapters.assert_not_called()
 
     def test_vendor_schedule_overlaps_misses_with_bounded_jobs(self):
         """Compile only misses, share the job budget and leave serial builds fully funded."""
