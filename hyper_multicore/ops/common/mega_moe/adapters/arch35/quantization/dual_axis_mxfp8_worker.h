@@ -234,7 +234,8 @@ __aicore__ inline void ExecuteMxSwiGLUForwardRange(const MxQuantDescriptor& r, A
     GM_ADDR probability, GM_ADDR origin, MxQuantAxes axes) {
   if (r.fp32_swiglu) {
     weighted::Run(pipe, count, r.columns, r.worker_index, r.worker_count, r.clamp_limit,
-                  source, probability, axes == MxQuantAxes::ROW ? nullptr : origin, row, row_scale, column, column_scale);
+                  source, probability, axes == MxQuantAxes::ROW ? nullptr : origin,
+                  row, row_scale, column, column_scale);
   } else if (r.clamp_limit > 0.0f) {
     ExecuteMxSwiGLUAxes<true>(r, pipe, count, source, row, row_scale, column, column_scale,
                                 probability, origin, axes);

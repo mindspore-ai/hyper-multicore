@@ -39,15 +39,22 @@ _LOCAL = {'quant_dy', 'restore_activation', 'swiglu_grad_quant',
 _JOIN = {'combine', 'routed_cube_done'}
 
 
-def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
-    """Select the measured EP topology before expanding physical guest slots."""
-    phase = spec.backward_schedule
+def _balanced_push_transport(spec, qps):
+    """Check the topology and transport used by the paired Push queues."""
     return (
         spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
         and spec.local_experts == spec.top_k == 8 and spec.device_replica_planner and not spec.indexed_moonep
         and spec.transport_engine == 'udma' and qps == 8 and spec.udma_dual_qp and spec.pair_peer_puts
         and spec.dispatch_mode == 'push' and spec.fuse_route_metadata and spec.fuse_token_permute
         and spec.forward_dispatch_dtype == spec.backward_dispatch_dtype == spec.input_replay_dtype == 'mxfp8'
+    )
+
+
+def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
+    """Select the measured EP topology before expanding physical guest slots."""
+    phase = spec.backward_schedule
+    return (
+        _balanced_push_transport(spec, qps)
         and spec.compute_split is None and spec.recompute.permute and spec.recompute.activation
         and spec.prioritize_routed and spec.ready_depth == 8 and spec.fuse_backward_epilogue
         and spec.reduction_cores == 2 * spec.num_cube_cores and spec.partial_weight_grad_dtype == 'float32'
@@ -105,14 +112,18 @@ def _move_tail(source, target, restore, joins, candidates, fifo):
     return True
 
 
-def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
-    """Leave early readers free and give each remaining worker one token slice."""
-    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
+def _restore_destinations(vectors, readers, restore, joins, fifo):
+    """Pair each reader with a free lane, keeping even destinations first."""
     free = [i for i, q in enumerate(vectors) if i not in readers and not set(q).intersection(restore)]
     if len(free) != len(readers) or max(readers) >= len(restore) or not fifo.isdisjoint(joins):
         raise ValueError("Unexpected indexed dX reader layout")
-    # Follow the destination lane's priority, including across even/odd lane boundaries.
-    free.sort(key=lambda i: i % 2)
+    return sorted(free, key=lambda i: i % 2)
+
+
+def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
+    """Leave early readers free and give each remaining worker one token slice."""
+    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
+    free = _restore_destinations(vectors, readers, restore, joins, fifo)
     for source, target in zip(readers, free):
         src, dst = vectors[source], vectors[target]
         (task,) = (t for t in src if t in restore)

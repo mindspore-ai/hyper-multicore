@@ -8,15 +8,60 @@
 // Reuse its E8M0 encoder and saturating casts until it accepts FP32
 // intermediates with BF16 inputs on both axes.
 namespace MulticoreMx::weighted {
-using namespace AscendC;
+using AscendC::DataCopy;
+using AscendC::DataCopyExtParams;
+using AscendC::DataCopyPad;
+using AscendC::DataCopyPadExtParams;
+using AscendC::GetUBSizeInBytes;
+using AscendC::GlobalTensor;
+using AscendC::QuePosition;
+using AscendC::SetCtrlSpr;
+using AscendC::TBuf;
+using AscendC::TPipe;
+using AscendC::TPosition;
+using AscendC::TQue;
+using AscendC::VF_CALL;
+
+using AscendC::Reg::Abs;
+using AscendC::Reg::Adds;
+using AscendC::Reg::Arange;
+using AscendC::Reg::Cast;
+using AscendC::Reg::CreateMask;
+using AscendC::Reg::DeInterleave;
+using AscendC::Reg::Div;
+using AscendC::Reg::Duplicate;
+using AscendC::Reg::Exp;
+using AscendC::Reg::Gather;
+using AscendC::Reg::Interleave;
+using AscendC::Reg::LoadAlign;
+using AscendC::Reg::LoadDist;
+using AscendC::Reg::MaskPattern;
+using AscendC::Reg::MaskReg;
+using AscendC::Reg::Max;
+using AscendC::Reg::Maxs;
+using AscendC::Reg::Mins;
+using AscendC::Reg::Mul;
+using AscendC::Reg::Muls;
+using AscendC::Reg::Pack;
+using AscendC::Reg::PostLiteral;
+using AscendC::Reg::ReduceDataBlock;
+using AscendC::Reg::ReduceType;
+using AscendC::Reg::RegTensor;
+using AscendC::Reg::ShiftRights;
+using AscendC::Reg::StoreAlign;
+using AscendC::Reg::StoreDist;
+using AscendC::Reg::StoreUnAlign;
+using AscendC::Reg::StoreUnAlignPost;
+using AscendC::Reg::UnalignReg;
+using AscendC::Reg::UpdateMask;
+
 constexpr uint32_t kSide = 64;  // One FP32 vector, two independent MX groups.
 constexpr uint32_t kReplayColumns = 2 * kSide;
 constexpr uint32_t kScaleStride = 32;  // UB bytes per row for strided DMA.
 
-__simd_callee__ inline void RowQuant(Reg::RegTensor<float>& value, __ubuf__ fp8_e4m3fn_t* output,
-                                     Reg::MaskReg& all,
-                                     Reg::RegTensor<uint32_t>& encoded) {
-  using namespace AscendC::Reg;
+__simd_callee__ inline void RowQuant(RegTensor<float>& value, __ubuf__ fp8_e4m3fn_t* output,
+                                     MaskReg& all,
+                                     RegTensor<uint32_t>& encoded) {
   RegTensor<float> absolute, blocks, even, odd, pairs, maximum;
   Abs(absolute, value, all);
   ReduceDataBlock<ReduceType::MAX>(blocks, absolute, all);
@@ -39,8 +84,7 @@ __simd_callee__ inline void RowQuant(Reg::RegTensor<float>& value, __ubuf__ fp8_
 
 template <bool Clamp>
 __simd_callee__ inline void SwiGLU(__ubuf__ bfloat16_t* gateAddr, __ubuf__ bfloat16_t* upAddr,
-                                   Reg::RegTensor<float>& value, Reg::MaskReg& all, float limit) {
-  using namespace AscendC::Reg;
+                                   RegTensor<float>& value, MaskReg& all, float limit) {
   RegTensor<bfloat16_t> packed;
   RegTensor<float> gate, up, tmp;
   LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, gateAddr);
@@ -68,7 +112,6 @@ template <bool Clamp>
 __simd_vf__ inline void Rows(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
                              __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
                              uint16_t rows, uint16_t width, float limit) {
-  using namespace AscendC::Reg;
   MaskReg all = CreateMask<float, MaskPattern::ALL>();
   RegTensor<float> value, p;
   RegTensor<uint32_t> encoded;
@@ -95,7 +138,6 @@ __simd_callee__ inline void ActivateStrip(__ubuf__ bfloat16_t* input, __ubuf__ f
                                           __ubuf__ float* origin, __ubuf__ float* weighted,
                                           __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
                                           uint16_t rows, float limit, bool save, bool writeRow, bool applyWeight) {
-  using namespace AscendC::Reg;
   MaskReg all = CreateMask<float, MaskPattern::ALL>();
   RegTensor<float> value, p, absolute, maximum;
   Duplicate(maximum, 0.0F, all);
@@ -145,7 +187,6 @@ __simd_vf__ inline void Activate(__ubuf__ bfloat16_t* input, __ubuf__ float* pro
 template <uint32_t Columns>
 __simd_callee__ inline void QuantizeStrip(__ubuf__ float* weighted, __ubuf__ fp8_e4m3fn_t* output,
                                           __ubuf__ uint8_t* scales, uint16_t rows) {
-  using namespace AscendC::Reg;
   MaskReg all = CreateMask<float, MaskPattern::ALL>();
   RegTensor<float> maximum, value;
   RegTensor<uint32_t> coefficient, encoded, inverse, first, low, high;

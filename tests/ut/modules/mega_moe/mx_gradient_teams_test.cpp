@@ -15,7 +15,6 @@ namespace {
 
 struct Edge {
   uint32_t peer;
-  uint32_t slot;
   uint32_t home_expert;
 };
 
@@ -65,7 +64,7 @@ std::vector<Edge> CollectOwnedEdges(const std::vector<int32_t> &copies, uint32_t
   for (uint32_t i = 0; i < ep * slots; ++i) {
     const int32_t expert = copies[i];
     if (expert < 0 || static_cast<uint32_t>(expert) / home != rank) continue;
-    edges.push_back({i / slots, i % slots, static_cast<uint32_t>(expert) % home});
+    edges.push_back({i / slots, static_cast<uint32_t>(expert) % home});
   }
   return edges;
 }

@@ -310,7 +310,8 @@ __aicore__ inline void ValidateIndexedPushBounds(const __gm__ MxLaunchDescriptor
 
 __aicore__ inline void MoveIndexedPushRows(GM_ADDR data, GM_ADDR input, GM_ADDR scale, GM_ADDR input_scale,
     GM_ADDR packed_storage, AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t row_bytes,
-    uint32_t scale_bytes, uint32_t peer, bool local, bool quantized, bool dual_qp, AscendC::TPipe &pipe, uint32_t qp_base) {
+    uint32_t scale_bytes, uint32_t peer, bool local, bool quantized, bool dual_qp,
+    AscendC::TPipe &pipe, uint32_t qp_base) {
   using AscendC::HardEvent;
   using AscendC::SetFlag;
   using AscendC::TBuf;

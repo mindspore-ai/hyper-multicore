@@ -620,8 +620,8 @@ def test_indexed_push_partitions_and_peer_owners(rank, fp32):
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
     assert use_balanced_indexed_push(spec, 8)
     assert not use_balanced_indexed_push(spec, 4)
-    for change in (dict(reduction_cores=1), dict(input_replay_dtype='bf16'), dict(num_experts=128),
-                   dict(compute_split=256), dict(backward_schedule=None), dict(indexed_moonep=True)):
+    for change in ({"reduction_cores": 1}, {"input_replay_dtype": "bf16"}, {"num_experts": 128},
+                   {"compute_split": 256}, {"backward_schedule": None}, {"indexed_moonep": True}):
         assert not use_balanced_indexed_push(replace(spec, **change), 8)
 
     spec = replace(spec, balanced_indexed_push=True, num_experts=32 * 13,

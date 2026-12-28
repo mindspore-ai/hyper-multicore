@@ -362,6 +362,21 @@ def _check_indexed_scratch(spec, explicit):
         spec["fuse_route_metadata"] = False
 
 
+def _configure_replica_schedule(specification, indexed, preset, tuning, requested, scheduler):
+    """Apply automatic indexed replay or the packed replica worker's fixed queue policy."""
+    if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
+            and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
+        specification["auto_indexed_schedule"] = (
+            requested is None or requested.early_replay_quant_experts is None)
+    if specification["partial_weight_grad_dtype"] != "float32":
+        raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
+    if not indexed:
+        if specification["compute_split"] is not None or scheduler.forward or scheduler.backward:
+            raise ValueError("MXFP8 replicas require whole experts without custom schedules")
+        # The packed replica worker stripes token QP0 onto QP5 itself.
+        specification.update(fuse_backward_epilogue=False, ready_depth=0, udma_dual_qp=False, pair_peer_puts=False)
+
+
 def _validate_dispatch_options(tuning, indexed, numerics, recompute):
     """Validate forward and backward payload types after applying the preset."""
     if numerics.token_reduction == "expert_order_fp32" and not indexed:
@@ -531,19 +546,7 @@ class MegaMoeExperts(MulticoreModule):
         if isinstance(planner, MoonEPPlanner):
             planner.validate(specification)
         if specification["device_replica_planner"]:
-            if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
-                    and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
-                requested = tuning_options.scheduler
-                specification["auto_indexed_schedule"] = (
-                    requested is None or requested.early_replay_quant_experts is None)
-            if numerics.partial_weight_grad_dtype != "float32":
-                raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
-            if not indexed and (compute_split is not None or scheduler.forward or scheduler.backward):
-                raise ValueError("MXFP8 replicas require whole experts without custom schedules")
-            if not indexed:
-                # The packed replica worker stripes token QP0 onto QP5 itself.
-                specification.update(fuse_backward_epilogue=False, ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False)
+            _configure_replica_schedule(specification, indexed, preset, tuning, tuning_options.scheduler, scheduler)
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
         if specification["device_replica_planner"]:
