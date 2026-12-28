@@ -5,7 +5,7 @@
 #include "route_metadata.h"
 #include "replica_validation.h"
 #include "guest_bands.h"
-#include "replica_cuts.h"
+#include "replica_selection.h"
 #include "moon_ep_plan.h"
 
 namespace hyper_multicore::moe_route {
@@ -66,184 +66,6 @@ __aicore__ inline void LogicalRowStarts(LocalTensor<int32_t> counts, Output out,
     }
 }
 
-// The owner keeps complete MXFP8 reduction groups. Only the end of an
-// expert (on the guest) may be a partial group.
-__aicore__ inline int32_t ReplicaKeep(int32_t rows, int32_t excess) {
-    return (rows - excess) / 64 * 64;
-}
-
-__aicore__ inline void FindReplicaPeak(LocalTensor<int32_t> loads, LocalTensor<int32_t> copies, int32_t peers,
-                                       int32_t &peak, int32_t &owner, int32_t &frozen) {
-    for (int32_t i = 0; i < peers; ++i) {
-        const auto rows = loads.GetValue(i);
-        if (rows > peak) {
-            owner = i;
-            peak = rows;
-        }
-        if (copies.GetValue(i) >= 0 && rows > frozen) frozen = rows;
-    }
-}
-
-__aicore__ inline void FindReplicaGuest(LocalTensor<int32_t> loads, LocalTensor<int32_t> nodes,
-    LocalTensor<int32_t> copies, LocalTensor<int32_t> degree, LocalTensor<int32_t> access,
-    int32_t peers, int32_t owner, int32_t upper, bool mapped, int32_t &guest, int32_t &cold) {
-    const int32_t node = nodes.GetValue(owner);
-    for (int32_t i = 0; i < peers; ++i) {
-        const int32_t candidate = loads.GetValue(i);
-        const bool local = nodes.GetValue(i) == node;
-        if (candidate >= upper || (!local && !mapped) || copies.GetValue(i) >= 0 || degree.GetValue(i) ||
-            !access.GetValue(owner * peers + i)) continue;
-        // Prefer a local guest when the loads tie.
-        if (guest >= 0 && (candidate > cold ||
-            (candidate == cold && (!local || nodes.GetValue(guest) == node)))) continue;
-        guest = i;
-        cold = candidate;
-    }
-}
-
-__aicore__ inline void FindReplicaExpert(LocalTensor<int32_t> totals, int32_t owner, int32_t home,
-                                        int32_t spare, int32_t &expert, int32_t &rows) {
-    for (int32_t e = owner * home; e < (owner + 1) * home; ++e) {
-        const auto available = totals.GetValue(e);
-        const auto n = available < 0 ? -available : available;
-        if (n > rows && (n - 1) % 64 + 1 <= spare) {
-            rows = n;
-            expert = e;
-        }
-    }
-}
-
-__aicore__ inline void CommitReplicaPrefix(LocalTensor<int32_t> totals, LocalTensor<int32_t> loads,
-    LocalTensor<int32_t> copies, LocalTensor<int32_t> scratch, int32_t peers, int32_t home, int32_t count,
-    int32_t best, int32_t best_peak, bool prefer_whole) {
-    const auto order = scratch[peers], before = scratch[2 * peers];
-    for (int32_t i = count - 1; i >= 0; --i) {
-        const auto guest = order.GetValue(i), expert = copies.GetValue(guest);
-        const auto rows = before.GetValue(guest);
-        totals.SetValue(expert, rows);
-        if (best < 0) {
-            const auto owner = expert / home, moved = rows - scratch.GetValue(guest);
-            loads.SetValue(owner, loads.GetValue(owner) + moved);
-            loads.SetValue(guest, loads.GetValue(guest) - moved);
-        }
-        if (i >= best) {
-            copies.SetValue(guest, -1);
-        } else if (prefer_whole && scratch.GetValue(guest) <= best_peak - loads.GetValue(guest)) {
-            // Guests neither send nor accept a second edge. Their loads are
-            // unchanged by any discarded suffix, even on a plateau of ties.
-            scratch.SetValue(guest, 0);
-        }
-    }
-}
-
-__aicore__ inline int32_t ChooseReplicaKeep(int32_t rows, int32_t spare, int32_t peak, int32_t limit, int32_t cold) {
-    // Keep complete K64 groups. If one transfer cannot repair an
-    // overflow, fill the guest as far as alignment permits and continue.
-    const int32_t minimum = rows <= spare ? 0 : ((int64_t{rows} - spare + 63) / 64) * 64;
-    const int32_t maximum = ReplicaKeep(rows, peak - limit);
-    const int64_t target = (2LL * rows - peak + cold + 64) / 128 * 64;
-    const auto desired = target < maximum ? target : maximum;
-    return desired > minimum ? desired : minimum;
-}
-
-// Revisit the global peak after each move. Multiple equally hot owners must
-// be allowed to make progress before the global peak strictly decreases.
-// Keep both the retained prefix by guest and the accepted transfer order.
-__aicore__ inline bool MultiOwnerPlan(LocalTensor<int32_t> totals, LocalTensor<int32_t> nodes,
-                                      LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
-                                      LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
-                                      int32_t peers, int32_t home, int32_t cap, bool prefer_whole, bool mapped,
-                                      bool split = false) {
-    const auto degree = loads[Aligned(peers)];
-    const auto order = scratch[peers];
-    const auto before = scratch[2 * peers];
-    for (int32_t i = 0; i < peers; ++i) degree.SetValue(i, 0);
-    int32_t best = -1, best_peak = cap, count = 0;
-    while (count < peers) {
-        int32_t peak = 0, owner = 0, frozen = -1;
-        FindReplicaPeak(loads, copies, peers, peak, owner, frozen);
-        if (peak <= cap && (best < 0 || peak < best_peak)) {
-            best_peak = peak;
-            best = count;
-        }
-        // No forwarding from a guest. The optional fanout budget never
-        // prevents additional edges needed to meet the hard receive limit.
-        if (peak == frozen || (peak <= cap && degree.GetValue(owner) >= 4)) break;
-        const int32_t upper = peak < cap ? peak : cap;
-        int32_t guest = -1, cold = upper;
-        FindReplicaGuest(loads, nodes, copies, degree, access, peers, owner, upper, mapped, guest, cold);
-        if (guest < 0) break;
-        const int32_t limit = peak > cap ? cap : peak - 1;
-        int32_t spare = limit - cold;
-        int32_t expert = -1, rows = 0;
-        FindReplicaExpert(totals, owner, home, spare, expert, rows);
-        if (expert < 0) break;
-        const int32_t keep = ChooseReplicaKeep(rows, spare, peak, limit, cold);
-        copies.SetValue(guest, expert);
-        scratch.SetValue(guest, keep);
-        order.SetValue(count++, guest);
-        // A negative total is the K64 prefix available for a second
-        // guest. Zero closes the expert. Undo in reverse order on failure.
-        before.SetValue(guest, rows);
-        totals.SetValue(expert, split && totals.GetValue(expert) > 0 ? -keep : 0);
-        degree.SetValue(owner, degree.GetValue(owner) + 1);
-        loads.SetValue(owner, peak - (rows - keep));
-        loads.SetValue(guest, cold + (rows - keep));
-    }
-    CommitReplicaPrefix(totals, loads, copies, scratch, peers, home, count, best, best_peak, prefer_whole);
-    return best >= 0;
-}
-
-// Try the mean plus one expert, then 1.5 times the mean and the hard limit.
-// Each failed attempt restores the exact original loads and expert totals.
-__aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor<int32_t> nodes,
-                                        LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
-                                        LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
-                                        int32_t peers, int32_t home, int32_t cap, int32_t receive_percent,
-                                        bool &matched) {
-    int32_t largest_expert = 0;
-    int64_t total_rows = 0;
-    for (int32_t peer = 0; peer < peers; ++peer) {
-        int32_t rows = 0;
-        for (int32_t id = peer * home; id < (peer + 1) * home; ++id) {
-            const auto count = totals.GetValue(id);
-            rows += count;
-            if (count > largest_expert) largest_expert = count;
-        }
-        loads.SetValue(peer, rows);
-        total_rows += rows;
-    }
-    cap = hyper_multicore::moe_route::ReplicaReceiveLimit(total_rows, peers, receive_percent, cap);
-    const int64_t divisor = 128LL * peers, scale = 64LL * peers * home;
-    const int64_t target = (3 * total_rows + divisor - 1) / divisor * 64;
-    const int32_t goal = target < cap ? static_cast<int32_t>(target) : cap;
-    const int64_t fill = ((home + 1LL) * total_rows + scale - 1) / scale * 64;
-    matched = (fill < goal && largest_expert <= 3 * fill &&
-               MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home,
-                              static_cast<int32_t>(fill), false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, goal, false, true, true) ||
-        (goal < cap && MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap,
-                                      false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, true) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, false);
-    return cap;
-}
-
-template <class Plan>
-__aicore__ inline void RepairReplicaCapacity(Plan &plan, LocalTensor<int32_t> totals, LocalTensor<int32_t> access,
-    LocalTensor<int32_t> loads, LocalTensor<int32_t> logical, int32_t limit,
-    int32_t cap, int32_t slots, int32_t receive_percent) {
-    // Try the full slot budget at the live target first. The K64
-    // envelope is only a fallback for a failed construction.
-    if (!plan.Repair(totals, access, loads, logical, limit)) {
-        const auto bound = hyper_multicore::moe_route::ReplicaRepairLimit(
-            limit, cap, slots, receive_percent);
-        if (bound <= limit) AscendC::Trap();
-        plan.Clear();
-        if (!plan.Repair(totals, access, loads, logical, bound)) AscendC::Trap();
-    }
-}
-
 // Totals are dead after planning. Publish the capacity and empty decision
 // on this same line before the existing inter-lane decision fence.
 __aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32_t> totals,
@@ -281,7 +103,6 @@ __aicore__ inline void DecideReplicaPlan(
     int64_t sum = 0;
     for (int32_t e = 0; e < experts; ++e) sum += totals.GetValue(e);
     if (sum > static_cast<int64_t>(peers) * source_cap * top_k) AscendC::Trap();
-    for (int32_t peer = 0; peer < peers; ++peer) copies.SetValue(peer, -1);
     const int32_t count = peers * slots, pitch = Aligned(count);
     const auto ids = copies[peer_stride];
     hyper_multicore::moe_route::ReplicaCapacityPlan<LocalTensor<int32_t>> plan{
@@ -301,30 +122,10 @@ __aicore__ inline void DecideReplicaPlan(
         return;
     }
     bool multi = false;
-    const auto limit = MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap,
-                                     receive_percent, multi);
-    if (multi) {
-        // Reuse the input row, transfer order and load scratch. All three
-        // are dead after matching. No additional GM, UB or host decision.
-        hyper_multicore::moe_route::ReplicaCuts<LocalTensor<int32_t>> cuts{
-            totals, remap, logical, remap[peers], loads, loads[peer_stride], home};
-        cuts.Adjust(copies, peers);
-        if (policy == kSpreadBands || policy == kOrderedBands) {
-            cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
-        }
-    }
-    // The single-slot route stays in the final, banded position. Only
-    // a failed match needs a wider set of K64 intervals and receivers.
-    plan.Clear();
-    if (multi) {
-        if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
-        for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
-    } else {
-        RepairReplicaCapacity(plan, totals, access, loads, logical, limit, cap, slots, receive_percent);
-        // Suppress the narrow source-spreading pass. A negative keep
-        // never denotes a valid K64 prefix.
-        for (int32_t g = 0; g < peers; ++g) copies.SetValue(g, -1);
-        remap.SetValue(0, -1);
+    const auto limit = SelectHotReplicas(plan, totals, nodes, access, copies, loads, remap, logical,
+        cap, receive_percent, policy == kSpreadBands || policy == kOrderedBands, multi);
+    if (limit < 0) AscendC::Trap();
+    if (!multi) {
         Store(expanded + pitch * sizeof(int32_t), plan.begin, count);
         Store(expanded + 2 * pitch * sizeof(int32_t), plan.end, count);
     }
@@ -390,25 +191,6 @@ __aicore__ inline void RenderBandedGuest(LocalTensor<int32_t> local, LocalTensor
     second.SetValue(e, swap ? x : y);
 }
 
-__aicore__ inline void OrderReplicaCuts(LocalTensor<int32_t> copies, LocalTensor<int32_t> limits,
-    LocalTensor<int32_t> lower, LocalTensor<int32_t> upper, LocalTensor<int32_t> first,
-    LocalTensor<int32_t> second, int32_t peers, int32_t width, int32_t home) {
-    for (int32_t g = 0; g < peers; ++g) {
-        const auto expert = copies.GetValue(g);
-        if (expert < 0) continue;
-        const auto cut = limits.GetValue(g);
-        if (cut < lower.GetValue(expert)) {
-            upper.SetValue(expert, lower.GetValue(expert));
-            second.SetValue(expert, first.GetValue(expert));
-            lower.SetValue(expert, cut);
-            first.SetValue(expert, g * width + home);
-        } else {
-            upper.SetValue(expert, cut);
-            second.SetValue(expert, g * width + home);
-        }
-    }
-}
-
 __aicore__ inline void RenderSplitGuests(LocalTensor<int32_t> copies, LocalTensor<int32_t> limits,
     LocalTensor<int32_t> prefixes, LocalTensor<int32_t> map, LocalTensor<int32_t> out,
     int32_t peers, int32_t home, GM_ADDR table, int32_t src) {
@@ -428,10 +210,9 @@ __aicore__ inline void RenderSplitGuests(LocalTensor<int32_t> copies, LocalTenso
             RenderBandedGuest(local, first, second, out, g, e, slot, rows);
             continue;
         }
-        const auto end = prefixes.GetValue(e), start = end - rows;
-        const auto a = lower.GetValue(e), b = upper.GetValue(e);
-        const int32_t lo = a <= start ? 0 : (a >= end ? rows : a - start);
-        const int32_t hi = b <= start ? 0 : (b >= end ? rows : b - start);
+        const int32_t base = prefixes.GetValue(e) - rows;
+        const int32_t lo = ClampReplicaCut(lower.GetValue(e) - base, rows);
+        const int32_t hi = ClampReplicaCut(upper.GetValue(e) - base, rows);
         out.SetValue(3 + slot, lo);
         out.SetValue(3 + first.GetValue(e), hi - lo);
         if (hi < rows) out.SetValue(3 + second.GetValue(e), rows - hi);
@@ -452,10 +233,6 @@ __aicore__ inline void ExpandReplicaSlots(LocalTensor<int32_t> out, LocalTensor<
             starts.SetValue(dst, active ? map.GetValue(src) : 0);
         }
     }
-}
-
-__aicore__ inline int32_t ClampReplicaCut(int32_t n, int32_t size) {
-    return n <= 0 ? 0 : (n < size ? n : size);
 }
 
 // Each physical slot has one contiguous interval in the permuted source.
@@ -480,11 +257,9 @@ __aicore__ inline void RenderCapacityRows(LocalTensor<int32_t> out, LocalTensor<
         const int32_t owner = e / home * width + e % home;
         const int32_t guest = i / slots * width + home + i % slots;
         const int32_t size = out.GetValue(3 + source);
-        const int32_t base = prefixes.GetValue(e) - size;
-        const int32_t left = lower.GetValue(i) - base, right = upper.GetValue(i) - base;
-        const int32_t lo = ClampReplicaCut(left, size);
-        const int32_t hi = ClampReplicaCut(right, size);
-        const int32_t n = hi - lo;
+        const int32_t prefix = prefixes.GetValue(e);
+        const int32_t lo = ClampReplicaCut(lower.GetValue(i) - (prefix - size), size);
+        const int32_t n = ReplicaRows(lower.GetValue(i), upper.GetValue(i), prefix, size);
         starts.SetValue(guest, starts.GetValue(owner) + lo);
         wide.SetValue(3 + guest, n);
         wide.SetValue(3 + owner, wide.GetValue(3 + owner) - n);

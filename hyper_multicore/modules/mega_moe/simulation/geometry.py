@@ -17,10 +17,11 @@ import struct
 
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import indexed_queue_view, with_home_queues
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
 from hyper_multicore.modules.mega_moe.backends.mxfp8.profile_plan import snapshot
 from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import SharedMatmulTilings
-from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import finalize_backward_vector_schedule
+from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
 
@@ -36,13 +37,20 @@ def _shared_geometry(rows, hidden, width):
     )
 
 
-def native_plan(spec: MegaMoeSpec, phase: str, rows: int) -> dict:
+def native_plan(spec: MegaMoeSpec, phase: str, rows: int, *, view: str = "base", copies=None) -> dict:
     """Build worker queues using the same host graph and replay fusion as training."""
     shared = (_shared_geometry(rows, spec.hidden_size, spec.shared_intermediate_size)
               if spec.shared_intermediate_size else None)
     host = build_mxfp8_runtime(spec, forward=phase == "forward", shared_tilings=shared)
+    if phase == "forward" and spec.balanced_indexed_push:
+        host = share_forward_tail(host, spec)
     if phase == "backward":
         if spec.recompute.permute:
             host = fuse_input_replay(host, spec)
         host = finalize_backward_vector_schedule(host, spec)
-    return snapshot(host, spec)
+        if spec.indexed_home_experts:
+            host = with_home_queues(host, spec)
+    if copies is not None:
+        # A scheduler change can add or remove an alternate device image.
+        view = indexed_queue_view(host.config, copies)
+    return snapshot(host, spec, view=view)

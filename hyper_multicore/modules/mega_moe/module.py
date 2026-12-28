@@ -44,7 +44,7 @@ from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_t
 from .hot_replica.planner.api import BasePlanner
 from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .hot_replica.planner.moonep import MoonEPPlanner, moon_receive_rows
-from .hot_replica.planner.receive import receive_limit, receive_percent
+from .hot_replica.planner.receive import hot_replica_budget, indexed_scratch_bytes, receive_limit, receive_percent
 from .spec import (
     MegaMoeSpec,
     _COMMUNICATION_SPLIT,
@@ -300,35 +300,14 @@ def _validate_replay_precision(replay_dtype, dispatch_dtype, recompute):
         raise ValueError('MXFP8 input replay requires permute=True')
 
 
-def _minimum_replica_percent(home, slots):
-    """Sufficient load envelope before K64 rounding, with slack for the final partial block."""
-    # For a = slots * percent / 100, require a > slots + 1 and
-    # 2 * sqrt(home * a) >= home + slots + 1. See the device placement design.
-    area = home * slots
-    return max(100 * (slots + 1) // slots + 1, (25 * (home + slots + 1)**2 + area - 1) // area)
-
-
-def _resolve_hot_budget(spec, home):
-    """Infer the MXFP8 HotReplica slot count or live receive factor."""
-    if spec["cross_node_cost"] is not None:
-        raise ValueError("MXFP8 HotReplica does not support cross_node_cost")
-    slots, percent = spec["replica_slots_per_rank"], spec["receive_percent"]
-    if percent is None:
-        percent = spec["receive_percent"] = 125 if slots is None else _minimum_replica_percent(home, slots)
-    if slots is None:
-        # Keep the full budget for tighter, best-effort requests.
-        spec["replica_slots_per_rank"] = next(
-            (n for n in range(1, home + 1) if _minimum_replica_percent(home, n) <= percent), home)
-    if percent > 2**31 - 1:
-        raise ValueError("MXFP8 HotReplica requires an INT32 receive percentage")
-    spec["device_route_receive_factor"] = percent / 100
-
-
 def _resolve_mx_receive_bound(spec, planner):
     """Keep placement policy separate from the bounded workspace reservation."""
     home = spec["num_experts"] // spec["ep_size"]
     if isinstance(planner, HotReplicaPlanner):
-        _resolve_hot_budget(spec, home)
+        if spec["cross_node_cost"] is not None:
+            raise ValueError("MXFP8 HotReplica does not support cross_node_cost")
+        slots, percent = hot_replica_budget(home, spec["replica_slots_per_rank"], spec["receive_percent"])
+        spec.update(replica_slots_per_rank=slots, receive_percent=percent, device_route_receive_factor=percent / 100)
     tokens, top_k = spec["device_route_token_bound"], spec["top_k"]
     if tokens is None:
         return
@@ -346,17 +325,9 @@ def _resolve_mx_receive_bound(spec, planner):
 
 def _check_indexed_scratch(spec, explicit):
     """Mirror the count worker's 48 KiB UB budget without reading invocation data."""
-    def _align(n):
-        return (n + 7) // 8 * 8
-
-    peers, logical = spec["ep_size"], spec["num_experts"]
-    copies = peers * spec["replica_slots_per_rank"]
-    planes = 4 if spec.get("indexed_moonep") else 3
-    decision = (_align(logical) + _align(peers * peers) + 6 * _align(peers) + _align(logical + 3) +
-                _align(3 * peers) + planes * _align(copies))
-    render = (_align(logical + 3) + _align(logical) + 2 * _align(peers) + 2 * _align(logical + copies + 3) +
-              _align(5 * logical) + 8 * peers + _align(logical + copies))
-    if 4 * max(decision, render, (peers + 1) * 16) > 48 * 1024:
+    size = indexed_scratch_bytes(spec["ep_size"], spec["num_experts"], spec["replica_slots_per_rank"],
+                                 moonep=spec.get("indexed_moonep"))
+    if size > 48 * 1024:
         if explicit:
             raise ValueError("Indexed replica route exceeds the fused planner UB budget")
         spec["fuse_route_metadata"] = False

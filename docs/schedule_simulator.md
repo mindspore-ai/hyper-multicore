@@ -2,7 +2,7 @@
 
 当目标训练使用 EP32、EP64 等跨机专家并行时，单机八卡很难重现目标 EP 组的 Dispatch 到达次序和 Combine 等待。可以先在目标集群采集一次 MegaKernel profiling，在 CPU 上用同一批实测时长回放多种队列编排，再把少量候选带回集群复测。
 
-HMC 负责重建队列、校验依赖、输出时间线和统计量。使用者或 LLM 负责提出候选、分析差异、决定复测方案。模拟器不自动搜索或排名。计算与通信模型见[离线编排模拟器设计](design/schedule_simulator_design.md)。
+HMC 负责重建队列、校验依赖、输出时间线和统计量。使用者或 LLM 负责提出候选、分析差异、决定复测方案。可对给定候选按配对耗时差分档，模拟器不会替使用者选择或部署策略。计算与通信模型见[离线编排模拟器设计](design/schedule_simulator_design.md)。
 
 ## 适用场景
 
@@ -14,7 +14,58 @@ HMC 负责重建队列、校验依赖、输出时间线和统计量。使用者�
 | 单机已能复现目标规模，或候选间差值与训练波动接近 | 优先做实机 A/B 对照 |
 | 改变 EP 规模、硬件、通信方向、精度、重算方式或任务图 | 在新配置下重新采样。EP8 的流水不能推算 EP32 的跨机开销 |
 
-支持整专家 MXFP8 计算、索引 Push 或 Pull、显式队列和固定专家放置。Token Wave、HotReplica 动态副本和标记为 `recompute` 的独立重算调用只保留原始采集，不生成模拟计划。反向内融合的输入重算仍随反向一起模拟。使用 fix-router 或 MoonEP 时仍需检查[对称条件](#从一个-rank-模拟-ep-组)，仅凭各 rank 收到的 token 总量相近无法确认逐专家流量对称。
+支持整专家 MXFP8 计算、索引 Push 或 Pull、显式队列和固定专家放置。[HotReplica 动态副本](#分析-hotreplica-负载)支持融合索引 Push 下的负载分析和完整 EP 组同图回放。Token Wave 和标记为 `recompute` 的独立重算调用均不生成模拟计划。反向内融合的输入重算仍随反向一起模拟。使用 fix-router 或 MoonEP 时仍需检查[对称条件](#从一个-rank-模拟-ep-组)，仅凭各 rank 收到的 token 总量相近无法确认逐专家流量对称。
+
+## 分析 HotReplica 负载
+
+对 MXFP8 整专家索引 Push，开启设备融合路由元数据和任务级 profiler 后，使用以下命令分析单份流水。
+
+```bash
+hmc-sim analyze --profile trace.json --output observed-replica
+```
+
+在 `observed-replica/observed.json` 的 `[].replica` 查看逐次调用的负载。多阶段时分别查看 `forward/` 和 `backward/`。仅携带分发表的旧采样见 `summary.json` 的 `unbound[].replica`。按 EP 组内 rank 顺序读取数组。前向、反向可使用同一份路由，统计输入负载时应只选一个阶段，例如加上 `--phase forward`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `home_rows_by_rank`、`received_rows_by_rank` | 按逻辑专家归属还原的各卡行数、按实际执行槽汇总的各卡行数 |
+| `active_slots_by_rank`、`reserved_slots_per_rank` | 有副本映射的槽数、每卡预留槽数 |
+| `peak_receive_rows`、`mean_receive_rows` | 单卡接收峰值、组内平均接收行数 |
+| `max_receive_rows`、`bound_headroom_rows` | 有界配置的接收上限和扣除峰值后的余量，按行计，未做工作区对齐 |
+| `placement_table_bytes` | 每份 int32 行数表和副本映射的字节数，仅含这两个张量的有效元素 |
+| `min_receive_headroom_rows` | 工作区接收容量减去本次最重 rank 的接收行数 |
+| `home_cross_node_rows`、`cross_node_rows`、`max_cross_node_peer_rows` | 按归属分发和实际分发的跨节点行数，以及实际最重的有向跨节点 rank 对的行数 |
+| `queue_view` | 按副本映射和设备队列选择规则推导的视图。无扩展时为 `base`，有扩展时为 `empty`、`last` 或 `full` |
+| `runtime_sha256` | 主机执行配置的摘要，包含可用的队列扩展。同一配置在不同调用中可能选择不同视图 |
+
+单次调用的采样已含整个 EP 组的分发表。多卡采样时不要把相同调用的各卡统计再次相加。行数不含权重预取、梯度回传或发送等待，无法据此推算缺失 rank 的耗时。
+
+### 固定本次副本分配，比较编排
+
+把一个完整 EP 组的 `trace.json` 或 `trace.json.gz` 分 rank 存入 `ep-group/` 的子目录。每份采样均需携带执行计划及实际分发表。例如检查延后反向输入重算的量化任务能否缩短队列尾部。
+
+```bash
+printf 'defer: {early_replay_quant_experts: 0}\n' > schedule.yaml
+hmc-sim simulate --joint-ep --profile ep-group --phase backward \
+  --candidates schedule.yaml --output replay
+```
+
+- 按步、层、microbatch、阶段、chunk 和同一文件内同标签调用的出现次序配对。出现次序由本地调用编号递增确定。仅保留部分调用时，需保证各卡截取相同范围。可在相邻 `manifest.json` 的 `metadata` 填入 `job_id`、`recovery_attempt` 和按 EP 顺序排列的全局 rank 列表 `ep_members`。缺少这些信息时，调用方须保证作业、恢复轮次和成员一致。
+- 在 `observed.json` 通过 `source` 和 `invocation_id` 找回原始记录。查看 `metrics.json` 的 `queues_changed`、逐窗 `delta_us` 和基准回放误差。部分窗口失败时，`summary.json` 列出 `valid_windows` 和 `rejected_windows`，`metrics.json` 保留通过窗口的时差。此类候选不计算跨窗中位数，不能导出。此时 `timing_scope=worker_queues`，截止到最后一个队列任务。权重预取、梯度回传和整步时间的变化不在估计范围内。动态布局不能使用对称或均衡外推。
+- 工具用同一份副本表在候选配置中重新选择设备队列。原生调度改变任务、依赖或生效视图时，结果含拒绝原因。自动选择的 `balanced_indexed_push` 支持观测和基准回放，显式 preset 会改变自动选路，因此不导出该模式的候选。其他动态候选导出时用 `--base-preset` 指定与实测一致的分发方式、通信精度、分片、融合和接收系数。
+
+### 改变接收系数，比较副本分配
+
+对有 token 上限的 HotReplica，选取一个 rank 的原始采样文件。用 C++17 编译独立 CPU 工具，训练和导入 HMC 时无需编译此工具。以下命令在仓库根目录运行，输入为[接收系数候选](examples/schedule_simulator/placement.yaml)。
+
+```bash
+g++ -std=c++17 -O2 -Ihyper_multicore/ops/common scripts/native/replica_replay.cpp -o hmc-replica-replay
+hmc-sim analyze --profile rank0.json --phase backward \
+  --candidates docs/examples/schedule_simulator/placement.yaml \
+  --replica-planner ./hmc-replica-replay --output placement
+```
+
+工具先复核原始系数下的每个副本位置及逐源逐槽行数。通过后，按候选系数重新计算默认槽数和容量。读 `summary.json` 的 `samples[].baseline` 和 `samples[].candidates`，差值为候选减实测基准。逐槽表写入 `placements.json.gz`，加 `--metrics-only` 可省略。结构试算仅接受 `device_route_receive_factor`，不支持 MoonEP。不会复用另一种分配的任务时长，也不生成调度 preset。
 
 ## EP32 调优示例
 
@@ -186,6 +237,28 @@ no_borrow:
 - `comparison.html` 和 `events.json.gz` 展示第一份样本的全核时序。多个阶段的文件分别写入 `forward/` 和 `backward/`。事件表包含 `tasks`、队列内相邻任务间的 `idle`、队列外的 `fixed`、`events` 计数阈值。模拟记录额外提供事件释放时刻和最后一份计数来源，远端来源表示为组内 rank 与任务 ID，本地来源为任务 ID，固定边界为 null。空档不附带原因判断。
 - 老版本单独的流水可用 `analyze` 读取调用跨度与事件次数，见 `summary.json` 的 `unbound`。模拟需要同时提供旧的 `--sample PLAN TRACE`，可多次追加。缺少执行计划、丢记录或任务归属不匹配时不生成候选模拟。
 
+### 追踪队列关键路径与等待
+
+先在 `comparison.html` 展开某个方案的“队列关键路径”和“最后计数来源”。例如想知道提前生产者能否缩短尾部，可在路径上找到消费任务，再查看生产任务关联的等待区间。修改队列后重新比较组内结束时刻。最后完成的 rank 和约束链都可能改变。
+
+`metrics.json` 的 `candidates.<名称>` 包含以下结果，时间单位均为 μs。
+
+| 字段 | 范围和含义 |
+| --- | --- |
+| `windows[].queue_path` | 每窗的一条模拟队列关键路径。包含终点 rank 和任务、组内结束时间、路径任务数、跨 rank 边数、路径上任务的执行时间之和。队列外的尾部不计入该路径，结束时刻可能早于内核结束 |
+| `samples[].wait_breakdown_us` | 各卡工作核的累计等待。按下一项任务的最后依赖分为本地事件 `local`、远端事件 `remote`、固定释放边界 `fixed`，另列释放到重新扫描的 `rescan`。四项之和与 `worker_wait_us` 的合计一致 |
+| `analysis` | 首窗的 `queue-*.json.gz` 文件名。联合回放含完整 EP 组，独立回放和对称折叠只展示采样 rank，完整对称展开显示虚拟 rank。启用 `--metrics-only` 时仅保留上述统计 |
+
+解压 `analysis` 指向的文件。所有记录来自模拟，按组内时钟计时，使用 EP rank，旧计划缺少 EP 编号时使用采样 rank。通过 `(rank, task)` 关联任务。
+
+- `critical_path` 按执行顺序列出任务。每项的 `edge` 表示本核入口、同核前序任务、最后依赖事件或固定边界。并列时展示其中一条路径。
+- `waits` 记录核开始等待、最后依赖释放、任务启动的时刻，以及事件编号、阈值、最后计数来源和贡献。固定边界的来源为 `null`。轮询期间可能有多个任务转为就绪，记录只解释本次选中的任务。
+- `producer_impacts` 按最后计数来源汇总有等待的消费任务数和核数。`worker_us` 为各核依赖等待的和，`union_us` 为等待区间并集长度。二者均排除重扫时间。多个生产者可能共同满足同一事件，不能把等待直接当成提前单个生产者的收益。
+- `workers[].lanes` 记录物理核、任务数、服务时长和扣除发射间隔后的空档 `idle_us`。空档采用组时钟，截止到本 rank 的队列结束，可能含依赖等待。迁移任务还需满足核类型、队列和事件约束。
+- 查看 `metrics.json` 中各样本的 `idle_workers`。原队列为空时，`entry_us` 给出采到的入口下界，缺失为 null。`ready_us` 使用同类活跃核首次可用时间的中位数，并受入口下界约束。`samples` 和 `ready_range_us` 给出参考核数和取值范围。`activated` 表示当前编排是否给该核分配了任务。
+
+在 Perfetto 的任务参数中，`worker_ready_us` 为核首次可用时刻，`release_us` 为最后依赖释放时刻，`window_open_us` 为窗口首次允许扫描该槽的时刻。从核可用且依赖已满足到启动，分列窗口尚未开放的 `outside_window_us`、窗口内同核执行其他任务的 `ready_busy_us`，以及剩余的 `other_ready_us`。剩余时间可能含发射间隔或重扫。多个任务的就绪区间可重叠，不能与核等待累加。
+
 例如，用 Python 查询实测 Cube 有任务执行、同时 AIV1 没有队列任务执行的区间。所有区间均相对于本 rank 入口，采用左闭右开表示。
 
 ```python
@@ -271,3 +344,64 @@ print(result["candidates"]["trial"])
 - 自定义结果带有 `custom_queues` 标记，仅用于离线模拟。要把策略用于训练，须将其接入原生构图器和 preset，再通过原生路径验证和导出。新增算子、改变事件图或物理传输分组后需要重新采样。
 
 组件适配边界和回归检查见[扩展与验证](design/schedule_simulator_design.md#扩展与验证)。
+
+## 用独立采集核验候选
+
+实验入口只处理已绑定副本表的完整 EP 组，一次处理一个方向。同一作业内将各轮输出放在独立目录。显式反向策略示例使用[候选文件](examples/schedule_simulator/holdout.yaml)。先用 A 生成预测并留存文件摘要，之后才读取复跑 A′ 和候选 B。自动调度用仅含 `control: {}` 的 YAML 单独回放，避免用显式执行器替代自动路径。
+
+```bash
+validator=hyper_multicore.modules.mega_moe.simulation.validation
+python -m "$validator" freeze --profile captures/A --phase backward \
+    --candidates docs/examples/schedule_simulator/holdout.yaml --output frozen.json
+sha256sum frozen.json > frozen.sha256
+
+sha256sum -c frozen.sha256
+python -m "$validator" compare --frozen frozen.json --repeat captures/A2 \
+    --candidate captures/B --name defer --output comparison.json
+```
+
+- 校验窗口、全局 rank、计算几何、任务、事件、传输分组、逐源路由计数、副本映射和时钟方式。复跑必须匹配原物理队列，候选必须匹配预测队列。调度旋钮 `early_replay_quant_experts` 同时出现在目标描述中，按队列策略处理。相同生效队列在同一窗口内只模拟一次。
+- 使用者另行核对构建、设备、输入及数值结果。逐专家计数相同不能证明每个 token 的路由顺序或输出逐位相同。记录缺失、执行计划变化或队列不符的窗口不能用于收益比较。
+- `finish_us` 是组内最晚队列任务的完成时刻，`delta_us` 是同一情景下候选减基线，正数表示变慢。将它与实测差 `observed_delta_us` 对照。单次重复差 `repeat_gap_us` 只描述这两次观测的差异，不能由此估算显著性。任务队列以外的工作和整网 MFU 需要另测。
+
+| 情景 | 相对固定耗时回放所做的变化 |
+| --- | --- |
+| `fixed` | 保留观测服务时长与入场偏移，按 10 微秒重扫 |
+| `traffic` | 仅在组时钟对齐且存在同类样本时使用原传输并发修正，另记曲线数和调整任务数 |
+| `link` | 显式输入链路参数时，按载荷限制发送任务吞吐，并延迟远端计数到达 |
+| `equal_entry` | 对有握手的窗口移除 rank 入场差 |
+| `poll_0`、`poll_20` | 分别设为立即唤醒和 20 微秒重扫 |
+| `overlap_plus`、`overlap_minus` | 按计算任务与本 rank 发起的远端传输重叠占比变化，分别施加正负 10% 的一阶扰动 |
+
+重叠占比按远端任务区间并集计算。占比增加 0.2 时，两档分别改变该任务服务时间 +2% 和 −2%，基线不变。这两档用于敏感性实验，不代表真实争用系数。若结论随假设变化，保留原始观测并增加独立复测。
+
+### 比较给定候选的稳定性
+
+以下示例假设额外信号延迟 2 μs、单发起任务吞吐上限 50 GB/s、分辨率 10 μs。数值仅用于演示，实际比较前根据独立测量设定。可以只指定其中一个链路参数。省略两者时沿用原有情景。
+
+```bash
+validator=hyper_multicore.modules.mega_moe.simulation.validation
+python -m "$validator" freeze --profile captures/A --phase backward \
+    --candidates docs/examples/schedule_simulator/holdout.yaml \
+    --latency-us 2 --bandwidth-gb-s 50 --output link.json
+python -m "$validator" assess --frozen link.json --resolution-us 10 --output tiers.json
+```
+
+- 先在各窗口内计算候选减基线，再按情景取中位数。按 `fixed` 中位差从小到大排列，以每档第一个差值为锚点，相差不超过分辨率的同档。所有窗口物理队列都相同的候选保留在同一项的 `names`。
+- `speedup` 取各窗口基线耗时除以候选耗时再减一的中位数。`speedup_range` 取完整覆盖情景下该统计量的最小值和最大值。缺失窗口的情景记在 `incomplete_scenarios`。部分情景可能给出相同预测，`faster`、`slower` 和 `unresolved` 仅统计情景数，不能解释为概率。
+- 结合 `clocks`、`transfer_curves` 和 `critical_path_changes` 检查对齐依据、校准覆盖和关键路径变化。更换最后完成任务可能改变收益方向。没有并发曲线时 `traffic` 沿用固定耗时，不能用于独立验证。
+
+## 回放 MegaMHC 前向
+
+A5 的 MegaMHC 前向使用静态轮转队列。使用包含一次完整前向调用的任务级 Chrome trace，允许同文件包含反向。输入形状、分块、缓存选项和构建需由采集侧记录。示例使用相同输入和缓存模式下独立采集的两个分块，`--target` 的两个参数分别是每块 token 数与 Cube 核数。
+
+```bash
+python -m hyper_multicore.modules.mega_mhc.simulation \
+    --tokens 256 --hidden 512 \
+    --sample 32 tile-32.json --sample 64 tile-64.json \
+    --target 64 32 --target 32 16 --target 128 32 --output mhc.json
+```
+
+回放从首条任务或等待记录算至最后一次事件发布。使用生产构图器的任务、物理核、依赖阈值和信号，保留编号为 0 的屏障。设备按整数微秒严格大于 50 或 150 的条件刷新依赖，默认采用 AIC 51 微秒、AIV 151 微秒的理想轮询周期。用 `--poll-us 0` 观察立即唤醒的影响。实测服务时间包含任务到事件发布的间隔。输出保留每项模拟时间、关键路径、生产者和等待。
+
+`lineage` 按相交的 token 行记录每个目标任务来自哪些源任务。修改分块后重新构建图和事件。仅复用相同有效分块、阶段和位置的实测服务时间中位数。缺少目标分块或物理核入场记录时只输出结构和缺口。缩小核数只给出固定服务时间下的敏感性结果。对新分块的首次采集和留出验证需要分开，不能用原分块耗时等比例推算。当前入口限前向，输入 trace 未自描述的维度由调用者保证。

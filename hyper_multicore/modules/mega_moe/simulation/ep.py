@@ -16,7 +16,7 @@
 from collections import defaultdict
 
 from hyper_multicore.diagnostics.simulator.communication.group import ReplayGroup
-from .samples import INVOCATION
+from .samples import window_key
 
 
 def _check_routes(group):
@@ -24,6 +24,12 @@ def _check_routes(group):
     routes = [model.sample.workload for model in group]
     if not any(routes):
         return
+    if "replica" in (routes[0] or {}):
+        reference = routes[0]["replica"]
+        fields = ("copies", "counts_by_source", "rank_nodes", "mte_edges", "receive_percent", "queue_view")
+        for rank, route in enumerate(routes):
+            if not route or any(route.get("replica", {}).get(k) != reference[k] for k in fields):
+                raise ValueError(f"Inconsistent replica placement at EP rank {rank}")
     experts = group[0].sample.plan["target"]["num_experts"]
     local = experts // len(group)
     for route in routes:
@@ -62,16 +68,24 @@ def ep_windows(models: list) -> list:
     windows = defaultdict(dict)
     for index, model in enumerate(models):
         sample = model.sample
-        window = windows[tuple(sample.labels[k] for k in INVOCATION)]
+        window = windows[window_key(sample.labels)]
         rank = sample.plan["schedule"]["ep_rank"]
         if rank in window:
             raise ValueError("Duplicate EP rank in joint replay")
         window[rank] = index
     groups = []
+    members = None
     for window in windows.values():
         if window.keys() != set(range(ep)):
             raise ValueError("Joint replay requires a complete EP group per invocation")
         indices = [window[r] for r in range(ep)]
+        labels = [models[i].sample.labels for i in indices]
+        ranks = [row["rank"] for row in labels]
+        if len(set(ranks)) != ep or (members is not None and ranks != members):
+            raise ValueError("Global ranks must identify the same ordered EP group")
+        if any(row.get("ep_members", ranks) != ranks for row in labels):
+            raise ValueError("EP members do not match the capture manifest")
+        members = ranks
         groups.append(EpWindow(models, indices))
     return groups
 
@@ -88,9 +102,8 @@ class EpWindow:
         self.replay = ReplayGroup([m.plan for m in self.group], [m.transfers for m in self.group], entries,
                                   aligned=self.clock == "ready_handshake")
 
-    def run(self, queues: list, baseline: bool) -> list:
+    def run(self, layouts: list, baseline: bool) -> list:
         """Resolve the MegaMoE epilogue separately for fixed and adjusted service."""
-        layouts = [queues[i] for i in self.indices]
         initial, timelines, changes = self.replay.run(layouts, baseline=baseline)
         results = []
         for rank, model in enumerate(self.group):

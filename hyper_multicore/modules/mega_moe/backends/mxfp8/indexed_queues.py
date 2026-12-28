@@ -15,12 +15,14 @@
 """Project backward worklists from the same indexed Push graph and task descriptors."""
 from __future__ import annotations
 
+import ctypes
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions
+from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime_config
-from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
+from hyper_multicore.scheduler.worker_queues import install_worker_queues, restore_worker_queues, serialize_worker_queues
 from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
 from ...transport import validate_peer_pairs, validate_transport_owners
 from .vector_schedule import _worker_layout, task_ranges
@@ -219,6 +221,50 @@ def _queue_image(home):
     home.worker_queue_offset = RUNTIME_HEADER_BYTES + 4 * (home.event_capacity + 2 * home.task_capacity)
     return b"".join((memoryview(home).cast("B")[:RUNTIME_HEADER_BYTES], bytes(home.all_event_num_triggers),
                      bytes(home.cube_task_indices), bytes(home.vector_task_indices), serialize_worker_queues(home)))
+
+
+def indexed_queue_view(cfg, copies) -> str:
+    """Mirror SelectReplicaQueues on the complete EP copy table after profiler drain."""
+    extension = getattr(cfg, "runtime_extension", None)
+    if not extension:
+        return "base"
+    version, _ = extension
+    if version not in (_HOME_QUEUES, _HOME_QUEUES + 1):
+        raise ValueError(f"Unknown indexed queue extension {version}")
+    if any(expert >= 0 for row in copies for expert in row[:-1]):
+        return "full"
+    if any(row[-1] >= 0 for row in copies):
+        return "last" if version == _HOME_QUEUES + 1 else "full"
+    return "empty"
+
+
+def indexed_queue_config(cfg, view: str):
+    """Decode the selected device image without changing the shared plan or its task descriptors."""
+    if not getattr(cfg, "runtime_extension", None):
+        if view == "base":
+            return cfg
+        raise ValueError(f"Unavailable indexed queue view: {view}")
+    if view == "full":
+        return cfg
+    version, image = cfg.runtime_extension
+    if view not in ("empty", "last") or (view == "last" and version != _HOME_QUEUES + 1):
+        raise ValueError(f"Unavailable indexed queue view: {view}")
+    result = copy_runtime_config(cfg)
+    del result.runtime_extension
+    start = 0
+    for _ in range(2 if view == "last" else 1):
+        header = RuntimeConfigC.from_buffer_copy(image, start)
+        offset = start + RUNTIME_HEADER_BYTES
+        for name in ("all_event_num_triggers", "cube_task_indices", "vector_task_indices"):
+            array = getattr(result, name)
+            setattr(result, name, type(array).from_buffer_copy(image, offset))
+            offset += ctypes.sizeof(array)
+        if offset != start + header.worker_queue_offset or header.num_workers != cfg.num_workers:
+            raise ValueError("Inconsistent indexed queue image")
+        result.queue_layout = header.queue_layout
+        end = restore_worker_queues(result, image, offset)
+        start = (end + 63) & ~63
+    return result
 
 
 def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:

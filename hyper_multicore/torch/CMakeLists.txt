@@ -99,6 +99,8 @@ foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_validation.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/guest_bands.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_cuts.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_selection.h"
+            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_planning.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
             "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"

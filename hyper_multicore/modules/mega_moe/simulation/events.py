@@ -85,7 +85,10 @@ def observed(sample: Sample) -> dict:
     stages = defaultdict(list)
     for tid, (start, duration) in sample.spans.items():
         stages[sample.tasks[tid]["stage"]].append((start, start + duration))
+    replica = (sample.workload or {}).get("replica_metrics")
     return {**sample.labels, "measured_us": sample.measured_us,
+            **({"replica": replica, "plan_sha256": sample.plan["plan_sha256"],
+                "measured_queue_end_us": sample.measured_end_us} if replica else {}),
             "resources": resources(sample.spans, owners, sample.measured_us),
             "communication": overlap(sample, sample.spans, owners),
             "internal_gap_us": internal_gaps(sample.tasks, sample.spans, owners),

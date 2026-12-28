@@ -963,3 +963,70 @@ def test_mxfp8_fused_route_metadata():
         write_evidence({"rank": rank, "bitwise": True, "tokens": [batch[0].shape[0] for batch in batches]})
     finally:
         dist.destroy_process_group()
+
+
+def test_mxfp8_replica_profile():
+    """Check the deferred replica trace against the actual IDs and unprofiled gradients."""
+    from hyper_multicore.diagnostics.profiler import profile
+    from hyper_multicore.modules.mega_moe.simulation.profile import load_profile
+
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    if not mxfp8_test_device_supported():
+        return
+    dist.init_process_group("hccl")
+    start_shmem_lifetime()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    device = torch.device("npu", torch.npu.current_device())
+    torch.manual_seed(61226 + rank)
+    tokens, h, width, home, topk = 512, 512, 128, 8, 8
+    weights = tuple(_weight_root(torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02, torch.float32)
+                    for shape in ((home, h, 2 * width), (home, width, h)))
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    probs = torch.randn(tokens, topk, device=device).softmax(-1).requires_grad_()
+    hot = torch.arange(topk, dtype=torch.int32).repeat(tokens, 1).to(device)
+    balanced = hot + rank * home
+    narrow = balanced.clone()
+    if rank == 1:
+        narrow[:, :3] = hot[:, :3]
+    routes = (balanced, narrow, hot + (rank // 2 * 2) * home)
+    tuning = MegaMoeTuningOptions(
+        route_mode="bounded_device", device_route_token_bound=tokens, dispatch_mode="push",
+        expert_placement=HotReplicaPlanner(), device_route_receive_factor=1.25, fuse_route_metadata=True,
+        forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8", input_replay_dtype="mxfp8")
+    layer = MegaMoeExperts(
+        hidden_size=h, intermediate_size=width, num_experts=home * world, top_k=topk, ep_group=dist.group.WORLD,
+        precision="mxfp8", tuning_options=tuning,
+        recompute_options=MegaMoeRecomputeOptions(permute=True, activation=True),
+        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"))
+    with closing(layer):
+        expected = [_outputs_and_grads(layer, x, ids, probs, dy, None, weights) for ids in routes]
+        with profile(capture_mode="task_unfenced") as capture:
+            actual = [_outputs_and_grads(layer, x, ids, probs, dy, None, weights) for ids in routes]
+        for outputs, reference in zip(actual, expected, strict=True):
+            for tensor, target in zip(outputs, reference, strict=True):
+                torch.testing.assert_close(tensor, target, atol=0, rtol=0)
+        path = Path(os.environ["HP_MEGA_MOE_LEVEL1_RESULT"]).parent / f"rank{rank}.json"
+        trace = capture.export_chrome_trace(path)
+        assert not trace["megaKernelCycleTrace"]["warnings"]
+        samples, observations = load_profile(path)
+        assert not observations and len(samples) == len(routes) * 2
+        metrics = [sample.workload["replica_metrics"] for sample in samples]
+        wires = [item["workload"]["replica"] for item in trace["megaKernelCycleTrace"]["invocations"]]
+        tables = [(wire["counts_by_source"], wire["copies"]) for wire in wires]
+        peers = [None] * world
+        dist.all_gather_object(peers, tables)
+        assert all(table == tables for table in peers)
+        assert all(tables[i] == tables[i + 1] for i in range(0, len(tables), 2))
+        total = tokens * topk
+        expected_home = [[total] * world, [total + 3 * tokens, total - 3 * tokens] + [total] * (world - 2),
+                         [2 * total, 0] * (world // 2)]
+        for i, row in enumerate(metrics):
+            assert row["home_rows_by_rank"] == expected_home[i // 2]
+            assert sum(row["received_rows_by_rank"]) == world * total
+            assert row["min_receive_headroom_rows"] >= 0
+            assert any(row["active_slots_by_rank"]) == (i >= 2)
+        views = [row["queue_view"] for row in metrics[1::2]]
+        assert views == ["empty", "last", "full"]
+        write_evidence({"replica_profile": metrics})
+    dist.destroy_process_group()

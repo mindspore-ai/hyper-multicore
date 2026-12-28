@@ -16,6 +16,9 @@
 from contextlib import closing
 from dataclasses import replace
 import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -26,6 +29,7 @@ from hyper_multicore.experimental import (
     MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import with_home_queues
 from hyper_multicore.modules.mega_moe.backends.mxfp8.input_pipeline import fuse_input_replay
 from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import finalize_backward_vector_schedule
 from hyper_multicore.modules.mega_moe.backends.mxfp8.profile_plan import schedule_capture, snapshot
@@ -34,8 +38,9 @@ from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.simulation.batch import simulate
 from hyper_multicore.modules.mega_moe.simulation.geometry import native_plan
 from hyper_multicore.modules.mega_moe.simulation.presets import compile_queues, export_preset
+from hyper_multicore.modules.mega_moe.simulation.replica import compare_placements
 from hyper_multicore.modules.mega_moe.simulation.symmetric import SymmetricLayout
-from hyper_multicore.modules.mega_moe.simulation.profile import Sample
+from hyper_multicore.modules.mega_moe.simulation.profile import Sample, load_profile
 from hyper_multicore.diagnostics.simulator.worker import worker
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 
@@ -98,6 +103,83 @@ def test_skip_unmodeled_launches():
     assert schedule_capture([], host, replica, "forward") is None
     assert schedule_capture([], host, spec, "recompute") is None
     assert schedule_capture([], host, spec, "backward") is None
+
+
+def test_indexed_replica_drain(tmp_path):
+    """Deferred snapshots must preserve guest positions, including a non-local last slot."""
+    spec = replace(_spec(ep=2), num_experts=20, indexed_home_experts=8,
+                   device_replica_planner=True, fuse_route_metadata=True, device_route_token_bound=8192)
+    host = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
+    host = with_home_queues(finalize_backward_vector_schedule(host, spec), spec)
+    original = serialize_runtime_config(host.config)
+    path = tmp_path / "trace.json"
+    for slot, view in ((None, "empty"), (1, "last"), (0, "full")):
+        counts = torch.zeros((2, 20), dtype=torch.int32)
+        copies = torch.full((2, 2), -1, dtype=torch.int32)
+        binding = SimpleNamespace(placement=SimpleNamespace(copies=copies, counts_by_source=counts),
+                                  planner_inputs=(torch.tensor([0, 1, 125]), torch.eye(2, dtype=torch.int32)))
+        capture = schedule_capture([], host, spec, "backward", binding=binding)
+        assert capture("wave") is None
+        counts[0, 0], counts[1, 10] = 6, 2
+        if slot is not None:
+            copies[1, slot] = 0
+            counts[0, 0], counts[0, 18 + slot] = 4, 2
+        annotate = capture("task")
+        counts.zero_()
+        copies.fill_(-1)
+        trace = {"megaKernelCycleTrace": {"invocationId": 3}}
+        annotate(trace)
+        item = trace["megaKernelCycleTrace"]
+        plan = trace["executionPlans"][item["executionPlanId"]]
+        assert plan["queue_view"] == view
+        options = {"queue_ready_lookahead": 8}
+        guests = item["workload"]["replica"]["copies"]
+        assert compile_queues(plan, options, copies=guests) == plan["queues"]
+        if view == "last":
+            with pytest.raises(ValueError, match="view changed"):
+                compile_queues(plan, options, copies=[[-1, -1], [-1, -1]])
+        # The device leaves holes in the physical transfer indices for skipped guests.
+        active = set(range(8))
+        if slot is not None:
+            active.add(9)
+        if view == "full":
+            active.add(8)
+        parts = plan["transfers"]["dispatch"]["partitions"] // 20
+        assert {t["index"] // parts % 10 for t in plan["tasks"].values() if t["stage"] == "dispatch"} == active
+        events = [{"ph": "X", "name": "Op", "ts": i, "dur": 1,
+                   "args": {"invocation_id": 3, "rank": 0, "direction": "backward", "task_id": task,
+                            "core_type": queue["kind"], "block_id": queue["worker"]}}
+                  for queue in plan["queues"] for i, task in enumerate(queue["tasks"])]
+        path.write_text(json.dumps({"megaKernelCycleTrace": {"invocations": [item]}, "traceEvents": events,
+                                    "executionPlans": trace["executionPlans"]}))
+        samples, obs = load_profile(path)
+        assert not obs and len(samples) == 1
+        sample = samples[0]
+        assert sample.spans.keys() == plan["tasks"].keys()
+        assert sample.workload["dispatch_rows"] == item["workload"]["replica"]["counts_by_source"][0]
+        assert sample.workload["replica_metrics"]["queue_view"] == view
+        # Older observations without an effective schedule still support load analysis.
+        del item["executionPlanId"]
+        event = {"ph": "X", "name": "dx", "ts": 0, "dur": 1,
+                 "args": {"invocation_id": 3, "rank": 0, "direction": "backward"}}
+        path.write_text(json.dumps({"megaKernelCycleTrace": {"invocations": [item]}, "traceEvents": [event]}))
+        samples, obs = load_profile(path)
+        assert not samples
+        result = obs[0]["replica"]
+        assert result["queue_view"] == view
+        assert result["home_rows_by_rank"] == [6, 2]
+        assert result["received_rows_by_rank"] == ([6, 2] if slot is None else [4, 4])
+        assert result["home_cross_node_rows"] == 0
+        assert result["cross_node_rows"] == (0 if slot is None else 2)
+    assert serialize_runtime_config(host.config) == original
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"schedule": {"phase": "backward"}}))
+    with pytest.raises(ValueError, match="Dynamic replica"):
+        Sample.load(plan_path, path)
+    item["workload"]["replica"]["copies"][1][0] = -1
+    path.write_text(json.dumps({"megaKernelCycleTrace": {"invocations": [item]}, "traceEvents": [event]}))
+    with pytest.raises(ValueError, match="unused guest slot"):
+        load_profile(path)
 
 
 def test_snapshot_declares_replay_producer():
@@ -268,6 +350,8 @@ def test_rank_specific_placement_is_not_projected():
     trial = result["candidates"]["one"]
     window = trial["windows"][0]
     assert window["clock"] == "symmetric_full" and window["rank"] is None
+    assert window["queue_path"]["rank"] in range(4)
+    assert window["queue_path"]["end_us"] <= window["end_us"]
     ends = trial["samples"][0]["ep_ends_us"]
     assert window["last_ep_ranks"] == [i for i, end in enumerate(ends) if end == max(ends)]
     with pytest.raises(ValueError, match="cannot be exported"):
@@ -297,3 +381,38 @@ def test_custom_queue_isolation():
     assert "communication owners" in result["candidates"]["swap"]["error"]
     assert result["candidates"]["repeat"]["median_delta_us"] == 0
     assert sample.plan["queues"][0]["tasks"] == original
+
+
+def test_cpu_replica_decision(tmp_path):
+    """Rebuild an EP2 A5 capacity repair and a last-slot match from the same source counts."""
+    root = Path(__file__).resolve().parents[4]
+    helper = tmp_path / "placement"
+    subprocess.run(["g++", "-std=c++17", "-I", str(root / "hyper_multicore/ops/common"),
+                    str(root / "scripts/native/replica_replay.cpp"), "-o", str(helper)], check=True)
+    wire = {"home": 8, "top_k": 8, "token_bound": 512, "max_receive_rows": 5120, "receive_percent": 125,
+            "moonep": False, "rank_nodes": [0, 0], "mte_edges": [[1, 1], [1, 1]],
+            "copies": [[-1] * 5, [0, 1, 2, 3, -1]],
+            "counts_by_source": [[kept] * 4 + [512] * 4 + [0] * 13 + [512 - kept] * 4 + [0]
+                                 for kept in (192, 0)]}
+    options = {str(f): {"device_route_receive_factor": f} for f in (1.20, 1.25, 1.33, 1.50)}
+    result = compare_placements(wire, {**options, "invalid": {"early_replay_quant_experts": 8}}, helper)
+    rows = result["candidates"]
+    assert [rows[k]["metrics"]["peak_receive_rows"] for k in options] == [4352, 4864, 5120, 6144]
+    assert rows["1.25"]["placement"]["counts_by_source"] == wire["counts_by_source"]
+    assert rows["1.2"]["delta"]["reserved_slots_per_rank"] == 1
+    assert "error" in rows["invalid"]
+    assert rows["1.25"]["metrics"]["bound_headroom_rows"] == 256
+    assert rows["1.25"]["metrics"]["mean_receive_rows"] == 4096
+    assert rows["1.25"]["metrics"]["placement_table_bytes"] == (2 * 5 + 2 * 26) * 4
+    with pytest.raises(ValueError, match="receive bound"):
+        compare_placements({**wire, "max_receive_rows": 4096}, options, helper)
+    # Shift a single row between the owner and its guest without changing the logical histogram.
+    wire["counts_by_source"][0][0] -= 1
+    wire["counts_by_source"][0][21] += 1
+    with pytest.raises(ValueError, match="does not reproduce"):
+        compare_placements(wire, options, helper)
+    wire.update(copies=[[-1] * 5, [-1] * 4 + [0]], counts_by_source=[
+        [0] + [512] * 7 + [0] * 17 + [512],
+        [0, 512, 512] + [0] * 13 + [512] * 5 + [0] * 4 + [512],
+    ])
+    assert compare_placements(wire, {}, helper)["baseline"]["active_slots_by_rank"] == [0, 1]

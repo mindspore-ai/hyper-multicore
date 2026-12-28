@@ -18,6 +18,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 from hyper_multicore.experimental import CubeScheduleOptions, PhaseScheduleOptions, VectorScheduleOptions
+from hyper_multicore.modules.mega_moe.numerics import SwiGLUParameters
 from hyper_multicore.modules.mega_moe.preset import DEFAULT_PRESET, read_preset, scheduler_defaults
 from hyper_multicore.modules.mega_moe.recompute import MegaMoeRecomputeOptions
 from hyper_multicore.modules.mega_moe.schedule import resolve_shared_stage_endpoints, validate_schedule_options
@@ -77,6 +78,8 @@ def _native_spec(plan, options):
     split = plan.get("transfer_split", {})
     geometry = dict(plan.get("geometry", _LEGACY_GEOMETRY))
     geometry.pop("shared_stage_endpoints", None)
+    if "activation_fp32" in geometry:
+        geometry["activation_parameters"] = SwiGLUParameters(fp32=geometry.pop("activation_fp32"))
     return MegaMoeSpec(
         bound, model["hidden_size"], model["intermediate_size"], model["num_experts"], model["top_k"],
         None, plan["receive_capacity"], model["ep_size"], None, layout["ep_rank"], plan["cores"],
@@ -109,6 +112,8 @@ def replay_spec(plan: dict, changes: dict) -> MegaMoeSpec:
     if (target.get("precision") != "mxfp8" or target.get("dispatch_mode") not in ("push", "pull")
             or not target.get("fuse_token_permute")):
         raise ValueError("Native replay requires a whole-expert indexed MXFP8 Push or Pull plan")
+    if plan.get("geometry", {}).get("balanced_indexed_push") and changes:
+        raise ValueError("Automatic indexed placement requires a new capture after changing scheduler options")
     fields = _merge(captured_scheduler(plan), changes)
     if "early_replay_quant_experts" in changes:
         if not target["permute"] or plan["schedule"]["phase"] != "backward":
@@ -122,6 +127,8 @@ def replay_spec(plan: dict, changes: dict) -> MegaMoeSpec:
 
 def check_graph(plan: dict, built: dict) -> None:
     """A queue change must preserve task, credit and physical transfer identities."""
+    if plan.get("queue_view") != built.get("queue_view"):
+        raise ValueError(f"Replica queue view changed from {plan.get('queue_view')} to {built.get('queue_view')}")
     if "transfers" in plan and built["transfers"] != plan["transfers"]:
         raise ValueError("Transport grouping changed. Capture a matching profile")
     tasks = {int(t): value for t, value in plan["tasks"].items()}
@@ -132,9 +139,9 @@ def check_graph(plan: dict, built: dict) -> None:
 
 def check_capture(plan: dict, baseline: dict) -> None:
     """Bind measured task costs only when the native builder reproduces the capture."""
+    check_graph(plan, baseline)
     if baseline["queues"] != plan["queues"]:
         raise ValueError("Native queues differ from the capture. Check HMC version and captured layout")
-    check_graph(plan, baseline)
 
 
 def _check_windows(queue):
@@ -165,7 +172,7 @@ def _check_placement(reference, queues):
 
 
 def candidate_builder(plan: dict, changes: dict, rows: int,
-                      queue_builder: QueueBuilder | None) -> Callable[[dict], list]:
+                      queue_builder: QueueBuilder | None, *, copies=None) -> Callable[[dict], list]:
     """Resolve a single proposal, then bind it to each verified rank snapshot."""
     if queue_builder is not None:
         def _place(reference):
@@ -179,7 +186,8 @@ def candidate_builder(plan: dict, changes: dict, rows: int,
 
     def _build(reference):
         layout = reference["schedule"]
-        candidate = native_plan(replace(spec, rank_id=layout["ep_rank"]), layout["phase"], rows)
+        candidate = native_plan(replace(spec, rank_id=layout["ep_rank"]), layout["phase"], rows,
+                                view=reference.get("queue_view", "base"), copies=copies)
         check_graph(reference, candidate)
         return candidate["queues"]
 
@@ -187,16 +195,28 @@ def candidate_builder(plan: dict, changes: dict, rows: int,
 
 
 def compile_queues(plan: dict, changes: dict, rows: int | None = None, *,
-                   queue_builder: QueueBuilder | None = None) -> list[dict]:
+                   queue_builder: QueueBuilder | None = None, copies=None) -> list[dict]:
     """Require an identical baseline and stable task and event semantics before reusing service times."""
     if not changes:
         return plan["queues"]
     spec = replay_spec(plan, {})
     rows = rows or plan.get("shared_rows") or plan["source_bound"]
-    build = candidate_builder(plan, changes, rows, queue_builder)
-    baseline = native_plan(spec, plan["schedule"]["phase"], rows)
+    build = candidate_builder(plan, changes, rows, queue_builder, copies=copies)
+    baseline = native_plan(spec, plan["schedule"]["phase"], rows, view=plan.get("queue_view", "base"), copies=copies)
     check_capture(plan, baseline)
     return build(baseline)
+
+
+def replay_tuning(sample) -> dict:
+    """Record the non-scheduler settings a dynamic preset must preserve."""
+    if "queue_view" not in sample.plan:
+        return {}
+    target = sample.plan["target"]
+    tuning = {k: target[k] for k in ("dispatch_mode", "forward_dispatch_dtype", "backward_dispatch_dtype",
+                                     "input_replay_dtype", "fuse_route_metadata")}
+    tuning.update({f"{stage}_split": size for stage, size in sample.plan["transfer_split"].items()})
+    tuning["device_route_receive_factor"] = sample.workload["replica"]["receive_percent"] / 100
+    return tuning
 
 
 def export_preset(results: list[dict], name: str, base: str = DEFAULT_PRESET) -> dict:
@@ -205,6 +225,13 @@ def export_preset(results: list[dict], name: str, base: str = DEFAULT_PRESET) ->
     scheduler = preset["tuning_options"].setdefault("scheduler", {})
     settings, changes = {}, {}
     for result in results:
+        if result.get("timing_scope") == "worker_queues":
+            if not result.get("replica_tuning") or result.get("automatic_indexed_schedule"):
+                raise ValueError("Cannot export an automatic or unverified replica schedule")
+            mismatch = [key for key, value in result["replica_tuning"].items()
+                        if preset["tuning_options"].get(key) != value]
+            if mismatch:
+                raise ValueError(f"Use a matching --base-preset. Captured fields differ: {', '.join(mismatch)}")
         row = result["candidates"].get(name)
         if not row or "error" in row or result["target"] != results[0]["target"]:
             raise ValueError(f"Unknown, rejected or inconsistent candidate {name!r}")

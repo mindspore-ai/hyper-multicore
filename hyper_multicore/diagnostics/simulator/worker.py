@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Physical worker identity and lookahead semantics of explicit HMC queues."""
+from collections import defaultdict
+from statistics import median
 
 
 def worker(queue: dict) -> tuple[str, int]:
@@ -24,6 +26,33 @@ def worker_lane(owner: tuple[str, int]) -> tuple[str, int]:
     """Map a physical worker to its resource group and the core index within that group."""
     kind, index = owner
     return ("Cube", index) if kind == "aic" else (f"AIV{index % 2}", index // 2)
+
+
+def worker_times(queues: list, ready: dict, gaps: dict, entries: dict) -> tuple[dict, dict, dict]:
+    """Bound empty queues using only the captured physical workers and their own resource class."""
+    starts, issues, idle = dict(ready), dict(gaps), {}
+    active = defaultdict(list)
+    for q in queues:
+        lane = worker(q)
+        if q["tasks"]:
+            active[worker_lane(lane)[0]].append(lane)
+    for q in queues:
+        if q["tasks"]:
+            continue
+        lane = worker(q)
+        peers = active[worker_lane(lane)[0]]
+        starts_at = [ready[p] for p in peers]
+        spacing = [gaps[p] for p in peers if p in gaps]
+        entry = entries.get(lane)
+        # Kernel entry is a lower bound. Peers may also have a common prologue.
+        if entry is not None or starts_at:
+            starts[lane] = max(entry or 0, median(starts_at) if starts_at else 0)
+        if spacing:
+            issues[lane] = median(spacing)
+        idle[lane] = {"entry_us": entry, "ready_us": starts.get(lane), "gap_us": issues.get(lane),
+                      "ready_range_us": [min(starts_at), max(starts_at)] if starts_at else None,
+                      "samples": len(peers)}
+    return starts, issues, idle
 
 
 class Window:

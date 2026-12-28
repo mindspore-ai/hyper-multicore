@@ -167,7 +167,7 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
     def test_row_records_keep_graph_task_identity_and_baseline_event_kinds(self):
         """Check row records keep graph task identity and baseline event kinds."""
 
-        def resolver(task_id):
+        def resolver(task_id: int) -> TaskDescC:
             """Resolve the same graph descriptor for the test records."""
             del task_id
             return TaskDescC(task_index=18, profile_desc_id=GRAPH_STAGE_DESC_BASE)
@@ -216,6 +216,14 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
         self.assertEqual(trace["megaKernelCycleTrace"]["anchorCycle"], 100)
         self.assertEqual(trace["megaKernelCycleTrace"]["recordCount"], 0)
         self.assertFalse(any(event["ph"] == "X" for event in trace["traceEvents"]))
+
+    def test_idle_slot_does_not_shift_active_records(self):
+        buffer = _profile_buffer()
+        offset = _slot_offset(2, 1)
+        CORE_HEADER.pack_into(buffer, offset, 90, 0, 0, 2, 1, _AIV_CAPACITY, 0)
+        metadata = _parse(buffer)["megaKernelCycleTrace"]
+        self.assertEqual(metadata["anchorCycle"], 100)
+        self.assertEqual(metadata["idleWorkerEntryUs"], [("aiv", 1, -0.4)])
 
     def test_parse_converts_cycles_and_preserves_raw_identifiers(self):
         """Convert 50 MHz cycles to microseconds and keep raw record fields."""

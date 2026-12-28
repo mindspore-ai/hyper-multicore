@@ -1,0 +1,8 @@
+r120:
+  device_route_receive_factor: 1.20
+r125:
+  device_route_receive_factor: 1.25
+r133:
+  device_route_receive_factor: 1.33
+r150:
+  device_route_receive_factor: 1.50

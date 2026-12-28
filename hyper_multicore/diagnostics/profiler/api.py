@@ -88,7 +88,7 @@ class _TraceAccumulator:
             "droppedRecordCount": metadata["droppedRecordCount"],
         }
         self.execution_plans.update(trace.get('executionPlans', {}))
-        for key in ('workerCapacities', 'profileBufferBytes', 'executionPlanId', 'workload'):
+        for key in ('workerCapacities', 'profileBufferBytes', 'executionPlanId', 'workload', 'idleWorkerEntryUs'):
             if key in metadata:
                 invocation_metadata[key] = metadata[key]
         self.invocation_metadata.append(invocation_metadata)

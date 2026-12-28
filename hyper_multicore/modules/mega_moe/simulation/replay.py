@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from hyper_multicore.diagnostics.simulator.communication.traffic import local_transport
 from hyper_multicore.diagnostics.simulator.engine import TaskPlan, Timeline, execute
-from hyper_multicore.diagnostics.simulator.worker import worker
+from hyper_multicore.diagnostics.simulator.worker import worker, worker_times
 from .profile import INVALID, Sample, dependencies
 from .transport import DISPATCH, balanced_dispatch, bind_transfers, transfer_peers
 
@@ -35,6 +35,7 @@ class Replay(Timeline):
     fixed_service_us: float | None = None
     ep_ends_us: list[float] = field(default_factory=list)
     ep_trace: tuple | None = None
+    ep_queue_path: dict | None = None
     clock: str = "local"
     transport: dict = field(default_factory=dict)
     inferred_signals: dict = field(default_factory=dict)
@@ -113,10 +114,11 @@ def _task_plan(sample, inferred, remote, counts, *, external_dispatch, symmetric
     """Convert profiler sentinels and external producers to an executable event graph."""
     signals = {i: t["trigger_event"] for i, t in sample.tasks.items() if t["trigger_event"] != INVALID}
     signals.update(inferred)
+    ready, gaps, idle = worker_times(sample.plan["queues"], sample.ready, sample.gaps, sample.idle_entries or {})
     plan = TaskPlan(durations={i: s[1] for i, s in sample.spans.items()},
                     deps={i: dependencies(t) for i, t in sample.tasks.items()},
                     thresholds=sample.plan["event_triggers"], signals=signals,
-                    ready=sample.ready, gaps=sample.gaps, remote=remote, credits=counts)
+                    ready=ready, gaps=gaps, remote=remote, credits=counts, idle=idle)
     fixed = set()
     if external_dispatch:
         fixed = {t["trigger_event"] for t in sample.tasks.values() if t["stage"] in DISPATCH}
@@ -133,6 +135,7 @@ class Simulator:
                  symmetric: bool = False) -> None:
         """Bind measured service times to the event graph."""
         self.sample = sample
+        self.rank = sample.plan["schedule"].get("ep_rank", sample.labels["rank"])
         balanced = balanced or symmetric
         target = sample.plan["target"]
         push = target.get("dispatch_mode", "push") == "push"
@@ -156,13 +159,15 @@ class Simulator:
             raise ValueError("Joint replay requires the complete EP group")
         result = self.result(execute([self.plan], [queues], [0.0], poll_us=poll_us)[0])
         if self.transfers.payloads:
-            rank = self.sample.plan["schedule"]["ep_rank"]
-            result.transport = local_transport(rank, self.transfers, result.spans)
+            result.transport = local_transport(self.rank, self.transfers, result.spans)
         return result
 
     def _epilogue(self, timeline, ends, combine_ready):
         """Unpermute waits for incoming Combine and its own vector lane."""
         end = max(ends.values())
+        if "queue_view" in self.sample.plan:
+            # Queue completion cannot determine the cost of replica-gradient return.
+            return end, [span for span in self.sample.fixed if not span[1].startswith("TokenUnpermute")]
         if not any(name.startswith("TokenUnpermute") for _, name, _, _ in self.sample.fixed):
             return end + self.suffix, self.sample.fixed
         last = {timeline.owners[i]: finish for i, finish in ends.items()}

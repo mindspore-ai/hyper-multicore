@@ -4,18 +4,9 @@
 
 #include <cstdint>
 #include "kernel_operator.h"
+#include "replica_capacity.h"
 
 namespace hyper_multicore::moe_route {
-// Both the planner and the final physical wire enforce the live group mean.
-// The unpadded reservation is an independent upper bound. The host limits
-// the group row count and the percentage to INT32, so their product fits.
-__aicore__ inline int32_t ReplicaReceiveLimit(int64_t rows, int32_t peers, int32_t percent, int32_t reserved) {
-    if (percent == 0) return reserved;
-    const int64_t divisor = 100LL * peers;
-    const auto limit = (rows * percent + divisor - 1) / divisor;
-    return limit < reserved ? static_cast<int32_t>(limit) : reserved;
-}
-
 // The owner blocks validate the gathered header and all rows before expert
 // execution on the same stream. No host size estimate can authorize an overflow.
 struct ReplicaRouteValidation {

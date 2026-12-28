@@ -16,7 +16,12 @@
 from collections import defaultdict
 
 
-INVOCATION = ("printed_step", "layer", "microbatch_index", "phase")
+INVOCATION = ("printed_step", "layer", "microbatch_index", "phase", "chunk", "occurrence")
+
+
+def window_key(labels: dict) -> tuple:
+    """Pair ordinal calls inside a labeled window, never by process-local invocation ID."""
+    return tuple(labels.get(k) for k in INVOCATION)
 
 
 def scope(plan: dict) -> dict:
@@ -30,7 +35,7 @@ def paired(rows: list) -> list:
     """Aggregate only within an invocation. All windows must cover the same ranks."""
     groups = defaultdict(dict)
     for row in rows:
-        key = tuple(row[k] for k in INVOCATION)
+        key = window_key(row)
         if row["rank"] in groups[key]:
             raise ValueError("Duplicate rank within a sample window")
         groups[key][row["rank"]] = row

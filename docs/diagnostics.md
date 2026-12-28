@@ -22,6 +22,8 @@ MXFP8 当前只支持 Profiler；具体范围见[支持范围与使用限制](#�
 
 跨机 EP 调优时，先在目标集群采集稳定窗口，再在 CPU 上比较编排。若专家布局固定且各 rank 的流量可按相对位置轮转，可以从一个 rank 的采样推演整个 EP 组。若要保留实测的各卡差异，需要同一窗口的完整 EP 组。具体选择见[适用场景](schedule_simulator.md#适用场景)和[EP32 调优示例](schedule_simulator.md#ep32-调优示例)。
 
+使用 MXFP8 融合索引 Push 的 HotReplica 时，任务级采集还会在回读时导出当前调用的 EP 分发表、副本映射、拓扑、执行配置摘要和当次生效的队列计划。各 rank 应截取相同调用范围，保留各自的原始 trace。采样窗口越长，输出文件和待回读数据占用越大。分析方法见[分析 HotReplica 负载](schedule_simulator.md#分析-hotreplica-负载)。
+
 ## 采集任务时间线
 
 ### 基本用法
@@ -92,6 +94,9 @@ FIFO 队列直接选择队首，只有 task 级依赖等待；启用就绪扫描
 先检查顶层 `megaKernelCycleTrace`：当前 `schemaVersion` 为 1，`invocationCount` 和 `recordCount`
 应与实际采集相符，`droppedRecordCount` 应为 0。若存在 dropped records 或 `warnings`，需先排查原因。
 `invocations` 提供每次调用的 kernel、direction、rank、device、时间锚点及记录数。
+若设备槽已记录入口且没有任务记录，`invocations[].idleWorkerEntryUs` 保存可选的三元组列表。
+每项依次为核类型、物理核编号和相对本次首条记录的入口偏移，单位为微秒，允许负值。
+该字段用于[离线回放](schedule_simulator.md)，缺少入口的核不会写入该列表。
 
 采集会增加执行和显存开销；性能对比请关闭诊断，按[测试指南](../tests/README.md)测量。
 

@@ -26,6 +26,11 @@ def transport_order(queues: list, ids: set | dict) -> list[list[int]]:
     return [[t for t in q["tasks"] if t in ids] for q in queues]
 
 
+def _partitions(sample, stage, count):
+    # Elided guest tasks leave holes in the peer-major physical descriptor indices.
+    return sample.plan.get("transfers", {}).get(stage, {}).get("partitions", count)
+
+
 def transfer_peers(sample: Sample) -> dict:
     """Transport descriptors use peer-major task_index, independent of queue rotation."""
     ep = sample.plan["target"]["ep_size"]
@@ -36,8 +41,10 @@ def transfer_peers(sample: Sample) -> dict:
             groups[task["stage"]][tid] = task["index"]
     peers = {}
     for stage, indices in groups.items():
-        width, partial = divmod(len(indices), ep)
-        if partial or set(indices.values()) != set(range(len(indices))):
+        size = _partitions(sample, stage, len(indices))
+        width, partial = divmod(size, ep)
+        slots = set(indices.values())
+        if partial or len(slots) != len(indices) or min(slots) < 0 or max(slots) >= size:
             raise ValueError(f"Incomplete peer partitions for {stage}")
         peers.update((tid, index // width) for tid, index in indices.items())
     return peers
@@ -102,12 +109,14 @@ def _partition_rows(sample, stage, ids, split):
     counts = sample.workload.get(key + "_rows", ())
     if len(counts) != experts:
         raise ValueError(f"Incomplete EP route annotations for {stage}")
-    pieces, rem = divmod(len(ids), experts)
+    pieces, rem = divmod(_partitions(sample, stage, len(ids)), experts)
     if rem or not pieces or split <= 0:
         raise ValueError(f"Invalid fragment geometry for {stage}")
-    for rows in counts:
+    for slot, rows in enumerate(counts):
         if not isinstance(rows, int) or isinstance(rows, bool) or not 0 <= rows <= split * pieces:
             raise ValueError(f"Invalid row count for {stage}")
+        if rows and any(i not in ids for i in range(slot * pieces, (slot + 1) * pieces)):
+            raise ValueError(f"Missing active transfer for {stage} slot {slot}")
     return counts, pieces
 
 

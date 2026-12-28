@@ -24,13 +24,16 @@ from typing import TYPE_CHECKING
 
 from hyper_multicore.diagnostics.common.call import TraceAnnotationCapture
 from hyper_multicore.scheduler.config import TaskType
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUTS
 from hyper_multicore.tasks.alltoall import ShmemTransferOptions
 from ...schedule import explain_schedule
 from ...task_options import transport_payload
+from .indexed_queues import indexed_queue_config, indexed_queue_view
 from .vector_schedule import task_ranges
 
 if TYPE_CHECKING:
+    from ...hot_replica.mx_adapter import MXBindings
     from ...spec import MegaMoeSpec
     from .graph import MXFP8Runtime
 
@@ -80,9 +83,9 @@ def _transfers(cfg, ranges, phase):
     return stages
 
 
-def snapshot(host: MXFP8Runtime, spec: MegaMoeSpec) -> dict:
+def snapshot(host: MXFP8Runtime, spec: MegaMoeSpec, *, view: str = "base") -> dict:
     """Use graph ranges after replay fusion, not the pre-fusion stage offsets."""
-    cfg = host.config
+    cfg = indexed_queue_config(host.config, view)
     plan = explain_schedule(cfg)
     if plan["layout"] != "explicit" or spec.compute_split is not None:
         raise ValueError("schedule needs explicit whole-expert queues")
@@ -105,6 +108,16 @@ def snapshot(host: MXFP8Runtime, spec: MegaMoeSpec) -> dict:
             "pair_peer_puts", "partial_weight_grad_dtype", "fuse_backward_epilogue", "reduction_cores",
             "route_mode", "swiglu_split", "apply_probs_before_fc2", "fuse_token_unpermute")
     plan["geometry"] = {key: getattr(spec, key) for key in keys}
+    if spec.indexed_home_experts:
+        plan["queue_view"] = view
+        plan["geometry"].update(indexed_home_experts=spec.indexed_home_experts,
+                                indexed_moonep=spec.indexed_moonep, device_replica_planner=True,
+                                balanced_indexed_push=spec.balanced_indexed_push,
+                                device_route_token_bound=spec.device_route_token_bound,
+                                max_receive_rows=spec.max_receive_rows, activation_fp32=spec.activation_parameters.fp32)
+        for stage, transfer in plan["transfers"].items():
+            transfer["partitions"] = len(ranges[stage])
+            transfer["pairs"] = [pair for pair in transfer["pairs"] if pair[0] in plan["tasks"]]
     return plan
 
 
@@ -127,18 +140,51 @@ def _drain_schedule(granularity, *, host, spec, dispatch, combine):
     node = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
     workload = {"node": node, "shared_rows": plan.pop("shared_rows"), "dispatch_rows": _rows(dispatch),
                 "combine_rows": _rows(combine)}
+    return _annotation(plan, workload)
+
+
+def _annotation(plan, workload):
     plan_id = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     return partial(_annotate_schedule, plan=plan, plan_id=plan_id, workload=workload)
 
 
+def _drain_replica(granularity, *, host, spec, counts, copies, policy, edges):
+    """Read the per-invocation physical wire only after the profiler's device fence."""
+    if granularity != "task":
+        return None
+    config = host.config
+    guests = copies.cpu().tolist()
+    nodes = policy.cpu().tolist()
+    replica = {
+        "home": spec.indexed_home_experts, "copies": guests, "counts_by_source": counts.cpu().tolist(),
+        "rank_nodes": nodes[:spec.ep_size], "receive_percent": nodes[spec.ep_size],
+        "mte_edges": edges.cpu().tolist(), "ep_rank": spec.rank_id, "top_k": spec.top_k,
+        "token_bound": spec.device_route_token_bound, "moonep": spec.indexed_moonep,
+        "max_receive_rows": spec.max_receive_rows, "receive_capacity": spec.receive_capacity,
+        "queue_view": indexed_queue_view(config, guests),
+        "balanced_indexed_push": spec.balanced_indexed_push,
+        "early_replay_quant_experts": spec.early_replay_quant_experts,
+        "runtime_sha256": hashlib.sha256(serialize_runtime_config(config)).hexdigest(),
+    }
+    plan = snapshot(host, spec, view=replica["queue_view"])
+    return _annotation(plan, {"replica": replica, "shared_rows": plan.pop("shared_rows")})
+
+
 def schedule_capture(buffers: Sequence, host: MXFP8Runtime, spec: MegaMoeSpec,
-                     phase: str) -> TraceAnnotationCapture | None:
-    """Bind descriptors only for a fixed placement and its matching whole-expert phase."""
-    if (not spec.fuse_token_permute or spec.indexed_home_experts
+                     phase: str, *, binding: MXBindings | None = None) -> TraceAnnotationCapture | None:
+    """Bind the fixed schedule or the private physical routing tables for this call."""
+    if (not spec.fuse_token_permute
             or spec.compute_split is not None or spec.shared_compute_split is not None
             or host.config.queue_layout not in EXPLICIT_QUEUE_LAYOUTS
             or phase != host.config.schedule_info["phase"]):
         return None
+    if spec.indexed_home_experts:
+        if (spec.dispatch_mode != "push" or not spec.fuse_route_metadata
+                or binding is None or not binding.planner_inputs):
+            return None
+        placement = binding.placement
+        return partial(_drain_replica, host=host, spec=spec, counts=placement.counts_by_source,
+                       copies=placement.copies, policy=binding.planner_inputs[0], edges=binding.planner_inputs[1])
     # Keep the host graph and the two immutable descriptor planes, never the activations.
     dispatch = host.graph.get_op("dispatch")
     combine = host.graph.get_op("combine")

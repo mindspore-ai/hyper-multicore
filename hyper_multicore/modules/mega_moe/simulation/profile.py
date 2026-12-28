@@ -14,6 +14,7 @@
 # ============================================================================
 """Correlate task_unfenced records with a single explicit host plan."""
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 import gzip
 import json
@@ -23,6 +24,8 @@ from pathlib import Path
 from statistics import median
 
 from hyper_multicore.diagnostics.simulator.worker import worker
+from .replica import bind_replica, replica_metrics
+from .samples import window_key
 
 
 INVALID = 0xFFFFFFFF
@@ -40,31 +43,53 @@ def dependencies(task: dict) -> tuple[int, ...]:
     return tuple(e for e in events if e not in (0, INVALID))
 
 
-def _groups(path, phase, invocation):
-    """Check for record loss and select one launch before interpreting task IDs."""
+def _metadata(path, trace):
+    """Validate invocation identities and context shared by a trace and its optional manifest."""
     manifest = Path(path).with_name("manifest.json")
-    trace = read_json(path)
     metadata = [trace.get("megaKernelCycleTrace", {})]
     if manifest.exists():
         metadata.append(read_json(manifest)["metadata"])
+    context = {}
     for meta in metadata:
         if meta.get("droppedRecordCount"):
             raise ValueError("Incomplete profile: dropped records")
-    invocations = trace.get("megaKernelCycleTrace", {}).get("invocations", [])
+        for key in ("job_id", "recovery_attempt", "ep_members"):
+            if key in meta and context.setdefault(key, meta[key]) != meta[key]:
+                raise ValueError(f"Conflicting {key} in trace and manifest")
+    invocations = metadata[0].get("invocations", [])
     details = {item["invocationId"]: item for item in invocations}
-    groups = _group_events(trace["traceEvents"], phase, invocation)
-    for (_, index, direction), events in groups.items():
+    if len(details) != len(invocations):
+        raise ValueError("Duplicate invocation ID in trace metadata")
+    return details, context
+
+
+def _groups(path, phase, invocation):
+    """Check for record loss and select one launch before interpreting task IDs."""
+    trace = read_json(path)
+    details, context = _metadata(path, trace)
+    groups = _group_events(trace["traceEvents"], phase)
+    counts = defaultdict(int)
+    for rank, index, direction in sorted(groups):
+        events = sorted(groups[rank, index, direction], key=lambda e: e["ts"])
+        key = rank, window_key(_labels(events[0]))
+        ordinal = counts[key]
+        counts[key] += 1
+        if invocation is not None and index != invocation:
+            continue
+        events[0]["args"].update(context, occurrence=ordinal)
         info = details.get(index, {})
+        if "idleWorkerEntryUs" in info:
+            events[0]["args"]["idleWorkerEntryUs"] = info["idleWorkerEntryUs"]
         if info.get("droppedRecordCount"):
             raise ValueError("Incomplete profile: dropped records")
         plan_id = info.get("executionPlanId")
         plan = trace.get("executionPlans", {}).get(plan_id)
         if plan_id is not None and (not plan or plan["schedule"]["phase"] != direction):
             raise ValueError(f"Missing or inconsistent execution plan for invocation {index}")
-        yield sorted(events, key=lambda e: e["ts"]), plan, info.get("workload")
+        yield events, plan, info.get("workload")
 
 
-def _group_events(events, phase, invocation):
+def _group_events(events, phase):
     """Group duration records before resolving their execution plan."""
     groups = defaultdict(list)
     for event in events:
@@ -73,7 +98,7 @@ def _group_events(events, phase, invocation):
         args = event["args"]
         direction = args.get("phase", args.get("direction"))
         index = args["invocation_id"]
-        if (phase is None or direction == phase) and (invocation is None or index == invocation):
+        if phase is None or direction == phase:
             groups[args["rank"], index, direction].append(event)
     return groups
 
@@ -81,6 +106,8 @@ def _group_events(events, phase, invocation):
 def _labels(record):
     args = record["args"]
     labels = {k: args.get(k) for k in ("rank", "invocation_id", "printed_step", "layer", "microbatch_index")}
+    labels.update({k: args[k] for k in ("job_id", "recovery_attempt", "ep_members", "occurrence") if k in args})
+    labels["chunk"] = args.get("chunk", args.get("chunk_id"))
     labels["phase"] = args.get("phase", args.get("direction"))
     if labels["printed_step"] is None:
         labels["printed_step"] = args.get("step")
@@ -117,6 +144,16 @@ def _intervals(records):
         yield tid, lane, name, start, duration
     if prefixes:
         raise ValueError("Missing Dispatch after index prefetch")
+
+
+def _idle_entries(record, ready):
+    """Read optional hardware entries for slots with no task records."""
+    idle = {}
+    for kind, index, entry in record["args"].get("idleWorkerEntryUs", ()):
+        if (kind, index) in ready or (kind, index) in idle or not math.isfinite(entry):
+            raise ValueError("Invalid idle worker entry")
+        idle[kind, index] = entry
+    return idle
 
 
 def _measure(records, owners):
@@ -157,6 +194,19 @@ def _legacy_workload(records, plan):
     return workload
 
 
+def _bind_workload(plan, records, workload):
+    """Require matching invocation metadata for dynamic placement."""
+    if workload is None:
+        workload = _legacy_workload(records, plan)
+    if "queue_view" in plan:
+        if not workload or "replica" not in workload:
+            raise ValueError("Missing dynamic replica placement")
+        workload = bind_replica(plan, workload)
+    elif workload and "replica" in workload:
+        raise ValueError("Dynamic replica placement requires a matching queue view")
+    return workload
+
+
 @dataclass
 class Sample:
     """Service measurements and fixed rank boundary conditions in microseconds."""
@@ -170,6 +220,14 @@ class Sample:
     measured_us: float
     labels: dict
     workload: dict | None = None
+    idle_entries: dict | None = None
+
+    @property
+    def measured_end_us(self) -> float:
+        """Compare replica schedules only through the last measured queue task."""
+        if "queue_view" in self.plan:
+            return max(sum(span) for span in self.spans.values())
+        return self.measured_us
 
     @classmethod
     def load(cls, plan_path: str | Path, trace_path: str | Path, invocation: int | None = None) -> "Sample":
@@ -179,6 +237,8 @@ class Sample:
         if len(groups) != 1:
             raise ValueError("Select exactly one rank and invocation for this phase")
         records, embedded, workload = groups[0]
+        if workload and "replica" in workload:
+            raise ValueError("Dynamic replica profiles cannot be bound to a fixed plan. Use analyze --profile")
         if embedded is not None:
             if embedded["plan_sha256"] != plan["plan_sha256"] or embedded["target"] != plan["target"]:
                 raise ValueError("Trace captured with a different worker plan")
@@ -197,9 +257,19 @@ class Sample:
         spans, ready, fixed, gaps = _measure(records, owners)
         elapsed = max(e["ts"] + e["dur"] for e in records) - records[0]["ts"]
         labels = _labels(records[0])
-        if workload is None:
-            workload = _legacy_workload(records, plan)
-        return cls(plan, tasks, spans, ready, fixed, gaps, elapsed, labels, workload)
+        workload = _bind_workload(plan, records, workload)
+        idle = _idle_entries(records[0], ready)
+        return cls(plan, tasks, spans, ready, fixed, gaps, elapsed, labels, workload, idle)
+
+
+def replica_inputs(path: Path, phase: str | None, invocation: int | None) -> Iterator[tuple[dict, dict]]:
+    """Read one rank's complete group count table per selected invocation."""
+    if not path.is_file():
+        raise ValueError("Provide one rank's trace file for placement analysis")
+    for events, _, workload in _groups(path, phase, invocation):
+        if not workload or "replica" not in workload:
+            raise ValueError("Missing indexed replica route metadata")
+        yield {**_labels(events[0]), "source": path.name}, workload["replica"]
 
 
 def load_profile(path: Path, phase: str | None = None, invocation: int | None = None) -> tuple[list, list]:
@@ -209,15 +279,22 @@ def load_profile(path: Path, phase: str | None = None, invocation: int | None = 
         paths = sorted(p for p in path.rglob("trace.json*") if p.name in ("trace.json", "trace.json.gz"))
     samples, observations = [], []
     for source in paths:
+        source_name = str(source.relative_to(path)) if path.is_dir() else path.name
         for events, plan, workload in _groups(source, phase, invocation):
             if plan is None:
                 counts = defaultdict(int)
                 for event in events:
                     counts[re.sub(r"_task[0-9]+$", "", event["name"])] += 1
                 elapsed = max(e["ts"] + e["dur"] for e in events) - events[0]["ts"]
-                observations.append({**_labels(events[0]), "measured_us": elapsed, "counts": dict(counts)})
+                observation = {**_labels(events[0]), "source": source_name,
+                               "measured_us": elapsed, "counts": dict(counts)}
+                if workload and "replica" in workload:
+                    observation["replica"] = replica_metrics(workload["replica"])
+                observations.append(observation)
             else:
-                samples.append(Sample.from_records(plan, events, workload))
+                sample = Sample.from_records(plan, events, workload)
+                sample.labels["source"] = source_name
+                samples.append(sample)
     if not samples and not observations:
         raise ValueError("No matching task invocations")
     return samples, observations

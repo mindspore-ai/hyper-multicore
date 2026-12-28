@@ -127,3 +127,11 @@ def test_mxfp8_fused_route_metadata(monkeypatch, tmp_path):
     """Compare fused and standalone Pull and Push routing on the 200B VLM expert geometry."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_fused_route_metadata', cards=8, timeout=600)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards",
+          essential_mark="unessential")
+@pytest.mark.parametrize("cards", [2, 8])
+def test_mxfp8_replica_profile(monkeypatch, tmp_path, cards):
+    """Capture balanced and skewed fused placements during one profiler window."""
+    _run_mxfp8(monkeypatch, tmp_path, _WORKER, 'test_mxfp8_replica_profile', cards=cards, timeout=240)

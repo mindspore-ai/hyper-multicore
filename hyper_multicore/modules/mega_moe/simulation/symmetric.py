@@ -16,6 +16,7 @@
 from collections import defaultdict
 from dataclasses import replace
 
+from hyper_multicore.diagnostics.simulator.analysis import path_summary
 from hyper_multicore.diagnostics.simulator.communication.symmetry import check_payloads, equivalent, remap, same_queues
 from .profile import Sample
 from .ep import EpWindow
@@ -148,7 +149,8 @@ class SymmetricWindow:
                 self.window = self._group()
             runs = self.window.run(queues, baseline=False)
             result = replace(runs[self.layout.rank], clock="symmetric_full",
-                             ep_ends_us=[run.end_us for run in runs])
+                             ep_ends_us=[run.end_us for run in runs],
+                             ep_queue_path=path_summary(dict(enumerate(runs))))
             if trace:
                 result.ep_trace = (self.window.group, runs)
         return result

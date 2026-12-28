@@ -7,6 +7,16 @@
 
 namespace hyper_multicore::moe_route {
 
+// Both the planner and the final physical wire enforce the live group mean.
+// The unpadded reservation is an independent upper bound. The host limits
+// the group row count and the percentage to INT32, so their product fits.
+HMC_MOE_INLINE int32_t ReplicaReceiveLimit(int64_t rows, int32_t peers, int32_t percent, int32_t reserved) {
+    if (percent == 0) return reserved;
+    const int64_t divisor = 100LL * peers;
+    const auto limit = (rows * percent + divisor - 1) / divisor;
+    return limit < reserved ? static_cast<int32_t>(limit) : reserved;
+}
+
 // With a = slots * percent / 100, a suffix can lose 63 rows to K64 rounding.
 // floor(cap/(slots+1))-63 >= cap/a is sufficient. Only rescue a failed live
 // plan, and never exceed the unpadded reservation, even for a tiny input.

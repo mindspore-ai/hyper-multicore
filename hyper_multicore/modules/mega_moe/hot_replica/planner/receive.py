@@ -92,6 +92,39 @@ def receive_percent(factor: float | None) -> int | None:
     return percent
 
 
+def _minimum_replica_percent(home, slots):
+    """Sufficient load envelope before K64 rounding, with slack for the final partial block."""
+    # For a = slots * percent / 100, require a > slots + 1 and
+    # 2 * sqrt(home * a) >= home + slots + 1. See the device placement design.
+    area = home * slots
+    return max(100 * (slots + 1) // slots + 1, (25 * (home + slots + 1)**2 + area - 1) // area)
+
+
+def hot_replica_budget(home, slots, percent):
+    """Resolve the physical slot count and integer percentage for indexed MXFP8."""
+    if percent is None:
+        percent = 125 if slots is None else _minimum_replica_percent(home, slots)
+    if slots is None:
+        slots = next((n for n in range(1, home + 1) if _minimum_replica_percent(home, n) <= percent), home)
+    if percent > 2**31 - 1:
+        raise ValueError("MXFP8 HotReplica requires an INT32 receive percentage")
+    return slots, percent
+
+
+def indexed_scratch_bytes(peers, logical, slots, *, moonep=False):
+    """Peak scratch space of the device decision, render and prefix passes."""
+    def _align(n):
+        return (n + 7) // 8 * 8
+
+    copies = peers * slots
+    planes = 4 if moonep else 3
+    decision = (_align(logical) + _align(peers * peers) + 6 * _align(peers) + _align(logical + 3) +
+                _align(3 * peers) + planes * _align(copies))
+    render = (_align(logical + 3) + _align(logical) + 2 * _align(peers) + 2 * _align(logical + copies + 3) +
+              _align(5 * logical) + 8 * peers + _align(logical + copies))
+    return 4 * max(decision, render, (peers + 1) * 16)
+
+
 def receive_limit(percent: int | None, total: int, ranks: int) -> int | None:
     """Return the exact limit in routed rows. Automatic capacity has no ceiling."""
     return None if percent is None else (total * percent + 100 * ranks - 1) // (100 * ranks)

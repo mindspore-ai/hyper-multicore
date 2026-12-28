@@ -21,7 +21,7 @@ import sys
 import pytest
 
 from hyper_multicore.schedule_simulator import main
-from hyper_multicore.modules.mega_moe.simulation.batch import simulate
+from hyper_multicore.modules.mega_moe.simulation.batch import set_reference, simulate
 from hyper_multicore.modules.mega_moe.simulation.events import event_table
 from hyper_multicore.modules.mega_moe.simulation.presets import export_preset
 from hyper_multicore.modules.mega_moe.simulation.replay import Simulator
@@ -156,6 +156,29 @@ def _capture(traces):
     return _save
 
 
+def test_joint_rejection_is_scoped_to_a_window(monkeypatch):
+    """Keep validated windows for inspection without ranking or exporting partial coverage."""
+    samples = [_peer(rank) for rank in (1, 0) for _ in range(2)]
+    for i, sample in enumerate(samples):
+        sample.labels["chunk"] = i % 2
+        sample.workload = {"shared_rows": i % 2 + 1, "dispatch_rows": [1, 1], "combine_rows": [1, 1]}
+
+    def _build(plan, changes, rows, **_kwargs):
+        if rows == 1 and changes["limit"]:
+            raise ValueError("incompatible window")
+        return plan["queues"]
+
+    monkeypatch.setattr("hyper_multicore.modules.mega_moe.simulation.batch.compile_queues", _build)
+    result = simulate(samples, {"partial": {"limit": True}, "control": {}}, joint_ep=True)
+    set_reference(result, "control")
+    row = result["candidates"]["partial"]
+    assert row["error"] == "incompatible window" and row["valid_windows"] == 1
+    assert row["rejected_windows"][0]["chunk"] == 0 and row["windows"][0]["chunk"] == 1
+    assert row["windows"][0]["delta_us"] == 0 and "median_delta_us" not in row
+    with pytest.raises(ValueError, match="rejected"):
+        export_preset([result], "partial")
+
+
 def test_joint_credits_follow_peer_and_return():
     """A rank's remote dispatch and the matching return both affect another rank's timing."""
     samples = [_peer(1), _peer(0)]
@@ -282,7 +305,28 @@ def test_metrics_only_named_control(tmp_path, monkeypatch):
     row = metrics["candidates"]["ctrl"]
     assert row["median_delta_us"] == 0
     assert row["samples"][0]["measured_finish_us"] == 29
+    assert row["windows"][0]["queue_path"]["end_us"] == 29
+    assert row["samples"][0]["wait_breakdown_us"]["local"] == 20
     assert not (out / "comparison.html").exists() and not (out / "events.json.gz").exists()
+    assert not list(out.glob("queue-*.json.gz"))
+
+
+def test_cli_queue_analysis(tmp_path, monkeypatch):
+    """Queue evidence and the compact path must refer to the same task, event and clock."""
+    _sample(tmp_path)
+    out = tmp_path / "result"
+    monkeypatch.setattr(sys, "argv", ["hmc-sim", "analyze", "--sample", str(tmp_path / "plan.json"),
+                                      str(tmp_path / "trace.json"), "--output", str(out)])
+    main()
+    baseline = json.loads((out / "metrics.json").read_text())["candidates"]["baseline"]
+    with gzip.open(out / baseline["analysis"]) as stream:
+        evidence = json.load(stream)
+    steps = evidence["critical_path"]
+    assert [s["task"] for s in steps] == [2, 3]
+    assert steps[-1]["edge"] == "local" and steps[-1]["event"] == 1
+    assert steps[-1]["task"] == baseline["windows"][0]["queue_path"]["task"]
+    assert evidence["producer_impacts"][0]["producer"] == [0, 2]
+    assert "队列关键路径" in (out / "comparison.html").read_text()
 
 
 def test_physical_puts_and_logical_credits():
@@ -325,6 +369,9 @@ def test_ep_trace_clock_and_credit_source(tmp_path):
     assert {e["pid"] for e in events} == {1, 2}
     assert [e["ts"] for e in events if e["name"] == "dispatch" and e["args"]["task_id"] == 0] == [20, 20]
     assert any(e["args"].get("last_remote_credit") == [0, 1] for e in events)
+    up = next(e for e in events if e["pid"] == 2 and e["name"] == "up")
+    assert up["args"]["release_us"] == 40
+    assert up["args"]["window_open_us"] == 10
     samples[0].fixed = []
     with pytest.raises(ValueError, match="Missing ReadyHandshake"):
         simulate(samples, {}, joint_ep=True)
@@ -419,3 +466,100 @@ def test_pull_credits_and_mixed_precision():
     samples[0].workload["combine_rows"] = [1, 2]
     with pytest.raises(ValueError, match="same received rows"):
         simulate(samples, {}, joint_ep=True)
+
+
+def test_repeated_invocation_pairing(tmp_path):
+    """Local invocation IDs select records, while the ordinal and chunk identify a shared window."""
+    _sample(tmp_path)
+    path = tmp_path / "trace.json"
+    data = json.loads(path.read_text())
+    data["traceEvents"] = [
+        {**item, "args": {**item["args"], "chunk_id": chunk, "invocation_id": index}}
+        for index, chunk in ((20, 0), (12, 1), (3, 0)) for item in data["traceEvents"]
+    ]
+    path.write_text(json.dumps(data))
+    meta = {"job_id": "experiment", "recovery_attempt": 2, "ep_members": [4, 5]}
+    (tmp_path / "manifest.json").write_text(json.dumps({"metadata": meta}))
+    _, records = load_profile(path)
+    assert [(r["invocation_id"], r["chunk"], r["occurrence"]) for r in records] == [
+        (3, 0, 0), (12, 1, 0), (20, 0, 1)]
+    assert all(records[0][k] == v for k, v in meta.items())
+    assert load_profile(path, invocation=20)[1] == records[-1:]
+    data["megaKernelCycleTrace"] = {"job_id": "different"}
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Conflicting job_id"):
+        load_profile(path)
+
+
+def test_joint_capture_identity():
+    """A recovery or change of EP members must not silently splice two groups together."""
+    samples = [_peer(0), _peer(1)]
+    for sample in samples:
+        sample.labels.update(job_id="A", recovery_attempt=1, ep_members=[4, 5])
+    samples[1].labels["recovery_attempt"] = 2
+    with pytest.raises(ValueError, match="recovery"):
+        simulate(samples, {}, joint_ep=True)
+    samples[1].labels.update(recovery_attempt=1, rank=6)
+    with pytest.raises(ValueError, match="members"):
+        simulate(samples, {}, joint_ep=True)
+
+
+def test_indexed_joint_replay_preserves_physical_stride():
+    """An empty guest after each home slot leaves remote indices 0 and 2 on both peers."""
+    samples = [_peer(0), _peer(1)]
+    for rank, sample in enumerate(samples):
+        sample.plan.update(queue_view="empty", plan_sha256=f"view-{rank}",
+                           geometry={"balanced_indexed_push": False}, transfer_split={"dispatch": 4, "combine": 4})
+        sample.plan["target"].update(num_experts=4, hidden_size=128, forward_dispatch_dtype="mxfp8",
+                                     backward_dispatch_dtype="mxfp8", input_replay_dtype="mxfp8",
+                                     fuse_token_permute=True, fuse_route_metadata=True)
+        sample.plan["transfers"] = {s: {"partitions": 4, "split_rows": 4, "scalar_bytes": 0, "pairs": []}
+                                    for s in ("dispatch", "combine")}
+        for task in sample.tasks.values():
+            task["index"] *= 2
+        sample.workload = {
+            "replica": {"copies": [[-1], [-1]], "counts_by_source": [[2, 0, 2, 0]] * 2,
+                        "rank_nodes": [0, 1], "mte_edges": [[1, 0], [0, 1]], "receive_percent": 125,
+                        "queue_view": "empty"},
+            "dispatch_rows": [2, 0, 2, 0], "combine_rows": [2, 0, 2, 0],
+        }
+    with pytest.raises(ValueError, match="symmetric"):
+        simulate(samples[:1], {}, symmetric_ep="auto")
+    with pytest.raises(ValueError, match="complete EP"):
+        simulate(samples[:1], {})
+    traces = {}
+    report = simulate(samples, {"same": {}}, joint_ep=True, on_replay=_capture(traces))
+    assert report["timing_scope"] == "worker_queues"
+    assert traces["same"].transport["dispatch"]["bytes"] == 2 * (128 + 4)
+    assert report["candidates"]["same"]["median_delta_us"] == 0
+    with pytest.raises(ValueError, match="matching --base-preset"):
+        export_preset([report], "same")
+    samples[1].workload["replica"]["rank_nodes"][1] = 0
+    with pytest.raises(ValueError, match="Inconsistent replica placement"):
+        simulate(samples, {}, joint_ep=True)
+    samples[1].workload["dispatch_rows"][1] = 1
+    with pytest.raises(ValueError, match="Missing active transfer"):
+        simulate(samples, {}, joint_ep=True)
+
+
+def test_empty_worker_reuse_stays_within_the_captured_resource_class(tmp_path):
+    """Old traces use peer medians. A later measured entry constrains migrated tasks."""
+    sample = _sample(tmp_path)
+    extra = {"kind": "aic", "worker": 1, "tasks": [], "queue_ready_lookahead": 1}
+    sample.plan["queues"].append(extra)
+    first, vector, _ = sample.plan["queues"]
+    queues = [dict(first, tasks=[0, 3]), vector, dict(extra, tasks=[1])]
+    model = Simulator(sample)
+    assert model.run_queues(queues).spans[1] == (0, 4)
+    assert ("aic", 1) not in sample.ready
+    path = tmp_path / "trace.json"
+    data = json.loads(path.read_text())
+    data["megaKernelCycleTrace"] = {"invocations": [{"invocationId": 7, "idleWorkerEntryUs": [["aic", 1, 8]]}]}
+    path.write_text(json.dumps(data))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(sample.plan))
+    measured = Simulator(Sample.load(plan, path))
+    assert measured.run_queues(queues).spans[1] == (8, 4)
+    assert measured.run().spans == model.run().spans
+    with pytest.raises(ValueError, match="known entry"):
+        measured.run_queues([*queues[:-1], dict(extra, worker=2, tasks=[1])])

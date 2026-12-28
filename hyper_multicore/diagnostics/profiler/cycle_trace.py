@@ -779,18 +779,21 @@ def _decode_cycle_records(
     cube_slot_count: int = CUBE_SLOT_COUNT,
     *,
     include_idle_entry: bool = False,
-) -> tuple[list[dict[str, int]], list[int], int]:
+) -> tuple[list[dict[str, int]], list[int], int, list]:
     """Decode all initialized AIC/AIV slots and aggregate drop counters."""
     raw_records = []
-    active_entry_cycles = []
+    active_entry_cycles, idle = [], []
     dropped_records = 0
     for slot, layout in enumerate(_profile_slot_layouts(aic_record_capacity, aiv_record_capacity, cube_slot_count)):
         records, entry_cycle, dropped_count = _decode_profile_slot(raw_buffer, slot, layout)
         dropped_records += dropped_count
         if entry_cycle is not None and (records or include_idle_entry):
             active_entry_cycles.append(entry_cycle)
+        if entry_cycle is not None and not records:
+            core_type, index = layout[:2]
+            idle.append((CORE_TYPE_NAMES[core_type].lower(), index, entry_cycle))
         raw_records.extend(records)
-    return raw_records, active_entry_cycles, dropped_records
+    return raw_records, active_entry_cycles, dropped_records, idle
 
 
 def _thread_metadata_events(
@@ -891,7 +894,7 @@ def _separate_task_spans(
     events: list[dict[str, Any]], span_descriptors: frozenset[int], cycle_frequency_mhz: float,
 ) -> list[dict[str, Any]]:
     """Display nested spans on the same track without double-counting the enclosing task."""
-    def task_key(event):
+    def _task_key(event):
         args = event["args"]
         return event["pid"], event["tid"], args.get("invocation_id"), args["task_id"]
 
@@ -899,7 +902,7 @@ def _separate_task_spans(
     for event in events:
         args = event["args"]
         if event["ph"] == "X" and args["desc_id"] in span_descriptors:
-            spans.setdefault(task_key(event), []).append(event)
+            spans.setdefault(_task_key(event), []).append(event)
     if not spans:
         return events
 
@@ -910,29 +913,35 @@ def _separate_task_spans(
         if event["ph"] != "X" or args["desc_id"] < TASK_TYPE_DESC_BASE:
             result.append(event)
             continue
-        intervals = spans.get(task_key(event))
+        intervals = spans.get(_task_key(event))
         if intervals is None:
             result.append(event)
             continue
-        start, end = args["start_cycle"], args["end_cycle"]
-        cursor = start
-        for span in sorted(intervals, key=lambda item: item["args"]["start_cycle"]):
-            begin, stop = span["args"]["start_cycle"], span["args"]["end_cycle"]
-            if not start <= begin < stop <= end:
-                continue
-            if cursor == start and start < begin:
-                # Charge the task's initial preparation to its first detached span.
-                prefixed = _task_span(span, start, stop, cycle_frequency_mhz)
-                prefixed["args"]["prefix_duration_us"] = (begin - start) / cycle_frequency_mhz
-                prefixed_spans[id(span)] = prefixed
-            elif cursor < begin:
-                result.append(_task_span(event, cursor, begin, cycle_frequency_mhz))
-            cursor = max(cursor, stop)
-        if cursor == start:
-            result.append(event)
-        elif cursor < end:
-            result.append(_task_span(event, cursor, end, cycle_frequency_mhz))
+        result.extend(_visible_segments(event, intervals, prefixed_spans, cycle_frequency_mhz))
     return [prefixed_spans.get(id(event), event) for event in result]
+
+
+def _visible_segments(event, intervals, prefixed_spans, cycle_frequency_mhz):
+    """Yield uncovered task intervals and retain the first detached span's preparation."""
+    args = event["args"]
+    start, end = args["start_cycle"], args["end_cycle"]
+    cursor = start
+    for span in sorted(intervals, key=lambda item: item["args"]["start_cycle"]):
+        begin, stop = span["args"]["start_cycle"], span["args"]["end_cycle"]
+        if not start <= begin < stop <= end:
+            continue
+        if cursor == start and start < begin:
+            # Charge the task's initial preparation to its first detached span.
+            prefixed = _task_span(span, start, stop, cycle_frequency_mhz)
+            prefixed["args"]["prefix_duration_us"] = (begin - start) / cycle_frequency_mhz
+            prefixed_spans[id(span)] = prefixed
+        elif cursor < begin:
+            yield _task_span(event, cursor, begin, cycle_frequency_mhz)
+        cursor = max(cursor, stop)
+    if cursor == start:
+        yield event
+    elif cursor < end:
+        yield _task_span(event, cursor, end, cycle_frequency_mhz)
 
 
 def _task_span(event: dict[str, Any], start: int, end: int, cycle_frequency_mhz: float) -> dict[str, Any]:
@@ -944,6 +953,14 @@ def _task_span(event: dict[str, Any], start: int, end: int, cycle_frequency_mhz:
         "dur": (end - start) / cycle_frequency_mhz,
         "args": {**args, "start_cycle": start, "end_cycle": end},
     }
+
+
+def _idle_offsets(idle, records, anchor, mhz):
+    """Keep idle entries relative to the first record across trace concatenation."""
+    if not idle:
+        return []
+    first = min((r["start_cycle"] for r in records), default=anchor)
+    return [(kind, index, (cycle - first) / mhz) for kind, index, cycle in idle]
 
 
 def _parse_cycle_buffer(
@@ -967,7 +984,7 @@ def _parse_cycle_buffer(
         aiv_record_capacity,
         config.cube_slot_count,
     )
-    raw_records, active_entry_cycles, dropped_records = _decode_cycle_records(
+    raw_records, active_entry_cycles, dropped_records, idle = _decode_cycle_records(
         raw_buffer,
         aic_record_capacity,
         aiv_record_capacity,
@@ -982,6 +999,7 @@ def _parse_cycle_buffer(
     anchor_cycle = (
         min(active_entry_cycles) if active_entry_cycles else min(record["start_cycle"] for record in raw_records)
     )
+    idle_entries = _idle_offsets(idle, raw_records, anchor_cycle, config.cycle_frequency_mhz)
     resolved_device_id = config.rank if config.device_id is None else config.device_id
     trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records)
     for record in sorted(
@@ -1013,6 +1031,7 @@ def _parse_cycle_buffer(
             "socName": config.soc_name,
             "cycleFrequencyMHz": config.cycle_frequency_mhz,
             "anchorCycle": anchor_cycle,
+            **({"idleWorkerEntryUs": idle_entries} if idle_entries else {}),
             "recordCapacityPerCore": {
                 "AIC": aic_record_capacity,
                 "AIV": aiv_record_capacity,

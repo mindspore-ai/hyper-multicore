@@ -201,3 +201,25 @@ def serialize_worker_queues(cfg: RuntimeConfigC) -> bytes:
             raise ValueError("Candidate FIFO must be within the candidate queue")
         data += struct.pack(f"<{len(fifo_begins)}I", *fifo_begins)
     return data
+
+
+def restore_worker_queues(cfg: RuntimeConfigC, image: bytes, offset: int) -> int:
+    """Restore a serialized explicit worker table on a private config and return its end offset."""
+    if cfg.queue_layout not in EXPLICIT_QUEUE_LAYOUTS:
+        raise ValueError(f"Unknown worker queue layout: {cfg.queue_layout}")
+    count = cfg.num_workers + cfg.num_workers // 2
+    cfg.worker_queues = (WorkerQueueC * count).from_buffer_copy(image, offset)
+    offset += ctypes.sizeof(cfg.worker_queues)
+    for layout, field in ((SPLIT_QUEUE_LAYOUT, "worker_queue_splits"),
+                          (PRIORITY_QUEUE_LAYOUT, "worker_candidate_depths"),
+                          (FIFO_CANDIDATE_QUEUE_LAYOUT, "worker_fifo_begins")):
+        values = ()
+        if cfg.queue_layout >= layout:
+            values = struct.unpack_from(f"<{count}I", image, offset)
+            offset += count * 4
+        setattr(cfg, field, values)
+    cubes = cfg.num_workers // 2
+    for kind, records in enumerate((cfg.worker_queues[:cubes], cfg.worker_queues[cubes:])):
+        cfg.task_index_num[kind] = max(q.end for q in records)
+    serialize_worker_queues(cfg)
+    return offset

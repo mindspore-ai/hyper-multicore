@@ -47,3 +47,15 @@ def test_mega_mhc_diagnostics() -> None:
     worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
     with without_inherited_rank_environment():
         run_multicore_case(worker, "test_diagnostics_forward_backward", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="onecard", essential_mark="unessential")
+def test_mega_mhc_tile_traces() -> None:
+    """Validate forward trace acquisition across token tile sizes."""
+    prepare_multicore_test_environment()
+    if not multicore_adapter_is_available():
+        raise RuntimeError("mHC diagnostics ST requires a payload built with bash build.sh")
+    worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
+    with without_inherited_rank_environment():
+        run_multicore_case(worker, "test_forward_tile_traces", num_proc=1)

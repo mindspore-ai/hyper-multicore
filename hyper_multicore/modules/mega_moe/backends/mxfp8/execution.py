@@ -505,7 +505,7 @@ class MXFP8Execution:
             elif scope is not None:
                 scope = {**scope, 'phase': 'backward'}
             profile_mx_launch(buffers, runtime, events, direction,
-                              prepare_launch, launch_graph, scope=scope)
+                              prepare_launch, launch_graph, scope=scope, binding=self.binding)
             return
         stream = None
         if not self.replica and runtime.spec.dispatch_mode == 'push':

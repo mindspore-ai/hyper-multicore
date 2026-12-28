@@ -370,14 +370,15 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
 
 
 def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any,
-                      direction: str, prepare: Callable, launch: Callable, *, scope: dict | None = None) -> None:
+                      direction: str, prepare: Callable, launch: Callable, *, scope: dict | None = None,
+                      binding=None) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
     if runtime.wave is not None:
         capture = _token_wave_annotation_capture(buffers, runtime.host, runtime.spec, direction)
     else:
         phase = scope.get('phase', direction) if scope else direction
-        capture = schedule_capture(buffers, runtime.host, runtime.spec, phase)
+        capture = schedule_capture(buffers, runtime.host, runtime.spec, phase, binding=binding)
     with runtime.diagnostics.launch(
             parameters, direction=direction, event_counters=events, tags=scope,
             capture_trace_annotation=capture) as call:

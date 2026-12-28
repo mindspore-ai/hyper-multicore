@@ -20,6 +20,7 @@ import json
 
 from pathlib import Path
 
+from hyper_multicore.diagnostics.simulator.analysis import analyze_group, task_delays, worker_intervals
 from hyper_multicore.diagnostics.simulator.worker import worker, worker_lane
 from .replay import Replay
 from .profile import Sample
@@ -116,13 +117,39 @@ def _annotate_task(args, model, run):
         args["last_remote_credit"] = run.remote_parent[tid]
 
 
+def write_analysis(path: Path, models: list, runs: list, indices: list, clock: str) -> str:
+    """Export first-window evidence and return the two expandable tables for the HTML report."""
+    peers = {models[i].rank: i for i in indices}
+    report = analyze_group({r: runs[i] for r, i in peers.items()})
+    for step in report["critical_path"]:
+        model = models[peers[step["rank"]]]
+        step["stage"] = model.sample.tasks[step["task"]]["stage"]
+    for wait in report["waits"]:
+        model = models[peers[wait["rank"]]]
+        wait["threshold"] = model.plan.thresholds[wait["event"]]
+        if wait["producer"] is not None:
+            src, tid = wait["producer"]
+            wait["last_credits"] = models[peers[src]].plan.credits.get(tid, 1)
+    for item in report["producer_impacts"]:
+        src, tid = item["producer"]
+        item["stage"] = models[peers[src]].sample.tasks[tid]["stage"]
+    report["workers"] = [{"rank": rank, "lanes": worker_intervals(models[i].plan, runs[i])}
+                         for rank, i in peers.items()]
+    report.update(clock=clock, scope="worker_queues",
+                  labels=models[indices[0]].sample.labels)
+    with gzip.open(path, "wt", encoding="utf-8", compresslevel=1) as stream:
+        json.dump(report, stream, separators=(",", ":"), allow_nan=False)
+    return _path_table(report["critical_path"]) + _impact_table(report["producer_impacts"])
+
+
 def write_trace(path: Path, models: list, runs: list, indices: list) -> None:
     """Stream one EP window a rank at a time in Perfetto's shared time domain."""
     with gzip.open(path, "wt", encoding="utf-8", compresslevel=1) as out:
         out.write('{"traceEvents":[')
         for index in indices:
             model, run = models[index], runs[index]
-            rank = model.sample.plan["schedule"].get("ep_rank", 0)
+            rank = model.rank
+            delays = task_delays(run, model.plan.ready, model.plan.gaps)
             pid = rank + 1
             if index != indices[0]:
                 out.write(",")
@@ -132,15 +159,52 @@ def write_trace(path: Path, models: list, runs: list, indices: list) -> None:
                 event["pid"] = pid
                 if event["ph"] == "X":
                     event["ts"] += run.entry_us
-                    _annotate_task(event["args"], model, run)
+                    args = event["args"]
+                    _annotate_task(args, model, run)
+                    if "task_id" in args:
+                        args.update(delays[args["task_id"]])
                 out.write("," + json.dumps(event, separators=(",", ":"), allow_nan=False))
         out.write("]}")
 
 
-def write_comparison(directory: Path, sample: Sample, results: dict, *, timelines: dict) -> None:
+def _path_table(steps):
+    """Identify every predecessor on the selected queue chain, including remote releases."""
+    rows = []
+    for item in steps:
+        event = "" if item["event"] is None else f' #{item["event"]}'
+        rows.append(f'<tr><td>{item["rank"]}</td><td>{escape(_track(item["worker"])[1])}</td>'
+                    f'<td>{escape(item["stage"])} #{item["task"]}</td><td>{item["edge"]}{event}</td>'
+                    f'<td>{item["start_us"]:.3f}</td><td>{item["duration_us"]:.3f}</td></tr>')
+    last = steps[-1]
+    end = last["start_us"] + last["duration_us"]
+    return (f'<details><summary>队列关键路径 · {len(steps)} 个任务 · 最后完成 EP rank {last["rank"]}'
+            f' #{last["task"]} · {end:.2f} μs</summary>'
+            '<div style="max-height:26em;overflow:auto"><table><tr><th>EP rank</th><th>核</th>'
+            '<th>任务</th><th>前驱 / 事件</th><th>组内开始 μs</th><th>执行 μs</th></tr>'
+            + "".join(rows) + "</table></div></details>")
+
+
+def _impact_table(impacts):
+    """Report the final publisher for each wait without summing across overlapping workers."""
+    rows = []
+    for item in impacts:
+        rank, tid = item["producer"]
+        on_path = "是" if item["on_path"] else "否"
+        rows.append(f'<tr><td>{rank}</td><td>{escape(item["stage"])} #{tid}</td><td>{on_path}</td>'
+                    f'<td>{item["tasks"]}</td><td>{item["workers"]}</td><td>{item["worker_us"]:.2f}</td>'
+                    f'<td>{item["union_us"]:.2f}</td></tr>')
+    return (f'<details><summary>最后计数来源 · {len(rows)} 个生产者</summary>'
+            '<p>仅统计下一项任务等待最后依赖的时间。多核等待可重叠，区间并集也无法直接换算为收益。</p>'
+            '<div style="max-height:26em;overflow:auto"><table><tr><th>EP rank</th><th>生产任务</th>'
+            '<th>在关键路径上</th><th>等待任务</th><th>等待核</th><th>累计 μs</th><th>并集 μs</th></tr>'
+            + "".join(rows) + "</table></div></details>")
+
+
+def write_comparison(directory: Path, sample: Sample, results: dict, *, timelines: dict, details: dict) -> None:
     """Plot the first invocation on one clock. Names are labels, never filesystem paths."""
     runs, rows = [], []
-    runs.append(("observed", "采样实测", sample.measured_us, trace(sample), ""))
+    measured = "实测队列完成" if "queue_view" in sample.plan else "采样实测"
+    runs.append(("observed", measured, sample.measured_end_us, trace(sample), ""))
     for i, (name, row) in enumerate(results["candidates"].items()):
         label = escape(name)
         if "error" in row:
@@ -156,7 +220,7 @@ def write_comparison(directory: Path, sample: Sample, results: dict, *, timeline
         waits = "　".join(f'{group} · {w["stage"]} #{w["before"]} ({w["us"]:.1f} μs)'
                           for group, w in info["longest_wait"].items())
         detail = (f'<code>{policy}</code>'
-                  f'<p>各组最长单次等待及其后继任务　{escape(waits)}</p>')
+                  f'<p>各组最长单次等待及其后继任务　{escape(waits)}</p>' + details[name])
         events = trace(sample, run)
         runs.append((f"run{i}", label, run.end_us, events, detail))
     end = max(item[2] for item in runs)
@@ -167,10 +231,12 @@ def write_comparison(directory: Path, sample: Sample, results: dict, *, timeline
 table{{border-collapse:collapse;width:100%}}td,th{{text-align:right;padding:9px;border-bottom:1px solid #dae4ee}}
 td:first-child,th:first-child{{text-align:left}}a,code{{color:#156471}}
 span{{display:inline-block;font:12px monospace;border-left:9px solid;margin:4px;padding-left:4px}}
+summary{{cursor:pointer;color:#156471}}details th{{position:sticky;top:0;background:white}}
 svg{{width:100%;font:11px monospace;fill:#203550}}section{{padding-top:10px}}</style>
 <h1>MegaMoE · {escape(results["phase"])} · {escape(results["mode"])}</h1>
 <p>{results["sample_count"]} 份样本，{results["window_count"]} 个窗口。Δ 为各窗口最晚 rank 完成时间之差的中位数，候选减 <code>{escape(results.get("reference", "baseline"))}</code>，单位 μs。
 其余列和下方全核时间线取第一份样本。基准行使用原编排模拟。</p>
+<p>展开查看首窗模拟队列关键路径，计至最后一个队列任务。worker 为同核前序，local / remote 为本地或远端事件，fixed 为外部边界。并列路径展示其中一条。</p>
 <p>{escape(str(sample.labels))}　横轴为 ms，悬停查看任务。{escape(results["assumptions"])}</p>
 <table><tr><th>方案</th><th>Δ μs</th><th>跨度 μs</th><th>Cube 结束</th><th>Combine 结束</th>
 <th>Cube 后尾部</th><th>跨核迁移数</th></tr>{"".join(rows)}</table>{"".join(charts)}</html>"""

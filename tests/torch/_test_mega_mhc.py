@@ -123,3 +123,23 @@ def test_diagnostics_forward_backward(tmp_path: Path) -> None:
                 torch.testing.assert_close(output, reference, rtol=3e-3, atol=3e-3)
             manifest, = session.last_manifest_paths
             _check_dump_inputs(manifest, {"previous_output": inputs[0], "residual": inputs[1]}, level)
+
+
+def test_forward_tile_traces(tmp_path: Path) -> None:
+    """Collect independent forward captures for two production graph partitions."""
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    with torch.no_grad():
+        inputs, _ = _make_case(31)
+        expected, _ = _hyper_mega_mhc_forward(*inputs, need_backward=True)
+        for tile in (32, 64):
+            _hyper_mega_mhc_forward(*inputs, need_backward=True, token_tile=tile)
+        torch.npu.synchronize()
+        for sample in range(6):
+            for tile in ((32, 64) if sample % 2 == 0 else (64, 32)):
+                with profiler.profile() as capture:
+                    actual, _ = _hyper_mega_mhc_forward(*inputs, need_backward=True, token_tile=tile)
+                trace = capture.export_chrome_trace(tmp_path / f"tile-{tile}-{sample}.json")
+                metadata = trace["megaKernelCycleTrace"]
+                assert metadata["droppedRecordCount"] == 0 and metadata["recordCount"] > 0
+                for output, reference in zip(actual, expected):
+                    torch.testing.assert_close(output, reference, rtol=3e-3, atol=3e-3)

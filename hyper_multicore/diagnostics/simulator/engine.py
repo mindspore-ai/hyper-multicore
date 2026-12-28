@@ -39,6 +39,7 @@ class TaskPlan:
     credits: dict[int, int] = field(default_factory=dict)
     fixed: dict[int, float] = field(default_factory=dict)
     delays: dict[int, float] = field(default_factory=dict)
+    idle: dict[tuple, dict] = field(default_factory=dict)
     consumers: dict[int, list[int]] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -59,28 +60,40 @@ class Timeline:
     remote_parent: dict
     entry_us: float
     releases: dict
+    last_event: dict
+    queues: list
+
+
+def _poll_intervals(lanes, poll):
+    """Expand a scalar period or check the complete per-kind map."""
+    intervals = poll.values() if isinstance(poll, dict) else (poll,)
+    if any(not isfinite(value) or value < 0 for value in intervals):
+        raise ValueError("Invalid polling interval")
+    if isinstance(poll, dict) and any(kind not in poll for kind, _ in lanes):
+        raise ValueError("Missing polling interval for an active worker kind")
+    return {lane: poll[lane[0]] if isinstance(poll, dict) else poll for lane in lanes}
 
 
 class _RankState:
     """Mutable event calendar scoped to a single candidate."""
 
-    def __init__(self, plan: TaskPlan, queues: list, poll: float, *,
-                 rank: int, entry: float, adjustments: dict) -> None:
+    def __init__(self, plan: TaskPlan, queues: list, poll: float | dict[str, float], *,
+                 rank: int, entry: float, adjustments: dict, transit_us: dict) -> None:
         """Initialize credits and physical owners from the candidate queues."""
-        if not isfinite(poll) or poll < 0:
-            raise ValueError("Invalid polling interval")
         self.plan = plan
         self.rank = rank
         self.entry = entry
         self.adjustments = adjustments
+        self.transit_us = transit_us
         self.remote_parent = {}
+        self.queues = queues
         self.lanes = {worker(q): windows(q) for q in queues if q["tasks"]}
         self.owners = {i: worker(q) for q in queues for i in q["tasks"]}
         if self.owners.keys() != plan.deps.keys() or sum(len(q["tasks"]) for q in queues) != len(self.owners):
             raise ValueError("Every task must have exactly one owner")
         if len(self.lanes) != sum(bool(q["tasks"]) for q in queues) or self.lanes.keys() - plan.ready.keys():
             raise ValueError("Expected distinct workers with known entry times")
-        self.poll = poll
+        self.poll = _poll_intervals(self.lanes, poll)
         self.remaining = list(plan.thresholds)
         self.pending = {i: len(events) for i, events in plan.deps.items()}
         self.calendar = None
@@ -99,11 +112,12 @@ class _RankState:
             self.pending[tid] -= 1
             if self.pending[tid]:
                 continue
-            self.released[tid] = (now, producer)
+            self.released[tid] = (now, event)
             lane = self.owners[tid]
             if lane in self.blocked:
                 since = self.blocked.pop(lane)
-                wake = since + ceil((now - since) / self.poll) * self.poll if self.poll else now
+                interval = self.poll[lane]
+                wake = since + ceil((now - since) / interval) * interval if interval else now
                 heappush(self.calendar, (wake, 2, self.rank, lane, since))
 
     def start(self, now: float, lane: tuple, since: float) -> None:
@@ -118,7 +132,8 @@ class _RankState:
             return
         if now > since:
             self.waits.append((lane, since - self.entry, now - since, tid))
-        available, predecessor = self.released.get(tid, (-1, None))
+        available, event = self.released.get(tid, (-1, None))
+        predecessor = self.releases[event][1] if event is not None else None
         if available > since and isinstance(predecessor, tuple):
             self.remote_parent[tid] = predecessor
             predecessor = None
@@ -130,8 +145,8 @@ class _RankState:
         self.spans[tid] = now - self.entry, duration
         heappush(self.calendar, (now + duration, 0, self.rank, tid, 0))
 
-    def finish(self, now: float, tid: int, states: list) -> None:
-        """Publish the final credit to its consumer rank and advance this lane."""
+    def deliver(self, now: float, tid: int, states: list) -> None:
+        """Decrement at arrival so a slower earlier sender can supply the final credit."""
         event = self.plan.signals.get(tid)
         count = self.plan.credits.get(tid, 1)
         if count and event is not None:
@@ -142,6 +157,14 @@ class _RankState:
                 origin = tid if rank == self.rank else (self.rank, tid)
                 when = now + dest.plan.delays.get(event, 0)
                 heappush(self.calendar, (when, 1, rank, event, origin))
+
+    def finish(self, now: float, tid: int, states: list) -> None:
+        """A residual flight time delays the remote signal without occupying the issuer."""
+        delay = self.transit_us.get((self.rank, tid), 0)
+        if delay:
+            heappush(self.calendar, (now + delay, -1, self.rank, tid, 0))
+        else:
+            self.deliver(now, tid, states)
         lane = self.owners[tid]
         when = now + self.plan.gaps.get(lane, 0)
         heappush(self.calendar, (when, 2, self.rank, lane, when))
@@ -159,13 +182,26 @@ class _RankState:
         """Return times relative to this rank's entry, retaining the group clock offset."""
         if len(self.spans) != len(self.pending):
             raise ValueError(f"schedule stalled with {len(self.pending) - len(self.spans)} tasks remaining")
-        return Timeline(self.spans, self.owners, self.parent, self.waits, self.remote_parent, self.entry, self.releases)
+        last_event = {tid: event for tid, (_, event) in self.released.items()}
+        return Timeline(self.spans, self.owners, self.parent, self.waits, self.remote_parent,
+                        self.entry, self.releases, last_event, self.queues)
+
+
+def _validate_transit(plans, transit_us):
+    """Only a remote credit can have a flight time."""
+    for (src, tid), delay in transit_us.items():
+        if (not 0 <= src < len(plans) or tid not in plans[src].signals or plans[src].remote.get(tid, src) == src
+                or not isfinite(delay) or delay < 0):
+            raise ValueError("Expected a nonnegative delay for a remote signal")
 
 
 def execute(plans: list[TaskPlan], queues: list, entries: list[float], *,
-            poll_us: float = 10, adjustments: dict | None = None) -> list[Timeline]:
-    """Finish sends, publish completed credits, then poll workers on a shared clock."""
-    states = [_RankState(plan, layout, poll_us, rank=rank, entry=entry, adjustments=adjustments or {})
+            poll_us: float | dict[str, float] = 10, adjustments: dict | None = None,
+            transit_us: dict[tuple[int, int], float] | None = None) -> list[Timeline]:
+    """Apply optional residual arrival delays keyed by (source rank, issuing task)."""
+    _validate_transit(plans, transit_us or {})
+    states = [_RankState(plan, layout, poll_us, rank=rank, entry=entry, adjustments=adjustments or {},
+                         transit_us=transit_us or {})
               for rank, (plan, layout, entry) in enumerate(zip(plans, queues, entries, strict=True))]
     calendar = []
     for state in states:
@@ -173,7 +209,9 @@ def execute(plans: list[TaskPlan], queues: list, entries: list[float], *,
     while calendar:
         now, kind, rank, key, arg = heappop(calendar)
         state = states[rank]
-        if kind == 0:
+        if kind == -1:
+            state.deliver(now, key, states)
+        elif kind == 0:
             state.finish(now, key, states)
         elif kind == 1:
             state.release(now, key, arg)
