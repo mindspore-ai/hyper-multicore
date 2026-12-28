@@ -998,9 +998,14 @@ time.sleep(30)
             write(root / "hyper_multicore/ops/kernel.h")
             write(root / "hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml", root.name)
         abi = {"torch_version": "2.12.0", "build_commit": "old"}
-        with patch.object(VENDOR, "tool_inputs", return_value={}):
+        with patch.object(VENDOR, "tool_inputs", side_effect=lambda env: {"compiler": env["CXX"]}), \
+                patch.dict(os.environ, HYPER_MULTICORE_FRAMEWORK_CXX="", CXXFLAGS=""):
             key = CACHE.cache_key(first, abi, "full")
             self.assertEqual(key, CACHE.cache_key(other, dict(abi, build_commit="new"), "full"))
+            with patch.dict(os.environ, HYPER_MULTICORE_FRAMEWORK_CXX="adapter-g++"):
+                adapter_key = CACHE.cache_key(first, abi, "full")
+                self.assertNotEqual(key, adapter_key)
+                self.assertEqual(adapter_key, CACHE.cache_key(other, abi, "full"))
             self.assertNotEqual(key, CACHE.cache_key(other, abi, "a5-megamoe"))
             self.assertNotEqual(key, CACHE.cache_key(first, dict(abi, torch_version="2.13.0"), "full"))
             with patch.dict(os.environ, CXXFLAGS="-g"):
