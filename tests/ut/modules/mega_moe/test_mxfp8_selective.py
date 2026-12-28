@@ -239,7 +239,8 @@ def test_saved_state_discards_requested_axes_and_keeps_original_input(permute, a
     workspace = SimpleNamespace(source_buffer=torch.empty_like(routed), routed_buffer=torch.zeros_like(routed),
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
     plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
-        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
+        gmm=torch.empty(1), quant=torch.empty(1), event_capacity=16,
+        host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)
@@ -375,7 +376,8 @@ def test_input_replay_binds_only_column_storage(weighted, monkeypatch):
     """Check input replay binds only column storage."""
     spec = _spec(apply_probs_before_fc2=weighted)
     hidden = torch.zeros((2, spec.hidden_size), dtype=torch.bfloat16)
-    runtime = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=torch.empty(0), quant=torch.empty(0))
+    runtime = SimpleNamespace(host=SimpleNamespace(buffer_count=27), gmm=torch.empty(0), quant=torch.empty(0),
+                              event_capacity=16)
     workspace = SimpleNamespace(source_buffer=torch.empty((4, spec.hidden_size), dtype=torch.bfloat16),
                                 prepare_event_counters=Mock(return_value=torch.empty(1)))
     adapter = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
@@ -467,7 +469,8 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
         source_buffer=torch.empty((2 * spec.local_num_tokens, spec.hidden_size), dtype=hidden.dtype),
         dispatch_indices=empty, probabilities=lambda _: probabilities,
     )
-    kernels = SimpleNamespace(gmm=empty, quant=empty, host=SimpleNamespace(combine_event=32, save_x_columns=False))
+    kernels = SimpleNamespace(gmm=empty, quant=empty, event_capacity=16,
+                              host=SimpleNamespace(combine_event=32, save_x_columns=False))
     plan = SimpleNamespace(spec=spec, forward=kernels, backward=kernels)
     runner = execution.MXFP8Execution(SimpleNamespace(spec=spec, workspace=workspace,
                                                       plan_for_capacity=Mock(return_value=plan)))
@@ -541,7 +544,8 @@ def test_probability_conversion_follows_its_first_consumer(weighted, dtype, stri
                                 probabilities=lambda _: probability_buffer,
                                 prepare_event_counters=Mock(return_value=torch.zeros(1024, dtype=torch.uint8)))
     plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(
-        gmm=torch.empty(1), quant=torch.empty(1), host=SimpleNamespace(save_x_columns=False)))
+        gmm=torch.empty(1), quant=torch.empty(1), event_capacity=16,
+        host=SimpleNamespace(save_x_columns=False)))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     offsets = torch.zeros(spec.num_experts, dtype=torch.int64)
     sizes = torch.zeros(spec.num_experts, dtype=torch.int32)

@@ -1,6 +1,27 @@
 # MegaMoeExperts.__init__(preset="aiv_bound")
-# Model-owned init arguments: dimensions, ep_group, precision, activation,
-# shared_intermediate_size and recompute_options. The preset never changes them.
+# Routed replay and explicit shared replay are always model-owned.
+# The selected preset supplies defaults. Each backend applies only the options it supports.
+indexed_push:
+  shared_recompute: activation
+  indexed_policy: 2
+  local_burst: 3
+  planner_tight_fill: 3
+  sort_fwd_dispatch: true
+  sort_fwd_combine: true
+  sort_fwd_cube: true
+  fwd_guest_waves: 2
+  fwd_wave_scope: all
+  fwd_swiglu_share: 0
+  fwd_cube_depth: 64
+  fwd_math_depth: 64
+  fwd_comm_depth: 0
+  reserve_prefetch_helpers: shared
+  bwd_cube_depth: 28
+  bwd_math_depth: 48
+  bwd_math_cand_depth: 28
+  bwd_comm_depth: 32
+  queue_poll_us: 2
+  bwd_early_guest_dw: true
 
 numerics_options:
   # apply_probs_before_fc2 and partial_weight_grad_dtype come from the caller.

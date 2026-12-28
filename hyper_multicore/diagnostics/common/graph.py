@@ -198,9 +198,12 @@ def _validate_task_schedule(runtime_config: RuntimeConfigC, graph_task_count: in
     missing = graph_ids.difference(scheduled_ids, templates)
     if missing:
         raise ValueError(f"graph tasks are absent from Device schedules: {sorted(missing)}")
+    aliases = getattr(runtime_config, "diagnostic_task_aliases", {})
     for task_id in scheduled_ids | set(range(int(runtime_config.task_num))):
         if task_id >= graph_task_count and runtime_config.all_tasks[task_id].task_type != TaskType.TASK_TERMINATE:
-            raise ValueError(f"task {task_id} has no graph stage and is not a termination task")
+            target = aliases.get(task_id)
+            if target is None or target not in graph_ids:
+                raise ValueError(f"task {task_id} has no graph stage and is not a termination task")
 
 
 def validate_mega_kernel_diagnostic_contract(
@@ -278,6 +281,12 @@ def build_graph_metadata(
             task_names[current_id] = name
             owners[current_id] = owner
         task_id += operator.task_num
+    aliases = getattr(runtime_config, "diagnostic_task_aliases", {})
+    for alias_id, orig_id in aliases.items():
+        if orig_id in task_stages:
+            task_stages[alias_id] = task_stages[orig_id]
+            task_names[alias_id] = task_names[orig_id]
+            owners[alias_id] = owners[orig_id]
     return GraphDiagnosticMetadata(
         spec.kernel_name.strip(), spec.owner_label.strip(),
         MappingProxyType(stages), MappingProxyType(task_stages),

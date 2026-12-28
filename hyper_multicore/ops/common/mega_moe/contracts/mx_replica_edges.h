@@ -44,40 +44,107 @@ struct MxGradientTeam {
   uint64_t targets = 0;
 };
 
-// Keep all contributions to one FP32 accumulator on a single team. Repeated
-// destinations cost at least two reads, so assign them before singletons.
-// Each lane visits its assigned peers in the original order in both projections.
+// Keep all contributions to one FP32 accumulator AND all edges from one remote
+// peer (shared QP lane+first) on a single team via union-find connected
+// components over home_expert indices (<= 64). Each lane visits its assigned
+// peers in the original order in both projections.
 struct MxGradientTargets {
+  static constexpr uint32_t kMaxHome = 64;
   uint64_t seen = 0, repeated = 0;
   uint32_t distinct = 0, edges = 0;
+  uint8_t parent[kMaxHome] = {};
+  uint16_t weight[kMaxHome] = {};
+
+  HMC_MOE_INLINE uint32_t Find(uint32_t expert) const {
+    while (parent[expert] != expert) expert = parent[expert];
+    return expert;
+  }
 
   HMC_MOE_INLINE void Add(uint32_t expert) {
     const uint64_t bit = 1ULL << expert;
-    repeated |= seen & bit;
-    distinct += (seen & bit) == 0;
-    seen |= bit;
+    if ((seen & bit) == 0) {
+      parent[expert] = static_cast<uint8_t>(expert);
+      weight[expert] = 0;
+      ++distinct;
+      seen |= bit;
+    } else {
+      repeated |= bit;
+    }
+    ++weight[Find(expert)];
     ++edges;
+  }
+
+  HMC_MOE_INLINE void Union(uint32_t a, uint32_t b) {
+    uint32_t ra = Find(a);
+    uint32_t rb = Find(b);
+    if (ra == rb) return;
+    // Keep the lowest expert index as the deterministic component root.
+    if (rb < ra) {
+      const uint32_t tmp = ra;
+      ra = rb;
+      rb = tmp;
+    }
+    parent[rb] = static_cast<uint8_t>(ra);
+    weight[ra] += weight[rb];
+    weight[rb] = 0;
+  }
+
+  HMC_MOE_INLINE uint64_t RootMask(uint32_t &comp_count) const {
+    uint64_t roots = 0;
+    for (uint32_t i = 0; i < kMaxHome; ++i) {
+      const uint64_t bit = 1ULL << i;
+      if ((seen & bit) != 0 && parent[i] == i) {
+        roots |= bit;
+        ++comp_count;
+      }
+    }
+    return roots;
+  }
+
+  HMC_MOE_INLINE uint32_t HeaviestRoot(uint64_t available) const {
+    uint32_t best = kMaxHome;
+    uint32_t best_weight = 0;
+    for (uint32_t i = 0; i < kMaxHome; ++i) {
+      if ((available & (1ULL << i)) != 0 && (best == kMaxHome || weight[i] > best_weight)) {
+        best = i;
+        best_weight = weight[i];
+      }
+    }
+    return best;
+  }
+
+  HMC_MOE_INLINE uint64_t TargetsForRoots(uint64_t team_roots) const {
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < kMaxHome; ++i) {
+      const uint64_t bit = 1ULL << i;
+      if ((seen & bit) != 0 && (team_roots & (1ULL << Find(i))) != 0) mask |= bit;
+    }
+    return mask;
   }
 
   HMC_MOE_INLINE void Assign(MxGradientTeam &team, uint32_t workers) const {
     if (distinct < 2 || workers < 2 + 2 * kMxReplicaHelpers) return;
+    uint32_t comp_count = 0;
+    const uint64_t roots = RootMask(comp_count);
+    if (comp_count < 2) return;
     const bool four = edges >= 4 && workers >= 2 + 6 * kMxReplicaHelpers;
-    team.count = four && distinct > 2 ? (distinct < 4 ? distinct : 4) : 2;
-    if (team.id >= team.count || !repeated) return;
+    team.count = four && comp_count > 2 ? (comp_count < kMxMaxGradientTeams ? comp_count : kMxMaxGradientTeams) : 2;
+    if (team.id >= team.count) return;
+    // Greedy LPT over component roots; lowest root index breaks weight ties.
     uint32_t load[kMxMaxGradientTeams] = {};
-    for (uint32_t weight = 2; weight > 0; --weight) {
-      uint64_t todo = weight == 2 ? repeated : seen ^ repeated;
-      while (todo) {
-        const uint64_t bit = todo & (0ULL - todo);
-        uint32_t next = 0;
-        for (uint32_t i = 1; i < team.count; ++i) {
-          if (load[i] < load[next]) next = i;
-        }
-        load[next] += weight;
-        if (team.id == next) team.targets |= bit;
-        todo ^= bit;
+    uint64_t assigned = 0;
+    uint64_t team_roots = 0;
+    for (uint32_t step = 0; step < comp_count; ++step) {
+      const uint32_t best = HeaviestRoot(roots & ~assigned);
+      assigned |= 1ULL << best;
+      uint32_t next = 0;
+      for (uint32_t t = 1; t < team.count; ++t) {
+        if (load[t] < load[next]) next = t;
       }
+      load[next] += weight[best];
+      if (team.id == next) team_roots |= 1ULL << best;
     }
+    team.targets = TargetsForRoots(team_roots);
   }
 };
 

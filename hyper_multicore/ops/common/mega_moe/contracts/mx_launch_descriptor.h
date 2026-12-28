@@ -38,6 +38,18 @@ constexpr uint32_t MX_BACKWARD_RECEIVED_SCALE = 21;
 constexpr uint32_t MX_INDEXED_BACKWARD_OPERANDS = 3;
 // TaskDesc.extra_value_0 on indexed replay transfers.
 constexpr uint32_t MX_INDEXED_INPUT_REPLAY = 1;
+// Optional switches for arch35 indexed HotReplica Push. Zero disables batching.
+constexpr uint32_t MX_BATCH_LOCAL_FORWARD = 1U << 23;
+constexpr uint32_t MX_BATCH_LOCAL_BACKWARD = 1U << 24;
+// Optional tight-fill cascade in MatchReplicas (0=1.125, 1=1.08, 2=1.05, 3=1.03->1.05->1.08->1.125).
+constexpr uint32_t MX_PLANNER_TIGHT_FILL_SHIFT = 25;
+constexpr uint32_t MX_PLANNER_TIGHT_FILL_MASK = 3U << MX_PLANNER_TIGHT_FILL_SHIFT;
+// Optional dynamic smallest-slot-first ordering for Forward Dispatch on EP32 indexed HotReplica Push.
+constexpr uint32_t MX_SORT_FWD_DISPATCH = 1U << 27;
+// Optional 13-slot non-blocking ready-priority ordering for Forward Combine on EP32 indexed HotReplica Push.
+constexpr uint32_t MX_SORT_FWD_COMBINE = 1U << 28;
+// Optional dynamic LPT + weight-ready-aware Forward Cube scheduler on EP32 indexed HotReplica Push.
+constexpr uint32_t MX_SORT_FWD_CUBE = 1U << 29;
 constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
 constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;
 constexpr uint32_t MX_FORWARD_COMBINE_OUTPUT = 12;
@@ -67,6 +79,8 @@ struct MxLaunchDescriptor {
   // Legacy replica operand boundary, or the logical home width for indexed Push.
   // Zero is always the ordinary routed graph.
   uint32_t replica_operands;
+  // Packed shared-output residual fusion: [7:0] = slot + 1 (0 disabled), [31:8] = shared_down event.
+  uint32_t shared_output_fuse;
 };
 // The ACLNN host selects a separately compiled worker from the descriptor
 // length. Its input table includes the fixed runtime, event, diagnostic and

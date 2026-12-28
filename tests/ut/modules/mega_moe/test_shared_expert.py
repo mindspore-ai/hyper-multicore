@@ -45,6 +45,7 @@ from hyper_multicore.scheduler.config import (
 )
 from hyper_multicore.scheduler.graph import OpType
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
 from hyper_multicore.tasks import _cann_tiling, bmm_mxfp8
 from hyper_multicore.tasks.bmm_mxfp8 import MxBmmTiling, clear_mx_bmm_tiling_cache, make_mx_bmm_tiling
 from hyper_multicore.tasks.quantization_mxfp8 import MxQuantAxes
@@ -754,28 +755,18 @@ def test_shared_gap_fill_keeps_data_edges_routed_precedence_and_transport(
     shared = [tasks['shared_' + name] for name in stages]
     head_only = (lookahead or 0) <= 1
     assert {task.dependent_event for task in shared[0]} == {EVENT_INVALID_ID}
-    for previous, following in zip(shared, shared[1:]):
-        assert {task.trigger_event for task in previous} == {task.dependent_event for task in following}
+    _check_shared_stage_edges(forward, shared, endpoint)
     if prefix_size == len(stages):
         assert not join
     else:
         cube_stages = (1, 3) if forward else (1, 2, 4, 5)
         join_stage = next(index for index in cube_stages if index >= prefix_size) if head_only else prefix_size
-        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_stage - 1])
+        # Decoupled shared_da feeds shared_swiglu_grad_quant directly (skipping dw2).
+        join_prev = 2 if (not forward and join_stage == 3) else join_stage - 1
+        _assert_tail_join(spec, program, join, tasks[stages[-1]], shared[join_stage], shared[join_prev])
     assert cfg.event_capacity == baseline.config.event_capacity
 
-    early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
-    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
-        assert candidates == original_candidates + [task for task in original if task[0] in early_stages]
-        primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
-        assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
-        kind, lane = worker['kind'], worker['worker']
-        if head_only and join and kind == 'aic':
-            marker = ('shared_ready', lane)
-            assert current.index(marker) == sum(not name.startswith('shared_') for name, _ in primary)
-            assert marker not in candidates
-        if kind == 'aic' or lane % 2 == 0:
-            assert worker['queue_ready_lookahead'] == (lookahead or 0)
+    _check_gap_fill_queues(program, baseline, stages, prefix_size, head_only, join, lookahead)
 
 
 def test_shared_weight_gradients_participate_in_existing_route_agreement():
@@ -1079,6 +1070,68 @@ def test_shared_push_fc1_replay_events(home, priority, replay, dense_tiler):
                 assert (pair.first_event, pair.second_event) == events
 
 
+@pytest.mark.parametrize("replay_dtype,shared_recompute", [
+    ("bf16", "full"),
+    ("mxfp8", "activation"),
+    ("mxfp8", "full"),
+])
+def test_shared_backward_dx_chain_promoted_and_decoupled(replay_dtype, shared_recompute, dense_tiler):
+    """Critical shared backward stages must bypass FIFO and dw1/dw2 dependencies."""
+    del dense_tiler
+    spec = replace(
+        _shared_replica_spec("push", 32 * 13, priority=True, replay=True),
+        receive_capacity=40960, forward_dispatch_dtype="mxfp8", input_replay_dtype=replay_dtype,
+        recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared=shared_recompute),
+        indexed_home_experts=8, device_replica_planner=True, device_route_token_bound=4096,
+        fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
+        partial_weight_grad_dtype="float32", early_replay_quant_experts=2,
+        prioritize_routed=True, shared_stage_endpoints=("down", "dx"), ready_depth=8,
+    )
+    tilings = shared_expert.prepare_shared_tilings(spec, 4096, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = backend.fuse_input_replay(host, spec)
+    cfg, ranges = host.config, task_ranges(host.graph)
+    assert serialize_runtime_config(cfg)
+
+    # shared_dx depends directly on shared_swiglu_grad_quant (never shared_dw1).
+    grad_event = cfg.all_tasks[ranges["shared_swiglu_grad_quant"].start].trigger_event
+    dx_event = cfg.all_tasks[ranges["shared_dx"].start].trigger_event
+    assert cfg.all_tasks[ranges["shared_dx"].start].dependent_event == grad_event
+    assert cfg.all_tasks[ranges["shared_dw1"].start].dependent_event == grad_event
+
+    # shared_da depends directly on shared_quant_dy (never shared_dw2 or restore_activation).
+    qdy_event = cfg.all_tasks[ranges["shared_quant_dy"].start].trigger_event
+    assert cfg.all_tasks[ranges["shared_da"].start].dependent_event == qdy_event
+
+    _check_shared_primary(cfg, ranges, replay_dtype)
+
+    # AIV0 primary starts with critical shared vector ops (never starved behind routed work);
+    # deferred replay quant sits in the candidate window.
+    aiv0 = spec.num_cube_cores
+    v_q = cfg.worker_queues[aiv0]
+    v_split, v_fifo = worker_queue_bounds(cfg, aiv0)
+    v_primary = list(cfg.vector_task_indices[v_q.begin:v_split])
+    expected_vec = (["shared_quant_x"] if replay_dtype == "bf16" else []) + [
+        "shared_quant_dy", "shared_swiglu_grad_quant",
+    ]
+    if shared_recompute != "none":
+        expected_vec.append("shared_restore_activation")
+    for idx, stage in enumerate(expected_vec):
+        assert v_primary[idx] in ranges[stage]
+    assert v_q.ready_depth >= 8 + len(expected_vec)
+    assert v_fifo == v_q.end
+
+    # backward_restore_dx depends directly on event_pair(combine_done, shared_dx).
+    restore = cfg.all_tasks[ranges["backward_restore_dx"].start]
+    assert restore.dependent_event & EVENT_PAIR_FLAG
+    pair = cfg.all_events[restore.dependent_event & ~EVENT_PAIR_FLAG]
+    assert dx_event in (pair.first_event, pair.second_event)
+
+    first_order = _drain_shared_queues(host, ranges, spec.num_cube_cores, aiv0)
+    # Verify shared_quant_dy (or shared_quant_x for bf16 replay) executes on AIV0 before routed quant_dy.
+    assert first_order[0] in ranges[expected_vec[0]]
+
+
 def test_shared_push_fc1_replay_storage():
     """New temporaries share the forward weight and preserve the saved activation."""
     x = torch.ones((2, 7, 128), dtype=torch.bfloat16)
@@ -1116,3 +1169,125 @@ def test_shared_push_replay_template_rebinds_fc1(dense_tiler):
     assert rebound.host.bmm_descriptors != template.host.bmm_descriptors
     assert rebound.host.bmm_descriptors == fresh.bmm_descriptors
     assert "w1_restore" in rebound.host.shared_buffer_names
+
+
+def _check_shared_stage_edges(forward, shared, endpoint):
+    """Check producer edges and the branch that decouples dX from dW1."""
+    def _check_edge(source, target):
+        assert {t.trigger_event for t in source} == {t.dependent_event for t in target}
+
+    if forward:
+        for previous, following in zip(shared, shared[1:]):
+            _check_edge(previous, following)
+        return
+    qdy, dw2, da, grad, dw1, dx = shared
+    _check_edge(qdy, da)
+    _check_edge(qdy, dw2)
+    _check_edge(da, grad)
+    _check_edge(grad, dw1)
+    _check_edge(grad if endpoint == 'dx' else dw1, dx)
+
+
+def _check_routed_order(original, candidates, current):
+    """Compare the original primary order after removing the shared join marker."""
+    primary = [task for task in original if task not in candidates and task[0] != 'shared_ready']
+    assert [task for task in current if task[0] != 'shared_ready'] == primary + candidates
+    return primary
+
+
+def _check_gap_fill_queues(program, baseline, stages, prefix_size, head_only, join, lookahead):
+    """Check shared queue placement while preserving routed order and lookahead."""
+    early_stages = {f'shared_{name}' for name in stages[:prefix_size]}
+    for worker, current, candidates, original, original_candidates in _paired_queues(program, baseline):
+        expected_early = [task for task in original if task[0] in early_stages]
+        assert sorted(candidates) == sorted(original_candidates + expected_early)
+        primary = _check_routed_order(original, candidates, current)
+        kind, lane = worker['kind'], worker['worker']
+        if head_only and join and kind == 'aic':
+            marker = ('shared_ready', lane)
+            assert current.index(marker) == sum(not name.startswith('shared_') for name, _ in primary)
+            assert marker not in candidates
+        if kind == 'aic' or lane % 2 == 0:
+            assert worker['queue_ready_lookahead'] == (lookahead or 0)
+
+
+def _check_shared_primary(cfg, ranges, replay_dtype):
+    """Verify primary producers and deferred shared gradients on the first cube."""
+    cube_q = cfg.worker_queues[0]
+    cube_split, cube_fifo = worker_queue_bounds(cfg, 0)
+    cube_primary = list(cfg.cube_task_indices[cube_q.begin:cube_split])
+    cube_cands = list(cfg.cube_task_indices[cube_split:cube_fifo])
+    expected_cube = (["shared_up"] if replay_dtype == "bf16" else []) + ["shared_da", "shared_dx"]
+    for idx, stage in enumerate(expected_cube):
+        assert cube_primary[idx] in ranges[stage]
+    assert cube_q.ready_depth >= 8 + len(expected_cube)
+    assert any(tid in ranges["shared_dw2"] for tid in cube_cands)
+    assert any(tid in ranges["shared_dw1"] for tid in cube_cands)
+    assert cube_fifo == cube_q.end
+
+
+def _shared_queue_inputs(host, ranges, cubes):
+    """Mark external dispatch credits ready and recover all worker regions."""
+    cfg = host.config
+    fired = [0] * cfg.event_capacity
+    # External prologue events ready before ProcessWorkerQueue begins.
+    for ev in (0, cfg.ready_event, host.row_plan.replay_ready if hasattr(host, "row_plan") else 0):
+        if 0 < ev < cfg.event_capacity:
+            fired[ev] = cfg.all_event_num_triggers[ev]
+    external_gets = set(ranges.get("dispatch", ())) | set(ranges.get("restore_input_dispatch", ()))
+    # In Pull/Push mode remote peers deliver dispatch/replay credits upon completion.
+    for tid in external_gets:
+        ev = cfg.all_tasks[tid].trigger_event
+        if 0 < ev < cfg.event_capacity:
+            fired[ev] = cfg.all_event_num_triggers[ev]
+    queues = []
+    for w, q in enumerate(cfg.worker_queues):
+        idx = cfg.cube_task_indices if w < cubes else cfg.vector_task_indices
+        sp, fb = worker_queue_bounds(cfg, w)
+        queues.append((list(idx[q.begin:sp]), q.ready_depth or 1,
+                       list(idx[sp:fb]), cfg.worker_candidate_depths[w] if cfg.worker_candidate_depths else 1,
+                       list(idx[fb:q.end])))
+    return queues, fired, external_gets
+
+
+def _take_shared_task(cfg, queue, external_gets, fired):
+    """Try the primary, candidate and FIFO regions in device priority order."""
+    def _ready(dep, fired):
+        if dep in (0, 0xFFFFFFFF):
+            return True
+        if dep & EVENT_PAIR_FLAG:
+            p = cfg.all_events[dep & ~EVENT_PAIR_FLAG]
+            return _ready(p.first_event, fired) and _ready(p.second_event, fired)
+        return fired[dep] >= cfg.all_event_num_triggers[dep]
+
+    primary, depth, secondary, lookahead, fifo = queue
+    for tasks, limit in ((primary, depth), (secondary, lookahead), (fifo, 1)):
+        for index, tid in enumerate(tasks[:limit]):
+            if tid in external_gets or _ready(cfg.all_tasks[tid].dependent_event, fired):
+                return tasks.pop(index)
+    return None
+
+
+def _drain_shared_queues(host, ranges, cubes, aiv0):
+    """Simulate queue progress and retain the first two AIV0 tasks."""
+    cfg = host.config
+    queues, fired, external_gets = _shared_queue_inputs(host, ranges, cubes)
+    total = sum(len(a) + len(b) + len(c) for a, _, b, _, c in queues)
+    done = 0
+    first_order = []
+    while done < total:
+        progressed = False
+        for wi, queue in enumerate(queues):
+            picked = _take_shared_task(cfg, queue, external_gets, fired)
+            if picked is not None:
+                if wi == aiv0 and len(first_order) < 2:
+                    first_order.append(picked)
+                ev = cfg.all_tasks[picked].trigger_event
+                if 0 < ev < cfg.event_capacity:
+                    fired[ev] += 1
+                done += 1
+                progressed = True
+        if not progressed:
+            break
+    assert done == total, f"Shared queue deadlock: {done}/{total}"
+    return first_order

@@ -62,27 +62,34 @@ def _weight_gradient_destinations(provider, bindings, physical_weights, direct_w
 
 def _validate_gradient_storage(destinations, roots, physical_weights):
     """Check the actual MX weight operands and retain logical-root alias protection."""
-    operands = (tensor for weight in physical_weights
-                for tensor in (weight.row_data, weight.row_scale, weight.col_data, weight.col_scale)
-                if tensor is not None and tensor.numel())
-    occupied = [_contiguous_range(tensor) for tensor in operands]
+    occupied = []
+    for weight in physical_weights:
+        for tensor in (weight.row_data, weight.row_scale, weight.col_data, weight.col_scale):
+            if tensor is not None and tensor.numel():
+                start = tensor.data_ptr()
+                occupied.append((start, start + tensor.nbytes))
+    is_alias = torch._C._is_alias_of  # pylint: disable=protected-access,c-extension-no-member
     for target in destinations:
-        if not target.numel():
+        nbytes = target.nbytes
+        if not nbytes:
             continue
-        start, end = _contiguous_range(target)
+        start = target.data_ptr()
+        end = start + nbytes
         # FSDP wrappers expose a logical parameter without addressable storage.
         # Storage identity also protects ordinary roots without dereferencing wrappers.
-        # pylint: disable-next=protected-access,c-extension-no-member
-        aliases_root = any(torch._C._is_alias_of(target, root) for root in roots)
-        if aliases_root or any(start < other_end and other_start < end for other_start, other_end in occupied):
-            raise ValueError("MXFP8 weight-gradient destinations must not overlap weights or each other")
+        for root in roots:
+            if is_alias(target, root):
+                raise ValueError("MXFP8 weight-gradient destinations must not overlap weights or each other")
+        for other_start, other_end in occupied:
+            if start < other_end and other_start < end:
+                raise ValueError("MXFP8 weight-gradient destinations must not overlap weights or each other")
         occupied.append((start, end))
 
 
 def _contiguous_range(tensor):
     """Use the logical byte span of a contiguous view into physical storage."""
     start = tensor.data_ptr()
-    return start, start + tensor.numel() * tensor.element_size()
+    return start, start + tensor.nbytes
 
 
 def _offload_activations(ctx, state, callback):

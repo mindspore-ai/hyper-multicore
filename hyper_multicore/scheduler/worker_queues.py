@@ -67,12 +67,10 @@ def install_strided_worker_queues(cfg: RuntimeConfigC, *, vector_ready_depth: in
     return _attach(cfg, records)
 
 
-def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: list[list[int]], *,
-                          cube_ready_depth: int = 0, vector_ready_depths: list[int] | None = None,
-                          candidate_tasks: Collection[int] = (), candidate_depths: Sequence[int] = (),
-                          fifo_candidates: Collection[int] = (),
-                          template_tasks: Collection[int] = ()) -> RuntimeConfigC:
-    """Place each executable task in its worker's queues while retaining templates by ID."""
+def _queue_depths(cfg, cubes, vectors, poll_interval_us, vector_ready_depths, candidate_depths):
+    """Check one descriptor per worker and a bounded device polling interval."""
+    if not isinstance(poll_interval_us, int) or isinstance(poll_interval_us, bool) or not 1 <= poll_interval_us <= 1000:
+        raise ValueError("Worker queue poll_interval_us must be an integer in [1, 1000]")
     if cfg.num_workers % 2 or len(cubes) != cfg.num_workers // 2 or len(vectors) != cfg.num_workers:
         raise ValueError("Worker queues must match the runtime's AIC/AIV resources")
     depths = [0] * len(vectors) if vector_ready_depths is None else vector_ready_depths
@@ -80,6 +78,17 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
         raise ValueError("One ready lookahead is required for each vector worker")
     if candidate_depths and len(candidate_depths) != len(cubes) + len(vectors):
         raise ValueError("One candidate depth is required for each worker")
+    return depths
+
+
+def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: list[list[int]], *,
+                          cube_ready_depth: int = 0, vector_ready_depths: list[int] | None = None,
+                          candidate_tasks: Collection[int] = (), candidate_depths: Sequence[int] = (),
+                          fifo_candidates: Collection[int] = (),
+                          template_tasks: Collection[int] = (),
+                          poll_interval_us: int = 10) -> RuntimeConfigC:
+    """Place each executable task in its worker's queues while retaining templates by ID."""
+    depths = _queue_depths(cfg, cubes, vectors, poll_interval_us, vector_ready_depths, candidate_depths)
     result = type(cfg)()
     ctypes.memmove(ctypes.addressof(result), ctypes.addressof(cfg), ctypes.sizeof(cfg))
     result.__dict__.update(cfg.__dict__)
@@ -116,7 +125,7 @@ def install_worker_queues(cfg: RuntimeConfigC, cubes: list[list[int]], vectors: 
             end = begin + len(queue)
             for position, task in enumerate(queue, begin):
                 indices[position] = task
-            records.append(WorkerQueueC(begin, end, depth, 1, RESCAN_WINDOW, 10))
+            records.append(WorkerQueueC(begin, end, depth, 1, RESCAN_WINDOW, poll_interval_us))
             begin = end
     if remaining_templates:
         raise ValueError("Template tasks must belong to the original work")

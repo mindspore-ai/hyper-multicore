@@ -367,7 +367,8 @@ def test_mx_early_preparation_preserves_pending_invocation_buffers():
                                      intermediate_size=128, local_experts=6, forward_dispatch_dtype='bf16')
     first_event, second_event = torch.zeros(16), torch.ones(16)
     resources.workspace = SimpleNamespace(prepare_event_counters=Mock(side_effect=[first_event, second_event]))
-    plan = SimpleNamespace(spec=resources.spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
+    plan = SimpleNamespace(spec=resources.spec, forward=SimpleNamespace(
+        event_capacity=16, host=SimpleNamespace(save_x_columns=False)))
     resources.plan_for_capacity = Mock(return_value=plan)
     rows = torch.empty((128, 64), dtype=torch.bfloat16)
     first = resources.prepare_forward(128, 128, rows)
@@ -402,7 +403,8 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
     workspace = SimpleNamespace(source_buffer=torch.empty(8, 64), routed_buffer=torch.zeros(4, 64),
                                 prepare_event_counters=Mock(return_value=torch.zeros(16)))
     host = SimpleNamespace(combine_event=0, save_x_columns=False)
-    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1), host=host))
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(gmm=torch.empty(1), quant=torch.empty(1), host=host,
+                                                              event_capacity=16))
     resources = SimpleNamespace(spec=spec, workspace=workspace, plan_for_capacity=Mock(return_value=plan))
     prepared = _prepare_forward_buffers(workspace, spec, 128, hidden)
     events = torch.zeros(32)
@@ -433,4 +435,4 @@ def test_mx_forward_consumes_current_invocation_preparation(early, wave, missing
     else:
         resources.plan_for_capacity.assert_called_once_with(128, hidden.device, tokens=2, shared_tilings=None,
                                                                retain_backward=True)
-        workspace.prepare_event_counters.assert_called_once_with(forward=True)
+        workspace.prepare_event_counters.assert_called_once_with(forward=True, counter_bytes=64)

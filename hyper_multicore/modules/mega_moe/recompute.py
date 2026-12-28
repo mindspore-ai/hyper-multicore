@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Selective activation retention, independent of whole-module checkpointing."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 
@@ -26,14 +26,19 @@ class MegaMoeRecomputeOptions:
     Routed replay does not run FC1/FC2. The shared mode selects retained activations
     (none), SwiGLU and quantization replay (activation), or shared FC1 and activation
     replay (full). Full uses the current forward weight axis. No replay retains a
-    forward physical weight view.
+    forward physical weight view. An omitted shared mode inherits the preset,
+    falling back to "none". Explicit "none" always retains the shared activations.
     """
     permute: bool = False
     activation: bool = False
-    shared: Literal["none", "activation", "full"] = "none"
+    shared: Literal["none", "activation", "full"] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.permute, bool) or not isinstance(self.activation, bool):
             raise TypeError("MegaMoE routed recompute options must be booleans")
-        if self.shared not in ("none", "activation", "full"):
+        if self.shared not in (None, "none", "activation", "full"):
             raise ValueError("MegaMoE shared recompute must be none, activation, or full")
+
+    def with_shared_default(self, mode: str, *, fused: bool) -> "MegaMoeRecomputeOptions":
+        """Resolve shared replay once without overriding a caller's retention policy."""
+        return replace(self, shared=mode if fused else "none") if self.shared is None else self

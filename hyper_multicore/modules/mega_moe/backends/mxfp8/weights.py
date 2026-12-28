@@ -21,6 +21,12 @@ import torch
 
 
 
+_STORAGE_FIELDS = {
+    'col': ('col_data', 'col_scale'),
+    'row': ('row_data', 'row_scale'),
+}
+
+
 @dataclass(frozen=True)
 class MXFP8PhysicalWeight:
     """Borrow one phase's physical data and packed E8M0 scales without conversion."""
@@ -61,20 +67,23 @@ class MXFP8ExpertWeightBinding:
 
     def _physical_pair(self, direction: Literal['row', 'col']) -> tuple[torch.Tensor, torch.Tensor]:
         """Validate and return the required packed weight axis."""
-        data = getattr(self.root, f'{direction}_data', None)
-        scale = getattr(self.root, f'{direction}_scale', None)
+        data_field, scale_field = _STORAGE_FIELDS[direction]
+        data = getattr(self.root, data_field, None)
+        scale = getattr(self.root, scale_field, None)
         if data is None or scale is None:
             raise ValueError(f'MegaMoE MXFP8 current root is missing required {direction} data/scale.')
         if data.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
             raise TypeError('MegaMoE MXFP8 physical storage requires E4M3FN data and packed uint8 E8M0 scales.')
         if not data.is_contiguous() or not scale.is_contiguous():
             raise ValueError("MX physical data and scale must be contiguous; implicit copies are forbidden")
-        if data.device != self.root.device or scale.device != self.root.device:
+        root_device = self.root.device
+        if data.device != root_device or scale.device != root_device:
             raise ValueError("MX physical data, scales and current root must share a device")
-        experts, rows, columns = self.logical_shape
+        logical_shape = self.logical_shape
+        experts, rows, columns = logical_shape
         scale_shape = ((experts, rows, columns // 64, 2) if direction == 'row'
                        else (experts, rows // 64, columns, 2))
-        return data.view(self.logical_shape), scale.view(scale_shape)
+        return data.view(logical_shape), scale.view(scale_shape)
 
     def resolve(self, phase: Literal['forward', 'backward']) -> MXFP8PhysicalWeight:
         """Resolve only the axis consumed by the current execution phase."""

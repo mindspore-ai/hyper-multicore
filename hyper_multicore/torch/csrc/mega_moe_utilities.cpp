@@ -7,6 +7,7 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <acl/acl.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -386,7 +387,8 @@ bool ValidPushDimensions(int64_t rows, int64_t width, int64_t experts) {
 
 std::vector<at::Tensor> MxPushForwardBuffers(const at::Tensor& hidden, int64_t rows, int64_t width,
                                             int64_t experts, int64_t source_bytes, int64_t workers,
-                                            int64_t scratch_bytes, bool unpermute, bool save_x_columns, bool fp32_swiglu) {
+                                            int64_t scratch_bytes, bool unpermute, bool save_x_columns,
+                                            bool fp32_swiglu) {
   TORCH_CHECK(hidden.dim() >= 2 && hidden.scalar_type() == at::kBFloat16 && hidden.size(-1) > 0,
               "MXFP8 Push requires BF16 hidden states");
   TORCH_CHECK(ValidPushDimensions(rows, width, experts) && source_bytes > 0 && workers > 0 && scratch_bytes > 0,
@@ -509,7 +511,8 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
   m.def("mx_route_buffers(Tensor ids, int experts, int peers, int workers, int pull_slots=0) -> (Tensor[], Tensor[])");
   m.def("mx_shared_forward_buffers(Tensor like, int[][] shapes, ScalarType[] dtypes) -> Tensor[]");
   m.def("mx_push_forward_buffers(Tensor hidden, int rows, int width, int experts, int source_bytes, "
-        "int workers, int scratch_bytes, bool unpermute, bool save_x_columns=False, bool fp32_swiglu=False) -> Tensor[]");
+        "int workers, int scratch_bytes, bool unpermute, bool save_x_columns=False, "
+        "bool fp32_swiglu=False) -> Tensor[]");
   m.def("mx_push_backward_buffers(Tensor dy, int rows, int width, int experts, int shared_width, "
         "int source_bytes, int workers, int scratch_bytes, bool activation, bool shared_activation, "
         "bool replay_x=True, bool fp32_swiglu=False) -> (Tensor[], Tensor[])");
@@ -868,11 +871,14 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   const int64_t slots = copies.size(1);
   const int64_t words = 16 + home + slots + 4 * copies.size(0);
   TORCH_CHECK(packet.numel() == 64 + (groups ? 24 + 16 * words : 0), "MX command size mismatch");
-  std::vector<at::Tensor> inputs{packet, copies};
-  inputs.insert(inputs.end(), values.begin(), values.end());
-  if (groups) inputs.push_back(*groups);
-  std::vector<uint8_t*> data(7, nullptr);
-  for (size_t i = 0; i < inputs.size(); ++i) {
+  std::array<at::Tensor, 7> inputs;
+  size_t count = 0;
+  inputs[count++] = packet;
+  inputs[count++] = copies;
+  for (const auto& v : values) inputs[count++] = v;
+  if (groups) inputs[count++] = *groups;
+  std::array<uint8_t*, 7> data{};
+  for (size_t i = 0; i < count; ++i) {
     data[i] = static_cast<uint8_t*>(inputs[i].data_ptr());
     for (size_t j = 0; j < i; ++j) at::assert_no_overlap(inputs[i], inputs[j]);
   }

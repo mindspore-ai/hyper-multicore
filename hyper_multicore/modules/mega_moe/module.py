@@ -155,7 +155,7 @@ def _resolve_expert_options(precision, activation, numerics_options, tuning_opti
         validate_mxfp8_activation(activation_parameters)
     elif isinstance(activation_parameters, SwiGLUParameters) and activation_parameters.fp32:
         raise ValueError("SwiGLUParameters.fp32 requires MXFP8 experts")
-    return numerics, tuning, scheduler, activation_parameters, transport, indexed
+    return numerics, tuning, scheduler, activation_parameters, transport, indexed, defaults.indexed_push
 
 
 def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
@@ -250,9 +250,10 @@ def _resolve_recompute_options(recompute_options, precision, shared_intermediate
     recompute = MegaMoeRecomputeOptions() if recompute_options is None else recompute_options
     if not isinstance(recompute, MegaMoeRecomputeOptions):
         raise TypeError('recompute_options must be MegaMoeRecomputeOptions or None')
-    if precision != 'mxfp8' and any((recompute.permute, recompute.activation, recompute.shared != "none")):
+    shared_replay = recompute.shared not in (None, "none")
+    if precision != 'mxfp8' and any((recompute.permute, recompute.activation, shared_replay)):
         raise ValueError('Selective MegaMoE recomputation requires MXFP8')
-    if recompute.shared != "none" and shared_intermediate_size is None:
+    if shared_replay and shared_intermediate_size is None:
         raise ValueError('Shared activation recomputation requires a fused shared expert')
     return recompute
 
@@ -359,6 +360,21 @@ def _check_indexed_scratch(spec, explicit):
         if explicit:
             raise ValueError("Indexed replica route exceeds the fused planner UB budget")
         spec["fuse_route_metadata"] = False
+
+
+def _configure_replica_schedule(specification, indexed, preset, tuning, requested, scheduler):
+    """Apply automatic indexed replay or the packed replica worker's fixed queue policy."""
+    if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
+            and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
+        specification["auto_indexed_schedule"] = (
+            requested is None or requested.early_replay_quant_experts is None)
+    if specification["partial_weight_grad_dtype"] != "float32":
+        raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
+    if not indexed:
+        if specification["compute_split"] is not None or scheduler.forward or scheduler.backward:
+            raise ValueError("MXFP8 replicas require whole experts without custom schedules")
+        # The packed replica worker stripes token QP0 onto QP5 itself.
+        specification.update(fuse_backward_epilogue=False, ready_depth=0, udma_dual_qp=False, pair_peer_puts=False)
 
 
 def _validate_dispatch_options(tuning, indexed, numerics, recompute):
@@ -508,10 +524,11 @@ class MegaMoeExperts(MulticoreModule):
         Construct another executor to change them.
         """
         recompute = _resolve_recompute_options(recompute_options, precision, shared_intermediate_size)
-        numerics, tuning, scheduler, activation_parameters, transport, indexed = _resolve_expert_options(
+        numerics, tuning, scheduler, activation_parameters, transport, indexed, push = _resolve_expert_options(
             precision, activation, numerics_options, tuning_options, preset, recompute,
             shared=shared_intermediate_size is not None,
         )
+        recompute = recompute.with_shared_default(push.shared_recompute, fused=shared_intermediate_size is not None)
         compute_split, shared_compute_split, shared_stage_endpoints = _resolve_shared_schedule(
             tuning, scheduler, precision, shared_intermediate_size,
         )
@@ -529,25 +546,15 @@ class MegaMoeExperts(MulticoreModule):
         if isinstance(planner, MoonEPPlanner):
             planner.validate(specification)
         if specification["device_replica_planner"]:
-            if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
-                    and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
-                requested = tuning_options.scheduler
-                specification["auto_indexed_schedule"] = (
-                    requested is None or requested.early_replay_quant_experts is None)
-            if numerics.partial_weight_grad_dtype != "float32":
-                raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
-            if not indexed and (compute_split is not None or scheduler.forward or scheduler.backward):
-                raise ValueError("MXFP8 replicas require whole experts without custom schedules")
-            if not indexed:
-                # The packed replica worker stripes token QP0 onto QP5 itself.
-                specification.update(fuse_backward_epilogue=False, ready_depth=0,
-                                     udma_dual_qp=False, pair_peer_puts=False)
+            _configure_replica_schedule(specification, indexed, preset, tuning, tuning_options.scheduler, scheduler)
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
         if specification["device_replica_planner"]:
             _resolve_mx_receive_bound(specification, planner)
             if specification["fuse_route_metadata"]:
                 _check_indexed_scratch(specification, tuning_options.fuse_route_metadata)
+            # Only replica plans expand local experts into slots and reserve wave events.
+            specification["indexed_defaults"] = push
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(
@@ -959,7 +966,7 @@ class MegaMoeExperts(MulticoreModule):
             prepare_execution=prepare_execution, prepare_local=prepare_local, **shared,
         ) as route:
             if shared_weights is not None:
-                route = replace(route, shared_tilings=shared_tilings, shared_weights=shared_weights)
+                route = route.with_shared(shared_tilings, shared_weights)
             yield hidden_flat, weights, resources, route
 
     def _create_execution_resources(

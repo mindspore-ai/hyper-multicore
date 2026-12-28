@@ -16,13 +16,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from typing import TYPE_CHECKING
 
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions
+from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
 from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
 from ...transport import validate_peer_pairs, validate_transport_owners
+from .ep32_queue_opts import apply_reserve_prefetch_helpers
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -36,15 +39,22 @@ _LOCAL = {'quant_dy', 'restore_activation', 'swiglu_grad_quant',
 _JOIN = {'combine', 'routed_cube_done'}
 
 
-def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
-    """Select the measured EP topology before expanding physical guest slots."""
-    phase = spec.backward_schedule
+def _balanced_push_transport(spec, qps):
+    """Check the topology and transport used by the paired Push queues."""
     return (
         spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
         and spec.local_experts == spec.top_k == 8 and spec.device_replica_planner and not spec.indexed_moonep
         and spec.transport_engine == 'udma' and qps == 8 and spec.udma_dual_qp and spec.pair_peer_puts
         and spec.dispatch_mode == 'push' and spec.fuse_route_metadata and spec.fuse_token_permute
         and spec.forward_dispatch_dtype == spec.backward_dispatch_dtype == spec.input_replay_dtype == 'mxfp8'
+    )
+
+
+def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
+    """Select the measured EP topology before expanding physical guest slots."""
+    phase = spec.backward_schedule
+    return (
+        _balanced_push_transport(spec, qps)
         and spec.compute_split is None and spec.recompute.permute and spec.recompute.activation
         and spec.prioritize_routed and spec.ready_depth == 8 and spec.fuse_backward_epilogue
         and spec.reduction_cores == 2 * spec.num_cube_cores and spec.partial_weight_grad_dtype == 'float32'
@@ -102,14 +112,18 @@ def _move_tail(source, target, restore, joins, candidates, fifo):
     return True
 
 
-def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
-    """Leave early readers free and give each remaining worker one token slice."""
-    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
+def _restore_destinations(vectors, readers, restore, joins, fifo):
+    """Pair each reader with a free lane, keeping even destinations first."""
     free = [i for i, q in enumerate(vectors) if i not in readers and not set(q).intersection(restore)]
     if len(free) != len(readers) or max(readers) >= len(restore) or not fifo.isdisjoint(joins):
         raise ValueError("Unexpected indexed dX reader layout")
-    # Follow the destination lane's priority, including across even/odd lane boundaries.
-    free.sort(key=lambda i: i % 2)
+    return sorted(free, key=lambda i: i % 2)
+
+
+def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
+    """Leave early readers free and give each remaining worker one token slice."""
+    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
+    free = _restore_destinations(vectors, readers, restore, joins, fifo)
     for source, target in zip(readers, free):
         src, dst = vectors[source], vectors[target]
         (task,) = (t for t in src if t in restore)
@@ -147,6 +161,48 @@ def _release_readers(vectors, ranges, candidates, fifo, balanced):
     return True
 
 
+def _rebalance_restore(cfg, groups, restore, n):
+    """Repartition restore rows on a private copy and check exact coverage."""
+    # PartitionRestoreRows repeats this split with the actual launch rows.
+    width, extra = divmod(n, len(groups))
+    cursor = 0
+    for position, tasks in enumerate(groups):
+        first = position * width + min(position, extra)
+        chunk, tail = divmod(width + int(position < extra), len(tasks))
+        for j, tid in enumerate(tasks):
+            desc = cfg.all_tasks[tid]
+            if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != 8
+                    or desc.task_split_num != 64 or desc.task_index != tid - restore.start):
+                return False
+            desc.task_index = position * len(tasks) + j
+            desc.task_split_num = len(groups) * len(tasks)
+            begin = first + j * chunk + min(j, tail)
+            end = begin + chunk + int(j < tail)
+            if cursor != begin or end <= begin:
+                return False
+            cursor = end
+    return cursor == n
+
+
+def _even_restore_tasks(result, ranges, spec, vectors):
+    """Equalize backward dX restoration across the 48 active AIVs after _release_readers."""
+    if os.environ.get("HYPER_MULTICORE_MX_EVEN_RESTORE", "1").strip() in ("0", "false", "False"):
+        return result
+    n = spec.local_num_tokens
+    if n not in (4096, 8192) or spec.reduction_cores != 64 or spec.top_k != 8:
+        return result
+    restore = ranges.get("backward_restore_dx", ())
+    if len(restore) != 64:
+        return result
+    ids = [[t for t in q if t in restore] for q in vectors]
+    if [sum(len(g) == v for g in ids) for v in range(3)] != [16, 32, 16]:
+        return result
+    # First 32 singletons cover the remainder at 8192; 16 pairs first at 4096.
+    groups = sorted(filter(bool, ids), key=len, reverse=n == 4096)
+    cfg = copy_runtime_config(result)
+    return cfg if _rebalance_restore(cfg, groups, restore, n) else result
+
+
 def _project_queues(host, spec, skip, *, release=False):
     """Reassign only local epilogues and credits. Ownership of transport tasks is fixed."""
     cfg, cores = host.config, spec.num_cube_cores
@@ -161,6 +217,7 @@ def _project_queues(host, spec, skip, *, release=False):
         vector_ready_depths=[q.ready_depth for q in cfg.worker_queues[cores:]],
         candidate_tasks=candidates - skip, fifo_candidates=fifo - skip,
         candidate_depths=cfg.worker_candidate_depths, template_tasks=skip,
+        poll_interval_us=cfg.worker_queues[0].poll_interval_us,
     )
     if release:
         validate_transport_owners(result, spec, vectors)
@@ -170,6 +227,8 @@ def _project_queues(host, spec, skip, *, release=False):
     for name in _JOIN.intersection(ranges):
         for task in skip.intersection(ranges[name]):
             result.all_event_num_triggers[cfg.all_tasks[task].trigger_event] -= 1
+    if release:
+        result = _even_restore_tasks(result, ranges, spec, vectors)
     return result
 
 
@@ -238,6 +297,7 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     active = _project_queues(host, spec, set(), release=True)
     if active is not None:
         host = replace(host, config=active)
+        host = apply_reserve_prefetch_helpers(host, spec)
     version = _HOME_QUEUES
     # A narrow match only assigns the last physical slot. A capacity repair
     # can fill any of them and must continue to use the unmodified queues.

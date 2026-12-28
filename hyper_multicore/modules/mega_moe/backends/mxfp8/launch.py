@@ -17,6 +17,7 @@
 from collections import OrderedDict
 from collections.abc import Sequence
 from functools import lru_cache
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
 _MXFP8_ABI_VERSION = 36
+_TENSOR_NBYTES = attrgetter("nbytes")
 
 
 @lru_cache(maxsize=1)
@@ -133,11 +135,12 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
                          indexed_dispatch: bool = False, unpermute_event: int = 0,
                          source_quant_event: int = 0, row_plan: MxRowPlan = MxRowPlan(),
                          route_mask: int = 0, route_receive_bound: int = 0, reduction_span: int = 0,
-                         stream: "torch.Stream | None" = None,
-                         replica: bool = False, replica_operands: int = 0) -> torch.Tensor:
+                         stream: torch.Stream | None = None,
+                         replica: bool = False, replica_operands: int = 0,
+                         shared_output_fuse: int = 0) -> torch.Tensor:
     """Reuse exact immutable bounds while retaining cross-stream upload ordering."""
     # Bounds describe storage sizes, never a previous invocation's addresses.
-    sizes = tuple(tensor.numel() * tensor.element_size() for tensor in buffers)
+    sizes = tuple(map(_TENSOR_NBYTES, buffers))
     geometry = (spec.rank_id, spec.ep_size, spec.num_experts, spec.hidden_size,
                 spec.local_num_tokens, spec.num_cube_cores, runtime.numel(), events.numel(),
                 _wave_buffer(buffers, spec, replica))
@@ -150,7 +153,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
     replica_operands = spec.indexed_home_experts or replica_operands
     key = (runtime.device, sizes, geometry, direction, route_mask, route_receive_bound, indexed_dispatch,
            unpermute_event, unpermute_top_k, quantize_source, quantize_shared, source_quant_event,
-           indexed_push, row_plan, reduction_span, replica, replica_operands)
+           indexed_push, row_plan, reduction_span, replica, replica_operands, shared_output_fuse)
     cached = None if cache is None else cache.get(key)
     if stream is None and runtime.device.type == 'npu':
         stream = torch.npu.current_stream(runtime.device)
@@ -170,7 +173,7 @@ def prepare_mxfp8_launch(buffers: Sequence[torch.Tensor], runtime: torch.Tensor,
         shared_quant_ub_bytes=quant_ub_bytes, row_plan=row_plan, route_mask=route_mask,
         route_receive_bound=route_receive_bound,
         source_quant_event=source_quant_event, indexed_push=indexed_push, replica=replica,
-        replica_operands=replica_operands)
+        replica_operands=replica_operands, shared_output_fuse=shared_output_fuse)
     host = torch.frombuffer(bytearray(metadata), dtype=torch.uint8)
     tensor = _upload_route_tensor(host, runtime.device) if replica else host.to(device=runtime.device)
     _cache_launch_bounds(cache, key, tensor, stream)

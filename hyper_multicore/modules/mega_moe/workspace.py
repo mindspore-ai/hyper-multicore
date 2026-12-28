@@ -29,6 +29,7 @@ import torch
 from hyper_multicore import _automatic, _collective, shmem
 from hyper_multicore.scheduler.config import (
     MIN_EVENT_CAPACITY,
+    align_event_capacity,
     event_workspace_bytes,
 )
 from hyper_multicore.shmem import _lifecycle
@@ -36,7 +37,11 @@ from hyper_multicore.shmem._lifecycle import _AllocationSpec
 from hyper_multicore.shmem._runtime import _synchronize_or_report
 
 from .probability import PROBABILITY_PLANES, ProbabilityPlane
-from .spec import MegaMoeSpec, _initial_receive_capacity, expert_event_layout, token_wave_tile_capacity
+from .backends.mxfp8.forward_waves import forward_wave_extra_events, resolve_forward_wave_config
+from .spec import (
+    BASE_INDEXED, IndexedPushDefaults, MegaMoeSpec, _initial_receive_capacity, expert_event_layout,
+    token_wave_tile_capacity,
+)
 
 
 def agree_symmetric_teardown(group: Any, remaining: tuple[bool, ...], *, owner: str) -> None:
@@ -95,6 +100,27 @@ def _push_receive_spec(rows: int, hidden_size: int, dtype: torch.dtype, *, mxfp8
     return _AllocationSpec((rows, hidden_size), dtype, _WORKSPACE_ALIGNMENT)
 
 
+def _workspace_event_capacity(
+    num_experts: int,
+    ep_size: int,
+    precision: str,
+    shared_intermediate_size: int | None,
+    *,
+    dispatch_mode: str = "push",
+    fuse_token_permute: bool = False,
+    compute_split: int | None = None,
+    indexed_defaults: IndexedPushDefaults = BASE_INDEXED,
+) -> int:
+    """Return event capacity including optional forward slot-wave counters."""
+    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    if dispatch_mode == "push" and precision == "mxfp8" and fuse_token_permute and compute_split is None:
+        waves, _ = resolve_forward_wave_config(indexed_defaults)
+        extra = forward_wave_extra_events(num_experts // ep_size, waves=waves)
+        if extra:
+            event_capacity = align_event_capacity(event_capacity + extra)
+    return event_capacity
+
+
 def _workspace_allocation_specs(
     *,
     dispatch_mode: str,
@@ -114,6 +140,7 @@ def _workspace_allocation_specs(
     dispatch_dtypes: tuple[str, str] = ("bf16", "bf16"),
     replay_dtype: str | None = None,
     compute_split: int | None = None,
+    indexed_defaults: IndexedPushDefaults = BASE_INDEXED,
 ) -> tuple[tuple[str, _AllocationSpec], ...]:
     """Return the single ordered physical Allocation description for a workspace."""
     if dispatch_mode == "pull":
@@ -124,7 +151,11 @@ def _workspace_allocation_specs(
         # X and dY share one Push destination. Either BF16 transfer needs the full plane.
         compact = dispatch_dtypes == ("mxfp8", "mxfp8")
         data = ("expert_buffer", _push_receive_spec(receive_capacity, hidden_size, dtype, mxfp8=compact))
-    event_capacity, _ = expert_event_layout(num_experts, ep_size, precision, shared_intermediate_size)
+    event_capacity = _workspace_event_capacity(
+        num_experts, ep_size, precision, shared_intermediate_size,
+        dispatch_mode=dispatch_mode, fuse_token_permute=fuse_token_permute, compute_split=compute_split,
+        indexed_defaults=indexed_defaults,
+    )
     event_bytes = event_workspace_bytes(ep_size, event_capacity)
     if dispatch_mode == "push" and compute_split is not None:
         event_bytes += 4 * token_wave_tile_capacity(receive_capacity, num_experts // ep_size, compute_split)
@@ -186,6 +217,7 @@ def _spec_workspace_bytes(
                          specification.get("backward_dispatch_dtype", "bf16")),
         replay_dtype=specification.get("input_replay_dtype", "bf16") if recompute and recompute.permute else None,
         compute_split=specification.get("compute_split"),
+        indexed_defaults=specification.get("indexed_defaults", BASE_INDEXED),
     )
     return sum(
         spec.dtype.itemsize * math.prod(spec.shape)
@@ -214,13 +246,15 @@ def _bound_workspace_allocations(
         top_k=spec.top_k,
         dispatch_dtypes=(spec.forward_dispatch_dtype, spec.backward_dispatch_dtype),
         replay_dtype=spec.input_replay_dtype if spec.recompute.permute else None,
-        compute_split=spec.compute_split,
+        compute_split=spec.compute_split, indexed_defaults=spec.indexed_defaults,
     )
 
 
 def _event_counter_bytes(spec: MegaMoeSpec) -> int:
-    event_capacity, _ = expert_event_layout(
+    event_capacity = _workspace_event_capacity(
         spec.num_experts, spec.ep_size, spec.precision, spec.shared_intermediate_size,
+        dispatch_mode=spec.dispatch_mode, fuse_token_permute=spec.fuse_token_permute,
+        compute_split=spec.compute_split, indexed_defaults=spec.indexed_defaults,
     )
     return 4 * event_capacity
 
@@ -296,6 +330,18 @@ class MegaMoeWorkspace:
     route_cache_probe_after: int = field(default=0, repr=False)
     lock: Any = field(default_factory=threading.Lock, repr=False)
     graphs: Any = field(default_factory=weakref.WeakSet, repr=False)
+    _empty_placeholders: dict[tuple[torch.dtype, Any], torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False)
+
+    def empty_placeholder(self, dtype: torch.dtype, device: Any) -> torch.Tensor:
+        """Reuse an immutable zero-element placeholder per (dtype, device)."""
+        key = (dtype, device)
+        cached = self._empty_placeholders.get(key)
+        if cached is None:
+            with torch.inference_mode(False):
+                cached = torch.empty(0, dtype=dtype, device=device)
+            self._empty_placeholders[key] = cached
+        return cached
 
     def packed_dispatch_scales(self, spec: MegaMoeSpec) -> torch.Tensor:
         """Return the symmetric packed scale plane after the token-major source regions."""
@@ -393,9 +439,12 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
-        event_capacity, _ = expert_event_layout(
+        event_capacity = _workspace_event_capacity(
             self.event_experts or spec.num_experts, spec.ep_size,
             getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+            dispatch_mode=spec.dispatch_mode, fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            compute_split=getattr(spec, "compute_split", None),
+            indexed_defaults=getattr(spec, "indexed_defaults", BASE_INDEXED),
         )
         self.event_counter_bytes = event_capacity * 4
         self.push_credit_offset = (
@@ -486,9 +535,12 @@ class MegaMoeWorkspace:
         self.device = device
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
-        event_capacity, _ = expert_event_layout(
+        event_capacity = _workspace_event_capacity(
             self.event_experts or spec.num_experts, spec.ep_size,
             getattr(spec, "precision", "bf16"), getattr(spec, "shared_intermediate_size", None),
+            dispatch_mode=spec.dispatch_mode, fuse_token_permute=getattr(spec, "fuse_token_permute", False),
+            compute_split=getattr(spec, "compute_split", None),
+            indexed_defaults=getattr(spec, "indexed_defaults", BASE_INDEXED),
         )
         self.event_counter_bytes = event_capacity * 4
         self.push_credit_offset = (
@@ -621,6 +673,7 @@ class MegaMoeWorkspace:
     def _free_local_tensors(self) -> None:
         """Release local-only workspaces after all queued kernels complete."""
         self.shared_forward_scratch = None
+        self._empty_placeholders.clear()
         for field_name in ("gmm_workspace", "swiglu_grad_workspace"):
             tensor = getattr(self, field_name)
             if tensor is None:

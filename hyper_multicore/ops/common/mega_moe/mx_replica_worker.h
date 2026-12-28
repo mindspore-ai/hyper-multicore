@@ -395,13 +395,21 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
     MulticoreMx::MxGradientTargets targets;
     const uint32_t slots = record[2];
-    for (uint32_t i = 0; i < ep * slots; ++i) {
-      const int32_t expert = copies[i];
-      if (expert < 0 || expert / home != record[1]) continue;
-      // Earlier slots belong to a repair. Multiple reads from the same
-      // peer must share a single ordered team on QP lane+1.
-      if ((i + 1) % slots != 0) return;
-      targets.Add(expert % home);
+    const uint32_t rank = static_cast<uint32_t>(record[1]);
+    // Group edges into conflict-free components: edges sharing the same remote
+    // peer (same QP lane+first) or same home_expert (same FP32 accumulator)
+    // must belong to the same team. Multi-slot repairs stay parallel whenever
+    // at least two independent components exist.
+    for (uint32_t peer = 0; peer < ep; ++peer) {
+      int32_t first = -1;
+      for (uint32_t slot = 0; slot < slots; ++slot) {
+        const int32_t expert = copies[peer * slots + slot];
+        if (expert < 0 || static_cast<uint32_t>(expert) / home != rank) continue;
+        const uint32_t local = static_cast<uint32_t>(expert) % home;
+        targets.Add(local);
+        if (first < 0) first = static_cast<int32_t>(local);
+        else targets.Union(static_cast<uint32_t>(first), local);
+      }
     }
     targets.Assign(team, vector_num);
   }

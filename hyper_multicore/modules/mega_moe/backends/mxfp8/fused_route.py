@@ -68,6 +68,18 @@ def _physical_spec(resources):
     return spec
 
 
+def _slot_policy_mask(spec, placement, binding, plan_tokens):
+    """Encode placement and ordering options for the EP32 indexed MXFP8 layout."""
+    if spec.indexed_moonep or spec.ep_size != 32 or spec.num_experts != 256 or spec.top_k != 8:
+        return 0
+    if plan_tokens > 8192 or spec.forward_dispatch_dtype != "mxfp8":
+        return 0
+    return ((placement.indexed_policy << 21) | binding.pack_mask | (placement.indexed_tight_fill << 25)
+            | ((1 << 27) if placement.sort_fwd_dispatch else 0)
+            | ((1 << 28) if placement.sort_fwd_combine else 0)
+            | ((1 << 29) if placement.sort_fwd_cube else 0))
+
+
 def allocate_route(
     resources: Resources, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, counts: torch.Tensor | None,
     mask: int, prepare_local: Callable[[], Any] | None,
@@ -91,6 +103,7 @@ def allocate_route(
     binding = None
     if spec.device_replica_planner:
         binding = resources.placement.bind_fused_route(hidden, metadata, plan_tokens, capacity)
+        mask |= _slot_policy_mask(spec, resources.placement, binding, plan_tokens)
     # The indexed scatter writes this map in original TopK order. MoonEP needs no second sort.
     order = None
     if spec.reduction_cores:

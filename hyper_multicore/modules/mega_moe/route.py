@@ -82,16 +82,20 @@ class RouteMetadata:
             return self._elements[1]
         size = self.dispatch_size * hidden_size
         wire = self._dispatch_wire
-        return replace(
-            self,
-            dispatch_src_off=self.dispatch_src_off * hidden_size,
-            dispatch_target_off=self.dispatch_target_off * hidden_size,
-            dispatch_size=size,
-            _dispatch_wire=None if wire is None else torch.cat((size, wire[size.numel():])),
-            combine_src_off=self.combine_src_off * hidden_size,
-            combine_target_off=self.combine_target_off * hidden_size,
-            combine_size=self.combine_size * hidden_size,
-            _elements=None,
+        return RouteMetadata(
+            self.dispatch_src_off * hidden_size,
+            self.dispatch_target_off * hidden_size,
+            size,
+            self.combine_src_off * hidden_size,
+            self.combine_target_off * hidden_size,
+            self.combine_size * hidden_size,
+            self.group_list,
+            self.expert_capacity,
+            self.local_num_tokens,
+            self.plan_tokens,
+            self.all_experts_active,
+            None,
+            None if wire is None else torch.cat((size, wire[size.numel():])),
         )
 
     def record_stream(self, stream: Any) -> None:
@@ -105,12 +109,14 @@ class RouteMetadata:
     def with_active_experts(self, active: bool, tokens: int, plan_tokens: int,
                             *, capacity: int | None = None) -> RouteMetadata:
         """Bind current geometry to both views without changing device descriptors."""
-        values = {"all_experts_active": active, "local_num_tokens": tokens, "plan_tokens": plan_tokens}
-        if capacity is not None:
-            values["expert_capacity"] = capacity
+        new_cap = self.expert_capacity if capacity is None else capacity
         native = self._elements
-        return replace(self, **values,
-                       _elements=(native[0], replace(native[1], **values)) if native else None)
+        if native is not None:
+            h, inner = native
+            native = (h, replace(inner, expert_capacity=new_cap, local_num_tokens=tokens,
+                                 plan_tokens=plan_tokens, all_experts_active=active, _elements=None))
+        return replace(self, expert_capacity=new_cap, local_num_tokens=tokens,
+                       plan_tokens=plan_tokens, all_experts_active=active, _elements=native)
 
 
 @dataclass(frozen=True)
@@ -138,6 +144,17 @@ class PreparedTopKRoute:
     indexed_layout_mapping: torch.Tensor | None = field(default=None, repr=False, compare=False)
     caller_stream: Any = field(default=None, repr=False, compare=False)
     _band_counts: torch.Tensor | None = field(default=None, repr=False, compare=False)
+
+    def with_shared(self, shared_tilings: Any, shared_weights: Any) -> PreparedTopKRoute:
+        """Attach shared-expert bindings without dataclass introspection overhead."""
+        return PreparedTopKRoute(
+            self.routed_tokens, self.unpermute_mapping, self.tokens_per_expert, self.metadata,
+            self.maximum_received_slots, self.weight_binding, self.checkpoint_record, self.tensor_dump,
+            self.forward_preparation, shared_tilings, shared_weights, self.local_preparation,
+            self.launch_scratch, self.indexed_dispatch, self.dispatch_records, self.route_operands,
+            self.reduction_mapping, self.route_mask, self.indexed_layout_mapping, self.caller_stream,
+            self._band_counts,
+        )
 
     @property
     def received_counts(self) -> torch.Tensor:

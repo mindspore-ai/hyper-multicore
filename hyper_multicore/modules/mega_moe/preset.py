@@ -24,6 +24,7 @@ from hyper_multicore.experimental import (
 )
 
 from .numerics import MegaMoeNumericsOptions
+from .spec import BASE_INDEXED, IndexedPushDefaults
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class MegaMoePreset:
 
     numerics_options: MegaMoeNumericsOptions
     tuning_options: MegaMoeTuningOptions
+    indexed_push: IndexedPushDefaults = BASE_INDEXED
 
 
 DEFAULT_PRESET = "aiv_bound"
@@ -49,7 +51,7 @@ BASE_PRESET = MegaMoePreset(
 _LOAD_LOCK = Lock()
 
 
-def _make_preset(*, numerics_options, tuning_options):
+def _make_preset(*, numerics_options, tuning_options, indexed_push=None):
     """Fill omitted YAML entries from the base options, validating names at each level."""
     tuning = dict(tuning_options)
     scheduler = dict(tuning.pop("scheduler", {}))
@@ -62,6 +64,7 @@ def _make_preset(*, numerics_options, tuning_options):
     return MegaMoePreset(
         replace(BASE_PRESET.numerics_options, **numerics_options),
         replace(BASE_PRESET.tuning_options, scheduler=schedule, **tuning),
+        IndexedPushDefaults(**(indexed_push or {})),
     )
 
 

@@ -237,7 +237,7 @@ __simt_callee__ inline void PullSpan(Global ranges, Global row, int peer, int ra
 __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
     Global table, Offsets offsets, Global sizes, int ep, int experts, int rank, int hidden, int pitch,
     int stride, int lane, int lanes, int bound, int topk, int tokens, int capacity,
-    Local errors, Global starts, Global ranges) {
+    Local errors, Global starts, Global ranges, int policy) {
   const int local = experts / ep;
   const int t = threadIdx.x;
   const auto src = reinterpret_cast<OffsetScan>(errors);
@@ -247,7 +247,7 @@ __simt_vf__ __launch_bounds__(256) inline void ParallelMetadata(
     const auto row = table + static_cast<int64_t>(peer) * pitch;
     const int count = row[1];
     const int64_t total = static_cast<int64_t>(count) * topk;
-    valid &= !row[0] && row[2] == table[2] && !(row[2] & ~metadata::BoundedRouteValidation::kRouteMask);
+    valid &= !row[0] && row[2] == table[2] && (row[2] & ~metadata::BoundedRouteValidation::kRouteMask) == policy;
     valid &= bound ? count >= 0 && count <= bound : count == tokens;
     for (int tile = 0; tile < experts; tile += kThreads) {
       const int e = tile + t;
@@ -348,7 +348,7 @@ struct CountExchange {
       asc_vf_call<ParallelMetadata>(dim3(kThreads), table, reinterpret_cast<Offsets>(offsets),
           reinterpret_cast<Global>(sizes), ep, experts, rank, static_cast<int>(launch->hidden), pitch, stride,
           lane, lanes, bound, topk, tokens, capacity, reinterpret_cast<Local>(errors.GetPhyAddr()), nullptr,
-          reinterpret_cast<Global>(ranges));
+          reinterpret_cast<Global>(ranges), 0);
       AscendC::PipeBarrier<PIPE_ALL>();
       for (int i = 0; i < kThreads; ++i)
         if (errors.GetValue(i)) AscendC::Trap();

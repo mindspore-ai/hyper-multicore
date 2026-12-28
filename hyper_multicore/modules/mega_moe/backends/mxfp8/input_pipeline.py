@@ -31,20 +31,20 @@ from .recompute import build_input_recompute_runtime
 from .vector_schedule import task_ranges, transport_prefix_ready
 
 
-def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths):
+def _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths, *, replay_ready=0):
     """Move deferred X quantization behind the communication worker's primary FIFO."""
     dispatch, replay_dispatch = ranges['dispatch'], ranges['restore_input_dispatch']
     replay_quant = ranges['restore_input_quant']
     for worker in range(1, len(vectors), 2):
         aiv0, aiv1 = vectors[worker - 1], vectors[worker]
         # AIV1 only checks candidates when its FIFO head cannot run. Both
-        # Dispatch stages must therefore have the already-satisfied entry event.
-        if not transport_prefix_ready(cfg, aiv1, dispatch, replay_dispatch):
+        # Dispatch stages must therefore have entry-ready dependencies.
+        if not transport_prefix_ready(cfg, aiv1, dispatch, replay_dispatch, replay_ready=replay_ready):
             continue
         deferred = [tid for tid in aiv0 if tid in replay_quant and tid in candidates]
         if deferred:
             place_vector_candidates(vectors, worker - 1, worker, deferred, candidates)
-            candidate_depths[cfg.num_workers // 2 + worker] = min(4, len(deferred))
+            candidate_depths[cfg.num_workers // 2 + worker] = min(MAX_READY_LOOKAHEAD, len(deferred))
 
 
 def copy_backward_graph(backward):
@@ -242,12 +242,26 @@ def _replay_vector_depths(old, spec, vectors, candidates, shared_candidates):
     return vector_depths
 
 
-def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges):
+def _size_replay_window(cfg, spec, ranges, vectors, candidates, candidate_depths):
+    """Keep shared gradients visible alongside deferred replay candidates."""
+    shared_ids = {tid for name, r in ranges.items() if name.startswith('shared_') for tid in r}
+    replay_quant = ranges['restore_input_quant']
+    for worker in range(0, len(vectors), 2):
+        owner = cfg.num_workers // 2 + worker
+        promoted = sum(tid in shared_ids and tid in candidates for tid in vectors[worker])
+        remaining_replay = (sum(tid in replay_quant and tid in candidates for tid in vectors[worker])
+                            if spec.early_replay_quant_experts else 0)
+        if promoted or remaining_replay > 2:
+            candidate_depths[owner] = max(candidate_depths[owner],
+                                          min(remaining_replay + promoted, MAX_READY_LOOKAHEAD))
+
+
+def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges, *, replay_ready=0):
     """Rebuild the worker queues with replay tasks and their original priorities."""
     cubes, vectors = [], []
     candidates, shared_candidates = set(), set()
     shared_grad = back_ranges.get('shared_swiglu_grad_quant', range(0)) if spec.early_replay_quant_experts else range(0)
-    candidate_depths = list(old.worker_candidate_depths)
+    candidate_depths = list(old.worker_candidate_depths) or [1] * len(old.worker_queues)
     input_by_index = {cfg.all_tasks[tid].task_index: tid for tid in ranges['restore_input_dispatch']}
     for worker, queue in enumerate(old.worker_queues):
         indices = old.cube_task_indices if worker < spec.num_cube_cores else old.vector_task_indices
@@ -267,8 +281,10 @@ def _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges):
         tasks.extend(replay_quant)
         candidates.update(replay_quant)
         (cubes if worker < spec.num_cube_cores else vectors).append(tasks)
-    if spec.early_replay_quant_experts and spec.dispatch_mode == 'push' and spec.backward_dispatch_dtype == 'bf16':
-        _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths)
+    if spec.early_replay_quant_experts and spec.dispatch_mode == 'push':
+        _fill_combine_gaps(cfg, vectors, ranges, candidates, candidate_depths,
+                           replay_ready=replay_ready)
+    _size_replay_window(cfg, spec, ranges, vectors, candidates, candidate_depths)
     vector_depths = _replay_vector_depths(old, spec, vectors, candidates, shared_candidates)
     return install_replay_queues(cfg, old, spec, cubes, vectors, vector_depths,
                                  candidates, candidate_depths, shared_candidates)
@@ -320,7 +336,8 @@ def fuse_input_replay(backward: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime
     )
     _install_replay_tasks(cfg, old, restore, spec, backward, back_ranges, input_ranges, input_ids, ports,
                           dispatch_base, quant_events, aliases_receive, row_plan.replay_ready)
-    cfg = _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges)
+    cfg = _schedule_replay_workers(cfg, old, spec, back_ranges, main_ids, ranges,
+                                   replay_ready=row_plan.replay_ready if push else 0)
     cfg.schedule_info = {**old.schedule_info, 'input_replay': 'restore_x_during_dx'}
     if spec.early_replay_quant_experts:
         cfg.schedule_info['early_replay_quant_experts'] = spec.early_replay_quant_experts

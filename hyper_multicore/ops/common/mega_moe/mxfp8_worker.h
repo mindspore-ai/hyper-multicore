@@ -3,6 +3,9 @@
 #pragma once
 // MXFP8 task dispatch shared by forward and backward native entries.
 #include "kernel_operator.h"
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#define HMC_MX_ORDERED_SHARED_GATHER
+#endif
 #include "common/mega_moe/contracts/mx_gmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_byte_tensor_list.h"
@@ -17,6 +20,9 @@
 #include "common/mega_moe/adapters/arch35/backward_epilogue.h"
 #ifdef HMC_MX_INDEXED_FORWARD
 #include "common/mega_moe/adapters/arch35/token_unpermute.h"
+#ifdef HMC_MX_ORDERED_SHARED_GATHER
+#include "common/mega_moe/adapters/arch35/token_gradient.h"
+#endif
 #include "common/mega_moe/fused_route.h"
 #include "common/mega_moe/indexed_replica_route.h"
 #endif
@@ -61,7 +67,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     auto cube = triggers + runtime_event_capacity;
     cube_task_indexs.SetGlobalBuffer(cube, runtime_task_capacity);
     vector_task_indexs.SetGlobalBuffer(cube + runtime_task_capacity, runtime_task_capacity);
-    return usage == GuestUsage::Empty;
+    home_only_ = usage == GuestUsage::Empty;
+    return home_only_;
   }
 #endif
 
@@ -77,6 +84,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                           launch->version == MulticoreMx::MX_INDEXED_MXFP8_DISPATCH_VERSION;
 #endif
     if (!quantize && !launch->replay_ready && !launch->route_event) {
+#if defined(HMC_MX_INDEXED_BACKWARD) && !defined(__DAV_CUBE__)
+      PrefetchBackwardReplicaWeights();
+#endif
       if (has_ready) WaitForDeviceReady(meta);
       return;
     }
@@ -84,20 +94,36 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const bool profile = isTaskProfileMode(mode) || mode == DeviceDiagnosticMode::WAVE_PROFILE;
     const bool math = worker_id_ % VECTOR_WORKER_STRIDE == 0;
 #ifdef HMC_MX_INDEXED_BACKWARD
-    if (math && launch->replay_ready) {
-      const uint64_t start = profile ? recorder.Now() : 0;
-      MulticoreMx::PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
-      if (profile) recorder.Record(0x10014, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
-      TriggerEvent(launch->replay_ready);
-    }
+    if (math && launch->replay_ready) PrepareIndexedReplay(profile, recorder);
 #endif
     if (quantize && !launch->source_quant_event) AscendC::Trap();
-    if (math && !launch->shared_x_event) return;
+    if (math && !launch->shared_x_event) {
+      PrefetchIndexedWeights();
+      return;
+    }
     PrepareDispatch(meta, has_ready, profile, recorder);
 #endif
   }
 
 #ifndef __DAV_CUBE__
+  __aicore__ inline void PrefetchIndexedWeights() {
+#ifdef HMC_MX_INDEXED_FORWARD
+      PrefetchForwardReplicaWeights();
+#elif defined(HMC_MX_INDEXED_BACKWARD)
+      PrefetchBackwardReplicaWeights();
+#endif
+  }
+
+#ifdef HMC_MX_INDEXED_BACKWARD
+  __aicore__ inline void PrepareIndexedReplay(bool profile, CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    const uint64_t start = profile ? recorder.Now() : 0;
+    MulticoreMx::PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
+    if (profile) recorder.Record(0x10014, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    TriggerEvent(launch->replay_ready);
+  }
+#endif
+
   __aicore__ inline void PublishSharedRows(uint32_t event) { TriggerEvent(event); }
 
   __aicore__ inline void QuantizeDispatch(bool overlap_ready, bool profile, CycleTraceRecorder &recorder) {
@@ -128,20 +154,28 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (launch->replay_ready && !MulticoreMx::IsIndexedPush(launch->version)) WaitForDependency(launch->replay_ready);
   }
 
+  __aicore__ inline bool CanOverlapReady(bool has_ready, bool push, uint32_t local_ready) {
+    const auto launch = Launch();
+    return (launch->route_event || (local_ready && push)) && has_ready && core_num > 1;
+  }
+
   __aicore__ inline void PrepareDispatch(const ReadyHandshakeMeta &meta, bool has_ready, bool profile,
                                          CycleTraceRecorder &recorder) {
     const auto launch = Launch();
     const bool push = MulticoreMx::IsIndexedPush(launch->version);
     const bool leader = worker_id_ == ReadyLeader();
     const uint32_t local_ready = launch->source_quant_event;
-    const bool overlap_ready = (launch->route_event || (local_ready && push)) && has_ready && core_num > 1;
+    const bool overlap_ready = CanOverlapReady(has_ready, push, local_ready);
     const bool early_leader = overlap_ready && leader;
     // Push exposes its receive counters before local source quantization finishes.
     if (early_leader) {
       ProfileDeviceReady(meta, true, profile, recorder);
     } else if (local_ready) {
       QuantizeDispatch(overlap_ready, profile, recorder);
-      if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
+      if (worker_id_ % VECTOR_WORKER_STRIDE == 0) {
+        PrefetchIndexedWeights();
+        return;
+      }
     }
 #ifdef HMC_MX_INDEXED_FORWARD
     if (launch->route_event) {
@@ -155,6 +189,21 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (has_ready && !early_leader) ProfileDeviceReady(meta, leader, profile, recorder);
   }
 #endif
+#endif
+
+#if defined(HMC_MX_INDEXED_BACKWARD) && !defined(__DAV_CUBE__)
+  // Backward indexed Push reserves QP2..QP5 exclusively for even math AIVs 0, 2, 4, 6
+  // when udma_qp_count() > 5. Run after PrepareReplayRows() and QuantizeDispatch() so
+  // replay_ready and source_quant_event fire without waiting on remote weight puts.
+  // When udma_qp_count() <= 5, RunMegaMoeMxfp8 runs prefetch serially before Process().
+  __aicore__ inline void PrefetchBackwardReplicaWeights() {
+    const auto launch = Launch();
+    if (home_only_ || !launch->replica_operands || launch->route_event) return;
+    if (worker_id_ % VECTOR_WORKER_STRIDE != 0 ||
+        worker_id_ / VECTOR_WORKER_STRIDE >= MulticoreMx::kMxReplicaHelpers) return;
+    if (hyper_multicore::shmem::cann::device::udma_qp_count() <= 5) return;
+    MulticoreMx::PrefetchMxReplicaWeights(input_list, launch, worker_id_, true);
+  }
 #endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
@@ -188,21 +237,311 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (launch->route_event + last + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
   }
 
+  // Forward indexed Push reserves QP2..QP5 exclusively for even math AIVs 0, 2, 4, 6.
+  // Wait only for Decide() (event + 4) so odd comm AIVs proceed straight to Dispatch.
+  __aicore__ inline void PrefetchForwardReplicaWeights() {
+    const auto launch = Launch();
+    if (!launch->route_event || !launch->replica_operands) return;
+    if (worker_id_ / VECTOR_WORKER_STRIDE >= MulticoreMx::kMxReplicaHelpers) return;
+    WaitForDependency(launch->route_event + 4, 1);
+    const auto totals = reinterpret_cast<__gm__ int32_t *>(
+        MulticoreMx::route::IndexedReplicaRoute::DecisionFlags(launch, input_list[36]));
+    if (AscendC::ReadGmByPassDCache(totals + 1) == 0) return;
+    MulticoreMx::PrefetchMxReplicaWeights(input_list, launch, worker_id_);
+  }
+
   __aicore__ inline void PrepareReplicaRoute(MulticoreMx::route::CountExchange &exchange,
-      MulticoreMx::route::LocalRoute &local, int lane, int lanes, int owner) {
+      MulticoreMx::route::LocalRoute &local, int lane, int lanes) {
     const auto launch = Launch();
     const auto event = launch->route_event;
     MulticoreMx::route::IndexedReplicaRoute plan(launch, input_list, exchange);
     plan.Reduce(lane, lanes);
     JoinRoute(event + 3);
     if (!lane) plan.Decide();
+    else plan.PrepareQuotas(lane, lanes);
     JoinRoute(event + 4);
     plan.Render(lane, lanes);
     JoinRoute(event + 5);
     plan.OffsetsFor(local, lane, lanes);
     JoinRoute(event + 6);
-    // Each sender publishes all its weight stripes before the guest can consume them.
-    if (plan.active) MulticoreMx::PrefetchMxReplicaWeights(input_list, launch, 2 * owner);
+  }
+
+  __aicore__ inline void OrderByRows(uint8_t *slots, int count, const int32_t *rows, bool ascending) {
+    for (int i = 1; i < count; ++i) {
+      const uint8_t cur = slots[i];
+      const int32_t size = rows[cur];
+      int j = i - 1;
+      while (j >= 0 && (ascending ? rows[slots[j]] > size : rows[slots[j]] < size)) {
+        slots[j + 1] = slots[j];
+        --j;
+      }
+      slots[j + 1] = cur;
+    }
+  }
+
+  __aicore__ inline void OrderCombineSlots(const int32_t *tot, uint8_t *order) {
+    int out_len = 0;
+    uint8_t non_empty[13];
+    int n_ne = 0;
+    for (int s = 0; s < 13; ++s) {
+      if (tot[s] > 0) non_empty[n_ne++] = static_cast<uint8_t>(s);
+    }
+    OrderByRows(non_empty, n_ne, tot, false);
+    for (int i = 0; i < n_ne; ++i) order[out_len++] = non_empty[i];
+    for (int s = 0; s < 13; ++s) {
+      if (tot[s] == 0) order[out_len++] = static_cast<uint8_t>(s);
+    }
+  }
+
+  __aicore__ inline int OrderDispatchPrimer(const int32_t *tot, bool *used, uint8_t *order) {
+    int out_len = 0;
+    int32_t max_all_tot = 0;
+    int32_t max_home_tot = 0;
+    int max_home_slot = -1;
+    for (int s = 0; s < 13; ++s) {
+      if (tot[s] > max_all_tot) max_all_tot = tot[s];
+      if (s < 8 && tot[s] > max_home_tot) {
+        max_home_tot = tot[s];
+        max_home_slot = s;
+      }
+      if (tot[s] == 0) {
+        order[out_len++] = static_cast<uint8_t>(s);
+        used[s] = true;
+      }
+    }
+    uint8_t primer_cands[8];
+    int n_primer = 0;
+    for (int s = 0; s < 8; ++s) {
+      if (!used[s] && s != max_home_slot) {
+        primer_cands[n_primer++] = static_cast<uint8_t>(s);
+      }
+    }
+    OrderByRows(primer_cands, n_primer, tot, true);
+    int32_t primer_target = (max_all_tot * 3) / 5;
+    if (primer_target < 4096) primer_target = 4096;
+    int32_t primer_rows = 0;
+    for (int i = 0; i < n_primer && primer_rows < primer_target; ++i) {
+      const uint8_t s = primer_cands[i];
+      order[out_len++] = s;
+      used[s] = true;
+      primer_rows += tot[s];
+    }
+    return out_len;
+  }
+
+  __aicore__ inline void ComputeJohnsonOrder(GM_ADDR wire, int pitch, uint32_t target_rank, uint8_t order[13],
+                                             bool empty_first = true) {
+    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, 32 * 16);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+    hyper_multicore::moe_route::LoadReplicaColumns(
+        data, wire, 3 + static_cast<int32_t>(target_rank) * 13, 32, pitch, 13);
+    const auto raw = reinterpret_cast<const __ubuf__ int32_t *>(data.GetPhyAddr());
+    int32_t tot[13];
+    for (int s = 0; s < 13; ++s) {
+      int32_t sum = 0;
+      for (int src = 0; src < 32; ++src) {
+        sum += raw[src * 16 + s];
+      }
+      tot[s] = sum > 0 ? sum : 0;
+    }
+    // When empty_first=true (Forward Dispatch): empty -> home primer (ascending) -> home desc -> guest desc.
+    // When empty_first=false (Forward Combine): all non-empty desc -> empty last.
+    if (!empty_first) {
+      OrderCombineSlots(tot, order);
+      return;
+    }
+    bool used[13] = {};
+    int out_len = OrderDispatchPrimer(tot, used, order);
+    // Emit remaining HOME slots descending, then remaining GUEST slots descending.
+    for (int group = 0; group < 2; ++group) {
+      const int lo = group == 0 ? 0 : 8;
+      const int hi = group == 0 ? 8 : 13;
+      uint8_t rest[8];
+      int n_rest = 0;
+      for (int s = lo; s < hi; ++s) {
+        if (!used[s]) rest[n_rest++] = static_cast<uint8_t>(s);
+      }
+      OrderByRows(rest, n_rest, tot, false);
+      for (int i = 0; i < n_rest; ++i) {
+        order[out_len++] = rest[i];
+        used[rest[i]] = true;
+      }
+    }
+  }
+
+  __aicore__ inline bool SortedDispatchEnabled(const WorkerQueue &view, uint32_t split) {
+    const auto launch = Launch();
+    return launch->replica_operands == 8 && launch->route_event && launch->ep == 32 &&
+           launch->experts == 416 && view.stride == 1 && view.begin < split &&
+           worker_id_ % VECTOR_WORKER_STRIDE == 1;
+  }
+
+  __aicore__ inline bool IsDispatchHead(const TaskDesc &desc) {
+    return desc.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL && desc.dependent_event == 0 &&
+           desc.outputs[0].input_position != MulticoreMx::MX_FORWARD_COMBINE_OUTPUT;
+  }
+
+  __aicore__ inline bool DispatchLayout(const WorkerQueue &view, uint32_t split, uint32_t &frags,
+                                      uint32_t &peer, uint32_t &slot7) {
+    TaskDesc first_desc;
+    LoadTaskDescriptor(GetTaskIndex(view.begin), first_desc);
+    if (!IsDispatchHead(first_desc) || first_desc.task_split_num % 416 != 0) return false;
+    frags = first_desc.task_split_num / 416;
+    if (frags < 1 || frags > 2 || view.begin + 13 * frags > split) return false;
+    peer = (first_desc.task_index / frags) / 13;
+    if (peer >= 32 || first_desc.task_index % (13 * frags) != 0) return false;
+    TaskDesc probe;
+    LoadTaskDescriptor(GetTaskIndex(view.begin + 7 * frags), probe);
+    if (!IsDispatchHead(probe) || probe.task_split_num != first_desc.task_split_num) return false;
+    slot7 = (probe.task_index / frags) % 13;
+    return (probe.task_index / frags) / 13 == peer && probe.task_index % frags == 0 &&
+           (slot7 == 12 || slot7 == 7);
+  }
+
+  struct CombineSlots {
+    uint32_t start[13] = {};
+    uint8_t length[13] = {};
+  };
+
+  __aicore__ inline bool BuildCombineSlots(CombineSlots &slots, uint32_t begin, uint32_t remaining,
+                                           uint32_t peer, uint32_t first, uint32_t frags,
+                                           const uint8_t *base_order) {
+    const uint32_t rank = Launch()->rank;
+    if (peer == rank) {
+      if (remaining == 6 * frags + 1 && first == base_order[7]) {
+        FillCombineSlots(slots, begin, frags, base_order, 7, 4);
+        return true;
+      }
+      if (remaining != 13 * frags + 1 || first != 0) return false;
+    } else {
+      if (first != 0) return false;
+      if (remaining != 13 * frags) {
+        // Partner lanes own the matching self-Combine immediately after each remote PUT.
+        const uint32_t partner = peer ^ rank;
+        if (partner < 4 || partner > 7) return false;
+        const uint32_t group = partner - 4;
+        if (remaining != (13U + (group < 3 ? 2U : 1U)) * frags) return false;
+        FillCombineSlots(slots, begin, frags, base_order, 0, group);
+        return true;
+      }
+    }
+    FillCombineSlots(slots, begin, frags, base_order, 0, 4);
+    return true;
+  }
+
+  __aicore__ inline void FillCombineSlots(CombineSlots &slots, uint32_t begin, uint32_t frags,
+                                         const uint8_t *order, int first, uint32_t partner_group) {
+    uint32_t cursor = begin;
+    for (int pos = first; pos < 13; ++pos) {
+      const uint8_t slot = order[pos];
+      const uint32_t length = slot < 7 && (slot & 3U) == partner_group ? 2U * frags : frags;
+      slots.start[slot] = cursor;
+      slots.length[slot] = static_cast<uint8_t>(length);
+      cursor += length;
+    }
+  }
+
+  __aicore__ inline void RunCombineSlots(const CombineSlots &slots, const uint8_t *cmb_order, DeviceDiagnosticMode mode,
+                                        CycleTraceRecorder &recorder) {
+        TaskId slot_head_tid[13] = {};
+        uint16_t done_mask = 0;
+        int remaining = 0;
+        for (int s = 0; s < 13; ++s) {
+          if (slots.length[s] == 0) {
+            done_mask |= static_cast<uint16_t>(1U << s);
+          } else {
+            slot_head_tid[s] = GetTaskIndex(slots.start[s]);
+            ++remaining;
+          }
+        }
+    #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+        constexpr int64_t kPollCycles = SYSTEM_CYCLES_PER_US;
+    #else
+        constexpr int64_t kPollCycles = EVENT_REFRESH_TIME_UNIT_CYCLES;
+    #endif
+        while (remaining > 0) {
+          bool progressed = false;
+          for (int i = 0; i < 13; ++i) {
+            const uint8_t s = cmb_order[i];
+            if (done_mask & static_cast<uint16_t>(1U << s)) continue;
+            if (IsQueuedTaskReady(slot_head_tid[s])) {
+              for (uint8_t k = 0; k < slots.length[s]; ++k) {
+                ExecuteTask(GetTaskIndex(slots.start[s] + k), mode, recorder);
+              }
+              done_mask |= static_cast<uint16_t>(1U << s);
+              --remaining;
+              progressed = true;
+              break;
+            }
+          }
+          if (!progressed) {
+            const int64_t until = AscendC::GetSystemCycle() + kPollCycles;
+            while (AscendC::GetSystemCycle() < until) {}
+          }
+        }
+  }
+
+  __aicore__ inline uint32_t TrySortedCombine(uint32_t comb_begin, uint32_t split, uint32_t peer, uint32_t frags,
+                                            const uint8_t *base_order, GM_ADDR wire, int pitch,
+                                            DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    const uint32_t rem = split - comb_begin;
+    if (rem == 0) return comb_begin;
+    TaskDesc comb_desc;
+    LoadTaskDescriptor(GetTaskIndex(comb_begin), comb_desc);
+    if (comb_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
+        comb_desc.outputs[0].input_position != MulticoreMx::MX_FORWARD_COMBINE_OUTPUT ||
+        comb_desc.task_split_num != 416U * frags ||
+        (comb_desc.extra_value_1 & 0xC0U) != 0 ||
+        (comb_desc.task_index % frags) != 0) {
+      return comb_begin;
+    }
+    const uint32_t c_slot0 = (comb_desc.task_index / frags) % 13;
+    CombineSlots slots;
+    if (!BuildCombineSlots(slots, comb_begin, rem, peer, c_slot0, frags, base_order)) return comb_begin;
+    const uint32_t rank = Launch()->rank;
+    uint8_t cmb_order[13];
+    ComputeJohnsonOrder(wire, pitch, rank, cmb_order, false);
+    RunCombineSlots(slots, cmb_order, mode, recorder);
+    // The local queue keeps its final termination task.
+    return split - static_cast<uint32_t>(peer == rank);
+  }
+
+  __aicore__ inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
+                                                  CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    const bool sort_dsp = (launch->route_mask & MulticoreMx::MX_SORT_FWD_DISPATCH) != 0;
+    const bool sort_cmb = (launch->route_mask & MulticoreMx::MX_SORT_FWD_COMBINE) != 0;
+    if ((!sort_dsp && !sort_cmb) || !SortedDispatchEnabled(view, split)) return view.begin;
+    uint32_t frags = 0, peer = 0, slot7 = 0;
+    if (!DispatchLayout(view, split, frags, peer, slot7)) return view.begin;
+    static constexpr uint8_t kRotatedOrder[13] = {0, 1, 2, 3, 4, 5, 6, 12, 7, 8, 9, 10, 11};
+    static constexpr uint8_t kNaturalOrder[13] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const uint8_t *base_order = (slot7 == 12) ? kRotatedOrder : kNaturalOrder;
+    TaskId slot_tids[13][2];
+    for (int pos = 0; pos < 13; ++pos) {
+      const uint8_t s = base_order[pos];
+      for (uint32_t f = 0; f < frags; ++f) {
+        slot_tids[s][f] = GetTaskIndex(view.begin + static_cast<uint32_t>(pos) * frags + f);
+      }
+    }
+    int pitch = 0;
+    GM_ADDR wire = MulticoreMx::route::IndexedReplicaRoute::WireTable(launch, input_list[36], pitch);
+    uint8_t dsp_order[13];
+    if (sort_dsp) {
+      ComputeJohnsonOrder(wire, pitch, peer, dsp_order, true);
+    } else {
+      for (int i = 0; i < 13; ++i) dsp_order[i] = base_order[i];
+    }
+    for (int i = 0; i < 13; ++i) {
+      const uint8_t s = dsp_order[i];
+      for (uint32_t f = 0; f < frags; ++f) {
+        ExecuteTask(slot_tids[s][f], mode, recorder);
+      }
+    }
+    const uint32_t comb_begin = view.begin + 13 * frags;
+    if (!sort_cmb) return comb_begin;
+    return TrySortedCombine(comb_begin, split, peer, frags, base_order, wire, pitch, mode, recorder);
   }
 
   __aicore__ __attribute__((noinline)) void PrepareRoute(bool overlap_ready, bool profile,
@@ -247,7 +586,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (profile) recorder.Record(0x10019, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
     start = profile ? recorder.Now() : 0;
     if (launch->replica_operands) {
-      PrepareReplicaRoute(exchange, local, lane, lanes, owner);
+      PrepareReplicaRoute(exchange, local, lane, lanes);
     } else {
       exchange.Build(local.args[MulticoreMx::ROUTE_OFFSETS], local.args[MulticoreMx::ROUTE_SIZES], launch,
                      local.slots / local.topk, lane, lanes, local.ranges);
@@ -259,6 +598,68 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       }
     }
     if (profile) recorder.Record(0x10018, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+  }
+
+  __aicore__ inline __attribute__((noinline)) void AddSharedOutputInPlace(
+      GM_ADDR output, GM_ADDR shared_out, int64_t first, int64_t length, int64_t hidden,
+      uint32_t ub_bytes) {
+    if (length <= 0 || hidden <= 0) return;
+    const uint64_t begin = static_cast<uint64_t>(first) * static_cast<uint64_t>(hidden);
+    const uint64_t elems = static_cast<uint64_t>(length) * static_cast<uint64_t>(hidden);
+    MulticoreMx::AddResidualBf16InPlace(output, shared_out, begin, begin + elems, ub_bytes);
+  }
+
+  __aicore__ inline bool TryGatherSharedRows(uint32_t order, uint32_t output, uint64_t rows,
+                                           int64_t first, int64_t length) {
+#ifdef HMC_MX_ORDERED_SHARED_GATHER
+    using MulticoreMx::MX_FORWARD_COMBINE_OUTPUT;
+    const auto launch = Launch();
+    const uint32_t other = (launch->shared_output_fuse & 0xFFU) - 1U;
+    const uint32_t event = launch->shared_output_fuse >> 8;
+    const uint64_t top_k = launch->unpermute_top_k;
+    if (launch->version != MulticoreMx::MX_INDEXED_MXFP8_PUSH_VERSION || !launch->route_event ||
+        !event || event >= runtime_event_capacity ||
+        !MulticoreMx::Restore::CanGatherOrderedShared(launch, input_list, rows, top_k,
+            MX_FORWARD_COMBINE_OUTPUT, order, other, output) || !IsEventReady(event)) {
+      return false;
+    }
+    // A late shared producer can overlap the original unpermute. Keep its dependency barrier.
+    WaitForDependency(event, 1);
+    const MulticoreMx::Restore::TokenRange range{static_cast<uint32_t>(launch->hidden), static_cast<uint32_t>(top_k),
+        static_cast<uint32_t>(rows * top_k), static_cast<uint32_t>(first), static_cast<uint32_t>(length)};
+    MulticoreMx::Restore::Gather<true, true>(input_list[MX_FORWARD_COMBINE_OUTPUT], input_list[order],
+                                             input_list[other], input_list[output], range);
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  __aicore__ inline bool FinishOrderedRows(uint32_t mapping, uint32_t output, uint64_t rows,
+                                          int64_t first, int64_t length) {
+    const auto launch = Launch();
+    const auto input = input_list[MulticoreMx::MX_FORWARD_COMBINE_OUTPUT];
+    const uint64_t hidden = launch->hidden, top_k = launch->unpermute_top_k;
+    const uint64_t token_bytes = hidden * sizeof(bfloat16_t);
+    const auto span = launch->reduction_span;
+    const auto order = mapping - 1 - (launch->route_event ? MulticoreMx::ROUTE_OPERANDS : 0);
+    if (!TryGatherSharedRows(order, output, rows, first, length)) {
+      MulticoreMx::UnpermuteTokensExpertOrder(input, input_list[order], input_list[output], rows,
+                                             hidden, top_k, launch->unpermute_ub_bytes, first, length, span);
+      if (launch->shared_output_fuse != 0) {
+        const uint32_t shared_slot = (launch->shared_output_fuse & 0xFFU) - 1U;
+        const uint32_t shared_event = launch->shared_output_fuse >> 8;
+        if (shared_slot >= launch->buffer_count || shared_event >= runtime_event_capacity ||
+            launch->buffer_bytes[shared_slot] != rows * token_bytes) {
+          AscendC::Trap();
+          return false;
+        }
+        WaitForDependency(shared_event, 1);
+        AddSharedOutputInPlace(input_list[output], input_list[shared_slot], first, length, hidden,
+                               launch->unpermute_ub_bytes);
+      }
+    }
+    return true;
   }
 
   __aicore__ __attribute__((noinline)) void ProcessEpilogue(DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
@@ -294,11 +695,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const uint64_t start = profile ? recorder.Now() : (sparse ? recorder.Stamp() : 0);
     const auto input = input_list[MX_FORWARD_COMBINE_OUTPUT];
     if (span) {
-      const auto order = mapping - 1 - (launch->route_event ? MulticoreMx::ROUTE_OPERANDS : 0);
       const int64_t first = worker_id_ * blocks.factor;
       const int64_t length = worker_id_ + 1 == blocks.count ? rows - first : blocks.factor;
-      MulticoreMx::UnpermuteTokensExpertOrder(input, input_list[order], input_list[output], rows,
-                                             hidden, top_k, launch->unpermute_ub_bytes, first, length, span);
+      if (!FinishOrderedRows(mapping, output, rows, first, length)) return;
     } else {
       UnpermuteTokens(input, input_list[mapping], input_list[output], rows, hidden, top_k,
                       launch->unpermute_ub_bytes, blocks);
@@ -309,6 +708,208 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     } else if (sparse) {
       recorder.RecordSparse(stage, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Stamp());
     }
+  }
+#endif
+
+#if defined(HMC_MX_INDEXED_FORWARD) && defined(__DAV_CUBE__)
+  static constexpr uint32_t kSortedWaves = 4;
+
+  struct SortedProjection {
+    TaskId tasks[13][kSortedWaves] = {};
+    uint8_t count[13] = {};
+    uint8_t done[13] = {};
+    bool ready[5] = {};
+    uint64_t flags = 0;
+  };
+
+  struct SortedCube {
+    SortedProjection up;
+    SortedProjection down;
+    TaskId shared_up = 0;
+    TaskId shared_down = 0;
+    bool shared_done = true;
+    uint64_t epoch = 0;
+    int64_t rows[13] = {};
+    uint8_t order[13] = {};
+  };
+
+  __aicore__ inline bool FindSharedCube(const WorkerQueue &view, uint32_t split, SortedCube &cube) {
+    if (view.end == split) return true;
+    if (view.end - split != 2) return false;
+    cube.shared_up = GetTaskIndex(split);
+    cube.shared_down = GetTaskIndex(split + 1);
+    TaskDesc up, down;
+    LoadTaskDescriptor(cube.shared_up, up);
+    LoadTaskDescriptor(cube.shared_down, down);
+    cube.shared_done = false;
+    return up.task_type == TaskType::TASK_MX_BMM && down.task_type == TaskType::TASK_MX_BMM;
+  }
+
+  __aicore__ inline bool IndexCubeProjections(const WorkerQueue &view, uint32_t split, SortedCube &cube) {
+    for (uint32_t idx = view.begin; idx < split; ++idx) {
+      const TaskId tid = GetTaskIndex(idx);
+      TaskDesc task;
+      LoadTaskDescriptor(tid, task);
+      if (task.task_type != TaskType::TASK_MX_GMM) return false;
+      const uint32_t slot = (task.task_index / 32U) % 13U;
+      const uint32_t pos = task.inputs[1].input_position;
+      if (pos == 5U || pos == 29U) {
+        if (cube.up.count[slot] >= kSortedWaves) return false;
+        cube.up.tasks[slot][cube.up.count[slot]++] = tid;
+      } else if (pos == 9U || pos == 31U) {
+        if (cube.down.count[slot] >= kSortedWaves) return false;
+        cube.down.tasks[slot][cube.down.count[slot]++] = tid;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  __aicore__ inline bool BindCubeWeights(SortedCube &cube) {
+    const auto launch = Launch();
+    if (launch->buffer_bytes[MulticoreMx::kIndexedForwardWeightPort] != sizeof(MulticoreMx::MxWeightReady)) {
+      return false;
+    }
+    const auto info = reinterpret_cast<const __gm__ MulticoreMx::MxWeightReady *>(
+        input_list[MulticoreMx::kIndexedForwardWeightPort]);
+    cube.epoch = info->epoch;
+    cube.up.flags = info->ready[0];
+    cube.down.flags = info->ready[1];
+    return cube.epoch > 0 && cube.epoch <= INT32_MAX && info->home == 8 && info->slots == 5 &&
+           cube.up.flags != 0 && cube.down.flags != 0;
+  }
+
+  __aicore__ inline void WaitSortedPoll() {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    constexpr int64_t kPollCycles = SYSTEM_CYCLES_PER_US;
+#else
+    constexpr int64_t kPollCycles = EVENT_REFRESH_TIME_UNIT_CYCLES;
+#endif
+    const int64_t until = AscendC::GetSystemCycle() + kPollCycles;
+    while (AscendC::GetSystemCycle() < until) {}
+  }
+
+  __aicore__ inline void PrepareSortedCube(SortedCube &cube, DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    if (!cube.shared_done) ExecuteTask(cube.shared_up, mode, recorder);
+    while (!IsEventReady(launch->route_event + 6)) {
+      if (!cube.shared_done && IsQueuedTaskReady(cube.shared_down)) {
+        ExecuteTask(cube.shared_down, mode, recorder);
+        cube.shared_done = true;
+      } else {
+        WaitSortedPoll();
+      }
+    }
+    OrderCubeSlots(cube.rows, cube.order);
+  }
+
+  __aicore__ inline void OrderCubeSlots(int64_t *rows, uint8_t *cube_order) {
+    AscendC::GlobalTensor<int64_t> groups;
+    groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(input_list[6]), 13);
+    int64_t prev = 0;
+    for (int s = 0; s < 13; ++s) {
+      AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                        AscendC::DcciDst::CACHELINE_OUT>(groups[s]);
+      const int64_t cur = groups.GetValue(s);
+      rows[s] = cur > prev ? cur - prev : 0;
+      prev = cur;
+    }
+    int out_len = 0;
+    uint8_t non_empty[13];
+    int n_ne = 0;
+    for (int s = 0; s < 13; ++s) {
+      if (rows[s] == 0) cube_order[out_len++] = static_cast<uint8_t>(s);
+      else non_empty[n_ne++] = static_cast<uint8_t>(s);
+    }
+    for (int i = 1; i < n_ne; ++i) {
+      const uint8_t cur = non_empty[i];
+      const int64_t cur_rows = rows[cur];
+      int j = i - 1;
+      while (j >= 0 && rows[non_empty[j]] < cur_rows) {
+        non_empty[j + 1] = non_empty[j];
+        --j;
+      }
+      non_empty[j + 1] = cur;
+    }
+    for (int i = 0; i < n_ne; ++i) cube_order[out_len++] = non_empty[i];
+  }
+
+  __aicore__ inline TaskId ReadyProjection(SortedProjection &projection, uint8_t slot, const SortedCube &cube) {
+    const uint8_t next = projection.done[slot];
+    if (next >= projection.count[slot]) return UINT32_MAX;
+    const TaskId tid = projection.tasks[slot][next];
+    if (!IsQueuedTaskReady(tid)) return UINT32_MAX;
+    if (slot < 8 || cube.rows[slot] == 0) return tid;
+    const uint8_t guest = slot - 8;
+    if (!projection.ready[guest]) {
+      projection.ready[guest] = MulticoreMx::IsMxWeightPartsReady(projection.flags, guest, cube.epoch);
+    }
+    return projection.ready[guest] ? tid : UINT32_MAX;
+  }
+
+  __aicore__ inline TaskId PickCubeTask(SortedCube &cube, uint8_t &slot, bool &down, bool &shared) {
+    shared = !cube.shared_done && IsQueuedTaskReady(cube.shared_down);
+    if (shared) return cube.shared_down;
+    for (int i = 0; i < 13; ++i) {
+      slot = cube.order[i];
+      TaskId tid = ReadyProjection(cube.down, slot, cube);
+      if (tid != UINT32_MAX) {
+        down = true;
+        return tid;
+      }
+      tid = ReadyProjection(cube.up, slot, cube);
+      if (tid != UINT32_MAX) {
+        down = false;
+        return tid;
+      }
+    }
+    return UINT32_MAX;
+  }
+
+  __aicore__ inline void RunSortedCube(SortedCube &cube, uint32_t count, DeviceDiagnosticMode mode,
+                                      CycleTraceRecorder &recorder) {
+    uint32_t remaining = count + (cube.shared_done ? 0U : 1U);
+    uint64_t idle_start = 0;
+    while (remaining > 0) {
+      uint8_t slot = 0;
+      bool down = false, shared = false;
+      const TaskId pick = PickCubeTask(cube, slot, down, shared);
+      if (pick == UINT32_MAX) {
+        if (isTaskProfileMode(mode) && idle_start == 0) idle_start = recorder.Now();
+        WaitSortedPoll();
+        continue;
+      }
+      if (isTaskProfileMode(mode) && idle_start != 0) {
+        TaskDesc desc;
+        getTaskDesc(runtimeConfigPtr, &desc, pick);
+        recorder.Record(0x10008, pick, desc.task_index, getTaskProfileOwnerId(runtimeConfigPtr, pick),
+                        idle_start, recorder.Now());
+        idle_start = 0;
+      }
+      ExecuteTask(pick, mode, recorder);
+      if (shared) cube.shared_done = true;
+      else if (down) ++cube.down.done[slot];
+      else ++cube.up.done[slot];
+      --remaining;
+    }
+  }
+
+  __aicore__ inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
+                                                  CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    if ((launch->route_mask & MulticoreMx::MX_SORT_FWD_CUBE) == 0 ||
+        launch->replica_operands != 8 || launch->route_event == 0 ||
+        launch->ep != 32 || launch->experts != 416 || view.stride != 1 || view.begin >= split) {
+      return view.begin;
+    }
+    SortedCube cube;
+    if (!FindSharedCube(view, split, cube) || !IndexCubeProjections(view, split, cube) || !BindCubeWeights(cube)) {
+      return view.begin;
+    }
+    PrepareSortedCube(cube, mode, recorder);
+    RunSortedCube(cube, split - view.begin, mode, recorder);
+    return view.end;
   }
 #endif
 
@@ -412,9 +1013,85 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
                                  launch, worker_id_);
       return;
     }
+#if defined(HMC_MX_INDEXED_FORWARD)
+    if (push_forward && task.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL &&
+        (task.extra_value_0 & kWaveCombineFlag)) {
+      ExecuteWaveCombine(task, launch);
+      return;
+    }
+#endif
 #endif
     MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, input_list[TILING_IDX], input_list[EVENT_IDX]);
   }
+
+#if defined(HMC_MX_INDEXED_FORWARD)
+  static constexpr uint32_t kWaveCombineFlag = 1U << 31;
+
+  __aicore__ inline bool ValidCombineSlice(const MulticoreMoE::TransferSlice &slice) {
+    return !slice.pull && slice.first % slice.hidden == 0 && slice.count % slice.hidden == 0 &&
+           slice.source >= 0 && slice.destination >= 0 && slice.source % slice.hidden == 0 &&
+           slice.destination % slice.hidden == 0;
+  }
+
+  __aicore__ inline bool ValidCombineWaves(const TaskDesc &task, uint32_t start, uint32_t count) {
+    return count >= 2 && count <= MulticoreMx::MX_GMM_WAVE_MAX && start + count <= runtime_event_capacity &&
+           MulticoreRuntime::GetShmemPairRole(task) == 0;
+  }
+
+  __aicore__ inline void ExecuteWaveCombine(const TaskDesc &task,
+                                            const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
+    namespace plane = hyper_multicore::shmem::data_plane;
+    const uint32_t wave_count = (task.extra_value_0 >> 24) & 0xFU;
+    const uint32_t down_wave_base = task.extra_value_0 & 0xFFFFFFU;
+    if (!ValidCombineWaves(task, down_wave_base, wave_count)) {
+      AscendC::Trap();
+      return;
+    }
+    (void)launch;
+    const auto route = MulticoreMoE::ResolveTransferRoute(task, input_list[TILING_IDX]);
+    const auto slice = MulticoreMoE::ResolveTransfer(task, input_list, route);
+    if (slice.count > 0) {
+      if (!ValidCombineSlice(slice)) {
+        AscendC::Trap();
+        return;
+      }
+      const int64_t local_experts = route.experts / route.ep;
+      const int64_t slot = (task.task_index / route.fragments) % local_experts;
+      AscendC::GlobalTensor<int64_t> groups;
+      groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(input_list[6]));
+      groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+      const int64_t slot_begin = slot == 0 ? 0 : groups.GetValue(slot - 1);
+      const int64_t slot_end = groups.GetValue(slot);
+      const int64_t src_row_begin = (slice.source + static_cast<int64_t>(slice.first)) / slice.hidden;
+      const int64_t src_row_end = src_row_begin + slice.count / slice.hidden;
+      if (slot_end < slot_begin || src_row_begin < slot_begin || src_row_end > slot_end) {
+        AscendC::Trap();
+        return;
+      }
+      const uint64_t slot_rows = static_cast<uint64_t>(slot_end - slot_begin);
+      for (uint32_t w = 0; w < wave_count; ++w) {
+        uint64_t rel_b = 0, rel_e = 0;
+        MulticoreMx::MxRowWaveSlice(slot_rows, w, wave_count, rel_b, rel_e);
+        const int64_t wb = slot_begin + static_cast<int64_t>(rel_b);
+        const int64_t we = slot_begin + static_cast<int64_t>(rel_e);
+        const int64_t lo = src_row_begin > wb ? src_row_begin : wb;
+        const int64_t hi = src_row_end < we ? src_row_end : we;
+        if (lo >= hi) continue;
+        // Wave 0 was already waited via task.dependent_event.
+        if (w > 0) WaitForDependency(down_wave_base + w, 1);
+        const uint64_t sub_first = slice.first + static_cast<uint64_t>(lo - src_row_begin) * slice.hidden;
+        const int64_t sub_count = (hi - lo) * slice.hidden;
+        auto dst = input_list[task.outputs[0].input_position] + (slice.destination + sub_first) * sizeof(bfloat16_t);
+        auto src = input_list[task.inputs[1].input_position] + (slice.source + sub_first) * sizeof(bfloat16_t);
+        MulticoreMoE::CompleteTokenPayload<bfloat16_t>(task, dst, src, sub_count, slice.peer, slice.engine, false);
+        MulticoreMoE::TransferProbability(task, input_list, sub_first, sub_count, slice.source, slice.destination,
+                                          slice.hidden, slice.peer, slice.engine, false);
+      }
+    }
+    plane::signal(reinterpret_cast<__gm__ int32_t *>(input_list[EVENT_IDX]) + task.trigger_event,
+                  1, plane::SignalOp::Add, slice.peer);
+  }
+#endif
 
   __aicore__ inline bool UsesIndexedDispatch(const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
 #if defined(HMC_MX_INDEXED_FORWARD)
@@ -1417,6 +2094,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   uint32_t wave_input_event_ = EVENT_INVALID_ID;
   uint32_t wave_dy_column_event_ = EVENT_INVALID_ID;
 #endif
+#ifdef HMC_MX_INDEXED_BACKWARD
+  bool home_only_ = false;
+#endif
   uint32_t wave_buffer_count_ = 0;
   bool wave_quantized_dy_ = false;
 };
@@ -1571,20 +2251,26 @@ __aicore__ inline void CheckMxPlacementDescriptor(const __gm__ MulticoreMx::MxLa
   }
 }
 
+__aicore__ inline bool HandleRouteAbort(__gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR events,
+                                       GM_ADDR runtime) {
+#ifdef HMC_MX_INDEXED_FORWARD
+  if (launch->version == MulticoreMx::MX_ROUTE_ABORT_VERSION) {
+#ifndef __DAV_CUBE__
+    if (AscendC::GetBlockIdx() == 1) MulticoreMx::route::Reject(launch, events, runtime);
+#endif
+    return true;
+  }
+#endif
+  return false;
+}
+
 template <bool Backward, bool Replica>
 __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR events,
                                      GM_ADDR diagnostic, GM_ADDR launch_metadata) {
   auto launch = reinterpret_cast<__gm__ MulticoreMx::MxLaunchDescriptor*>(launch_metadata);
   CheckMxPlacementDescriptor<Replica>(launch);
   const bool wave = launch->wave_buffer != 0;
-#ifdef HMC_MX_INDEXED_FORWARD
-  if (launch->version == MulticoreMx::MX_ROUTE_ABORT_VERSION) {
-#ifndef __DAV_CUBE__
-    if (AscendC::GetBlockIdx() == 1) MulticoreMx::route::Reject(launch, events, runtime);
-#endif
-    return;
-  }
-#endif
+  if (HandleRouteAbort(launch, events, runtime)) return;
   ValidateMxMoeLaunch<Backward>(launch, runtime);
   GM_ADDR inputs[MulticoreRuntime::MxTaskWorker::TILING_IDX + 1] = {};
   LoadMxInputs(launch, buffers, inputs);
@@ -1608,8 +2294,14 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
   constexpr bool home_only = false;
 #endif
 #ifndef __DAV_CUBE__
-  if (!home_only && launch->replica_operands && !launch->route_event)
+  if (!home_only && launch->replica_operands && !launch->route_event) {
+#ifdef HMC_MX_INDEXED_BACKWARD
+    if (hyper_multicore::shmem::cann::device::udma_qp_count() <= 5)
+      MulticoreMx::PrefetchMxReplicaWeights(inputs, launch, AscendC::GetBlockIdx(), true);
+#else
     MulticoreMx::PrefetchMxReplicaWeights(inputs, launch, AscendC::GetBlockIdx(), Backward);
+#endif
+  }
 #endif
   if (wave) {
     RunMxMoeTokenWave<Backward>(worker, launch, inputs);

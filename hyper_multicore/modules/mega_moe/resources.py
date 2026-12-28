@@ -230,7 +230,20 @@ class _MegaMoeExecutionResources:
         limit = self.workspace.event_experts or spec.num_experts
         if not spec.num_experts < experts <= limit or experts % spec.ep_size:
             raise ValueError("HotReplica route geometry exceeds the shared workspace")
-        return replace(spec, num_experts=experts)
+        entry = getattr(self, "_route_specs", None)
+        if entry is not None and entry[0] is spec:
+            cached = entry[1].get(experts)
+            if cached is not None:
+                return cached
+            cache = entry[1]
+        else:
+            cache = {}
+            self._route_specs = (spec, cache)
+        resolved = replace(spec, num_experts=experts)
+        if len(cache) >= 8:
+            cache.clear()
+        cache[experts] = resolved
+        return resolved
 
     def ensure_capacity(self, maximum_received_slots: int) -> None:
         """Submit a larger layout for the validated route.
@@ -338,7 +351,7 @@ class _MegaMoeExecutionResources:
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts", "auto_indexed_schedule",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "receive_percent",
-                  "hot_replica", "planner_key", "replica_bank", "recompute")
+                  "hot_replica", "planner_key", "replica_bank", "recompute", "indexed_defaults")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))
