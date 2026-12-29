@@ -757,6 +757,7 @@ def test_bf16_replica_indexed():
     batches = list(_replica_dispatch_batches(rank, peers, device))
     plain = MegaMoeTuningOptions(indexed_bf16=True, dispatch_mode="pull", route_mode="exact",
                                  fuse_route_metadata=False)
+    _check_segmented_restore(options, plain, rank, peers, device)
     for field in ("fuse_token_unpermute", "fuse_backward_epilogue"):
         _check_staged_switch(options, plain, roots[:2], batches, field)
     _check_staged_switch(options, replace(config, indexed_bf16=True), roots[:2], batches, "fuse_route_metadata")
@@ -782,6 +783,32 @@ def _check_dense_activation_tiles(options, config, rank, peers, device):
                   for shape in ((8, 512, 512), (8, 256, 512)))
     _check_dense_indexed({**options, "intermediate_size": 256},
                          replace(config, device_route_token_bound=rows), roots, [batch], False)
+
+
+def _check_segmented_restore(options, tuning, rank, peers, device):
+    """Expose the same FP32 cancellation in Y and dX, with segment shifts across tokens."""
+    numerics = replace(options["numerics_options"], token_reduction="expert_order_fp32")
+    roots, batch = _bf16_cancellation_case(rank, peers, device)
+    up, down = roots
+    x, ids, probs, dy, _ = batch
+    with torch.no_grad():
+        # The first channel has zero gate and unit derivative after multiplying
+        # by the value. The second produces SiLU(32) * 2 / 8 = 8 in BF16.
+        up[:, 1, 1], up[:, 1, 129] = 16, 1
+        terms = torch.tensor([2. ** 26, 0., -2. ** 26, 1.], device=device)
+        down[:4, 0, 0], down[:4, 1, 1] = terms * 8, terms / 8
+    with closing(MegaMoeExperts(**{**options, "numerics_options": numerics}, tuning_options=tuning)) as layer:
+        for tokens in (9, 13, 19):
+            hidden = x[:tokens]
+            y = layer(hidden, ids[:tokens], probs[:tokens], expert_weights=roots)
+            dx, = torch.autograd.grad(y, (hidden,), dy[:tokens])
+            cores = layer.bound_resources.spec.reduction_cores
+            span = (tokens * 8 + cores - 1) // cores
+            # The unit survives iff +A and -A cancel before adding it.
+            heads = span - torch.arange(tokens) * 8 % span
+            expected = ((heads >= 3) | (span == 1)).to(dtype=torch.bfloat16)
+            assert torch.equal(y[:, 1].cpu(), expected)
+            assert torch.equal(dx[:, 0].cpu(), expected)
 
 
 def _bf16_cancellation_case(rank, peers, device):

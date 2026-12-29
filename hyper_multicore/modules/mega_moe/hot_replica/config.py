@@ -139,7 +139,10 @@ def resolve_replica_receive_bound(spec: dict[str, Any], planner: HotReplicaPlann
     if isinstance(planner, MoonEPPlanner):
         rows = moon_receive_rows(tokens * top_k, home, spec["device_route_receive_factor"])
     else:
-        rows = receive_limit(spec["receive_percent"], tokens * top_k, 1)
+        # The planner's target may exceed 100% per peer. Replication moves
+        # assignments between ranks but cannot create additional routed rows.
+        slots = tokens * top_k
+        rows = min(receive_limit(spec["receive_percent"], slots, 1), slots * spec["ep_size"])
     if not 0 < rows <= 2**31 - _COMMUNICATION_SPLIT:
         raise ValueError("Replica receive capacity must fit INT32 after tile alignment")
     spec["max_receive_rows"] = rows

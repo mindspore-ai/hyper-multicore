@@ -13,9 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Test the indexed replica path with dense BF16 operands."""
+import weakref
 from contextlib import closing
 from dataclasses import replace
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
@@ -24,6 +26,7 @@ from hyper_multicore import (
     MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, MegaMoeRoutingOptions, SwiGLUParameters,
 )
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, MoonEPPlanner
+from hyper_multicore.modules.mega_moe.indexed.autograd import MXFP8ForwardState, execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.indexed.backend import _prepare_backward_runtime
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
@@ -118,6 +121,55 @@ def test_indexed_bf16_rejects_mixed_payload(options, field):
     options["tuning_options"] = replace(options["tuning_options"], **{field: "mxfp8"})
     with pytest.raises(ValueError, match="requires BF16 Dispatch"):
         MegaMoeExperts(**options)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["EOI", "EIO"])
+def test_indexed_weights_resolve_current_roots_and_restore_gradients(options, dtype, layout):
+    """A new unshard replaces both matrices between forward and backward."""
+    options["numerics_options"] = replace(options["numerics_options"], partial_weight_grad_dtype="float32")
+    options.update(hidden_size=128, intermediate_size=64)
+    x = torch.ones((3, 128), dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones((3, 8), requires_grad=True)
+    shapes = ((8, 128, 128), (8, 64, 128))
+    gradients = [torch.arange(plane[1] * plane[2]).reshape(plane[1:]).expand(plane).float() for plane in shapes]
+
+    def _orient(tensor):
+        return tensor.transpose(1, 2).contiguous() if layout == "EOI" else tensor
+
+    roots = tuple(torch.nn.Parameter(_orient(torch.zeros(shape, dtype=dtype))) for shape in shapes)
+
+    class Execution:
+        """Inspect both phases of the ordinary indexed binding."""
+
+        def forward(self, hidden: torch.Tensor, route: Any, router: torch.Tensor, first: Any,
+                    second: Any, retain: bool, shared: Any) -> MXFP8ForwardState:
+            """Inspect both compute views without retaining them for backward."""
+            assert route is None and router is probs and retain and shared is None
+            assert all(w.col_data.is_contiguous() and not w.col_data.count_nonzero() for w in (first, second))
+            return MXFP8ForwardState(hidden.clone(), (), None)
+
+        def backward(self, grad: torch.Tensor, saved: tuple, metadata: Any, first: Any,
+                     second: Any, shared: Any) -> tuple:
+            """Read refreshed roots and return nonuniform gradients in logical layout."""
+            assert not saved and metadata is None and shared is None
+            for w, root in zip((first, second), roots):
+                assert w.row_data.is_contiguous() and torch.equal(w.row_data, _orient(root).bfloat16())
+            return grad, torch.zeros_like(probs), *gradients, None
+
+    with closing(MegaMoeExperts(**options)) as layer:
+        with patch.object(torch.Tensor, "is_npu", new_callable=PropertyMock, return_value=True, create=True):
+            weights = layer._validate_tensors(x, roots)  # pylint: disable=protected-access
+        assert all(b.root is root for b, root in zip(weights.bindings, roots))
+        views = [weakref.ref(w.col_data) for w in weights.physical]
+        y = execute_mxfp8_experts(x, None, probs, weights, Execution())
+        del weights
+        assert all(view() is None for view in views)
+        for root, values in zip(roots, gradients):
+            with torch.no_grad():
+                root.copy_(_orient(values.to(dtype)))
+        for grad, values in zip(torch.autograd.grad(y.sum(), roots), gradients):
+            assert grad.dtype == dtype and torch.equal(grad, _orient(values.to(dtype)))
 
 
 def test_indexed_bf16_views():

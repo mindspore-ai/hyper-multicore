@@ -546,7 +546,7 @@ class MXFP8Execution:
                               prepare_launch, launch_graph, scope=scope)
             return
         stream = None
-        if not self.replica and runtime.spec.dispatch_mode == 'push':
+        if not self.replica:
             stream = self.resources.workspace.lease_stream
         launch = prepare_launch(buffers, runtime.runtime, events, runtime.spec, stream=stream)
         # Disabled diagnostics never read this binding, matching the BF16 adapter.
@@ -1009,4 +1009,4 @@ class MXFP8Execution:
             return (grad_hidden.reshape(metadata.hidden_shape), grad_probs.to(metadata.probs_dtype),
                     dw1, dw2, shared_grads)
         finally:
-            workspace.release(stream=workspace.lease_stream if not pull else None)
+            workspace.release(stream=None if self.replica and pull else workspace.lease_stream)

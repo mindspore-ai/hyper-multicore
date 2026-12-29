@@ -15,6 +15,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Shared error convergence, source leases and dynamic MX plan bounds."""
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import replace
 import struct
 from types import MethodType, SimpleNamespace
@@ -71,6 +72,42 @@ def test_framework_callbacks_use_existing_route_agreement():
         route_module._validate_route_flags([[0, 1, flags], [0, 1, 0]])
     # pylint: disable-next=protected-access
     route_module._validate_route_flags([[0, 1, flags], [0, 1, flags]])
+
+
+@pytest.mark.parametrize("hook", ["weight_grad_buffers", "routed_up_offload"])
+def test_invalid_callback_joins_exact_route(hook):
+    """Both the initial binding and a warm count exchange must reject one malformed hook."""
+    spec = SimpleNamespace(auto_tokens=True, num_experts=16)
+    resources = SimpleNamespace(spec=spec, heap_manager=SimpleNamespace(device=torch.device("cpu")))
+    x = torch.empty(1)
+    work = Mock()
+    with (patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=2),
+          closing(MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=16, top_k=8,
+                                 precision="mxfp8", preset=None)) as layer,
+          patch.object(layer, "_reject_execution_binding") as vote,
+          patch.object(torch, "npu", create=True) as npu,
+          patch.object(route_module, "_start_dynamic_gather", return_value=(x, work)) as gather):
+        # pylint: disable-next=protected-access
+        group = layer._resource_group
+        config = group.specification
+        assert not config["fuse_route_metadata"] and config["route_mode"] == "exact"
+        with pytest.raises(TypeError, match=hook) as cold:
+            layer(x, x, x, expert_weights=(), **{hook: 1})
+        vote.assert_called_once_with(cold.value)
+        gather.assert_not_called()
+        with patch.object(group, "resources", resources):
+            with pytest.raises(TypeError, match=hook):
+                layer(x, x, x, expert_weights=(), **{hook: 1})
+        vote.assert_called_once()
+        gather.assert_called_once()
+        work.wait.assert_called_once()
+        npu.current_stream.return_value.synchronize.assert_called_once()
+        payload, target = gather.call_args.args
+        assert target is spec and payload.shape == (19,) and payload.dtype == torch.int32
+        valid, invalid = [0, 1, 0], payload[:3].tolist()
+        for rows in ([valid, invalid], [invalid, valid], [invalid, invalid]):
+            with pytest.raises(ValueError, match="framework callback"):
+                route_module._validate_route_flags(rows)  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize("claim", [False, True, "capacity"])

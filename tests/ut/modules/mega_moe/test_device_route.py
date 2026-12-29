@@ -28,7 +28,11 @@ from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.indexed import fused_route
 from hyper_multicore.modules.mega_moe.indexed.backend import Resources
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.route import _prepare_device_metadata_route, _unpack_route_offsets
+from hyper_multicore.modules.mega_moe.route import (
+    _allocate_route_indices,
+    _prepare_device_metadata_route,
+    _unpack_route_offsets,
+)
 from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN
 from tests.ut.modules.mega_moe.test_preparation import specification, packed_metadata
@@ -650,9 +654,32 @@ def test_all_empty_exact_records_use_positive_address_bound(monkeypatch, mode):
     workspace = Mock(dispatch_indices=torch.empty(64, dtype=torch.int32))
     monkeypatch.setattr(route, "device_ub_bytes", lambda _: 192 * 1024)
     with patch.object(route.multicore_ops, "bounded_indexed_route", return_value=[]) as launch:
+        mapping, _, records, _ = _allocate_route_indices(
+            spec, ids, 128, workspace, pull=mode == "pull", needs_growth=False, early_source=True, stream=None)
         route._build_device_metadata(  # pylint: disable=protected-access
-            spec, wire, hidden, 0, 0, workspace, ids, probs, ids, True, mode == "pull",
-            False, True, None, 0, 0, 128)
+            spec, wire, hidden, 0, 0, ids, probs, mapping, records, mode == "pull", 0, 0, 128)
     assert launch.call_args.args[4:6] == (1, 0)
     assert launch.call_args.args[7].numel() == launch.call_args.args[8].numel() == 0
     assert not wire.count_nonzero()
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_exact_private_indices_do_not_publish_invalid_peer_counts(monkeypatch, mode):
+    """Only Push has local geometry before the readback. Neither mode can publish invalid rows."""
+    spec = replace(specification(mode), graph_kind="staged", fuse_token_permute=True, route_mode="exact")
+    hidden = torch.ones((3, spec.hidden_size), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+    wire = torch.tensor([[0, 3, 15, 3, 3, 0, 0], [0, 3, 15, 3, 4, 0, 0]], dtype=torch.int32)
+    caller, workspace, reserve = Mock(), Mock(), Mock()
+    monkeypatch.setattr(route, "_select_metadata_stream", lambda *_: (caller, False, caller, nullcontext(caller)))
+    monkeypatch.setattr(route, "_gather_device_route", lambda *_: (wire[0, 3:], wire, 0, None))
+    with (patch.object(route, "_allocate_route_indices", wraps=_allocate_route_indices) as allocate,
+          patch.object(route, "_build_device_metadata") as submit,
+          patch.object(route, "_publish_indexed_records") as publish):
+        with pytest.raises(RuntimeError, match="actual distinct Top-K routes"):
+            _prepare_device_metadata_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, reserve)
+    assert allocate.call_count == int(mode == "push")
+    assert not workspace.mock_calls
+    reserve.assert_not_called()
+    submit.assert_not_called()
+    publish.assert_not_called()

@@ -26,7 +26,8 @@ from hyper_multicore.torch import ops as multicore_ops
 from ..route import (
     PreparedTopKRoute, _RouteSummary, _INVALID_ROUTE_INPUT_MASK, _can_fuse_count, _upload_route_tensor,
     _dynamic_route_payload, _dynamic_summary, _indexed_records, _permute_and_count, _permute_dynamic_pull,
-    _permute_topk_input, _permute_topk_input_out, _route_counts_mask, _start_dynamic_gather, _unpack_route_offsets,
+    _permute_topk_input, _permute_topk_input_out, _reject_route_input, _route_counts_mask,
+    _start_dynamic_gather, _unpack_route_offsets,
 )
 from ..spec import MegaMoeSpec, _route_plan_tokens
 from .pool import release_bank
@@ -177,17 +178,7 @@ class DevicePlacement(ABC):
         a malformed input must still supply a failed header to the same gather.
         No weight publication or workspace lease is needed on this rank.
         """
-        spec, device = self.route_spec, self.parent.heap_manager.device
-        with torch.inference_mode(False), torch.no_grad():
-            try:
-                payload = torch.zeros(spec.num_experts + 3, dtype=torch.int32, device=device)
-                payload[0] = 1
-                gathered, work = _start_dynamic_gather(payload, spec)
-                if work is not None:
-                    work.wait()
-                torch.npu.current_stream(gathered.device).synchronize()
-            except RuntimeError as device_error:
-                raise error from device_error
+        _reject_route_input(self.route_spec, self.parent.heap_manager.device, error)
 
     def _count_push(self, hidden, ids, supplied_counts, mask):
         """Use a single permutation and histogram launch when local Push input allows it."""

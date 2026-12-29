@@ -682,8 +682,11 @@ _INVALID_TOPK_MASK = 1 << 11
 
 
 _SHARED_TILING_ERROR_MASK = 1 << 16
+# Bits 19 and 20 carry shared gradient participation in the replica planner.
+_INVALID_CALLBACK_MASK = 1 << 21
 _INVALID_ROUTE_INPUT_MASK = (
     _INVALID_WEIGHT_MASK | _INVALID_COUNTS_MASK | _INVALID_TOPK_MASK | _SHARED_TILING_ERROR_MASK
+    | _INVALID_CALLBACK_MASK
 )
 _INDEXED_SOURCE_MASK = 1 << 14
 _MXFP8_SOURCE_MASK = 1 << 15
@@ -699,6 +702,8 @@ def _reject_invalid_route_inputs(flags: list[int]) -> None:
     failed = [rank for rank, flag in enumerate(flags) if flag & _SHARED_TILING_ERROR_MASK]
     if failed:
         raise _SharedTilingError(f"Shared expert tiling failed on EP ranks {failed}")
+    if any(flag & _INVALID_CALLBACK_MASK for flag in flags):
+        raise ValueError("Invalid MegaMoE framework callback on an EP rank")
     if any(flag & _INVALID_WEIGHT_MASK for flag in flags):
         raise ValueError("expert weights do not match the bound layout on all EP ranks")
     if any(flag & _INVALID_TOPK_MASK for flag in flags):
@@ -786,7 +791,13 @@ def _summarize_host_route(raw: list[list[int]], spec: MegaMoeSpec) -> _RouteSumm
     ]
     rows = [row[:3] + [sum(values), min(values), max(values), load] for row, values, load in zip(raw, counts, loads)]
     start = spec.rank_id * local
-    active = all(sum(row[expert] for row in counts) > 0 for expert in range(start, start + local))
+    # Each count must be nonnegative (checked below). Activity needs only one
+    # contributing source per local expert, without summing remote expert columns.
+    if spec.ep_size == 1:
+        active = rows[0][4] > 0
+    else:
+        columns = zip(*(values[start:start + local] for values in counts))
+        active = all(map(any, columns))
     return _summarize_dynamic_rows(rows, spec, all_experts_active=active)
 
 
@@ -862,7 +873,8 @@ class _PendingDeviceRoute:
         return summary, None, metadata
 
 
-def _start_prepared_device_route(payload: torch.Tensor, spec: MegaMoeSpec) -> _PendingDeviceRoute | None:
+def _start_prepared_device_route(payload: torch.Tensor, spec: MegaMoeSpec,
+                                 stream: Any = None) -> _PendingDeviceRoute | None:
     """Enqueue fused metadata and D2H without waiting for Host consumption."""
     ub = _packed_route_ub(payload, spec, header=3)
     if ub is None:
@@ -871,7 +883,7 @@ def _start_prepared_device_route(payload: torch.Tensor, spec: MegaMoeSpec) -> _P
     host = torch.empty_like(summary_device, device="cpu", pin_memory=True)
     host.copy_(summary_device, non_blocking=True)
     ready = torch.npu.Event()
-    ready.record(torch.npu.current_stream(payload.device))
+    ready.record(stream if stream is not None else torch.npu.current_stream(payload.device))
     # These are views into this invocation's output, not cached route contents.
     metadata = _unpack_route_offsets(offsets, sizes, spec, 1)
     return _PendingDeviceRoute(metadata, host, ready, (offsets, sizes))
@@ -1079,6 +1091,24 @@ def _start_dynamic_gather(payload: torch.Tensor, spec: MegaMoeSpec) -> tuple[tor
     return gathered, work
 
 
+def _reject_route_input(spec: MegaMoeSpec, device, error: Exception, *, invalid_callback: bool = False) -> None:
+    """Match the bound peers' count exchange without acquiring a workspace or publishing weights."""
+    with torch.inference_mode(False), torch.no_grad():
+        try:
+            dtype = torch.int32 if spec.auto_tokens else torch.int64
+            payload = torch.zeros(spec.num_experts + 3, dtype=dtype, device=device)
+            if invalid_callback:
+                payload[2] = _INVALID_CALLBACK_MASK
+            else:
+                payload[0] = 1
+            gathered, work = _start_dynamic_gather(payload, spec)
+            if work is not None:
+                work.wait()
+            torch.npu.current_stream(gathered.device).synchronize()
+        except RuntimeError as device_error:
+            raise error from device_error
+
+
 def _resolve_dynamic_permutation(
     hidden_states: torch.Tensor, topk_ids: torch.Tensor, spec: MegaMoeSpec,
     workspace: MegaMoeWorkspace | None, permuted: tuple | None, invalid: bool,
@@ -1233,22 +1263,27 @@ def _indexed_records(ids, probabilities, spec, ub_bytes, wire, workspace, tokens
     return mapping, records, order, layout
 
 
-def _build_device_metadata(spec, gathered, hidden, tokens, maximum, workspace, flat_ids, probabilities,
-                           mapping, indexed_dispatch, pull, needs_growth,
-                           single_stream, stream, scratch_bytes, push_wave_rows, token_bound):
-    """Submit the metadata kernel and retain optional indexed record storage."""
-    index_storage = index_bounds = None
+def _allocate_route_indices(spec, flat_ids, token_bound, workspace, *, pull, needs_growth, early_source, stream):
+    """Push uses private local indices. Pull also needs the agreed source bound and workspace owner."""
+    mapping, layout = _indexed_mapping(spec, flat_ids, token_bound)
+    if mapping is None:
+        return None, None, None, None
+    storage, bounds = _prepare_indexed_route_records(
+        workspace, spec, logical_rows=token_bound * spec.top_k if pull and token_bound else flat_ids.numel(),
+        pull=pull, needs_growth=needs_growth, caller_stream=early_source, stream=stream, device=flat_ids.device,
+    )
+    return mapping, layout, storage, bounds
+
+
+def _build_device_metadata(spec, gathered, hidden, tokens, maximum, flat_ids, probabilities,
+                           mapping, index_storage, pull, scratch_bytes, push_wave_rows, token_bound):
+    """Submit metadata only after validating exact counts and allocating the required indices."""
     # The device validates every destination against the same bound.
     # All-empty exact routes have zero live rows, but the native address
     # bound must be positive. Preserve zero tokens and the original counts.
     args = (gathered, spec.rank_id, device_ub_bytes(hidden.device.index), spec.hidden_size,
             max(1, maximum), tokens, spec.top_k)
-    if indexed_dispatch:
-        index_storage, index_bounds = _prepare_indexed_route_records(
-            workspace, spec, logical_rows=token_bound * spec.top_k if pull and token_bound else flat_ids.numel(),
-            pull=pull, needs_growth=needs_growth, caller_stream=single_stream,
-            stream=stream, device=hidden.device,
-        )
+    if mapping is not None:
         views = _build_indexed_records(
             spec, args, flat_ids, probabilities, mapping, index_storage, pull, push_wave_rows,
             token_bound or 0, bool(spec.reduction_cores), scratch_bytes)
@@ -1258,7 +1293,7 @@ def _build_device_metadata(spec, gathered, hidden, tokens, maximum, workspace, f
         launch_scratch = views.pop()
     else:
         views, launch_scratch = multicore_ops.bounded_route(*args), None
-    return views, launch_scratch, index_storage, index_bounds
+    return views, launch_scratch
 
 
 def _publish_indexed_records(workspace, pull, index_storage, index_bounds, push_wave_rows, rows, caller):
@@ -1281,15 +1316,13 @@ def _bind_metadata_views(views, capacity, tokens, plan_tokens, hidden_size, summ
     for buffer in (views[0], views[2], *spatial_buffers):
         if buffer is not None:
             buffer.record_stream(caller)
-    metadata = _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size)
-    if summary is not None:
-        metadata = metadata.with_active_experts(summary.all_experts_active, tokens, plan_tokens)
-    return metadata
+    active = summary is not None and summary.all_experts_active
+    return _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size, active=active)
 
 
-def _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size):
-    """Interpret the native row planes followed by optional element planes."""
-    geometry = (capacity, tokens, plan_tokens)
+def _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size, *, active=False):
+    """Bind the same current geometry to the row and optional element planes."""
+    geometry = (capacity, tokens, plan_tokens, active)
     elements = (None if hidden_size == 1 else
                 (hidden_size, RouteMetadata(*views[7:], *geometry)))
     return RouteMetadata(*views[:7], *geometry, _elements=elements)
@@ -1298,10 +1331,9 @@ def _metadata_from_views(views, capacity, tokens, plan_tokens, hidden_size):
 def _read_exact_capacity(gathered, spec):
     """Read exact receive and source capacities before allocating local workspace."""
     summary, _ = _read_dynamic_route(gathered, spec)
-    capacity, plan_tokens, maximum = summary[:3]
-    if maximum > (2**31 - 1) // spec.hidden_size:
+    if summary.maximum > (2**31 - 1) // spec.hidden_size:
         raise RuntimeError("MegaMoE receive capacity exceeds native INT32 size limits")
-    return summary, plan_tokens, maximum, capacity
+    return summary
 
 
 def _gather_device_route(hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream,
@@ -1352,15 +1384,20 @@ def _prepare_metadata_consumers(stream, invalid_preparation, needs_growth, prepa
 
 def _select_metadata_stream(hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
                              exact, needs_growth, invalid_preparation):
-    """Choose the bounded caller-stream path or use the side stream before allocating."""
+    """Return the caller, early source permission, known launch stream and preparation scope."""
     caller = torch.npu.current_stream(hidden.device)
-    single_stream = not exact and spec.ep_size > 1 and not needs_growth and not invalid_preparation
-    stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
+    # Exact indexed routing must read the gathered capacity before preparing the
+    # source. No independent permutation runs alongside that exchange.
+    if (exact and spec.fuse_token_permute and spec.precision == "bf16" and not invalid_preparation
+            and hidden.device.type == "npu" and hidden.device.index == torch.npu.current_device()):
+        return caller, False, caller, nullcontext(caller)
+    early_source = not exact and spec.ep_size > 1 and not needs_growth and not invalid_preparation
+    stream_scope = (nullcontext(caller) if early_source else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
-    reuse_caller = (single_stream and spec.fuse_token_permute and spec.dispatch_mode != "pull"
+    reuse_caller = (early_source and spec.fuse_token_permute and spec.dispatch_mode != "pull"
                     and hidden.device.index == torch.npu.current_device())
-    return caller, single_stream, caller if reuse_caller else None, stream_scope
+    return caller, early_source, caller if reuse_caller else None, stream_scope
 
 
 def _route_needs_growth(workspace, slots, maximum, pull):
@@ -1381,6 +1418,23 @@ def _indexed_mapping(spec, flat_ids, token_bound):
     return layout[:flat_ids.numel()], layout
 
 
+def _prepare_exact_indices(spec, gathered, flat_ids, workspace, pull, stream, lease_stream):
+    """Overlap private Push allocation with the exchange, keeping publication behind validation."""
+    indices = None
+    if not pull and lease_stream is not None:
+        # Only the local Top-K shape determines these buffers. No workspace
+        # storage or peer-visible state is touched before the count readback.
+        indices = _allocate_route_indices(
+            spec, flat_ids, None, workspace, pull=False, needs_growth=False, early_source=False, stream=stream)
+    summary = _read_exact_capacity(gathered, spec)
+    growth = _route_needs_growth(workspace, summary.plan_tokens * spec.top_k, summary.maximum, pull)
+    if indices is None:
+        indices = _allocate_route_indices(
+            spec, flat_ids, summary.plan_tokens, workspace, pull=pull, needs_growth=growth,
+            early_source=False, stream=stream)
+    return summary, growth, indices
+
+
 def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
                            spec: MegaMoeSpec, supplied_counts: torch.Tensor | None,
                            workspace: MegaMoeWorkspace, autograd_mask: int,
@@ -1391,7 +1445,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
                            probabilities: torch.Tensor | None = None) -> PreparedTopKRoute:
     """Prepare indexed or bounded route operands from the current count exchange.
 
-    Exact routing reads its invocation summary before allocating, while bounded routing
+    Exact routing reads its summary before committing workspace capacity. Bounded routing
     validates its configured envelope on Device. Indexed Pull uses equal physical
     record strides across the EP group even when actual input lengths differ.
     """
@@ -1421,7 +1475,7 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         return _permute_dynamic_pull(hidden, ids, spec, workspace)
     needs_growth = not exact and _route_needs_growth(workspace, plan_tokens * spec.top_k, maximum, pull)
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
-    caller, single_stream, lease_stream, stream_scope = _select_metadata_stream(
+    caller, early_source, lease_stream, stream_scope = _select_metadata_stream(
         hidden, ids, flat_ids, supplied_counts, probabilities, spec, workspace,
         exact, needs_growth, invalid_preparation,
     )
@@ -1431,25 +1485,29 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         with (nullcontext() if lease_stream is not None else torch.npu.stream(stream)):
             counts, gathered, scratch_bytes, permuted = _gather_device_route(
                 hidden, flat_ids, spec, supplied_counts, autograd_mask, workspace, stream,
-                indexed_dispatch, quantize_source, scratch_sizer, _prepare_source if single_stream else None,
+                indexed_dispatch, quantize_source, scratch_sizer, _prepare_source if early_source else None,
             )
             if exact:
-                summary, plan_tokens, maximum, capacity = _read_exact_capacity(gathered, spec)
+                summary, needs_growth, indices = _prepare_exact_indices(
+                    spec, gathered, flat_ids, workspace, pull, stream, lease_stream)
+                capacity, plan_tokens, maximum = summary[:3]
                 token_bound = plan_tokens
-                needs_growth = _route_needs_growth(workspace, plan_tokens * spec.top_k, maximum, pull)
                 if pull and size_launch_scratch is not None:
                     scratch_bytes = size_launch_scratch(plan_tokens)
-            mapping, index_layout_mapping = _indexed_mapping(spec, flat_ids, token_bound)
-            views, launch_scratch, index_storage, index_bounds = _build_device_metadata(
-                spec, gathered, hidden, tokens, maximum, workspace, flat_ids, probabilities, mapping,
-                indexed_dispatch, pull, needs_growth, single_stream, stream,
-                scratch_bytes, push_wave_rows, token_bound,
+            else:
+                indices = _allocate_route_indices(
+                    spec, flat_ids, token_bound, workspace, pull=pull, needs_growth=needs_growth,
+                    early_source=early_source, stream=stream)
+            mapping, index_layout_mapping, index_storage, index_bounds = indices
+            views, launch_scratch = _build_device_metadata(
+                spec, gathered, hidden, tokens, maximum, flat_ids, probabilities, mapping,
+                index_storage, pull, scratch_bytes, push_wave_rows, token_bound,
             )
         order = views.pop() if spec.reduction_cores else None
         local = _prepare_metadata_consumers(stream, invalid_preparation, needs_growth, prepare_local)
-        if not single_stream:
+        if not early_source:
             permuted = _prepare_source()
-            if indexed_dispatch:
+            if indexed_dispatch and stream is not caller:
                 mapping.record_stream(caller)
                 if order is not None:
                     order.record_stream(caller)
@@ -1470,6 +1528,21 @@ def _prepare_device_metadata_route(hidden: torch.Tensor, ids: torch.Tensor, flat
         local_preparation=local, launch_scratch=launch_scratch,
         indexed_dispatch=indexed_dispatch, dispatch_records=records,
         indexed_layout_mapping=index_layout_mapping, reduction_mapping=order, caller_stream=lease_stream)
+
+
+@contextmanager
+def _route_stream(stream: Any, caller: Any) -> Iterator[None]:
+    """Restore the known caller on this device, including on collective failures."""
+    device = getattr(caller, "device_index", None)
+    if device is None or device != getattr(stream, "device_index", None) or device != torch.npu.current_device():
+        with torch.npu.stream(stream):
+            yield
+        return
+    torch.npu.set_stream(stream)
+    try:
+        yield
+    finally:
+        torch.npu.set_stream(caller)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
@@ -1499,7 +1572,7 @@ def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: t
             tensor.record_stream(stream)
     joined = False
     try:
-        with torch.npu.stream(stream):
+        with _route_stream(stream, caller):
             if spec.dispatch_mode == "push":
                 workspace.wait_for_reuse(stream=stream)
             counts, payload, invalid = _dynamic_route_payload(
@@ -1507,7 +1580,7 @@ def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: t
             gathered, work = _start_dynamic_gather(payload, spec)
         permuted, source_owner = _stage_parallel_permutation(hidden, ids, spec, workspace, caller, invalid)
         summary, host_rows, metadata, pending = _collect_parallel_metadata(
-            hidden, counts, gathered, work, spec, workspace, stream)
+            hidden, counts, gathered, work, spec, workspace, stream, caller)
         # D2H completion already proves the normal path's descriptors ready.
         # Only fallback metadata needs another device-stream dependency.
         if pending is None:
@@ -1543,7 +1616,7 @@ def _stage_parallel_permutation(hidden, ids, spec, workspace, caller, invalid):
           and hidden.shape[0] * spec.top_k <= workspace.source_buffer.shape[0]):
         # Local output shape is known without routing counts. Do not
         # publish a peer-ready signal or assume other ranks fit yet.
-        workspace.claim()
+        workspace.claim(stream=caller)
         try:
             source_owner = workspace.source_buffer
             permuted = _permute_dynamic_pull(hidden, ids, spec, workspace)
@@ -1553,12 +1626,12 @@ def _stage_parallel_permutation(hidden, ids, spec, workspace, caller, invalid):
     return None, None
 
 
-def _collect_parallel_metadata(hidden, counts, gathered, work, spec, workspace, stream):
+def _collect_parallel_metadata(hidden, counts, gathered, work, spec, workspace, stream, caller):
     """Consume the count exchange on the side stream and return ready or queued metadata."""
-    with torch.npu.stream(stream):
+    with _route_stream(stream, caller):
         if work is not None:
             work.wait()
-        pending = _start_prepared_device_route(gathered, spec)
+        pending = _start_prepared_device_route(gathered, spec, stream)
         if pending is None:
             summary, host_rows, metadata = _read_cached_route(
                 gathered, spec, workspace, hidden.device, stream=stream)

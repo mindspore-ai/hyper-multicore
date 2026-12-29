@@ -21,7 +21,7 @@ from typing import Any
 import torch
 
 from ..route import PreparedTopKRoute
-from .weights import MXFP8ForwardWeights
+from .weights import BF16ExpertWeightBinding, MXFP8ForwardWeights
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,13 @@ class MXFP8ForwardState:
     workspace: Any = None
     routed_up: torch.Tensor | None = None
     routed_up_rows: int | None = None
+
+
+def _root_gradient(binding, grad):
+    """Undo the routed compute layout, including square EOI projections."""
+    if isinstance(binding, BF16ExpertWeightBinding) and binding.layout == "EOI":
+        grad = grad.reshape(binding.logical_shape).transpose(1, 2)
+    return grad.reshape(binding.root.shape).to(dtype=binding.root.dtype)
 
 
 def _weight_gradient_destinations(provider, bindings, physical_weights, direct_weight_grad):
@@ -220,11 +227,11 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
                 external[2]()
                 dw1 = dw2 = None
             elif shared_grads is not None:
-                dw_shared1, dw_shared2 = (grad.reshape(binding.root.shape).to(dtype=binding.root.dtype)
+                dw_shared1, dw_shared2 = (_root_gradient(binding, grad)
                                           for binding, grad in zip(ctx.shared_weights, shared_grads))
             if dw1 is not None:
-                dw1 = dw1.reshape(ctx.weight1.root.shape).to(dtype=ctx.weight1.root.dtype)
-                dw2 = dw2.reshape(ctx.weight2.root.shape).to(dtype=ctx.weight2.root.dtype)
+                dw1 = _root_gradient(ctx.weight1, dw1)
+                dw2 = _root_gradient(ctx.weight2, dw2)
             completed = True
             return dx, dw1, dw2, None, dp, None, None, None, dw_shared1, dw_shared2, None, None, None, None
         finally:

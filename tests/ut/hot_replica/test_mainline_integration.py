@@ -28,7 +28,7 @@ from hyper_multicore import (
     HotReplicaPlanner, MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRoutingOptions, MoonEPPlanner,
 )
 from hyper_multicore.experimental import MegaMoeTuningOptions
-from hyper_multicore.modules.mega_moe import module, resources as resource_module
+from hyper_multicore.modules.mega_moe import module, resources as resource_module, route
 from hyper_multicore.modules.mega_moe.hot_replica import device_route
 from hyper_multicore.modules.mega_moe.hot_replica.bf16 import native, pipeline
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ReplicaExecutionMode
@@ -209,14 +209,14 @@ def test_shared_tiling_error_preserves_device_replica_local_cause(planner, mode)
 
 def test_malformed_replica_shape_still_exchanges_a_failed_header():
     """After first binding, notify every peer without copying device counts to Host."""
-    spec = SimpleNamespace(num_experts=16)
+    spec = SimpleNamespace(num_experts=16, auto_tokens=True)
     manager = SimpleNamespace(device=torch.device("cpu"))
     placement = SimpleNamespace(route_spec=spec, parent=SimpleNamespace(heap_manager=manager))
     stream, work = Mock(), Mock()
     error = ValueError("bad shape")
     with (
         patch.object(torch, "npu", create=True, current_stream=Mock(return_value=stream)),
-        patch.object(device_route, "_start_dynamic_gather", return_value=(torch.empty(2, 19), work)) as gather,
+        patch.object(route, "_start_dynamic_gather", return_value=(torch.empty(2, 19), work)) as gather,
     ):
         device_route.DevicePlacement.reject_input(placement, error)
         gather.assert_called_once()

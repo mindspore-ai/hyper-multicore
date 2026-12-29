@@ -245,6 +245,7 @@ def test_token_wave_permutes_with_a_separate_expert_replay_launch(monkeypatch):
         # pylint: disable-next=protected-access
         resources._plans = OrderedDict()
         resources.launch_cache = OrderedDict()
+        resources.workspace = SimpleNamespace(lease_stream=None)
         plan = resources.plan_for_capacity(512, torch.device('cpu'))
         replay = plan.input_recompute
         assert plan.forward.wave is not None and plan.backward.wave is not None
@@ -438,7 +439,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
     planes[3].copy_(received_probs)
     probabilities = SimpleNamespace(planes=planes, slice=lambda _, gradient=False: planes[3 if gradient else 0])
     workspace = SimpleNamespace(
-        claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
+        claim=Mock(), release=Mock(), lease_stream=object(), prepare_event_counters=Mock(return_value=empty),
         routed_buffer=torch.zeros_like(route.routed_tokens),
         source_buffer=torch.empty((2 * spec.local_num_tokens, spec.hidden_size), dtype=hidden.dtype),
         dispatch_indices=empty, probabilities=lambda _: probabilities,
@@ -478,6 +479,7 @@ def test_indexed_backward_uses_the_route_saved_by_its_forward(recompute, ordered
         (later, later_hidden, later_indices, later_probs), (indexed, hidden, indices, received_probs),
     ):
         _, dp, *_ = runner.backward(dy, state.saved_tensors, state.metadata, weight, weight)
+        workspace.release.assert_called_with(stream=workspace.lease_stream)
         torch.testing.assert_close(dp, received_probs.view_as(probs).to(dp.dtype))
         assert launch.call_args.kwargs["indexed_dispatch"]
         buffers = launch.call_args.args[0]

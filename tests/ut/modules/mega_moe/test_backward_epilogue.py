@@ -131,6 +131,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     # pylint: disable-next=protected-access
     metadata = execution._ExecutionMetadata(plan, (2, 128), 4, torch.float32)
     workspace = SimpleNamespace(claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
+                                lease_stream=object(),
                                 routed_buffer=empty, source_buffer=torch.empty((4, 128), dtype=torch.bfloat16))
     runner = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
     launch = Mock()
@@ -149,6 +150,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     second = tuple(torch.empty_like(buffer) for buffer in first)
     for targets in (first, second):
         runner.backward(hidden, saved, metadata, *roots[:2], roots[2:], weight_grad_destinations=targets)
+        workspace.release.assert_called_with(stream=workspace.lease_stream)
         bindings = launch.call_args.args[0]
         assert len(bindings) == host.buffer_count
         assert [bindings[slot].data_ptr() for slot in (18, 6, *shared_slots)] == [

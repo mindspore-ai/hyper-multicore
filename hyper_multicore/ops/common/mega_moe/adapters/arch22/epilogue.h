@@ -11,7 +11,7 @@ namespace MulticoreRuntime::Arch22 {
 // Use the logical interval, since an AIV can execute several restore tasks.
 struct Epilogue {
   struct Range {
-    uint32_t tokens, width, choices, first, length;
+    uint32_t tokens, width, choices, first, length, span;
   };
 
   __aicore__ static inline void Restore(GM_ADDR rows, GM_ADDR mapping, GM_ADDR shared, GM_ADDR output,
@@ -20,7 +20,9 @@ struct Epilogue {
     Check(range);
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> arena;
-    pipe.InitBuffer(arena, kTile * (kGroup * sizeof(bfloat16_t) + 2 * sizeof(float)));
+    const bool segmented = range.span > 1 && range.span % range.choices != 0;
+    const uint32_t accumulators = segmented ? 3 : 2;
+    pipe.InitBuffer(arena, kTile * (kGroup * sizeof(bfloat16_t) + accumulators * sizeof(float)));
     AscendC::GlobalTensor<bfloat16_t> input, result, other;
     input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(rows));
     result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
@@ -41,12 +43,7 @@ struct Epilogue {
             AscendC::DataCopy(gather[j * n], input[row * range.width + col], n);
           }
           AscendC::PipeBarrier<PIPE_ALL>();
-          if (probability) {
-            WeightedSum(probability, gather, sum, tmp, i * range.choices + k, k, count, n);
-          } else {
-            if (!k) AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
-            for (uint32_t j = k == 0 ? 1 : 0; j < count; ++j) Add(sum, tmp, gather[j * n], n);
-          }
+          Accumulate(probability, gather, sum, tmp, range, i, k, count, n, segmented);
           AscendC::PipeBarrier<PIPE_ALL>();
         }
         // dX rounds to BF16 before the shared expert's contribution is added.
@@ -69,6 +66,44 @@ struct Epilogue {
  private:
   static constexpr uint32_t kTile = 4096;
   static constexpr uint32_t kGroup = 8;
+
+  __aicore__ static inline void Accumulate(GM_ADDR probability, AscendC::LocalTensor<bfloat16_t> gather,
+      AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> tmp, const Range &range, uint64_t token,
+      uint32_t slot, uint32_t count, uint32_t n, bool segmented) {
+    if (probability) {
+      WeightedSum(probability, gather, sum, tmp, token * range.choices + slot, slot, count, n);
+    } else if (segmented) {
+      SegmentedSum(gather, sum, tmp, range, token, slot, count, n);
+    } else {
+      if (!slot) AscendC::Cast(sum, gather, AscendC::RoundMode::CAST_NONE, n);
+      for (uint32_t j = slot == 0 ? 1 : 0; j < count; ++j) Add(sum, tmp, gather[j * n], n);
+    }
+  }
+
+  // Segment boundaries refer to the flattened logical [tokens, K] order,
+  // independent of the task's first token, the H tile and the gather groups.
+  __aicore__ static inline void SegmentedSum(AscendC::LocalTensor<bfloat16_t> gather,
+      AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> tmp, const Range &range,
+      uint64_t token, uint32_t slot, uint32_t count, uint32_t n) {
+    const uint32_t head = range.span - (token * range.choices) % range.span;
+    auto partial = tmp[kTile];
+    for (uint32_t j = 0; j < count; ++j) {
+      const uint32_t k = slot + j;
+      const bool first = k < head;
+      const uint32_t offset = first ? k : (k - head) % range.span;
+      auto acc = first ? sum : partial;
+      if (offset == 0) {
+        AscendC::Cast(acc, gather[j * n], AscendC::RoundMode::CAST_NONE, n);
+        AscendC::PipeBarrier<PIPE_V>();
+      } else {
+        Add(acc, tmp, gather[j * n], n);
+      }
+      if (!first && (offset + 1 == range.span || k + 1 == range.choices)) {
+        AscendC::Add(sum, sum, partial, n);
+        AscendC::PipeBarrier<PIPE_V>();
+      }
+    }
+  }
 
   __aicore__ static inline void WeightedSum(GM_ADDR probability, AscendC::LocalTensor<bfloat16_t> gather,
       AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> tmp, uint64_t first, uint32_t slot,
@@ -114,15 +149,15 @@ __aicore__ inline TokenUnpermuteBlocks TileTokenUnpermute(
 }
 
 __aicore__ inline void UnpermuteTokensExpertOrder(GM_ADDR input, GM_ADDR map, GM_ADDR output,
-    uint32_t rows, uint32_t width, uint32_t choices, uint32_t, uint32_t first, uint32_t length, uint32_t) {
-  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length});
+    uint32_t rows, uint32_t width, uint32_t choices, uint32_t, uint32_t first, uint32_t length, uint32_t span) {
+  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length, span});
 }
 
 __aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR map, GM_ADDR output, uint32_t rows,
     uint32_t width, uint32_t choices, uint32_t, const TokenUnpermuteBlocks &blocks) {
   const uint32_t first = AscendC::GetBlockIdx() * blocks.factor;
   const uint32_t length = rows - first < blocks.factor ? rows - first : blocks.factor;
-  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length});
+  DenseRestore::Restore(input, map, nullptr, output, {rows, width, choices, first, length, 0});
 }
 
 template <class Task>
@@ -132,6 +167,6 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const auto width = static_cast<uint32_t>(launch->hidden);
   DenseRestore::Restore(buffers[task.inputs[0].input_position], buffers[task.inputs[1].input_position],
                         SharedGradient(task, buffers), buffers[task.outputs[0].input_position],
-                        {part.rows, width, task.task_split_value, part.first, part.length});
+                        {part.rows, width, task.task_split_value, part.first, part.length, launch->reduction_span});
 }
 }  // namespace MulticoreMx

@@ -59,10 +59,11 @@ def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
 
 
 @pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction):
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction, mode):
     """A new consumer waits for the upload and keeps the descriptor alive on its stream."""
     cache = OrderedDict()
-    spec = replace(specification(), dispatch_mode="push")
+    spec = replace(specification(), dispatch_mode=mode)
     runtime = torch.empty(128, dtype=torch.uint8)
     events = torch.empty(256, dtype=torch.uint8)
     buffers = [torch.empty(64)]

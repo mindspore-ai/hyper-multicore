@@ -132,7 +132,7 @@ output = experts(
 
 BF16 权重支持 EIO `([e,H,2I], [e,I,H])` 和 EOI `([e,2I,H], [e,H,I])`。
 布局在首次使用时确定，后续须一致。EOI 权重须连续。
-FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unshard 的权重。MXFP8 权重见[下节](#mxfp8-权重约定)。
+FSDP 等参数管理机制应在专家模块的 forward 中传入本次已 unshard 的权重。索引 BF16 保留原始参数根和布局，在前向和反向各自的 gather 完成后读取权重，并将 EOI 梯度还原到参数布局。MXFP8 权重见[下节](#mxfp8-权重约定)。
 
 ### 自适应专家放置
 
@@ -293,10 +293,10 @@ numerics_options = MegaMoeNumericsOptions(
 )
 ```
 
-将此对象传给 `MegaMoeExperts` 的 `numerics_options`。该选项要求 Ascend 950PR&950DT系列产品、
-MXFP8 专家计算和 UDMA 索引 Dispatch。Pull 和 Push 均支持 BF16 或 MXFP8 前向通信。
-保留原有通信和重算约束。逻辑专家 ID 须可由 FP32 精确表示。归并支持沿隐藏维度分块，
-隐藏维度遵循 MXFP8 的通用约束。
+将此对象传给 `MegaMoeExperts` 的 `numerics_options`。该选项要求 FC2 前加权和索引 Dispatch，支持 910C 的 MTE 索引 BF16，以及 Ascend 950 的 UDMA 索引 BF16 和 MXFP8。
+保留各自的通信、重算和隐藏维度约束。逻辑专家 ID 须可由 FP32 精确表示。
+前向输出和输入梯度均按本地实际 token 数乘以 Top-K、再除以设备 AIV 数向上取整确定段长。
+分段从第一个 token 的第一个槽位开始，跨段的 token 先在段内累加，再按段序合并部分和。
 
 当隐藏维度超出确定性 ScatterAdd 的整行分块容量（例如 248 KiB UB 下，按 64 对齐的隐藏维度超过 9856），
 且本地实际输入 token 数与 Top-K 的乘积小于设备 AIV 核数的 4 倍时，Native 可能沿列分核，
@@ -466,7 +466,7 @@ return self.experts.forward_fx(
 启用有界路由、低精度 Dispatch 或共享专家融合时，若有任一 EP 成员缺少所需设备信息，执行器会在初始化时报错。
 实验性 `"bounded_device"` 保留设备端真实计数与容量校验，可省去稳态路由计数回读。
 
-[HotReplica](hot_replica.md) 的两种内置规划器均支持精确和有界模式。精确模式读回落位后的接收摘要并按需扩容。有界模式须指定源 token 上界 `token_bound`。`HotReplicaPlanner` 在两种模式下均接受 `receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。`MoonEPPlanner` 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。两者都支持有界 MXFP8 索引 Push 和 Pull 的核内路由融合。
+[HotReplica](hot_replica.md) 的两种内置规划器均支持精确和有界模式。精确模式读回落位后的接收摘要并按需扩容。有界模式须指定源 token 上界 `token_bound`。`HotReplicaPlanner` 在两种模式下均接受 `receive_factor`，省略时按指定槽数反推，未指定槽数时默认 1.25。规划倍率保持不变，有界物理预留行数最多为 `EP × token_bound × Top-K`，再按通信要求对齐。`MoonEPPlanner` 有界模式自动预留，也可用倍率覆盖，精确模式不传倍率。两者都支持有界 MXFP8 索引 Push 和 Pull 的核内路由融合。
 
 以下容量规则适用于未启用 HotReplica 的路径。
 

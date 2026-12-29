@@ -57,6 +57,29 @@ class _InspectableExperts(MegaMoeExperts):
         return self._resource_group.specification
 
 
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("bound", [255, 256])
+def test_bounded_pull_clips_storage_not_replica_budget(monkeypatch, precision, bound):
+    """An automatically inferred placement target may exceed every source combined."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    tuning = MegaMoeTuningOptions(
+        dispatch_mode="pull", route_mode="bounded_device", device_route_token_bound=bound,
+        expert_placement=HotReplicaPlanner(replica_slots_per_rank=1), indexed_bf16=precision == "bf16",
+        forward_dispatch_dtype="mxfp8" if precision == "mxfp8" else "bf16",
+    )
+    with patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=2), closing(
+        _InspectableExperts(
+            hidden_size=512, intermediate_size=128, num_experts=16, top_k=8, precision=precision,
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32"),
+            tuning_options=tuning,
+        )
+    ) as layer:
+        spec = layer.specification
+        assert spec["fuse_token_permute"] and spec["dispatch_mode"] == "pull"
+        assert spec["receive_percent"] == 313 and spec["device_route_receive_factor"] == 3.13
+        assert spec["max_receive_rows"] == 2 * bound * 8
+
+
 def _replica_options(**overrides):
     tuning = MegaMoeTuningOptions(route_mode="bounded_device", device_route_token_bound=8192,
                                   expert_placement=HotReplicaPlanner())

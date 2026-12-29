@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Resolve current physical expert weights after each MXFP8 FSDP gather phase."""
+"""Resolve current physical expert weights after each FSDP gather phase."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -33,17 +33,22 @@ class MXFP8PhysicalWeight:
 
 @dataclass(frozen=True)
 class BF16ExpertWeightBinding:
-    """Borrow a dense root in logical order. No scales are read or transferred."""
+    """Keep the original dense root and convert routed EOI weights per phase."""
 
     root: torch.Tensor
     logical_shape: tuple[int, int, int]
     forward_axis: Literal["row", "col"] = "col"
+    layout: Literal["EIO", "EOI"] = "EIO"
 
     def resolve(self, phase: Literal["forward", "backward"]) -> MXFP8PhysicalWeight:
         """Materialize the compute copy only after the current FSDP unshard."""
         if self.root.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("Indexed BF16 weights require BF16 or FP32 roots")
-        data = self.root.detach().to(torch.bfloat16).contiguous().view(self.logical_shape)
+        data = self.root.detach()
+        if self.layout == "EOI":
+            data = data.transpose(1, 2)
+        # A same-dtype to() can return the strided view even with a memory format.
+        data = data.to(torch.bfloat16, memory_format=torch.contiguous_format).contiguous().view(self.logical_shape)
         unused = data.new_empty((self.logical_shape[0], 0), dtype=torch.uint8)
         if (phase == "forward") == (self.forward_axis == "col"):
             return MXFP8PhysicalWeight(self.logical_shape, col_data=data, col_scale=unused)

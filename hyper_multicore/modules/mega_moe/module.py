@@ -41,7 +41,7 @@ from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
 from .resources import _MegaMoeExecutionResources
-from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
+from .route import _reject_route_input, _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .routing import MegaMoeRoutingOptions
 from .preset import DEFAULT_PRESET
 from .recompute import MegaMoeRecomputeOptions
@@ -318,10 +318,7 @@ class MegaMoeExperts(MulticoreModule):
                     f"down_weight must have shape {expected_weight2}, got {shape2}.")
         self._validate_weight_storage(hidden_states, weight1, weight2, layout)
         if self._resource_group.specification["graph_kind"] != "classic":
-            normalized = tuple(
-                (w if layout == profile.weight_layout else w.transpose(1, 2)).contiguous() for w in expert_weights
-            )
-            expert_weights = self._backend.prepare_weights(self, normalized, hidden_states)
+            expert_weights = self._backend.prepare_weights(self, expert_weights, hidden_states, layout=layout)
         if resources is None:
             self._pending_layout = layout
             self._resource_group.compatibility_key = (self._base_compatibility_key, layout)
@@ -495,15 +492,18 @@ class MegaMoeExperts(MulticoreModule):
         """Join exactly one protocol for a rank-local validation failure."""
         group = self._resource_group
         spec = group.specification
-        if self.ep_size == 1 or not (spec["fuse_route_metadata"] or spec["device_replica_planner"]):
+        if self.ep_size == 1:
             return
         if group.resources is None:
             self._reset_unbound_layout()
             self._reject_execution_binding(error)
         elif spec["fuse_route_metadata"]:
             group.resources.reject_fused_route(hidden, error)
-        else:
+        elif spec["device_replica_planner"]:
             group.resources.placement.reject_input(error)
+        else:
+            resources = group.resources
+            _reject_route_input(resources.spec, resources.heap_manager.device, error, invalid_callback=True)
 
     @contextmanager
     def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, expert_weights,
