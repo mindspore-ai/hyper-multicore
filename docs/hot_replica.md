@@ -22,7 +22,7 @@ experts = MegaMoeExperts(
 
 ## 支持范围
 
-两种内置规划器均通过 `MegaMoeRoutingOptions` 使用设备规划。旧调优入口选择相同的设备执行器。
+两种内置规划器均通过 `MegaMoeRoutingOptions` 使用设备规划。通过旧调优入口使用普通 BF16 精确模式时，HotReplica 保留主机规划。下表列出设备规划的支持范围。
 
 | Eager 能力 | Atlas A3 BF16 | Ascend 950 BF16 | Ascend 950 MXFP8 |
 | --- | --- | --- | --- |
@@ -163,11 +163,12 @@ Token Wave 在专家内按 256 或 512 行分块。用 `MegaMoeSchedulerOptions(
 
 ### HotReplicaPlanner
 
-`HotReplicaPlanner(*, replica_slots_per_rank=None, preserve_token_order=False)`
+`HotReplicaPlanner(*, replica_slots_per_rank=None, cross_node_cost=None, preserve_token_order=False)`
 
 | 参数 | 默认值 | 含义与约束 |
 | --- | --- | --- |
 | `replica_slots_per_rank` | `None` | 每卡借入槽上限，可选 1 到每卡原属专家数 L |
+| `cross_node_cost` | `None` | 主机规划的跨节点传输代价倍数。设备规划只接受默认值或 `1.0` |
 | `preserve_token_order` | `False` | 要求每个物理槽按来源 rank、源 token、Top-K 位置保序。只对允许分批调整行序的布局有影响 |
 
 所有 EP 成员使用相同的预算。`receive_factor` 至少为 1.0，步长为 0.01。设 P 为 EP 大小，T 为本轮全组按 Top-K 展开后的行数，B 为源 token 上界。
@@ -215,7 +216,11 @@ A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1
 
 ### 从 A3 BF16 旧接口迁移
 
-使用 `MegaMoeRoutingOptions(planner=HotReplicaPlanner())`。原有的 `MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())` 也使用设备规划。已移除实验性的自定义 `BasePlanner`、`PlacementRequest`、`ExpertPlacement`、`cross_node_cost` 和 Host 重放包装器。整层重算可直接使用 PyTorch 的 `checkpoint`。需要复用物理映射的输入或激活重算请使用上面的 `MegaMoeRecomputeOptions`。
+`MegaMoeTuningOptions(expert_placement=HotReplicaPlanner())` 的普通 BF16 精确路由继续在主机读取计数和规划。原有程序可以继续从 `hyper_multicore.experimental` 导入 `BasePlanner`、`PlacementRequest`、`ExpertPlacement` 和内置规划器。自定义主机规划器的 `plan(request)` 返回 `ExpertPlacement` 或 `None`。各个 EP 成员必须对落位达成一致。
+
+要使用设备规划，传入 `routing_options=MegaMoeRoutingOptions(planner=HotReplicaPlanner())` 并移除调优选项中的 `expert_placement`。省略 `token_bound` 时，精确路由仍需读回物理计数摘要。提供上界后使用有界设备路由。索引模式、显式有界路由和 `preserve_token_order=True` 均要求设备规划，无法使用自定义主机规划器。
+
+主机路径的 `ReplayCheckpoint` 和 `wrap_checkpoint` 保留在 `hyper_multicore.modules.mega_moe.hot_replica.checkpoint`。每次 checkpoint 调用独立记录路由与参数版本。重放前各 EP 成员核对记录，不兼容的非重入重放会报错。设备规划可直接使用 PyTorch 的 `checkpoint`，复用输入和激活时请参照上文的 `MegaMoeRecomputeOptions`。
 
 启用规划器后，即使落位表为空也会绑定副本执行图。请在首次调用前预留足够的对称堆空间，并确认安装的执行桥和内核版本一致。资源不足或当前设备不支持所选协议时，执行器会报错。
 

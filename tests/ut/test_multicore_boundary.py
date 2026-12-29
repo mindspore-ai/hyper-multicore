@@ -47,12 +47,13 @@ import hyper_multicore.experimental as experimental
 from hyper_multicore import MegaMoeRoutingOptions, MoonEPPlanner
 assert hyper_multicore.HotReplicaPlanner is HotReplicaPlanner
 assert MoonEPPlanner is experimental.MoonEPPlanner
-assert {"HotReplicaPlanner", "MoonEPPlanner", "MegaMoeRoutingOptions"}.isdisjoint(experimental.__all__)
-assert {"BasePlanner", "PlacementRequest", "ExpertPlacement"}.isdisjoint(experimental.__all__)
+assert {"HotReplicaPlanner", "MoonEPPlanner", "BasePlanner",
+        "PlacementRequest", "ExpertPlacement"}.issubset(experimental.__all__)
+assert "MegaMoeRoutingOptions" not in experimental.__all__
 assert MegaMoeRoutingOptions(planner=MoonEPPlanner()).token_bound is None
 assert not hasattr(hyper_multicore, 'BasePlanner')
-assert not hasattr(HotReplicaPlanner(), "plan")
-assert not hasattr(experimental, "ExpertPlacement")
+assert isinstance(HotReplicaPlanner(), experimental.BasePlanner)
+assert callable(HotReplicaPlanner().plan)
 assert not hasattr(experimental, 'ReplayCheckpoint')
 assert not hasattr(experimental, 'wrap_checkpoint')
 assert not hasattr(hyper_multicore, 'BasePlanner')

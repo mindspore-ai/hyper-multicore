@@ -82,8 +82,10 @@ def test_restore_experimental_planner_state():
     planner.__setstate__(state)
     assert planner == HotReplicaPlanner(replica_slots_per_rank=2, preserve_token_order=True)
     assert deepcopy(planner) == planner
+    planner.__setstate__({**state, "_cross_node_cost": 1.5})
+    assert planner.cross_node_cost == 1.5 and deepcopy(planner) == planner
     with pytest.raises(ValueError, match="cross_node_cost"):
-        planner.__setstate__({**state, "_cross_node_cost": 1.5})
+        planner.__setstate__({**state, "_cross_node_cost": 0.0})
 
 
 def test_receive_factor_is_normalized():
@@ -144,7 +146,9 @@ def test_route_exact_device(topology):
         assert spec["dispatch_mode"] == "push"
     legacy = MegaMoeTuningOptions(expert_placement=routing.planner)
     with closing(MegaMoeExperts(**topology, tuning_options=legacy)) as old:
-        assert _spec(old)["device_replica_planner"]
+        assert _spec(old)["host_replica_planner"] and not _spec(old)["device_replica_planner"]
+    with pytest.raises(ValueError, match="cross_node_cost"):
+        MegaMoeExperts(**topology, routing_options=replace(routing, planner=HotReplicaPlanner(cross_node_cost=1.5)))
 
 
 def test_ordinary_routing_keeps_defaults(topology):

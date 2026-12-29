@@ -20,6 +20,7 @@ from typing import Any, TYPE_CHECKING
 
 from ..capacity import _capacity_factor
 from ..spec import MegaMoeSpec, _COMMUNICATION_SPLIT
+from .planner.api import BasePlanner
 from .planner.hot_replica import HotReplicaPlanner
 from .planner.moonep import MoonEPPlanner, moon_receive_rows
 from .planner.receive import receive_limit, receive_percent
@@ -75,13 +76,27 @@ def _placement_options(planner, replica_bank, precision, ep_size, num_experts):
     return options
 
 
+def _select_host(tuning, precision, legacy, indexed):
+    """Keep host selection for legacy BF16 exact placement and custom planners."""
+    planner = tuning.expert_placement
+    host = (legacy and precision == "bf16" and tuning.route_mode == "exact" and not indexed
+            and isinstance(planner, BasePlanner)
+            and not (isinstance(planner, HotReplicaPlanner) and planner.preserve_token_order))
+    if not host and planner is not None:
+        if type(planner) not in (HotReplicaPlanner, MoonEPPlanner):
+            raise TypeError("Device expert_placement must be a HotReplicaPlanner or MoonEPPlanner or None")
+        if isinstance(planner, HotReplicaPlanner) and planner.cross_node_cost not in (None, 1.0):
+            raise ValueError("cross_node_cost requires the BF16 Host planner")
+    return host
+
+
 def resolve_replica_options(
-    tuning: MegaMoeTuningOptions, precision: str, ep_size: int, num_experts: int, *, indexed: bool,
+    tuning: MegaMoeTuningOptions, precision: str, ep_size: int, num_experts: int, *,
+    indexed: bool, legacy: bool = False,
 ) -> dict[str, Any]:
     """Resolve the planner and verify its EP placement."""
     planner = tuning.expert_placement
-    if planner is not None and type(planner) not in (HotReplicaPlanner, MoonEPPlanner):
-        raise TypeError("expert_placement must be a HotReplicaPlanner or MoonEPPlanner or None")
+    host = _select_host(tuning, precision, legacy, indexed)
     if tuning.replica_bank not in ("shared", "dedicated"):
         raise ValueError("replica_bank must be shared or dedicated")
     if tuning.replica_bank == "dedicated" and planner is None:
@@ -97,7 +112,8 @@ def resolve_replica_options(
             raise ValueError("device_route_receive_factor requires HotReplicaPlanner or bounded_device MoonEPPlanner")
         factor = _capacity_factor("device_route_receive_factor", factor)
     placement_options["device_route_receive_factor"] = factor
-    placement_options["device_replica_planner"] = planner is not None
+    placement_options["device_replica_planner"] = planner is not None and not host
+    placement_options["host_replica_planner"] = host
     placement_options["ordered_replica"] = isinstance(planner, MoonEPPlanner)
     placement_options["indexed_moonep"] = indexed and placement_options["ordered_replica"]
     return placement_options

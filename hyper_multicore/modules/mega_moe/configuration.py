@@ -306,7 +306,7 @@ def resolve_expert_options(
     return ExpertOptions(
         precision=precision, activation=activation_parameters, numerics=numerics, tuning=tuning, recompute=recompute,
         scheduler=scheduler, transport=transport, indexed=indexed, graph_kind=graph_kind,
-        explicit_fusion=explicit_fusion, shared_intermediate_size=shared_intermediate_size,
+        explicit_fusion=explicit_fusion, shared_intermediate_size=shared_intermediate_size, legacy_routing=not stable,
     )
 
 
@@ -325,6 +325,7 @@ class ExpertOptions:
     graph_kind: str
     explicit_fusion: bool | None
     shared_intermediate_size: int | None
+    legacy_routing: bool = True
 
     def specification(
         self, *, hidden_size: int, intermediate_size: int, num_experts: int, top_k: int,
@@ -340,7 +341,7 @@ class ExpertOptions:
             tuning, scheduler, self.graph_kind, self.shared_intermediate_size, indexed=self.indexed,
         )
         placement = resolve_replica_options(
-            tuning, self.precision, ep_size, num_experts, indexed=self.indexed,
+            tuning, self.precision, ep_size, num_experts, indexed=self.indexed, legacy=self.legacy_routing,
         )
         _validate_dispatch_options(tuning, self.indexed, self.numerics, self.recompute)
         spec = {

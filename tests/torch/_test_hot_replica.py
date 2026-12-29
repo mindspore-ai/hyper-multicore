@@ -34,9 +34,13 @@ from hyper_multicore import (
 from hyper_multicore.torch import ops as multicore_ops
 from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
-from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.experimental import (
+    BasePlanner, ExpertPlacement, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
+    PlacementRequest,
+)
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement
+from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
 from tests.torch._test_mega_moe_device_route import _reject_route_readback
 from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 
@@ -69,10 +73,17 @@ def _ep():
 def _expert(hidden, intermediate, home, top_k, planner=None, *, group=None, numerics=None, activation=None,
             recompute=None, **tuning):
     group = dist.group.WORLD if group is None else group
+    # Device-planner tests must request the device implementation even without a static token bound.
+    routing = None
+    if isinstance(planner, HotReplicaPlanner) and tuning.get("route_mode", "exact") == "exact":
+        routing = MegaMoeRoutingOptions(planner=planner, dispatch_mode=tuning.pop("dispatch_mode", None),
+                                        receive_factor=tuning.pop("device_route_receive_factor", None))
+        planner = None
     return MegaMoeExperts(
         hidden_size=hidden, intermediate_size=intermediate, num_experts=home * dist.get_world_size(group),
         top_k=top_k, ep_group=group, activation=activation, numerics_options=numerics,
         tuning_options=MegaMoeTuningOptions(expert_placement=planner, **tuning), recompute_options=recompute,
+        routing_options=routing,
     )
 
 
@@ -607,6 +618,61 @@ def test_placement_checkpoint_and_close():
         _receipt(rank, dispatch_mode=dispatch_mode, layout=layout, placements=2)
 
 
+class _SourceLocalPlanner(BasePlanner):
+    """Place source one's rows on a guest while keeping source zero at home."""
+
+    def __init__(self) -> None:
+        """Start in the mode that exercises a remote expert."""
+        self.mode = "guest"
+
+    def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
+        """Select identical quotas, the empty plan or an intentionally inconsistent plan."""
+        if self.mode == "none" or (self.mode == "disagree" and request.rank == 0):
+            return None
+        tokens = request.counts_by_source[0][0]
+        assert request.counts_by_source == ((tokens, 0, 0, 0),) * 2
+        # Destination order is home x 2, then the single guest, on each rank.
+        return ExpertPlacement(((-1,), (0,)), ((tokens, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, tokens)))
+
+
+def test_host_replica_training():
+    """Check custom quota agreement, ordinary fallback and owner gradients on both transfers."""
+    with _ep() as (rank, device):
+        torch.manual_seed(1906 + rank)
+        dispatch = os.environ.get("HOT_REPLICA_DISPATCH_MODE", "push")
+        tokens, hidden, width = 512, 512, 256
+        ids = torch.zeros((tokens, 1), dtype=torch.int32, device=device)
+        x, w1, w2 = ((torch.randn(shape, dtype=torch.bfloat16, device=device) * .02).requires_grad_()
+                     for shape in ((tokens, hidden), (2, hidden, 2 * width), (2, width, hidden)))
+        probs = torch.rand(tokens, 1, device=device, requires_grad=True)
+        inputs, upstream = (x, probs, w1, w2), torch.randn_like(x)
+        with closing(_expert(hidden, width, 2, 1, dispatch_mode=dispatch)) as ordinary:
+            reference = tuple(t.detach().cpu() for t in _train(ordinary, ids, inputs, upstream))
+        planner = _SourceLocalPlanner()
+        with closing(_expert(hidden, width, 2, 1, planner, dispatch_mode=dispatch)) as op:
+            for mode in ("guest", "none", "disagree", "guest"):
+                planner.mode = mode
+                if mode == "disagree":
+                    with pytest.raises(ValueError, match="differs across EP ranks"):
+                        _train(op, ids, inputs, upstream)
+                else:
+                    actual = tuple(t.detach().cpu() for t in _train(op, ids, inputs, upstream))
+                    _compare(actual, reference, rtol=.02, atol=.002)
+                    owner = op._resource_group.resources.placement  # pylint: disable=protected-access
+                    assert (owner.bounded.geometry is None) == (mode == "none")
+            geometry = owner.bounded.geometry
+            assert len(owner.rank_nodes) == 2 and geometry.owners == ((-1,), (0,))
+            assert geometry.width == 1 and geometry.peak == tokens
+            assert geometry.owner_rows == ((tokens, 0) if rank == 0 else (0, 0))
+            assert torch.equal(geometry.lower(x, ids, None).virtual_ids, torch.full_like(ids, rank * 5))
+            assert owner.statistics["invocations"] == 3 and owner.pool is not None
+            counts = torch.tensor([tokens, 0, 0, 0], dtype=torch.int32, device=device)
+            _check_checkpoint_count_rejections(op, inputs, ids, counts, rank, host=True)
+            _compare(_train(op, ids, inputs, upstream), tuple(value.to(device) for value in reference),
+                     rtol=.02, atol=.002)
+        _receipt(rank, dispatch=dispatch, host_placements=2)
+
+
 def test_nonreentrant_checkpoint_replay():
     """Compare non-reentrant replay with and without a supplied logical histogram."""
     with _ep() as (rank, device):
@@ -643,7 +709,7 @@ def test_nonreentrant_checkpoint_replay():
         _receipt(rank, route_invocations_per_graph=2)
 
 
-def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
+def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank, *, host=False):
     """Reject rank-local counts errors before planning a replacement route."""
     placement = op._resource_group.resources.placement  # pylint: disable=protected-access
     calls, before = 0, placement.statistics["invocations"]
@@ -655,7 +721,8 @@ def _check_checkpoint_count_rejections(op, inputs, ids, counts, rank):
         local_counts = counts[:-1] if rank == 1 and calls == 2 else counts
         return op(hidden, ids, probs, expert_weights=(w1, w2), tokens_per_expert=local_counts)
 
-    output = checkpoint(_run, *leaves, use_reentrant=False)
+    options = {"context_fn": ReplayCheckpoint(lambda: 1).contexts} if host else {}
+    output = checkpoint(_run, *leaves, use_reentrant=False, **options)
     with pytest.raises(ValueError, match="tokens_per_expert"):
         torch.autograd.grad(output, leaves, torch.ones_like(output))
     assert calls == 2 and placement.statistics["invocations"] == before + 1

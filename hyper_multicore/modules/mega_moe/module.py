@@ -343,7 +343,7 @@ class MegaMoeExperts(MulticoreModule):
         hidden_flat = hidden_states.reshape(-1, self.hidden_size)
         _validate_topk_shapes(hidden_flat.shape[0], self.top_k, topk_ids, topk_weights)
         spec = self._resource_group.specification
-        if spec["fuse_route_metadata"] or spec["device_replica_planner"]:
+        if spec["fuse_route_metadata"] or spec["device_replica_planner"] or spec.get("host_replica_planner"):
             self._validate_device_route(hidden_flat, topk_ids, topk_weights, tokens_per_expert)
         return hidden_flat, self._validate_tensors(hidden_flat, expert_weights)
 
@@ -356,8 +356,9 @@ class MegaMoeExperts(MulticoreModule):
         _validate_topk_inputs(hidden, ids, probs)
         # A bound exact replica invocation votes on count errors in its
         # existing EP summary. The first binding still validates everything.
-        if counts is not None and not (spec["device_replica_planner"] and spec["route_mode"] == "exact"
-                                      and self._resource_group.resources is not None):
+        exact_replica = (spec["device_replica_planner"] or spec.get("host_replica_planner")) and (
+            spec["route_mode"] == "exact")
+        if counts is not None and not (exact_replica and self._resource_group.resources is not None):
             _validate_supplied_counts(counts, self.num_experts, hidden.device)
 
     def _prepare_forward_inputs(
@@ -387,7 +388,9 @@ class MegaMoeExperts(MulticoreModule):
                     raise _InvalidExpertWeights(str(error)) from error
             return hidden_flat, weights, shared_weights
         except (TypeError, ValueError) as error:
-            if group.specification["fuse_route_metadata"] or group.specification["device_replica_planner"]:
+            if (group.specification["fuse_route_metadata"]
+                    or group.specification["device_replica_planner"]
+                    or group.specification.get("host_replica_planner")):
                 self._reject_device_input(hidden_states, error)
                 raise
             self._reset_unbound_layout()
@@ -499,7 +502,7 @@ class MegaMoeExperts(MulticoreModule):
             self._reject_execution_binding(error)
         elif spec["fuse_route_metadata"]:
             group.resources.reject_fused_route(hidden, error)
-        elif spec["device_replica_planner"]:
+        elif spec["device_replica_planner"] or spec.get("host_replica_planner"):
             group.resources.placement.reject_input(error)
         else:
             resources = group.resources
@@ -536,7 +539,8 @@ class MegaMoeExperts(MulticoreModule):
             except ValueError as error:
                 if self.ep_size == 1:
                     raise
-                if resources.spec.fuse_route_metadata or resources.spec.device_replica_planner:
+                if (resources.spec.fuse_route_metadata or resources.spec.device_replica_planner
+                        or getattr(resources.spec, "host_replica_planner", False)):
                     self._reject_device_input(hidden_flat, error)
                     raise
                 tiling_error = error

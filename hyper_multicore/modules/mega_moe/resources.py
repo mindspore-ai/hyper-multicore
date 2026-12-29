@@ -31,6 +31,7 @@ from .formats import operands
 from .heap_manager import _default_udma_qp_count, _get_heap_manager, _workspace_layout
 from .hot_replica.bf16.native import replica_mte_edges, load_bridge, load_replica_capabilities
 from .hot_replica.bf16.resources import DeviceBF16Placement
+from .hot_replica.bf16.host import HostBF16Placement
 from .indexed.launch import _require_mxfp8_capability
 from .hot_replica.mx_adapter import MXPlacementResources
 from .hot_replica.mx_gradient import GRADIENT_HELPERS, replica_qp_count
@@ -194,6 +195,13 @@ def _bind_device(specification, tensor):
         raise
 
 
+def _compact_classic_pull(spec, placement, staged):
+    """Use compact replica Pull only for the classic direct-MTE graph."""
+    if placement and not staged and spec.architecture == 2201 and spec.dispatch_mode == "pull":
+        return replace(spec, compact_pull=True)
+    return spec
+
+
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
 
@@ -216,12 +224,14 @@ class _MegaMoeExecutionResources:
         if not has_route_ub:
             self.spec = _without_route_ub(self.spec)
         # Agree on optional stages before any HotReplica-only collective.
-        placement = specification.get("device_replica_planner", False)
+        host = specification.get("host_replica_planner", False)
+        placement = specification.get("device_replica_planner", False) or host
         staged = placement and uses_staged_graph(self.spec.graph_kind)
-        if placement and not staged and self.spec.architecture == 2201 and self.spec.dispatch_mode == "pull":
-            self.spec = replace(self.spec, compact_pull=True)
+        self.spec = _compact_classic_pull(self.spec, placement, staged)
         self.heap_manager = None
         device_class = MXPlacementResources if staged else DeviceBF16Placement
+        if host:
+            device_class = HostBF16Placement
         added_specifications, replica_bf16_partials, rank_nodes = self._reserve_workspace(
             tensor, specification, active_specifications, has_route_ub, device_class,
         )
@@ -249,8 +259,10 @@ class _MegaMoeExecutionResources:
                     if replica_qp_count(shmem.debug_state()["config"]) <= GRADIENT_HELPERS:
                         _require_mxfp8_capability("replica_shared_qp")
                 if placement:
-                    _require_device_route_ops(specification["ordered_replica"], self.spec.top_k)
-                    _require_device_replica(self.spec, replica_bf16_partials, specification["replica_slots_per_rank"])
+                    if not host:
+                        _require_device_route_ops(specification["ordered_replica"], self.spec.top_k)
+                    slots = specification["replica_slots_per_rank"] or self.spec.local_experts
+                    _require_device_replica(self.spec, replica_bf16_partials, slots)
                 self.plan = self._initial_plan(tensor)
                 self.workspace = MegaMoeWorkspace(
                     shared=shared, event_experts=_workspace_event_experts(specification) if placement else None,
@@ -263,7 +275,7 @@ class _MegaMoeExecutionResources:
                 self.placement = None
                 if placement:
                     self.placement = device_class(
-                        self, replica_slots_per_rank=specification["replica_slots_per_rank"],
+                        self, replica_slots_per_rank=slots,
                         dedicated_bank=specification.get("replica_bank") == "dedicated",
                         receive_percent=specification["receive_percent"], rank_nodes=rank_nodes, mte_edges=edges,
                     )
@@ -287,7 +299,7 @@ class _MegaMoeExecutionResources:
             """Calculate the rank's layout before voting on the shared reservation."""
             nonlocal reservations, bank_bytes
             self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
-            if self.spec.device_replica_planner:
+            if self.spec.device_replica_planner or specification.get("host_replica_planner"):
                 bank_bytes = device_class.initial_bank_bytes(self, tensor, specification)
             needs_udma = any(item.get("fuse_token_permute") and item.get("precision") != "bf16"
                              for item in active_specifications)
@@ -299,7 +311,7 @@ class _MegaMoeExecutionResources:
             )
 
         partials, nodes = False, ()
-        if specification.get("device_replica_planner", False):
+        if specification.get("device_replica_planner") or specification.get("host_replica_planner"):
             partials, nodes = require_capability(
                 tensor, self.spec, prepare_workspace=prepare,
             )
@@ -428,7 +440,7 @@ class _MegaMoeExecutionResources:
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
-                  "max_receive_rows", "device_replica_planner", "receive_percent",
+                  "max_receive_rows", "device_replica_planner", "host_replica_planner", "receive_percent",
                   "graph_kind", "fuse_backward_epilogue", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,

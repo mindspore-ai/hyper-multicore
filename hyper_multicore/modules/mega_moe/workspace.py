@@ -56,7 +56,7 @@ _WORKSPACE_ALIGNMENT = 512
 def _workspace_event_experts(specification: Mapping[str, Any]) -> int:
     """Reserve counter space for the widest route that can use this workspace."""
     experts = specification["num_experts"]
-    if not specification.get("device_replica_planner"):
+    if not (specification.get("device_replica_planner") or specification.get("host_replica_planner")):
         return experts
     slots = specification.get("replica_slots_per_rank")
     if slots is not None and uses_staged_graph(specification["graph_kind"]):

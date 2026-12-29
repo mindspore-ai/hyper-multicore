@@ -35,6 +35,25 @@ from hyper_multicore.modules.mega_moe.hot_replica.bf16.bank import ReplicaExecut
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import ExpertWeightBinding
 
 
+@pytest.mark.parametrize("device", [False, True])
+def test_bound_exact_replicas_validate_counts_in_the_group(device):
+    """Every peer must see the counts flag instead of an unrelated token-capacity error."""
+    spec = {"device_route_token_bound": None, "num_experts": 4, "route_mode": "exact",
+            "host_replica_planner": not device, "device_replica_planner": device}
+    group = SimpleNamespace(specification=spec, resources=None)
+    layer = SimpleNamespace(_resource_group=group, num_experts=4)
+    inputs = torch.ones(1, 2), torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1)
+    invalid = torch.tensor([1, 0, 0], dtype=torch.int32)
+    with pytest.raises(ValueError, match="tokens_per_expert"):
+        MegaMoeExperts._validate_device_route(layer, *inputs, invalid)
+    group.resources = object()
+    MegaMoeExperts._validate_device_route(layer, *inputs, invalid)
+    mask = route._route_counts_mask(invalid, SimpleNamespace(dynamic_tokens=True, ep_size=2, num_experts=4),
+                                    invalid.device, 0)
+    with pytest.raises(ValueError, match="tokens_per_expert"):
+        route._validate_route_flags([[0, 1, 0], [0, 0, mask]])
+
+
 @pytest.mark.parametrize(("precision", "mode", "planner", "ranks", "error", "message"), [
     ("bf16", "push", True, 2, TypeError, "expert_placement"),
     ("bf16", "push", HotReplicaPlanner(), 1, ValueError, "EP group"),
@@ -57,8 +76,7 @@ def test_bf16_transports_accept_the_same_placement_limits(mode):
         planner = HotReplicaPlanner(replica_slots_per_rank=7)
         expert = MegaMoeExperts(
             hidden_size=128, intermediate_size=128, num_experts=16, top_k=2,
-            tuning_options=MegaMoeTuningOptions(dispatch_mode=mode, expert_placement=planner,
-                                                device_route_receive_factor=1.02),
+            routing_options=MegaMoeRoutingOptions(dispatch_mode=mode, planner=planner, receive_factor=1.02),
         )
     try:
         spec = expert._resource_group.specification  # pylint: disable=protected-access

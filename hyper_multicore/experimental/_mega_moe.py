@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from hyper_multicore.modules.mega_moe.hot_replica.planner.hot_replica import HotReplicaPlanner
+from hyper_multicore.modules.mega_moe.hot_replica.planner.api import BasePlanner
 from hyper_multicore.modules.mega_moe.hot_replica.planner.moonep import MoonEPPlanner
 
 
@@ -195,7 +195,9 @@ class MegaMoeTuningOptions:
             For MoonEPPlanner this option overrides only the automatic bounded
             reservation. Omit it in exact mode.
         expert_placement: Legacy planner selection. Prefer MegaMoeRoutingOptions
-            for built-in device placement.
+            for built-in device placement. Ordinary exact BF16 placement
+            with a legacy BasePlanner keeps host planning unless ordered
+            slots are requested. Custom planners require the host path.
             Device placement supports BF16 on Ascend910_93 and Ascend950, and
             MXFP8 on Ascend950. Both built-ins support Push and Pull. MXFP8
             requires FP32 partials. An explicit MXFP8 payload selects indexed
@@ -217,7 +219,7 @@ class MegaMoeTuningOptions:
     dispatch_split: int | None = None
     combine_split: int | None = None
     scheduler: MegaMoeSchedulerOptions | None = None
-    expert_placement: HotReplicaPlanner | MoonEPPlanner | None = None
+    expert_placement: BasePlanner | MoonEPPlanner | None = None
     replica_bank: Literal["shared", "dedicated"] = "shared"
     compute_split: int | None = None
     forward_dispatch_dtype: Literal["bf16", "mxfp8"] | None = None

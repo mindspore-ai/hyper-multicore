@@ -822,6 +822,42 @@ def _backward_with_state(ctx, grad_output, saved, permutation_inputs):
         workspace.release(stream=workspace.lease_stream)
 
 
+class _CheckpointedMegaMoeFunction(torch.autograd.Function):  # pylint: disable=abstract-method,arguments-differ
+    """Bind a retained forward to the same BF16 backward used for ordinary calls."""
+
+    @staticmethod
+    # pylint: disable-next=arguments-differ
+    def forward(
+        ctx: Any, flat: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, metadata: RouteMetadata,
+        plan: MegaMoePlan, workspace: MegaMoeWorkspace, activation: tuple[Any, ...], probs: torch.Tensor,
+        weight_binding: Any,
+    ) -> torch.Tensor:
+        """Restore the saved output and capture the current owner weights."""
+        output, dispatch, up, act, mapping, reservation = activation
+        ctx.source_rows = mapping.numel()
+        ctx.token_rows = flat.shape[0]
+        ctx.has_permutation = ctx.has_unpermute = True
+        ctx.topk_dtype = probs.dtype
+        ctx.activation_reservation = reservation
+        ctx.weight_binding = weight_binding
+        ctx.root_dtype = w1.dtype
+        ctx.has_frozen_bank = False
+        ctx.plan = plan
+        ctx.workspace = workspace
+        metadata = metadata.for_kernel(plan.spec.hidden_size)
+        w1 = _native_weight_operand(w1, plan)
+        w2 = _native_weight_operand(w2, plan)
+        ctx.save_for_backward(
+            dispatch, up, act, w1, w2, *_backward_route_tensors(metadata), mapping, probs.float().contiguous(),
+        )
+        workspace.track_graph(ctx)
+        if weight_binding is not None:
+            weight_binding.track_graph(ctx)
+        return output
+
+    backward = staticmethod(_MegaMoeFunction.backward)
+
+
 def execute_mega_moe(
     routed_tokens: Any,
     weight1: Any,

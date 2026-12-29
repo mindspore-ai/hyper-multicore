@@ -26,9 +26,10 @@ from weakref import WeakKeyDictionary
 
 import torch
 from hyper_multicore import _collective
-
 from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
 from hyper_multicore._native_manifest import HOT_REPLICA_BF16_TARGETS, SHMEM_DEPENDENCIES, select_shmem_backend
+
+from ..planner.receive import load_replica_planner
 
 
 _MTE_EDGES = WeakKeyDictionary()
@@ -100,8 +101,11 @@ def _selection(npu_arch: int) -> tuple[Path, str, dict, dict]:
 
 
 def load_replica_capabilities(npu_arch: int) -> dict[str, bool]:
-    """Read device support from the selected framework binding."""
-    return _selection(npu_arch)[3]
+    """Validate and load the optional host planner before device execution."""
+    root, _, artifacts, capabilities = _selection(npu_arch)
+    if "planner" in artifacts:
+        load_replica_planner(root / artifacts["planner"])
+    return capabilities
 
 
 def native_library_path(filename: str) -> Path:
