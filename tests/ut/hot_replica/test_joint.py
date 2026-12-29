@@ -280,3 +280,23 @@ def test_piecewise_capabilities_and_plan_words(monkeypatch, width, gate, up):
         words = prepare_activation_tiling(original, backward=backward, rows_per_task=257,
                                           intermediate_size=width, num_cube_cores=24)
         assert struct.unpack("<ff", words) == (gate, up)
+
+
+def test_joint_transport_stays_local_to_the_second_executor():
+    """The trainable executor and an indexed joint may select different transfer widths."""
+    tuning = MegaMoeTuningOptions(dispatch_mode="push", route_mode="bounded_device", device_route_token_bound=128,
+                                  expert_placement=HotReplicaPlanner(replica_slots_per_rank=1))
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=False, partial_weight_grad_dtype="float32")
+    base = MegaMoeExperts(hidden_size=128, intermediate_size=128, num_experts=4, top_k=1,
+                          ep_group=object(), numerics_options=numerics, tuning_options=tuning)
+    try:
+        with pytest.raises(ValueError, match="indexed joint Push"):
+            JointMegaMoeExperts(base, indexed_dispatch="pull", compact_transport=True)
+        combined = JointMegaMoeExperts(base, indexed_dispatch="push", compact_transport=True)
+        try:
+            assert combined._resource_group.specification["compact_transport"]  # pylint: disable=protected-access
+            assert not base._resource_group.specification["compact_transport"]  # pylint: disable=protected-access
+        finally:
+            combined.close()
+    finally:
+        base.close()

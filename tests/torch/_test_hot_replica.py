@@ -248,7 +248,8 @@ def test_bounded_push():
                 with closing(_expert(*shape, planner, numerics=numerics, dispatch_mode="push",
                                      route_mode="bounded_device", device_route_token_bound=1024,
                                      device_route_receive_factor=factor, dispatch_split=split, combine_split=split,
-                                     indexed_bf16=indexed, fuse_route_metadata=indexed)) as op:
+                                     indexed_bf16=indexed, fuse_route_metadata=indexed,
+                                     compact_transport=indexed)) as op:
                     _check_receive_calls(op, (sparse, full), group, rank)
         finally:
             dist.destroy_process_group(group)

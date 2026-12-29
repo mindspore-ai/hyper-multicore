@@ -286,6 +286,16 @@ def _use_indexed_dispatch(indexed_joint, indexed_bf16, numerics, activation, pac
     return indexed_joint or (numerics.apply_probs_before_fc2 and (indexed_bf16 or packed))
 
 
+def _check_compact_transport(tuning, indexed, wave, recompute, shared):
+    """Reject unsupported schedule combinations during construction."""
+    if not isinstance(tuning.compact_transport, bool):
+        raise TypeError("compact_transport must be a bool")
+    if tuning.compact_transport and (
+            not tuning.indexed_bf16 or not indexed or tuning.dispatch_mode != "push"
+            or wave or shared is not None or recompute.permute):
+        raise ValueError("compact_transport requires whole-expert indexed BF16 Push without shared or input replay")
+
+
 def resolve_expert_options(
     *, precision: str, activation: SwiGLUParameters | SiTUGLUParameters | None,
     numerics_options: MegaMoeNumericsOptions | None, tuning_options: MegaMoeTuningOptions | None,
@@ -317,6 +327,7 @@ def resolve_expert_options(
         numerics, defaults = _indexed_bf16_options(
             precision, indexed, numerics, defaults, indexed_joint=indexed_joint)
     tuning = apply_tuning_defaults(tuning, defaults.tuning_options, replay=recompute.permute)
+    _check_compact_transport(tuning, indexed, wave, recompute, shared_intermediate_size)
     if replica and tuning.fuse_route_metadata and not indexed:
         raise ValueError("HotReplica uses its own route metadata without indexed Dispatch")
     numerics = _resolve_numerics(numerics, defaults, precision, tuning.expert_placement, stable=stable)
@@ -403,6 +414,7 @@ class ExpertOptions:
             "fuse_token_permute": self.indexed,
             "fuse_token_unpermute": self.indexed,
             "indexed_joint": self.indexed_joint,
+            "compact_transport": tuning.compact_transport,
             "forward_dispatch_dtype": tuning.forward_dispatch_dtype,
             "backward_dispatch_dtype": tuning.backward_dispatch_dtype,
             "input_replay_dtype": tuning.input_replay_dtype,

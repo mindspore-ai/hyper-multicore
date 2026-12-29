@@ -51,7 +51,8 @@ class JointMegaMoeExperts(MegaMoeExperts):
     """
 
     def __init__(self, executor: MegaMoeExperts, *, indexed_dispatch: str | None = None,
-                 fused: bool = True, replay_input: bool = False, indexed_split: int = 4096) -> None:
+                 fused: bool = True, replay_input: bool = False, indexed_split: int = 4096,
+                 compact_transport: bool = False) -> None:
         """Use the first bank's configuration and optional replica resources for A3 Push."""
         if executor.precision != "bf16" or isinstance(executor, JointMegaMoeExperts):
             raise ValueError("Joint execution requires an ordinary BF16 executor")
@@ -62,30 +63,15 @@ class JointMegaMoeExperts(MegaMoeExperts):
         if not backend.get("capabilities", {}).get("frozen_expert_bank", False):
             raise RuntimeError("The loaded HMC vendor has no A3 joint expert kernel")
         config = executor._resource_group.specification
-        options = MegaMoeTuningOptions(dispatch_mode="push")
-        routing = None
-        if executor._planner is not None:
-            # A device planner must mark the frozen half of each rank in the same count exchange.
-            # The guest budget belongs to one trainable bank even though the logical width doubles.
-            routing = MegaMoeRoutingOptions(
-                dispatch_mode=indexed_dispatch or "push",
-                planner=HotReplicaPlanner(
-                    replica_slots_per_rank=config["replica_slots_per_rank"] or executor.local_experts,
-                    cross_node_cost=executor._planner.cross_node_cost,
-                    preserve_token_order=executor._planner.preserve_token_order),
-                token_bound=config["device_route_token_bound"],
-                receive_factor=config["device_route_receive_factor"],
-            )
-            options = MegaMoeTuningOptions(
-                scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=config.get("ready_depth")),
-                dispatch_split=config["dispatch_split"], combine_split=config["combine_split"],
-            )
+        routing, options = self._joint_options(executor._planner, executor.local_experts, config, indexed_dispatch)
+        if compact_transport and indexed_dispatch != "push":
+            raise ValueError("compact_transport requires indexed joint Push")
         self._indexed_joint = indexed_dispatch is not None
         recompute = None
         if self._indexed_joint:
             self._check_indexed(executor, backend, config, indexed_dispatch, replay_input)
             recompute = MegaMoeRecomputeOptions(permute=replay_input)
-            options = replace(options, indexed_bf16=True,
+            options = replace(options, indexed_bf16=True, compact_transport=compact_transport,
                               fuse_route_metadata=fused, scheduler=None,
                               dispatch_split=indexed_split, combine_split=indexed_split)
         super().__init__(
@@ -103,6 +89,29 @@ class JointMegaMoeExperts(MegaMoeExperts):
         self._weight_shapes = {layout: tuple((self._home, *shape[1:]) for shape in shapes)
                                for layout, shapes in self._weight_shapes.items()}
         self._id_maps = {}
+
+    @staticmethod
+    def _joint_options(planner, home, config, indexed_dispatch):
+        """Share the resolved queue and placement budget of the trainable executor."""
+        options = MegaMoeTuningOptions(dispatch_mode="push")
+        routing = None
+        if planner is not None:
+            # A device planner must mark the frozen half of each rank in the same count exchange.
+            # The guest budget belongs to one trainable bank even though the logical width doubles.
+            routing = MegaMoeRoutingOptions(
+                dispatch_mode=indexed_dispatch or "push",
+                planner=HotReplicaPlanner(
+                    replica_slots_per_rank=config["replica_slots_per_rank"] or home,
+                    cross_node_cost=planner.cross_node_cost,
+                    preserve_token_order=planner.preserve_token_order),
+                token_bound=config["device_route_token_bound"],
+                receive_factor=config["device_route_receive_factor"],
+            )
+            options = MegaMoeTuningOptions(
+                scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=config.get("ready_depth")),
+                dispatch_split=config["dispatch_split"], combine_split=config["combine_split"],
+            )
+        return routing, options
 
     def _check_indexed(self, executor, backend, config, indexed_dispatch, replay_input):
         """Check the two-bank contract before creating the indexed resources."""

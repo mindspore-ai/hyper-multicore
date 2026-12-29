@@ -178,6 +178,7 @@ class MegaMoeSpec:
     indexed_home_experts: int = 0
     indexed_joint: bool = False
     separate_replay_receive: bool = False
+    compact_transport: bool = False
     indexed_moonep: bool = False
     graph_kind: str | None = None
 
@@ -354,6 +355,8 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
     backward_schedule = specification.get("backward_schedule")
     activation = _bind_activation(specification, architecture)
     transport_engine = _initial_transport(specification, architecture)
+    if specification.get("compact_transport") and (architecture != 2201 or transport_engine != "mte"):
+        raise ValueError("Compact indexed transport requires A3 MTE")
     indexed = specification.get("fuse_token_permute") and indexed_features(
         architecture, transport_engine, specification.get("precision"))
     if architecture != 3510 and not indexed and (forward_schedule is not None or backward_schedule is not None):
@@ -440,6 +443,7 @@ def bind_mega_moe_spec(
         indexed_moonep=specification.get("indexed_moonep", False),
         indexed_joint=specification.get("indexed_joint", False),
         separate_replay_receive=specification.get("separate_replay_receive", False),
+        compact_transport=specification.get("compact_transport", False),
         reduction_cores=_reduction_segments(specification, core_spec),
         activation_parameters=activation,
         partial_weight_grad_dtype=partial_dtype,

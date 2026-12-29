@@ -104,7 +104,7 @@ def test_single_bank_indexed_bf16_piecewise_eoi_runtime(
                 dispatch_mode="push", route_mode="bounded_device", indexed_bf16=True,
                 fuse_route_metadata=True, device_route_token_bound=512,
                 dispatch_split=512, combine_split=512, device_route_receive_factor=factor,
-                expert_placement=planner,
+                expert_placement=planner, compact_transport=True,
             ),
         )
         raw = dict(module._resource_group.specification)  # pylint: disable=protected-access
@@ -117,6 +117,7 @@ def test_single_bank_indexed_bf16_piecewise_eoi_runtime(
         with pytest.raises(ValueError, match="whole-expert"):
             bind_mega_moe_spec({**raw, "compute_split": 128}, fake_input)
         spec = bind_mega_moe_spec(raw, fake_input)
+        assert spec.compact_transport
         spec = replace(
             spec,
             ep_size=4,
@@ -126,8 +127,8 @@ def test_single_bank_indexed_bf16_piecewise_eoi_runtime(
             receive_capacity=spec.max_receive_rows,
         )
 
-        fwd = build_mxfp8_runtime(spec, forward=True, compact_transport=True)
-        bwd = build_mxfp8_runtime(spec, forward=False, compact_transport=True)
+        fwd = build_mxfp8_runtime(spec, forward=True, compact_transport=spec.compact_transport)
+        bwd = build_mxfp8_runtime(spec, forward=False, compact_transport=spec.compact_transport)
         for runtime in (fwd, bwd):
             # Every GMM descriptor must carry MX_GMM_EOI_WEIGHTS
             gmm_bytes = runtime.gmm_descriptors
@@ -150,3 +151,18 @@ def test_single_bank_indexed_bf16_piecewise_eoi_runtime(
             module, (w1, w2), torch.empty((4, 1024), dtype=torch.bfloat16), layout="EOI")
         assert not bound.bindings[0].joint and bound.bindings[0].logical_shape == (8, 2816, 1024)
         assert not bound.bindings[1].joint and bound.bindings[1].logical_shape == (8, 1024, 1408)
+
+
+@pytest.mark.parametrize("dispatch,indexed,replay,value,error", [
+    ("push", False, False, True, ValueError),
+    ("pull", True, False, True, ValueError),
+    ("push", True, True, True, ValueError),
+    ("push", True, False, 1, TypeError),
+])
+def test_compact_transport_rejects_incompatible_requests(dispatch, indexed, replay, value, error):
+    """An explicit compact request cannot silently choose a different scheduler."""
+    tuning = MegaMoeTuningOptions(dispatch_mode=dispatch, indexed_bf16=indexed, compact_transport=value)
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32")
+    with pytest.raises(error, match="compact_transport"):
+        MegaMoeExperts(hidden_size=512, intermediate_size=256, num_experts=8, top_k=2, tuning_options=tuning,
+                       numerics_options=numerics, recompute_options=MegaMoeRecomputeOptions(permute=replay))

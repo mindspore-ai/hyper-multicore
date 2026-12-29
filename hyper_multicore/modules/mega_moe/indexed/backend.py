@@ -283,7 +283,7 @@ class Resources(_MXResources):
         else:
             template_key = None
         host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
-                                    retain_backward=retain_backward)
+                                    retain_backward=retain_backward, compact_transport=spec.compact_transport)
         if not is_forward:
             host = _prepare_backward_runtime(host, spec, fuse_expert_replay)
         runtime = _device_runtime(host, device, spec)

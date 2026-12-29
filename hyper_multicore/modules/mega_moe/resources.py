@@ -380,7 +380,7 @@ class _MegaMoeExecutionResources:
             self.spec.device_route_token_bound, self.spec.device_route_receive_factor, self.spec.fuse_route_metadata,
             self.spec.graph_kind, self.spec.fuse_token_permute, self.spec.fuse_token_unpermute,
             self.spec.fuse_backward_epilogue, self.spec.reduction_cores, self.spec.recompute,
-            self.spec.indexed_joint, self.spec.separate_replay_receive,
+            self.spec.indexed_joint, self.spec.compact_transport, self.spec.separate_replay_receive,
         )
 
     def prepare_auto_workspace(self, tokens: int, received: int) -> None:
@@ -452,7 +452,7 @@ class _MegaMoeExecutionResources:
                   "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
                   "max_receive_rows", "device_replica_planner", "host_replica_planner", "receive_percent",
                   "graph_kind", "fuse_backward_epilogue", "planner_key", "replica_bank", "recompute",
-                  "indexed_joint", "separate_replay_receive")
+                  "indexed_joint", "compact_transport", "separate_replay_receive")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,
                     tuple(tuple(spec.get(key) for key in fields) for spec in specifications))

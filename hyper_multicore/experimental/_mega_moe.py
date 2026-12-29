@@ -153,6 +153,8 @@ class MegaMoeTuningOptions:
             An explicit Pull remains valid with supported expert placement. Both modes use PUT for Combine.
             Without replicas, MXFP8 experts with UDMA and FC2 pre-weighting use indexed
             Dispatch and fused token restoration in either direction, including BF16 payloads.
+        compact_transport: Reduce dispatch and combine tasks to the available MTE lanes on
+            A3 whole-expert indexed BF16 Push. Requires no shared experts or input replay.
         indexed_bf16: Select staged BF16 with indexed Dispatch on 910C (direct MTE)
             or Ascend950 (UDMA). Requires pre-FC2 weighting, unclamped SwiGLU, FP32
             weight partials and hidden and intermediate sizes divisible by 64.
@@ -231,3 +233,4 @@ class MegaMoeTuningOptions:
     fuse_route_metadata: bool | None = None
     device_route_receive_factor: float | None = None
     indexed_bf16: bool = False
+    compact_transport: bool = False
