@@ -391,7 +391,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
   __aicore__ inline void AssignGradientTeams(const __gm__ uint64_t *record, uint32_t ep, uint32_t home,
                                              MulticoreMx::MxGradientTeam &team) {
     // No host readback. Large expert sets keep the ordered single-team path.
-    if (home > 64) return;
+    if (home > MulticoreMx::MxGradientTargets::kMaxHome) return;
     const auto copies = reinterpret_cast<const __gm__ int32_t *>(record[10]);
     MulticoreMx::MxGradientTargets targets;
     const uint32_t slots = record[2];

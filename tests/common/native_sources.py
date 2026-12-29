@@ -36,6 +36,21 @@ def native_source(relative: Path, output: Path) -> Path:
     return source
 
 
+def mega_moe_include(output: Path, *headers: str) -> Path:
+    """Preserve the common/mega_moe include tree for host-compiled contract tests."""
+    ops = Path("hyper_multicore/ops")
+    checkout = Path(__file__).resolve().parents[2] / ops
+    if checkout.is_dir():
+        return checkout
+
+    for header in ("contracts/moe_inline.h", *headers):
+        relative = Path("common/mega_moe") / header
+        directory = output / relative.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        native_source(ops / relative, directory)
+    return output
+
+
 def torch_link_flags(torch_root: Path) -> list[str]:
     """Link against Torch and resolve its wheel-bundled runtime dependencies."""
     library_dirs = (torch_root / "lib", torch_root.parent / "torch.libs")

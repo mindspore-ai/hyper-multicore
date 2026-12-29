@@ -16,7 +16,6 @@
 
 from dataclasses import dataclass
 from functools import partial
-import os
 from typing import Any
 
 import torch
@@ -30,7 +29,7 @@ from .launch import launch_mxfp8_experts, prepare_mxfp8_launch
 from .shared_expert import shared_forward_quantized_layout
 from .weights import MXFP8PhysicalWeight
 from ...route import PreparedTopKRoute
-from ...spec import _COMMUNICATION_SPLIT
+from ...spec import _COMMUNICATION_SPLIT, indexed_flag
 
 
 @dataclass(frozen=True)
@@ -759,7 +758,7 @@ class MXFP8Execution:
             return 0
         if not _reduction_span(plan.spec, route.unpermute_mapping):
             return 0
-        if os.environ.get("HYPER_MULTICORE_MX_DISABLE_SHARED_ADD_FUSE") == "1":
+        if indexed_flag("DISABLE_SHARED_ADD_FUSE", False):
             return 0
         slot = shared_start + host.shared_buffer_names.index('output')
         return (event << 8) | (slot + 1) if slot < 255 and 0 < event < (1 << 24) else 0

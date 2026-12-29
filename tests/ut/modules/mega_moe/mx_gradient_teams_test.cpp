@@ -198,6 +198,35 @@ void TestFallbacks() {
   assert(RunAssign(edge64, ep, slots, 64, 0, 64).count == 4);
 }
 
+void TestWeightPosts() {
+  using Posts = MulticoreMx::MxWeightPosts;
+  for (uint32_t peers : {1, 8, 16, 32, 63, 64, 65, 129}) {
+    for (uint32_t slots : {1, 5, 8, 9, 17, 32}) {
+      std::vector<uint32_t> next(peers);
+      for (uint32_t p = 0; p < peers; p += Posts::kPeers) {
+        for (uint32_t s = 0; s < slots; s += Posts::kSlots) {
+          Posts sent{};
+          const auto np = Posts::PeerCount(peers - p);
+          const auto ns = Posts::SlotCount(slots - s);
+          for (uint32_t i = 0; i < np; ++i) {
+            for (uint32_t j = 0; j < ns; ++j) {
+              assert(!sent.Contains(i, j));
+              if ((p + i + s + j) % 3) sent.Mark(i, j);
+            }
+          }
+          for (uint32_t i = 0; i < np; ++i) {
+            for (uint32_t j = 0; j < ns; ++j) {
+              assert(next.at(p + i)++ == s + j);
+              assert(sent.Contains(i, j) == ((p + i + s + j) % 3 != 0));
+            }
+          }
+        }
+      }
+      for (uint32_t n : next) assert(n == slots);
+    }
+  }
+}
+
 void TestRandomizedEp32MultiSlot() {
   std::mt19937 rng(20261225);
   const uint32_t ep = 32, slots = 5, home = 8, workers = 64;
@@ -234,6 +263,7 @@ void TestRandomizedEp32MultiSlot() {
 }  // namespace
 
 int main() {
+  TestWeightPosts();
   TestMultiSlotRepairGetsParallelTeams();
   TestTransitiveChainStaysTogether();
   TestFallbacks();

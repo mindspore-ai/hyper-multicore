@@ -33,7 +33,7 @@ from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckp
 from hyper_multicore.modules.mega_moe import invocation, resources as resource_module, route
 from hyper_multicore.modules.mega_moe.hot_replica import mx_adapter
 from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import BASE_INDEXED, MegaMoeSpec
 
 
 # These regressions drive the private placement agreement and allocation boundaries.
@@ -245,7 +245,7 @@ def test_mx_bounded_route_keeps_logical_counts_and_workspace_contract(monkeypatc
     parent = create_autospec(resource_module._MegaMoeExecutionResources, instance=True)
     parent.spec = SimpleNamespace(ep_size=2, rank_id=1, local_num_tokens=64, max_local_num_tokens=64,
                                   hidden_size=64, fuse_token_permute=False, max_receive_rows=512,
-                                  route_mode="bounded_device",
+                                  route_mode="bounded_device", indexed_defaults=BASE_INDEXED,
                                   dispatch_mode="push", num_experts=4, auto_tokens=True, dynamic_tokens=True)
     parent.workspace = Mock()
     parent.route_spec.return_value = SimpleNamespace(receive_capacity=512, local_num_tokens=64)

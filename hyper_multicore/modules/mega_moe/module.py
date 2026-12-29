@@ -367,7 +367,8 @@ def _configure_replica_schedule(specification, indexed, preset, tuning, requeste
     if (indexed and preset == DEFAULT_PRESET and tuning.forward_dispatch_dtype == "mxfp8"
             and tuning.backward_dispatch_dtype == tuning.input_replay_dtype == "mxfp8"):
         specification["auto_indexed_schedule"] = (
-            requested is None or requested.early_replay_quant_experts is None)
+            requested is None or (requested.early_replay_quant_experts is None
+                                  and requested.priority.routed is not False))
     if specification["partial_weight_grad_dtype"] != "float32":
         raise ValueError("MXFP8 HotReplica requires float32 partial weight gradients")
     if not indexed:

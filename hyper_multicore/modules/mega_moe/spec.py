@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -115,6 +116,17 @@ class IndexedPushDefaults:
 
 
 BASE_INDEXED = IndexedPushDefaults()
+
+
+def indexed_flag(option: str, default: bool) -> bool:
+    """Read a diagnostic override consistently across placement and queue construction."""
+    key = "HYPER_MULTICORE_MX_" + option
+    value = os.environ.get(key, str(default)).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{key} must be boolean, got {value!r}")
 
 
 @dataclass(frozen=True)

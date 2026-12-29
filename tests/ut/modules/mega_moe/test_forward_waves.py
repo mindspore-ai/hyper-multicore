@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for Wave-3A K-wave forward row pipelining on indexed HotReplica Push."""
+"""Unit tests for K-wave forward row pipelining on indexed HotReplica Push."""
 from dataclasses import replace
 import ctypes
 
@@ -23,6 +23,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.forward_waves import (
     MX_GMM_WAVE_VERSION,
     PAIR_ROLE_MASK,
     WAVE_COMBINE_FLAG,
+    auto_wave_eligible,
     encode_mx_gmm_wave_flags,
     encode_wave_combine_extra,
     expand_forward_slot_waves,
@@ -74,46 +75,17 @@ def _make_indexed_spec(*, ep=16, home=8, guests=5, cubes=32, tokens=4096):
     )
 
 
-WAVE_MIN_ROWS = 8192
-
-
-def _python_mx_row_wave_slice(rows: int, wave_idx: int, wave_count: int) -> tuple[int, int]:
-    """Mirror C++ MxRowWaveSlice exactly."""
-    if wave_count <= 1 or rows == 0 or rows <= WAVE_MIN_ROWS:
-        return (0, rows if wave_idx == 0 else 0)
-    unit = wave_count * 256
-    step = ((rows + unit - 1) // unit) * 256
-    begin = wave_idx * step
-    if begin >= rows:
-        return (rows, rows)
-    end = begin + step
-    return (begin, rows if wave_idx + 1 == wave_count or end >= rows else end)
-
-
-def test_mx_row_wave_slice_partition_and_alignment():
-    """Cover the token interval exactly with aligned wave boundaries."""
-    for k in (2, 4, 8):
-        for rows in (0, 1, 63, 64, 255, 256, 257, 512, 1024, 1500, 4096, 8192, 8193, 17912, 48170):
-            slices = [_python_mx_row_wave_slice(rows, w, k) for w in range(k)]
-            assert slices[0][0] == 0
-            if rows <= WAVE_MIN_ROWS:
-                assert slices[0] == (0, rows)
-                assert all(b == e for b, e in slices[1:])
-                continue
-            assert slices[-1][1] == rows
-            for i in range(k):
-                b, e = slices[i]
-                assert 0 <= b <= e <= rows
-                assert b % 256 == 0 or b == rows
-                if i + 1 < k:
-                    assert e == slices[i + 1][0]
-                    assert e % 256 == 0 or e == rows
-    # K=2 matches legacy MxRowWaveCut exactly above WAVE_MIN_ROWS
-    for rows in (8193, 10000, 17912, 48170):
-        first = ((rows + 511) // 512) * 256
-        cut = first if first < rows else rows
-        assert _python_mx_row_wave_slice(rows, 0, 2) == (0, cut)
-        assert _python_mx_row_wave_slice(rows, 1, 2) == (cut, rows)
+@pytest.mark.parametrize("ep,home,cubes,top_k,width,hidden,threshold", [
+    (8, 4, 16, 4, 512, 2048, 2048),
+    (16, 6, 24, 2, 2048, 1536, 6144),
+    (32, 8, 32, 8, 1792, 3584, 1536),
+])
+def test_auto_wave_boundary(ep, home, cubes, top_k, width, hidden, threshold):
+    """Both projections need enough tiles for two full passes over the Cubes."""
+    spec = _make_indexed_spec(ep=ep, home=home, cubes=cubes, tokens=threshold)
+    spec = replace(spec, top_k=top_k, intermediate_size=width, hidden_size=hidden)
+    assert auto_wave_eligible(spec)
+    assert not auto_wave_eligible(replace(spec, local_num_tokens=threshold - 1))
 
 
 def test_wave_flag_encoding():

@@ -5,38 +5,37 @@
 #include "moe_inline.h"
 
 namespace MulticoreMx {
-// Both projections and SwiGLU derive exactly the same range from the original
-// device group list. A full 256-row tile preserves the 64-row scale pairs.
+// At most eight wave events per slot are reserved by the indexed runtime.
+constexpr uint32_t MX_GMM_WAVE_MAX = 8;
+constexpr uint64_t MX_WAVE_TILE = 256;
+
+// The two-band replica planner and its consumers share the same aligned cut.
 HMC_MOE_INLINE uint64_t MxRowWaveCut(uint64_t rows) {
-  const uint64_t first = ((rows + 511) / 512) * 256;
+  constexpr uint64_t pair = 2 * MX_WAVE_TILE;
+  const uint64_t first = (rows / pair + (rows % pair != 0)) * MX_WAVE_TILE;
   return first < rows ? first : rows;
 }
 
-// Slots at or below this row count execute as a single unsplit wave to avoid
-// small-tile GMM/SwiGLU/Combine launch overhead while hot slots still pipeline.
-constexpr uint64_t kWaveMinRows = 8192ULL;
-
-// Partition rows into wave_count contiguous chunks aligned to 256-row tiles
-// (preserving 64-row MXFP8 scale pairs). Matches MxRowWaveCut for wave_count == 2
-// when rows > kWaveMinRows.
+// GMM, quantization and Combine use the launch width, not their own task
+// counts. Keep a slot in one pass when its aligned row bands fit across
+// the Cubes. This avoids another set of short projections and PUTs.
+// Inactive waves still participate in dependency accounting.
 HMC_MOE_INLINE void MxRowWaveSlice(uint64_t rows, uint32_t wave_idx, uint32_t wave_count,
-                                   uint64_t& out_begin, uint64_t& out_end) {
-  if (wave_count <= 1 || rows == 0 || rows <= kWaveMinRows) {
+                                   uint32_t cubes, uint64_t& out_begin, uint64_t& out_end) {
+  const uint64_t full = rows / MX_WAVE_TILE;
+  if (wave_count <= 1 || wave_idx >= wave_count || rows <= MX_WAVE_TILE * cubes || full < wave_count) {
     out_begin = 0;
     out_end = wave_idx == 0 ? rows : 0;
     return;
   }
-  const uint64_t unit = static_cast<uint64_t>(wave_count) * 256ULL;
-  const uint64_t step = ((rows + unit - 1) / unit) * 256ULL;
-  const uint64_t begin = static_cast<uint64_t>(wave_idx) * step;
-  if (begin >= rows) {
-    out_begin = rows;
-    out_end = rows;
-    return;
-  }
-  const uint64_t next = begin + step;
-  out_begin = begin;
-  out_end = (wave_idx + 1 == wave_count || next >= rows) ? rows : next;
+  // Count the tail in load balancing only when the last wave will still
+  // have a full tile. For two large waves this preserves MxRowWaveCut.
+  const uint64_t tiles = full + (full >= 2ULL * wave_count && rows % MX_WAVE_TILE != 0);
+  const uint64_t per = tiles / wave_count;
+  const uint64_t extra = tiles % wave_count;
+  const uint64_t first = wave_idx * per + (wave_idx < extra ? wave_idx : extra);
+  out_begin = first * MX_WAVE_TILE;
+  out_end = wave_idx + 1 == wave_count ? rows : (first + per + (wave_idx < extra)) * MX_WAVE_TILE;
 }
 }  // namespace MulticoreMx
 #endif

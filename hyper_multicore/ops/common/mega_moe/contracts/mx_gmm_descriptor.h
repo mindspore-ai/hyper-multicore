@@ -32,7 +32,6 @@ constexpr uint32_t MX_GMM_WAVE_INDEX_SHIFT = 2;
 constexpr uint32_t MX_GMM_WAVE_INDEX_MASK = 0xFU << MX_GMM_WAVE_INDEX_SHIFT;
 constexpr uint32_t MX_GMM_WAVE_COUNT_SHIFT = 6;
 constexpr uint32_t MX_GMM_WAVE_COUNT_MASK = 0xFU << MX_GMM_WAVE_COUNT_SHIFT;
-constexpr uint32_t MX_GMM_WAVE_MAX = 8;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -123,10 +122,11 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool 
     && r.x_scale_position < MX_GMM_MAX_BUFFERS && r.w_scale_position < MX_GMM_MAX_BUFFERS
     && r.output_dtype <= static_cast<uint32_t>(MxOutput::FP32) && r.group_list_offset % 8 == 0;
 }
-MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end) {
+MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end, uint32_t cubes) {
   if (r.version == MX_GMM_WAVE_VERSION) {
     uint64_t rel_begin = 0, rel_end = 0;
-    MxRowWaveSlice(end - start, DecodeMxGmmWaveIndex(r.flags), DecodeMxGmmWaveCount(r.flags), rel_begin, rel_end);
+    MxRowWaveSlice(end - start, DecodeMxGmmWaveIndex(r.flags), DecodeMxGmmWaveCount(r.flags),
+                   cubes, rel_begin, rel_end);
     const uint64_t orig_start = start;
     start = orig_start + rel_begin;
     end = orig_start + rel_end;

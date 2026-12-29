@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.common.native_sources import mega_moe_include
+
 
 class TestMxGradientTeams(unittest.TestCase):
     """Compile and run the host C++ regression for MxGradientTargets."""
@@ -28,10 +30,9 @@ class TestMxGradientTeams(unittest.TestCase):
         compiler = shutil.which("g++")
         if compiler is None:
             self.skipTest("g++ is required for the gradient team assignment test")
-        root = Path(__file__).resolve().parents[4]
         source = Path(__file__).with_name("mx_gradient_teams_test.cpp")
-        include = root / "hyper_multicore" / "ops"
         with tempfile.TemporaryDirectory() as tmp:
+            include = mega_moe_include(Path(tmp), "contracts/mx_replica_edges.h")
             executable = Path(tmp) / "mx_gradient_teams_test"
             subprocess.run(
                 [compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",

@@ -44,11 +44,11 @@ constexpr uint32_t MX_BATCH_LOCAL_BACKWARD = 1U << 24;
 // Optional tight-fill cascade in MatchReplicas (0=1.125, 1=1.08, 2=1.05, 3=1.03->1.05->1.08->1.125).
 constexpr uint32_t MX_PLANNER_TIGHT_FILL_SHIFT = 25;
 constexpr uint32_t MX_PLANNER_TIGHT_FILL_MASK = 3U << MX_PLANNER_TIGHT_FILL_SHIFT;
-// Optional dynamic smallest-slot-first ordering for Forward Dispatch on EP32 indexed HotReplica Push.
+// Optional dynamic smallest-slot-first ordering for Forward Dispatch on indexed HotReplica Push.
 constexpr uint32_t MX_SORT_FWD_DISPATCH = 1U << 27;
-// Optional 13-slot non-blocking ready-priority ordering for Forward Combine on EP32 indexed HotReplica Push.
+// Optional non-blocking ready-priority ordering for Forward Combine on indexed HotReplica Push.
 constexpr uint32_t MX_SORT_FWD_COMBINE = 1U << 28;
-// Optional dynamic LPT + weight-ready-aware Forward Cube scheduler on EP32 indexed HotReplica Push.
+// Optional dynamic LPT + weight-ready-aware Forward Cube scheduler on indexed HotReplica Push.
 constexpr uint32_t MX_SORT_FWD_CUBE = 1U << 29;
 constexpr uint32_t MX_PREWEIGHTED_FORWARD_OPERANDS = 29;
 constexpr uint32_t MX_PREWEIGHTED_BACKWARD_OPERANDS = 35;

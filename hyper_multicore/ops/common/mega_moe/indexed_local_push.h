@@ -10,17 +10,20 @@ namespace MulticoreMx {
 
 // One local indexed tile. Collect scattered MX data and its scales in the
 // same bank, then write both streams in route order before recycling the bank.
-__aicore__ inline void GatherLocalMx3584(GM_ADDR data, GM_ADDR source, GM_ADDR scale, GM_ADDR source_scale,
-                                        AscendC::LocalTensor<uint32_t> records, uint32_t rows,
-                                        AscendC::TPipe &pipe) {
+__aicore__ inline void GatherLocalMx(GM_ADDR data, GM_ADDR source, GM_ADDR scale, GM_ADDR source_scale,
+                                    AscendC::LocalTensor<uint32_t> records, uint32_t rows, uint32_t width,
+                                    AscendC::TPipe &pipe) {
   using AscendC::DataCopy;
   using AscendC::DataCopyPad;
   using AscendC::HardEvent;
   using AscendC::SetFlag;
   using AscendC::WaitFlag;
-  constexpr uint32_t width = 3584, scales = width / 32, padded = (scales + 31) / 32 * 32;
-  constexpr uint32_t batch = 6, bank = batch * (width + padded);
-  static_assert(2 * bank + kDispatchTileRows * (kIndexedRecordWords + 1) * sizeof(uint32_t) <= MX_ROUTE_UB_BYTES);
+  const uint32_t scales = width / 32, padded = (scales + 31) / 32 * 32;
+  const uint32_t batch = LocalMxBatchSize(width), bank = batch * (width + padded);
+  if (!batch) {
+    AscendC::Trap();
+    return;
+  }
   AscendC::TBuf<AscendC::TPosition::VECCALC> staging;
   pipe.InitBuffer(staging, 2 * bank);
   auto buf = staging.Get<uint8_t>();
@@ -51,7 +54,7 @@ __aicore__ inline void GatherLocalMx3584(GM_ADDR data, GM_ADDR source, GM_ADDR s
       const auto event = static_cast<AscendC::TEventID>((step - 1) & 1);
       WaitFlag<HardEvent::MTE2_MTE3>(event);
       DataCopy(y[offset * width], buf[base], count * width);
-      // MTE3 advances by ceil(112 / 32) blocks in UB and exactly 112 bytes in GM.
+      // MTE3 advances by padded blocks in UB and unpadded scales in GM.
       DataCopyPad(ys[offset * scales], buf[base + batch * width],
                   {static_cast<uint16_t>(count), scales, 0, 0, 0});
       SetFlag<HardEvent::MTE3_MTE2>(event);

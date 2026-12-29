@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import os
 from typing import TYPE_CHECKING
 
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions
@@ -24,8 +23,9 @@ from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
 from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
-from ...transport import validate_peer_pairs, validate_transport_owners
-from .ep32_queue_opts import apply_reserve_prefetch_helpers
+from ...spec import indexed_flag
+from ...transport import PAIR_ROLE_MASK, validate_peer_pairs, validate_transport_owners
+from .indexed_schedule import apply_reserve_prefetch_helpers
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -41,31 +41,45 @@ _JOIN = {'combine', 'routed_cube_done'}
 
 def _balanced_push_transport(spec, qps):
     """Check the topology and transport used by the paired Push queues."""
+    # One rank-relative odd lane per peer. Leave at least as many even
+    # lanes for math and RestoreDx as there are weight-prefetch helpers.
     return (
-        spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
-        and spec.local_experts == spec.top_k == 8 and spec.device_replica_planner and not spec.indexed_moonep
-        and spec.transport_engine == 'udma' and qps == 8 and spec.udma_dual_qp and spec.pair_peer_puts
+        spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size and not spec.ep_size % 2
+        and spec.num_cube_cores >= 2 * GRADIENT_HELPERS
+        and spec.local_experts > 0 and spec.top_k > 0 and spec.device_replica_planner
+        and not spec.indexed_moonep
+        and spec.transport_engine == 'udma' and qps == 8 and all((spec.udma_dual_qp, spec.pair_peer_puts))
         and spec.dispatch_mode == 'push' and spec.fuse_route_metadata and spec.fuse_token_permute
         and spec.forward_dispatch_dtype == spec.backward_dispatch_dtype == spec.input_replay_dtype == 'mxfp8'
     )
 
 
 def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
-    """Select the measured EP topology before expanding physical guest slots."""
+    """Validate peer pairs and gradient reader capacity before expanding physical guest slots."""
     phase = spec.backward_schedule
     return (
         _balanced_push_transport(spec, qps)
         and spec.compute_split is None and spec.recompute.permute and spec.recompute.activation
-        and spec.prioritize_routed and spec.ready_depth == 8 and spec.fuse_backward_epilogue
+        and spec.prioritize_routed and (spec.ready_depth or 0) > 1 and spec.fuse_backward_epilogue
         and spec.reduction_cores == 2 * spec.num_cube_cores and spec.partial_weight_grad_dtype == 'float32'
         and spec.forward_schedule is None and phase is not None and phase.cube.order is None
         and phase.vector.order is None and phase.vector.comm_aiv_work_sharing == 'swiglu_grad_quant'
     )
 
 
+def _gradient_readers(workers):
+    """Mirror MxGradientWorker and the maximum team count in MxGradientTargets::Assign."""
+    even = range(0, 2 * GRADIENT_HELPERS, 2)
+    # Odd lane 1 owns termination. Smaller devices admit only one additional team.
+    extra = GRADIENT_HELPERS * (GRADIENT_TEAMS - 1)
+    if workers < 2 + 2 * extra:
+        extra = GRADIENT_HELPERS if workers >= 2 + 2 * GRADIENT_HELPERS else 0
+    return (*even, *range(3, 3 + 2 * extra, 2))
+
+
 def restore_worker_count(spec: MegaMoeSpec) -> int:
     """Give each AIV outside the gradient return teams one token partition."""
-    reserved = GRADIENT_HELPERS * GRADIENT_TEAMS if spec.balanced_indexed_push else 0
+    reserved = len(_gradient_readers(2 * spec.num_cube_cores)) if spec.balanced_indexed_push else 0
     return 2 * spec.num_cube_cores - reserved
 
 
@@ -112,34 +126,54 @@ def _move_tail(source, target, restore, joins, candidates, fifo):
     return True
 
 
-def _restore_destinations(vectors, readers, restore, joins, fifo):
-    """Pair each reader with a free lane, keeping even destinations first."""
-    free = [i for i, q in enumerate(vectors) if i not in readers and not set(q).intersection(restore)]
-    if len(free) != len(readers) or max(readers) >= len(restore) or not fifo.isdisjoint(joins):
+def _move_reader_joins(vectors, readers, joins):
+    """Append the readers' Cube credits to non-reader queues of the same parity."""
+    # Preserve the existing queues, appending joins before any newly
+    # transferred restore. Wrap when several readers share a destination.
+    for parity in (0, 1):
+        lanes = [i for i in readers if i % 2 == parity]
+        targets = [i for i in range(parity, len(vectors), 2) if i not in readers]
+        # Defer the termination lane and the first free odd partner.
+        targets = targets[2:] + targets[:2] if parity else targets
+        for j, source in enumerate(lanes):
+            dst = vectors[targets[j % len(targets)]]
+            for credit in [t for t in vectors[source] if t in joins]:
+                vectors[source].remove(credit)
+                dst.append(credit)
+
+
+def _restore_layout(vectors, readers, restore, joins, fifo):
+    """Pair each occupied reader with a vacant non-reader lane."""
+    owners = {i: t for i, q in enumerate(vectors) for t in q if t in restore}
+    free = [i for i in range(len(vectors)) if i not in readers and i not in owners]
+    sources = [i for i in readers if i in owners]
+    if (len(free) != len(sources) or len(owners) != len(restore)
+            or not fifo.isdisjoint(joins) or set(owners.values()) != set(restore)):
         raise ValueError("Unexpected indexed dX reader layout")
-    return sorted(free, key=lambda i: i % 2)
+    return owners, sources, sorted(free, key=lambda i: i % 2)
 
 
-def _spread_restore(vectors, restore, joins, candidates, fifo, extra):
-    """Leave early readers free and give each remaining worker one token slice."""
-    readers = [*range(0, 2 * GRADIENT_HELPERS, 2), *range(3, 3 + 2 * extra, 2)]
-    free = _restore_destinations(vectors, readers, restore, joins, fifo)
-    for source, target in zip(readers, free):
-        src, dst = vectors[source], vectors[target]
-        (task,) = (t for t in src if t in restore)
-        peer = next(t for i in range(target % 2, len(vectors), 2) if i not in readers
-                    for t in vectors[i] if t in restore)
-        src.remove(task)
-        for group in (candidates, fifo):
-            group.discard(task)
-            if peer in group:
+def _spread_restore(vectors, restore, joins, candidates, fifo):
+    """Reserve reader lanes while retaining one local dX partition per other lane."""
+    readers = _gradient_readers(len(vectors))
+    owners, sources, targets = _restore_layout(vectors, readers, restore, joins, fifo)
+    _move_reader_joins(vectors, readers, joins)
+    # Preserve each destination's queue class, including on small devices
+    # where every original owner of that parity may itself be a reader.
+    classes = {i % 2: (t in candidates, t in fifo) for i, t in owners.items()}
+    for source, target in zip(sources, targets, strict=True):
+        task = owners[source]
+        vectors[source].remove(task)
+        # A half-width epilogue has no odd owner to copy. Follow the
+        # destination Combine FIFO after any borrowed gradient work.
+        tail = classes.get(target % 2, (False, not fifo.isdisjoint(vectors[target])))
+        for group, enabled in zip((candidates, fifo), tail):
+            if enabled:
                 group.add(task)
-        for credit in [t for t in src if t in joins]:
-            src.remove(credit)
-            # Keep join placement identical to the existing reader-release schedule.
-            offset = extra + 1 if source % 2 else GRADIENT_HELPERS
-            vectors[source + 2 * offset].append(credit)
-        dst.append(task)
+            else:
+                group.discard(task)
+        vectors[target].append(task)
+
     return True
 
 
@@ -149,7 +183,7 @@ def _release_readers(vectors, ranges, candidates, fifo, balanced):
     joins = ranges.get('routed_cube_done', ())
     extra = GRADIENT_HELPERS * (GRADIENT_TEAMS - 1)
     if balanced:
-        return _spread_restore(vectors, restore, joins, candidates, fifo, extra)
+        return _spread_restore(vectors, restore, joins, candidates, fifo)
     if len(restore) != len(vectors) or len(vectors) < 4 * (extra + 1) or not fifo.isdisjoint(joins):
         return False
     # The first team uses even AIVs. The additional teams skip the odd Ready leader.
@@ -161,7 +195,7 @@ def _release_readers(vectors, ranges, candidates, fifo, balanced):
     return True
 
 
-def _rebalance_restore(cfg, groups, restore, n):
+def _rebalance_restore(cfg, groups, restore, n, top_k):
     """Repartition restore rows on a private copy and check exact coverage."""
     # PartitionRestoreRows repeats this split with the actual launch rows.
     width, extra = divmod(n, len(groups))
@@ -171,36 +205,37 @@ def _rebalance_restore(cfg, groups, restore, n):
         chunk, tail = divmod(width + int(position < extra), len(tasks))
         for j, tid in enumerate(tasks):
             desc = cfg.all_tasks[tid]
-            if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != 8
-                    or desc.task_split_num != 64 or desc.task_index != tid - restore.start):
+            if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != top_k
+                    or desc.extra_value_1 != 1 or len(groups) * len(tasks) >= 1 << 32
+                    or desc.task_split_num != len(restore) or desc.task_index != tid - restore.start):
                 return False
             desc.task_index = position * len(tasks) + j
             desc.task_split_num = len(groups) * len(tasks)
+            # RestoreTokenGradient first divides the runtime rows among active lanes.
+            desc.extra_value_1 = len(tasks)
             begin = first + j * chunk + min(j, tail)
             end = begin + chunk + int(j < tail)
-            if cursor != begin or end <= begin:
+            if cursor != begin or end < begin or end > n:
                 return False
             cursor = end
     return cursor == n
 
 
 def _even_restore_tasks(result, ranges, spec, vectors):
-    """Equalize backward dX restoration across the 48 active AIVs after _release_readers."""
-    if os.environ.get("HYPER_MULTICORE_MX_EVEN_RESTORE", "1").strip() in ("0", "false", "False"):
+    """Equalize backward dX restoration across the active AIVs after _release_readers."""
+    if not indexed_flag("EVEN_RESTORE", True):
         return result
     n = spec.local_num_tokens
-    if n not in (4096, 8192) or spec.reduction_cores != 64 or spec.top_k != 8:
-        return result
     restore = ranges.get("backward_restore_dx", ())
-    if len(restore) != 64:
+    if n < 0 or not restore or restore.step != 1 or len(restore) != spec.reduction_cores:
         return result
-    ids = [[t for t in q if t in restore] for q in vectors]
-    if [sum(len(g) == v for g in ids) for v in range(3)] != [16, 32, 16]:
+    groups = [ids for queue in vectors if (ids := [tid for tid in queue if tid in restore])]
+    if len(groups) in (0, len(restore)) or sorted(t for g in groups for t in g) != list(restore):
         return result
-    # First 32 singletons cover the remainder at 8192; 16 pairs first at 4096.
-    groups = sorted(filter(bool, ids), key=len, reverse=n == 4096)
+    # Give a longer lane slice to paired descriptors when its base length is odd.
+    groups.sort(key=len, reverse=bool((n // len(groups)) % 2))
     cfg = copy_runtime_config(result)
-    return cfg if _rebalance_restore(cfg, groups, restore, n) else result
+    return cfg if _rebalance_restore(cfg, groups, restore, n, spec.top_k) else result
 
 
 def _project_queues(host, spec, skip, *, release=False):
@@ -248,7 +283,7 @@ def _split_push(cfg, spec, ranges):
     indices = cfg.vector_task_indices
     ep = spec.ep_size
     dual = ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP
-    mask = dual | ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER
+    mask = dual | PAIR_ROLE_MASK
     for parity, name in enumerate(('dispatch', 'restore_input_dispatch')):
         positions = {}
         for lane, queue in enumerate(cfg.worker_queues[spec.num_cube_cores:]):

@@ -243,7 +243,7 @@ __aicore__ inline MxGmmDescriptor ResolveMxGmmTask(const Task& task, GM_ADDR* in
     const uint64_t start = expert == 0 ? 0 : groups[expert - 1];
     const uint64_t maximum = r.layout == static_cast<uint32_t>(MxLayout::TN) ? r.k : r.m;
     if (end < start || end - start > maximum) AscendC::Trap();
-    ResolveMxGmmGroup(r, start, end);
+    ResolveMxGmmGroup(r, start, end, launch->cube_count);
   }
   CheckMxGmmBuffers(task, r, launch);
   return r;

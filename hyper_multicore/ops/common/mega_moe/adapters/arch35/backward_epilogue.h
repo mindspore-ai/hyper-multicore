@@ -125,10 +125,11 @@ __aicore__ inline __attribute__((noinline)) void AddResidualBf16InPlace(
   using AscendC::TPosition;
   using AscendC::WaitFlag;
   if (begin >= end) return;
-  constexpr uint64_t kAlign = 32;
-  // 2 banks * (2 bf16 inputs + 2 fp32 intermediates + 1 bf16 output = 14 B/elem) = 28 B/elem.
-  const uint64_t max_tile = ResidualTileElements((static_cast<uint64_t>(ub_bytes) / 28 / kAlign) * kAlign, 6144);
-  if (max_tile == 0) AscendC::Trap();
+  const uint64_t max_tile = ResidualTileCapacity(ub_bytes);
+  if (!max_tile) {
+    AscendC::Trap();
+    return;
+  }
   const uint64_t elems = end - begin;
   TPipe pipe;
   TBuf<TPosition::VECCALC> buf_a0, buf_a1, buf_b0, buf_b1, buf_fa0, buf_fa1, buf_fb0, buf_fb1, buf_o0, buf_o1;
@@ -242,7 +243,13 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
   const uint64_t rows = RestoredRows(routes, top_k, hidden, launch->buffer_bytes[output]);
   const uint64_t worker = task.task_index, workers = task.task_split_num;
-  const auto part = PartitionRestoreRows(rows, worker, workers, launch->reduction_span && launch->cube_count == 32);
+  // RestoreDx stores descriptors per active lane in extra_value_1. Flat queues use one.
+  const uint32_t multiplicity = task.extra_value_1;
+  if (!multiplicity || workers % multiplicity || worker >= workers) {
+    AscendC::Trap();
+    return;
+  }
+  const auto part = PartitionRestoreRows(rows, worker, workers, multiplicity);
   const uint64_t first = part.first, length = part.length;
   if (length == 0) return;
   auto input = buffers[task.inputs[0].input_position];

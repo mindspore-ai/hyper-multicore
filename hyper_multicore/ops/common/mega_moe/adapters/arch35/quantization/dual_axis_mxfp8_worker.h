@@ -382,9 +382,9 @@ __aicore__ inline void RunBoundMxQuant(const MxQuantDescriptor& record, const Mu
 }
 
 __aicore__ inline bool ResolveMxQuantWave(const MxQuantDescriptor& record, GM_ADDR groups_addr,
-                                         uint32_t wave_idx_plus1, uint32_t wave_count,
+                                         uint32_t wave_idx_plus1, uint32_t wave_count, uint32_t cubes,
                                          int64_t& row_begin, int64_t& row_count) {
-  if (wave_count < 2 || wave_count > 8 || wave_idx_plus1 == 0 || wave_idx_plus1 > wave_count) {
+  if (wave_count < 2 || wave_count > MX_GMM_WAVE_MAX || wave_idx_plus1 == 0 || wave_idx_plus1 > wave_count) {
     AscendC::Trap();
     return false;
   }
@@ -398,7 +398,7 @@ __aicore__ inline bool ResolveMxQuantWave(const MxQuantDescriptor& record, GM_AD
     return false;
   }
   uint64_t rel_begin = 0, rel_end = 0;
-  MxRowWaveSlice(static_cast<uint64_t>(end - start), wave_idx_plus1 - 1U, wave_count, rel_begin, rel_end);
+  MxRowWaveSlice(static_cast<uint64_t>(end - start), wave_idx_plus1 - 1U, wave_count, cubes, rel_begin, rel_end);
   row_begin = static_cast<int64_t>(rel_begin);
   row_count = static_cast<int64_t>(rel_end - rel_begin);
   return row_count != 0;
@@ -432,7 +432,7 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
   }
   if (wave_count > 0) {
     if (!ResolveMxQuantWave(record, input_list[task.inputs[group_slot].input_position], wave_idx_plus1, wave_count,
-                            row_begin, row_count)) return;
+                            launch->cube_count, row_begin, row_count)) return;
   } else if (task.task_split_value > 1) {
     const uint64_t columns = static_cast<uint64_t>(record.columns) * (task.task_type ==
         MulticoreRuntime::TaskType::TASK_MX_SWIGLU_QUANT ? 2 : 1);

@@ -246,12 +246,14 @@ def _size_replay_window(cfg, spec, ranges, vectors, candidates, candidate_depths
     """Keep shared gradients visible alongside deferred replay candidates."""
     shared_ids = {tid for name, r in ranges.items() if name.startswith('shared_') for tid in r}
     replay_quant = ranges['restore_input_quant']
+    # A single expert's partitions wait for the same replay event.
+    per_slot = len(replay_quant) // (spec.num_cube_cores * spec.local_experts)
     for worker in range(0, len(vectors), 2):
         owner = cfg.num_workers // 2 + worker
         promoted = sum(tid in shared_ids and tid in candidates for tid in vectors[worker])
         remaining_replay = (sum(tid in replay_quant and tid in candidates for tid in vectors[worker])
                             if spec.early_replay_quant_experts else 0)
-        if promoted or remaining_replay > 2:
+        if promoted or remaining_replay > per_slot:
             candidate_depths[owner] = max(candidate_depths[owner],
                                           min(remaining_replay + promoted, MAX_READY_LOOKAHEAD))
 

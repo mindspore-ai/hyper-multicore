@@ -69,12 +69,18 @@ def _physical_spec(resources):
 
 
 def _slot_policy_mask(spec, placement, binding, plan_tokens):
-    """Encode placement and ordering options for the EP32 indexed MXFP8 layout."""
-    if spec.indexed_moonep or spec.ep_size != 32 or spec.num_experts != 256 or spec.top_k != 8:
+    """Encode placement and ordering options for the indexed MXFP8 layout."""
+    peers = spec.ep_size
+    if (spec.indexed_moonep or peers < 2 or spec.num_experts <= 0 or spec.num_experts % peers
+            or spec.top_k <= 0 or plan_tokens <= 0):
         return 0
-    if plan_tokens > 8192 or spec.forward_dispatch_dtype != "mxfp8":
+    if spec.forward_dispatch_dtype != "mxfp8":
         return 0
-    return ((placement.indexed_policy << 21) | binding.pack_mask | (placement.indexed_tight_fill << 25)
+    # The decision lane and quota producers run concurrently.
+    policy = placement.indexed_policy
+    if spec.num_cube_cores < 2:
+        policy = 0
+    return ((policy << 21) | binding.pack_mask | (placement.indexed_tight_fill << 25)
             | ((1 << 27) if placement.sort_fwd_dispatch else 0)
             | ((1 << 28) if placement.sort_fwd_combine else 0)
             | ((1 << 29) if placement.sort_fwd_cube else 0))
