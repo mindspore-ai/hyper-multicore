@@ -118,6 +118,20 @@ class TaskType(IntEnum):
     TASK_MX_BMM_REDUCE             = 154
     TASK_MX_RESTORE_DX             = 150
     TASK_MX_WRITE_WEIGHT_GRAD      = 151
+    TASK_KDA_CONV = 160
+    TASK_KDA_PREPARE = 161
+    TASK_KDA_RECURRENCE = 162
+    TASK_KDA_NORM_GRAD = 163
+    TASK_KDA_RECOMPUTE = 164
+    TASK_KDA_STATE_GRAD = 165
+    TASK_KDA_WY_GRAD = 166
+    TASK_KDA_CONV_GRAD = 167
+    TASK_KDA_DECODE = 168
+    TASK_KDA_HALO = 169
+    TASK_KDA_SCAN = 170
+    TASK_KDA_COMPLETE = 171
+    TASK_KDA_CONFIRM = 172
+    TASK_KDA_OUTPUT = 173
 
 
 
@@ -210,7 +224,7 @@ class EventDescC(ctypes.Structure):
 EVENT_PAIR_FLAG = 1 << 31
 
 
-def event_pair(cfg, slot: int, first: int, second: int) -> int:
+def event_pair(cfg: "RuntimeConfigC", slot: int, first: int, second: int) -> int:
     """Bind two independent counter prerequisites without adding a relay task."""
     pair = cfg.all_events[slot]
     pair.first_event, pair.second_event = first, second
