@@ -75,6 +75,30 @@ flowchart TB
 
 任务描述与编排信息可以通过两条路径生成。在图编译路径中，开发者用计算图描述逻辑算子及其张量关系，再由编译过程根据 task 划分和调度策略生成执行配置。对于工作划分与执行关系已经确定的流程，开发者也可以直接组装配置。两条路径生成的配置均由 NPU 侧 runtime 读取；图编译处理的是本项目的计算表示，当前不提供任意 PyTorch 计算图到 megakernel 的自动转换。
 
+### 静态 AIMIX 阶段
+
+对于固定由 1 个 AIC 和 2 个 AIV 协作的算子，可以通过 `AIMixTaskSpec` 描述各阶段的参与核。下例生成 MegaKDA 单卡前向的队列，组数应与实际启动的 Cube 核数一致。
+
+```python
+from hyper_multicore.scheduler.config import TaskAiCoreType, TaskType
+from hyper_multicore.scheduler.graph import OpType
+from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.tasks.aimix import AIMixTaskSpec, build_aimix_schedule
+
+
+def forward_schedule(groups):
+    phases = [
+        AIMixTaskSpec(TaskType.TASK_KDA_CONV, groups, TaskAiCoreType.TASK_AICORE_VECTOR),
+        AIMixTaskSpec(TaskType.TASK_KDA_PREPARE, groups),
+        AIMixTaskSpec(TaskType.TASK_KDA_RECURRENCE, groups),
+    ]
+    return serialize_runtime_config(build_aimix_schedule(phases, op_type=OpType.KDA_PHASE))
+```
+
+默认的 MIX 阶段为每个组 `g` 分配 Cube `g` 和 Vector `2*g`、`2*g+1`。仅使用 Cube 或 Vector 的阶段只向对应队列写入任务。每个参与的 worker 在该阶段都收到一项任务。构建器在主机侧检查分组、队列顺序和描述符，沿用 Cube、Vector 两条 FIFO，无需第三条队列。
+
+接入其他算子时，设备侧需要实现对应的 task 分发，使用 `PHASE_ONLY` 读取模式及 `VectorWorkerPolicy::ALL`，通过启动参数传递张量，并关闭运行时诊断和事件依赖。队列只保证各 worker 自身的顺序。算子仍须保证参与核之间的标志配对、阶段间同步及工作区生命周期。需要端口或运行时事件的算子继续使用原有调度方式。
+
 ### 参数绑定
 
 执行配置记录 task 描述、队列及依赖信息，每次调用则提供实际使用的输入、输出和工作存储。主机侧将可复用的配置与算子参数、tiling 参数保存为 plan。后续调用可以在 plan 的适用范围内复用它，通过参数绑定让这些描述用于本次调用的数据。

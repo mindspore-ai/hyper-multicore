@@ -48,6 +48,7 @@ class OpType(Enum):
     MHC_PROJECTION = "mhc_projection"
     MHC_MAPPING = "mhc_mapping"
     MHC_INPUT_MIX = "mhc_input_mix"
+    KDA_PHASE = "kda_phase"
     MHC_PIPELINE = "mhc_pipeline"
     RMS_NORM = "rms_norm"
 
@@ -186,10 +187,12 @@ class ComputeGraph:
             positions = {name: i for i, name in enumerate(self._insertion_order)}
             queue = [positions[name] for name in ready]  # Already a min-heap.
 
-            def pop_ready():
+            def pop_ready() -> str:
+                """Return the earliest inserted ready operator."""
                 return self._insertion_order[heappop(queue)]
 
-            def add_ready(name):
+            def add_ready(name: str) -> None:
+                """Enqueue an operator by insertion order."""
                 heappush(queue, positions[name])
         else:
             queue = deque(ready)

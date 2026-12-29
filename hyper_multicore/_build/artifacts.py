@@ -21,6 +21,7 @@ from importlib import import_module, metadata
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 import platform
 import re
 import subprocess
@@ -36,6 +37,11 @@ from packaging.utils import canonicalize_name
 from ._bootstrap import load_module
 from .build_utils import version_label
 from .soc_selection import DEFAULT_SOC_LIST, SOC_ARCHITECTURES, SUPPORTED_SOCS
+
+if TYPE_CHECKING:
+    import types
+
+    ModuleType = types.ModuleType
 
 COMPONENT_VERSION = "0.5.0"
 PYTHON_REQUIRES = ">=3.10"
@@ -294,7 +300,10 @@ def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) 
     for soc in soc_list:
         indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
         required = [*host_libraries, vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
-        for operator in _VENDOR_OPERATORS:
+        operators = _VENDOR_OPERATORS
+        if SOC_ARCHITECTURES[soc] == "arch22":
+            operators = (*operators, "hyper_mega_kda", "hyper_mega_kda_grad", "hyper_mega_kda_decode")
+        for operator in operators:
             index = vendor / f"kernel/config/{soc}/{operator}.json"
             required.append(index)
             indexes.append(index)
