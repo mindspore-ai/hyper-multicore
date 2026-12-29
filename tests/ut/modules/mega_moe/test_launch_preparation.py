@@ -461,6 +461,24 @@ def test_dense_dispatch_abi_tracks_compute_separately(precision, magic, mode, ve
         assert (record.magic, record.version) == (magic, version)
 
 
+def test_bounded_indexed_push_keeps_the_symmetric_plan() -> None:
+    """Reserve full transport rows, but allocate only the fused planner's local bound."""
+    route = SimpleNamespace(forward_preparation=None, indexed_dispatch=True, route_operands=(object(),),
+                            metadata=SimpleNamespace(expert_capacity=2048, plan_tokens=256))
+    spec = SimpleNamespace(route_mode="bounded_device", dispatch_mode="push", compute_split=None,
+                           fuse_token_unpermute=False)
+    plan = SimpleNamespace(spec=spec, forward=SimpleNamespace(host=SimpleNamespace(save_x_columns=False)))
+    resources = SimpleNamespace(plan_for_capacity=Mock(return_value=plan), workspace=object())
+    executor = execution.MXFP8Execution(resources)
+    rows = torch.empty((256, 64))
+    with patch.object(execution, "_prepare_forward_buffers") as prepare:
+        # pylint: disable-next=protected-access
+        executor._prepare_forward_plan(route, resources, spec, 8192, rows, True)
+    resources.plan_for_capacity.assert_called_once_with(8192, rows.device, tokens=256, shared_tilings=None,
+                                                       retain_backward=True)
+    prepare.assert_called_once_with(resources.workspace, spec, 2048, rows, save_x_columns=False)
+
+
 def test_staged_worker_rejects_unsupported_row_and_route_layouts():
     """Reject incompatible operands before producing a native descriptor."""
     runtime = torch.empty(128, dtype=torch.uint8)

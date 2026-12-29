@@ -84,7 +84,7 @@ def prepare_expert_invocation(
     shared_expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepare_execution: Callable | None = None,
     prepare_local: Callable[[], Any] | None = None,
-    framework_callbacks: int = 0,
+    framework_callbacks: int = 0, receive_bound: int | None = None,
 ) -> Iterator[PreparedTopKRoute]:
     """Converge preflight errors on the selected route protocol before expert execution.
 
@@ -101,7 +101,10 @@ def prepare_expert_invocation(
     mask |= (framework_callbacks << 17) & _FRAMEWORK_CALLBACKS_MASK
     if resources.spec.fuse_route_metadata:
         with torch.inference_mode(False), torch.no_grad():
-            route = resources.prepare_fused_route(hidden, ids, probs, counts, mask, prepare_local)
+            prepare = resources.prepare_fused_route
+            if receive_bound is not None:
+                prepare = partial(prepare, receive_bound=receive_bound)
+            route = prepare(hidden, ids, probs, counts, mask, prepare_local)
         yield route
         return
     pull = resources.spec.dispatch_mode == "pull"
@@ -119,6 +122,8 @@ def prepare_expert_invocation(
     try:
         if placement is not None:
             prepare = placement.prepare_route
+            if receive_bound is not None:
+                prepare = partial(prepare, receive_bound=receive_bound)
             if joint_owner is not None:
                 prepare = partial(prepare, joint_owner=joint_owner, overlap=overlap, push_out=push_out)
             yield _prepare_device_placement(prepare, hidden, ids, probs, counts, mask,

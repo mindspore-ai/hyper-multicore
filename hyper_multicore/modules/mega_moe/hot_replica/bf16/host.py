@@ -265,11 +265,11 @@ class HostBF16Placement(DeviceBF16Placement):
         self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
         supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
         policy: BasePlanner | None = None, *, overlap: Callable[[], None] | None = None, push_out: bool = False,
-        joint_owner: DevicePlacement | None = None,
+        joint_owner: DevicePlacement | None = None, receive_bound: int | None = None,
     ) -> PreparedTopKRoute:
         """Read logical counts once on the explicit host path. Device plans never enter this method."""
-        if joint_owner is not None:
-            raise ValueError("Only device placement supports joint routing")
+        if joint_owner is not None or receive_bound is not None:
+            raise ValueError("Only device placement supports joint or bounded routing")
         if policy is None or overlap is not None or push_out:
             raise ValueError("Host placement requires its planner and an ordinary expert invocation")
         spec, workspace = self.route_spec, self.parent.workspace

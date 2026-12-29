@@ -27,7 +27,9 @@ from hyper_multicore.torch.ops import mx_route_buffers
 from hyper_multicore.modules.mega_moe.route import (
     _INDEXED_SOURCE_MASK, _MXFP8_SOURCE_MASK, _metadata_from_views, PreparedTopKRoute,
 )
-from hyper_multicore.modules.mega_moe.spec import _device_route_capacity, _route_plan_tokens
+from hyper_multicore.modules.mega_moe.spec import (
+    _device_route_capacity, _route_plan_tokens, is_indexed_bf16, is_indexed_joint,
+)
 from .launch import abort_fused_route
 
 if TYPE_CHECKING:
@@ -69,9 +71,20 @@ def _physical_spec(resources):
     return spec
 
 
+def _local_receive_rows(spec, capacity: int, bound: int | None) -> int:
+    """Limit local temporaries and the planner without shrinking the symmetric workspace."""
+    if bound is None:
+        return capacity
+    if (spec.dispatch_mode != "push" or not spec.device_replica_planner or spec.route_mode != "bounded_device"
+            or not 0 < bound <= capacity or not is_indexed_bf16(spec)
+            or is_indexed_joint(spec) or spec.compute_split is not None):
+        raise ValueError("Invalid single-bank BF16 Indexed Push receive bound")
+    return bound
+
+
 def allocate_route(
     resources: Resources, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, counts: torch.Tensor | None,
-    mask: int, prepare_local: Callable[[], Any] | None,
+    mask: int, prepare_local: Callable[[], Any] | None, *, receive_bound: int | None = None,
 ) -> PreparedTopKRoute:
     """Bind validated route inputs to the workspace for this generation."""
     spec = resources.spec
@@ -86,7 +99,8 @@ def allocate_route(
     mapping = layout[:flat_ids.numel()] if pull else layout
     if scaled(spec.forward_dispatch_dtype):
         mask |= _MXFP8_SOURCE_MASK
-    metadata = _metadata_from_views(views, capacity, tokens, plan_tokens, spec.hidden_size)
+    local_rows = _local_receive_rows(spec, capacity, receive_bound)
+    metadata = _metadata_from_views(views, local_rows, tokens, plan_tokens, spec.hidden_size)
     supplied = counts.contiguous() if counts is not None else header[:0]
     operands = (flat_ids, probs.float().contiguous(), supplied, partials, header, offsets, sizes)
     binding = None
@@ -100,7 +114,7 @@ def allocate_route(
         routed_tokens=hidden if pull else None, unpermute_mapping=mapping,
         tokens_per_expert=header[3:3 + spec.num_experts],
         weight_binding=binding,
-        maximum_received_slots=capacity, metadata=metadata,
+        maximum_received_slots=local_rows, metadata=metadata,
         local_preparation=prepare_local() if prepare_local is not None else None,
         indexed_dispatch=True, dispatch_records=None if pull else records,
         indexed_layout_mapping=layout if pull else None,

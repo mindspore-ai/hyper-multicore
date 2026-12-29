@@ -25,6 +25,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import torch
 
 from hyper_multicore.modules.mega_moe import route as route_module
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import DevicePlacement
 from hyper_multicore.modules.mega_moe.route import (
     _HOST_DESCRIPTOR_MAX_COUNTS,
     _HOST_ROUTE_CACHE_ENTRIES,
@@ -55,6 +56,34 @@ from tests.common.mark_utils import arg_mark
 
 class TestMegaMoeRoute(unittest.TestCase):
     """Validate trusted Router counts and bounded capacity without hardware."""
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_push_capacity_override(self) -> None:
+        """Restrict only the current invocation and retain the physical workspace size."""
+        spec = SimpleNamespace(ep_size=16, rank_id=0, hidden_size=128, route_mode="bounded",
+                               device_route_token_bound=256, max_receive_rows=4096,
+                               fuse_token_permute=False, dispatch_mode="push")
+        placement = SimpleNamespace(route_spec=spec, parent=Mock())
+        placement.parent.route_spec.return_value.receive_capacity = 4096
+        planner = Mock(width=2)
+
+        def geometry(limit: int | None = None) -> tuple:
+            """Run the device-independent sizing phase without allocating a workspace."""
+            # pylint: disable-next=protected-access
+            return DevicePlacement._plan_geometry(placement, planner, None, False, False, None, limit=limit)[-1]
+
+        sizes = geometry(2048)
+        self.assertEqual((sizes.capacity, sizes.maximum), (2048, 4096))
+        planner.prepare.assert_called_with(None, 0, 128, False, limit=2048)
+        for bound, fused, mode in ((0, False, "push"), (4097, False, "push"),
+                                   (2048, True, "push"), (2048, False, "pull")):
+            spec.fuse_token_permute, spec.dispatch_mode = fused, mode
+            with self.assertRaisesRegex(ValueError, "receive bound"):
+                geometry(bound)
+        spec.dispatch_mode = "push"
+        self.assertEqual(geometry().capacity, 4096)
+        planner.prepare.assert_called_with(None, 0, 128, False, limit=None)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

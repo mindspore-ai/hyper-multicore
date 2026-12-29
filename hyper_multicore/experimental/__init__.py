@@ -36,9 +36,11 @@ MoonEPPlanner = _routing.MoonEPPlanner
 
 
 if TYPE_CHECKING:
+    from hyper_multicore.modules.mega_moe.bounded import bounded_push
     from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
 
 __all__ = [
+    "bounded_push",
     "JointMegaMoeExperts",
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
     "CubeScheduleOptions", "VectorScheduleOptions", "PhaseScheduleOptions",
@@ -49,6 +51,10 @@ __all__ = [
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
     """Import tensor APIs only when explicitly requested."""
     # pylint: disable=import-outside-toplevel
+    if name == "bounded_push":
+        from hyper_multicore.modules.mega_moe.bounded import bounded_push
+        globals()[name] = bounded_push
+        return bounded_push
     if name == "JointMegaMoeExperts":
         from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
         globals()[name] = JointMegaMoeExperts

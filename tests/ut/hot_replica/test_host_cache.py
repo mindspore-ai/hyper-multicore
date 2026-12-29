@@ -152,3 +152,5 @@ def test_host_rejects_device_routing_before_starting_count_exchange():
     args = (None, None, None, None, 0, None, HotReplicaPlanner())
     with pytest.raises(ValueError, match="Only device placement"):
         owner.prepare_route(*args, joint_owner=owner)
+    with pytest.raises(ValueError, match="Only device placement"):
+        owner.prepare_route(*args, receive_bound=0)

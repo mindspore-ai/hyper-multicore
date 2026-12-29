@@ -35,6 +35,13 @@ def _run(monkeypatch, tmp_path, case, *, ranks=2, timeout=420, edge=False):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_bounded_push(monkeypatch, tmp_path):
+    """Validate per-call receive limits before, during and after reverse-order backward."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    _run(monkeypatch, tmp_path, "test_bounded_push", ranks=4)
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_piecewise_expert_gradients(monkeypatch, tmp_path):
     """Check in-range and saturated gate/up branches with aligned projections and tail rows."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")

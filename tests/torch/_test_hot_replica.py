@@ -37,7 +37,7 @@ from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, JointMegaMoeExperts, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
-    PlacementRequest,
+    PlacementRequest, bounded_push,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
@@ -209,6 +209,50 @@ def test_device_replica_training():
                 assert owner.pool.statistics["fused_gradient_returns"] == len(batches) + 1
                 assert owner.pool.statistics["device_publications"] >= len(batches)
         _receipt(rank, dispatch=dispatch, arch=query_npu_arch(device.index))
+
+
+def _check_receive_calls(op, batches, group, rank):
+    """The second call must not overwrite the first call's live backward plan."""
+    def _bounded(ids, inputs):
+        x, probs, *weights = inputs
+        return bounded_push(op, x, ids, probs, expert_weights=tuple(weights), shape_group=group)
+
+    ids, inputs, _ = batches[-1]
+    with pytest.raises(ValueError, match="Incompatible bounded"):
+        _bounded(ids.repeat((3, 1)) if rank == 0 else ids, inputs)
+    expected = [_train(op, *batch) for batch in batches]
+    with _reject_route_readback():
+        outputs = [_bounded(ids, inputs) for ids, inputs, _ in batches]
+        result = [(value, *torch.autograd.grad(value, inputs, upstream))
+                  for value, (_, inputs, upstream) in reversed(list(zip(outputs, batches, strict=True)))]
+        restored = _train(op, *batches[-1])
+    for actual, reference in zip(reversed(result), expected, strict=True):
+        _compare(actual, reference)
+    _compare(restored, expected[-1])
+
+
+def test_bounded_push():
+    """Cover unequal sources including zero rows for multiple slot budgets and both planners."""
+    with _ep() as (rank, device):
+        torch.manual_seed(376 + rank)
+        group = dist.new_group(backend="gloo")
+        configs = tuple(product((False, True), ((8, 4, 1.25), (8, 4, 1.50), (6, 3, 1.60), (6, 0, None))))
+        numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32",
+                                          token_reduction="default")
+        try:
+            for indexed, (home, slots, factor) in configs:
+                shape = 512, 256, home, min(8, home)
+                full, sparse, *_ = _device_replica_batches(rank, device, *shape)
+                planner = HotReplicaPlanner(replica_slots_per_rank=slots) if slots else MoonEPPlanner()
+                split = 512 if indexed else 128
+                with closing(_expert(*shape, planner, numerics=numerics, dispatch_mode="push",
+                                     route_mode="bounded_device", device_route_token_bound=1024,
+                                     device_route_receive_factor=factor, dispatch_split=split, combine_split=split,
+                                     indexed_bf16=indexed, fuse_route_metadata=indexed)) as op:
+                    _check_receive_calls(op, (sparse, full), group, rank)
+        finally:
+            dist.destroy_process_group(group)
+        _receipt(rank, bounded_push=configs, reverse_backward=True)
 
 
 def test_bf16_variable_repair():

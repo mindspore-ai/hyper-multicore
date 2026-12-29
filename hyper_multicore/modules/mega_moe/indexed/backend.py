@@ -248,10 +248,10 @@ class Resources(_MXResources):
 
     def prepare_fused_route(
         self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, counts: torch.Tensor | None,
-        mask: int, prepare_local: Callable[[], Any] | None,
+        mask: int, prepare_local: Callable[[], Any] | None, *, receive_bound: int | None = None,
     ) -> PreparedTopKRoute:
         """Bind this invocation's input and output planes without a separate metadata kernel."""
-        return allocate_route(self, hidden, ids, probs, counts, mask, prepare_local)
+        return allocate_route(self, hidden, ids, probs, counts, mask, prepare_local, receive_bound=receive_bound)
 
     def bounded_wave_scratch_bytes(self, tokens: int) -> int:
         """Size Wave scratch for initialization by the device metadata kernel."""

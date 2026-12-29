@@ -724,9 +724,11 @@ class MXFP8Execution:
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings, retain_backward=retain_backward,
                                                **options)
-            # Exact indexed Push already knows this rank's live rows. Only the transport views and
-            # the cached plan need the symmetric high-water mark. Backward follows the saved up shape.
-            if (route.indexed_dispatch and spec.dispatch_mode == "push" and spec.route_mode == "exact"
+            # Exact or explicitly bounded Push can size local intermediates below the workspace.
+            # Keep the physical plan stride. Backward follows the saved up shape.
+            local_bound = getattr(route, "route_operands", ()) and route.metadata.expert_capacity < capacity
+            if (route.indexed_dispatch and spec.dispatch_mode == "push"
+                    and (spec.route_mode == "exact" or local_bound)
                     and spec.compute_split is None):
                 capacity = route.metadata.expert_capacity
             prepared = _prepare_forward_buffers(resources.workspace, plan.spec, capacity, rows,

@@ -66,12 +66,12 @@ class DeviceReplicaRoute:
         self.native_inputs = nodes, edges, ub, spec.max_local_num_tokens, spec.top_k
 
     def prepare(
-        self, gathered: torch.Tensor, rank: int, hidden_size: int, prefix: bool,
+        self, gathered: torch.Tensor, rank: int, hidden_size: int, prefix: bool, *, limit: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Preserve logical source order through both phases of the exchange."""
         nodes, edges, ub, source_cap, top_k = self.native_inputs
         return multicore_ops.capacity_replica_route(
-            gathered, nodes, edges, rank, ub, self.cap, source_cap, top_k, hidden_size,
+            gathered, nodes, edges, rank, ub, self.cap if limit is None else limit, source_cap, top_k, hidden_size,
             self.receive_percent, self.slots, prefix, moon=self.moon,
             preserve_token_order=self.preserve_token_order,
         )
@@ -231,19 +231,22 @@ class DevicePlacement(ABC):
             )
         return self._device_route
 
-    def _plan_geometry(self, planner, gathered, bands, invalid, stream):
+    def _plan_geometry(self, planner, gathered, bands, invalid, stream, *, limit=None):
         """Resolve physical sizes on the device unless the caller requested exact sizing."""
         spec = self.route_spec
         active = self.parent.route_spec(spec.ep_size * planner.width)
         if spec.route_mode == "exact":
             outputs, bands, sizes = _exact_geometry(planner, gathered, active, bands)
         else:
-            outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands)
+            if limit is not None and (spec.fuse_token_permute or spec.dispatch_mode != "push"
+                                      or not 0 < limit <= spec.max_receive_rows):
+                raise ValueError("Invalid BF16 push receive bound")
+            outputs = planner.prepare(gathered, spec.rank_id, spec.hidden_size, bands, limit=limit)
             if invalid:
                 stream.synchronize()
                 raise RuntimeError("Input exceeds device route limits or has invalid MegaMoe route participation")
             tokens = _route_plan_tokens(spec.device_route_token_bound)
-            sizes = _RouteSummary(active.receive_capacity, tokens, spec.max_receive_rows)
+            sizes = _RouteSummary(limit or active.receive_capacity, tokens, spec.max_receive_rows)
         return active, outputs, bands, sizes
 
     def _publish_permutation(self, hidden, ids, workspace, permuted, push_out):
@@ -259,7 +262,7 @@ class DevicePlacement(ABC):
         supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
         policy: HotReplicaPlanner | MoonEPPlanner | None = None, *,
         overlap: Callable[[], None] | None = None, push_out: bool = False,
-        joint_owner: "DevicePlacement | None" = None,
+        joint_owner: "DevicePlacement | None" = None, receive_bound: int | None = None,
     ) -> PreparedTopKRoute:
         """Gather logical counts once and materialize only the route selected for this invocation."""
         spec, workspace = self.route_spec, self.parent.workspace
@@ -281,7 +284,8 @@ class DevicePlacement(ABC):
         tokens = hidden.shape[0]
         counts, gathered, invalid, permuted = self._gather_route(
             hidden, ids, flat_ids, supplied_counts, mask, stream, overlap=overlap, push_out=push_out)
-        active_spec, outputs, bands, summary = self._plan_geometry(planner, gathered, bands, invalid, stream)
+        active_spec, outputs, bands, summary = self._plan_geometry(
+            planner, gathered, bands, invalid, stream, limit=receive_bound)
         plan_tokens, cap, capacity = summary.plan_tokens, summary.maximum, summary.capacity
         virtual_wire, copies, offsets, sizes = outputs
         owner = self if joint_owner is None else joint_owner

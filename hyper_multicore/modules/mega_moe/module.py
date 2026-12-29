@@ -67,6 +67,16 @@ def _resolve_ep_size(ep_group: Any | None) -> int:
     return 1
 
 
+def _invocation_options(bound, callbacks):
+    """Pass per-call limits and participation flags only to routes that request them."""
+    options = {}
+    if bound is not None:
+        options["receive_bound"] = bound
+    if callbacks:
+        options["framework_callbacks"] = callbacks
+    return options
+
+
 def _framework_callback_mask(precision, gradients, offload):
     """Validate the framework hooks before binding the route participation flags."""
     if gradients is not None:
@@ -520,7 +530,7 @@ class MegaMoeExperts(MulticoreModule):
 
     @contextmanager
     def _prepare_invocation(self, hidden_states, topk_ids, topk_weights, tokens_per_expert, expert_weights,
-                            shared_expert_weights=None, *, framework_callbacks=0):
+                            shared_expert_weights=None, *, framework_callbacks=0, receive_bound=None):
         """Validate inputs and yield the prepared route with its execution resources."""
         hidden_flat, weights, shared_weights = self._prepare_forward_inputs(
             hidden_states, topk_ids, topk_weights, expert_weights, shared_expert_weights,
@@ -555,8 +565,7 @@ class MegaMoeExperts(MulticoreModule):
                     raise
                 tiling_error = error
         prepare_execution, prepare_local = _shared_route_callbacks(resources, hidden_flat, shared_tilings)
-        if framework_callbacks:
-            shared["framework_callbacks"] = framework_callbacks
+        shared.update(_invocation_options(receive_bound, framework_callbacks))
         with prepare_expert_invocation(
             hidden_flat, topk_ids, topk_weights, tokens_per_expert, expert_weights, resources,
             weight_error=weight_error, tiling_error=tiling_error, planner=self._planner,

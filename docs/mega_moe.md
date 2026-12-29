@@ -248,6 +248,23 @@ scale 最后一维的两个值分别对应同一 64 元素组中的两个 32 元
 将当前物理字段更新到同一个原始 root 上；执行器保留 root，并在反向重新读取字段，
 以使用当前权重。
 
+### 按本次输入调整接收区
+
+在有界 BF16 Push 中，单组专家可以通过实验接口按各 rank 的输入长度缩小本次前反向的本地中间张量。
+调用方预先建立与 EP 成员及顺序相同的 CPU 通信组（例如 Gloo），所有成员按相同顺序调用。
+每次调用会同步交换输入形状和策略参数，路由 ID 和设备计数均留在设备上。物理通信工作空间仍按原上界预留。
+
+```python
+from hyper_multicore.experimental import bounded_push
+
+output = bounded_push(
+    executor, x, ids, probs, expert_weights=(gate_up, down), shape_group=cpu_group,
+)
+```
+
+该接口支持有界 HotReplica 和自动容量的 MoonEP。索引路径要求融合路由元数据并按整专家调度。
+不支持联合专家或共享专家。接收倍率、单卡 token 上界和溢出检查仍然生效。
+
 ### 双组专家联合执行
 
 A3 BF16 训练中，两组同形状专家可共用一次 EP 路由和一个执行计划。两组都有各自的有序 Top-K、
