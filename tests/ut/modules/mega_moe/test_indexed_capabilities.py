@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Host-only contract checks for the indexed engine's architecture and format boundary."""
 import subprocess
 from dataclasses import replace
@@ -72,7 +84,7 @@ def test_mapped_rejects_packed_operands(field):
         require_indexed_features(replace(_spec(2201, "mte", "bf16"), **{field: "mxfp8"}))
 
 
-def test_mapped_gradient_teams_keep_expert_order(tmp_path):
+def test_gradient_teams_keep_expert_order(tmp_path):
     """Every occurrence of a repeated destination must have one common four-lane writer."""
     contracts = Path("hyper_multicore/ops/common/mega_moe/contracts")
     header = native_source(contracts / "mx_replica_edges.h", tmp_path)
@@ -82,7 +94,7 @@ def test_mapped_gradient_teams_keep_expert_order(tmp_path):
 #include <cassert>
 #include "mx_replica_edges.h"
 using namespace MulticoreMx;
-int main() {
+void check(unsigned workers, unsigned capacity, unsigned expected) {
   constexpr unsigned experts[] = {1, 3, 1, 5, 2, 4, 0, 4, 3, 1, 2, 5, 0, 63, 63};
   MxGradientTargets targets;
   for (auto expert : experts) targets.Add(expert);
@@ -90,11 +102,15 @@ int main() {
   unsigned ordinal = 0;
   for (auto expert : experts) {
     unsigned lanes = 0;
-    for (unsigned worker = 0; worker < 48; ++worker) {
-      auto team = MxGradientWorker(worker);
-      if (team.lane >= kMxReplicaHelpers || team.id >= kMxMaxGradientTeams) continue;
-      targets.Assign(team, 48);
-      assert(team.count == 4);
+    for (unsigned worker = 0; worker < workers; ++worker) {
+      auto team = capacity ? MappedGradientWorker(worker, workers) : MxGradientWorker(worker);
+      if (team.lane >= kMxReplicaHelpers) continue;
+      if (capacity) targets.AssignMapped(team, workers, capacity);
+      else targets.Assign(team, workers);
+      assert(team.count == expected);
+      if (team.id >= team.count) continue;
+      assert(worker != 1);
+      if (capacity && team.id == 0 && team.lane == 0) assert(worker == 3);
       if (!MxGradientAssigned(team, expert, ordinal)) continue;
       if (!owner[expert]) owner[expert] = team.id + 1;
       assert(owner[expert] == team.id + 1);
@@ -103,6 +119,15 @@ int main() {
     }
     assert(lanes == 15);
     ++ordinal;
+  }
+}
+
+int main() {
+  check(48, 0, 4);
+  check(48, 4, 4);
+  check(48, kMappedGradientTeams, 6);
+  for (unsigned workers = 8; workers <= 64; workers += 2) {
+    check(workers, kMappedGradientTeams, workers < 48 ? workers / 8 : 6);
   }
 }
 ''', encoding="utf-8")

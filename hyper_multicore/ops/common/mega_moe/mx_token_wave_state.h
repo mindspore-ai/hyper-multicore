@@ -279,60 +279,50 @@ class TokenWaveFixRing {
     WaitForFreeSlot();
 #if HMC_INDEXED_FETCH_ADD
     const uint16_t target = stage_ == WaveStage::LAST_GMM ? 16 : 0;
-    AscendC::CrossCoreSetFlag<4, PIPE_FIX>(target | (8 + slot_));
+    AscendC::CrossCoreSetFlag<4, PIPE_FIX>(target | (8 + cursor_.slot));
 #else
     // The dense projection drains FIX before returning to its producer.
     AscendC::PipeBarrier<PIPE_ALL>();
 #endif
-    AscendC::WriteGmByPassDCache(slots_ + slot_, tile + 1);
-    Advance();
+    AscendC::WriteGmByPassDCache(slots_ + cursor_.slot, cursor_.Encode(tile + 1));
+    cursor_.Advance();
   }
 
   __aicore__ inline void Finish() {
     WaitForFreeSlot();
-    AscendC::WriteGmByPassDCache(slots_ + slot_, UINT32_MAX);
+    AscendC::WriteGmByPassDCache(slots_ + cursor_.slot, cursor_.Encode(Cursor::kEnd));
   }
 #else
   __aicore__ inline void CreditProducer(uint32_t message) {
-  const bool first = stage_ == WaveStage::FIRST_GMM;
+    const bool first = stage_ == WaveStage::FIRST_GMM;
+    const auto tile = message - 1;
+    const auto event = first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM;
 #if HMC_INDEXED_FETCH_ADD
-  AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + slot_);
-  const uint64_t start = trace_ != nullptr && !sparse_trace_ ? trace_->Stamp() : 0;
-  const auto done = state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM) + 1;
-  if ((first || trace_ != nullptr) && (done == columns_ || done == 2 * columns_)) {
-    const uint64_t last_credit = !first && start != 0 ? trace_->Stamp() : 0;
-    const auto rows = state_.Tile(message - 1).rows;
-    if (done == PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) {
-      if (first) state_.MarkQuantInputReady(message - 1, QuantInput::FIRST_GMM);
-      if (trace_ != nullptr) {
-        const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
-        const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
-        if (sparse_trace_) {
-          trace_->RecordSparse(CYCLE_TRACE_TILE_FIX, task, message - 1, UINT32_MAX, end, end);
-        } else {
-          // Leave the slot release independent of the recorder's PIPE_ALL flush.
-          trace_->RecordSparse(CYCLE_TRACE_TILE_FIX_TRIGGER, task, message - 1, UINT32_MAX,
-                               start, end);
-        }
-      }
-    }
-  }
+    AscendC::CrossCoreWaitFlag<4, PIPE_S>(8 + cursor_.slot);
+    const uint64_t start = trace_ != nullptr && !sparse_trace_ ? trace_->Stamp() : 0;
+    const auto done = state_.Credit(tile, event) + 1;
+    if ((!first && trace_ == nullptr) || (done != columns_ && done != 2 * columns_)) return;
+    const uint64_t last_credit = !first && trace_ != nullptr && start != 0 ? trace_->Stamp() : 0;
+    const auto rows = state_.Tile(tile).rows;
+    if (done != PartitionCount(rows.end - rows.begin, state_.plan.base_m) * columns_) return;
+    if (first) state_.MarkQuantInputReady(tile, QuantInput::FIRST_GMM);
+    if (trace_ != nullptr) RecordFix(tile, first, start, last_credit);
 #else
-  state_.Credit(message - 1, first ? TileEvent::FIRST_GMM : TileEvent::LAST_GMM);
+    state_.Credit(tile, event);
 #endif
   }
 
   __aicore__ inline bool Poll() {
     if (finished_) return false;
-    const uint32_t message = AscendC::ReadGmByPassDCache(slots_ + slot_);
+    const uint32_t message = cursor_.Decode(AscendC::ReadGmByPassDCache(slots_ + cursor_.slot));
     if (message == 0) return false;
-    if (message == UINT32_MAX) {
+    if (message == Cursor::kEnd) {
       finished_ = true;
     } else {
       CreditProducer(message);
     }
-    AscendC::WriteGmByPassDCache(slots_ + slot_, uint32_t(0));
-    Advance();
+    AscendC::WriteGmByPassDCache(slots_ + cursor_.slot, cursor_.Release());
+    cursor_.Advance();
     return true;
   }
 
@@ -346,18 +336,29 @@ class TokenWaveFixRing {
  private:
 #ifdef __DAV_CUBE__
   __aicore__ inline void WaitForFreeSlot() {
-    while (AscendC::ReadGmByPassDCache(slots_ + slot_) != 0) {}
+    while (AscendC::ReadGmByPassDCache(slots_ + cursor_.slot) != cursor_.phase) {}
+  }
+#elif HMC_INDEXED_FETCH_ADD
+  __aicore__ inline void RecordFix(uint32_t tile, bool first, uint64_t start, uint64_t last_credit) {
+    const uint32_t task = first ? state_.plan.first_gmm_task : state_.plan.last_gmm_task;
+    const uint64_t end = last_credit != 0 ? last_credit : trace_->Stamp();
+    if (sparse_trace_) {
+      trace_->RecordSparse(CYCLE_TRACE_TILE_FIX, task, tile, UINT32_MAX, end, end);
+    } else {
+      // Leave the slot release independent of the recorder's PIPE_ALL flush.
+      trace_->RecordSparse(CYCLE_TRACE_TILE_FIX_TRIGGER, task, tile, UINT32_MAX, start, end);
+    }
   }
 #endif
-  __aicore__ inline void Advance() { slot_ = (slot_ + 1) % MX_TOKEN_WAVE_FIX_SLOTS; }
-
+  // Only the asynchronous FIX producer reuses a flag independently of its GM payload.
+  using Cursor = WaveFixCursor<HMC_INDEXED_FETCH_ADD != 0>;
   TokenWaveState &state_;
   __gm__ uint32_t *slots_;
   WaveStage stage_;
   MulticoreRuntime::CycleTraceRecorder *trace_;
   uint32_t columns_;
   bool sparse_trace_;
-  uint32_t slot_ = 0;
+  Cursor cursor_{};
   bool finished_ = false;
 };
 

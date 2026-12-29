@@ -22,7 +22,7 @@ from unittest.mock import patch
 import torch
 
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
-    MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
+    MXGradientPool, MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_prefetch import _device_weight_descriptor
 from hyper_multicore.modules.mega_moe.backends.bf16.activation import build_activation_node
@@ -72,6 +72,18 @@ class TestTaskContracts(unittest.TestCase):
         args = placement, 2, 6, events, 5120 * 3584, storage, 21, None
         record = pack_mx_gradient_return(*args, indexed=True)
         words = struct.unpack("<23Q", record)
+        self.assertEqual(words[11], 6)
+        with (
+            patch("torch.distributed.get_rank", return_value=2),
+            patch("torch.distributed.get_world_size", return_value=8),
+        ):
+            hidden = torch.empty((1, 5120), dtype=torch.bfloat16)
+            pool = MXGradientPool(hidden, None, 6, 1792, 24, "EIO", root=None, access=None,
+                                  guest_slots=1, bf16=True, mapped=True)
+        gradient_bytes = 3 * 5120 * 1792 * 4
+        weight_bytes = 3 * 5120 * 1792 * 2 + (2 * 4 + 8) * 64
+        flag_bytes = (3 * 8 + words[11] * 4) * 64
+        self.assertEqual(pool.allocation_bytes, gradient_bytes + weight_bytes + flag_bytes + 1024)
         self.assertEqual(words[12:16], (0, 0, 4, 23))
         self.assertEqual(words[16:], events)
         self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 26))

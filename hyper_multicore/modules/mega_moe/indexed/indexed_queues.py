@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING
 
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
+from ..capabilities import require_indexed_features
 from ..hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
+from ..preset import BASE_PRESET
 from ..transport import validate_peer_pairs, validate_transport_owners
 from ..execution import task_ranges
 from .vector_schedule import _worker_layout
@@ -95,17 +97,46 @@ def _release_readers(vectors, ranges, candidates, fifo):
     return True
 
 
-def _project_queues(host, spec, skip, *, release=False):
-    """Reassign only local epilogues and credits. Ownership of transport tasks is fixed."""
+def _replay_cube_order(host, spec):
+    """Keep the Cube lanes on the same expert projection while reusing dY."""
+    phase = spec.backward_schedule
+    if (not spec.recompute.permute or spec.recompute.activation or spec.shared_intermediate_size is not None
+            or spec.schedule_policy != 'auto' or (phase and phase.cube.order is not None)
+            or spec.ready_depth != BASE_PRESET.tuning_options.scheduler.queue_ready_lookahead
+            or not require_indexed_features(spec).mapped):
+        return ()
+    ranges = task_ranges(host.graph)
+    if 'restore_input_dispatch' not in ranges:
+        return ()
+    cores = spec.num_cube_cores
+    down, activation, dx, up = (ranges[op][::cores] for op in ('dw2', 'da', 'dx', 'dw1'))
+    # Pull can return the preceding expert's dX as the next dY pair finishes.
+    # Push keeps all pairs together. Both leave dW1 behind input replay.
+    order = []
+    pending_dx = iter(dx)
+    for i, (weight, grad) in enumerate(zip(down, activation)):
+        order.extend((weight, grad))
+        if i and spec.dispatch_mode == 'pull':
+            order.append(next(pending_dx))
+    order.extend(pending_dx)
+    order.extend(up)
+    return order
+
+
+def _project_queues(host, spec, skip, *, release=False, order=()):
+    """Project local worklists without changing the owner of any transport task."""
     cfg, cores = host.config, spec.num_cube_cores
     ranges = task_ranges(host.graph)
     cubes, vectors, candidates, fifo = _worker_layout(cfg, cores)
     if release and not _release_readers(vectors, ranges, candidates, fifo):
         return None
+    if order:
+        cubes = [[base + lane for base in order] for lane in range(cores)]
+        candidates.difference_update(*cubes)
     for queue in cubes + vectors:
         queue[:] = [t for t in queue if t not in skip]
     result = install_worker_queues(
-        cfg, cubes, vectors, cube_ready_depth=cfg.worker_queues[0].ready_depth,
+        cfg, cubes, vectors, cube_ready_depth=1 if order else cfg.worker_queues[0].ready_depth,
         vector_ready_depths=[q.ready_depth for q in cfg.worker_queues[cores:]],
         candidate_tasks=candidates - skip, fifo_candidates=fifo - skip,
         candidate_depths=cfg.worker_candidate_depths, template_tasks=skip,
@@ -139,12 +170,16 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     if not (spec.indexed_home_experts and spec.fuse_route_metadata and spec.compute_split is None
             and spec.prioritize_routed and hasattr(host.config, 'worker_queues')):
         return host
+    # Project both shorter views from the same full order and TN fences.
+    order = _replay_cube_order(host, spec)
+    if order:
+        host = replace(host, config=_project_queues(host, spec, set(), order=order))
     home = _home_queues(host, spec)
     if home is None:
         return host
     image = _queue_image(home)
     # Empty calls have no readers. Keep their original dX parallelism.
-    active = _project_queues(host, spec, set(), release=True)
+    active = None if order else _project_queues(host, spec, set(), release=True)
     if active is not None:
         host = replace(host, config=active)
     version = _HOME_QUEUES

@@ -269,25 +269,26 @@ def test_phase_order_isolation(direction, role):
 
 @pytest.mark.parametrize('dispatch_mode', ['pull', 'push'])
 @pytest.mark.parametrize('top_k', [512, 513])
-def test_mxfp8_preweight_rejects_unsupported_output_restore_before_binding(dispatch_mode, top_k, monkeypatch):
+@pytest.mark.parametrize('preweight', [True, False])
+def test_mxfp8_output_restore_limit_before_binding(dispatch_mode, top_k, preweight, monkeypatch):
     """Check both indexed directions at the output restoration limit."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     options = {
         "hidden_size": 64, "intermediate_size": 64, "num_experts": 640, "top_k": top_k, "precision": "mxfp8",
-        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=preweight),
         "recompute_options": MegaMoeRecomputeOptions(permute=True),
         "tuning_options": MegaMoeTuningOptions(
             dispatch_mode=None if dispatch_mode == 'pull' else 'push',
-            forward_dispatch_dtype='bf16' if dispatch_mode == 'pull' else 'mxfp8',
+            forward_dispatch_dtype='bf16' if not preweight or dispatch_mode == 'pull' else 'mxfp8',
         ),
     }
-    if top_k == 513:
+    if preweight and top_k == 513:
         with pytest.raises(ValueError, match="top_k <= 512 for output restoration"):
             MegaMoeExperts(**options)
     else:
         layer = MegaMoeExperts(**options)
         try:
-            assert layer._resource_group.specification['fuse_token_unpermute']
+            assert layer._resource_group.specification['fuse_token_unpermute'] is preweight
         finally:
             layer.close()
 

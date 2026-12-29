@@ -9,6 +9,7 @@ namespace MulticoreMx {
 constexpr uint32_t kMxReplicaHelpers = 4;
 constexpr uint32_t kMxGroupedGradientRecord = 17;
 constexpr uint32_t kMxMaxGradientTeams = 4;
+constexpr uint32_t kMappedGradientTeams = 6;
 
 // One physical lane owns each (peer, QP) for prefetch and the subsequent FP32 return.
 // The four logical stripes, their ready flags and the command layout stay fixed.
@@ -63,8 +64,23 @@ struct MxGradientTargets {
     if (distinct < 2 || workers < 2 + 2 * kMxReplicaHelpers) return;
     const bool four = edges >= 4 && workers >= 2 + 6 * kMxReplicaHelpers;
     team.count = four && distinct > 2 ? (distinct < 4 ? distinct : 4) : 2;
+    Balance<kMxMaxGradientTeams>(team);
+  }
+
+  HMC_MOE_INLINE void AssignMapped(MxGradientTeam &team, uint32_t workers, uint32_t capacity) const {
+    // Each mapped reader group has four independent stripes and no QP ownership.
+    const uint32_t groups = workers / (2 * kMxReplicaHelpers);
+    const uint32_t limit = groups < capacity ? groups : capacity;
+    if (distinct < 2 || limit < 2) return;
+    team.count = distinct < limit ? distinct : limit;
+    Balance<kMappedGradientTeams>(team);
+  }
+
+ private:
+  template <uint32_t MaxTeams>
+  HMC_MOE_INLINE void Balance(MxGradientTeam &team) const {
     if (team.id >= team.count || !repeated) return;
-    uint32_t load[kMxMaxGradientTeams] = {};
+    uint32_t load[MaxTeams] = {};
     for (uint32_t weight = 2; weight > 0; --weight) {
       uint64_t todo = weight == 2 ? repeated : seen ^ repeated;
       while (todo) {
@@ -94,6 +110,15 @@ HMC_MOE_INLINE MxGradientTeam MxGradientWorker(uint32_t worker) {
   }
   const uint32_t ordinal = (worker - 3) / 2;
   return {1 + ordinal / kMxReplicaHelpers, ordinal % kMxReplicaHelpers, 1};
+}
+
+// Odd workers drain token transfers before the final routed Cube joins.
+// Worker 1 completes the Pull handshake. Use worker 0 for the last stripe
+// instead, leaving the producer publisher on the first free transport lane.
+HMC_MOE_INLINE MxGradientTeam MappedGradientWorker(uint32_t worker, uint32_t workers) {
+  if (worker == 1 || (worker && worker % 2 == 0)) return {0, kMxReplicaHelpers, 1};
+  const uint32_t ordinal = worker ? (worker - 3) / 2 : workers / 2 - 1;
+  return {ordinal / kMxReplicaHelpers, ordinal % kMxReplicaHelpers, 1};
 }
 
 struct MxWeightReady {

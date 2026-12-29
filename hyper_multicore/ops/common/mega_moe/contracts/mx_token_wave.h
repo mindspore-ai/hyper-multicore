@@ -30,6 +30,27 @@ constexpr uint32_t MX_TOKEN_WAVE_GROUPS = 3;
 constexpr uint32_t MX_TOKEN_WAVE_FIX_SLOTS = 4;
 constexpr uint32_t MX_TOKEN_WAVE_PACKED = 1U << 31;
 
+// A FIX flag authorizes one completed store. Match its tile ID to the current
+// lap of the ring, even if a polling load still sees the preceding message.
+template <bool Tagged>
+struct WaveFixCursor {
+  static constexpr uint32_t kPhaseBit = Tagged ? 1U << 31 : 0;
+  static constexpr uint32_t kEnd = UINT32_MAX ^ kPhaseBit;
+  uint32_t slot = 0;
+  uint32_t phase = 0;
+
+  MX_WAVE_INLINE uint32_t Encode(uint32_t payload) const { return phase | payload; }
+  MX_WAVE_INLINE uint32_t Decode(uint32_t word) const {
+    const uint32_t payload = word ^ phase;
+    return payload & kPhaseBit ? 0 : payload;
+  }
+  MX_WAVE_INLINE uint32_t Release() const { return phase ^ kPhaseBit; }
+  MX_WAVE_INLINE void Advance() {
+    slot = (slot + 1) % MX_TOKEN_WAVE_FIX_SLOTS;
+    if (slot == 0) phase ^= kPhaseBit;
+  }
+};
+
 struct TokenWavePlan {
   uint32_t magic;
   uint32_t version;
@@ -55,6 +76,7 @@ static_assert(sizeof(TokenWavePlan) == 19 * sizeof(uint32_t));
 
 MX_WAVE_INLINE bool IsTokenWavePlanValid(const TokenWavePlan &plan) {
   return plan.magic == MX_TOKEN_WAVE_MAGIC && plan.version == MX_TOKEN_WAVE_VERSION &&
+         plan.tile_capacity < WaveFixCursor<true>::kEnd &&
          plan.base_m == 256 && (plan.compute_rows == 256 || plan.compute_rows == 512);
 }
 

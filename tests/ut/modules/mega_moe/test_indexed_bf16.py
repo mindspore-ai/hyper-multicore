@@ -25,12 +25,16 @@ import torch
 from hyper_multicore import (
     MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, MegaMoeRoutingOptions, SwiGLUParameters,
 )
-from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, MoonEPPlanner
+from hyper_multicore.experimental import (
+    HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions, MoonEPPlanner, PhaseScheduleOptions,
+    VectorScheduleOptions,
+)
 from hyper_multicore.modules.mega_moe.indexed.autograd import MXFP8ForwardState, execute_mxfp8_experts
 from hyper_multicore.modules.mega_moe.indexed.backend import _prepare_backward_runtime
-from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import MXFP8Runtime, build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
+from hyper_multicore.scheduler.worker_queues import worker_queue_bounds
 from hyper_multicore.modules.mega_moe.indexed.weights import BF16ExpertWeightBinding
 from hyper_multicore.modules.mega_moe.execution import InputReplay, input_replay, task_ranges
 from hyper_multicore.modules.mega_moe.spec import (
@@ -216,6 +220,51 @@ def test_indexed_bf16_backward(mode, wave, shared, arch, engine, cores):
     ports = {backward.config.all_tasks[i].outputs[0].input_position for i in replay}
     assert len(ports) == 1
     assert ports == {17} if mode == "pull" else min(ports) >= 35
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+@pytest.mark.parametrize("arch,engine,cores", [(2201, "mte", 24), (3510, "udma", 32)])
+def test_replica_input_replay_cube_order(mode, arch, engine, cores):
+    """Mapped replay groups ready dY consumers without changing dependencies or transfer ownership."""
+    spec = MegaMoeSpec(
+        256, 512, 128, 24, 8, None, 4096, 4, None, 0, cores,
+        architecture=arch, dispatch_mode=mode, transport_engine=engine, ready_depth=8, prioritize_routed=True,
+        apply_probs_before_fc2=True, fuse_token_permute=True, fuse_token_unpermute=True,
+        indexed_home_experts=4, device_replica_planner=True, fuse_route_metadata=True,
+        device_route_token_bound=256, partial_weight_grad_dtype="float32", fuse_backward_epilogue=True,
+        recompute=MegaMoeRecomputeOptions(permute=True), early_replay_quant_experts=2,
+        backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")))
+
+    def build(plan: MegaMoeSpec) -> MXFP8Runtime:
+        """Bind input replay and resolve the final worker queues before comparing them."""
+        return _prepare_backward_runtime(build_mxfp8_runtime(plan, forward=False), plan, True)
+
+    runtime = build(spec)
+    explicit = build(replace(spec, schedule_policy="two_expert_pipeline"))
+    cfg = runtime.config
+    assert explicit.config.worker_queues[0].ready_depth == 8
+    for depth in (1, 2, 32):
+        custom = replace(spec, ready_depth=depth)
+        original = build(replace(custom, schedule_policy="two_expert_pipeline"))
+        assert serialize_runtime_config(build(custom).config) == serialize_runtime_config(original.config)
+    if engine == "udma":
+        assert serialize_runtime_config(cfg) == serialize_runtime_config(explicit.config)
+        return
+    assert runtime.gradient_ready_events == explicit.gradient_ready_events
+    assert bytes(cfg.all_tasks) == bytes(explicit.config.all_tasks)
+    assert bytes(cfg.all_event_num_triggers) == bytes(explicit.config.all_event_num_triggers)
+    assert bytes(cfg.vector_task_indices) == bytes(explicit.config.vector_task_indices)
+    stages = task_ranges(runtime.graph)
+    expected = []
+    for slot in range(spec.local_experts):
+        expected.extend((stages["dw2"][slot * cores], stages["da"][slot * cores]))
+        if mode == "pull" and slot:
+            expected.append(stages["dx"][(slot - 1) * cores])
+    expected.extend(stages["dx"][::cores] if mode == "push" else [stages["dx"][-cores]])
+    expected.extend(stages["dw1"][::cores])
+    for lane, queue in enumerate(cfg.worker_queues[:cores]):
+        assert queue.ready_depth == 1 and worker_queue_bounds(cfg, lane) == (queue.end, queue.end)
+        assert cfg.cube_task_indices[queue.begin:queue.end:queue.stride] == [t + lane for t in expected]
 
 
 @pytest.mark.parametrize("arch,engine,cores", [(2201, "mte", 24), (3510, "udma", 32)])

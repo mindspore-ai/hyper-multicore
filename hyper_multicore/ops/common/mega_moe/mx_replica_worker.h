@@ -49,8 +49,9 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const bool indexed = launch->version != MulticoreMx::MX_REPLICA_VERSION;
     const auto return_position = indexed ? MulticoreMx::kIndexedBackwardReturnPort : MulticoreMx::kMxBackwardReturnPort;
     if (!indexed && !MulticoreMx::HasMxReplicaTail(MulticoreMx::MxReplicaOperandCount(launch), return_position)) return;
-    auto team = MulticoreMx::MxGradientWorker(worker_id_);
-    if (team.id >= MulticoreMx::kMxMaxGradientTeams || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
+    auto team = kQueueReturn ? MulticoreMx::MxGradientWorker(worker_id_)
+                             : MulticoreMx::MappedGradientWorker(worker_id_, vector_num);
+    if (team.id >= kTeamCapacity || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
     const auto queues = MulticoreMx::GetMxReplicaQueues(indexed);
     if (team.lane >= queues.lanes) return;
     const uint64_t words = launch->buffer_bytes[return_position] / sizeof(uint64_t);
@@ -105,6 +106,12 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
            task.inputs[0].base_ptr_offset == offset && task.inputs[2].base_ptr_offset == offset;
   }
 
+  __aicore__ inline bool ValidHomeBuffers(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, int64_t local) {
+    const uint64_t offsets = launch->experts * sizeof(int64_t);
+    return launch->buffer_bytes[6] >= local * sizeof(int64_t) && launch->buffer_bytes[13] >= offsets &&
+           launch->buffer_bytes[14] >= offsets && launch->buffer_bytes[15] >= launch->experts * sizeof(int32_t);
+  }
+
   __aicore__ inline bool ValidHomeCombine(const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     namespace plane = hyper_multicore::shmem::data_plane;
     const int64_t experts = launch->experts, local = experts / launch->ep, width = launch->hidden;
@@ -116,9 +123,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
         GetMegaMoeTransportPayload(task) != MegaMoeTransportPayload::TOKENS ||
         task.num_outputs != 1 || task.task_split_num != experts || width <= 0 ||
         index >= static_cast<uint64_t>(experts) || index != task.task_index || peer == launch->rank ||
-        slot == local - 1 || !ValidCombinePorts(task, 15, index) ||
-        launch->buffer_bytes[6] < local * sizeof(int64_t) || launch->buffer_bytes[13] < experts * sizeof(int64_t) ||
-        launch->buffer_bytes[14] < experts * sizeof(int64_t) || launch->buffer_bytes[15] < experts * sizeof(int32_t) ||
+        slot == local - 1 || !ValidCombinePorts(task, 15, index) || !ValidHomeBuffers(launch, local) ||
         task.trigger_event >= runtime_event_capacity || tail >= runtime_event_capacity ||
         tail == task.dependent_event);
   }
@@ -352,6 +357,11 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     uint32_t peer, slot, home_expert, event;
   };
 
+  __aicore__ inline bool SameGradientTargets(const __gm__ uint64_t *down, const __gm__ uint64_t *up) {
+    return down[1] == up[1] && down[2] && down[2] == up[2] && down[10] && down[10] == up[10] &&
+           (down[11] == MulticoreMx::kMxMaxGradientTeams || down[11] == kTeamCapacity) && down[11] == up[11];
+  }
+
   __aicore__ inline void ValidateGradientPair(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
                                              const __gm__ uint64_t *table, uint64_t words) {
     if (words < 35 || table[0] != 3 ||
@@ -360,9 +370,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     }
     const auto down = table + table[1], up = table + table[2];
     if (down[0] != MulticoreMx::kMxGroupedGradientRecord || up[0] != down[0] ||
-        down[1] != up[1] || !down[2] || down[2] != up[2] || !down[10] || down[10] != up[10] ||
-        down[11] != MulticoreMx::kMxMaxGradientTeams || down[11] != up[11] ||
-        launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
+        !SameGradientTargets(down, up) || launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
   }
 
   __aicore__ inline void HandoffWeightQps(const __gm__ uint64_t *down, const __gm__ uint64_t *up,
@@ -414,7 +422,11 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       if (kQueueReturn && (i + 1) % slots != 0) return;
       targets.Add(expert % home);
     }
-    targets.Assign(team, vector_num);
+    if constexpr (kQueueReturn) {
+      targets.Assign(team, vector_num);
+    } else {
+      targets.AssignMapped(team, vector_num, record[11]);
+    }
   }
 
   __aicore__ inline bool EmptyHomeExpert(uint32_t expert) {
@@ -425,20 +437,24 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
   // The mapped provider reads remote FP32 tiles directly. Only the queue
   // provider has two GM staging banks and a per-peer list of helper queues.
   static constexpr bool kQueueReturn = IndexedArch::kQueueReturn;
+  static constexpr uint32_t kTeamCapacity =
+      kQueueReturn ? MulticoreMx::kMxMaxGradientTeams : MulticoreMx::kMappedGradientTeams;
 
   __aicore__ inline uint32_t ProjectionChunk(const __gm__ uint64_t *record, uint64_t words, uint32_t ep,
                                              uint32_t local_experts, uint32_t teams) {
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
-    const uint32_t rank = record[1], slots = record[2], epoch = record[3];
+    const uint32_t rank = record[1], epoch = record[3];
     const uint64_t elements = record[4];
     const uint64_t qp_offset = 16 + local_experts;
-    if (!record[10] || rank >= ep || slots == 0 || slots >= local_experts ||
-        epoch == 0 || elements == 0 || record[14] != helpers ||
-        record[15] != qp_offset || words != qp_offset + (kQueueReturn ? ep * helpers : 0) ||
-        (!kQueueReturn && (record[12] || record[13]))) {
+    if (rank >= ep || epoch == 0 || elements == 0 || record[14] != helpers ||
+        record[15] != qp_offset || words != qp_offset + (kQueueReturn ? ep * helpers : 0)) {
       AscendC::Trap();
     }
-    if (!kQueueReturn) return 0;
+    // ValidateGradientPair has already checked the shared slots and copy table.
+    if constexpr (!kQueueReturn) {
+      if (record[12] || record[13]) AscendC::Trap();
+      return 0;
+    }
     // Keep the staging banks and logical stripes independent of the physical queue count.
     const uint32_t banks = teams == 3 ? 4 : teams;
     if (record[13] == 0 || record[13] > (1U << 19) || record[13] % (8 * banks)) AscendC::Trap();

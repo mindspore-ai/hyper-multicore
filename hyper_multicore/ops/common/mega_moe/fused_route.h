@@ -423,7 +423,8 @@ struct LocalRoute {
     } else {
       // Use the physical record stride shared by all peers, not this rank's live rows.
       const uint32_t routes = launch->buffer_bytes[pair + 2] / sizeof(int32_t);
-      const uint64_t end = IndexedSortWords(routes) + uint64_t(kIndexedRecordWords) * IndexedAlignedRoutes(routes);
+      const uint64_t end = IndexedSortWords(routes) +
+                           static_cast<uint64_t>(kIndexedRecordWords) * IndexedAlignedRoutes(routes);
       if (routes < slots || (end + 3 * launch->ep) * sizeof(int32_t) > launch->buffer_bytes[pair + 3])
         AscendC::Trap();
       records = reinterpret_cast<Global>(inputs[pair + 3]) + IndexedSortWords(routes);
@@ -508,7 +509,9 @@ struct LocalRoute {
     return AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECCALC, kCopyWords * sizeof(int32_t),
                                         kScratchWords - kCopyWords);
   }
-  __aicore__ inline int Boundary(int i) const { return (int64_t(slots / topk) * i / workers) * topk; }
+  __aicore__ inline int Boundary(int i) const {
+    return (static_cast<int64_t>(slots / topk) * i / workers) * topk;
+  }
   __aicore__ inline Global Keys() const { return Data(ROUTE_IDS); }
   __aicore__ inline Global Counts() const { return Data(ROUTE_COUNTS); }
   __aicore__ inline GM_ADDR Header() const { return args[ROUTE_HEADER]; }

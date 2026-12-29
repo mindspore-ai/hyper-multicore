@@ -163,8 +163,9 @@ __global__ __aicore__ void ReplicaBands(__gm__ int *role, __gm__ uint64_t *heade
 
 extern "C" int hmc_bf16_roles(void *stream, void *ids, void *groups, void *role, int words,
                               int rank, int peers, int home, int slots, bool bf16) {
-  MakeReplicaRole<<<1, nullptr, stream>>>((int *)ids, (int64_t *)groups, (uint8_t *)role, words,
-                                          rank, peers, home, slots, bf16);
+  MakeReplicaRole<<<1, nullptr, stream>>>(
+      static_cast<int *>(ids), static_cast<int64_t *>(groups), static_cast<uint8_t *>(role),
+      words, rank, peers, home, slots, bf16);
   return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
 }
 
@@ -172,6 +173,7 @@ extern "C" int hmc_bf16_bands(void *stream, void *role, void *headers, void *tab
                               int words, int home, int protocol) {
   const int blocks = protocol == ReplicaRole::kFp32ToBf16 ? 1 + 2 * home : 1;
   ReplicaBands<<<blocks, nullptr, stream>>>(
-      (int *)role, (uint64_t *)headers, (uint8_t *)table, words, home, protocol);
+      static_cast<int *>(role), static_cast<uint64_t *>(headers), static_cast<uint8_t *>(table),
+      words, home, protocol);
   return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
 }
