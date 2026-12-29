@@ -34,6 +34,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16 import graph as graph_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
 from hyper_multicore.modules.mega_moe.backends.graph import register_executor
 from hyper_multicore.modules.mega_moe.indexed import fx
+from hyper_multicore.modules.mega_moe.numerics import SiTUGLUParameters
 from tests.common.mark_utils import arg_mark
 
 
@@ -150,22 +151,41 @@ class TestMegaMoeFunction(unittest.TestCase):
                                route_mode="bounded_device", intermediate_size=32,
                                activation_parameters=function_module.SwiGLUParameters())
         ctx = SimpleNamespace(has_frozen_bank=True, plan=SimpleNamespace(spec=spec))
+        single_ctx = SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=spec))
         up = torch.empty(7, 64, dtype=torch.bfloat16)
         check = function_module._can_reuse_up_proj
         with torch.no_grad(), patch.object(function_module, "_last_backward", return_value=True) as last:
             self.assertTrue(check(ctx, up, up))
+            self.assertTrue(check(single_ctx, up, up))
             self.assertFalse(check(ctx, up[:, :32], up))
             self.assertFalse(check(ctx, up, up.float()))
             with torch.enable_grad():
                 self.assertFalse(check(ctx, up, up))
+                self.assertFalse(check(single_ctx, up, up))
             with patch.object(function_module, "is_tensor_dump_active", return_value=True):
                 self.assertFalse(check(ctx, up, up))
             for field, value in (("apply_probs_before_fc2", True), ("architecture", 3510),
                                  ("route_mode", "exact"), ("dispatch_mode", "pull")):
                 with patch.object(spec, field, value):
                     self.assertFalse(check(ctx, up, up))
+                    self.assertFalse(check(single_ctx, up, up))
             last.return_value = False
             self.assertFalse(check(ctx, up, up))
+            self.assertFalse(check(single_ctx, up, up))
+            last.return_value = True
+            situ_spec = SimpleNamespace(architecture=2201, dispatch_mode="push", apply_probs_before_fc2=False,
+                                        route_mode="bounded_device", intermediate_size=1408,
+                                        activation_parameters=SiTUGLUParameters(beta=4, linear_beta=25, piecewise=True))
+            situ_up = torch.empty(2, 2816, dtype=torch.bfloat16)
+            self.assertTrue(check(SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=situ_spec)),
+                                  situ_up, situ_up))
+            other = SiTUGLUParameters(beta=3, linear_beta=25, piecewise=True)
+            with patch.object(situ_spec, "activation_parameters", other):
+                self.assertFalse(check(SimpleNamespace(plan=SimpleNamespace(spec=situ_spec)), situ_up, situ_up))
+            situ_spec.intermediate_size = 1024
+            self.assertFalse(check(SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=situ_spec)),
+                                   torch.empty(2, 2048, dtype=torch.bfloat16),
+                                   torch.empty(2, 2048, dtype=torch.bfloat16)))
 
     def test_block_fp8_fx_joint_graph(self):
         """Trace BF16 logical roots with no device kernel or dynamic routing during capture."""

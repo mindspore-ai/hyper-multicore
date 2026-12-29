@@ -231,6 +231,52 @@ def _check_receive_calls(op, batches, group, rank):
     _compare(restored, expected[-1])
 
 
+def test_final_push_backward():
+    """A retained graph keeps its FC1 rows. Only the final backward may overwrite them."""
+    with _ep() as (rank, device):
+        torch.manual_seed(472 + rank)
+        cases = ((384, SwiGLUParameters(), False),
+                 (1408, SiTUGLUParameters(beta=4, linear_beta=25, piecewise=True), True),
+                 (1408, SiTUGLUParameters(beta=3, linear_beta=25, piecewise=True), False))
+        observed = [_verify_final_push(rank, device, width, activation, frozen)
+                    for width, activation, frozen in cases]
+        _receipt(rank, alias=observed)
+
+
+def _verify_final_push(rank, device, width, activation, frozen):
+    """Compare each activation and both input gradients across the two real backward launches."""
+    home, hidden, tokens = 2, 512, 256
+    ids = torch.arange(tokens * 2, device=device, dtype=torch.int32).view(-1, 2)
+    ids = (ids + rank) % (home * dist.get_world_size())
+    x = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16).requires_grad_()
+    prob = torch.rand(tokens, 2, device=device).softmax(-1).requires_grad_()
+    weights = tuple((torch.randn(shape, dtype=torch.bfloat16, device=device) * .1).requires_grad_(not frozen)
+                    for shape in ((home, 2 * width, hidden), (home, hidden, width)))
+    leaves = (x, prob) if frozen else (x, prob, *weights)
+    alias = []
+    # pylint: disable-next=protected-access
+    launch = autograd._launch_backward_kernel
+
+    def _record(plan, saved, source, execution, **options):
+        alias.append(execution.intermediates.swiglu_grad.data_ptr() == saved.up_proj.data_ptr())
+        return launch(plan, saved, source, execution, **options)
+
+    with closing(_expert(hidden, width, home, 2, HotReplicaPlanner(), activation=activation, dispatch_mode="push",
+                         route_mode="bounded_device", device_route_token_bound=tokens,
+                         device_route_receive_factor=1.5)) as layer:
+        output = layer(x, ids, prob, expert_weights=weights)
+        grad = torch.randn_like(output)
+        with patch.object(autograd, "_launch_backward_kernel", side_effect=_record):
+            kept = torch.autograd.grad(output, leaves, grad, retain_graph=True)
+            final = torch.autograd.grad(output, leaves, grad)
+        _compare(final, kept)
+    # Engines lacking the query conservatively preserve the input on both calls.
+    engine = getattr(torch._C, "_autograd", None)  # pylint: disable=protected-access
+    can_release = callable(getattr(engine, "_get_current_graph_task_keep_graph", None))
+    assert alias == [False, can_release and getattr(activation, "beta", 4) == 4], alias
+    return alias
+
+
 def test_bounded_push():
     """Cover unequal sources including zero rows for multiple slot budgets and both planners."""
     with _ep() as (rank, device):
