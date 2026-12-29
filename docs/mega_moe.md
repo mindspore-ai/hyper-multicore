@@ -295,6 +295,34 @@ left, right = joint(
 使用内置规划器和 `route_mode="bounded_device"` 时，`device_route_token_bound` 应覆盖每个 rank 两组 token 之和。
 设备在前向和重算时分别规划，接收上限按两组总负载计算。第二组只能留在原 rank，需为它预留足够的接收容量。
 
+#### 联合专家的检查点重放
+
+在有界 BF16 训练中，可用 `JointReplay` 为一次前向及其重算保存路由信息。下面示例使用 FC2 后加权的普通 Push。
+`joint` 在层初始化时创建，`ticket` 每次调用 checkpoint 都要新建。重算必须执行完整调用。
+
+```python
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+from hyper_multicore.experimental import JointMegaMoeExperts, JointReplay
+
+joint = JointMegaMoeExperts(executor, integrated_output=True, separate_replay_receive=True)
+ticket = JointReplay()
+with set_checkpoint_early_stop(False):
+    left, right = checkpoint(
+        joint, trainable=trainable, frozen=frozen, checkpoint=ticket,
+        context_fn=ticket.contexts, use_reentrant=False,
+    )
+```
+
+两次调用须保持执行器、流、权重、梯度参与状态和路由 ID 一致。ID 要沿用原存储且不得原地修改。
+调用方负责保持权重版本。普通 Push 可用 `push_replay="mapping"` 复用排列映射，
+也可用 `"sort"` 重新排序。开启 `forward_push_out` 时，满足对齐条件的普通 Push 可在工作空间中直接排列输入。
+`integrated_output` 让普通 Push 的输出恢复与概率加权由同一次联合调用完成。
+
+索引 Push 使用 `indexed_dispatch="push"`，可设置 `indexed_split` 和 `compact_transport`。
+需要复用独立的分发记录时，设 `separate_replay_receive=True`、`replay_input=False`，
+并传入 `JointReplay(reuse_indexed_layout=True)`。此时只保留元数据，重算重新生成输入和输出。
+启用检查点后，每次调用可传递无参的 `overlap` 和 `wait`，在进入专家计算前依次执行独立任务和权重等待。
+
 ### MXFP8 共享专家
 
 设定 `shared_intermediate_size` 后，每次调用传入 `shared_expert_weights`。

@@ -719,7 +719,7 @@ class MXFP8Execution:
         """Reuse the route-prepared plan or allocate on demand and check the output event."""
         if route.forward_preparation is None:
             options = {}
-            if self.checkpoint is not None and getattr(self.checkpoint, "reuse_records", False):
+            if self.checkpoint is not None and self.checkpoint.reuse_indexed_layout:
                 options["replay_route"] = self.checkpoint.replay
             plan = resources.plan_for_capacity(capacity, rows.device, tokens=route.metadata.plan_tokens,
                                                shared_tilings=self.shared_tilings, retain_backward=retain_backward,
@@ -1062,8 +1062,6 @@ class MXFP8Execution:
                     workspace.routed_buffer[:metadata.source_rows], mapping,
                     gradient.numel() // spec.hidden_size, spec.top_k,
                 )
-            if is_indexed_joint(spec):
-                buffers.extend((workspace.probabilities(spec).planes, probs))
             if spec.apply_probs_before_fc2:
                 returned = workspace.probabilities(spec).slice(metadata.source_rows, gradient=True)
                 grad_probs = returned.index_select(0, mapping.long()).reshape_as(probs)

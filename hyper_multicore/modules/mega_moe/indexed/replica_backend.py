@@ -46,9 +46,11 @@ class Resources(RoutedResources):
         self, capacity: int, device: torch.device, *, tokens: int | None = None,
         shared_tilings: SharedMatmulTilings | None = None, retain_backward: bool = True,
         route_experts: int | None = None, row_only_input: bool = False, packed_input: bool = False,
-        guest_bands: bool = False,
+        guest_bands: bool = False, replay_route: bool = False,
     ) -> _MXFP8Plan:
         """Select capacity and format without caching placement contents."""
+        if replay_route:
+            raise ValueError("Joint route replay is unavailable on the MXFP8 replica backend")
         tokens = self.spec.local_num_tokens if tokens is None else tokens
         if tokens > self._token_capacity:
             raise ValueError("MX plan exceeds committed source capacity")

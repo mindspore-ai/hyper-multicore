@@ -37,7 +37,7 @@ from hyper_multicore._loader import query_npu_arch
 from hyper_multicore.diagnostics import dumper, profiler
 from hyper_multicore.experimental import (
     BasePlanner, ExpertPlacement, JointMegaMoeExperts, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
-    PlacementRequest, bounded_push,
+    JointReplay, PlacementRequest, bounded_push,
 )
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
@@ -1120,6 +1120,42 @@ def _check_indexed_joint(primary, banks, leaves, upstream, expected, gradients):
                 assert error <= 0.02 * ref.float().norm(), direction
 
 
+def _check_joint_layout(primary, banks, leaves, upstream, expected, gradients):
+    """Compare owned replay with two independent banks for both kinds of Push."""
+    for mode in ("baseline", "sort", "mapping", "indexed"):
+        indexed = mode == "indexed"
+        ticket = JointReplay(reuse_indexed_layout=indexed, push_replay="baseline" if indexed else mode)
+        print("Joint replay mode", mode, flush=True)
+        joint = JointMegaMoeExperts(
+            primary, indexed_dispatch="push" if indexed else None, indexed_split=512,
+            compact_transport=indexed, separate_replay_receive=True, integrated_output=True,
+            forward_push_out=mode == "mapping")
+        with closing(joint):
+            actual, observed = _checkpoint_joint(ticket, joint, banks, leaves, upstream)
+            for value, ref in zip((*actual, *observed), (*expected, *gradients), strict=True):
+                assert (value.float() - ref.float()).norm() <= 0.02 * ref.float().norm(), mode
+
+
+def _checkpoint_joint(ticket, joint, banks, leaves, upstream):
+    """Run real callbacks with explicit activation replay and frozen dW disabled."""
+    events = []
+
+    def _run(**values):
+        return joint(**values, checkpoint=ticket, overlap=lambda: events.append(("overlap", ticket.replay)),
+                     wait=lambda: events.append(("wait", ticket.replay)))
+
+    with torch.utils.checkpoint.set_checkpoint_early_stop(False):
+        actual = checkpoint(_run, **banks, use_reentrant=False, context_fn=ticket.contexts)
+        assert ticket.push_claimed == (ticket.push_replay == "mapping")
+        observed = torch.autograd.grad(actual, leaves, upstream)
+        assert ticket.push_claimed == (ticket.push_replay in ("mapping", "sort"))
+    assert events == [("overlap", False), ("wait", False), ("overlap", True), ("wait", True)]
+    assert ticket.indexed == joint.indexed and ticket.separate_receive
+    if ticket.indexed:
+        assert ticket.fused
+    return actual, observed
+
+
 def _piecewise_reference(x, scores, first, second, parameters):
     """Use independent dense FP32 derivatives with BF16 projection boundaries."""
     def _limit(values, threshold):
@@ -1268,6 +1304,7 @@ def test_joint_expert_banks():
                     _compare(observed[2:4], gradients[2:4])
                 if bounded and not before_fc2:
                     _check_indexed_joint(op, banks, leaves, grad, expected, gradients)
+                    _check_joint_layout(op, banks, leaves, grad, expected, gradients)
         _receipt(rank, replica_preweight=cases, recompute=True)
 
 

@@ -316,5 +316,5 @@ class DevicePlacement(ABC):
             _band_counts=virtual_wire[:, start:start + planner.width] if bands else None,
             maximum_received_slots=cap, indexed_dispatch=indexed, dispatch_records=records,
             caller_stream=stream if indexed else None, reduction_mapping=order, indexed_layout_mapping=layout,
-            weight_binding=owner.bind_device(placement, bands, moon),
+            weight_binding=owner.bind_device(placement, bands, moon), push_claimed=push_out,
         )

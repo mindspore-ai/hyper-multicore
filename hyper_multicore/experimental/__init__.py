@@ -36,10 +36,12 @@ MoonEPPlanner = _routing.MoonEPPlanner
 
 
 if TYPE_CHECKING:
+    from hyper_multicore.modules.mega_moe.joint_replay import JointReplay
     from hyper_multicore.modules.mega_moe.bounded import bounded_push
     from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
 
 __all__ = [
+    "JointReplay",
     "bounded_push",
     "JointMegaMoeExperts",
     "MegaMoeTuningOptions", "MegaMoeSchedulerOptions", "MegaMoePriorityOptions",
@@ -55,6 +57,10 @@ def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
         from hyper_multicore.modules.mega_moe.bounded import bounded_push
         globals()[name] = bounded_push
         return bounded_push
+    if name == "JointReplay":
+        from hyper_multicore.modules.mega_moe.joint_replay import JointReplay
+        globals()[name] = JointReplay
+        return JointReplay
     if name == "JointMegaMoeExperts":
         from hyper_multicore.modules.mega_moe.joint import JointMegaMoeExperts
         globals()[name] = JointMegaMoeExperts

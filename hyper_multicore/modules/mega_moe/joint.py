@@ -14,8 +14,10 @@
 # ============================================================================
 """Joint execution of two BF16 expert banks with independent weights."""
 
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 
 import torch
 
@@ -25,12 +27,13 @@ from hyper_multicore.diagnostics.api import is_tensor_dump_active
 from hyper_multicore.experimental import HotReplicaPlanner, MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.torch import ops as multicore_ops
 
-from .backends.bf16.autograd import JOINT_REPLAY_SCOPE, execute_mega_moe_with_permutation
+from .backends.bf16.autograd import execute_mega_moe_with_permutation
 from .backends.bf16.execution import _plan_options
 from .indexed.autograd import execute_mxfp8_experts
 from .indexed.execution import MXFP8Execution
 from .indexed.weights import BF16ExpertWeightBinding, MXFP8ForwardWeights
 from .invocation import prepare_expert_invocation
+from .joint_replay import JointReplay
 from .module import MegaMoeExperts, _InvalidExpertWeights
 from .numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
@@ -52,7 +55,8 @@ class JointMegaMoeExperts(MegaMoeExperts):
 
     def __init__(self, executor: MegaMoeExperts, *, indexed_dispatch: str | None = None,
                  fused: bool = True, replay_input: bool = False, indexed_split: int = 4096,
-                 compact_transport: bool = False) -> None:
+                 compact_transport: bool = False, separate_replay_receive: bool = False,
+                 integrated_output: bool = False, forward_push_out: bool = False) -> None:
         """Use the first bank's configuration and optional replica resources for A3 Push."""
         if executor.precision != "bf16" or isinstance(executor, JointMegaMoeExperts):
             raise ValueError("Joint execution requires an ordinary BF16 executor")
@@ -66,6 +70,9 @@ class JointMegaMoeExperts(MegaMoeExperts):
         routing, options = self._joint_options(executor._planner, executor.local_experts, config, indexed_dispatch)
         if compact_transport and indexed_dispatch != "push":
             raise ValueError("compact_transport requires indexed joint Push")
+        self._separate_replay_receive = separate_replay_receive
+        self._integrated_output = integrated_output
+        self._forward_push_out = forward_push_out
         self._indexed_joint = indexed_dispatch is not None
         recompute = None
         if self._indexed_joint:
@@ -174,8 +181,10 @@ class JointMegaMoeExperts(MegaMoeExperts):
             weight.requires_grad or weight.dtype != hidden.dtype for weight in frozen_weights)
         return hidden, error
 
-    _integrated_output = False
-    _forward_push_out = False
+    @property
+    def indexed(self) -> bool:
+        """Whether both banks execute on the indexed graph."""
+        return self._indexed_joint
 
     @staticmethod
     def _can_push_out(hidden, spec):
@@ -211,24 +220,24 @@ class JointMegaMoeExperts(MegaMoeExperts):
         finally:
             workspace.release(stream=workspace.lease_stream)
 
-    def _route(self, hidden, ids, probs, weights, resources, *, original, error, overlap=None):
-        """Prepare both banks together while the caller retains ownership of the weights."""
-        if self._indexed_joint and self._separate_replay_receive:
-            ticket = JOINT_REPLAY_SCOPE.get()
-            if ticket is not None and ticket.replay and getattr(ticket, "reuse_records", False):
-                if error or not resources.spec.fuse_route_metadata:
-                    raise RuntimeError("Expected a successful fused indexed invocation")
-                route = ticket.indexed_layout
-                ticket.indexed_layout = None
-                return nullcontext(route)
-        return prepare_expert_invocation(
-            hidden, ids, probs, None, weights, resources, weight_error=error,
+    def _route(self, hidden, ids, probs, weights, resources, *, original, error, checkpoint, overlap, wait):
+        """Bind a fresh route or a single checkpoint-owned communication layout."""
+        prepare = partial(
+            prepare_expert_invocation, hidden, ids, probs, None, weights, resources, weight_error=error,
             planner=self._planner, joint_owner=None if original is None else original.placement,
-            overlap=overlap,
             push_out=self._forward_push_out and original is not None and self._can_push_out(hidden, resources.spec),
         )
+        if checkpoint is None:
+            if self._separate_replay_receive or overlap is not None or wait is not None:
+                raise ValueError("Joint replay storage and scheduling callbacks require a checkpoint")
+            return prepare()
+        if error:
+            raise RuntimeError("Invalid joint checkpoint weights")
+        # pylint: disable-next=protected-access
+        return checkpoint._route(prepare, self._replay_push, hidden, ids, probs, weights, resources, original,
+                                 overlap=overlap, wait=wait)
 
-    def _indexed_forward(self, hidden, probs, weights, frozen, resources, route):
+    def _indexed_forward(self, hidden, probs, weights, frozen, resources, route, checkpoint):
         """Keep the two EOI banks separate. The joint stage skips the frozen TN tasks."""
         if not route.indexed_dispatch or route.weight_binding is None:
             raise RuntimeError("Indexed joint requires an indexed planner binding")
@@ -237,48 +246,43 @@ class JointMegaMoeExperts(MegaMoeExperts):
         execution = MXFP8Execution(resources, nograd_no_clone=self.nograd_no_clone)
         execution.frozen_weights = frozen
         if self._separate_replay_receive:
-            execution.checkpoint = JOINT_REPLAY_SCOPE.get()
-            if execution.checkpoint is None:
-                raise RuntimeError("Missing indexed checkpoint scope")
-            ticket = execution.checkpoint
-            if not ticket.replay and getattr(ticket, "reuse_records", False):
-                # Retain only device metadata, never the input, router graph or a prefetch lease.
-                if not route.route_operands or route.routed_tokens is not None or route.forward_preparation is not None:
-                    raise RuntimeError("Expected a fused indexed Push layout")
-                binding = replace(route.weight_binding, planner_inputs=())
-                ticket.indexed_layout = replace(route, weight_binding=binding, route_operands=(), route_mask=0)
+            execution.checkpoint = checkpoint
         return execute_mxfp8_experts(hidden, route, probs, current, execution)
 
     # pylint: disable=arguments-differ,protected-access
-    def forward(self, *, trainable: _ExpertInput, frozen: _ExpertInput) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, *, trainable: _ExpertInput, frozen: _ExpertInput,
+                checkpoint: JointReplay | None = None, overlap: Callable[[], None] | None = None,
+                wait: Callable[[], None] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Pass each bank as (hidden_states, topk_ids, topk_weights, expert_weights)."""
         if is_tensor_dump_active():
             raise ValueError("Joint experts do not support tensor dumps")
         x1, ids1, probs1, weights = trainable
         x2, ids2, probs2, frozen_weights = frozen
-        if x1.device != x2.device or x1.dtype != x2.dtype or probs1.dtype != probs2.dtype:
+        if (x1.device, x1.dtype, probs1.dtype) != (x2.device, x2.dtype, probs2.dtype):
             raise ValueError("Joint experts require matching devices and dtypes")
         left = self._bank_rows(x1, ids1, probs1)
         right = self._bank_rows(x2, ids2, probs2)
-        ids = self._join_ids(ids1, ids2)
+        ids = (self._join_ids(ids1, ids2) if checkpoint is None
+               else checkpoint._join_ids(self, ids1, ids2, self._join_ids))
         probs = torch.cat((probs1, probs2))
         hidden, error = self._prepare_banks(left, right, ids, probs, weights, frozen_weights)
         resources = self._get_execution_resources(hidden)
         spec = resources.spec
-        if spec.architecture != 2201 or spec.expert_weight_layout != "EOI" or spec.transport_engine != "mte":
+        if (spec.architecture, spec.expert_weight_layout, spec.transport_engine) != (2201, "EOI", "mte"):
             raise ValueError("Joint experts require A3 BF16 EOI weights and MTE")
         executor = self._trainable
         original = None
+        schedule = {"error": error, "checkpoint": checkpoint, "overlap": overlap, "wait": wait}
         if self._indexed_joint:
-            with self._route(hidden, ids, probs, weights, resources, original=resources, error=error) as route:
-                output = self._indexed_forward(hidden, probs, weights, frozen_weights, resources, route)
+            with self._route(hidden, ids, probs, weights, resources, original=resources, **schedule) as route:
+                output = self._indexed_forward(hidden, probs, weights, frozen_weights, resources, route, checkpoint)
             first, second = output.split((left.shape[0], right.shape[0]), dim=0)
             return first.reshape_as(x1), second.reshape_as(x2)
         if executor._planner is not None:
             _, original_weights, _ = executor._prepare_forward_inputs(left, ids1, probs1, weights)
-            error |= original_weights is None
+            schedule["error"] |= original_weights is None
             original = executor._get_execution_resources(hidden)
-        with self._route(hidden, ids, probs, weights, resources, original=original, error=error) as route:
+        with self._route(hidden, ids, probs, weights, resources, original=original, **schedule) as route:
             binding = route.weight_binding
             options = _plan_options(spec, weights, binding)
             plan = resources.plan_for_tokens(route.metadata.plan_tokens, hidden.device,
