@@ -49,6 +49,7 @@ HMC_MOE_INLINE void MxRowWaveSlice(uint64_t rows, uint32_t wave_idx, uint32_t wa
   out_begin = first * MX_WAVE_TILE;
   out_end = wave_idx + 1 == wave_count ? rows : (first + per + (wave_idx < extra)) * MX_WAVE_TILE;
 }
+
 // Keep wave zero even on an empty slot. Its input wait and its Down event
 // finish the original cross-rank Dispatch and Combine protocol.
 HMC_MOE_INLINE bool MxInactiveSuffix(uint64_t rows, uint32_t index, uint32_t waves, uint32_t cubes) {

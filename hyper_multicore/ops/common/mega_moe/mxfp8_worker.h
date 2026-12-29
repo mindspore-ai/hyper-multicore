@@ -303,14 +303,23 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         view.stride != 1 || view.begin >= split || split - view.begin > UINT8_MAX ||
         launch->buffer_bytes[6] < FlowSlots() * sizeof(int64_t) ||
         mode == DeviceDiagnosticMode::TASK_TENSOR_DUMP) return false;
-    // Before any early event, check that the complete prefix is routed SwiGLU.
+    // Leave unexpanded graphs on the normal ready queue. Validate the entire
+    // prefix before publishing any of its completion events.
+    bool has_waves = false;
     for (uint32_t pos = view.begin; pos < split; ++pos) {
       TaskDesc task;
       LoadTaskDescriptor(GetTaskIndex(pos), task);
-      if (task.task_type != TaskType::TASK_MX_SWIGLU_QUANT || task.inputs[1].input_position != 6 ||
+      if (task.task_type != TaskType::TASK_MX_SWIGLU_QUANT || task.num_inputs < 2 ||
+          task.inputs[1].input_position != 6 ||
           task.trigger_event == EVENT_INVALID_ID || !task.task_split_num ||
           task.task_split_num % FlowSlots() || task.task_index >= task.task_split_num) return false;
+      const uint32_t wave = (task.extra_value_1 >> 8) & 0xffU;
+      const uint32_t waves = (task.extra_value_1 >> 16) & 0xffU;
+      if (!wave && !waves) continue;
+      if (!wave || wave > waves || waves < 2 || waves > MulticoreMx::MX_GMM_WAVE_MAX) return false;
+      has_waves = true;
     }
+    if (!has_waves) return false;
     const uint32_t index = CurrentWorkerIndex();
     const auto layout = getQueueLayout(queue_config_);
     const uint32_t depth = layout >= PRIORITY_WORKER_QUEUES ? getWorkerQueueField(queue_config_, index, 1) : 1;
