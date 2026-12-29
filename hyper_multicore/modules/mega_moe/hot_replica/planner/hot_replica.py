@@ -25,49 +25,69 @@ from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 from .receive import ReplicaCost, bf16_cost, receive_limit, receive_percent, select_replica_plan
 
 
-@dataclass(frozen=True, kw_only=True)  # pylint: disable=unexpected-keyword-arg
-class HotReplicaPlanner(BasePlanner):
-    """Select guest slots and the source order within each physical slot.
-
-    Omitting replica_slots_per_rank derives a budget from the receive factor.
-    """
+@dataclass(frozen=True, kw_only=True, init=False)  # pylint: disable=unexpected-keyword-arg
+class _HotReplicaSettings:
+    """Keep field defaults separate from the read-only planner properties for dataclasses.replace."""
 
     replica_slots_per_rank: int | None = None
     cross_node_cost: float | None = None
     preserve_token_order: bool = False
 
-    def __post_init__(self) -> None:
+
+@dataclass(frozen=True, init=False)
+class HotReplicaPlanner(BasePlanner, _HotReplicaSettings):
+    """Select guest slots and the source order within each physical slot."""
+
+    def __init__(
+        self, *, replica_slots_per_rank: int | None = None,
+        cross_node_cost: float | None = None,
+        preserve_token_order: bool = False,
+    ) -> None:
+        """Set placement limits and optionally preserve source order within each MXFP8 slot."""
         # Placement settings use exact Python scalar types in their collective configuration key.
         # pylint: disable=unidiomatic-typecheck
-        slots = self.replica_slots_per_rank
-        if slots is not None and (type(slots) is not int or slots <= 0):
+        if replica_slots_per_rank is not None and (
+            type(replica_slots_per_rank) is not int or replica_slots_per_rank <= 0
+        ):
             raise ValueError("replica_slots_per_rank must be a positive integer")
-        cost = self.cross_node_cost
-        if cost is not None:
-            if type(cost) not in (int, float) or not 0 < cost <= float_info.max:
+        if cross_node_cost is not None:
+            if type(cross_node_cost) not in (int, float) or not 0 < cross_node_cost <= float_info.max:
                 raise ValueError("cross_node_cost must be a finite positive multiplier")
-            object.__setattr__(self, "cross_node_cost", float(cost))
-        if type(self.preserve_token_order) is not bool:
+            cross_node_cost = float(cross_node_cost)
+        if type(preserve_token_order) is not bool:
             raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
+        object.__setattr__(self, "_preserve_token_order", preserve_token_order)
+        object.__setattr__(self, "_replica_slots_per_rank", replica_slots_per_rank)
+        object.__setattr__(self, "_cross_node_cost", cross_node_cost)
 
-    def __reduce_ex__(self, protocol):
-        """Keep legacy setting names in serialized configurations."""
-        factory, args, state, *tail = super().__reduce_ex__(protocol)
-        attributes, slots = state if isinstance(state, tuple) else (state, None)
-        aliases = {item.name: "_" + item.name for item in fields(HotReplicaPlanner)}
-        legacy = {aliases.get(key, key): value for key, value in attributes.items()}
-        return factory, args, (legacy, slots) if slots else legacy, *tail
+    @property
+    def replica_slots_per_rank(self) -> int | None:
+        """Return the optional cap on active guest experts on each rank."""
+        return self._replica_slots_per_rank
+
+    @property
+    def cross_node_cost(self) -> float | None:
+        """Return the optional cross-node replica transfer multiplier."""
+        return self._cross_node_cost
+
+    @property
+    def preserve_token_order(self) -> bool:
+        """Keep each MXFP8 slot in source rank order, including across transfer waves."""
+        return self._preserve_token_order
 
     def __setstate__(self, state):
-        """Restore experimental configurations including subclass slots."""
+        """Restore both planner field spellings and any subclass attributes or slots."""
         attributes, slots = state if isinstance(state, tuple) else (state, {})
-        names = {"_" + item.name: item.name for item in fields(HotReplicaPlanner)}
-        for key, value in attributes.items():
-            object.__setattr__(self, names.get(key, key), value)
-        for key, value in slots.items():
-            object.__setattr__(self, key, value)
-        self.__post_init__()
+        extra = dict(attributes or {})
+        settings = {}
+        for field in fields(HotReplicaPlanner):
+            prior = extra.pop("_" + field.name, field.default)
+            settings[field.name] = extra.pop(field.name, prior)
+        HotReplicaPlanner.__init__(self, **settings)
+        for values in (extra, slots or {}):
+            for name, value in values.items():
+                object.__setattr__(self, name, value)
 
     def configuration_key(self) -> str:
         """Include the explicit limits in the configuration agreed by EP ranks."""

@@ -16,7 +16,7 @@
 
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
 import subprocess
 import sys
@@ -73,6 +73,22 @@ def test_route_planner_value_semantics():
     assert hot != replace(hot, preserve_token_order=False)
     with pytest.raises(FrozenInstanceError):
         hot.replica_slots_per_rank = 1
+
+
+def test_planner_fields_and_legacy_properties():
+    """Keep class descriptors, instance values, defaults and serialized state consistent."""
+    settings = {"replica_slots_per_rank": 2, "cross_node_cost": 1.5, "preserve_token_order": False}
+    planner = HotReplicaPlanner(**settings)
+    assert asdict(planner) == settings
+    assert {field.name: field.default for field in fields(planner)} == asdict(HotReplicaPlanner())
+    for name, value in settings.items():
+        descriptor = getattr(HotReplicaPlanner, name)
+        assert isinstance(descriptor, property) and descriptor.fset is None
+        assert descriptor.fget(planner) == value
+        assert vars(planner)["_" + name] == value
+    restored = HotReplicaPlanner.__new__(HotReplicaPlanner)
+    restored.__setstate__(settings)
+    assert restored == planner and replace(restored) == planner
 
 
 def test_restore_experimental_planner_state():
