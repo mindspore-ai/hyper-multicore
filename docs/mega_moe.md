@@ -159,7 +159,7 @@ Ascend 950PR&950DT系列产品的 MXFP8 路径提供两个实验性框架扩展�
 
 ## 平台与功能支持
 
-[索引 BF16](hot_replica.md#索引-bf16) 通过实验选项 `indexed_bf16=True` 启用，要求 FC2 前加权、未裁剪的 SwiGLU 和 FP32 权重梯度部分和。Atlas A3 使用组内直接可达的 MTE，Ascend 950 使用 UDMA。常规 BF16 继续支持紧凑执行、SiTUGLU、SiLU 后裁剪和 FC2 后加权。表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
+[索引 BF16](hot_replica.md#索引-bf16) 通过实验选项 `indexed_bf16=True` 启用，要求 FC2 前加权、FP32 权重梯度部分和，默认支持未裁剪的 SwiGLU。A3 整专家调度另支持分段 SiTUGLU（beta=4，linear_beta=25），EOI 权重直接参与计算。Atlas A3 使用组内直接可达的 MTE，Ascend 950 使用 UDMA。常规 BF16 继续支持紧凑执行、SiTUGLU、SiLU 后裁剪和 FC2 后加权。表中的 BF16 和 MXFP8 指专家计算精度。Dispatch 载荷精度由独立的[调优选项](#公开实验性调优配置)控制。
 产品系列、SoC 构建目标与 NPU 架构的对应关系见 [SoC 选择](build.md#soc-选择)。
 
 | 用户能力 | Atlas A2系列产品（BF16） | Atlas A3系列产品（BF16） | Ascend 950PR&950DT系列产品（BF16） | Ascend 950PR&950DT系列产品（MXFP8） |

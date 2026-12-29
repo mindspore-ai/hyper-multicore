@@ -144,7 +144,7 @@ struct MxGmmRowBinding {
 
 __aicore__ inline void CheckMxGmmRowGeometry(const MxGmmDescriptor& r, uint32_t base_m,
                                           MxLayout layout, uint32_t cube_count) {
-  if (r.flags != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
+  if ((r.flags & ~MX_GMM_EOI_WEIGHTS) != MX_GMM_DYNAMIC_GROUP || r.layout != static_cast<uint32_t>(layout) ||
       r.group_list_offset != 0 || r.base_m != base_m || r.k == 0 || r.k % 64 != 0 ||
       r.cube_count != cube_count ||
       r.x_offset || r.w_offset || r.y_offset || r.x_scale_offset || r.w_scale_offset ||
@@ -261,10 +261,10 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
   if (launch->version == MX_REPLICA_VERSION || launch->replica_operands)
     WaitMxProjectionWeight(task, r, inputs, launch);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
-  if (launch->joint_stride) {
+  if (launch->magic == INDEXED_BF16_MAGIC && (launch->joint_stride || (r.flags & MX_GMM_EOI_WEIGHTS))) {
     const uint32_t home = launch->replica_operands;
     const uint32_t expert = r.group_list_offset / sizeof(int64_t);
-    const bool frozen = expert >= home / 2 && expert < home;
+    const bool frozen = launch->joint_stride && expert >= home / 2 && expert < home;
     const bool gradient = r.layout == static_cast<uint32_t>(MxLayout::TN);
     if (gradient && frozen) return;
     auto buffers = GetMxGmmBuffers(task, r, inputs);

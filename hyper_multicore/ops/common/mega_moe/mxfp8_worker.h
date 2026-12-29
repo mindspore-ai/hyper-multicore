@@ -711,6 +711,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const auto buffers = binding.Slice(tile.expert, rows.begin);
     if (!IndexedArch::kScaled || binding.bf16) {
       r.cube_count = binding.columns;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+      if (binding.bf16 && (r.flags & MulticoreMx::MX_GMM_EOI_WEIGHTS)) {
+        r.layout = r.layout == static_cast<uint32_t>(MulticoreMx::MxLayout::NN)
+            ? static_cast<uint32_t>(MulticoreMx::MxLayout::NT)
+            : static_cast<uint32_t>(MulticoreMx::MxLayout::NN);
+      }
+#endif
       MulticoreMx::ExecuteProjection(r, buffers, true);
     } else if (batch != nullptr) {
       batch->Run(r, buffers);

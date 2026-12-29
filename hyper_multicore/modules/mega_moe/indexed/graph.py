@@ -29,7 +29,7 @@ from hyper_multicore.scheduler.scheduler import revise_task_queue
 from hyper_multicore.tasks.alltoall import AllToAllFillConfig, AllToAllType
 from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TASK_TYPE, Mxfp8GmmFillConfig, serialize_mx_gmm_descriptors
 from hyper_multicore.tasks.quantization_mxfp8 import (
-    MX_ACTIVATION_SITU_GLU, MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
+    MX_ACTIVATION_SITU_GLU, MX_ACTIVATION_SITU_GLU_PIECEWISE, MX_QUANT_TASK, MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK,
     Mxfp8QuantFillConfig, serialize_mx_quant_descriptors)
 from hyper_multicore.tasks.activation import encode_activation_bound
 from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
@@ -435,9 +435,13 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
             fill = Mxfp8QuantFillConfig(kind, columns, vectors, first, quants)
         else:
             situ_bits = _joint_situ_params_bits(spec.activation_parameters) if is_indexed_joint(spec) else 0
+            piecewise = (not is_indexed_joint(spec)
+                         and getattr(spec.activation_parameters, "piecewise", False))
+            variant = (MX_ACTIVATION_SITU_GLU if situ_bits
+                       else MX_ACTIVATION_SITU_GLU_PIECEWISE if piecewise else False)
             fill = Mxfp8SwiGLUFillConfig(
                 kind, columns, vectors, first, quants, clamp_bits,
-                dense_swiglu_grad=MX_ACTIVATION_SITU_GLU if situ_bits else False,
+                dense_swiglu_grad=variant,
                 probability_stride=situ_bits,
             )
         if spec.apply_probs_before_fc2 and kind != MX_QUANT_TASK:
@@ -448,8 +452,14 @@ def _populate_routed_graph(graph, spec, specs, gmms, quants, clamp_bits, forward
                       MX_SWIGLU_GRAD_TASK: OpType.SWIGLU_GRAD_QUANT}[kind])
 
     def _gmm(name, layout, dims, inputs, output, scales, first=False):
-        fill = Mxfp8GmmFillConfig(layout, *dims, *scales, cubes, gmms,
-                                   tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first)
+        fill = Mxfp8GmmFillConfig(
+            layout, *dims, *scales, cubes, gmms,
+            tile=TOKEN_WAVE_GMM_TILE if wave_rows is not None else None, first=first,
+            eoi_weights=(spec.architecture == 2201 and not operands(spec).uses_scales
+                         and isinstance(spec.activation_parameters, SiTUGLUParameters)
+                         and spec.activation_parameters.piecewise
+                         and spec.expert_weight_layout == "EOI" and not is_indexed_joint(spec)),
+        )
         if spec.indexed_home_experts:
             _bind_indexed_guest(fill, spec.indexed_home_experts, forward, name)
         _add_compute(graph, name, specs, inputs + [glist, gtable], [output], fill, cubes,
@@ -688,7 +698,9 @@ def _validate_wave_mode(spec):
 def _configure_routed_execution(spec, forward, wave_rows, retain_backward):
     """Select payload quantization, Wave replay and the routed event capacity."""
     activation_parameters = spec.activation_parameters
-    if is_indexed_joint(spec):
+    if is_indexed_joint(spec) or (
+        not operands(spec).uses_scales and getattr(activation_parameters, "piecewise", False)
+    ):
         clamp_bits = 0
     else:
         validate_mxfp8_activation(activation_parameters)

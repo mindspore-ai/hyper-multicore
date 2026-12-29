@@ -28,6 +28,7 @@ constexpr uint32_t MX_GMM_PREZEROED_OUTPUT = 2;
 constexpr uint32_t MX_GMM_WAVE_VERSION = 2;
 constexpr uint32_t MX_GMM_WAVE_FIRST = 1U << 2;
 constexpr uint32_t MX_GMM_WAVE_SECOND = 2U << 2;
+constexpr uint32_t MX_GMM_EOI_WEIGHTS = 1U << 4;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
@@ -81,7 +82,7 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r, bool dens
   return (tile256 || tile512) && r.db_l0c == 2;
 }
 
-MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replica) {
+MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replica, bool dense = false) {
   const uint32_t flags = r.flags;
   const bool wave = replica && r.version == MX_GMM_WAVE_VERSION && r.layout != static_cast<uint32_t>(MxLayout::TN)
     && (flags == (MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_FIRST) ||
@@ -89,13 +90,14 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replic
   // The ordinary worker only supports whole groups. Only a replica TN
   // projection can rely on empty outputs having been cleared at launch.
   const bool prezeroed = replica && r.layout == static_cast<uint32_t>(MxLayout::TN);
-  const uint32_t allowed = MX_GMM_DYNAMIC_GROUP | (prezeroed ? MX_GMM_PREZEROED_OUTPUT : 0U);
+  const uint32_t allowed = MX_GMM_DYNAMIC_GROUP | (prezeroed ? MX_GMM_PREZEROED_OUTPUT : 0U)
+    | (dense ? MX_GMM_EOI_WEIGHTS : 0U);
   const bool whole = r.version == MX_GMM_VERSION && !(flags & ~allowed);
   return whole || wave;
 }
 
 MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool replica, bool dense) {
-  return r.magic == MX_GMM_MAGIC && IsMxGmmModeValid(r, replica) && r.size == sizeof(r)
+  return r.magic == MX_GMM_MAGIC && IsMxGmmModeValid(r, replica, dense) && r.size == sizeof(r)
     && r.layout <= static_cast<uint32_t>(MxLayout::TN) && r.cube_count > 0 && r.cube_index < r.cube_count
     && r.n > 0
     && IsMxGmmTilingValid(r, dense) && r.base_k == 128

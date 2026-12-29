@@ -1113,7 +1113,19 @@ def _piecewise_inputs(width):
     return x, scores, first, second
 
 
-def _check_piecewise(rank, device, width, beta, linear_beta):
+def _piecewise_layer(width, activation, indexed):
+    """Exercise the ordinary and explicitly preweighted execution paths."""
+    if not indexed:
+        return _expert(512, width, 2, 1, dispatch_mode="push", activation=activation)
+    numerics = MegaMoeNumericsOptions(apply_probs_before_fc2=True, partial_weight_grad_dtype="float32",
+                                     token_reduction="default")
+    return _expert(512, width, 2, 1, HotReplicaPlanner(replica_slots_per_rank=1),
+                   activation=activation, numerics=numerics, dispatch_mode="push", indexed_bf16=True,
+                   fuse_route_metadata=True, route_mode="bounded_device", device_route_token_bound=512,
+                   dispatch_split=512, combine_split=512, device_route_receive_factor=1.25)
+
+
+def _check_piecewise(rank, device, width, beta, linear_beta, indexed=False):
     """Record relative errors and per-rank digests on each projection layout."""
     activation = SiTUGLUParameters(beta=beta, linear_beta=linear_beta, piecewise=True)
     data = _piecewise_inputs(width)
@@ -1123,7 +1135,7 @@ def _check_piecewise(rank, device, width, beta, linear_beta):
     expected = (value,) + torch.autograd.grad(value, leaves, upstream)
     ids = torch.full((value.shape[0], 1), rank * 2, dtype=torch.int32, device=device)
     inputs = tuple(t.detach().to(device).requires_grad_() for t in data)
-    with closing(_expert(512, width, 2, 1, dispatch_mode="push", activation=activation)) as ordinary:
+    with closing(_piecewise_layer(width, activation, indexed)) as ordinary:
         actual = tuple(t.detach().cpu() for t in _train(ordinary, ids, inputs, upstream.to(device)))
     hashes, errors = {}, {}
     for name, observed, ref in zip(("output", "dx", "dp", "dw1", "dw2"), actual, expected, strict=True):
@@ -1139,6 +1151,13 @@ def test_piecewise_expert_gradients():
     with _ep() as (rank, device):
         cases = [(1408, 4., 25.), (1408, 2., 7.), (512, 2., 0.), (1088, 3., 9.), (2112, .5, 2.)]
         _receipt(rank, results=[_check_piecewise(rank, device, *case) for case in cases])
+
+
+def test_indexed_piecewise_expert_gradients():
+    """Check direct EOI binding with FP32 preweighting on packed and tiled projections."""
+    with _ep() as (rank, device):
+        results = [_check_piecewise(rank, device, width, 4., 25., indexed=True) for width in (1408, 1088)]
+        _receipt(rank, results=results)
 
 
 def test_joint_expert_banks():

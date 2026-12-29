@@ -27,6 +27,7 @@ MX_QUANT_TASK = 143
 MX_SWIGLU_TASK = 145
 MX_SWIGLU_GRAD_TASK = 146
 MX_ACTIVATION_SITU_GLU = 2
+MX_ACTIVATION_SITU_GLU_PIECEWISE = 3
 MX_QUANT_MAGIC = 0x4D585154
 _RECORD = struct.Struct('<IHH10I2Q')
 
@@ -84,25 +85,34 @@ class MxQuantDescriptor:
                 or not 0 <= self.probability_stride < 2**64):
             raise ValueError('MX probability stride must be a uint64 row count')
         if self.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU:
-            if (self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits
-                    or self.probability_position or self.origin_position or self.probability_stride == 0):
-                raise ValueError('SiTUGLU activation requires an unclamped activation task and packed parameters')
+            self._validate_joint_situ()
+            return
+        if self.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU_PIECEWISE:
+            if self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits:
+                raise ValueError('Piecewise SiTUGLU activation requires an unclamped activation task')
+            self._validate_row_weights()
             return
         if self.dense_swiglu_grad not in (0, 1, False, True):
             raise ValueError('Unsupported MX activation variant')
-        self._validate_swiglu_ports()
+        self._validate_row_weights()
+        if self.dense_swiglu_grad and (self.task_type != MX_SWIGLU_GRAD_TASK or self.clamp_limit_bits):
+            raise ValueError('Dense SwiGLU backward requires an unclamped backward task')
 
-    def _validate_swiglu_ports(self) -> None:
-        """Check optional row weights and the dense SwiGLU backward variant."""
+    def _validate_joint_situ(self) -> None:
+        """The postweighted joint variant stores its two limits in the stride word."""
+        if (self.task_type not in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK) or self.clamp_limit_bits
+                or self.probability_position or self.origin_position or self.probability_stride == 0):
+            raise ValueError('SiTUGLU activation requires an unclamped activation task and packed parameters')
+
+    def _validate_row_weights(self) -> None:
+        """Check the physical ports shared by both preweighted activation kinds."""
         if self.probability_position:
-            if (self.task_type == MX_QUANT_TASK or self.dense_swiglu_grad
+            if (self.task_type == MX_QUANT_TASK or self.dense_swiglu_grad == 1
                     or not 0 < self.probability_position < 64 or not 0 < self.origin_position < 64
                     or self.probability_position == self.origin_position or self.probability_stride <= 0):
                 raise ValueError('Weighted MX activation requires distinct bounded probability/origin ports and stride')
         elif self.origin_position or self.probability_stride:
             raise ValueError('Unweighted MX activation cannot declare probability operands')
-        if self.dense_swiglu_grad and (self.task_type != MX_SWIGLU_GRAD_TASK or self.clamp_limit_bits):
-            raise ValueError('Dense SwiGLU backward requires an unclamped backward task')
 
     @property
     def block_rows(self) -> int:

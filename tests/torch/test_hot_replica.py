@@ -42,6 +42,13 @@ def test_piecewise_expert_gradients(monkeypatch, tmp_path):
 
 
 @arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_indexed_piecewise_expert_gradients(monkeypatch, tmp_path):
+    """Check direct EOI weights and preweighted indexed BF16 gradients."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")
+    _run(monkeypatch, tmp_path, "test_indexed_piecewise_expert_gradients")
+
+
+@arg_mark(plat_marks=["platform_ascend"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_host_replica_training(monkeypatch, tmp_path):
     """Verify public host-planner quotas and gradient return."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte")

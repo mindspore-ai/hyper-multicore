@@ -87,8 +87,11 @@ def _validate_staged_math(precision, tuning, numerics, activation, *, indexed_jo
     else:
         if not numerics.apply_probs_before_fc2:
             raise ValueError("Staged BF16 requires FC2 preweighting")
-        if activation != SwiGLUParameters():
-            raise ValueError("indexed_bf16 requires unclamped SwiGLU")
+        if isinstance(activation, SiTUGLUParameters) and activation.piecewise:
+            if activation.beta != 4.0 or activation.linear_beta != 25.0:
+                raise ValueError("Preweighted indexed SiTU requires thresholds 4 and 25")
+        elif activation != SwiGLUParameters():
+            raise ValueError("indexed_bf16 requires unclamped SwiGLU or piecewise SiTUGLU")
     if numerics.partial_weight_grad_dtype != "float32":
         raise ValueError("staged BF16 requires float32 partial weight gradients")
     if "mxfp8" in (tuning.forward_dispatch_dtype, tuning.backward_dispatch_dtype, tuning.input_replay_dtype):

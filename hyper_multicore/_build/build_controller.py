@@ -610,7 +610,8 @@ def _backend_manifest(architectures: dict[str, dict]) -> dict[str, dict]:
                                               "bf16_device_placement": True, "frozen_expert_bank": True,
                                               "indexed_joint_bf16": True, "indexed_joint_situ": True,
                                               "piecewise_situ_fp32": True,
-                                              "piecewise_situ_tiled": True}
+                                              "piecewise_situ_tiled": True,
+                                              "indexed_piecewise_situ": True}
     if "ascend950" in backends.get("arch35", {}).get("soc_list", ()):
         backends["arch35"]["capabilities"] = {"bf16_replica_fp32_return": True, "bf16_device_placement": True}
     return backends

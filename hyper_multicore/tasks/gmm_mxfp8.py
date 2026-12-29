@@ -29,6 +29,7 @@ MX_GMM_TASK_TYPE = 142
 MX_GMM_MAX_BUFFERS = 64
 MX_GMM_DYNAMIC_GROUP = 1
 MX_GMM_PREZEROED_OUTPUT = 2
+MX_GMM_EOI_WEIGHTS = 1 << 4
 MX_GMM_LAYOUTS = {'NN': 0, 'NT': 1, 'TN': 2}
 MX_GMM_OUTPUT_BF16 = 0
 MX_GMM_OUTPUT_FP32 = 1
@@ -144,6 +145,7 @@ class Mxfp8GmmFillConfig:
     guest_weights: tuple[int, int, int, int] | None = None
     guest_output: tuple[int, int] | None = None
     prezeroed_output: bool = False
+    eoi_weights: bool = False
     diagnostic_waves: int = 1
 
     def diagnostic_parameter_position(self, task: TaskDescC, io: str, index: int, position: int) -> int:
@@ -180,6 +182,8 @@ class Mxfp8GmmFillConfig:
                 ))
                 if self.prezeroed_output:
                     self.records[-1].flags |= MX_GMM_PREZEROED_OUTPUT
+                if self.eoi_weights:
+                    self.records[-1].flags |= MX_GMM_EOI_WEIGHTS
         stage_start = tsv.pre_task_num
         fill_expert_compute_tasks(cfg, op, tsv, MX_GMM_TASK_TYPE, self.workers, self.first, indices, cube=True)
         if self.guest_weights is not None:

@@ -31,6 +31,7 @@ from ..schedule import TWO_EXPERT_PIPELINE
 from ..capabilities import indexed_extensions, require_indexed_features
 from ..execution import InputReplay, input_replay
 from ..formats import operands, scaled
+from ..numerics import SiTUGLUParameters
 from ..transport import require_queue_backend, require_scaled_arch
 from .diagnostics import prepare_mx_diagnostics
 from .execution import MXFP8Execution, _ForwardBuffers, _prepare_forward_buffers, prepare_shared_forward_buffers
@@ -376,6 +377,9 @@ def prepare_weights(module: MegaMoeExperts, weights: tuple[torch.Tensor, torch.T
         block_fp8 = getattr(module, "precision", "mxfp8") == "block_fp8"
         first = binding(weights[0], (e, h, 2 * width), block_fp8=block_fp8)
         second = binding(weights[1], (e, width, h), block_fp8=block_fp8)
+    elif layout == "EOI" and isinstance(module.activation, SiTUGLUParameters) and module.activation.piecewise:
+        # Single-bank piecewise execution is A3-only. Bind EOI roots without a transposed copy.
+        first, second = (binding(weight, tuple(weight.shape)) for weight in weights)
     else:
         first = binding(weights[0], (e, h, 2 * width), layout=layout)
         second = binding(weights[1], (e, width, h), layout=layout)

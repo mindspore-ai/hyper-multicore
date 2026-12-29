@@ -306,12 +306,15 @@ def _bind_ep_rank(ep_group, ep_size: int) -> int:
     return rank_id
 
 
-def _validate_piecewise_situ(activation: SiTUGLUParameters, width: int, architecture: int) -> None:
+def _validate_piecewise_situ(activation: SiTUGLUParameters, width: int, architecture: int, *,
+                             indexed: bool = False) -> None:
     """Old A3 binaries only handle a single packed specialization."""
     if architecture != 2201:
         raise ValueError("Piecewise SiTU requires A3")
     _, backend = select_shmem_backend(validate_native_compatibility()["manifest"], architecture)
     capabilities = backend.get("capabilities", {})
+    if indexed and not capabilities.get("indexed_piecewise_situ", False):
+        raise RuntimeError("The loaded kernel lacks preweighted indexed SiTU support")
     if capabilities.get("piecewise_situ_tiled", False):
         return
     if uses_packed_situ(activation, width) and capabilities.get("piecewise_situ_fp32", False):
@@ -327,7 +330,10 @@ def _bind_activation(specification: Mapping[str, Any], architecture: int):
             raise ValueError("SiTUGLU requires NPU_ARCH=2201 or NPU_ARCH=3510")
         activation.validate_bf16()
         if activation.piecewise:
-            _validate_piecewise_situ(activation, specification["intermediate_size"], architecture)
+            indexed = specification.get("fuse_token_permute") and not specification.get("indexed_joint")
+            if indexed and specification.get("compute_split") is not None:
+                raise ValueError("Preweighted indexed SiTU requires whole-expert scheduling")
+            _validate_piecewise_situ(activation, specification["intermediate_size"], architecture, indexed=indexed)
         if specification["intermediate_size"] % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
     return activation

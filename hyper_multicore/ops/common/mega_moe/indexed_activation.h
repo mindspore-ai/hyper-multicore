@@ -81,6 +81,7 @@ struct IndexedActivation {
   GM_ADDR origin;
   GM_ADDR grad_probability;
   uint32_t width = 0;
+  bool piecewise_situ = false;
 
   template <bool Backward>
   __aicore__ inline void Validate() const {
@@ -119,6 +120,58 @@ struct IndexedActivation {
 };
 
 template <bool Backward>
+__aicore__ inline void RunPiecewiseActivation(const IndexedActivation &op, int64_t base,
+                                              int64_t first, int64_t last) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
+  if (!op.width || op.width % 64) AscendC::Trap();
+  const int64_t row_start = base + first;
+  const int64_t total_rows = last - first;
+  const uint64_t first_bytes = static_cast<uint64_t>(row_start) * op.width * sizeof(bfloat16_t);
+  const MulticoreRuntime::SituParameters params{-4.0f, 25.0f};
+  if constexpr (!Backward) {
+    MulticoreRuntime::RunSiTUGlu<false>(
+        op.source + 2 * first_bytes, nullptr, op.output + first_bytes, total_rows, op.width, params);
+    if (op.probability) {
+      for (int64_t i = first; i < last; i += 64) {
+        const int64_t row = base + i;
+        const uint32_t chunk = static_cast<uint32_t>(last - i > 64 ? 64 : last - i);
+        const uint64_t row_bytes = static_cast<uint64_t>(row) * op.width * sizeof(bfloat16_t);
+        MulticoreRuntime::RoutingProbabilityTile<bfloat16_t> weighting;
+        weighting.Forward(op.output + row_bytes, op.probability + row * sizeof(float),
+                          chunk, op.width, op.origin + row_bytes);
+      }
+    }
+  } else {
+    if (op.probability) {
+      for (int64_t i = first; i < last; i += 64) {
+        const int64_t row = base + i;
+        const uint32_t chunk = static_cast<uint32_t>(last - i > 64 ? 64 : last - i);
+        const uint64_t row_bytes = static_cast<uint64_t>(row) * op.width * sizeof(bfloat16_t);
+        MulticoreRuntime::RoutingProbabilityTile<bfloat16_t> weighting;
+        weighting.Backward(op.gradient + row_bytes, op.origin + row_bytes,
+                           op.probability + row * sizeof(float),
+                           op.grad_probability + row * sizeof(float), chunk, op.width);
+      }
+      AscendC::PipeBarrier<PIPE_ALL>();
+    }
+    MulticoreRuntime::RunSiTUGlu<true>(
+        op.source + 2 * first_bytes, op.gradient + first_bytes, op.output + 2 * first_bytes,
+        total_rows, op.width, params);
+  }
+  return;
+#else
+  AscendC::Trap();
+  return;
+#endif
+}
+
+__aicore__ inline void ValidateActivationRange(const MxQuantDescriptor &r, int64_t start, int64_t end,
+                                                 uint64_t capacity, int64_t begin, int64_t count) {
+  if (r.clamp_limit != 0 || start < 0 || end < start || static_cast<uint64_t>(end) > capacity ||
+      begin < 0 || count < 0 || begin > end - start || count > end - start - begin) AscendC::Trap();
+}
+
+template <bool Backward>
 __aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
     const IndexedActivation &op, const MxQuantDescriptor &r, GM_ADDR groups,
     int64_t begin, int64_t count, uint64_t capacity) {
@@ -126,12 +179,12 @@ __aicore__ static __attribute__((noinline)) void ExecuteIndexedActivation(
   const int64_t start = r.expert_index ? offsets[r.expert_index - 1] : 0;
   const int64_t end = offsets[r.expert_index];
   if (count == -1 && begin == 0) count = end - start;
-  if (r.clamp_limit != 0 || start < 0 || end < start || static_cast<uint64_t>(end) > capacity ||
-      begin < 0 || count < 0 || begin > end - start || count > end - start - begin) AscendC::Trap();
+  ValidateActivationRange(r, start, end, capacity, begin, count);
   const int64_t first = count * r.worker_index / r.worker_count;
   const int64_t last = count * (r.worker_index + 1) / r.worker_count;
   if (first >= last) return;
   op.Validate<Backward>();
+  if (op.piecewise_situ) return RunPiecewiseActivation<Backward>(op, start + begin, first, last);
   for (int64_t i = first; i < last; i += 16) {
     op.Apply<Backward>(start + begin + i, static_cast<uint32_t>(last - i > 16 ? 16 : last - i));
   }
@@ -219,6 +272,7 @@ __aicore__ static __attribute__((noinline)) void RunJointActivation(
   if (backward && end * width * 2 > launch->buffer_bytes[dy]) AscendC::Trap();
   if (weight) {
     WeightIndexedDy(inputs, launch, x, first, last, width);
+    AscendC::PipeBarrier<PIPE_ALL>();
   } else if (r.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU) {
     MulticoreRuntime::SituParameters params;
     const uint64_t packed = r.probability_stride;
@@ -236,11 +290,12 @@ __aicore__ static __attribute__((noinline)) void RunJointActivation(
   } else if (backward) {
     IndexedSwiGluTile<SwiGluGradBF16<bfloat16_t, float, bfloat16_t, 2>, true> op;
     op.Run(inputs[x] + 2 * bytes, inputs[dy] + bytes, inputs[y] + 2 * bytes, nullptr, last - first, width);
+    AscendC::PipeBarrier<PIPE_ALL>();
   } else {
     IndexedSwiGluTile<SwigluVectorBF16<bfloat16_t, float, bfloat16_t, 2>, false> op;
     op.Run(inputs[x] + 2 * bytes, nullptr, inputs[y] + bytes, nullptr, last - first, width);
+    AscendC::PipeBarrier<PIPE_ALL>();
   }
-  AscendC::PipeBarrier<PIPE_ALL>();
 }
 #endif
 
@@ -258,7 +313,8 @@ __aicore__ inline void RunDenseActivation(const MxQuantDescriptor& record, const
   const uint32_t width = backward ? record.columns / 2 : record.columns;
   const uint32_t dy = task.inputs[1].input_position;
   const IndexedActivation op{input_list[x], backward ? input_list[dy] : nullptr, input_list[y],
-                             probability, origin, grad_probability, width};
+                             probability, origin, grad_probability, width,
+                             record.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU_PIECEWISE};
   uint64_t rows = launch->buffer_bytes[x] / (4 * width);
   rows = IndexedMin(rows, launch->buffer_bytes[y] / ((backward ? 4 : 2) * width));
   if (backward) rows = IndexedMin(rows, launch->buffer_bytes[dy] / (2 * width));
