@@ -42,14 +42,14 @@ from .input_pipeline import fuse_input_replay
 from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
 from .indexed_queues import use_balanced_indexed_push, with_home_queues
-from .ep32_queue_opts import (
+from .indexed_schedule import (
     apply_bwd_cube_opts, apply_early_last_guest, apply_fwd_lookahead, apply_fwd_swiglu_share,
     apply_reserve_prefetch_helpers, apply_single_axis_activation, apply_spread_self_combine,
 )
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .forward_waves import expand_forward_slot_waves, resolve_forward_wave_config
+from .forward_waves import expand_forward_slot_waves, unwaved_forward_slots
 from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
@@ -189,8 +189,11 @@ class _MXResources(_MegaMoeExecutionResources):
             raise ValueError("MXFP8 experts require NPU_ARCH=3510")
         if self.spec.device_replica_planner:
             self._check_replica_backend()
+            # The generic replay policy can disable priority outside its default window.
+            # Automatic Push supplies its own early columns. Test that candidate without
+            # changing the fallback plan or an explicit user override.
             self._balanced_push = self._auto_indexed_schedule and use_balanced_indexed_push(
-                self.spec, shmem.debug_state()["config"]["udma_qp_count"])
+                replace(self.spec, prioritize_routed=True), shmem.debug_state()["config"]["udma_qp_count"])
             if self._balanced_push and self.spec.activation_parameters.fp32:
                 _require_mxfp8_capability("indexed_split_push")
             return
@@ -201,13 +204,6 @@ class _MXResources(_MegaMoeExecutionResources):
         require_mxfp8_backend()
         if any(self.spec.shared_stage_endpoints):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
-
-
-def _home_slot_waves(spec: MegaMoeSpec) -> bool:
-    """Keep the producers of later Down waves off their blocking Combine workers."""
-    waves, scope = resolve_forward_wave_config(spec.indexed_defaults)
-    enabled = spec.local_num_tokens >= 8192 if waves == -1 else waves > 1
-    return bool(enabled and scope == "all" and spec.indexed_home_experts and spec.compute_split is None)
 
 
 _QUEUE_OPTIONS = ("SINGLE_AXIS_ACT", "SPREAD_SELF_COMBINE", "RESERVE_PREFETCH_HELPERS", "QUEUE_POLL_US")
@@ -223,18 +219,18 @@ def _queue_environment(names):
     return tuple(os.environ.get("HYPER_MULTICORE_MX_" + name) for name in names)
 
 
-def _schedule_forward(host, spec):
-    """Keep Combine workers independent from unfinished home waves."""
+def _schedule_forward(host, spec, nodes=()):
+    """Keep Combine workers independent from all unfinished waves."""
     # Combine can enter after Down0 and wait in the kernel for Down1.
     # Its AIV must never own a pending SwiGLU partition needed by Down1.
-    home_waves = _home_slot_waves(spec)
-    if spec.balanced_indexed_push and not home_waves:
+    available = unwaved_forward_slots(spec)
+    if spec.balanced_indexed_push and available:
         host = share_forward_tail(host, spec)
     host = apply_single_axis_activation(host, spec)
     host = apply_early_last_guest(host, spec)
-    host = apply_spread_self_combine(host, spec)
-    if not home_waves:
-        host = apply_fwd_swiglu_share(host, spec)
+    host = apply_spread_self_combine(host, spec, nodes)
+    if available:
+        host = apply_fwd_swiglu_share(host, spec, available)
     host = expand_forward_slot_waves(host, spec)
     host = apply_reserve_prefetch_helpers(host, spec)
     return apply_fwd_lookahead(host, spec)
@@ -299,14 +295,15 @@ class Resources(_MXResources):
             template_key = None
         host = build_mxfp8_runtime(spec, forward=is_forward, shared_tilings=shared_tilings,
                                     retain_backward=retain_backward)
+        nodes = getattr(getattr(self, "placement", None), "nodes", ())
         if is_forward:
-            host = _schedule_forward(host, spec)
+            host = _schedule_forward(host, spec, nodes)
         else:
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             host = finalize_backward_vector_schedule(host, spec)
             host = apply_single_axis_activation(host, spec)
-            host = apply_spread_self_combine(host, spec)
+            host = apply_spread_self_combine(host, spec, nodes)
             host = apply_bwd_cube_opts(host, spec)
             if spec.indexed_home_experts:
                 events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
@@ -334,7 +331,8 @@ class Resources(_MXResources):
         if spec.device_replica_planner:
             guests = self.placement.replica_slots_per_rank * spec.ep_size
             if guests and self._balanced_push:
-                spec = replace(spec, balanced_indexed_push=True, early_replay_quant_experts=spec.local_experts)
+                spec = replace(spec, balanced_indexed_push=True, prioritize_routed=True,
+                               early_replay_quant_experts=spec.local_experts)
             return replace(spec, local_num_tokens=coverage, receive_capacity=capacity,
                            indexed_home_experts=spec.local_experts, num_experts=spec.num_experts + guests)
         return replace(spec, local_num_tokens=coverage, receive_capacity=capacity)

@@ -49,7 +49,7 @@ struct MxGradientTeam {
 // components over home_expert indices (<= 64). Each lane visits its assigned
 // peers in the original order in both projections.
 struct MxGradientTargets {
-  static constexpr uint32_t kMaxHome = 64;
+  static constexpr uint32_t kMaxHome = 8 * sizeof(uint64_t);
   uint64_t seen = 0, repeated = 0;
   uint32_t distinct = 0, edges = 0;
   uint8_t parent[kMaxHome] = {};
@@ -162,6 +162,30 @@ HMC_MOE_INLINE MxGradientTeam MxGradientWorker(uint32_t worker) {
   const uint32_t ordinal = (worker - 3) / 2;
   return {1 + ordinal / kMxReplicaHelpers, ordinal % kMxReplicaHelpers, 1};
 }
+
+// Spend one 64-byte stack line on outstanding UDMA posts. A bit covers
+// both fields of one projection. Drain before reusing any bit or QP.
+struct MxWeightPosts {
+  static constexpr uint32_t kPeers = 64 / sizeof(uint8_t);
+  static constexpr uint32_t kSlots = 8 * sizeof(uint8_t);
+  uint8_t mask[kPeers];
+
+  HMC_MOE_INLINE static uint32_t PeerCount(uint32_t remaining) {
+    return remaining < kPeers ? remaining : kPeers;
+  }
+
+  HMC_MOE_INLINE static uint32_t SlotCount(uint32_t remaining) {
+    return remaining < kSlots ? remaining : kSlots;
+  }
+
+  HMC_MOE_INLINE void Mark(uint32_t peer, uint32_t slot) {
+    mask[peer] |= static_cast<uint8_t>(1U << slot);
+  }
+
+  HMC_MOE_INLINE bool Contains(uint32_t peer, uint32_t slot) const {
+    return (mask[peer] & (1U << slot)) != 0;
+  }
+};
 
 struct MxWeightReady {
   uint64_t epoch, ready[2], home, slots, copies, credit, mode;

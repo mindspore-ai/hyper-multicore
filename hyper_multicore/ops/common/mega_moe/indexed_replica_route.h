@@ -65,7 +65,7 @@ struct IndexedReplicaRoute {
         slots(columns / ep - home), pitch(exchange.pitch), rank(exchange.rank), hidden(launch->hidden),
         bound(launch->route_bound), topk(launch->unpermute_top_k), cap(launch->route_receive_bound),
         nodes(args[34]), edges(args[35]), input(reinterpret_cast<GM_ADDR>(exchange.table)), expanded(args[36]) {
-    if (ep < 2 || ep > 4095 || !home || slots < 1 || slots > home || topk > logical ||
+    if (ep < 2 || ep > 4095 || home <= 0 || slots < 1 || slots > home || topk <= 0 || topk > logical || hidden <= 0 ||
         bound <= 0 || bound > INT32_MAX / topk / ep || bound > INT32_MAX / hidden ||
         launch->buffer_bytes[35] != ep * ep * sizeof(int32_t)) AscendC::Trap();
     ReadPolicy(launch->buffer_bytes[34]);
@@ -87,11 +87,11 @@ struct IndexedReplicaRoute {
     tight_fill_bits = launch->route_mask & MX_PLANNER_TIGHT_FILL_MASK;
     tight_fill = tight_fill_bits >> MX_PLANNER_TIGHT_FILL_SHIFT;
     sort_dispatch_bits = launch->route_mask & (MX_SORT_FWD_DISPATCH | MX_SORT_FWD_COMBINE | MX_SORT_FWD_CUBE);
-    if ((policy == (3 << 21)) ||
-        ((policy || packing || tight_fill || sort_dispatch_bits) &&
-         (moon || ep != 32 || home != 8 || topk != 8 || bound > 8192)))
-      AscendC::Trap();
-    if (packing && hidden != 3584) AscendC::Trap();
+    if (policy == (3 << 21) || (moon && (policy || packing || tight_fill || sort_dispatch_bits))) AscendC::Trap();
+    // The temporary per-source summary lives in the render map. Other
+    // strategies do not require this extra scratch or a second producer.
+    if (policy && launch->cube_count < 2) AscendC::Trap();
+    if (packing && hidden % 64) AscendC::Trap();
   }
 
   __aicore__ inline void ReadPolicy(uint64_t bytes) {
@@ -114,22 +114,28 @@ struct IndexedReplicaRoute {
   }
 
   __aicore__ inline void Reduce(int lane, int lanes) const {
-    for (int stripe = lane; stripe * 16 < logical; stripe += lanes)
+    for (int stripe = lane; stripe * metadata::kReplicaColumns < logical; stripe += lanes)
       metadata::ReduceReplicaPrefixes(input, wire, totals, ep, logical, pitch, bound, stripe, pitch);
   }
 
-  // Only the rendering pass writes logical starts. Reuse its first 256
+  // Only the rendering pass writes logical starts. Reuse its logical
   // words per source between the prefix fence and the decision fence.
   __aicore__ inline void PrepareQuotas(int lane, int lanes) const {
     if (policy != kSpreadQuotas && policy != kPrepareQuotas) return;
     constexpr int width = metadata::kReplicaColumns;
-    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, 32 * width);
+    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, ep * width);
     for (int begin = (lane - 1) * width; begin < logical; begin += (lanes - 1) * width) {
       metadata::LoadReplicaColumns(data, wire, begin, ep, pitch, width);
-      metadata::PackReplicaQuotas(metadata::AsRawUb(data), width);
+      const auto summary = metadata::AsRawUb(data);
+      if (begin + width > logical) {
+        for (int i = 0; i < ep; ++i)
+          for (int j = logical - begin; j < width; ++j) summary.SetValue(i * width + j, 0);
+      }
+      metadata::PackReplicaQuotas(summary, width, ep);
       AscendC::GlobalTensor<int32_t> target;
       target.SetGlobalBuffer(reinterpret_cast<Global>(starts) + begin);
-      const AscendC::DataCopyExtParams copy{32, width * 4, 0, static_cast<uint32_t>((Line(columns) - width) * 4), 0};
+      const AscendC::DataCopyExtParams copy{static_cast<uint16_t>(ep), width * 4, 0,
+                                            static_cast<uint32_t>((Line(columns) - width) * 4), 0};
       AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
       AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
       AscendC::DataCopyPad(target, data, copy);

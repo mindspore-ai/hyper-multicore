@@ -373,7 +373,7 @@ __aicore__ inline void ExecuteIndexedPushTile(const MulticoreRuntime::TaskDesc &
   const auto packed_storage = quantized && !local
       ? inputs[base + 1] + probability_scratch_bytes + (worker / 2) * scale_tile_bytes : nullptr;
   if (batch_local) {
-    GatherLocalMx3584(data, input, scale, input_scale, records, rows, pipe);
+    GatherLocalMx(data, input, scale, input_scale, records, rows, row_bytes, pipe);
     AscendC::PipeBarrier<PIPE_ALL>();
   } else {
     MoveIndexedPushRows(data, input, scale, input_scale, packed_storage, records, rows, row_bytes,
@@ -403,7 +403,7 @@ __aicore__ inline uint32_t IndexedQpBase(const MulticoreMoE::TransferRoute &rout
   // EP == Cube count: odd worker 2*d+1 owns peer (my_pe+d) mod EP.
   // The opposite worker uses QPs 6/7, after token QPs 0/1 and replica QPs 2..5.
   uint32_t qp_base = 0;
-  if (!forward && !local && credit.counters == nullptr && route.ep == 32 &&
+  if (!forward && !local && credit.counters == nullptr && route.ep > 1 && route.ep % 2 == 0 &&
       route.ep == launch->cube_count && dual_qp && (worker & 1U) && plane::udma_qp_count() == 8) {
     const uint32_t distance = (route.peer + launch->cube_count - plane::my_pe()) % launch->cube_count;
     if (worker / 2 == (distance + route.ep / 2) % route.ep) {
@@ -416,8 +416,8 @@ __aicore__ inline uint32_t IndexedQpBase(const MulticoreMoE::TransferRoute &rout
 __aicore__ inline bool BatchLocalRows(const __gm__ MxLaunchDescriptor *launch, bool forward, bool local,
                                      bool quantized, uint32_t row_bytes) {
   const uint32_t mode = forward ? MX_BATCH_LOCAL_FORWARD : MX_BATCH_LOCAL_BACKWARD;
-  return local && (launch->route_mask & mode) && quantized && row_bytes == 3584
-      && launch->replica_operands == 8 && launch->ep == 32 && !launch->wave_buffer;
+  return local && (launch->route_mask & mode) && quantized && row_bytes == launch->hidden
+      && launch->replica_operands > 0 && LocalMxBatchSize(row_bytes) && !launch->wave_buffer;
 }
 
 __aicore__ inline void CompleteIndexedBatch(int32_t peer, uint32_t qp_base, bool used_qp1) {

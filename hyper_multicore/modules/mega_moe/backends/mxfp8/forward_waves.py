@@ -30,8 +30,11 @@ from hyper_multicore.scheduler.config import (
 )
 from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, allocate_runtime_config
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
-from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_DYNAMIC_GROUP, MxGmmDescriptor
+from hyper_multicore.tasks.gmm_mxfp8 import (
+    MX_GMM_DYNAMIC_GROUP, MX_GMM_TILES, MxGmmDescriptor, resolve_mx_gmm_tile,
+)
 from ...spec import BASE_INDEXED, IndexedPushDefaults
+from ...transport import PAIR_ROLE_MASK
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -44,7 +47,6 @@ MX_GMM_WAVE_COUNT_SHIFT = 6
 MX_GMM_WAVE_MAX = 8
 WAVE_COMBINE_FLAG = 1 << 31
 MAX_EVENT_ID_24 = (1 << 24) - 1
-PAIR_ROLE_MASK = 0xC0  # ShmemTransferOptions.PAIR_LEADER (64) | PAIR_FOLLOWER (128)
 
 
 def encode_mx_gmm_wave_flags(wave_idx: int, wave_count: int) -> int:
@@ -430,6 +432,28 @@ def _check_wave_dependencies(installed, new_event_cap):
             raise ValueError(f"Task {tid} dependent_event {dep} out of range {new_event_cap}")
 
 
+def auto_wave_eligible(spec: MegaMoeSpec) -> bool:
+    """Require two full aligned row bands with enough output tiles for the Cubes."""
+    home = spec.indexed_home_experts or spec.local_experts
+    tile_m, tile_n, _, _ = MX_GMM_TILES[resolve_mx_gmm_tile()]
+    # The narrower of Up and Down determines the number of independent N tiles.
+    width = min(2 * spec.intermediate_size, spec.hidden_size)
+    columns = (width + tile_n - 1) // tile_n
+    if home <= 0 or columns <= 0 or spec.num_cube_cores <= 0:
+        return False
+    bands = (spec.num_cube_cores + columns - 1) // columns
+    return spec.local_num_tokens * spec.top_k >= 2 * home * bands * tile_m
+
+
+def unwaved_forward_slots(spec: MegaMoeSpec) -> int:
+    """Return the leading slots whose Combine does not wait inside the kernel."""
+    waves, scope = resolve_forward_wave_config(spec.indexed_defaults)
+    enabled = auto_wave_eligible(spec) if waves == -1 else waves > 1
+    if not enabled or not spec.indexed_home_experts or spec.compute_split is not None:
+        return spec.local_experts
+    return 0 if scope == "all" else spec.indexed_home_experts
+
+
 def expand_forward_slot_waves(
     host: MXFP8Runtime, spec: MegaMoeSpec, *, waves: int | None = None, scope: str | None = None,
 ) -> MXFP8Runtime:
@@ -444,7 +468,7 @@ def expand_forward_slot_waves(
         waves = env_waves if waves is None else waves
         scope = env_scope if scope is None else scope
     if waves == -1:
-        waves = 2 if spec.local_num_tokens >= 8192 else 0
+        waves = 2 if auto_wave_eligible(spec) else 0
         scope = "all"
     if not all((waves, spec.indexed_home_experts, spec.compute_split is None)):
         return host

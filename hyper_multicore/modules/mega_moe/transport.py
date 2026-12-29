@@ -27,7 +27,7 @@ from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions, set_transfer_engine
 from .spec import MegaMoeSpec
 
-_PAIR_MASK = ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER
+PAIR_ROLE_MASK = ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER
 _DUAL_UDMA = ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP
 
 TRANSPORT_TASKS = (TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM)
@@ -265,14 +265,15 @@ def validate_peer_pairs(cfg: RuntimeConfigC, spec: MegaMoeSpec, vectors: list[li
                  for index, tid in enumerate(queue)
                  if cfg.all_tasks[tid].task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL}
         for position, task in tasks.values():
-            role = task.extra_value_1 & _PAIR_MASK
+            role = task.extra_value_1 & PAIR_ROLE_MASK
             if not role:
                 continue
             key = (_pair_key(task, spec.ep_size), task.extra_value_0)
             if key not in tasks:
                 raise ValueError('Paired PUT partner has another owner')
             other_position, partner = tasks[key]
-            if (partner.extra_value_0 != task.task_index or (partner.extra_value_1 & _PAIR_MASK) != (_PAIR_MASK ^ role)
+            if (partner.extra_value_0 != task.task_index
+                    or (partner.extra_value_1 & PAIR_ROLE_MASK) != (PAIR_ROLE_MASK ^ role)
                     or _pair_key(task, spec.ep_size) != _pair_key(partner, spec.ep_size)
                     or (role == ShmemTransferOptions.PAIR_LEADER) != (position < other_position)):
                 raise ValueError('Invalid paired PUT dependency or FIFO ordering')

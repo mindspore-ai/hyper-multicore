@@ -28,7 +28,8 @@ from hyper_multicore.experimental import (
     MoonEPPlanner, PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.modules.mega_moe import spec as spec_module
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
+from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, fused_route
+from hyper_multicore.modules.mega_moe.backends.mxfp8.fused_route import _slot_policy_mask
 from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import _reduction_span
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import _mx_gradient_ready_events, build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_queues import use_balanced_indexed_push, with_home_queues
@@ -72,6 +73,15 @@ def _replica_layer(tuning, *, preweight=True, reduction=None, **kwargs):
             numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=preweight, token_reduction=reduction,
                                                     partial_weight_grad_dtype="float32"),
             **kwargs)
+
+
+def _bind_indexed_spec(config):
+    cores = SimpleNamespace(num_cube_cores=32, num_vector_cores=64)
+    with (patch.object(spec_module.torch, "device", return_value=SimpleNamespace(type="npu", index=0)),
+          patch.object(spec_module, "_bind_ep_rank", return_value=0),
+          patch.object(spec_module, "get_device_core_spec", return_value=cores),
+          patch.object(spec_module, "query_npu_arch", return_value=3510)):
+        return spec_module.bind_mega_moe_spec(config, SimpleNamespace(device=None, dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("planner,reduction", [
@@ -175,12 +185,7 @@ def test_moon_indexed_push(monkeypatch, fusion, dy, replay):
         assert config["fuse_token_permute"] and config["fuse_token_unpermute"] and config["fuse_backward_epilogue"]
         assert config["backward_dispatch_dtype"] == dy and config["input_replay_dtype"] == replay
         assert layer.token_reduction == "default"
-        cores = SimpleNamespace(num_cube_cores=32, num_vector_cores=64)
-        with (patch.object(spec_module.torch, "device", return_value=SimpleNamespace(type="npu", index=0)),
-              patch.object(spec_module, "_bind_ep_rank", return_value=0),
-              patch.object(spec_module, "get_device_core_spec", return_value=cores),
-              patch.object(spec_module, "query_npu_arch", return_value=3510)):
-            spec = spec_module.bind_mega_moe_spec(config, SimpleNamespace(device=None, dtype=torch.bfloat16))
+        spec = _bind_indexed_spec(config)
         assert spec.indexed_moonep and spec.recompute == policy
         assert _reduction_span(spec, torch.empty(129 * 8)) == 129 * 8
 
@@ -605,8 +610,50 @@ def test_indexed_preset_respects_replay_override(monkeypatch, early, automatic):
         assert layer.specification["early_replay_quant_experts"] == (2 if automatic else early)
 
 
-@pytest.mark.parametrize("rank,fp32", [(0, False), (31, True)])
-def test_indexed_push_partitions_and_peer_owners(rank, fp32):
+class _IndexedResources(backend.Resources):
+    """Bind schedules without allocating device buffers."""
+
+    def resolve(self, spec: MegaMoeSpec, config: dict, qps: int) -> MegaMoeSpec:
+        """Run the same capability check and slot expansion as a bounded invocation."""
+        self.spec = replace(spec, udma_dual_qp=True, pair_peer_puts=True)
+        self._auto_indexed_schedule = config["auto_indexed_schedule"]
+        self.placement = SimpleNamespace(replica_slots_per_rank=config["replica_slots_per_rank"])
+        with (patch.object(backend, "_require_mxfp8_capability"), patch.object(backend, "require_queue_backend"),
+              patch.object(backend.shmem, "debug_state", return_value={"config": {"udma_qp_count": qps}})):
+            self._initial_plan(None)
+        return self._plan_spec(1024, config["max_receive_rows"])
+
+
+@pytest.mark.parametrize("depth,routed,early,qps,expected", [
+    (4, None, None, 8, True), (2, True, None, 8, True), (23, None, None, 8, True),
+    (1, True, None, 8, False), (4, False, None, 8, False), (8, False, None, 8, False),
+    (4, None, 2, 8, False), (4, None, 0, 8, False), (4, True, None, 4, False),
+])
+def test_indexed_auto_replay_window(monkeypatch, depth, routed, early, qps, expected):
+    """Resolve the public preset first, including caller overrides and transport fallback."""
+    monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
+    schedule = MegaMoeSchedulerOptions(queue_ready_lookahead=depth, early_replay_quant_experts=early,
+                                       priority=MegaMoePriorityOptions(routed=routed))
+    tuning = _replica_options(backward_dispatch_dtype="mxfp8", input_replay_dtype="mxfp8", scheduler=schedule)
+    policy = MegaMoeRecomputeOptions(permute=True, activation=True, shared="full")
+    with closing(_replica_layer(tuning, recompute_options=policy)) as layer:
+        config = layer.specification
+        spec = _bind_indexed_spec(config)
+        resources = object.__new__(_IndexedResources)
+        plan = resources.resolve(spec, config, qps)
+        assert plan.balanced_indexed_push is expected
+        assert plan.ready_depth == depth
+        assert plan.prioritize_routed is (expected or spec.prioritize_routed)
+        assert plan.early_replay_quant_experts == (spec.local_experts if expected else spec.early_replay_quant_experts)
+
+
+@pytest.mark.parametrize("ep,rank,fp32,home,guests,top_k", [
+    (32, 0, False, 8, 5, 8), (32, 31, True, 8, 5, 8),
+    (28, 27, True, 4, 2, 4), (32, 17, False, 6, 3, 2),
+    (8, 7, True, 4, 2, 2), (10, 9, False, 4, 3, 4),
+    (14, 1, True, 6, 2, 4), (16, 0, True, 8, 5, 4), (24, 9, False, 5, 1, 2),
+])
+def test_indexed_push_partitions_and_peer_owners(ep, rank, fp32, home, guests, top_k):
     """Cover rank wraparound, physical slots, dX reader exclusion and both precisions."""
     spec = MegaMoeSpec(
         128, 512, 128, 256, 8, None, 8192, 32, None, rank, 32,
@@ -618,29 +665,38 @@ def test_indexed_push_partitions_and_peer_owners(rank, fp32):
         partial_weight_grad_dtype='float32', fuse_backward_epilogue=True, reduction_cores=64,
         backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')),
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    spec = replace(spec, ep_size=ep, num_cube_cores=ep, num_experts=ep * home, top_k=top_k, reduction_cores=2 * ep)
     assert use_balanced_indexed_push(spec, 8)
     assert not use_balanced_indexed_push(spec, 4)
-    for change in ({"reduction_cores": 1}, {"input_replay_dtype": "bf16"}, {"num_experts": 128},
+    assert use_balanced_indexed_push(replace(spec, ready_depth=4), 8)
+    assert not use_balanced_indexed_push(replace(spec, ready_depth=1), 8)
+    for size in (2, 4, 6, 9, 27, 31):
+        incompatible = replace(spec, ep_size=size, num_cube_cores=size, num_experts=size * home,
+                               reduction_cores=2 * size, rank_id=0)
+        assert not use_balanced_indexed_push(incompatible, 8)
+    assert use_balanced_indexed_push(replace(spec, top_k=4), 8)
+    for change in ({"reduction_cores": 1}, {"input_replay_dtype": "bf16"},
                    {"compute_split": 256}, {"backward_schedule": None}, {"indexed_moonep": True}):
         assert not use_balanced_indexed_push(replace(spec, **change), 8)
 
-    spec = replace(spec, balanced_indexed_push=True, num_experts=32 * 13,
-                   indexed_home_experts=8, early_replay_quant_experts=8)
+    spec = replace(spec, balanced_indexed_push=True, num_experts=ep * (home + guests),
+                   indexed_home_experts=home, early_replay_quant_experts=home)
     forward = build_mxfp8_runtime(spec, forward=True)
     shared = share_forward_tail(forward, spec)
-    assert shared.config.schedule_info['vector_tasks_moved'] == 64
+    assert shared.config.schedule_info['vector_tasks_moved'] == 2 * ep
     assert bytes(shared.config.all_tasks) == bytes(forward.config.all_tasks)
     assert bytes(shared.config.all_event_num_triggers) == bytes(forward.config.all_event_num_triggers)
     backward = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
     scheduled = finalize_backward_vector_schedule(backward, spec)
-    assert scheduled.config.schedule_info['vector_tasks_moved'] == (352 if fp32 else 192)
+    moved = (home + guests - 2) if fp32 else (home + guests) // 2
+    assert scheduled.config.schedule_info['vector_tasks_moved'] == ep * moved
     cfg = with_home_queues(scheduled, spec).config
     assert serialize_runtime_config(cfg)
     assert bytes(cfg.all_tasks) == bytes(backward.config.all_tasks)
     assert bytes(cfg.all_event_num_triggers) == bytes(backward.config.all_event_num_triggers)
     ranges = task_ranges(backward.graph)
     restored, push = {}, set()
-    for lane, queue in enumerate(cfg.worker_queues[32:]):
+    for lane, queue in enumerate(cfg.worker_queues[ep:]):
         for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]:
             if tid in ranges['backward_restore_dx']:
                 assert lane not in restored
@@ -650,10 +706,32 @@ def test_indexed_push_partitions_and_peer_owners(rank, fp32):
                 expert = task.task_index // (task.task_split_num // spec.num_experts)
                 peer, slot = divmod(expert, spec.local_experts)
                 replay = tid in ranges['restore_input_dispatch']
-                offset = 16 if fp32 and slot % 2 == int(replay) else 0
-                assert lane == 2 * ((peer - rank + offset) % 32) + 1
+                offset = ep // 2 if fp32 and slot % 2 == int(replay) else 0
+                assert lane == 2 * ((peer - rank + offset) % ep) + 1
                 assert tid not in push
                 push.add(tid)
     assert push == set(ranges['dispatch']).union(ranges['restore_input_dispatch'])
     assert set(restored.values()) == set(ranges['backward_restore_dx'])
-    assert set(range(64)) - restored.keys() == {0, 2, 4, 6, *range(3, 27, 2)}
+    # The second team starts on odd worker 3. Four teams need workers through 25.
+    excluded = {0, 2, 4, 6, *range(3, 27 if 2 * ep >= 26 else 11, 2)}
+    assert set(range(2 * ep)) - restored.keys() == excluded
+    for lane in excluded:
+        queue = cfg.worker_queues[ep + lane]
+        tasks = cfg.vector_task_indices[queue.begin:queue.end:queue.stride]
+        assert set(tasks).isdisjoint(ranges['routed_cube_done'])
+
+
+@pytest.mark.parametrize("ep,home,top_k,tokens", [(8, 4, 2, 1570), (16, 10, 4, 8193), (32, 8, 8, 8192)])
+def test_indexed_policy_independent_capabilities(ep, home, top_k, tokens):
+    """Quota producers, tight filling and ordering have separate requirements."""
+    spec = SimpleNamespace(indexed_moonep=False, ep_size=ep, num_experts=home * ep, num_cube_cores=ep,
+                           forward_dispatch_dtype="mxfp8", top_k=top_k)
+    placement = SimpleNamespace(indexed_policy=2, indexed_tight_fill=3, sort_fwd_dispatch=True,
+                                sort_fwd_combine=False, sort_fwd_cube=True)
+    binding = SimpleNamespace(pack_mask=0)
+    ordering = (3 << 25) | (1 << 27) | (1 << 29)
+    assert _slot_policy_mask(spec, placement, binding, tokens) == (2 << 21) | ordering
+    spec.num_cube_cores = 1
+    assert _slot_policy_mask(spec, placement, binding, tokens) == ordering
+    spec.indexed_moonep = True
+    assert _slot_policy_mask(spec, placement, binding, tokens) == 0

@@ -28,7 +28,7 @@ from ..route import (
     _dynamic_route_payload, _dynamic_summary, _permute_and_count, _permute_dynamic_pull,
     _permute_topk_input, _start_dynamic_gather, _unpack_route_offsets, _route_inputs,
 )
-from ..spec import MegaMoeSpec
+from ..spec import MegaMoeSpec, indexed_flag
 from .bf16.resources import _get_mega_bank, _release_mega_bank
 from .mx_fixed_route import HOME_PREFIX, MXDeviceReplicaRoute, use_home_prefix
 from .mx_gradient import MXGradientPool
@@ -160,16 +160,6 @@ def _indexed_records(ids, probabilities, spec, planner, wire):
     return mapping, storage[start:end], views[-1] if spec.reduction_cores else None
 
 
-def _sort_enabled(stage: str, default: bool) -> bool:
-    key = "HYPER_MULTICORE_MX_SORT_FWD_" + stage
-    value = os.environ.get(key, str(default)).strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{key} must be 0/1, got {value!r}")
-
-
 class MXPlacementResources:
     """Select MXFP8 routes and own their lazy prefetch and FP32 return banks."""
 
@@ -200,9 +190,9 @@ class MXPlacementResources:
         self.indexed_burst = int(os.environ.get("HYPER_MULTICORE_MX_LOCAL_BURST", defaults.local_burst))
         self.indexed_tight_fill = int(os.environ.get("HYPER_MULTICORE_MX_PLANNER_TIGHT_FILL",
                                                      defaults.planner_tight_fill))
-        self.sort_fwd_dispatch = _sort_enabled("DISPATCH", defaults.sort_fwd_dispatch)
-        self.sort_fwd_combine = _sort_enabled("COMBINE", defaults.sort_fwd_combine)
-        self.sort_fwd_cube = _sort_enabled("CUBE", defaults.sort_fwd_cube)
+        self.sort_fwd_dispatch = indexed_flag("SORT_FWD_DISPATCH", defaults.sort_fwd_dispatch)
+        self.sort_fwd_combine = indexed_flag("SORT_FWD_COMBINE", defaults.sort_fwd_combine)
+        self.sort_fwd_cube = indexed_flag("SORT_FWD_CUBE", defaults.sort_fwd_cube)
         if self.indexed_policy not in (0, 1, 2):
             raise ValueError(f"HYPER_MULTICORE_MX_INDEXED_POLICY must be 0, 1 or 2; got {self.indexed_policy}")
         if self.indexed_burst not in (0, 1, 2, 3):
@@ -221,6 +211,20 @@ class MXPlacementResources:
                     self.pool = _get_mega_bank(hidden, self, tokens=plan_tokens, received=cap,
                                                mx_guest_slots=self.replica_slots_per_rank)
 
+    def _local_pack_mask(self, tokens):
+        """Enable local indexed packing for complete aligned Push rows."""
+        spec = self.route_spec
+        peers = spec.ep_size
+        pack = 0
+        if self.indexed_burst and not spec.indexed_moonep and peers > 1 and spec.num_experts % peers == 0:
+            parent = self.parent.spec
+            if (parent.hidden_size > 0 and parent.hidden_size % 64 == 0 and parent.dispatch_mode == "push"
+                    and parent.top_k > 0
+                    and parent.compute_split is None
+                    and parent.forward_dispatch_dtype == "mxfp8" and tokens > 0):
+                pack = self.indexed_burst << 23
+        return pack
+
     def bind_fused_route(self, hidden: torch.Tensor, metadata: RouteMetadata, tokens: int, capacity: int) -> MXBindings:
         """Bind the logical topology and a private physical wire, retained through backward."""
         spec = self.route_spec
@@ -237,15 +241,8 @@ class MXPlacementResources:
         placement = _LoweredPlacement(None, counts, copies, slots, capacity, capacity, slots, None, None, metadata)
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
-        pack = 0
-        if self.indexed_burst and not spec.indexed_moonep and peers == 32 and spec.num_experts == 256:
-            parent = self.parent.spec
-            if (parent.hidden_size == 3584 and parent.dispatch_mode == "push" and parent.top_k == 8
-                    and parent.compute_split is None
-                    and parent.forward_dispatch_dtype == "mxfp8" and tokens <= 8192):
-                pack = self.indexed_burst << 23
         return MXBindings(placement, self.pool.prefetch, self.pool, planner_inputs=(*self._device_route, inputs),
-                          pack_mask=pack)
+                          pack_mask=self._local_pack_mask(tokens))
 
     def _gather_route(self, hidden, ids, flat_ids, supplied_counts, mask, stream):
         """Overlap the logical count exchange with the non-indexed Push permutation."""

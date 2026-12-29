@@ -55,9 +55,8 @@ __aicore__ inline bool MxUdmaPeer(uint32_t peer) {
 
 __aicore__ inline void PublishMxWeight(const __gm__ MxWeightReady *weights,
                                        uint32_t projection, uint32_t slot, uint32_t part,
-                                       uint32_t peer, bool udma, uint32_t qp) {
+                                       uint32_t peer) {
   // The guest must see the scale as well as the data before any Cube read.
-  if (udma) aclshmemx_udma_qp_quiet(peer, qp);
   auto ready = reinterpret_cast<__gm__ int32_t *>(weights->ready[projection] +
       (slot * kMxReplicaHelpers + part) * MulticoreRuntime::kReplicaFlagLineBytes);
   aclshmemx_signal_op(ready, weights->epoch, ACLSHMEM_SIGNAL_SET, peer);
@@ -102,9 +101,8 @@ struct MxWeightBatch {
   uint32_t qp;
 
   __aicore__ inline void PutProjection(uint32_t projection, uint32_t peer, uint32_t slot, uint32_t logical,
-                                       const uint32_t *sources, bool defer_udma = false) const {
+                                       const uint32_t *sources, bool udma) const {
     constexpr uint64_t line = MulticoreRuntime::kReplicaFlagLineBytes;
-    const bool udma = MxUdmaPeer(peer);
     MulticoreRuntime::WaitReplicaEpoch(weights->credit + (peer * slots + slot) * line, weights->epoch);
     for (uint32_t field = 2 * projection; field < 2 * projection + 2; ++field) {
       const uint32_t source = sources[field], guest = port - 4 + field;
@@ -119,49 +117,41 @@ struct MxWeightBatch {
       if (udma) PutMxWeightUdma(destination, origin, end - start, peer, qp);
       else PutA5ReplicaWeightMte(destination, origin, end - start, peer);
     }
-    if (udma && defer_udma) return;
-    if (!udma || slot + 1 != slots) {
-      PublishMxWeight(weights, projection, slot, part, peer, udma, qp);
-    }
+    if (!udma) PublishMxWeight(weights, projection, slot, part, peer);
   }
 
-  __aicore__ inline void PublishBatch(uint32_t projection, uint32_t ep, const uint8_t *udma_sent) const {
-    for (uint32_t peer = 0; peer < ep; ++peer) {
-      if (udma_sent[peer] == 0) continue;
+  __aicore__ inline void SendBatch(uint32_t projection, const uint32_t *sources,
+                                   uint32_t first_peer, uint32_t first_slot) const {
+    const uint32_t peers = MxWeightPosts::PeerCount(launch->ep - first_peer);
+    const uint32_t count = MxWeightPosts::SlotCount(slots - first_slot);
+    MxWeightPosts sent{};
+    for (uint32_t i = 0; i < peers; ++i) {
+      const uint32_t peer = first_peer + i;
+      for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t slot = first_slot + j;
+        const int32_t logical = AscendC::ReadGmByPassDCache(copies + peer * slots + slot);
+        if (logical < 0 || logical / home != launch->rank) continue;
+        if (peer == launch->rank) AscendC::Trap();
+        const bool udma = MxUdmaPeer(peer);
+        PutProjection(projection, peer, slot, logical, sources, udma);
+        if (udma) sent.Mark(i, j);
+      }
+    }
+    for (uint32_t i = 0; i < peers; ++i) {
+      if (!sent.mask[i]) continue;
+      const uint32_t peer = first_peer + i;
       aclshmemx_udma_qp_quiet(peer, qp);
-      for (uint32_t slot = 0; slot < slots; ++slot) {
-        if ((udma_sent[peer] & (1U << slot)) != 0) {
-          PublishMxWeight(weights, projection, slot, part, peer, false, qp);
-        }
+      for (uint32_t j = 0; j < count; ++j) {
+        if (sent.Contains(i, j)) PublishMxWeight(weights, projection, first_slot + j, part, peer);
       }
     }
   }
 
   __aicore__ inline void Send(uint32_t projection, const uint32_t *sources) const {
-    const uint32_t rank = launch->rank, ep = launch->ep;
-    constexpr uint32_t kMaxBatchPeers = 64;
-    const bool batch_udma = ep <= kMaxBatchPeers && slots <= 8;
-    uint8_t udma_sent[kMaxBatchPeers] = {};
-    for (uint32_t peer = 0; peer < ep; ++peer) {
-      for (uint32_t slot = 0; slot < slots; ++slot) {
-        const int32_t logical = AscendC::ReadGmByPassDCache(copies + peer * slots + slot);
-        if (logical < 0 || logical / home != rank) continue;
-        if (peer == rank) AscendC::Trap();
-        PutProjection(projection, peer, slot, logical, sources, batch_udma);
-        if (batch_udma && MxUdmaPeer(peer)) {
-          udma_sent[peer] |= static_cast<uint8_t>(1U << slot);
-        }
-      }
-    }
-    if (batch_udma) {
-      PublishBatch(projection, ep, udma_sent);
-      return;
-    }
-    // Only the last slot may leave an outstanding data/scale pair per QP.
-    for (uint32_t peer = 0; peer < ep; ++peer) {
-      const int32_t logical = AscendC::ReadGmByPassDCache(copies + (peer + 1) * slots - 1);
-      if (logical >= 0 && logical / home == rank && MxUdmaPeer(peer)) {
-        PublishMxWeight(weights, projection, slots - 1, part, peer, true, qp);
+    // Keep each peer's slot order and cap outstanding data/scale pairs per QP.
+    for (uint32_t p = 0; p < launch->ep; p += MxWeightPosts::kPeers) {
+      for (uint32_t s = 0; s < slots; s += MxWeightPosts::kSlots) {
+        SendBatch(projection, sources, p, s);
       }
     }
   }
