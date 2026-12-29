@@ -69,14 +69,19 @@ def validate_mxfp8_activation(activation: SwiGLUParameters) -> None:
 class SiTUGLUParameters:
     """SiTUGLU parameters; nonpositive linear_beta disables up-branch tanh.
 
-    Describes the algorithm only. Execution requires an available backend.
+    With piecewise=True, clamp each input x to c in [-b, b] and apply
+    c + b * tanh((x - c) / b) before FP32 SiLU and multiplication.
+    Requires the matching A3 BF16 backend. A nonpositive linear_beta leaves the up branch unchanged.
     """
 
     beta: float
     linear_beta: float = 0.0
+    piecewise: bool = False
 
     def __post_init__(self) -> None:
         _check_positive_float32("beta", self.beta)
+        if not isinstance(self.piecewise, bool):
+            raise TypeError("piecewise must be a boolean")
         if not _is_finite_number(self.linear_beta):
             raise ValueError("linear_beta must be a finite number")
         if self.linear_beta > 0:
@@ -88,6 +93,12 @@ class SiTUGLUParameters:
         for name, bound in (("beta", self.beta), ("linear_beta", self.linear_beta)):
             if bound > 0 and not min_normal <= bound <= 1.0 / min_normal:
                 raise ValueError(f"SiTUGLU {name} and its reciprocal must be normal FP32 values")
+
+
+def uses_packed_situ(activation: SwiGLUParameters | SiTUGLUParameters, width: int) -> bool:
+    """Identify the complete-row specialization used by the original A3 kernel."""
+    return (isinstance(activation, SiTUGLUParameters) and activation.piecewise and width == 1408
+            and activation.beta == 4.0 and activation.linear_beta == 25.0)
 
 
 @dataclass(frozen=True)

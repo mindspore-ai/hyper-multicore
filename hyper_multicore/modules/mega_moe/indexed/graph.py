@@ -415,7 +415,8 @@ def _bind_indexed_guest(fill, home, forward, name):
 def _joint_situ_params_bits(activation) -> int:
     """Pack SiTUGLU parameters into uint64 (<ff) for indexed joint execution."""
     if isinstance(activation, SiTUGLUParameters):
-        gate = activation.beta
+        # A negative first word selects the piecewise SiTU kernel.
+        gate = -activation.beta if activation.piecewise else activation.beta
         lo, hi = struct.unpack("<II", struct.pack("<ff", gate, max(0.0, activation.linear_beta)))
         return lo | (hi << 32)
     return 0

@@ -297,6 +297,7 @@ Token Wave 调用也可采 Wave 事件。采集范围和限制见[诊断指南](
 | `SwiGLUParameters.clamp_after_silu` | `False` | 有裁剪上限时选择在 SiLU 前裁剪 gate。设为 `True` 时在 SiLU 后裁剪，仅支持 BF16 |
 | `SiTUGLUParameters.beta` | 必填 | SiTUGLU 的 beta。beta 和倒数须是正的 FP32 正常数 |
 | `SiTUGLUParameters.linear_beta` | `0.0` | 正值开启 up 分支 tanh，须可表示为有限正 FP32 |
+| `SiTUGLUParameters.piecewise` | `False` | 仅 A3 BF16。设为 `True` 时，对阈值为 b 的每个分支取 c = clamp(x, -b, b)，使用 c + b × tanh((x - c) / b)。在 [-b, b] 内保持输入值。非正的 linear_beta 关闭 up 变换。分段计算和 SiLU 使用 FP32，输出与输入梯度按 BF16 写回 |
 | `MegaMoeNumericsOptions.apply_probs_before_fc2` | `False` | 默认对 FC2 输出加权。设为 `True` 时先按 FP32 概率加权 BF16 激活，再按目标精度执行 FC2 |
 | `MegaMoeNumericsOptions.token_reduction` | `None` | 继承执行预设。显式 `"default"` 保留原有归并。选择 `"expert_order_fp32"` 时，按逻辑专家 ID 稳定升序对路由输出和输入梯度执行分段 FP32 归并 |
 | `MegaMoeNumericsOptions.partial_weight_grad_dtype` | `None` | `None` 和 `"native"` 使用原生 partial dW 精度，`"float32"` 使用 FP32 partial dW |

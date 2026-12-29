@@ -608,7 +608,9 @@ def _backend_manifest(architectures: dict[str, dict]) -> dict[str, dict]:
     if "ascend910_93" in backends.get("arch22", {}).get("soc_list", ()):
         backends["arch22"]["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": True,
                                               "bf16_device_placement": True, "frozen_expert_bank": True,
-                                              "indexed_joint_bf16": True}
+                                              "indexed_joint_bf16": True, "indexed_joint_situ": True,
+                                              "piecewise_situ_fp32": True,
+                                              "piecewise_situ_tiled": True}
     if "ascend950" in backends.get("arch35", {}).get("soc_list", ()):
         backends["arch35"]["capabilities"] = {"bf16_replica_fp32_return": True, "bf16_device_placement": True}
     return backends

@@ -25,14 +25,15 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRouti
 from hyper_multicore.experimental import (
     HotReplicaPlanner, JointMegaMoeExperts, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
 )
-from hyper_multicore.modules.mega_moe import joint, module
+from hyper_multicore.modules.mega_moe import joint, module, spec as spec_module
+from hyper_multicore.modules.mega_moe.backends.bf16.activation import prepare_activation_tiling
 from hyper_multicore.modules.mega_moe.configuration import ExpertOptions
 from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.numerics import SiTUGLUParameters, SwiGLUParameters
 from hyper_multicore.modules.mega_moe.route import (
     _FROZEN_BANK_MASK, _INVALID_CALLBACK_MASK, _INVALID_ROUTE_INPUT_MASK, _validate_route_flags,
 )
-from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _validate_piecewise_situ
 from hyper_multicore.tasks.quantization_mxfp8 import MX_ACTIVATION_SITU_GLU, MX_SWIGLU_GRAD_TASK, MX_SWIGLU_TASK
 
 
@@ -225,3 +226,57 @@ def test_indexed_joint_supports_general_activations(activation, width, expected_
             combined.close()
     finally:
         base.close()
+
+
+def test_piecewise_situ_uses_negative_gate_sentinel():
+    """Piecewise SiTU uses a negative gate word in both forward and backward."""
+    import struct  # pylint: disable=import-outside-toplevel
+
+    act = SiTUGLUParameters(beta=4.0, linear_beta=25.0, piecewise=True)
+    spec = MegaMoeSpec(
+        128, 128, 1408, 8, 1, 1.0, 256, 2, None, 0, 24,
+        graph_kind="staged", architecture=2201, precision="bf16",
+        dispatch_mode="push", transport_engine="mte",
+        fuse_token_permute=True, fuse_token_unpermute=True,
+        apply_probs_before_fc2=False, device_replica_planner=True,
+        indexed_home_experts=4, indexed_joint=True,
+        activation_parameters=act,
+    )
+    for forward in (True, False):
+        runtime = build_mxfp8_runtime(spec, forward=forward, include_shared=False)
+        records = [r for r in runtime.graph.get_op(
+            "swiglu_quant" if forward else "swiglu_grad_quant").fill_config.records
+            if r.task_type in (MX_SWIGLU_TASK, MX_SWIGLU_GRAD_TASK)]
+        assert records
+        for rec in records:
+            assert rec.dense_swiglu_grad == MX_ACTIVATION_SITU_GLU
+            beta, linear_beta = struct.unpack("<ff", struct.pack("<Q", rec.probability_stride))
+            assert beta == -4.0 and linear_beta == 25.0
+
+
+@pytest.mark.parametrize("width,gate,up", [(512, .5, 0.), (1408, 2., 7.), (2112, 4., 25.)])
+def test_piecewise_capabilities_and_plan_words(monkeypatch, width, gate, up):
+    """Reject old narrow binaries before allocating a wider program on any rank."""
+    import struct  # pylint: disable=import-outside-toplevel
+
+    capabilities = {"piecewise_situ_fp32": True}
+    monkeypatch.setattr(spec_module, "validate_native_compatibility", lambda: {"manifest": {}})
+    monkeypatch.setattr(spec_module, "select_shmem_backend",
+                        lambda *_: (None, {"capabilities": capabilities}))
+    activation = SiTUGLUParameters(beta=gate, linear_beta=up, piecewise=True)
+    packed = SiTUGLUParameters(beta=4., linear_beta=25., piecewise=True)
+    _validate_piecewise_situ(packed, 1408, 2201)
+    with pytest.raises(RuntimeError, match="width and thresholds"):
+        _validate_piecewise_situ(activation, width, 2201)
+    capabilities["piecewise_situ_tiled"] = True
+    _validate_piecewise_situ(activation, width, 2201)
+    with pytest.raises(ValueError, match="A3"):
+        _validate_piecewise_situ(activation, width, 3510)
+    for backward in (True, False):
+        words = prepare_activation_tiling(activation, backward=backward, rows_per_task=257,
+                                          intermediate_size=width, num_cube_cores=24)
+        assert struct.unpack("<ff", words) == (-gate, up)
+        original = SiTUGLUParameters(beta=gate, linear_beta=up)
+        words = prepare_activation_tiling(original, backward=backward, rows_per_task=257,
+                                          intermediate_size=width, num_cube_cores=24)
+        assert struct.unpack("<ff", words) == (gate, up)

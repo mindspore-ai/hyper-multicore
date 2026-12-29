@@ -26,13 +26,14 @@ import torch
 import torch.distributed as dist
 
 from hyper_multicore._core_spec import get_device_core_spec
-from hyper_multicore._loader import query_npu_arch
+from hyper_multicore._loader import query_npu_arch, validate_native_compatibility
+from hyper_multicore._native_manifest import select_shmem_backend
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, EVENT_INVALID_ID, align_event_capacity
 from .capabilities import indexed_features
 from .capacity import _DEFAULT_CAPACITY_FACTOR
 from .execution import select_graph, uses_staged_graph
 from .formats import operands
-from .numerics import SiTUGLUParameters, SwiGLUParameters
+from .numerics import SiTUGLUParameters, SwiGLUParameters, uses_packed_situ
 from .recompute import MegaMoeRecomputeOptions
 
 if TYPE_CHECKING:
@@ -305,6 +306,19 @@ def _bind_ep_rank(ep_group, ep_size: int) -> int:
     return rank_id
 
 
+def _validate_piecewise_situ(activation: SiTUGLUParameters, width: int, architecture: int) -> None:
+    """Old A3 binaries only handle a single packed specialization."""
+    if architecture != 2201:
+        raise ValueError("Piecewise SiTU requires A3")
+    _, backend = select_shmem_backend(validate_native_compatibility()["manifest"], architecture)
+    capabilities = backend.get("capabilities", {})
+    if capabilities.get("piecewise_situ_tiled", False):
+        return
+    if uses_packed_situ(activation, width) and capabilities.get("piecewise_situ_fp32", False):
+        return
+    raise RuntimeError("The loaded kernel lacks piecewise SiTU support for this width and thresholds")
+
+
 def _bind_activation(specification: Mapping[str, Any], architecture: int):
     """Check the activation on the bound processor before selecting a transport."""
     activation = specification["activation_parameters"]
@@ -312,6 +326,8 @@ def _bind_activation(specification: Mapping[str, Any], architecture: int):
         if architecture not in (2201, 3510):
             raise ValueError("SiTUGLU requires NPU_ARCH=2201 or NPU_ARCH=3510")
         activation.validate_bf16()
+        if activation.piecewise:
+            _validate_piecewise_situ(activation, specification["intermediate_size"], architecture)
         if specification["intermediate_size"] % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
     return activation

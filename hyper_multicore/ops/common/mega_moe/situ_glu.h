@@ -25,6 +25,10 @@ using SituGluGradTilingData = SituGluTilingData;
 #include "../../situ_glu/situ_glu.hpp"
 #include "../../situ_glu_grad/situ_glu_grad.hpp"
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_CUBE__)
+#include "packed_activation.h"
+#endif
+
 namespace MulticoreRuntime {
 // The host serializes exactly two little-endian FP32 values per activation plan.
 struct SituParameters {
@@ -41,6 +45,24 @@ __aicore__ inline SituParameters ReadSituParameters(GM_ADDR record) {
 template <bool Backward>
 __aicore__ inline void RunSiTUGlu(GM_ADDR input, GM_ADDR gradient, GM_ADDR output, int64_t rows, int64_t width,
                                   const SituParameters &params) {
+  if (params.beta < 0.0f) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201 && !defined(__DAV_CUBE__)
+    if (width == 1408 && params.beta == -4.0f && params.linearBeta == 25.0f) {
+      PackedActivation::PackedSiTUOp<Backward, 1408, Backward ? 3 : 4> packed;
+      packed.Init(input, gradient, output, rows);
+      packed.Process();
+    } else {
+      if (width <= 0 || width % 16) AscendC::Trap();
+      PackedActivation::PackedSiTUOp<Backward, 1024, 1> tiled;
+      tiled.Init(input, gradient, output, rows);
+      tiled.ProcessTiles(width, -params.beta, params.linearBeta);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+#else
+    AscendC::Trap();
+#endif
+    return;
+  }
   constexpr int64_t tilePairs = 2048;
   SituGluTilingData tiling = {1, rows, 2 * width, width > tilePairs, tilePairs, params.beta, params.linearBeta, 1};
   AscendC::TPipe pipe;

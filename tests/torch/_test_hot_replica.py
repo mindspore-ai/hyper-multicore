@@ -17,6 +17,7 @@ from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import timedelta
 from itertools import product
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1072,6 +1073,72 @@ def _check_indexed_joint(primary, banks, leaves, upstream, expected, gradients):
             for value, ref in zip((*actual, *observed), (*expected, *gradients), strict=True):
                 error = (value.float() - ref.float()).norm()
                 assert error <= 0.02 * ref.float().norm(), direction
+
+
+def _piecewise_reference(x, scores, first, second, parameters):
+    """Use independent dense FP32 derivatives with BF16 projection boundaries."""
+    def _limit(values, threshold):
+        if threshold <= 0:
+            return values
+        clipped = values.clamp(-threshold, threshold)
+        return clipped + threshold * ((values - clipped) / threshold).tanh()
+
+    gate, up = (x.float() @ first[0].float().T).bfloat16().float().chunk(2, -1)
+    limited_gate = _limit(gate, parameters.beta)
+    act = (torch.nn.functional.silu(limited_gate) * _limit(up, parameters.linear_beta)).bfloat16()
+    y = (act.float() @ second[0].float().T).bfloat16()
+    return (scores * y.float()).bfloat16()
+
+
+def _piecewise_inputs(width):
+    """Cover the fast, sparse gate, dense gate and saturated up cases, including partial tiles."""
+    rows, hidden = 257, 512
+    x = torch.ones(rows, hidden, dtype=torch.bfloat16)
+    x[32:64, 0] = 7
+    x[64:96, :256] = 9
+    x[96:128, :256] = -6
+    x[128:160, 256:] = 31
+    x[160:192, 256:] = -39
+    x[192:224, :256], x[192:224, 256:] = 6, 29
+    x[224:, :256], x[224:, 256:] = -4, 25
+    first = torch.zeros(2, 2 * width, hidden, dtype=torch.bfloat16)
+    second = torch.zeros(2, hidden, width, dtype=torch.bfloat16)
+    cols = torch.arange(width)
+    first[0, cols, cols % 256] = 1
+    first[0, width + cols, 256 + cols % 256] = 1
+    # Select both sides of every tile boundary, including the last column.
+    sample = torch.linspace(0, width - 1, hidden).long()
+    second[0, torch.arange(hidden), sample] = 1
+    scores = torch.full((rows, 1), .5)
+    return x, scores, first, second
+
+
+def _check_piecewise(rank, device, width, beta, linear_beta):
+    """Record relative errors and per-rank digests on each projection layout."""
+    activation = SiTUGLUParameters(beta=beta, linear_beta=linear_beta, piecewise=True)
+    data = _piecewise_inputs(width)
+    leaves = tuple(t.requires_grad_() for t in data)
+    value = _piecewise_reference(*leaves, activation)
+    upstream = torch.full_like(value, .25)
+    expected = (value,) + torch.autograd.grad(value, leaves, upstream)
+    ids = torch.full((value.shape[0], 1), rank * 2, dtype=torch.int32, device=device)
+    inputs = tuple(t.detach().to(device).requires_grad_() for t in data)
+    with closing(_expert(512, width, 2, 1, dispatch_mode="push", activation=activation)) as ordinary:
+        actual = tuple(t.detach().cpu() for t in _train(ordinary, ids, inputs, upstream.to(device)))
+    hashes, errors = {}, {}
+    for name, observed, ref in zip(("output", "dx", "dp", "dw1", "dw2"), actual, expected, strict=True):
+        error = (observed.float() - ref.float()).norm()
+        errors[name] = float(error / ref.float().norm())
+        hashes[name] = hashlib.sha256(observed.contiguous().view(torch.uint8).numpy()).hexdigest()
+        assert torch.isfinite(observed).all() and errors[name] <= .02, (name, errors)
+    return {"width": width, "gate": beta, "up": linear_beta, "errors": errors, "hashes": hashes}
+
+
+def test_piecewise_expert_gradients():
+    """Compare both slopes, partial rows, column tails and disabled up limiting to dense CPU autograd."""
+    with _ep() as (rank, device):
+        cases = [(1408, 4., 25.), (1408, 2., 7.), (512, 2., 0.), (1088, 3., 9.), (2112, .5, 2.)]
+        _receipt(rank, results=[_check_piecewise(rank, device, *case) for case in cases])
 
 
 def test_joint_expert_banks():
