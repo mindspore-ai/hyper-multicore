@@ -49,7 +49,7 @@ from .indexed_schedule import (
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .forward_waves import auto_wave_eligible, expand_forward_slot_waves, resolve_forward_wave_config
+from .forward_waves import expand_forward_slot_waves, forward_slot_wave_config
 from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
@@ -203,13 +203,6 @@ class _MXResources(_MegaMoeExecutionResources):
             require_queue_backend(SPLIT_QUEUE_LAYOUT)
 
 
-def _home_slot_waves(spec: MegaMoeSpec) -> bool:
-    """Keep the producers of later Down waves off their blocking Combine workers."""
-    waves, scope = resolve_forward_wave_config(spec.indexed_defaults)
-    enabled = auto_wave_eligible(spec) if waves == -1 else waves > 1
-    return bool(enabled and scope == "all" and spec.indexed_home_experts and spec.compute_split is None)
-
-
 _QUEUE_OPTIONS = ("SINGLE_AXIS_ACT", "SPREAD_SELF_COMBINE", "RESERVE_PREFETCH_HELPERS", "QUEUE_POLL_US")
 _FORWARD_OPTIONS = _QUEUE_OPTIONS + ("EARLY_LAST_GUEST", "FWD_GUEST_WAVES", "FWD_WAVE_SCOPE", "FWD_CUBE_DEPTH",
                                     "FWD_MATH_DEPTH", "FWD_COMM_DEPTH", "FWD_SWIGLU_SHARE")
@@ -224,18 +217,19 @@ def _queue_environment(names):
 
 
 def _schedule_forward(host, spec):
-    """Keep Combine workers independent from unfinished home waves."""
-    # Combine can enter after Down0 and wait in the kernel for Down1.
-    # Its AIV must never own a pending SwiGLU partition needed by Down1.
-    home_waves = _home_slot_waves(spec)
-    if spec.balanced_indexed_push and not home_waves:
+    """Keep blocking Combine workers independent of later Down waves."""
+    waves, scope = forward_slot_wave_config(spec)
+    # Home-only borrowing cannot move a producer of a guest wave.
+    if spec.balanced_indexed_push and (not waves or scope == "guest"):
         host = share_forward_tail(host, spec)
     host = apply_single_axis_activation(host, spec)
     host = apply_early_last_guest(host, spec)
     host = apply_spread_self_combine(host, spec)
-    if not home_waves:
+    # The optional tail always includes the last guest. Combine may start
+    # after Down0 and block its own AIV waiting for that guest's later waves.
+    if not waves:
         host = apply_fwd_swiglu_share(host, spec)
-    host = expand_forward_slot_waves(host, spec)
+    host = expand_forward_slot_waves(host, spec, waves=waves, scope=scope)
     host = apply_reserve_prefetch_helpers(host, spec)
     return apply_fwd_lookahead(host, spec)
 

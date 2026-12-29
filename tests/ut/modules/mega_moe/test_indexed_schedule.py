@@ -181,6 +181,28 @@ def test_auto_wave_requires_two_complete_cube_rounds(ep, home, cores, width, top
     assert auto_wave_eligible(replace(spec, local_num_tokens=boundary))
 
 
+@pytest.mark.parametrize("scope,waves", [("guest", 0), ("guest", 2), ("guest", 4), ("all", 4)])
+def test_forward_wave_combine_does_not_borrow_guest_producers(monkeypatch, scope, waves):
+    """Combine can enter after Down0 even when a later activation is not ready."""
+    spec = replace(_ep32_spec(4096), ep_size=8, num_cube_cores=8, num_experts=8 * 6,
+                   indexed_home_experts=4, top_k=4, reduction_cores=16,
+                   shared_intermediate_size=None, shared_stage_endpoints=(), balanced_indexed_push=False)
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE", "all")
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_GUEST_WAVES", str(waves))
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_WAVE_SCOPE", scope)
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_CUBE_DEPTH", "1")
+    host = _schedule_forward(build_mxfp8_runtime(spec, forward=True), spec)
+    cfg = host.config
+    assert cfg.schedule_info.get("mx_fwd_waves", 0) == waves
+    _, vectors, _, _ = _worker_layout(cfg, spec.num_cube_cores)
+    ranges = task_ranges(host.graph)
+    aliases = getattr(cfg, "diagnostic_task_aliases", {})
+    borrowed = [tid for queue in vectors if any(t in ranges["combine"] for t in queue)
+                for tid in queue if aliases.get(tid, tid) in ranges["swiglu_quant"]]
+    assert len(borrowed) == (0 if waves else spec.local_experts * spec.num_cube_cores)
+    validate_mega_kernel_diagnostic_contract(host.graph, cfg, host.buffer_count)
+
+
 @pytest.mark.parametrize("share,expected_moved", [("1", 6 * 32), ("2", 13 * 32)])
 @pytest.mark.parametrize("waves", ["0", "2"])
 def test_fwd_swiglu_share_composition(share, expected_moved, waves):
