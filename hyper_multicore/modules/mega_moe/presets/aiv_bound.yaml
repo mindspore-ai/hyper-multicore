@@ -9,7 +9,8 @@ indexed_push:
   sort_fwd_dispatch: true
   sort_fwd_combine: true
   sort_fwd_cube: true
-  fwd_guest_waves: 2
+  # Maximum reserved waves. Active waves follow each physical slot's routed rows.
+  fwd_guest_waves: 4
   fwd_wave_scope: all
   fwd_swiglu_share: 0
   fwd_cube_depth: 64

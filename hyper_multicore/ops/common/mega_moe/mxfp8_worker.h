@@ -844,11 +844,12 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline uint32_t TrimProjection(SortedProjection &projection, int s, int64_t rows) {
     const uint32_t waves = projection.count[s];
-    if (!MulticoreMx::MxInactiveSuffix(rows, 1, waves, core_num)) return 0;
+    const uint32_t active = MulticoreMx::MxActiveRowWaves(rows, waves, core_num);
+    if (active >= waves) return 0;
     // Check each candidate descriptor before retiring anything. Never treat
     // a repeated ordinary projection as a wave just because its slot is small.
     uint32_t triggers[kSortedWaves];
-    for (uint32_t i = 1; i < waves; ++i) {
+    for (uint32_t i = active; i < waves; ++i) {
       TaskDesc task;
       LoadTaskDescriptor(projection.tasks[s][i], task);
       const uint32_t port = task.inputs[3].input_position;
@@ -861,9 +862,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
           !MulticoreMx::MxInactiveSuffix(rows, i, waves, core_num)) return 0;
       triggers[i] = task.trigger_event;
     }
-    for (uint32_t i = 1; i < waves; ++i) TriggerEvent(triggers[i]);
-    projection.count[s] = 1;
-    return waves - 1;
+    for (uint32_t i = active; i < waves; ++i) TriggerEvent(triggers[i]);
+    projection.count[s] = static_cast<uint8_t>(active);
+    return waves - active;
   }
 
   __aicore__ inline void RunSortedCube(SortedCube &cube, uint32_t count, DeviceDiagnosticMode mode,
