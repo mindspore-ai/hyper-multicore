@@ -751,7 +751,7 @@ def _compare_frozen_gradients(rank, device):
         planner = HotReplicaPlanner() if replica else None
         op = MegaMoeExperts(
             hidden_size=hidden, intermediate_size=intermediate, num_experts=2 * home, top_k=2,
-            ep_group=dist.group.WORLD, tuning_options=MegaMoeTuningOptions(expert_placement=planner),
+            ep_group=dist.group.WORLD, routing_options=MegaMoeRoutingOptions(planner=planner) if replica else None,
             numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=before_fc2),
         )
 
