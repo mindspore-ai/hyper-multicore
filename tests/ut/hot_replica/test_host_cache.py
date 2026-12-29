@@ -144,3 +144,11 @@ def test_ordinary_descriptors_follow_stream_counts_mode_and_validity():
         cache.read(payload, spec, 2)
     owner.close()
     assert cache.snapshot is None
+
+
+def test_host_rejects_device_routing_before_starting_count_exchange():
+    """Host and device placements share a call signature but have distinct route capabilities."""
+    owner = _placement()
+    args = (None, None, None, None, 0, None, HotReplicaPlanner())
+    with pytest.raises(ValueError, match="Only device placement"):
+        owner.prepare_route(*args, joint_owner=owner)

@@ -35,6 +35,7 @@ from .module import MegaMoeExperts, _InvalidExpertWeights
 from .numerics import MegaMoeNumericsOptions, SiTUGLUParameters, SwiGLUParameters
 from .recompute import MegaMoeRecomputeOptions
 from .route import _permute_topk_input_out, restore_topk_output
+from .routing import MegaMoeRoutingOptions
 
 
 _ExpertInput = tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
@@ -45,6 +46,8 @@ class JointMegaMoeExperts(MegaMoeExperts):
 
     The caller owns both parameter sets and the original executor. Only trainable
     experts can be replicated. Each output preserves its bank's input shape.
+    Joint replication always uses device routing, even when the trainable
+    executor uses the legacy host planner for independent calls.
     """
 
     def __init__(self, executor: MegaMoeExperts, *, indexed_dispatch: str | None = None,
@@ -60,23 +63,29 @@ class JointMegaMoeExperts(MegaMoeExperts):
             raise RuntimeError("The loaded HMC vendor has no A3 joint expert kernel")
         config = executor._resource_group.specification
         options = MegaMoeTuningOptions(dispatch_mode="push")
-        if config["device_replica_planner"]:
+        routing = None
+        if executor._planner is not None:
+            # A device planner must mark the frozen half of each rank in the same count exchange.
+            # The guest budget belongs to one trainable bank even though the logical width doubles.
+            routing = MegaMoeRoutingOptions(
+                dispatch_mode=indexed_dispatch or "push",
+                planner=HotReplicaPlanner(
+                    replica_slots_per_rank=config["replica_slots_per_rank"] or executor.local_experts,
+                    cross_node_cost=executor._planner.cross_node_cost,
+                    preserve_token_order=executor._planner.preserve_token_order),
+                token_bound=config["device_route_token_bound"],
+                receive_factor=config["device_route_receive_factor"],
+            )
             options = MegaMoeTuningOptions(
-                dispatch_mode="push", route_mode=config["route_mode"],
                 scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=config.get("ready_depth")),
                 dispatch_split=config["dispatch_split"], combine_split=config["combine_split"],
-                expert_placement=HotReplicaPlanner(
-                    replica_slots_per_rank=config["replica_slots_per_rank"],
-                    preserve_token_order=executor._planner.preserve_token_order),
-                device_route_token_bound=config["device_route_token_bound"],
-                device_route_receive_factor=config["device_route_receive_factor"],
             )
         self._indexed_joint = indexed_dispatch is not None
         recompute = None
         if self._indexed_joint:
             self._check_indexed(executor, backend, config, indexed_dispatch, replay_input)
             recompute = MegaMoeRecomputeOptions(permute=replay_input)
-            options = replace(options, indexed_bf16=True, dispatch_mode=indexed_dispatch,
+            options = replace(options, indexed_bf16=True,
                               fuse_route_metadata=fused, scheduler=None,
                               dispatch_split=indexed_split, combine_split=indexed_split)
         super().__init__(
@@ -87,7 +96,7 @@ class JointMegaMoeExperts(MegaMoeExperts):
                 apply_probs_before_fc2=executor.apply_probs_before_fc2,
                 partial_weight_grad_dtype="float32" if self._indexed_joint else config["partial_weight_grad_dtype"],
                 token_reduction="default" if self._indexed_joint else None),
-            tuning_options=options, recompute_options=recompute,
+            tuning_options=options, routing_options=routing, recompute_options=recompute,
         )
         self._trainable = executor
         self._home = executor.local_experts

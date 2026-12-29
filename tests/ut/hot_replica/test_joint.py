@@ -21,7 +21,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRoutingOptions
 from hyper_multicore.experimental import (
     HotReplicaPlanner, JointMegaMoeExperts, MegaMoeSchedulerOptions, MegaMoeTuningOptions,
 )
@@ -93,6 +93,29 @@ def test_joint_uses_trainable_queue_depth(monkeypatch, depth):
             assert actual == expected
             if depth is not None:
                 assert expected == depth
+        finally:
+            combined.close()
+    finally:
+        base.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_joint_exact_route_uses_device_and_shares_only_trainable_slots(legacy):
+    """Reconstructing a device route through the old tuning field would select host placement."""
+    planner = HotReplicaPlanner()
+    settings = ({"tuning_options": MegaMoeTuningOptions(expert_placement=planner, device_route_receive_factor=1.10)}
+                if legacy else {"routing_options": MegaMoeRoutingOptions(planner=planner, receive_factor=1.10)})
+    base = MegaMoeExperts(hidden_size=128, intermediate_size=64, num_experts=4, top_k=1,
+                          ep_group=object(), **settings)
+    try:
+        combined = JointMegaMoeExperts(base)
+        try:
+            original = base._resource_group.specification  # pylint: disable=protected-access
+            joint_spec = combined._resource_group.specification  # pylint: disable=protected-access
+            assert original["host_replica_planner"] is legacy
+            assert joint_spec["device_replica_planner"] and not joint_spec["host_replica_planner"]
+            assert joint_spec["route_mode"] == "exact" and joint_spec["receive_percent"] == 110
+            assert joint_spec["replica_slots_per_rank"] == base.local_experts
         finally:
             combined.close()
     finally:

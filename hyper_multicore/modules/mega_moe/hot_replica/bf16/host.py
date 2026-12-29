@@ -32,6 +32,7 @@ from ...route import (
 )
 from ...spec import MegaMoeSpec
 from ..checkpoint import agree_replay, is_checkpointing, route_record
+from ..device_route import DevicePlacement
 from ..placement import _LoweredPlacement, remap_expert_ids, validate_lowered_ids, validate_quotas
 from ..planner.api import BasePlanner, PlacementRequest
 from ..planner.hot_replica import HotReplicaPlanner
@@ -264,8 +265,11 @@ class HostBF16Placement(DeviceBF16Placement):
         self, hidden: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor,
         supplied_counts: torch.Tensor | None, mask: int, prepare_workspace: Callable[[int, int], Any],
         policy: BasePlanner | None = None, *, overlap: Callable[[], None] | None = None, push_out: bool = False,
+        joint_owner: DevicePlacement | None = None,
     ) -> PreparedTopKRoute:
         """Read logical counts once on the explicit host path. Device plans never enter this method."""
+        if joint_owner is not None:
+            raise ValueError("Only device placement supports joint routing")
         if policy is None or overlap is not None or push_out:
             raise ValueError("Host placement requires its planner and an ordinary expert invocation")
         spec, workspace = self.route_spec, self.parent.workspace

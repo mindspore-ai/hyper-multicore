@@ -74,11 +74,11 @@ def _ep():
 
 
 def _expert(hidden, intermediate, home, top_k, planner=None, *, group=None, numerics=None, activation=None,
-            recompute=None, **tuning):
+            recompute=None, legacy=False, **tuning):
     group = dist.group.WORLD if group is None else group
     # Device-planner tests must request the device implementation even without a static token bound.
     routing = None
-    if isinstance(planner, HotReplicaPlanner) and tuning.get("route_mode", "exact") == "exact":
+    if not legacy and isinstance(planner, HotReplicaPlanner) and tuning.get("route_mode", "exact") == "exact":
         routing = MegaMoeRoutingOptions(planner=planner, dispatch_mode=tuning.pop("dispatch_mode", None),
                                         receive_factor=tuning.pop("device_route_receive_factor", None))
         planner = None
@@ -1093,7 +1093,7 @@ def test_joint_expert_banks():
             probs = torch.rand(rows, k, device=device).softmax(-1).requires_grad_()
             return _sample(rows, hidden), ids, probs, weights
 
-        cases = tuple(product(("home", "exact", "device"), (False, True)))
+        cases = tuple(product(("home", "legacy", "exact", "device"), (False, True)))
         for mode, before_fc2 in cases:
             replicated = mode != "home"
             bounded = mode == "device"
@@ -1112,7 +1112,7 @@ def test_joint_expert_banks():
                             plain(x2, ids2, probs2, expert_weights=frozen))
                 gradients = torch.autograd.grad(expected, leaves, grad)
             primary = _expert(hidden, intermediate, home, k, planner, dispatch_mode="push",
-                              numerics=numerics, **options)
+                              numerics=numerics, legacy=mode == "legacy", **options)
             with closing(primary) as op, closing(JointMegaMoeExperts(op)) as combined:
                 banks = {"trainable": (x1, ids1, probs1, weights), "frozen": (x2, ids2, probs2, frozen)}
                 if bounded:
