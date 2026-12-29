@@ -17,6 +17,7 @@ static void CheckSlices(uint32_t cubes) {
         uint64_t begin, end;
         MxRowWaveSlice(rows, wave, count, cubes, begin, end);
         assert(begin <= end && end <= rows);
+        assert(MulticoreMx::MxInactiveSuffix(rows, wave, count, cubes) == (wave != 0 && begin == end));
         if (rows < MX_WAVE_TILE * count || rows <= MX_WAVE_TILE * cubes) {
           assert(begin == 0 && end == (wave == 0 ? rows : 0));
         } else {

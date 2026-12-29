@@ -280,6 +280,75 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     JoinRoute(event + 6);
   }
 
+  // Compact only the activation prefix. The shared FIFO and the secondary
+  // ready window retain their original indices relative to the prefix end.
+  struct ActivationQueue {
+    ReadyExecution &base;
+    uint32_t split;
+    uint32_t size = 0;
+    uint8_t offsets[UINT8_MAX];
+    __aicore__ inline TaskId TaskAt(uint32_t index) {
+      return base.TaskAt(index < size ? base.view.begin + offsets[index] : split + (index - size));
+    }
+    __aicore__ inline bool IsReady(TaskId task) { return base.IsReady(task); }
+    __aicore__ inline void Execute(TaskId task) { base.Execute(task); }
+    __aicore__ inline void Wait(TaskId task) { base.Wait(task); }
+  };
+
+  __aicore__ inline bool CompactActivations(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
+                                            CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    if (!HasSortableSlots() || !MulticoreMx::IsForwardPush(launch->version) ||
+        !(launch->route_mask & MulticoreMx::MX_SORT_FWD_CUBE) || launch->cube_count != core_num ||
+        view.stride != 1 || view.begin >= split || split - view.begin > UINT8_MAX ||
+        launch->buffer_bytes[6] < FlowSlots() * sizeof(int64_t) ||
+        mode == DeviceDiagnosticMode::TASK_TENSOR_DUMP) return false;
+    // Before any early event, check that the complete prefix is routed SwiGLU.
+    for (uint32_t pos = view.begin; pos < split; ++pos) {
+      TaskDesc task;
+      LoadTaskDescriptor(GetTaskIndex(pos), task);
+      if (task.task_type != TaskType::TASK_MX_SWIGLU_QUANT || task.inputs[1].input_position != 6 ||
+          task.trigger_event == EVENT_INVALID_ID || !task.task_split_num ||
+          task.task_split_num % FlowSlots() || task.task_index >= task.task_split_num) return false;
+    }
+    const uint32_t index = CurrentWorkerIndex();
+    const auto layout = getQueueLayout(queue_config_);
+    const uint32_t depth = layout >= PRIORITY_WORKER_QUEUES ? getWorkerQueueField(queue_config_, index, 1) : 1;
+    const uint32_t fifo = layout == FIFO_CANDIDATE_WORKER_QUEUES
+        ? view.end - getWorkerQueueField(queue_config_, index, 2) : 0;
+    ReadyExecution base{*this, mode, recorder, view};
+    ActivationQueue queue{base, split};
+    WaitForDependency(launch->route_event + 6, 1);
+    AscendC::GlobalTensor<int64_t> groups;
+    groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(input_list[6]), FlowSlots());
+    groups.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    int64_t rows[kSlotCapacity];
+    int64_t prev = 0;
+    for (int s = 0; s < FlowSlots(); ++s) {
+      AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                        AscendC::DcciDst::CACHELINE_OUT>(groups[s]);
+      const int64_t end = groups.GetValue(s);
+      if (end < prev) AscendC::Trap();
+      rows[s] = end - prev;
+      prev = end;
+    }
+    for (uint32_t pos = view.begin; pos < split; ++pos) {
+      TaskDesc task;
+      LoadTaskDescriptor(GetTaskIndex(pos), task);
+      const uint32_t slot = task.task_index / (task.task_split_num / FlowSlots());
+      const uint32_t wave = ((task.extra_value_1 >> 8) & 0xffU) - 1U;
+      const uint32_t waves = (task.extra_value_1 >> 16) & 0xffU;
+      if (MulticoreMx::MxInactiveSuffix(rows[slot], wave, waves, core_num)) {
+        // A fallback Cube still expects the original no-data notification.
+        TriggerEvent(task.trigger_event);
+      } else {
+        queue.offsets[queue.size++] = static_cast<uint8_t>(pos - view.begin);
+      }
+    }
+    RunWorkerQueue(queue, 0, queue.size + (view.end - split), 1, view.ready_depth, queue.size, depth, fifo);
+    return true;
+  }
+
   __aicore__ inline void ComputeSlotOrder(GM_ADDR wire, int pitch, uint32_t target_rank, uint8_t order[kSlotCapacity],
                                          bool empty_first = true) {
     const int stride = hyper_multicore::moe_route::Aligned(FlowSlots());
@@ -435,6 +504,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   __aicore__ __attribute__((always_inline)) inline uint32_t RunCustomQueuePrefix(
       const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     const auto launch = Launch();
+    if (worker_id_ % VECTOR_WORKER_STRIDE == 0) {
+      return CompactActivations(view, split, mode, recorder) ? view.end : view.begin;
+    }
     const bool sort_dsp = (launch->route_mask & MulticoreMx::MX_SORT_FWD_DISPATCH) != 0;
     const bool sort_cmb = (launch->route_mask & MulticoreMx::MX_SORT_FWD_COMBINE) != 0;
     if ((!sort_dsp && !sort_cmb) || !SortedDispatchEnabled(view, split)) return view.begin;
@@ -770,6 +842,30 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     return UINT32_MAX;
   }
 
+  __aicore__ inline uint32_t TrimProjection(SortedProjection &projection, int s, int64_t rows) {
+    const uint32_t waves = projection.count[s];
+    if (!MulticoreMx::MxInactiveSuffix(rows, 1, waves, core_num)) return 0;
+    // Check each candidate descriptor before retiring anything. Never treat
+    // a repeated ordinary projection as a wave just because its slot is small.
+    uint32_t triggers[kSortedWaves];
+    for (uint32_t i = 1; i < waves; ++i) {
+      TaskDesc task;
+      LoadTaskDescriptor(projection.tasks[s][i], task);
+      const uint32_t port = task.inputs[3].input_position;
+      if (port >= Launch()->buffer_count || task.trigger_event == EVENT_INVALID_ID ||
+          task.extra_value_0 >= Launch()->buffer_bytes[port] / sizeof(MulticoreMx::MxGmmDescriptor)) return 0;
+      auto desc = reinterpret_cast<const __gm__ MulticoreMx::MxGmmDescriptor *>(input_list[port]) + task.extra_value_0;
+      if (desc->version != MulticoreMx::MX_GMM_WAVE_VERSION ||
+          MulticoreMx::DecodeMxGmmWaveCount(desc->flags) != waves ||
+          MulticoreMx::DecodeMxGmmWaveIndex(desc->flags) != i ||
+          !MulticoreMx::MxInactiveSuffix(rows, i, waves, core_num)) return 0;
+      triggers[i] = task.trigger_event;
+    }
+    for (uint32_t i = 1; i < waves; ++i) TriggerEvent(triggers[i]);
+    projection.count[s] = 1;
+    return waves - 1;
+  }
+
   __aicore__ inline void RunSortedCube(SortedCube &cube, uint32_t count, DeviceDiagnosticMode mode,
                                       CycleTraceRecorder &recorder) {
     uint32_t remaining = count + (cube.shared_done ? 0U : 1U);
@@ -811,7 +907,14 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       return view.begin;
     }
     PrepareSortedCube(cube, mode, recorder);
-    RunSortedCube(cube, split - view.begin, mode, recorder);
+    uint32_t count = split - view.begin;
+    if (mode != DeviceDiagnosticMode::TASK_TENSOR_DUMP) {
+      for (int s = 0; s < FlowSlots(); ++s) {
+        count -= TrimProjection(cube.up, s, cube.rows[s]);
+        count -= TrimProjection(cube.down, s, cube.rows[s]);
+      }
+    }
+    RunSortedCube(cube, count, mode, recorder);
     return view.end;
   }
 #endif
