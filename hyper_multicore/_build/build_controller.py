@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import copy
+from functools import partial
 from queue import Queue, Empty
 import re
 import json
@@ -31,7 +33,7 @@ import sys
 import threading
 import time
 from . import artifacts as HELPERS, framework_environments as FRAMEWORK
-from . import vendor_cache as VENDOR
+from . import native_cache, vendor_cache as VENDOR
 from . import command_runner as CONSOLE, build_workspace as WORKSPACE
 from ._bootstrap import load_module
 from .command_runner import message
@@ -47,10 +49,28 @@ HOT_REPLICA_BUILD_SCRIPT = "hyper_multicore/modules/mega_moe/hot_replica/build.p
 
 MANIFEST = load_module("native_manifest")
 
+
+def run_tasks(run: BuildContext, tasks: list[Callable], workers: int) -> list:
+    """Run independent build steps, cancelling peers on failure and returning results in input order."""
+    if workers == 1 or len(tasks) < 2:
+        return [task() for task in tasks]
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="native")
+    try:
+        futures = [pool.submit(task) for task in tasks]
+        for future in as_completed(futures):
+            future.result()
+        return [future.result() for future in futures]
+    except BaseException as error:
+        run.commands.cancel(error)
+        raise run.commands.failure or error
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def probe_identity(
     python: Path, socs: str, run: BuildContext, *,
     source: dict | None = None, expected: dict[str, str] | None = None,
-) -> dict:
+) -> PreparedFramework:
     """Collect framework identity and installed versions in the target process."""
     code = (
         "import json,os,sys; from pathlib import Path; "
@@ -67,6 +87,7 @@ def probe_identity(
         "print(json.dumps({'identity':info,'timings':timings,'packages':h.installed_packages()}),"
         "file=output,flush=True)"
     )
+    label = f"probe-{python.parent.parent.name}"
     result = run.commands(
         [
             str(python),
@@ -79,18 +100,16 @@ def probe_identity(
             json.dumps(expected or {}),
             json.dumps(FRAMEWORK.python_identity() if expected else None),
         ],
-        label=f"probe-{python.parent.parent.name}",
+        label=label,
         env=FRAMEWORK.build_environment(python, isolated=run.isolated),
         capture=True,
     )
     data = json.loads(result)
-    run.frameworks[str(python)] = PreparedFramework(python, data["identity"], data["packages"])
-    run.events[-1]["identity_timings"] = data["timings"]
-    write_json(run.directory / "stages.json", run.events)
+    run.commands.add_event({"stage": "framework-identity", "probe": label, "identity_timings": data["timings"]})
     identity = data["identity"]
     identity["torch_release"] = MANIFEST.release(identity["torch_version"])
     identity["pta_release"] = MANIFEST.release(identity["pta_version"])
-    return identity
+    return PreparedFramework(python, identity, data["packages"])
 
 
 def adapter_environment(python: Path, *, isolated: bool = False) -> dict[str, str]:
@@ -116,19 +135,26 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
     env = adapter_environment(python, isolated=run.isolated)
     architectures = sorted({str(sdk["npu_arch"]) for sdk in sdks.values()})
     definitions = [
+        f"-DHP_MEGAMOE_ONLY={int(getattr(args, 'a5_megamoe', False))}",
         f"-DHP_ROUTE_SORT_HEADERS={common.parent / 'route-sort-headers'}",
         f"-DHP_MULTICORE_VENDOR_ROOT={common / 'lib/vendors/hyper_multicore_nn'}",
         f"-DHP_MULTICORE_NPU_ARCHS={';'.join(architectures)}",
     ]
     compile_adapter(python, directory / "torch", payload, "torch", definitions, args, run, env, identifier)
     validate_elf(payload / "libhyper_multicore_torch.so", identity["host_arch"], run.commands, env)
-    for backend, sdk in sdks.items():
+
+    def build_backend(backend: str, budget: int) -> dict:
+        """Keep CMake, CTest, loader processes and linker search paths local to this backend."""
+        sdk = sdks[backend]
+        selected = copy(args)
+        selected.jobs = budget
         selected_env = shmem_environment(env, common, sdk)
         output = payload / "shmem" / backend
         compile_adapter(python, directory / "shmem" / backend, output, "shmem",
                         [f"-DSHMEM_OPS_LIB={common / sdk['shmem_root'] / 'libhyper_multicore_shmem_ops.so'}",
                          f"-DHP_SHMEM_SOC_TYPE={sdk['sdk_soc_type']}"],
-                        args, run, selected_env, identifier + "-" + backend)
+                        selected, run, selected_env, identifier + "-" + backend)
+        extra_paths = {}
         planner = None
         replica_target = MANIFEST.HOT_REPLICA_BF16_TARGETS.get(backend)
         if replica_target is not None and replica_target[0] in args.soc_list.split(","):
@@ -148,10 +174,24 @@ def build_framework(python: Path, identity: dict, common: Path, sdks: dict[str, 
                 validate_elf(replica_output / "_hot_replica_shared_bridge.so", identity["host_arch"],
                              run.commands, link_env)
                 planner = common / MANIFEST.HOT_REPLICA_HOST_PLANNER
-                paths[replica_target[1]] = MANIFEST.hot_replica_bf16_paths(identifier, backend)
+                extra_paths[replica_target[1]] = MANIFEST.hot_replica_bf16_paths(identifier, backend)
         with run.commands.scope("Load"):
             load_backend(python, payload, common, sdk, backend, run, selected_env, identifier, planner)
         validate_elf(output / "hyper_multicore_shmem_torch.so", identity["host_arch"], run.commands, selected_env)
+        return extra_paths
+
+    def backend_slot(backends: list[str], budget: int) -> dict:
+        """Build only the backends assigned to this compiler budget."""
+        built = {}
+        for name in backends:
+            with run.commands.scope(f"{identifier} / {name}"):
+                built.update(build_backend(name, budget))
+        return built
+
+    budgets = compiler_budgets(len(sdks), args.jobs)
+    tasks = [partial(backend_slot, list(sdks)[slot::len(budgets)], jobs) for slot, jobs in enumerate(budgets)]
+    for additions in run_tasks(run, tasks, len(budgets)):
+        paths.update(additions)
     record = {**identity, **paths, "id": identifier,
               "native_build_identity": {k: identity[k] for k in ("build_commit", "source_sha256", "build_fingerprint")}}
     write_json(directory / "identity.json", record)
@@ -247,18 +287,8 @@ def _build(args, run: BuildContext, transaction: SourceGuard) -> BuildResult:
             run.commands([sys.executable, str(checks)], label="build-source-checks")
     validate_toolchain()
     run_id = run.run_id
-    with measured(run.events, "framework-preparation"):
-        _, pythons, identities = prepare_frameworks(args, run)
-    with measured(run.events, "common-compilation"):
-        common, sdk = build_common(args, run, Path(sys.executable).absolute())
+    pythons, payload, info, records = prepare_native(args, run, transaction)
     transaction.check_source()
-    with measured(run.events, "adapter-phase"):
-        outputs, records = build_adapters(args, run, pythons, identities, common, sdk, transaction)
-    with measured(run.events, "payload-assembly-validation"):
-        payload, info = assemble_payload(args, run_id, identities, outputs, records, common, sdk)
-    if run.vendor_requests:
-        info["vendor_sources"] = [{k: r[k] for k in ("soc", "origin", "reused")} for r in run.vendor_requests]
-        write_json(payload / "build_info.json", info)
     wheel = None if args.native_only else package_wheel(pythons[0], run, payload, info, transaction)
     transaction.check_source()
     if wheel is not None:
@@ -272,11 +302,76 @@ def _build(args, run: BuildContext, transaction: SourceGuard) -> BuildResult:
     return BuildResult(selected, pythons, len(records), started)
 
 
+def operator_profile(args: argparse.Namespace) -> str:
+    """Use the same operator selection at compilation, reuse and packaging."""
+    return "a5-megamoe" if getattr(args, "a5_megamoe", False) else "full"
+
+
+def restore_native(
+    args: argparse.Namespace, run: BuildContext, python: Path, identity: dict,
+) -> tuple[Path, dict] | None:
+    """Local-framework builds may reuse binaries, never the Python package or wheel."""
+    if not getattr(args, "native_cache", None):
+        return None
+    profile = operator_profile(args)
+    cache = native_cache.private_directory(args.native_cache)
+    run.cache_slot = cache / native_cache.cache_key(ROOT, identity, profile)
+    payload = NATIVE / "staging" / run.run_id / "hyper_multicore"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    with measured(run.events, "native-cache-lookup"):
+        info = None if args.clean else native_cache.restore(run.cache_slot, payload, identity, profile)
+    run.cache_hit = info is not None
+    message(f"Native snapshot {run.cache_slot.name[:16]}: {'hit' if run.cache_hit else 'miss'}")
+    if not run.cache_hit:
+        return None
+    adapter, = info["variants"]
+    for name, sdk in info["architectures"].items():
+        env = shmem_environment(adapter_environment(python), payload, sdk)
+        planner = payload / MANIFEST.HOT_REPLICA_HOST_PLANNER
+        load_backend(python, payload / "adapters" / adapter["id"], payload, sdk, name, run, env,
+                     adapter["id"], planner if planner.is_file() else None)
+    return payload, info
+
+
+def prepare_native(args: argparse.Namespace, run: BuildContext, transaction: SourceGuard) -> tuple:
+    """Overlap independent CANN and matrix work. Local builds must check the snapshot first."""
+    def frameworks() -> tuple:
+        """Resolve verified Python environments in matrix order."""
+        with measured(run.events, "framework-preparation"):
+            return prepare_frameworks(args, run)
+
+    def resources() -> tuple:
+        """Use the caller interpreter, independently of the target frameworks."""
+        with measured(run.events, "common-compilation"):
+            return build_common(args, run, Path(sys.executable).absolute())
+
+    if args.all:
+        (_, pythons, identities), (common, sdk) = run_tasks(run, [frameworks, resources], min(args.jobs, 2))
+    else:
+        _, pythons, identities = frameworks()
+        restored = restore_native(args, run, pythons[0], identities[0])
+        if restored is not None:
+            payload, info = restored
+            return pythons, payload, info, info["variants"]
+        common, sdk = resources()
+    transaction.check_source()
+    with measured(run.events, "adapter-phase"):
+        outputs, records = build_adapters(args, run, pythons, identities, common, sdk, transaction)
+    with measured(run.events, "payload-assembly-validation"):
+        payload, info = assemble_payload(args, run.run_id, identities, outputs, records, common, sdk)
+    if run.vendor_requests:
+        info["vendor_sources"] = [{k: r[k] for k in ("soc", "origin", "reused")} for r in run.vendor_requests]
+        write_json(payload / "build_info.json", info)
+    return pythons, payload, info, records
+
+
 def finish_maintenance(args: argparse.Namespace, run: BuildContext, result: BuildResult) -> None:
     """The artifact transaction committed; reclamation can no longer invalidate its result."""
     pythons, frameworks, started = result.pythons, result.frameworks, result.started
     maintenance_started = time.monotonic()
     try:
+        if run.cache_slot and not run.cache_hit:
+            native_cache.publish(run.cache_slot, result.payload)
         VENDOR.publish(ROOT, run.vendor_requests)
         run.events.extend({"stage": "vendor-cache-publication", "soc": r["soc"],
                            "elapsed_seconds": r["publish_seconds"]}
@@ -310,19 +405,21 @@ def prepare_frameworks(args: argparse.Namespace, run: BuildContext) -> tuple[lis
     if args.all:
         reference = json.loads(config.read_text()).get("reference_cann")
         report_cann_reference(reference, HELPERS.cann_identity(Path(os.environ["ASCEND_HOME_PATH"]))["cann_version"])
-        pythons, identities = prepare_matrix_environments(targets, run, base, args.soc_list, source)
-        for python, identity in zip(pythons, identities):
-            identity["reference_cann"] = reference
-            environment = json.loads((python.parent.parent / "ready.json").read_text())
-            identity["framework_environment"] = {
+        prepared = prepare_matrix_environments(targets, run, base, args, source)
+        pythons = [item.python for item in prepared]
+        identities = [item.identity for item in prepared]
+        for item in prepared:
+            item.identity["reference_cann"] = reference
+            environment = json.loads((item.python.parent.parent / "ready.json").read_text())
+            item.identity["framework_environment"] = {
                 "request": environment["request"],
-                "installed_packages": run.frameworks[str(python)].packages,
+                "installed_packages": item.packages,
                 "installation": environment.get("installation"),
             }
     else:
         report_local_framework(base)
         pythons = [base]
-        identities = [probe_identity(base, args.soc_list, run, source=source)]
+        identities = [probe_identity(base, args.soc_list, run, source=source).identity]
     return targets, pythons, identities
 
 
@@ -348,28 +445,34 @@ def report_local_framework(python: Path) -> None:
 
 
 def prepare_matrix_environments(
-    targets: list[dict], run: BuildContext, base: Path, socs: str, source: dict,
-) -> tuple[list[Path], list[dict]]:
-    """Prepare and verify each target once, including its actual installed package versions."""
-    message(f"Framework environment storage: {FRAMEWORK.environment_directory(NATIVE)}")
-    pythons, identities = [], []
+    targets: list[dict], run: BuildContext, base: Path, args: argparse.Namespace, source: dict,
+) -> list[PreparedFramework]:
+    """Bound concurrent downloads and framework imports in distinct target directories."""
+    workers = min(len(targets), max(1, args.jobs // 4), 3)
+    message(f"Framework environment storage: {FRAMEWORK.environment_directory(NATIVE)}; workers {workers}")
 
-    def collect(python: Path, expected: dict[str, str]) -> list[dict]:
-        """Collect the probed identity and report installed packages for one interpreter."""
-        identities.append(probe_identity(python, socs, run, source=source, expected=expected))
-        return run.frameworks[str(python)].packages
+    def prepare(index: int, target: dict) -> PreparedFramework:
+        """Bind one environment to its own verification result."""
+        def collect(python: Path, expected: dict[str, str]) -> list:
+            """Return installed packages to the environment verifier."""
+            nonlocal result
+            result = probe_identity(python, args.soc_list, run, source=source, expected=expected)
+            return result.packages
 
-    for index, target in enumerate(targets, 1):
-        message(
-            f"Environment {index}/{len(targets)}: Torch {target['torch_version']}, PTA {target['pta_build_version']}"
-        )
-        pythons.append(FRAMEWORK.prepare_environment(target, NATIVE, run.commands, base, identity_probe=collect))
-    return pythons, identities
+        result = None
+        message(f"Environment {index}/{len(targets)}: Torch {target['torch_version']}, "
+                f"PTA {target['pta_build_version']}")
+        FRAMEWORK.prepare_environment(target, NATIVE, run.commands, base, identity_probe=collect)
+        return result
+
+    tasks = [partial(prepare, index, target) for index, target in enumerate(targets, 1)]
+    return run_tasks(run, tasks, workers)
 
 
 def build_progress_summary(args: argparse.Namespace, run: BuildContext, frameworks: int, elapsed: float) -> None:
     """Report actual work instead of cross-build cache decisions."""
-    message(f"Build succeeded in {elapsed:.1f}s; built common resources and {frameworks} framework variants")
+    action = "reused" if run.cache_hit else "built"
+    message(f"Build succeeded in {elapsed:.1f}s; {action} common resources and {frameworks} framework variants")
     if run.vendor_requests:
         reused = sum(r["reused"] for r in run.vendor_requests)
         message(f"Vendor snapshots: reused {reused}, compiled {len(run.vendor_requests) - reused}; SDK/ops rebuilt")
@@ -377,6 +480,20 @@ def build_progress_summary(args: argparse.Namespace, run: BuildContext, framewor
         created = sum(event.get("stage", "").startswith("venv-") for event in run.events)
         message(f"Framework environments: created {created}, reused {frameworks - created}")
     message(f"Build log: {run.directory / 'build.log'}")
+
+
+def read_sdk_handoff(path: Path, architectures: dict) -> dict:
+    """Validate the SDKs against the requested SoCs before starting any device tasks."""
+    sdks = json.loads(path.read_text())["architectures"]
+    if set(sdks) != set(architectures):
+        raise ValueError("SHMEM SDK backends do not match the requested SoCs")
+    for name, socs in architectures.items():
+        sdk = sdks[name]
+        if sdk["sdk_soc_type"] != ARCHITECTURES[name]["sdk_soc_type"] or sdk["soc_list"] != socs:
+            raise ValueError(f"SHMEM SDK backend {name} does not match {socs}")
+        sdk.update(**ARCHITECTURES[name], shmem_root=f"shmem/lib/{name}",
+                   kernel_root=f"lib/vendors/hyper_multicore_nn/op_impl/ai_core/tbe/kernel/{name}")
+    return sdks
 
 
 def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> tuple[Path, dict[str, dict]]:
@@ -390,6 +507,11 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                HP_NATIVE_WORK_ROOT=str(directory / "work"), HP_SHMEM_WORK_ROOT=str(NATIVE / "sdk" / platform.machine()),
                HP_SHMEM_HANDOFF=str(directory / "sdk.json"))
     origin = _source_identity(ROOT)
+    if getattr(args, "native_cache", None):
+        env["HP_LOCKED_SOURCE_CACHE"] = str(args.native_cache / "deps")
+    else:
+        env.pop("HP_LOCKED_SOURCE_CACHE", None)
+    env["HP_MEGAMOE_ONLY"] = str(int(operator_profile(args) == "a5-megamoe"))
     env.update(HP_VENDOR_CACHE_ROOT=str(NATIVE), HP_VENDOR_ORIGIN=json.dumps(origin))
     if getattr(args, "clean", False):
         env["HP_VENDOR_CACHE_CLEAN"] = "1"
@@ -399,24 +521,41 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                "--soc-list", args.soc_list]
     prepared = json.loads(run.commands(command + ["--phase", "prepare", "--jobs", str(args.jobs)],
                                        label="common-prepare", env=env, capture=True))
-    handoff = json.loads((directory / "sdk.json").read_text())
-    sdks = handoff["architectures"]
-    if set(sdks) != set(args.architectures):
-        raise ValueError("SHMEM SDK backends do not match the requested SoCs")
-    for name, socs in args.architectures.items():
-        sdk = sdks[name]
-        if sdk["sdk_soc_type"] != ARCHITECTURES[name]["sdk_soc_type"] or sdk["soc_list"] != socs:
-            raise ValueError(f"SHMEM SDK backend {name} does not match {socs}")
-        sdk.update(**ARCHITECTURES[name], shmem_root=f"shmem/lib/{name}",
-                   kernel_root=f"lib/vendors/hyper_multicore_nn/op_impl/ai_core/tbe/kernel/{name}")
+    sdks = read_sdk_handoff(directory / "sdk.json", args.architectures)
     env.update(HP_OPS_NN_SOURCE=prepared["ops_nn_source"],
                HP_OPS_TRANSFORMER_SOURCE=prepared["ops_transformer_source"],
                HP_OPS_TENSOR_SOURCE=prepared.get("ops_tensor_source", ""),
                HP_VENDOR_HOST_IDENTITY=prepared["host_input_identity"])
-    build_vendors(command, prepared["pending"], args.jobs, run, env)
+
+    def vendor_payload(jobs: int) -> None:
+        """Finish all vendor writes and validation before merging staged replica kernels."""
+        build_vendors(command, prepared["pending"], jobs, run, env)
+        finish_vendor_payload(command, sdks, common, run, env, python)
+
+    replicas = [name for name, (soc, _) in MANIFEST.HOT_REPLICA_BF16_TARGETS.items()
+                if soc in args.soc_list.split(",")]
+    if args.all and args.jobs >= 8 and prepared["pending"] and replicas:
+        # The merge scans the entire payload. Keep independent outputs outside it until the scan finishes.
+        staged = {name: directory / "work" / "replica" / name for name in replicas}
+        run_tasks(run, [partial(vendor_payload, args.jobs - 1),
+                        partial(build_replica_devices, staged, sdks, common, env, run, python)], 2)
+        for name, output in staged.items():
+            output.rename(common / sdks[name]["shmem_root"] / "hot_replica")
+    else:
+        vendor_payload(args.jobs)
+        outputs = {name: common / sdks[name]["shmem_root"] / "hot_replica" for name in replicas}
+        build_replica_devices(outputs, sdks, common, env, run, python)
+    run.commands.add_event({"stage": "common", "compiled": True, "socs": args.soc_list})
+    return common, sdks
+
+
+def finish_vendor_payload(command: list[str], sdks: dict, common: Path, run: BuildContext,
+                          env: dict, python: Path) -> None:
+    """Merge validated vendor outputs and record the selected snapshots."""
+    directory = common.parent
     if "arch35" in sdks:
         run.commands([str(python), str(ROOT / "hyper_multicore/_build/assemble_multicore_source.py"),
-                      "--route-sort-headers", "--ops-transformer-source", prepared["ops_transformer_source"],
+                      "--route-sort-headers", "--ops-transformer-source", env["HP_OPS_TRANSFORMER_SOURCE"],
                       "--work-dir", str(directory / "route-sort-headers")], label="route-sort-headers", env=env)
     run.commands(command + ["--phase", "merge"], label="common-merge", env=env)
     if "arch35" in sdks:
@@ -427,13 +566,15 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
     run.vendor_requests = [json.loads(p.read_text())
                            for p in sorted((directory / "work").glob("vendor-request-*.json"))]
     for request in run.vendor_requests:
-        run.events.append({"stage": "vendor", **{k: request[k] for k in
+        run.commands.add_event({"stage": "vendor", **{k: request[k] for k in
                           ("soc", "reused", "lookup_seconds", "compile_seconds") if k in request}})
-    for backend, (soc, _) in MANIFEST.HOT_REPLICA_BF16_TARGETS.items():
-        if soc not in args.soc_list.split(","):
-            continue
+
+
+def build_replica_devices(outputs: dict[str, Path], sdks: dict, common: Path, env: dict,
+                          run: BuildContext, python: Path) -> None:
+    """Compile one device at a time using the SDK handoff, independently of the vendor sources."""
+    for backend, replica_output in outputs.items():
         sdk = sdks[backend]
-        replica_output = common / f"shmem/lib/{backend}/hot_replica"
         replica_env = shmem_environment(env, common, sdk)
         run.commands([str(python), str(ROOT / HOT_REPLICA_BUILD_SCRIPT), "--phase", "common",
                       "--npu-arch", str(sdk["npu_arch"]),
@@ -441,8 +582,6 @@ def build_common(args: argparse.Namespace, run: BuildContext, python: Path) -> t
                       "--output-dir", str(replica_output)],
                      label=f"compile-hot_replica-device-{backend}", env=replica_env)
         validate_elf(replica_output / "libhmc_hot_replica_kernels.so", platform.machine(), run.commands, replica_env)
-    run.events.append({"stage": "common", "compiled": True, "socs": args.soc_list})
-    return common, sdks
 
 
 def build_shared_host_planner(
@@ -484,20 +623,8 @@ def build_vendors(command: list[str], pending: list[str], jobs: int,
                 run.commands(command + ["--phase", "vendor", "--arch", arch, "--jobs", str(budget)],
                              label=f"vendor-{arch}", env=env.copy())
 
-    if len(budgets) == 1:
-        compile_slot(pending, budgets[0])
-        return
-    pool = ThreadPoolExecutor(max_workers=len(budgets), thread_name_prefix="native-vendor")
-    try:
-        futures = [pool.submit(compile_slot, pending[slot::len(budgets)], budget)
-                   for slot, budget in enumerate(budgets)]
-        for future in as_completed(futures):
-            future.result()
-    except BaseException as error:
-        run.commands.cancel(error)
-        raise run.commands.failure or error
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+    tasks = [partial(compile_slot, pending[slot::len(budgets)], budget) for slot, budget in enumerate(budgets)]
+    run_tasks(run, tasks, len(budgets))
 
 
 def build_adapter(
@@ -565,16 +692,7 @@ def parallel_adapters(
             finally:
                 targets.task_done()
 
-    pool = ThreadPoolExecutor(max_workers=len(budgets), thread_name_prefix="native-adapter")
-    try:
-        futures = [pool.submit(slot, jobs) for jobs in budgets]
-        for future in as_completed(futures):
-            future.result()
-    except BaseException as caught:
-        run.commands.cancel(caught)
-        raise run.commands.failure or caught
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+    run_tasks(run, [partial(slot, jobs) for jobs in budgets], len(budgets))
     return results
 
 
@@ -636,9 +754,11 @@ def assemble_payload(
         "architectures": {name: {**sdk, **backends[name]} for name, sdk in architectures.items()},
         "device_ub_bytes": read_device_ub_bytes(Path(identities[0]["cann_root"]), identities[0]["host_arch"]),
         "build_mode": "all" if args.all else "current",
+        "operator_profile": operator_profile(args),
         "variants": records,
         "artifact_version": (
-            HELPERS.COMPONENT_VERSION if args.all else HELPERS.artifact_version(identities[0]["pta_version"])
+            HELPERS.COMPONENT_VERSION if args.all
+            else HELPERS.artifact_version(identities[0]["pta_version"], operator_profile(args))
         ),
         "requested_target_ids": [v["id"] for v in records],
         "reference_cann": identities[0].get("reference_cann"),
@@ -700,14 +820,24 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true",
                         help="Build every configured framework target; adapter concurrency follows --jobs")
-    parser.add_argument("--soc-list", default=DEFAULT_SOC_LIST)
+    parser.add_argument("--soc-list")
+    parser.add_argument("--a5-megamoe", action="store_true",
+                        help="Build only MegaMoE operators for ascend950 with the installed framework")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(),
                         help="Compiler job budget, shared by concurrent adapters")
+    parser.add_argument("--native-cache", type=Path,
+                        help="Private absolute directory for shared native snapshots (installed framework only)")
     parser.add_argument("--clean", action="store_true")
     parser.add_argument("--tests", choices=("on", "off"),
                         help="Run lightweight build source checks (default: on with --all, otherwise off)")
     parser.add_argument("--native-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.native_cache and (args.all or not args.native_cache.is_absolute()):
+        parser.error("--native-cache requires an absolute directory and cannot be combined with --all")
+    if args.a5_megamoe and (args.all or args.soc_list not in (None, "ascend950")):
+        parser.error("--a5-megamoe targets the installed framework on ascend950 only")
+    if args.soc_list is None:
+        args.soc_list = "ascend950" if args.a5_megamoe else DEFAULT_SOC_LIST
     args.tests = args.all if args.tests is None else args.tests == "on"
     if args.jobs < 1:
         parser.error("--jobs must be positive")

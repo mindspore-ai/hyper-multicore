@@ -189,13 +189,18 @@ function validate_multicore_vendor() {
         aclnnHyperMegaMoeGetWorkspaceSize
         aclnnHyperMegaMoeGrad
         aclnnHyperMegaMoeGradGetWorkspaceSize
-        aclnnHyperMegaMhc
-        aclnnHyperMegaMhcGetWorkspaceSize
-        aclnnHyperMegaGateRoute
-        aclnnHyperMegaGateRouteGetWorkspaceSize
-        aclnnHyperMegaGateRouteGrad
-        aclnnHyperMegaGateRouteGradGetWorkspaceSize
     )
+    local -a operators=(hyper_mega_moe hyper_mega_moe_grad)
+    if [[ "${HP_MEGAMOE_ONLY:-0}" == 1 ]]; then
+        operators+=(hyper_mega_moe_mxfp8 hyper_mega_moe_mxfp8_grad)
+        required_symbols+=(aclnnHyperMegaMoeMxfp8 aclnnHyperMegaMoeMxfp8GetWorkspaceSize
+                           aclnnHyperMegaMoeMxfp8Grad aclnnHyperMegaMoeMxfp8GradGetWorkspaceSize)
+    else
+        operators+=(hyper_mega_mhc hyper_mega_mhc_grad hyper_mega_gate_route hyper_mega_gate_route_grad)
+        required_symbols+=(aclnnHyperMegaMhc aclnnHyperMegaMhcGetWorkspaceSize
+                           aclnnHyperMegaGateRoute aclnnHyperMegaGateRouteGetWorkspaceSize
+                           aclnnHyperMegaGateRouteGrad aclnnHyperMegaGateRouteGradGetWorkspaceSize)
+    fi
 
     if [[ -n "${build_log}" ]]; then
         validate_multicore_build_log "${build_log}"
@@ -232,8 +237,7 @@ function validate_multicore_vendor() {
         if [[ "${kernel_layout}" == "architecture" ]]; then
             read -r kernel_id _ <<< "$("${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/soc_selection.py" --groups "${soc}")"
         fi
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
+        for op_name in "${operators[@]}"; do
             mapfile -t artifacts < <(
                 find "${vendor_root}/op_impl/ai_core/tbe/kernel/${kernel_id}/${op_name}" \
                     -maxdepth 1 -type f -name '*.o' -print 2>/dev/null
@@ -263,8 +267,7 @@ function validate_multicore_vendor() {
         require_nonempty_artifact \
             "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/binary_info_config.json" \
             "${soc} binary index"
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
+        for op_name in "${operators[@]}"; do
             require_nonempty_artifact \
                 "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/${op_name}.json" \
                 "${soc} ${op_name} binary config"
@@ -536,6 +539,9 @@ PYCONTEXT
                            --ops-nn-source "${HP_OPS_NN_SOURCE}"
                            --ops-transformer-source "${HP_OPS_TRANSFORMER_SOURCE}"
                            --work-dir "${ASSEMBLY_ROOT}")
+            if [[ "${HP_MEGAMOE_ONLY:-0}" == 1 ]]; then
+                ASSEMBLY_ARGS+=(--megamoe-only)
+            fi
             if [[ "${device_arch}" == "arch35" ]]; then
                 ASSEMBLY_ARGS+=(--ops-tensor-source "${HP_OPS_TENSOR_SOURCE}")
             fi
@@ -554,6 +560,7 @@ PYCONTEXT
                     -DASCEND_COMPUTE_UNIT="${cann_soc}" \
                     -DHP_MULTICORE_REGISTERED_SOCS="${registered_socs//,/;}" \
                     -DASCEND_PYTHON_EXECUTABLE="${PYTHON_BIN}" \
+                    -DHP_MEGAMOE_ONLY="${HP_MEGAMOE_ONLY:-0}" \
                     -DHP_MULTICORE_SOURCE_ROOT="${SOURCE_ROOT}" \
                     -DHP_SHMEM_SDK_ROOT="${SHMEM_INSTALL_ROOT}/shmem" \
                     -DHP_VENDOR_STAGE_ROOT="${VENDOR_STAGE_ROOT}"

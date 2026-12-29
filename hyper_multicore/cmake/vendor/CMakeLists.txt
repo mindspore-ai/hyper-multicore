@@ -38,10 +38,14 @@ set(HP_MULTICORE_REGISTERED_SOCS "" CACHE STRING "Series registered for this arc
 set(HP_VENDOR_STAGE_ROOT "${CMAKE_BINARY_DIR}/stage" CACHE PATH "CANN vendor stage root")
 
 if(NOT HP_MULTICORE_SOURCE_ROOT
-        OR NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe/op_host/hyper_mega_moe_def.cpp"
-        OR NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate/op_host/hyper_mega_gate_route_def.cpp"
-        OR NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_def.cpp")
+        OR NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_moe/op_host/hyper_mega_moe_def.cpp")
     message(FATAL_ERROR "HP_MULTICORE_SOURCE_ROOT must identify an assembled Multicore source tree")
+endif()
+if(NOT HP_MEGAMOE_ONLY)
+    if(NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate/op_host/hyper_mega_gate_route_def.cpp"
+            OR NOT EXISTS "${HP_MULTICORE_SOURCE_ROOT}/hyper_mega_gate_grad/op_host/hyper_mega_gate_route_grad_def.cpp")
+        message(FATAL_ERROR "Full builds require MegaGate forward and gradient definitions in HP_MULTICORE_SOURCE_ROOT")
+    endif()
 endif()
 if(NOT HP_SHMEM_SDK_ROOT OR NOT EXISTS "${HP_SHMEM_SDK_ROOT}/include/shmem.h")
     message(FATAL_ERROR "HP_SHMEM_SDK_ROOT must identify an installed SHMEM SDK")
