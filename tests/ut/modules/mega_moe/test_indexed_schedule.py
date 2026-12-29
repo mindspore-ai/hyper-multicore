@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Exercise EP32 queue schedules, restore partitioning and forward-wave dependencies."""
+"""Exercise indexed queue schedules, restore partitioning and forward-wave dependencies."""
 from dataclasses import replace
 from pathlib import Path
 import shutil
@@ -28,7 +28,8 @@ from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagno
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import (
     _BACKWARD_OPTIONS, _FORWARD_OPTIONS, _PLAN_OPTIONS, _queue_environment, _schedule_forward,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.ep32_queue_opts import (
+from hyper_multicore.modules.mega_moe.backends.mxfp8.indexed_schedule import (
+    _move_self_combine,
     apply_bwd_cube_opts,
     apply_early_last_guest,
     apply_fwd_lookahead,
@@ -38,6 +39,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.ep32_queue_opts import (
     apply_spread_self_combine,
 )
 from hyper_multicore.modules.mega_moe.backends.mxfp8.forward_waves import (
+    auto_wave_eligible,
     expand_forward_slot_waves,
     forward_wave_extra_events,
     resolve_forward_wave_config,
@@ -161,14 +163,22 @@ def test_forward_waves_auto_gating():
     with patch.dict("os.environ", {"HYPER_MULTICORE_MX_FWD_GUEST_WAVES": "auto"}):
         assert resolve_forward_wave_config() == (-1, "all")
         assert forward_wave_extra_events(13) > 0
-        s4 = _ep32_spec(4096)
-        t4 = prepare_shared_tilings(s4, 0, "cpu", with_backward=True)
-        h4 = build_mxfp8_runtime(s4, forward=True, shared_tilings=t4)
-        assert expand_forward_slot_waves(h4, s4).config.schedule_info.get("mx_fwd_waves", 0) == 0
-        s8 = _ep32_spec(8192)
-        t8 = prepare_shared_tilings(s8, 0, "cpu", with_backward=True)
-        h8 = build_mxfp8_runtime(s8, forward=True, shared_tilings=t8)
-        assert expand_forward_slot_waves(h8, s8).config.schedule_info["mx_fwd_waves"] == 2
+        for tokens, expected in ((1024, 0), (1535, 0), (1536, 2), (4096, 2), (8192, 2)):
+            spec = _ep32_spec(tokens)
+            tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+            host = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+            waved = expand_forward_slot_waves(host, spec)
+            assert waved.config.schedule_info.get("mx_fwd_waves", 0) == expected
+
+
+@pytest.mark.parametrize("ep,home,cores,width,topk", [(8, 4, 16, 2048, 2), (16, 8, 24, 4096, 4), (32, 8, 32, 3584, 8)])
+def test_auto_wave_requires_two_complete_cube_rounds(ep, home, cores, width, topk):
+    spec = replace(_ep32_spec(), ep_size=ep, num_experts=ep * (home + 2),
+                   indexed_home_experts=home, hidden_size=width, num_cube_cores=cores, top_k=topk)
+    columns = width // 256
+    boundary = 2 * home * ((cores + columns - 1) // columns) * 256 // topk
+    assert not auto_wave_eligible(replace(spec, local_num_tokens=boundary - 1))
+    assert auto_wave_eligible(replace(spec, local_num_tokens=boundary))
 
 
 @pytest.mark.parametrize("share,expected_moved", [("1", 6 * 32), ("2", 13 * 32)])
@@ -192,21 +202,31 @@ def test_fwd_swiglu_share_composition(share, expected_moved, waves):
         validate_mega_kernel_diagnostic_contract(waved.graph, waved.config, waved.buffer_count)
 
 
-@pytest.fixture(scope="module", name="restore_checker")
-def _restore_checker(tmp_path_factory):
-    """Compile the device row helper once for both queue capacities."""
+def _compile_contract(tmp_path_factory, filename):
+    """Compile the device contract with the host C++ toolchain."""
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
-        pytest.skip("A C++ compiler is required to check the device row partition")
-    source = Path(__file__).with_name("mx_restore_rows_test.cpp")
+        pytest.skip("A C++ compiler is required to check the device contracts")
+    source = Path(__file__).with_name(filename)
     include = source.resolve().parents[4] / "hyper_multicore" / "ops"
-    executable = tmp_path_factory.mktemp("restore") / "check_rows"
+    executable = tmp_path_factory.mktemp("contracts") / "check"
     subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                     f"-I{include}", str(source), "-o", str(executable)], check=True, timeout=30)
     return executable
 
 
-@pytest.mark.parametrize("tokens", [4096, 8192])
+@pytest.fixture(scope="module", name="restore_checker")
+def _restore_checker(tmp_path_factory):
+    return _compile_contract(tmp_path_factory, "mx_restore_rows_test.cpp")
+
+
+def test_replica_quota_conservation(tmp_path_factory):
+    """Check full and short K64 intervals, representability and whole-column fallback."""
+    checker = _compile_contract(tmp_path_factory, "mx_replica_quota_test.cpp")
+    subprocess.run([str(checker)], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("tokens", [1537, 1570, 3072, 4096, 6145, 8192])
 def test_m4_backward_axes_spread_and_even_restore(tokens, restore_checker):
     """Check quantization axes, restore partitions and self-combine placement."""
     spec = _ep32_spec(tokens)
@@ -224,7 +244,8 @@ def test_m4_backward_axes_spread_and_even_restore(tokens, restore_checker):
     assert all(d.task_type == TaskType.TASK_MX_RESTORE_DX for d in tasks)
     assert sorted(d.task_split_num for d in tasks) == [48] * 32 + [96] * 32
     # Exercise the device helper for every runtime length with the real queue descriptors.
-    descriptors = "".join(f"{d.task_index} {d.task_split_num}\n" for d in tasks)
+    assert sorted(d.extra_value_1 for d in tasks) == [1] * 32 + [2] * 32
+    descriptors = "".join(f"{d.task_index} {d.task_split_num} {d.extra_value_1}\n" for d in tasks)
     subprocess.run([str(restore_checker)], input=f"{tokens}\n{descriptors}", text=True, check=True, timeout=30)
 
 
@@ -422,7 +443,7 @@ def test_m12_sort_fwd_cube_flag():
 
 @pytest.mark.parametrize("waves,scope,rows,shared", [
     ("2", "all", 8192, False), ("2", "all", 4096, False),
-    ("auto", "guest", 8192, False), ("auto", "all", 4096, True),
+    ("auto", "guest", 8192, False), ("auto", "all", 4096, False), ("auto", "all", 1024, True),
     ("0", "all", 8192, True), ("2", "guest", 8192, True),
 ])
 def test_forward_wave_combine_workers_own_no_home_wave_producers(monkeypatch, waves, scope, rows, shared):
@@ -545,3 +566,65 @@ def _check_home_queues(out, opted, spec, mode):
     else:
         # single view preserves routed work on helpers while keeping shared moved off.
         assert any(single_q[32 + i][1] > single_q[32 + i][0] for i in (0, 2, 4, 6))
+
+
+@pytest.mark.parametrize("ep,cores,home,guests,tokens", [
+    (8, 8, 4, 2, 1537), (16, 16, 6, 3, 3072), (16, 32, 4, 3, 6144), (32, 32, 6, 4, 5376),
+])
+def test_whole_slot_queue_geometry(ep, cores, home, guests, tokens, monkeypatch):
+    """Check indexed math queues with varying slot counts and independent EP and core counts."""
+    spec = replace(_ep32_spec(tokens), ep_size=ep, num_experts=ep * (home + guests),
+                   indexed_home_experts=home, num_cube_cores=cores, reduction_cores=cores * 2,
+                   balanced_indexed_push=False, early_replay_quant_experts=min(2, home))
+    monkeypatch.setenv("HYPER_MULTICORE_MX_BWD_CUBE_DEPTH", "28")
+    monkeypatch.setenv("HYPER_MULTICORE_MX_BWD_EARLY_GUEST_DW", "1")
+    monkeypatch.setenv("HYPER_MULTICORE_MX_FWD_CUBE_DEPTH", "48")
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    fwd = build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings)
+    rotated = apply_early_last_guest(fwd, spec)
+    tuned = apply_fwd_lookahead(rotated, spec)
+    assert tuned.config.schedule_info["mx_fwd_cube_depth"] == 48
+    validate_mega_kernel_diagnostic_contract(tuned.graph, tuned.config, tuned.buffer_count)
+    bwd = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    bwd = finalize_backward_vector_schedule(fuse_input_replay(bwd, spec), spec)
+    out = apply_bwd_cube_opts(bwd, spec)
+    assert out.config.schedule_info["mx_bwd_cube_depth"] == 28
+    validate_mega_kernel_diagnostic_contract(out.graph, out.config, out.buffer_count)
+    cubes, vectors, candidates, fifo = _worker_layout(out.config, cores)
+    before, old_vectors, prior_candidates, prior_fifo = _worker_layout(bwd.config, cores)
+    assert vectors == old_vectors and candidates == prior_candidates and fifo == prior_fifo
+    stages = task_ranges(out.graph)
+    dw = set(stages["dw1"]) | set(stages["dw2"])
+    for original, queue in zip(before, cubes, strict=True):
+        assert sorted(original) == sorted(queue)
+        routed = [tid for tid in queue if tid in dw and tid in candidates]
+        assert len(routed) == 2 * (home + guests)
+        assert [out.config.all_tasks[tid].task_index // cores for tid in routed[:2]] == [home + guests - 1] * 2
+
+
+@pytest.mark.parametrize("peers,cores,home,guests,parts", [(8, 8, 3, 2, 1), (16, 8, 6, 2, 3), (32, 32, 8, 5, 2)])
+def test_self_combine_preserves_remote_subsequences(peers, cores, home, guests, parts):
+    """Move only complete local copies after remote runs with the same dependencies."""
+    rank, slots = peers - 1, home + guests
+    spec = SimpleNamespace(ep_size=peers, rank_id=rank, local_experts=slots, indexed_home_experts=home)
+    ids = range(peers * slots * parts)
+    cfg = SimpleNamespace(all_tasks=[SimpleNamespace(task_index=t, dependent_event=t // parts % slots,
+                                                    trigger_event=1) for t in ids])
+    queues = [[] for _ in range(2 * cores)]
+    for tid in ids:
+        peer = tid // (slots * parts)
+        queues[2 * ((peer - rank) % cores) + 1].append(tid)
+    original = [q.copy() for q in queues]
+    local = range(rank * slots * parts, (rank + 1) * slots * parts)
+    assert _move_self_combine(cfg, spec, queues, ids, parts)
+    assert sorted(t for q in queues for t in q) == list(ids)
+    for before, after in zip(original, queues, strict=True):
+        assert [t for t in before if t not in local] == [t for t in after if t not in local]
+    for slot in range(home - 1):
+        first = local.start + slot * parts
+        dst = next(q for q in queues if first in q)
+        pos = dst.index(first)
+        assert pos >= parts and dst[pos:pos + parts] == list(range(first, first + parts))
+        assert dst[pos - parts] not in local and dst[pos - parts] // parts % slots == slot
+    cfg.all_tasks[local.start + parts - 1].trigger_event += 1
+    assert not _move_self_combine(cfg, spec, original, ids, parts)

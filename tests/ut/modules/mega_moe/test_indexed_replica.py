@@ -605,8 +605,11 @@ def test_indexed_preset_respects_replay_override(monkeypatch, early, automatic):
         assert layer.specification["early_replay_quant_experts"] == (2 if automatic else early)
 
 
-@pytest.mark.parametrize("rank,fp32", [(0, False), (31, True)])
-def test_indexed_push_partitions_and_peer_owners(rank, fp32):
+@pytest.mark.parametrize("ep,rank,fp32,home,guests,top_k", [
+    (32, 0, False, 8, 5, 8), (32, 31, True, 8, 5, 8),
+    (28, 27, True, 4, 2, 4), (32, 17, False, 6, 3, 2),
+])
+def test_indexed_push_partitions_and_peer_owners(ep, rank, fp32, home, guests, top_k):
     """Cover rank wraparound, physical slots, dX reader exclusion and both precisions."""
     spec = MegaMoeSpec(
         128, 512, 128, 256, 8, None, 8192, 32, None, rank, 32,
@@ -618,29 +621,35 @@ def test_indexed_push_partitions_and_peer_owners(rank, fp32):
         partial_weight_grad_dtype='float32', fuse_backward_epilogue=True, reduction_cores=64,
         backward_schedule=PhaseScheduleOptions(vector=VectorScheduleOptions(comm_aiv_work_sharing='swiglu_grad_quant')),
         recompute=MegaMoeRecomputeOptions(permute=True, activation=True))
+    spec = replace(spec, ep_size=ep, num_cube_cores=ep, num_experts=ep * home, top_k=top_k, reduction_cores=2 * ep)
     assert use_balanced_indexed_push(spec, 8)
     assert not use_balanced_indexed_push(spec, 4)
-    for change in ({"reduction_cores": 1}, {"input_replay_dtype": "bf16"}, {"num_experts": 128},
+    for size in (8, 16, 24, 27, 31):
+        incompatible = replace(spec, ep_size=size, num_cube_cores=size, num_experts=size * home,
+                               reduction_cores=2 * size, rank_id=0)
+        assert not use_balanced_indexed_push(incompatible, 8)
+    assert use_balanced_indexed_push(replace(spec, top_k=4), 8)
+    for change in ({"reduction_cores": 1}, {"input_replay_dtype": "bf16"},
                    {"compute_split": 256}, {"backward_schedule": None}, {"indexed_moonep": True}):
         assert not use_balanced_indexed_push(replace(spec, **change), 8)
 
-    spec = replace(spec, balanced_indexed_push=True, num_experts=32 * 13,
-                   indexed_home_experts=8, early_replay_quant_experts=8)
+    spec = replace(spec, balanced_indexed_push=True, num_experts=ep * (home + guests),
+                   indexed_home_experts=home, early_replay_quant_experts=home)
     forward = build_mxfp8_runtime(spec, forward=True)
     shared = share_forward_tail(forward, spec)
-    assert shared.config.schedule_info['vector_tasks_moved'] == 64
+    assert shared.config.schedule_info['vector_tasks_moved'] == 2 * ep
     assert bytes(shared.config.all_tasks) == bytes(forward.config.all_tasks)
     assert bytes(shared.config.all_event_num_triggers) == bytes(forward.config.all_event_num_triggers)
     backward = fuse_input_replay(build_mxfp8_runtime(spec, forward=False), spec)
     scheduled = finalize_backward_vector_schedule(backward, spec)
-    assert scheduled.config.schedule_info['vector_tasks_moved'] == (352 if fp32 else 192)
+    assert scheduled.config.schedule_info['vector_tasks_moved'] == ep * ((home + guests - 2) if fp32 else (home + guests) // 2)
     cfg = with_home_queues(scheduled, spec).config
     assert serialize_runtime_config(cfg)
     assert bytes(cfg.all_tasks) == bytes(backward.config.all_tasks)
     assert bytes(cfg.all_event_num_triggers) == bytes(backward.config.all_event_num_triggers)
     ranges = task_ranges(backward.graph)
     restored, push = {}, set()
-    for lane, queue in enumerate(cfg.worker_queues[32:]):
+    for lane, queue in enumerate(cfg.worker_queues[ep:]):
         for tid in cfg.vector_task_indices[queue.begin:queue.end:queue.stride]:
             if tid in ranges['backward_restore_dx']:
                 assert lane not in restored
@@ -650,10 +659,26 @@ def test_indexed_push_partitions_and_peer_owners(rank, fp32):
                 expert = task.task_index // (task.task_split_num // spec.num_experts)
                 peer, slot = divmod(expert, spec.local_experts)
                 replay = tid in ranges['restore_input_dispatch']
-                offset = 16 if fp32 and slot % 2 == int(replay) else 0
-                assert lane == 2 * ((peer - rank + offset) % 32) + 1
+                offset = ep // 2 if fp32 and slot % 2 == int(replay) else 0
+                assert lane == 2 * ((peer - rank + offset) % ep) + 1
                 assert tid not in push
                 push.add(tid)
     assert push == set(ranges['dispatch']).union(ranges['restore_input_dispatch'])
     assert set(restored.values()) == set(ranges['backward_restore_dx'])
-    assert set(range(64)) - restored.keys() == {0, 2, 4, 6, *range(3, 27, 2)}
+    assert set(range(2 * ep)) - restored.keys() == {0, 2, 4, 6, *range(3, 27, 2)}
+
+
+@pytest.mark.parametrize("ep,home,top_k,tokens", [(8, 4, 2, 1570), (16, 10, 4, 8193), (32, 8, 8, 8192)])
+def test_indexed_policy_independent_capabilities(ep, home, top_k, tokens):
+    """Quota producers, tight filling and ordering have separate requirements."""
+    spec = SimpleNamespace(indexed_moonep=False, ep_size=ep, num_experts=home * ep, num_cube_cores=ep,
+                           forward_dispatch_dtype="mxfp8", top_k=top_k)
+    placement = SimpleNamespace(indexed_policy=2, indexed_tight_fill=3, sort_fwd_dispatch=True,
+                                sort_fwd_combine=False, sort_fwd_cube=True)
+    binding = SimpleNamespace(pack_mask=0)
+    ordering = (3 << 25) | (1 << 27) | (1 << 29)
+    assert fused_route._slot_policy_mask(spec, placement, binding, tokens) == (2 << 21) | ordering
+    spec.num_cube_cores = 1
+    assert fused_route._slot_policy_mask(spec, placement, binding, tokens) == ordering
+    spec.indexed_moonep = True
+    assert fused_route._slot_policy_mask(spec, placement, binding, tokens) == 0

@@ -613,8 +613,8 @@ Combine 始终使用 PUT。可省略 `tokens_per_expert`。若提供，
 
 `early_replay_quant_experts=N` 将本地编号小于 `N` 的路由专家的 X 列量化放入主队列，提前为 dW1 供数。
 省略时，`aiv_bound` 使用窗口 8 且路由优先生效时通常取 2，其他情况取 0。
-在符合[EP32 整专家排程](design/mega_moe_design.md#ep32-整专家排程)条件的 HotReplica 计划中，
-该预设将提前列量化范围扩展到 8 个本地专家，并根据 SwiGLU 精度调整借核和通信分工。
+在符合[索引整专家排程](design/mega_moe_design.md#索引整专家排程)条件的 HotReplica 计划中，
+该预设将提前列量化范围扩展到全部本地专家，并根据 SwiGLU 精度调整借核和通信分工。
 显式指定该参数时保留调用方设置，不使用这组自动调整。
 显式设置 `0` 会延后全部专家的列量化，超过本地专家数时覆盖全部本地专家。正值要求整专家 MXFP8、Pull 或索引 Push、
 `recompute_options.permute=True` 和 `priority.routed=True`。基础窗口可取 1 至 256。

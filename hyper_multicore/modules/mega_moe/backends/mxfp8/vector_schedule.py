@@ -95,6 +95,28 @@ def _late_partitions(cfg, math, comm, partitions, cores, count):
     return sorted(borrowed, key=lambda t: cfg.all_tasks[t].task_index)
 
 
+def _replay_tail_count(host, spec):
+    # Derive the lead slots from the actual replay pipeline. Keep enough work
+    # local to start while communication AIVs are still sending dY and X.
+    n = spec.num_cube_cores
+    ranges = task_ranges(host.graph)
+    _, vectors, _, _ = _worker_layout(host.config, n)
+    act, grad = ranges['restore_activation'], ranges['swiglu_grad_quant']
+    lead = set()
+    for queue in vectors[::2]:
+        early = set()
+        for t in queue:
+            if t in grad:
+                break
+            if t in act:
+                early.add((t-act.start)//(2*n))
+        lead.add(len(early))
+    if len(lead) != 1:
+        return spec.local_experts // 2
+    first = min(lead.pop(), spec.indexed_home_experts - 1)
+    return spec.local_experts - first
+
+
 def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Share gradients within a core only when all pairs preserve Dispatch progress."""
     phase = spec.backward_schedule
@@ -102,8 +124,7 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
         return host
     count = spec.local_experts // 2
     if spec.balanced_indexed_push and spec.activation_parameters.fp32:
-        # Include the late six home experts even when all guest slots are elided.
-        count = spec.local_experts - spec.indexed_home_experts + 6
+        count = _replay_tail_count(host, spec)
     replay_ready = (host.row_plan.replay_ready
                     if spec.dispatch_mode == 'push' and spec.input_replay_dtype == 'mxfp8' else 0)
     return _share_partitions(host, spec, 'swiglu_grad_quant', count, replay_ready)
@@ -111,7 +132,7 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
 
 def share_forward_tail(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Move upper partitions of the last two home activations after Dispatch."""
-    return _share_partitions(host, spec, 'swiglu_quant', 2)
+    return _share_partitions(host, spec, 'swiglu_quant', min(2, spec.indexed_home_experts))
 
 
 def _can_borrow_forward(cfg, comm, ranges, candidates, fifo):

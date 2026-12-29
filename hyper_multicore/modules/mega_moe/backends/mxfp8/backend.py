@@ -42,14 +42,14 @@ from .input_pipeline import fuse_input_replay
 from .launch import _require_mxfp8_capability, require_mxfp8_backend
 from .fused_route import allocate_route, reject_input
 from .indexed_queues import use_balanced_indexed_push, with_home_queues
-from .ep32_queue_opts import (
+from .indexed_schedule import (
     apply_bwd_cube_opts, apply_early_last_guest, apply_fwd_lookahead, apply_fwd_swiglu_share,
     apply_reserve_prefetch_helpers, apply_single_axis_activation, apply_spread_self_combine,
 )
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .forward_waves import expand_forward_slot_waves, resolve_forward_wave_config
+from .forward_waves import auto_wave_eligible, expand_forward_slot_waves, resolve_forward_wave_config
 from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
@@ -206,7 +206,7 @@ class _MXResources(_MegaMoeExecutionResources):
 def _home_slot_waves(spec: MegaMoeSpec) -> bool:
     """Keep the producers of later Down waves off their blocking Combine workers."""
     waves, scope = resolve_forward_wave_config(spec.indexed_defaults)
-    enabled = spec.local_num_tokens >= 8192 if waves == -1 else waves > 1
+    enabled = auto_wave_eligible(spec) if waves == -1 else waves > 1
     return bool(enabled and scope == "all" and spec.indexed_home_experts and spec.compute_split is None)
 
 

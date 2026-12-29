@@ -238,11 +238,12 @@ class MXPlacementResources:
         self.statistics["invocations"] += 1
         self.statistics["placements"] += 1
         pack = 0
-        if self.indexed_burst and not spec.indexed_moonep and peers == 32 and spec.num_experts == 256:
+        if self.indexed_burst and not spec.indexed_moonep and peers > 1 and spec.num_experts % peers == 0:
             parent = self.parent.spec
-            if (parent.hidden_size == 3584 and parent.dispatch_mode == "push" and parent.top_k == 8
+            if (parent.hidden_size > 0 and parent.hidden_size % 64 == 0 and parent.dispatch_mode == "push"
+                    and parent.top_k > 0
                     and parent.compute_split is None
-                    and parent.forward_dispatch_dtype == "mxfp8" and tokens <= 8192):
+                    and parent.forward_dispatch_dtype == "mxfp8" and tokens > 0):
                 pack = self.indexed_burst << 23
         return MXBindings(placement, self.pool.prefetch, self.pool, planner_inputs=(*self._device_route, inputs),
                           pack_mask=pack)

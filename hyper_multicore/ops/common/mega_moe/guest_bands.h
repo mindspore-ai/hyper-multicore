@@ -146,7 +146,7 @@ __aicore__
 inline void GuestBandRows(Tensor counts, Tensor bands, int32_t peers, int32_t pitch,
                           int32_t slot, int32_t start, int32_t rows, bool spread = true) {
     SplitK64Intervals<false>(counts, bands, peers, pitch, slot, start, rows,
-                           static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows)), spread && rows >= 4096, counts, {});
+                           static_cast<int32_t>(MulticoreMx::MxRowWaveCut(rows)), spread && int64_t{rows} >= int64_t{peers} * 2 * 64, counts, {});
 }
 
 // Recursively partition the source intervals. Keep the original owner and

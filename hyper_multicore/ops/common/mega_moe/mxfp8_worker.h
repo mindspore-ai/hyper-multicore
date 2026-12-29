@@ -47,6 +47,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t DIAGNOSTIC_IDX = EVENT_IDX + 1;
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
+#ifdef HMC_MX_INDEXED_FORWARD
+  // The ready mask limits on-stack sorting. Wider plans use the original queue.
+  static constexpr int kSlotCapacity = sizeof(uint16_t) * 8;
+  __aicore__ inline int FlowSlots() { return Launch()->experts / Launch()->ep; }
+  __aicore__ inline int FlowHome() { return Launch()->replica_operands; }
+#endif
+
 #ifdef HMC_MX_INDEXED_BACKWARD
   // Only the backward phase has a complete plan at launch. Forward starts
   // shared work while the route is still being computed.
@@ -281,14 +288,14 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline void OrderCombineSlots(const int32_t *tot, uint8_t *order) {
     int out_len = 0;
-    uint8_t non_empty[13];
+    uint8_t non_empty[kSlotCapacity];
     int n_ne = 0;
-    for (int s = 0; s < 13; ++s) {
+    for (int s = 0; s < FlowSlots(); ++s) {
       if (tot[s] > 0) non_empty[n_ne++] = static_cast<uint8_t>(s);
     }
     OrderByRows(non_empty, n_ne, tot, false);
     for (int i = 0; i < n_ne; ++i) order[out_len++] = non_empty[i];
-    for (int s = 0; s < 13; ++s) {
+    for (int s = 0; s < FlowSlots(); ++s) {
       if (tot[s] == 0) order[out_len++] = static_cast<uint8_t>(s);
     }
   }
@@ -298,9 +305,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     int32_t max_all_tot = 0;
     int32_t max_home_tot = 0;
     int max_home_slot = -1;
-    for (int s = 0; s < 13; ++s) {
+    for (int s = 0; s < FlowSlots(); ++s) {
       if (tot[s] > max_all_tot) max_all_tot = tot[s];
-      if (s < 8 && tot[s] > max_home_tot) {
+      if (s < FlowHome() && tot[s] > max_home_tot) {
         max_home_tot = tot[s];
         max_home_slot = s;
       }
@@ -309,16 +316,16 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         used[s] = true;
       }
     }
-    uint8_t primer_cands[8];
+    uint8_t primer_cands[kSlotCapacity];
     int n_primer = 0;
-    for (int s = 0; s < 8; ++s) {
+    for (int s = 0; s < FlowHome(); ++s) {
       if (!used[s] && s != max_home_slot) {
         primer_cands[n_primer++] = static_cast<uint8_t>(s);
       }
     }
     OrderByRows(primer_cands, n_primer, tot, true);
-    int32_t primer_target = (max_all_tot * 3) / 5;
-    if (primer_target < 4096) primer_target = 4096;
+    // Preserve the startup fraction, without imposing a minimum token count.
+    const int64_t primer_target = (int64_t{max_all_tot} * 3 + 4) / 5;
     int32_t primer_rows = 0;
     for (int i = 0; i < n_primer && primer_rows < primer_target; ++i) {
       const uint8_t s = primer_cands[i];
@@ -329,19 +336,20 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     return out_len;
   }
 
-  __aicore__ inline void ComputeJohnsonOrder(GM_ADDR wire, int pitch, uint32_t target_rank, uint8_t order[13],
+  __aicore__ inline void ComputeSlotOrder(GM_ADDR wire, int pitch, uint32_t target_rank, uint8_t order[kSlotCapacity],
                                              bool empty_first = true) {
-    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, 32 * 16);
+    const int stride = hyper_multicore::moe_route::Aligned(FlowSlots());
+    AscendC::LocalTensor<int32_t> data(AscendC::TPosition::VECCALC, 0, Launch()->ep * stride);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
     hyper_multicore::moe_route::LoadReplicaColumns(
-        data, wire, 3 + static_cast<int32_t>(target_rank) * 13, 32, pitch, 13);
+        data, wire, 3 + static_cast<int32_t>(target_rank) * FlowSlots(), Launch()->ep, pitch, FlowSlots());
     const auto raw = reinterpret_cast<const __ubuf__ int32_t *>(data.GetPhyAddr());
-    int32_t tot[13];
-    for (int s = 0; s < 13; ++s) {
+    int32_t tot[kSlotCapacity];
+    for (int s = 0; s < FlowSlots(); ++s) {
       int32_t sum = 0;
-      for (int src = 0; src < 32; ++src) {
-        sum += raw[src * 16 + s];
+      for (int src = 0; src < Launch()->ep; ++src) {
+        sum += raw[src * stride + s];
       }
       tot[s] = sum > 0 ? sum : 0;
     }
@@ -351,13 +359,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       OrderCombineSlots(tot, order);
       return;
     }
-    bool used[13] = {};
+    bool used[kSlotCapacity] = {};
     int out_len = OrderDispatchPrimer(tot, used, order);
     // Emit remaining HOME slots descending, then remaining GUEST slots descending.
     for (int group = 0; group < 2; ++group) {
-      const int lo = group == 0 ? 0 : 8;
-      const int hi = group == 0 ? 8 : 13;
-      uint8_t rest[8];
+      const int lo = group == 0 ? 0 : FlowHome();
+      const int hi = group == 0 ? FlowHome() : FlowSlots();
+      uint8_t rest[kSlotCapacity];
       int n_rest = 0;
       for (int s = lo; s < hi; ++s) {
         if (!used[s]) rest[n_rest++] = static_cast<uint8_t>(s);
@@ -372,176 +380,140 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline bool SortedDispatchEnabled(const WorkerQueue &view, uint32_t split) {
     const auto launch = Launch();
-    return launch->replica_operands == 8 && launch->route_event && launch->ep == 32 &&
-           launch->experts == 416 && view.stride == 1 && view.begin < split &&
+    return launch->ep > 1 && launch->experts % launch->ep == 0 && FlowHome() > 0 &&
+           FlowHome() < FlowSlots() && FlowSlots() <= kSlotCapacity && launch->route_event &&
+           static_cast<uint64_t>(launch->ep) * kSlotCapacity * sizeof(int32_t) <= MulticoreMx::MX_ROUTE_UB_BYTES &&
+           view.stride == 1 && view.begin < split &&
            worker_id_ % VECTOR_WORKER_STRIDE == 1;
   }
 
-  __aicore__ inline bool IsDispatchHead(const TaskDesc &desc) {
-    return desc.task_type == TaskType::TASK_SHMEM_PUT_MEM_SIGNAL && desc.dependent_event == 0 &&
-           desc.outputs[0].input_position != MulticoreMx::MX_FORWARD_COMBINE_OUTPUT;
+  __aicore__ inline bool SortableTransfer(const TaskDesc &desc, bool dispatch) {
+    constexpr uint32_t paired = static_cast<uint32_t>(ShmemTransferOptions::PAIR_LEADER) |
+                                static_cast<uint32_t>(ShmemTransferOptions::PAIR_FOLLOWER);
+    if (desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL || (desc.extra_value_1 & paired)) return false;
+    const bool combine = desc.outputs[0].input_position == MulticoreMx::MX_FORWARD_COMBINE_OUTPUT;
+    return dispatch ? !combine && desc.dependent_event == 0 : combine;
   }
 
-  __aicore__ inline bool DispatchLayout(const WorkerQueue &view, uint32_t split, uint32_t &frags,
-                                      uint32_t &peer, uint32_t &slot7) {
-    TaskDesc first_desc;
-    LoadTaskDescriptor(GetTaskIndex(view.begin), first_desc);
-    if (!IsDispatchHead(first_desc) || first_desc.task_split_num % 416 != 0) return false;
-    frags = first_desc.task_split_num / 416;
-    if (frags < 1 || frags > 2 || view.begin + 13 * frags > split) return false;
-    peer = (first_desc.task_index / frags) / 13;
-    if (peer >= 32 || first_desc.task_index % (13 * frags) != 0) return false;
-    TaskDesc probe;
-    LoadTaskDescriptor(GetTaskIndex(view.begin + 7 * frags), probe);
-    if (!IsDispatchHead(probe) || probe.task_split_num != first_desc.task_split_num) return false;
-    slot7 = (probe.task_index / frags) % 13;
-    return (probe.task_index / frags) / 13 == peer && probe.task_index % frags == 0 &&
-           (slot7 == 12 || slot7 == 7);
-  }
-
-  struct CombineSlots {
-    uint32_t start[13] = {};
-    uint8_t length[13] = {};
+  struct SlotRuns {
+    uint32_t start[kSlotCapacity] = {};
+    uint8_t length[kSlotCapacity] = {};
+    uint8_t order[kSlotCapacity] = {};
+    uint32_t count = 0;
+    uint32_t end = 0;
   };
 
-  __aicore__ inline bool BuildCombineSlots(CombineSlots &slots, uint32_t begin, uint32_t remaining,
-                                           uint32_t peer, uint32_t first, uint32_t frags,
-                                           const uint8_t *base_order) {
-    const uint32_t rank = Launch()->rank;
-    if (peer == rank) {
-      if (remaining == 6 * frags + 1 && first == base_order[7]) {
-        FillCombineSlots(slots, begin, frags, base_order, 7, 4);
-        return true;
-      }
-      if (remaining != 13 * frags + 1 || first != 0) return false;
-    } else {
-      if (first != 0) return false;
-      if (remaining != 13 * frags) {
-        // Partner lanes own the matching self-Combine immediately after each remote PUT.
-        const uint32_t partner = peer ^ rank;
-        if (partner < 4 || partner > 7) return false;
-        const uint32_t group = partner - 4;
-        if (remaining != (13U + (group < 3 ? 2U : 1U)) * frags) return false;
-        FillCombineSlots(slots, begin, frags, base_order, 0, group);
-        return true;
-      }
-    }
-    FillCombineSlots(slots, begin, frags, base_order, 0, 4);
-    return true;
-  }
-
-  __aicore__ inline void FillCombineSlots(CombineSlots &slots, uint32_t begin, uint32_t frags,
-                                         const uint8_t *order, int first, uint32_t partner_group) {
+  // Read a complete prefix before executing any of it. A slot may include
+  // a remote run plus the local run sharing the same dependency. Paired
+  // PUTs, mixed dependencies and interleaved runs retain their native order.
+  __aicore__ inline bool IndexPushRuns(SlotRuns &out, uint32_t begin, uint32_t split,
+                                      bool dispatch, uint32_t &peer) {
+    const auto launch = Launch();
+    const uint32_t width = FlowSlots();
     uint32_t cursor = begin;
-    for (int pos = first; pos < 13; ++pos) {
-      const uint8_t slot = order[pos];
-      const uint32_t length = slot < 7 && (slot & 3U) == partner_group ? 2U * frags : frags;
-      slots.start[slot] = cursor;
-      slots.length[slot] = static_cast<uint8_t>(length);
-      cursor += length;
+    while (cursor < split && (!dispatch || out.count < width)) {
+      TaskDesc head;
+      LoadTaskDescriptor(GetTaskIndex(cursor), head);
+      if (head.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) {
+        if (!dispatch && cursor + 1 == split && head.task_type == TaskType::TASK_TERMINATE) break;
+        return false;
+      }
+      if (!SortableTransfer(head, dispatch)) return false;
+      const uint32_t total = head.task_split_num;
+      if (!total || total % launch->experts != 0 || head.task_index >= total) return false;
+      const uint32_t parts = total / launch->experts;
+      const uint32_t edge = head.task_index / parts, target = edge / width, slot = edge % width;
+      if (parts > split - cursor || parts > UINT8_MAX || head.task_index % parts) return false;
+      if (dispatch && !out.count) peer = target;
+      if (target != peer && (dispatch || target != launch->rank)) return false;
+      const uint32_t prior = out.length[slot];
+      if (prior) {
+        if (dispatch || target != launch->rank || prior + parts > UINT8_MAX ||
+            out.start[slot] + prior != cursor) return false;
+        TaskDesc remote;
+        LoadTaskDescriptor(GetTaskIndex(out.start[slot]), remote);
+        if (remote.dependent_event != head.dependent_event || remote.trigger_event != head.trigger_event ||
+            remote.task_split_num != total || remote.task_index / parts / width == target) return false;
+      } else {
+        out.order[out.count++] = static_cast<uint8_t>(slot);
+        out.start[slot] = cursor;
+      }
+      for (uint32_t i = 1; i < parts; ++i) {
+        TaskDesc next;
+        LoadTaskDescriptor(GetTaskIndex(cursor + i), next);
+        if (!SortableTransfer(next, dispatch) || next.task_split_num != total ||
+            next.task_index != head.task_index + i || next.dependent_event != head.dependent_event ||
+            next.trigger_event != head.trigger_event) return false;
+      }
+      out.length[slot] = static_cast<uint8_t>(prior + parts);
+      cursor += parts;
     }
+    out.end = cursor;
+    return dispatch ? out.count == width : out.count > 0;
   }
 
-  __aicore__ inline void RunCombineSlots(const CombineSlots &slots, const uint8_t *cmb_order, DeviceDiagnosticMode mode,
+  __aicore__ inline void RunCombineSlots(const SlotRuns &slots, const uint8_t *cmb_order, DeviceDiagnosticMode mode,
                                         CycleTraceRecorder &recorder) {
-        TaskId slot_head_tid[13] = {};
-        uint16_t done_mask = 0;
-        int remaining = 0;
-        for (int s = 0; s < 13; ++s) {
-          if (slots.length[s] == 0) {
-            done_mask |= static_cast<uint16_t>(1U << s);
-          } else {
-            slot_head_tid[s] = GetTaskIndex(slots.start[s]);
-            ++remaining;
-          }
-        }
-    #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
-        constexpr int64_t kPollCycles = SYSTEM_CYCLES_PER_US;
-    #else
-        constexpr int64_t kPollCycles = EVENT_REFRESH_TIME_UNIT_CYCLES;
-    #endif
-        while (remaining > 0) {
-          bool progressed = false;
-          for (int i = 0; i < 13; ++i) {
-            const uint8_t s = cmb_order[i];
-            if (done_mask & static_cast<uint16_t>(1U << s)) continue;
-            if (IsQueuedTaskReady(slot_head_tid[s])) {
-              for (uint8_t k = 0; k < slots.length[s]; ++k) {
-                ExecuteTask(GetTaskIndex(slots.start[s] + k), mode, recorder);
-              }
-              done_mask |= static_cast<uint16_t>(1U << s);
-              --remaining;
-              progressed = true;
-              break;
-            }
-          }
-          if (!progressed) {
-            const int64_t until = AscendC::GetSystemCycle() + kPollCycles;
-            while (AscendC::GetSystemCycle() < until) {}
-          }
-        }
-  }
-
-  __aicore__ inline uint32_t TrySortedCombine(uint32_t comb_begin, uint32_t split, uint32_t peer, uint32_t frags,
-                                            const uint8_t *base_order, GM_ADDR wire, int pitch,
-                                            DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
-    const uint32_t rem = split - comb_begin;
-    if (rem == 0) return comb_begin;
-    TaskDesc comb_desc;
-    LoadTaskDescriptor(GetTaskIndex(comb_begin), comb_desc);
-    if (comb_desc.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL ||
-        comb_desc.outputs[0].input_position != MulticoreMx::MX_FORWARD_COMBINE_OUTPUT ||
-        comb_desc.task_split_num != 416U * frags ||
-        (comb_desc.extra_value_1 & 0xC0U) != 0 ||
-        (comb_desc.task_index % frags) != 0) {
-      return comb_begin;
+    TaskId slot_head_tid[kSlotCapacity] = {};
+    uint16_t done_mask = 0;
+    int remaining = 0;
+    for (int s = 0; s < FlowSlots(); ++s) {
+      if (slots.length[s] == 0) {
+        done_mask |= static_cast<uint16_t>(1U << s);
+      } else {
+        slot_head_tid[s] = GetTaskIndex(slots.start[s]);
+        ++remaining;
+      }
     }
-    const uint32_t c_slot0 = (comb_desc.task_index / frags) % 13;
-    CombineSlots slots;
-    if (!BuildCombineSlots(slots, comb_begin, rem, peer, c_slot0, frags, base_order)) return comb_begin;
-    const uint32_t rank = Launch()->rank;
-    uint8_t cmb_order[13];
-    ComputeJohnsonOrder(wire, pitch, rank, cmb_order, false);
-    RunCombineSlots(slots, cmb_order, mode, recorder);
-    // The local queue keeps its final termination task.
-    return split - static_cast<uint32_t>(peer == rank);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    constexpr int64_t kPollCycles = SYSTEM_CYCLES_PER_US;
+#else
+    constexpr int64_t kPollCycles = EVENT_REFRESH_TIME_UNIT_CYCLES;
+#endif
+    while (remaining > 0) {
+      bool progressed = false;
+      for (int i = 0; i < FlowSlots(); ++i) {
+        const uint8_t s = cmb_order[i];
+        if (done_mask & static_cast<uint16_t>(1U << s)) continue;
+        if (IsQueuedTaskReady(slot_head_tid[s])) {
+          for (uint32_t k = 0; k < slots.length[s]; ++k) {
+            ExecuteTask(GetTaskIndex(slots.start[s] + k), mode, recorder);
+          }
+          done_mask |= static_cast<uint16_t>(1U << s);
+          --remaining;
+          progressed = true;
+          break;
+        }
+      }
+      if (!progressed) {
+        const int64_t until = AscendC::GetSystemCycle() + kPollCycles;
+        while (AscendC::GetSystemCycle() < until) {}
+      }
+    }
   }
 
-  __aicore__ inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
+  __aicore__ __attribute__((always_inline)) inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
                                                   CycleTraceRecorder &recorder) {
     const auto launch = Launch();
     const bool sort_dsp = (launch->route_mask & MulticoreMx::MX_SORT_FWD_DISPATCH) != 0;
     const bool sort_cmb = (launch->route_mask & MulticoreMx::MX_SORT_FWD_COMBINE) != 0;
     if ((!sort_dsp && !sort_cmb) || !SortedDispatchEnabled(view, split)) return view.begin;
-    uint32_t frags = 0, peer = 0, slot7 = 0;
-    if (!DispatchLayout(view, split, frags, peer, slot7)) return view.begin;
-    static constexpr uint8_t kRotatedOrder[13] = {0, 1, 2, 3, 4, 5, 6, 12, 7, 8, 9, 10, 11};
-    static constexpr uint8_t kNaturalOrder[13] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    const uint8_t *base_order = (slot7 == 12) ? kRotatedOrder : kNaturalOrder;
-    TaskId slot_tids[13][2];
-    for (int pos = 0; pos < 13; ++pos) {
-      const uint8_t s = base_order[pos];
-      for (uint32_t f = 0; f < frags; ++f) {
-        slot_tids[s][f] = GetTaskIndex(view.begin + static_cast<uint32_t>(pos) * frags + f);
-      }
-    }
+    SlotRuns sends;
+    uint32_t peer = 0;
+    if (!IndexPushRuns(sends, view.begin, split, true, peer)) return view.begin;
     int pitch = 0;
     GM_ADDR wire = MulticoreMx::route::IndexedReplicaRoute::WireTable(launch, input_list[36], pitch);
-    uint8_t dsp_order[13];
-    if (sort_dsp) {
-      ComputeJohnsonOrder(wire, pitch, peer, dsp_order, true);
-    } else {
-      for (int i = 0; i < 13; ++i) dsp_order[i] = base_order[i];
+    if (sort_dsp) ComputeSlotOrder(wire, pitch, peer, sends.order, true);
+    for (uint32_t i = 0; i < sends.count; ++i) {
+      const uint32_t slot = sends.order[i];
+      for (uint32_t f = 0; f < sends.length[slot]; ++f)
+        ExecuteTask(GetTaskIndex(sends.start[slot] + f), mode, recorder);
     }
-    for (int i = 0; i < 13; ++i) {
-      const uint8_t s = dsp_order[i];
-      for (uint32_t f = 0; f < frags; ++f) {
-        ExecuteTask(slot_tids[s][f], mode, recorder);
-      }
-    }
-    const uint32_t comb_begin = view.begin + 13 * frags;
-    if (!sort_cmb) return comb_begin;
-    return TrySortedCombine(comb_begin, split, peer, frags, base_order, wire, pitch, mode, recorder);
+    SlotRuns returns;
+    if (!sort_cmb || !IndexPushRuns(returns, sends.end, split, false, peer)) return sends.end;
+    ComputeSlotOrder(wire, pitch, launch->rank, returns.order, false);
+    RunCombineSlots(returns, returns.order, mode, recorder);
+    return returns.end;
   }
 
   __aicore__ __attribute__((noinline)) void PrepareRoute(bool overlap_ready, bool profile,
@@ -712,13 +684,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) && defined(__DAV_CUBE__)
-  static constexpr uint32_t kSortedWaves = 4;
+  static constexpr uint32_t kSortedWaves = MulticoreMx::MX_GMM_WAVE_MAX;
 
   struct SortedProjection {
-    TaskId tasks[13][kSortedWaves] = {};
-    uint8_t count[13] = {};
-    uint8_t done[13] = {};
-    bool ready[5] = {};
+    TaskId tasks[kSlotCapacity][kSortedWaves] = {};
+    uint8_t count[kSlotCapacity] = {};
+    uint8_t done[kSlotCapacity] = {};
+    bool ready[kSlotCapacity] = {};
     uint64_t flags = 0;
   };
 
@@ -729,8 +701,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     TaskId shared_down = 0;
     bool shared_done = true;
     uint64_t epoch = 0;
-    int64_t rows[13] = {};
-    uint8_t order[13] = {};
+    int64_t rows[kSlotCapacity] = {};
+    uint8_t order[kSlotCapacity] = {};
   };
 
   __aicore__ inline bool FindSharedCube(const WorkerQueue &view, uint32_t split, SortedCube &cube) {
@@ -751,7 +723,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       TaskDesc task;
       LoadTaskDescriptor(tid, task);
       if (task.task_type != TaskType::TASK_MX_GMM) return false;
-      const uint32_t slot = (task.task_index / 32U) % 13U;
+      const uint32_t slot = (task.task_index / core_num) % FlowSlots();
       const uint32_t pos = task.inputs[1].input_position;
       if (pos == 5U || pos == 29U) {
         if (cube.up.count[slot] >= kSortedWaves) return false;
@@ -776,7 +748,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     cube.epoch = info->epoch;
     cube.up.flags = info->ready[0];
     cube.down.flags = info->ready[1];
-    return cube.epoch > 0 && cube.epoch <= INT32_MAX && info->home == 8 && info->slots == 5 &&
+    return cube.epoch > 0 && cube.epoch <= INT32_MAX && info->home == FlowHome() && info->slots == FlowSlots() - FlowHome() &&
            cube.up.flags != 0 && cube.down.flags != 0;
   }
 
@@ -806,9 +778,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   __aicore__ inline void OrderCubeSlots(int64_t *rows, uint8_t *cube_order) {
     AscendC::GlobalTensor<int64_t> groups;
-    groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(input_list[6]), 13);
+    groups.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(input_list[6]), FlowSlots());
     int64_t prev = 0;
-    for (int s = 0; s < 13; ++s) {
+    for (int s = 0; s < FlowSlots(); ++s) {
       AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                         AscendC::DcciDst::CACHELINE_OUT>(groups[s]);
       const int64_t cur = groups.GetValue(s);
@@ -816,9 +788,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       prev = cur;
     }
     int out_len = 0;
-    uint8_t non_empty[13];
+    uint8_t non_empty[kSlotCapacity];
     int n_ne = 0;
-    for (int s = 0; s < 13; ++s) {
+    for (int s = 0; s < FlowSlots(); ++s) {
       if (rows[s] == 0) cube_order[out_len++] = static_cast<uint8_t>(s);
       else non_empty[n_ne++] = static_cast<uint8_t>(s);
     }
@@ -840,8 +812,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (next >= projection.count[slot]) return UINT32_MAX;
     const TaskId tid = projection.tasks[slot][next];
     if (!IsQueuedTaskReady(tid)) return UINT32_MAX;
-    if (slot < 8 || cube.rows[slot] == 0) return tid;
-    const uint8_t guest = slot - 8;
+    if (slot < FlowHome() || cube.rows[slot] == 0) return tid;
+    const uint8_t guest = slot - FlowHome();
     if (!projection.ready[guest]) {
       projection.ready[guest] = MulticoreMx::IsMxWeightPartsReady(projection.flags, guest, cube.epoch);
     }
@@ -851,7 +823,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   __aicore__ inline TaskId PickCubeTask(SortedCube &cube, uint8_t &slot, bool &down, bool &shared) {
     shared = !cube.shared_done && IsQueuedTaskReady(cube.shared_down);
     if (shared) return cube.shared_down;
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < FlowSlots(); ++i) {
       slot = cube.order[i];
       TaskId tid = ReadyProjection(cube.down, slot, cube);
       if (tid != UINT32_MAX) {
@@ -895,12 +867,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     }
   }
 
-  __aicore__ inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
+  __aicore__ __attribute__((always_inline)) inline uint32_t RunCustomQueuePrefix(const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode,
                                                   CycleTraceRecorder &recorder) {
     const auto launch = Launch();
     if ((launch->route_mask & MulticoreMx::MX_SORT_FWD_CUBE) == 0 ||
-        launch->replica_operands != 8 || launch->route_event == 0 ||
-        launch->ep != 32 || launch->experts != 416 || view.stride != 1 || view.begin >= split) {
+        !launch->ep || launch->experts % launch->ep || !core_num || launch->cube_count != core_num ||
+        !launch->route_event || FlowHome() <= 0 || FlowSlots() <= FlowHome() || FlowSlots() > kSlotCapacity ||
+        launch->buffer_bytes[6] < FlowSlots() * sizeof(int64_t) || view.stride != 1 || view.begin >= split) {
       return view.begin;
     }
     SortedCube cube;

@@ -242,7 +242,13 @@ __aicore__ inline void RestoreTokenGradient(const Task &task, GM_ADDR *buffers,
   const uint64_t routes = launch->buffer_bytes[mapping] / sizeof(int32_t);
   const uint64_t rows = RestoredRows(routes, top_k, hidden, launch->buffer_bytes[output]);
   const uint64_t worker = task.task_index, workers = task.task_split_num;
-  const auto part = PartitionRestoreRows(rows, worker, workers, launch->reduction_span && launch->cube_count == 32);
+  // RestoreDx stores descriptors per active lane in extra_value_1. Flat queues use one.
+  const uint32_t multiplicity = task.extra_value_1;
+  if (!multiplicity || workers % multiplicity || worker >= workers) {
+    AscendC::Trap();
+    return;
+  }
+  const auto part = PartitionRestoreRows(rows, worker, workers, multiplicity);
   const uint64_t first = part.first, length = part.length;
   if (length == 0) return;
   auto input = buffers[task.inputs[0].input_position];
