@@ -38,7 +38,7 @@ enum class ReplicaPacking { Chunk, Fill, Excess };
 template <class Tensor>
 struct ReplicaCapacityPlan {
     Tensor ids, begin, end;
-    int32_t peers, home, slots;
+    int32_t peers = 0, home = 0, slots = 0;
 
     HMC_MOE_INLINE void Clear() {
         for (int32_t i = 0; i < peers * slots; ++i) {

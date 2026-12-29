@@ -255,6 +255,17 @@ __aicore__ inline bool TryBalance(ReplicaCapacityPlan<LocalTensor<int32_t>> plan
     return balance.Build(totals, access, target < limit ? static_cast<int32_t>(target) : limit);
 }
 
+__aicore__ inline int64_t LoadReplicaTotals(LocalTensor<int32_t> totals, GM_ADDR reduced, int32_t experts,
+                                             int32_t peers, int32_t source_cap, int32_t top_k) {
+    // Every source is checked by the rendering pass. Until then, bound
+    // the sum so even a malformed wire cannot overflow an owner load.
+    Load(totals, reduced, experts);
+    int64_t sum = 0;
+    for (int32_t e = 0; e < experts; ++e) sum += totals.GetValue(e);
+    if (sum > static_cast<int64_t>(peers) * source_cap * top_k) AscendC::Trap();
+    return sum;
+}
+
 template <bool Indexed = false>
 __aicore__ inline void DecideReplicaPlan(
     GM_ADDR node_ids, GM_ADDR mte_edges, GM_ADDR copy_table, GM_ADDR local_map,
@@ -275,12 +286,7 @@ __aicore__ inline void DecideReplicaPlan(
 
     Load(nodes, node_ids, peers);
     Load(access, mte_edges, peers * peers);
-    // Every source is checked by the rendering pass. Until then, bound
-    // the sum so even a malformed wire cannot overflow an owner load.
-    Load(totals, reduced, experts);
-    int64_t sum = 0;
-    for (int32_t e = 0; e < experts; ++e) sum += totals.GetValue(e);
-    if (sum > static_cast<int64_t>(peers) * source_cap * top_k) AscendC::Trap();
+    const int64_t sum = LoadReplicaTotals(totals, reduced, experts, peers, source_cap, top_k);
     for (int32_t peer = 0; peer < peers; ++peer) copies.SetValue(peer, -1);
     const int32_t count = peers * slots, pitch = Aligned(count);
     const auto ids = copies[peer_stride];

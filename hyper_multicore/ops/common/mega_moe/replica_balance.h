@@ -11,7 +11,7 @@ namespace hyper_multicore::moe_route {
 template <class Tensor>
 struct ReplicaBalance {
     Tensor retained, loads, used;
-    ReplicaCapacityPlan<Tensor> plan;
+    ReplicaCapacityPlan<Tensor> plan{};
 
     HMC_MOE_INLINE int32_t Coldest(int32_t owner, Tensor access, int32_t target) const {
         int32_t guest = -1;

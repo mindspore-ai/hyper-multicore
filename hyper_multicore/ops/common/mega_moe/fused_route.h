@@ -400,9 +400,9 @@ struct LocalRoute {
   GM_ADDR *args;
   Global mapping, records, order;
   GM_ADDR ranges = nullptr;
-  int lane, workers, slots, span, experts, topk, count_bytes;
-  int runs, pitch;
-  bool wide, cache;
+  int lane, workers, slots, span = 0, experts, topk, count_bytes;
+  int runs = 0, pitch = 0;
+  bool wide, cache = false;
   Local hist, within, base;
 
   __aicore__ inline LocalRoute(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch, int index, int lanes)

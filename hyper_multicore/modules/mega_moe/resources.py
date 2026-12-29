@@ -95,15 +95,20 @@ def _require_device_route_ops(ordered, top_k):
         raise RuntimeError(f"The loaded artifact lacks ordered Top-{top_k} replica reduction")
 
 
+def _require_indexed_replica(spec):
+    """Mapped peers and UDMA have distinct edge providers."""
+    if moe_transport.uses_mte_indexing(spec):
+        # The mapped worker advertises its own capability in _initial_plan.
+        return
+    edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
+    if edges_op is None or not edges_op():
+        raise RuntimeError("The loaded A5 staged worker lacks device replica edge support")
+
+
 def _require_device_replica(spec, bf16_partials, slots):
     """Check the selected executor before asymmetric publication."""
     if uses_staged_graph(spec.graph_kind):
-        if moe_transport.uses_mte_indexing(spec):
-            # The mapped worker advertises its own capability in _initial_plan.
-            return
-        edges_op = getattr(torch.ops.hyper_multicore, "mega_moe_mxfp8_device_edges", None)
-        if edges_op is None or not edges_op():
-            raise RuntimeError("The loaded A5 staged worker lacks device replica edge support")
+        _require_indexed_replica(spec)
         return
     if spec.architecture == 3510 and spec.partial_weight_grad_dtype != "float32":
         raise ValueError("Ascend950 BF16 HotReplica requires float32 partial weight gradients")

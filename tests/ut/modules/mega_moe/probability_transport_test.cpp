@@ -185,6 +185,13 @@ void CheckPlanes(const float *probabilities, bool weighted, int first, int eleme
   }
 }
 
+void CheckTokenPull(const std::vector<CopyCall> &transfers, bool weighted, int elements) {
+  assert(transfers.size() == (weighted ? 2U : 1U));
+  assert(transfers.back().peer == 1);
+  assert(transfers.back().elements == elements);
+  assert(transfers.back().burst_bytes == 4 * 1024);
+}
+
 void CheckTransfer(bool weighted, bool runtime_rows, int32_t size, int start, int elements, bool push = false) {
   using namespace MulticoreRuntime;  // NOLINT(build/namespaces)
   uint16_t source[64], destination[64];
@@ -233,10 +240,7 @@ void CheckTransfer(bool weighted, bool runtime_rows, int32_t size, int start, in
     assert(destination[20] == 0);
     return;
   }
-  assert(calls.size() == (weighted ? 2U : 1U));
-  assert(calls.back().peer == 1);
-  assert(calls.back().elements == elements);
-  assert(calls.back().burst_bytes == 4 * 1024);
+  CheckTokenPull(calls, weighted, elements);
   for (int index = 0; index < elements; ++index) {
     assert(destination[destination_offset + start + index] == source[source_offset + start + index]);
   }

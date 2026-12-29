@@ -67,7 +67,7 @@ class SharedBackwardStage(str, Enum):
 _SHARED_EXPERT_EVENTS = 1 + len(SharedBackwardStage) + 4
 
 
-def is_indexed_bf16(spec) -> bool:
+def is_indexed_bf16(spec: MegaMoeSpec) -> bool:
     """Older MX graph plans without an explicit precision use packed operands."""
     return getattr(spec, "fuse_token_permute", False) and not operands(spec).uses_scales
 
@@ -298,10 +298,8 @@ def _bind_ep_rank(ep_group, ep_size: int) -> int:
     return rank_id
 
 
-def _bind_execution_options(specification: Mapping[str, Any], architecture: int):
-    """Validate architecture-dependent activation, transport and scheduler choices."""
-    forward_schedule = specification.get("forward_schedule")
-    backward_schedule = specification.get("backward_schedule")
+def _bind_activation(specification: Mapping[str, Any], architecture: int):
+    """Check the activation on the bound processor before selecting a transport."""
     activation = specification["activation_parameters"]
     if isinstance(activation, SiTUGLUParameters):
         if architecture not in (2201, 3510):
@@ -309,11 +307,24 @@ def _bind_execution_options(specification: Mapping[str, Any], architecture: int)
         activation.validate_bf16()
         if specification["intermediate_size"] % 16:
             raise ValueError("SiTUGLU intermediate_size must be a multiple of 16")
+    return activation
+
+
+def _initial_transport(specification: Mapping[str, Any], architecture: int) -> str | None:
+    """Resolve mapped indexed transport before sizing the bank or acquiring SHMEM."""
     transport_engine = specification.get("transport_engine", "mte")
     if (architecture == 2201 and transport_engine is None and specification.get("precision") == "bf16"
             and specification.get("fuse_token_permute")):
-        # Size the 910C indexed bank for mapped peers before SHMEM is acquired.
-        transport_engine = "mte"
+        return "mte"
+    return transport_engine
+
+
+def _bind_execution_options(specification: Mapping[str, Any], architecture: int):
+    """Validate architecture-dependent activation, transport and scheduler choices."""
+    forward_schedule = specification.get("forward_schedule")
+    backward_schedule = specification.get("backward_schedule")
+    activation = _bind_activation(specification, architecture)
+    transport_engine = _initial_transport(specification, architecture)
     indexed = specification.get("fuse_token_permute") and indexed_features(
         architecture, transport_engine, specification.get("precision"))
     if architecture != 3510 and not indexed and (forward_schedule is not None or backward_schedule is not None):

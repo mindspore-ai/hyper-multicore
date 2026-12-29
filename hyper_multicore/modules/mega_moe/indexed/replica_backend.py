@@ -1,7 +1,23 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """MX experts reuse the managed MoE lifecycle and precision-independent transport."""
+from __future__ import annotations
+
 from collections.abc import Callable
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from ..transport import replica_striping
 from .autograd import execute_mxfp8_experts
@@ -12,6 +28,13 @@ from .replica_execution import MXFP8Execution
 from .replica_graph import build_mxfp8_runtime
 from .replica_input_pipeline import fuse_replica_input_replay
 
+if TYPE_CHECKING:
+    import torch
+    from ..module import MegaMoeExperts
+    from ..route import PreparedTopKRoute
+    from .shared_expert import SharedMatmulTilings
+    from .weights import MXFP8ForwardWeights
+
 
 __all__ = ["Resources", "forward", "prepare_weights", "prepare_shared_weights", "prepare_shared_tilings"]
 
@@ -19,8 +42,12 @@ __all__ = ["Resources", "forward", "prepare_weights", "prepare_shared_weights", 
 class Resources(RoutedResources):
     """Cache the FIFO plans for the physical home and guest slots."""
 
-    def plan_for_capacity(self, capacity, device, *, tokens=None, shared_tilings=None, retain_backward=True,
-                          route_experts=None, row_only_input=False, packed_input=False, guest_bands=False):
+    def plan_for_capacity(
+        self, capacity: int, device: torch.device, *, tokens: int | None = None,
+        shared_tilings: SharedMatmulTilings | None = None, retain_backward: bool = True,
+        route_experts: int | None = None, row_only_input: bool = False, packed_input: bool = False,
+        guest_bands: bool = False,
+    ) -> _MXFP8Plan:
         """Select capacity and format without caching placement contents."""
         tokens = self.spec.local_num_tokens if tokens is None else tokens
         if tokens > self._token_capacity:
@@ -55,9 +82,15 @@ class Resources(RoutedResources):
         return self._plans[key]
 
 
-def forward(module, hidden_states, hidden_flat, topk_ids, topk_weights, weights, resources, route, *,
-            shared_weights=None, shared_tilings=None,
-            weight_grad_buffers: Callable | None = None, routed_up_offload: Callable | None = None):
+def forward(
+    module: MegaMoeExperts, hidden_states: torch.Tensor, hidden_flat: torch.Tensor,
+    topk_ids: torch.Tensor, topk_weights: torch.Tensor, weights: MXFP8ForwardWeights,
+    resources: Resources, route: PreparedTopKRoute, *,
+    shared_weights: MXFP8ForwardWeights | None = None,
+    shared_tilings: SharedMatmulTilings | None = None,
+    weight_grad_buffers: Callable | None = None,
+    routed_up_offload: Callable | None = None,
+) -> torch.Tensor:
     """Launch MX experts over the route already prepared by the frontend."""
     del hidden_flat, topk_ids
     execution = MXFP8Execution(resources, route.weight_binding, module.nograd_no_clone, shared_tilings)

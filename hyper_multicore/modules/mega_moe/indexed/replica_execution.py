@@ -1,7 +1,20 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Orchestrate native MX expert graphs without retaining gathered weight views."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -17,6 +30,10 @@ from .launch import _require_mxfp8_capability
 from .weights import MXFP8PhysicalWeight
 from ..capabilities import supports_top8
 from ..route import PreparedTopKRoute
+
+if TYPE_CHECKING:
+    from ..hot_replica.mx_adapter import MXBindings
+    from .shared_expert import SharedMatmulTilings
 
 
 def _can_use_top8(spec, rows: torch.Tensor, mapping: torch.Tensor) -> bool:
@@ -40,7 +57,9 @@ class MXFP8Execution(RoutedExecution):
 
     replica = True
 
-    def __init__(self, resources: Any, binding, nograd_no_clone: bool, shared_tilings=None) -> None:
+    def __init__(self, resources: Any, binding: "MXBindings", nograd_no_clone: bool,
+                 shared_tilings: "SharedMatmulTilings | None" = None) -> None:
+        """Bind the current placement without taking ownership of expert weights."""
         super().__init__(resources, nograd_no_clone=nograd_no_clone, shared_tilings=shared_tilings)
         self.binding = binding
         self.placement = binding.placement

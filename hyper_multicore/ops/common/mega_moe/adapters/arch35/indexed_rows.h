@@ -26,7 +26,7 @@ struct IndexedRows {
   GM_ADDR output;
   GM_ADDR input;
   AscendC::LocalTensor<uint32_t> records;
-  uint32_t row_bytes;
+  uint32_t row_bytes = 0;
 
   __aicore__ inline plane::UdmaSpan operator()(uint32_t row, uint32_t limit) const {
     const uint32_t token = records.GetValue(RecordWords * row);

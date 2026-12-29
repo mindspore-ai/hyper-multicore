@@ -13,10 +13,18 @@
 # limitations under the License.
 # ============================================================================
 """Descriptor relocation for input replay in indexed graphs."""
+from typing import TYPE_CHECKING
+
+from hyper_multicore.scheduler.config import RuntimeConfigC
 from hyper_multicore.scheduler.runtime import allocate_runtime_config
 
+if TYPE_CHECKING:
+    from ..spec import MegaMoeSpec
 
-def extend_backward_config(old, spec, back_ranges, ranges):
+
+def extend_backward_config(
+    old: RuntimeConfigC, spec: "MegaMoeSpec", back_ranges: dict[str, range], ranges: dict[str, range],
+) -> tuple[RuntimeConfigC, dict[int, int]]:
     """Remap the lowered tasks and retain the original termination and handshake events."""
     main_ids = {before: after for name, ids in back_ranges.items() for before, after in zip(ids, ranges[name])}
     end = sum(map(len, ranges.values()))

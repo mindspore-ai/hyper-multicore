@@ -39,8 +39,9 @@ from hyper_multicore.experimental import (
     PlacementRequest,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.native import load_bridge, load_native_extension
-from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement
+from hyper_multicore.modules.mega_moe.hot_replica.bf16.resources import DeviceBF16Placement, ExpertWeightBinding
 from hyper_multicore.modules.mega_moe.hot_replica.checkpoint import ReplayCheckpoint
+from hyper_multicore.modules.mega_moe.hot_replica.placement import _LoweredPlacement
 from tests.torch._test_mega_moe_device_route import _reject_route_readback
 from tests.common.multicore._mega_moe_utils import capture_bf16_weight_grads
 
@@ -51,7 +52,8 @@ def _capture_placements():
     original = DeviceBF16Placement.bind_device
     placements = []
 
-    def bind(self, placement, bands, moon):
+    def bind(self: DeviceBF16Placement, placement: _LoweredPlacement, bands: bool, moon: bool) -> ExpertWeightBinding:
+        """Keep the placement while using the original binding and publication path."""
         placements.append(placement)
         return original(self, placement, bands, moon)
 

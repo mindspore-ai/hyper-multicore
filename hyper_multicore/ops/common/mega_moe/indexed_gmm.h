@@ -107,15 +107,15 @@ __aicore__ inline MxGmmDescriptor ResolveMxGmmTask(const Task& task, GM_ADDR* in
 __aicore__ inline void WaitMxWeightParts(uint64_t base, uint64_t slot, uint64_t epoch);
 
 struct MxGmmRowBinding {
-  MxGmmDescriptor geometry;
-  MxGmmBuffers roots;
-  uint64_t expert_weight_bytes;
-  uint32_t columns;
-  uint32_t home;
-  GM_ADDR guest;
-  GM_ADDR guest_scale;
-  uint64_t ready, epoch;
-  bool bf16;
+  MxGmmDescriptor geometry{};
+  MxGmmBuffers roots{};
+  uint64_t expert_weight_bytes = 0;
+  uint32_t columns = 0;
+  uint32_t home = 0;
+  GM_ADDR guest = nullptr;
+  GM_ADDR guest_scale = nullptr;
+  uint64_t ready = 0, epoch = 0;
+  bool bf16 = false;
 
   __aicore__ inline MxGmmBuffers Slice(uint32_t expert, uint32_t row) const {
     const uint64_t x = static_cast<uint64_t>(row) * geometry.k;

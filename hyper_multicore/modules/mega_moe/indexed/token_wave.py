@@ -101,7 +101,7 @@ def token_wave_dispatch_table(cfg, spec: MegaMoeSpec, dispatch_task: int, fragme
 
 
 def token_wave_storage_bytes(descriptor: bytes, local_experts: int, cubes: int, ep: int, *,
-                             architecture=None) -> int:
+                             architecture: int | None = None) -> int:
     """Size the invocation storage described by WaveStorage in mx_token_wave.h."""
     return _storage_bytes(_WAVE_PLAN.unpack_from(descriptor)[4], local_experts, cubes, ep, architecture)
 

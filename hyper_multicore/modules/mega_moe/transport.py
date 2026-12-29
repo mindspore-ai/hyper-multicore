@@ -312,19 +312,19 @@ REPLICA_STRIPE = (1 << 7) | (1 << 9)
 _SECOND_TOKEN_QUEUE = 5
 
 
-def require_scaled_arch(spec):
+def require_scaled_arch(spec: MegaMoeSpec) -> None:
     """Validate packed operands even when indexing is off."""
     if spec.architecture != 3510:
         raise ValueError("MXFP8 experts require NPU_ARCH=3510")
 
 
-def require_wave_transport(spec):
+def require_wave_transport(spec: MegaMoeSpec) -> None:
     """Wave rows require a native indexed provider."""
     if spec.transport_engine != 'udma' and not uses_mte_indexing(spec):
         raise ValueError('token_wave requires UDMA or mapped indexed BF16')
 
 
-def require_packed_replica(spec):
+def require_packed_replica(spec: MegaMoeSpec) -> None:
     """The separate packed layout has a dedicated transfer protocol."""
     if (spec.architecture != 3510 or spec.transport_engine != 'udma'
             or not spec.device_replica_planner or (spec.route_mode != "exact" and spec.max_receive_rows is None)
@@ -332,23 +332,23 @@ def require_packed_replica(spec):
         raise ValueError("MX replicas require Ascend950 UDMA with FP32 TN outputs")
 
 
-def replay_transfer_flags(dispatch_flags):
+def replay_transfer_flags(dispatch_flags: int) -> int:
     """Replay inherits only its Dispatch task's data-plane selection."""
     return dispatch_flags & _DUAL_UDMA
 
 
-def replica_striping(spec):
+def replica_striping(spec: MegaMoeSpec) -> bool:
     """Inspect queue availability only after acquiring the UDMA runtime."""
     return (spec.transport_engine == 'udma'
             and shmem.debug_state()['config']['udma_qp_count'] > _SECOND_TOKEN_QUEUE)
 
 
-def record_striping(cfg):
+def record_striping(cfg: RuntimeConfigC) -> None:
     """Expose the actual second queue of a striped replica transfer."""
     cfg.schedule_info.update(mx_put='stripe', mx_second_qp=_SECOND_TOKEN_QUEUE)
 
 
-def transport_schedule(spec, *, single=False):
+def transport_schedule(spec: MegaMoeSpec, *, single: bool = False) -> str:
     """Describe the transport actually bound to this graph."""
     if spec.transport_engine == 'mte':
         return f'{spec.schedule_policy}/MTE'

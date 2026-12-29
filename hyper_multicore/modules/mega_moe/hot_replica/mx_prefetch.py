@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Lease phase-current MX guest weight buffers during projection prefetch."""
 from __future__ import annotations
 
@@ -13,6 +25,7 @@ from hyper_multicore.torch import ops as multicore_ops
 
 if TYPE_CHECKING:
     from ..indexed.weights import MXFP8PhysicalWeight
+    from .mx_gradient import MXGradientPool
     from .placement import _LoweredPlacement
 
 
@@ -36,7 +49,8 @@ def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copie
 class MXDeviceWeightPrefetch:
     """Describe phase-current weights for the fused MTE helpers."""
 
-    def __init__(self, pool):
+    def __init__(self, pool: MXGradientPool) -> None:
+        """Track completion of readers sharing the gradient pool during weight publication."""
         self.pool = pool
         self.epoch = 0
         self.generation = -1
@@ -48,11 +62,12 @@ class MXDeviceWeightPrefetch:
         self.leased = False
 
     @property
-    def flags_bytes(self):
+    def flags_bytes(self) -> int:
+        """Reserve one cache line per helper or rank and guest slot."""
         pool = self.pool
         return (2 * MX_WEIGHT_HELPERS + pool.ranks) * pool.guest_slots * 64
 
-    def wait_for_release(self):
+    def wait_for_release(self) -> None:
         """Drain the last readers before freeing or replacing the symmetric bank."""
         if self.leased:
             raise RuntimeError("Cannot close MX device guest buffers during a weight lease")

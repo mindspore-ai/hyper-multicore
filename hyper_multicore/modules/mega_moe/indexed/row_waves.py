@@ -1,9 +1,30 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Split independent M rows while preserving the physical expert and full TN fences."""
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN, TaskDescC, TaskType
 from hyper_multicore.tasks.utils import advance_tsv_cube_only, advance_tsv_vector_only
+
+if TYPE_CHECKING:
+    from hyper_multicore.scheduler.config import RuntimeConfigC, TaskSplitValue
+    from hyper_multicore.scheduler.graph import OperatorNode
+    from ..spec import MegaMoeSpec
 
 
 def _pair(records, index, vector):
@@ -33,7 +54,10 @@ def _band_events(cfg, values, home_output):
     return waves, guest, output
 
 
-def expand_row_waves(cfg, op, values, stage, records, *, backward, home_output):
+def expand_row_waves(
+    cfg: RuntimeConfigC, op: OperatorNode, values: TaskSplitValue, stage: int, records: list, *,
+    backward: bool, home_output: bool,
+) -> None:
     """Use separate per-half projection and activation events. Join on the last projection."""
     vector = stage in (-1, 1)
     experts = values.single_rank_expert_num
@@ -77,7 +101,9 @@ def expand_row_waves(cfg, op, values, stage, records, *, backward, home_output):
         output.split_num = op.task_num
 
 
-def bind_guest_bands(cfg, op, values, *, home_output):
+def bind_guest_bands(
+    cfg: RuntimeConfigC, op: OperatorNode, values: TaskSplitValue, *, home_output: bool,
+) -> None:
     """Route two guest pieces with distinct rendezvous and the original QP0 owner."""
     local, peers = values.single_rank_expert_num, values.ep
     _, extra, output_events = _band_events(cfg, values, home_output)
@@ -115,7 +141,7 @@ def bind_guest_bands(cfg, op, values, *, home_output):
     op.task_num += peers
 
 
-def add_dispatch_tails(cfg, op, values, width):
+def add_dispatch_tails(cfg: RuntimeConfigC, op: OperatorNode, values: TaskSplitValue, width: int) -> None:
     """Split early home slots on remote peers only, keeping both halves on the same FIFO."""
     peers, local = values.ep, values.single_rank_expert_num
     start = values.pre_task_num - op.task_num
@@ -137,7 +163,7 @@ def add_dispatch_tails(cfg, op, values, width):
     op.task_num += count
 
 
-def order_dispatch_tails(cfg, spec, width):
+def order_dispatch_tails(cfg: RuntimeConfigC, spec: MegaMoeSpec, width: int) -> None:
     """RATR already placed the early heads first. Insert their tails before later slots."""
     peers = spec.ep_size
     pos = width * peers
@@ -147,7 +173,9 @@ def order_dispatch_tails(cfg, spec, width):
     ids[pos:end] = ids[tail:end] + ids[pos:tail]
 
 
-def stripe_local_bands(cfg, op, values, rows, stripes):
+def stripe_local_bands(
+    cfg: RuntimeConfigC, op: OperatorNode, values: TaskSplitValue, rows: int, stripes: int,
+) -> None:
     """Partition each local transfer, including the appended guest band, in whole rows."""
     local, rank = values.single_rank_expert_num, values.rank_id
     base = values.pre_task_num - op.task_num
@@ -195,7 +223,7 @@ def _remote_combine_slot(task, size_port, spec, lane, schedule):
     return peer, local if idx >= peers * local else slot
 
 
-def group_combine_credits(cfg, spec, *, forward):
+def group_combine_credits(cfg: RuntimeConfigC, spec: MegaMoeSpec, *, forward: bool) -> None:
     """One remote termination ADD after the last put on each sender."""
     peers, local = spec.ep_size, spec.local_experts
     moves = {p: [] for p in range(peers) if p != spec.rank_id}

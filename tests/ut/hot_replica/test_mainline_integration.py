@@ -558,7 +558,8 @@ def test_exact_geometry_preserves_participation_votes(flag, tokens, exc, text):
     spec = SimpleNamespace(rank_id=0, ep_size=2, hidden_size=256, local_experts=1, auto_tokens=True, top_k=1)
     gathered = torch.tensor([[0, 2, 0, 1, 1], [0, tokens, flag, tokens // 2, tokens // 2]], dtype=torch.int32)
 
-    def prepare(wire, *_args):
+    def prepare(wire: torch.Tensor, *_args: object) -> tuple[torch.Tensor]:
+        """Check that the vote flags were validated before invoking the device planner."""
         assert not wire[:, 2].any()
         return (wire.clone(),)
 

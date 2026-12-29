@@ -367,14 +367,12 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
   }
 
-  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
-                                          CycleTraceRecorder *recorder) {
-    const auto launch = Launch();
-    CheckTaskOperands(task, launch->buffer_count);
+#ifdef __DAV_CUBE__
+  __aicore__ inline void ExecuteCubeTask(const TaskDesc &task,
+                                        const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     switch (task.task_type) {
       case TaskType::TASK_TERMINATE:
       case TaskType::TASK_BEGIN_TASK_GRAPH: break;
-#ifdef __DAV_CUBE__
       case TaskType::TASK_MX_GMM: MulticoreMx::ExecuteMxGmmTask(task, input_list, launch); break;
       case TaskType::TASK_MX_BMM:
         MulticoreMx::ExecuteMxBmmTask(task, input_list, launch); break;
@@ -382,7 +380,21 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       case TaskType::TASK_MX_BMM_PARTIAL:
         MulticoreMx::ExecuteMxStreamKTask(task, input_list, launch); break;
 #endif
+      default: AscendC::Trap();
+    }
+  }
+#endif
+
+  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
+                                          CycleTraceRecorder *recorder) {
+    const auto launch = Launch();
+    CheckTaskOperands(task, launch->buffer_count);
+#ifdef __DAV_CUBE__
+    ExecuteCubeTask(task, launch);
 #else
+    switch (task.task_type) {
+      case TaskType::TASK_TERMINATE:
+      case TaskType::TASK_BEGIN_TASK_GRAPH: break;
       case TaskType::TASK_MX_RESTORE_DX: RestoreInputGradient(task, launch); break;
       case TaskType::TASK_MX_WRITE_WEIGHT_GRAD: WriteWeightGradient(task, launch); break;
 #if HMC_INDEXED_SCALED
@@ -398,9 +410,9 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         ExecuteExpertTransfer(task, task_id, owner_id, launch, recorder);
         break;
       }
-#endif
       default: AscendC::Trap();
     }
+#endif
   }
 
  private:
@@ -1469,15 +1481,20 @@ __aicore__ inline void ValidateMxMoeUnpermute(const __gm__ MulticoreMx::MxLaunch
   }
 }
 
-__aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
-    GM_ADDR runtime, uint32_t operands, bool indexed) {
-  const bool wave = launch->wave_buffer != 0;
+__aicore__ inline void CheckMxFormatVersion(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+                                             bool indexed, bool wave) {
   const bool bf16 = launch->magic == MulticoreMx::INDEXED_BF16_MAGIC;
   if (!MulticoreRuntime::IndexedArch::kScaled && !bf16) AscendC::Trap();
   if (bf16 && (!indexed || launch->source_quant_event || launch->replay_slot)) AscendC::Trap();
   if ((!bf16 && launch->magic != MulticoreMx::MX_LAUNCH_MAGIC) ||
-      (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION)) ||
-      launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
+      (!indexed && launch->version != (wave ? 2U : MulticoreMx::MX_LAUNCH_VERSION))) AscendC::Trap();
+}
+
+__aicore__ inline void ValidateMxMoeLayout(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
+    GM_ADDR runtime, uint32_t operands, bool indexed) {
+  const bool wave = launch->wave_buffer != 0;
+  CheckMxFormatVersion(launch, indexed, wave);
+  if (launch->buffer_count == 0 || launch->buffer_count > MulticoreMx::MX_BUFFER_LIMIT ||
       (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
@@ -1557,6 +1574,11 @@ __aicore__ inline void ValidateMxMoeLaunch(const __gm__ MulticoreMx::MxLaunchDes
   ValidateMxMoeUnpermute<Backward>(launch, operands, indexed, forward_tail);
 }
 
+__aicore__ inline void ReadTokenWavePlan(MulticoreMx::TokenWavePlan &plan, const __gm__ uint32_t *bytes) {
+  auto words_out = reinterpret_cast<uint32_t *>(&plan);
+  for (uint32_t i = 0; i < sizeof(plan) / sizeof(uint32_t); ++i) words_out[i] = bytes[i];
+}
+
 template <bool Backward>
 __aicore__ inline void RunMxMoeTokenWave(MulticoreRuntime::MxTaskWorker &worker,
     const __gm__ MulticoreMx::MxLaunchDescriptor *launch, GM_ADDR *inputs) {
@@ -1569,8 +1591,7 @@ __aicore__ inline void RunMxMoeTokenWave(MulticoreRuntime::MxTaskWorker &worker,
   if (launch->buffer_bytes[slot] < sizeof(TokenWavePlan)) AscendC::Trap();
   auto bytes = reinterpret_cast<__gm__ uint32_t *>(inputs[slot]);
   TokenWavePlan plan{};
-  auto words_out = reinterpret_cast<uint32_t *>(&plan);
-  for (uint32_t i = 0; i < sizeof(TokenWavePlan) / sizeof(uint32_t); ++i) words_out[i] = bytes[i];
+  ReadTokenWavePlan(plan, bytes);
   const uint32_t experts = launch->experts / launch->ep;
   const uint64_t dispatch_words = WaveDispatchQueueWords(experts, launch->cube_count);
   if (!IsTokenWavePlanValid(plan) || launch->cube_count <= 0 || launch->cube_count > UINT32_MAX ||

@@ -165,6 +165,14 @@ __aicore__ inline void SendMxProjections(const MxWeightBatch &batch, bool backwa
   }
 }
 
+__aicore__ inline bool HasMxWeightPacket(const __gm__ MxLaunchDescriptor *launch, bool indexed, bool backward,
+                                         uint32_t port) {
+  if (!indexed && !backward && !HasMxReplicaTail(MxReplicaOperandCount(launch), kMxForwardWeightPort)) return false;
+  if (IsMxDeviceWeight(launch->buffer_bytes[port], port)) return true;
+  if (indexed) AscendC::Trap();
+  return false;
+}
+
 __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ MxLaunchDescriptor *launch,
                                                uint32_t worker, bool indexed_backward = false) {
   constexpr uint32_t width = kMxReplicaHelpers;
@@ -174,12 +182,8 @@ __aicore__ inline void PrefetchMxReplicaWeights(GM_ADDR *inputs, const __gm__ Mx
   const bool indexed = launch->version != MX_REPLICA_VERSION;
   const bool backward = indexed ? indexed_backward :
                         HasMxReplicaTail(MxReplicaOperandCount(launch), kMxBackwardReturnPort);
-  if (!indexed && !backward && !HasMxReplicaTail(MxReplicaOperandCount(launch), kMxForwardWeightPort)) return;
   const uint32_t port = (backward ? kMxBackwardWeightPort : kMxForwardWeightPort) + (indexed ? 2 : 0);
-  if (!IsMxDeviceWeight(launch->buffer_bytes[port], port)) {
-    if (indexed) AscendC::Trap();
-    return;
-  }
+  if (!HasMxWeightPacket(launch, indexed, backward, port)) return;
   auto launch_weights = reinterpret_cast<const __gm__ MxWeightReady *>(inputs[port]);
   CheckMxWeightBatch(launch, launch_weights, backward);
   const auto copies = reinterpret_cast<const __gm__ int32_t *>(launch_weights->copies);
