@@ -430,6 +430,35 @@ def _check_wave_dependencies(installed, new_event_cap):
             raise ValueError(f"Task {tid} dependent_event {dep} out of range {new_event_cap}")
 
 
+def auto_wave_eligible(spec):
+    """Require two full aligned row bands with enough output tiles for the Cubes."""
+    home = spec.indexed_home_experts or spec.local_experts
+    tile = 256
+    columns = (spec.hidden_size + tile - 1) // tile
+    if home <= 0 or columns <= 0 or spec.num_cube_cores <= 0:
+        return False
+    bands = (spec.num_cube_cores + columns - 1) // columns
+    return spec.local_num_tokens * spec.top_k >= 2 * home * bands * tile
+
+
+def forward_slot_wave_config(
+    spec: MegaMoeSpec, *, waves: int | None = None, scope: str | None = None,
+) -> tuple[int, str]:
+    """Resolve the same wave selection for activation ownership and queue expansion."""
+    if waves is None or scope is None:
+        env_waves, env_scope = resolve_forward_wave_config(spec.indexed_defaults)
+        waves = env_waves if waves is None else waves
+        scope = env_scope if scope is None else scope
+    if waves == -1:
+        waves = 2 if auto_wave_eligible(spec) else 0
+        scope = "all"
+    if not spec.indexed_home_experts or spec.compute_split is not None:
+        return 0, scope
+    if scope == "guest" and spec.indexed_home_experts >= spec.local_experts:
+        return 0, scope
+    return waves, scope
+
+
 def expand_forward_slot_waves(
     host: MXFP8Runtime, spec: MegaMoeSpec, *, waves: int | None = None, scope: str | None = None,
 ) -> MXFP8Runtime:
@@ -439,14 +468,8 @@ def expand_forward_slot_waves(
     MxQuantDescriptor (64 B). Keeps Dispatch unchanged and uses a single
     Combine task per (peer, slot, fragment) with per-wave Down waits.
     """
-    if waves is None or scope is None:
-        env_waves, env_scope = resolve_forward_wave_config(spec.indexed_defaults)
-        waves = env_waves if waves is None else waves
-        scope = env_scope if scope is None else scope
-    if waves == -1:
-        waves = 2 if spec.local_num_tokens >= 8192 else 0
-        scope = "all"
-    if not all((waves, spec.indexed_home_experts, spec.compute_split is None)):
+    waves, scope = forward_slot_wave_config(spec, waves=waves, scope=scope)
+    if not waves:
         return host
     slots = _target_slots(spec, scope)
     if not slots:

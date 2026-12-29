@@ -368,7 +368,8 @@ __aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t w
     return;
   }
 #ifdef HMC_MX_INDEXED_BACKWARD
-  if (width == 1792 && workers == 64 && probability && origin && !row && column && columnScale &&
+  if (width > 0 && width <= UINT32_MAX / sizeof(float) && width % kReplayColumns == 0 &&
+      worker < workers && probability && origin && !row && column && columnScale &&
       GetUBSizeInBytes() >= kReplayUbBytes) {
     RunTiles<kReplayColumns>(pipe, count, width, worker, workers, limit, source, probability, origin,
                              row, rowScale, column, columnScale);

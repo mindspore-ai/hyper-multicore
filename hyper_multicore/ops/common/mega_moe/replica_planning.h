@@ -44,9 +44,6 @@ struct BitAccessView {
     const uint32_t *masks;
     int32_t peers;
     __aicore__ inline int32_t GetValue(int32_t idx) const {
-        if (peers == 32) {
-            return static_cast<int32_t>((masks[idx >> 5] >> (idx & 31)) & 1U);
-        }
         return static_cast<int32_t>((masks[idx / peers] >> (idx % peers)) & 1U);
     }
 };
@@ -358,17 +355,26 @@ __aicore__ inline void RepairUnmatchedPlan(RawReplicaPlan &plan, const ReplicaVi
     v.remap.SetValue(0, -1);
 }
 
+// Stack bounds are storage capacities. Larger plans use the checked UB layout.
+constexpr int kPeerMaskBits = sizeof(uint32_t) * 8;
+// One KiB each for totals and logical IDs, independent of the peer access masks.
+constexpr int kStackExpertCapacity = 1024 / sizeof(int32_t);
+__aicore__ inline bool FitsMatchStack(int32_t peers, int32_t home) {
+    return peers > 0 && home > 0 && Aligned(peers) <= kPeerMaskBits &&
+           home <= kStackExpertCapacity / peers;
+}
+
 __aicore__ inline int32_t MatchStackReplicas(RawReplicaPlan &plan, const ReplicaViews &v, int32_t peers,
     int32_t home, int32_t slots, int32_t cap, int32_t receive_percent, int32_t policy, int32_t tight_fill,
     bool &multi, int32_t &active) {
     const int32_t experts = peers * home, peer_stride = Aligned(peers);
-    int32_t totals_s[256];
-    int32_t nodes_s[32];
-    int32_t copies_s[32];
-    int32_t loads_s[4 * 32];
-    int32_t remap_s[3 * 32];
-    int32_t logical_s[256];
-    uint32_t access_mask[32];
+    int32_t totals_s[kStackExpertCapacity];
+    int32_t nodes_s[kPeerMaskBits];
+    int32_t copies_s[kPeerMaskBits];
+    int32_t loads_s[4 * kPeerMaskBits];
+    int32_t remap_s[3 * kPeerMaskBits];
+    int32_t logical_s[kStackExpertCapacity];
+    uint32_t access_mask[kPeerMaskBits];
     // The caller has checked the aggregate row bound before choosing the storage layout.
     for (int32_t e = 0; e < experts; ++e) totals_s[e] = v.totals.GetValue(e);
     for (int32_t p = 0; p < peers; ++p) {
@@ -502,7 +508,7 @@ __aicore__ inline void DecideReplicaPlan(
     bool multi = false;
     int32_t active = 0;
     int32_t limit = 0;
-    const bool stack = peers <= 32 && home <= 8;
+    const bool stack = FitsMatchStack(peers, home);
     if (stack) {
         limit = MatchStackReplicas(plan, views, peers, home, slots, cap, receive_percent, policy, tight_fill,
                                    multi, active);
@@ -624,6 +630,8 @@ __aicore__ inline void RenderSplitGuests(CopyTensor copies, CopyTensor limits,
     const auto local_t = map_t[Aligned(5 * experts)];
     const auto local = map[Aligned(5 * experts)];
     if (table) LoadReplicaColumns(local_t, table, 8 * src, peers, 8 * peers, 8);
+    // Unlike compact rendering, this path consumes the entire quota row before
+    // the wide output is written. It may reuse the adjacent wide row as scratch.
     if (quotas) Load(local_t, quotas, experts);
     for (int32_t g = 0; g < peers; ++g) {
         const auto e = copies.GetValue(g);
@@ -641,7 +649,7 @@ __aicore__ inline void RenderSplitGuests(CopyTensor copies, CopyTensor limits,
         const int32_t hi = LocalCut(b, start, end, rows);
         const int32_t guest = first.GetValue(e);
         if (CanSpreadSingleGuest(quotas != nullptr, a, b, rows)) {
-            if (SingleGuestRows(local.GetValue(e), {start, end}, a, lo)) first.SetValue(e, ~guest);
+            if (SingleGuestRows(local.GetValue(e), {start, end}, a, lo, peers)) first.SetValue(e, ~guest);
             if (lo < 0 || lo > rows) AscendC::Trap();
         }
         out.SetValue(3 + slot, lo);
@@ -793,7 +801,7 @@ __aicore__ inline int32_t IndexReplicaSplits(RawUbView<int32_t> copies, RawUbVie
 }
 
 __aicore__ inline void SetLocalSplit(ReplicaSplit &sp, const int32_t *row_counts, RawUbView<int32_t> prefixes,
-    RawUbView<int32_t> local, int32_t wide_width, bool spread) {
+    RawUbView<int32_t> local, int32_t wide_width, bool spread, int32_t peers) {
     const int32_t e = sp.expert;
     const int32_t rows = row_counts[e];
     const int32_t end = prefixes.GetValue(e), start = end - rows;
@@ -802,7 +810,7 @@ __aicore__ inline void SetLocalSplit(ReplicaSplit &sp, const int32_t *row_counts
     const int32_t hi = LocalCut(b, start, end, rows);
     sp.reverse = false;
     if (CanSpreadSingleGuest(spread, a, b, rows)) {
-        if (SingleGuestRows(local.GetValue(e), {start, end}, a, lo)) sp.reverse = true;
+        if (SingleGuestRows(local.GetValue(e), {start, end}, a, lo, peers)) sp.reverse = true;
         if (lo < 0 || lo > rows) AscendC::Trap();
     }
     sp.owner_rows = lo;
@@ -871,13 +879,13 @@ __aicore__ inline void RenderCompactRow(GM_ADDR row, GM_ADDR source_starts, Loca
     const auto starts = AsRawUb(starts_t);
     const auto local = AsRawUb(local_t);
     const int32_t wide_width = home + slots;
-    int32_t row_counts[256];
+    int32_t row_counts[kStackExpertCapacity];
     ReadCompactCounts(in, wide, starts, row_counts, peers, home, wide_width, source_cap, top_k);
-    int8_t split_idx[256];
-    ReplicaSplit splits[32];
+    int8_t split_idx[kStackExpertCapacity];
+    ReplicaSplit splits[kPeerMaskBits];
     const int32_t count = IndexReplicaSplits(copies, limits, peers, experts, split_idx, splits);
     for (int32_t idx = 0; idx < count; ++idx) {
-        SetLocalSplit(splits[idx], row_counts, prefixes, local, wide_width, spread);
+        SetLocalSplit(splits[idx], row_counts, prefixes, local, wide_width, spread, peers);
     }
     WriteRowOffsets(wide, starts, peers, home, wide_width, row_counts, split_idx, splits);
     BeginStore();
@@ -916,7 +924,8 @@ __aicore__ inline void ReadGeneralCounts(RawUbView<int32_t> in, RawUbView<int32_
 }
 
 __aicore__ inline bool CanRenderCompact(bool moon, GM_ADDR table, int32_t peers, int32_t home) {
-    return !moon && table == nullptr && peers <= 32 && home <= 8;
+    return !moon && table == nullptr && FitsMatchStack(peers, home) &&
+           Aligned(peers * home) <= 8 * peers;
 }
 
 __aicore__ inline void RenderReplicaRow(
@@ -958,9 +967,9 @@ __aicore__ inline void RenderReplicaRow(
     }
     ReadGeneralCounts(in, out, map, peers, home, source_cap, top_k);
     if (!repair) {
-        if (!moon && peers <= 32) {
-            int32_t copies_s[32];
-            int32_t limits_s[32];
+        if (!moon && peers <= kPeerMaskBits) {
+            int32_t copies_s[kPeerMaskBits];
+            int32_t limits_s[kPeerMaskBits];
             for (int32_t p = 0; p < peers; ++p) {
                 copies_s[p] = copies.GetValue(p);
                 limits_s[p] = limits.GetValue(p);

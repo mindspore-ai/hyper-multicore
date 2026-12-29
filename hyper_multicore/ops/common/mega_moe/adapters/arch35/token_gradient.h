@@ -140,10 +140,11 @@ __aicore__ inline bool SeparateOutput(GM_ADDR src, uint64_t bytes, GM_ADDR dst, 
 // Check the actual route count and operands, regardless of the reserved receive capacity.
 __aicore__ inline bool FitsOrderedSharedTile(const __gm__ MxLaunchDescriptor *launch, uint64_t rows, uint64_t top_k) {
   constexpr uint32_t required_ub = 2 * 90 * 1024 + 64 * 16 * sizeof(int32_t);
-  return launch->ep == 32 && launch->experts == 416 && launch->replica_operands == 8 &&
-         launch->cube_count == 32 && launch->hidden == 3584 && top_k == 8 &&
-         (rows == 4096 || rows == 8192) && launch->local_tokens == static_cast<int64_t>(rows) &&
-         launch->reduction_span == rows * top_k / 64 && launch->unpermute_ub_bytes >= required_ub;
+  // The segment must never cut a top-k reduction, including a short final segment.
+  if (!rows || !top_k || top_k > 16 || rows > INT32_MAX / top_k) return false;
+  return launch->replica_operands && Supports(launch->hidden, top_k, rows * top_k) &&
+         launch->local_tokens == static_cast<int64_t>(rows) && launch->reduction_span &&
+         launch->reduction_span % top_k == 0 && launch->unpermute_ub_bytes >= required_ub;
 }
 
 __aicore__ inline bool CanGatherOrderedShared(const __gm__ MxLaunchDescriptor *launch, GM_ADDR *buffers,

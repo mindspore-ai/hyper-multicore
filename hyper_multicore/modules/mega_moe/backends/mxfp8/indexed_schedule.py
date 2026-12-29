@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""EP32 HotReplica queue policies and activation quantization axes."""
+"""Indexed HotReplica queue policies and activation quantization axes."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -23,6 +23,7 @@ from hyper_multicore.scheduler.config import RuntimeConfigC, TaskType
 from hyper_multicore.scheduler.runtime import copy_runtime_config
 from hyper_multicore.scheduler.worker_queues import MAX_READY_LOOKAHEAD, install_worker_queues
 from hyper_multicore.tasks.quantization_mxfp8 import MX_SWIGLU_TASK, MxQuantAxes
+from ...hot_replica.mx_prefetch import MX_WEIGHT_HELPERS
 from ...spec import BASE_INDEXED, IndexedPushDefaults
 from ...transport import TRANSPORT_TASKS, validate_peer_pairs, validate_transport_owners
 from .vector_schedule import _worker_layout, task_ranges, transport_prefix_ready
@@ -41,10 +42,12 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     raise ValueError(f"{name} must be boolean-like (0/1); got {raw!r}")
 
 
-def _ep32_slot_layout(spec):
-    return (spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
-            and spec.indexed_home_experts == 8 and spec.local_experts == 13
-            and spec.compute_split is None and spec.dispatch_mode == "push" and spec.fuse_route_metadata)
+def _whole_slot_queues(spec, cfg):
+    """Independent math queues need two vector lanes per Cube and an indexed guest range."""
+    return (spec.architecture == 3510 and spec.device_replica_planner and not spec.indexed_moonep
+            and 0 < spec.indexed_home_experts < spec.local_experts
+            and spec.compute_split is None and spec.dispatch_mode == "push" and spec.fuse_route_metadata
+            and len(cfg.worker_queues) == 3 * spec.num_cube_cores)
 
 
 def _has_fixed_queues(cfg):
@@ -109,7 +112,7 @@ def _rotation_widths(cfg, spec, ranges, compute, transfers):
     widths = dict(compute)
     for name in transfers:
         parts, rem = divmod(len(ranges.get(name, ())), spec.num_experts)
-        if rem or parts not in (1, 2):
+        if rem or not parts:
             return {}
         widths[name] = parts
     for name, width in compute.items():
@@ -121,30 +124,35 @@ def _rotation_widths(cfg, spec, ranges, compute, transfers):
     return widths
 
 
-def _rotate_slots(queue, stage, width, repeats, *, region=None, allow_empty=False):
+def _rotate_slots(spec, queue, stage, width, repeats, *, region=None, allow_empty=False):
     """Move the final guest just before the last home slot, preserving fragment order."""
     positions = [i for i, tid in enumerate(queue) if tid in stage and (region is None or tid in region)]
     if allow_empty and not positions:
         return True
     tasks = [queue[i] for i in positions]
-    slots = [((tid - stage.start) // width) % 13 for tid in tasks]
-    if slots != [slot for slot in range(13) for _ in range(repeats)]:
+    slots = [((tid - stage.start) // width) % spec.local_experts for tid in tasks]
+    if slots != [slot for slot in range(spec.local_experts) for _ in range(repeats)]:
         return False
-    cut = 7 * repeats
+    # An entire peer must move together, including every fragment in send order.
+    if len(stage) == spec.num_experts * width and spec.ep_size > 1:
+        start = tasks[0]
+        if (start - stage.start) % (width * spec.local_experts) or tasks != list(range(start, start + len(tasks))):
+            return False
+    cut = (spec.indexed_home_experts - 1) * repeats
     rotated = tasks[:cut] + tasks[-repeats:] + tasks[cut:-repeats]
     for i, tid in zip(positions, rotated, strict=True):
         queue[i] = tid
     return True
 
 
-def _rotate_forward_lanes(cfg, queues, vectors, groups, ranges):
+def _rotate_forward_lanes(spec, cfg, queues, vectors, groups, ranges):
     """Rotate all three compute stages and both transfers as one schedule."""
     for lane, queue in enumerate(queues):
         math, comm = vectors[2 * lane:2 * lane + 2]
         stages = ((queue, "up", 1), (queue, "down", 1), (math, "swiglu_quant", 2),
                   (comm, "dispatch", groups["dispatch"]), (comm, "combine", groups["combine"]))
         for worker, stage, count in stages:
-            if not _rotate_slots(worker, ranges[stage], groups[stage], count):
+            if not _rotate_slots(spec, worker, ranges[stage], groups[stage], count):
                 return False
         dispatch = ranges["dispatch"]
         prefix = [t for t in comm if t in dispatch]
@@ -154,10 +162,10 @@ def _rotate_forward_lanes(cfg, queues, vectors, groups, ranges):
 
 
 def apply_early_last_guest(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Reorder Forward slot 12 ahead of slot 7 on EP32 indexed HotReplica Push."""
+    """Order the last guest just before the last home slot on a verified whole-slot queue."""
     if not _env_enabled("HYPER_MULTICORE_MX_EARLY_LAST_GUEST", True):
         return host
-    if not _ep32_slot_layout(spec) or spec.forward_dispatch_dtype != "mxfp8":
+    if not _whole_slot_queues(spec, host.config) or spec.forward_dispatch_dtype != "mxfp8":
         return host
     cfg = host.config
     if _has_fixed_queues(cfg):
@@ -169,7 +177,7 @@ def apply_early_last_guest(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtim
                               ("dispatch", "combine"))
     if not groups or any(not (candidates | fifo).isdisjoint(rg[k]) for k in groups):
         return host
-    if not _rotate_forward_lanes(cfg, cube_queues, vector_queues, groups, rg):
+    if not _rotate_forward_lanes(spec, cfg, cube_queues, vector_queues, groups, rg):
         return host
     depths = [q.ready_depth for q in cfg.worker_queues]
     if len(set(depths[:cubes])) != 1 or any(v != 0 for v in depths[cubes + 1::2]):
@@ -194,62 +202,80 @@ def _matching_events(cfg, tasks, start):
                and cfg.all_tasks[t].task_index == t - start for t in tasks)
 
 
-def _move_self_combine(cfg, rank, vector_queues, ids, parts):
-    """Place each local contribution after the corresponding partner PUT."""
-    def _pieces(peer: int, j: int) -> list[int]:
-        first = ids.start + (13 * peer + j) * parts
-        return list(range(first, first + parts))
+def _move_self_combine(cfg, spec, vector_queues, ids, parts):
+    """Place whole self-copy runs after compatible remote sends. Never move a PUT."""
+    slots, home, rank = spec.local_experts, spec.indexed_home_experts, spec.rank_id
+    owners = {t: i for i, q in enumerate(vector_queues) for t in q if t in ids}
+    if len(owners) != len(ids) or sum(t in ids for q in vector_queues for t in q) != len(ids):
+        return False
 
-    for j in range(7):
-        peer = rank ^ (4 + j % 4)
-        src = vector_queues[1]
-        dst = vector_queues[2 * ((peer - rank) % 32) + 1]
-        local, remote = _pieces(rank, j), _pieces(peer, j)
-        if src is dst:
+    def run(peer, slot):
+        first = ids.start + (slots * peer + slot) * parts
+        tasks = list(range(first, first + parts))
+        lane = owners[first]
+        q = vector_queues[lane]
+        pos = q.index(first)
+        return (lane, tasks) if lane % 2 and q[pos:pos + parts] == tasks else (None, [])
+
+    # Keep one home copy on its original owner. Distribute the remaining runs
+    # among the shortest compatible queues, preserving all remote subsequences.
+    loads = [len(q) for q in vector_queues]
+    if home < 2:
+        return False
+    for j in range(home - 1):
+        source, local = run(rank, j)
+        if source is None:
             return False
-        for q, tasks in ((src, local), (dst, remote)):
-            if tasks[0] not in q:
-                return False
-            start = q.index(tasks[0])
-            if q[start:start + parts] != tasks:
-                return False
-        if not _matching_events(cfg, local + remote, ids.start):
+        choices = []
+        for peer in range(spec.ep_size):
+            if peer == rank:
+                continue
+            lane, remote = run(peer, j)
+            if lane is None or lane == source or not _matching_events(cfg, local + remote, ids.start):
+                continue
+            choices.append((loads[lane], lane, remote[-1]))
+        if not choices:
             return False
-        for t in local:
-            src.remove(t)
-        after = dst.index(remote[-1]) + 1
-        dst[after:after] = local
+        _, lane, last = min(choices)
+        src, dst = vector_queues[source], vector_queues[lane]
+        start, end = src.index(local[0]), dst.index(last) + 1
+        del src[start:start + parts]
+        dst[end:end] = local
+        loads[source] -= parts
+        loads[lane] += parts
     return True
 
 
 def apply_spread_self_combine(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Move self Combine of home slots 0..6 onto partner odd AIVs after same-slot peer PUTs."""
+    """Spread local home copies by proven readiness and actual queue ownership."""
     if not _env_enabled("HYPER_MULTICORE_MX_SPREAD_SELF_COMBINE", True):
         return host
-    if not _ep32_slot_layout(spec) or not (spec.transport_engine == "udma" and spec.pair_peer_puts
-                                                 and spec.udma_dual_qp):
+    if not _whole_slot_queues(spec, host.config):
+        return host
+    if not (spec.transport_engine == "udma" and spec.pair_peer_puts and spec.udma_dual_qp):
         return host
     cfg = host.config
     rg = task_ranges(host.graph)
     ids = rg.get("combine")
     if not ids:
         return host
-    parts, rem = divmod(len(ids), 416)
-    if rem or parts not in (1, 2):
+    cores = spec.num_cube_cores
+    parts, rem = divmod(len(ids), spec.ep_size * spec.local_experts)
+    if rem or parts <= 0 or ids.step != 1:
         return host
-    cube_queues, vector_queues, candidates, fifo = _worker_layout(cfg, 32)
+    cube_queues, vector_queues, candidates, fifo = _worker_layout(cfg, cores)
     backward = "backward_restore_dx" in rg
     if candidates.intersection(ids) or fifo.intersection(ids) != (set(ids) if backward else set()):
         return host
 
-    if not _move_self_combine(cfg, spec.rank_id, vector_queues, ids, parts):
+    if not _move_self_combine(cfg, spec, vector_queues, ids, parts):
         return host
     depths = [q.ready_depth for q in cfg.worker_queues]
-    if len(set(depths[:32])) != 1:
+    if len(set(depths[:cores])) != 1:
         return host
     out = install_worker_queues(
         cfg, cube_queues, vector_queues, cube_ready_depth=depths[0],
-        vector_ready_depths=depths[32:], candidate_tasks=candidates,
+        vector_ready_depths=depths[cores:], candidate_tasks=candidates,
         candidate_depths=cfg.worker_candidate_depths, fifo_candidates=fifo,
     )
     validate_transport_owners(out, spec, vector_queues)
@@ -265,7 +291,7 @@ def _swiglu_share_count(raw, experts):
     else:
         count = int(raw)
         if not 1 <= count <= experts:
-            raise ValueError(f"HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE must be 0, 1, 2, 'all', or 1..13; got {raw!r}")
+            raise ValueError(f"HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE must be 0, 1, 2, 'all', or 1..{experts}; got {raw!r}")
     return count
 
 
@@ -320,7 +346,7 @@ def apply_fwd_swiglu_share(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtim
     raw = os.environ.get("HYPER_MULTICORE_MX_FWD_SWIGLU_SHARE", str(default)).strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return host
-    if not _ep32_slot_layout(spec) or spec.forward_dispatch_dtype != "mxfp8":
+    if not _whole_slot_queues(spec, host.config) or spec.forward_dispatch_dtype != "mxfp8":
         return host
     cfg = host.config
     if _has_fixed_queues(cfg):
@@ -395,7 +421,7 @@ def _early_task_widths(rg, experts):
 
 def _prefetch_move_candidates(cfg, spec: MegaMoeSpec, rg: dict[str, range], mode: str,
                               helper_tasks: set[int]) -> set[int]:
-    """Select which tasks on even helper AIVs 0, 2, 4, 6 should move to AIVs 8..62."""
+    """Select work that can leave the weight-prefetch helpers."""
     if mode == "all":
         return set(helper_tasks)
     aliases = getattr(cfg, "diagnostic_task_aliases", None) or {}
@@ -433,16 +459,16 @@ def _redistribute_region(regions, region, selected, tail_tasks):
     """Spread helper work across other math lanes without crossing queue boundaries."""
     pending = [{} for _ in regions]
     moved = 0
-    for lane in range(4):
+    for lane in range(MX_WEIGHT_HELPERS):
         queue = regions[lane][region]
         for idx, task in enumerate(queue):
             if task in selected:
-                target = 4 + (idx * 4 + lane) % 28
+                target = MX_WEIGHT_HELPERS + (idx * MX_WEIGHT_HELPERS + lane) % (len(regions) - MX_WEIGHT_HELPERS)
                 # For fixed idx, each source has a distinct destination.
                 pending[target][idx] = (task,)
                 moved += 1
         regions[lane][region] = [t for t in queue if t not in selected]
-    for target in range(4, 32):
+    for target in range(MX_WEIGHT_HELPERS, len(regions)):
         if pending[target]:
             queue = regions[target][region]
             regions[target][region] = _insert_before_tail(queue, pending[target], tail_tasks)
@@ -450,33 +476,33 @@ def _redistribute_region(regions, region, selected, tail_tasks):
 
 
 def _helper_depths(cfg, vectors, regions, candidates, fifo):
-    """Retain lookahead after moving tasks out of the four helper lanes."""
-    depths = [q.ready_depth for q in cfg.worker_queues[32:]]
+    """Retain lookahead after moving tasks out of the helper lanes."""
+    depths = [q.ready_depth for q in cfg.worker_queues[len(regions):]]
     lookahead = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
     for lane, (primary, deferred, _) in enumerate(regions):
         index = 2 * lane
-        if lane < 4:
+        if lane < MX_WEIGHT_HELPERS:
             if not primary:
                 depths[index] = 0
             if not deferred:
-                lookahead[32 + index] = 1
+                lookahead[len(regions) + index] = 1
             continue
         old_primary, old_deferred, _ = _split_regions(vectors[index], candidates, fifo)
         if depths[index] > 0:
             depths[index] = min(MAX_READY_LOOKAHEAD, depths[index] + len(primary) - len(old_primary))
         added = len(deferred) - len(old_deferred)
         if added > 0:
-            lookahead[32 + index] = min(MAX_READY_LOOKAHEAD, lookahead[32 + index] + added)
+            lookahead[len(regions) + index] = min(MAX_READY_LOOKAHEAD, lookahead[len(regions) + index] + added)
     return depths, lookahead
 
 
 def _has_prefetch_helpers(spec):
-    return (spec.architecture == 3510 and spec.num_cube_cores == 32 and spec.indexed_home_experts
+    return (spec.architecture == 3510 and spec.num_cube_cores >= 2 * MX_WEIGHT_HELPERS and spec.indexed_home_experts
             and spec.dispatch_mode == "push" and spec.compute_split is None and spec.fuse_route_metadata)
 
 
 def apply_reserve_prefetch_helpers(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Move selected work off even math AIVs 0, 2, 4, 6 so weight prefetch never stalls consumers."""
+    """Move selected work off weight helpers so weight prefetch never stalls consumers."""
     mode = _resolve_reserve_helpers_mode(spec.indexed_defaults.reserve_prefetch_helpers)
     if mode is None:
         return host
@@ -485,10 +511,10 @@ def apply_reserve_prefetch_helpers(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXF
     cfg = host.config
     if _has_fixed_queues(cfg):
         return host
-    cubes, vectors, candidates, fifo = _worker_layout(cfg, 32)
-    if len(vectors) != 64:
+    cubes, vectors, candidates, fifo = _worker_layout(cfg, spec.num_cube_cores)
+    if len(vectors) != 2 * spec.num_cube_cores:
         return host
-    helper_indices = (0, 2, 4, 6)
+    helper_indices = range(0, 2 * MX_WEIGHT_HELPERS, 2)
     helper_tasks = {t for i in helper_indices for t in vectors[i]}
     rg = task_ranges(host.graph)
     selected = _prefetch_move_candidates(cfg, spec, rg, mode, helper_tasks)
@@ -499,7 +525,7 @@ def apply_reserve_prefetch_helpers(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXF
         return host
 
     tail_tasks = set(rg.get("backward_restore_dx", ())) | set(rg.get("routed_cube_done", ()))
-    even_regions = [_split_regions(vectors[2 * lane], candidates, fifo) for lane in range(32)]
+    even_regions = [_split_regions(vectors[2 * lane], candidates, fifo) for lane in range(spec.num_cube_cores)]
     moved_count = sum(_redistribute_region(even_regions, r, selected, tail_tasks) for r in range(3))
     if not moved_count:
         return host
@@ -523,13 +549,15 @@ def apply_reserve_prefetch_helpers(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXF
     return replace(host, config=out)
 
 
-def _rotate_replay_queues(cfg, rg, math, comm, candidates, fifo):
+def _rotate_replay_queues(spec, cfg, rg, math, comm, candidates, fifo):
     """Preserve both dispatch prefixes and the replay dependency."""
     if "restore_input_quant" in rg:
         stage = rg["restore_input_quant"]
-        if not _rotate_slots(math, stage, 64, 1, region=set(math) - candidates - fifo, allow_empty=True):
+        width = 2 * spec.num_cube_cores
+        primary = set(math) - candidates - fifo
+        if not _rotate_slots(spec, math, stage, width, 1, region=primary, allow_empty=True):
             return False
-        if not _rotate_slots(comm, stage, 64, 1, region=candidates, allow_empty=True):
+        if not _rotate_slots(spec, comm, stage, width, 1, region=candidates, allow_empty=True):
             return False
     dispatch, replay = rg["dispatch"], rg["restore_input_dispatch"]
     prefix = [t for t in comm if t in dispatch or t in replay]
@@ -543,25 +571,27 @@ def _rotate_replay_queues(cfg, rg, math, comm, candidates, fifo):
 def _rotate_bwd_early_last_guest(cfg, spec: MegaMoeSpec, rg: dict[str, range],
                                  cubes: list[list[int]], vectors: list[list[int]],
                                  candidates: set[int], fifo: set[int]) -> bool:
-    """Optionally rotate slot 12 ahead of slot 7 across Backward non-dW stages."""
-    core_groups = {"da": 32, "dx": 32, "quant_dy": 32, "restore_activation": 32, "swiglu_grad_quant": 64}
+    """Rotate the final guest across backward non-dW stages when all queues match."""
+    cores = spec.num_cube_cores
+    core_groups = {"da": cores, "dx": cores, "quant_dy": cores,
+                   "restore_activation": cores, "swiglu_grad_quant": 2 * cores}
     transfers = ("dispatch", "restore_input_dispatch", "combine")
     if "restore_input_quant" in rg:
-        core_groups["restore_input_quant"] = 64
+        core_groups["restore_input_quant"] = 2 * cores
     groups = _rotation_widths(cfg, spec, rg, core_groups, transfers)
     if not groups:
         return False
     new_cubes = [list(q) for q in cubes]
     new_vectors = [list(q) for q in vectors]
-    for lane in range(32):
+    for lane in range(spec.num_cube_cores):
         math, comm = new_vectors[2 * lane:2 * lane + 2]
         work = [(new_cubes[lane], "da", 1), (new_cubes[lane], "dx", 1),
                 (math, "quant_dy", 1), (math, "restore_activation", 1), (math, "swiglu_grad_quant", 2)]
         work.extend((comm, name, groups[name]) for name in transfers)
         for queue, name, repeat in work:
-            if not _rotate_slots(queue, rg[name], groups[name], repeat, allow_empty=True):
+            if not _rotate_slots(spec, queue, rg[name], groups[name], repeat, allow_empty=True):
                 return False
-        if not _rotate_replay_queues(cfg, rg, math, comm, candidates, fifo):
+        if not _rotate_replay_queues(spec, cfg, rg, math, comm, candidates, fifo):
             return False
     cubes[:] = new_cubes
     vectors[:] = new_vectors
@@ -580,8 +610,8 @@ def _queue_depth(name, default, *, minimum=0, empty=0):
     key = "HYPER_MULTICORE_MX_" + name
     raw = os.environ.get(key, str(default)).strip()
     depth = int(raw) if raw else empty
-    if not minimum <= depth <= 64:
-        raise ValueError(f"{key} must be in {minimum}..64, got {raw!r}")
+    if not minimum <= depth <= MAX_READY_LOOKAHEAD:
+        raise ValueError(f"{key} must be in {minimum}..{MAX_READY_LOOKAHEAD}, got {raw!r}")
     return depth
 
 
@@ -602,8 +632,12 @@ class _BackwardOptions:
         return any((self.cube, self.math, self.candidate, self.comm, self.poll != 10, self.early_dw, self.rotate))
 
 
-def _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo):
+def _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo, spec):
     """Keep shared gradients first and start the last guest before other routed gradients."""
+    width = spec.num_cube_cores
+    expected = width * spec.local_experts
+    if any(len(rg[k]) != expected for k in ("dw1", "dw2")):
+        return False
     dw = set(rg["dw2"]) | set(rg["dw1"])
     shared = set(rg.get("shared_dw2", ())) | set(rg.get("shared_dw1", ()))
 
@@ -612,7 +646,7 @@ def _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo):
             return 0
         if tid not in dw:
             return 3
-        return 1 if (cfg.all_tasks[tid].task_index // 32) % 13 == 12 else 2
+        return 1 if cfg.all_tasks[tid].task_index // width == spec.local_experts - 1 else 2
 
     changed = False
     for lane, queue in enumerate(cubes):
@@ -626,7 +660,7 @@ def _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo):
 
 def _depths_changed(cfg, candidates, vector_depths, cand_depths):
     old = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
-    return (vector_depths != [q.ready_depth for q in cfg.worker_queues[32:]]
+    return (vector_depths != [q.ready_depth for q in cfg.worker_queues[-len(vector_depths):]]
             or (bool(candidates) and cand_depths != old))
 
 
@@ -635,30 +669,30 @@ def _backward_depths(options, cfg, rg, vectors, regions, depths, lookahead):
     transfers = ("dispatch", "restore_input_dispatch", "combine")
     paired = any((cfg.all_tasks[t].extra_value_1 & 0xC0) != 0 for s in transfers for t in rg.get(s, ()))
     math = candidate = comm = 0
-    for index in range(0, 64, 2):
+    for index in range(0, len(vectors), 2):
         primary, deferred, _ = _split_regions(vectors[index], *regions)
         if options.math and primary:
             depths[index] = math = options.math
         if options.candidate and deferred:
-            lookahead[32 + index] = candidate = options.candidate
+            lookahead[len(vectors) // 2 + index] = candidate = options.candidate
         if options.comm and not paired:
             depths[index + 1] = comm = options.comm
     return math, candidate, comm
 
 
 def apply_bwd_cube_opts(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Tune Backward Cube/Math/Comm lookahead, poll interval, and prioritize guest slot 12 Dw2/Dw1."""
+    """Tune Backward Cube/Math/Comm lookahead, poll interval, and prioritize the final guest gradients."""
     options = _BackwardOptions(spec.indexed_defaults)
-    if not options.enabled() or not _ep32_slot_layout(spec) or _has_fixed_queues(host.config):
+    if not options.enabled() or not _whole_slot_queues(spec, host.config) or _has_fixed_queues(host.config):
         return host
     cfg = host.config
-    cubes, vectors, candidates, fifo = _worker_layout(cfg, 32)
+    cubes, vectors, candidates, fifo = _worker_layout(cfg, spec.num_cube_cores)
     rg = task_ranges(host.graph)
     changed = options.rotate and _rotate_bwd_early_last_guest(cfg, spec, rg, cubes, vectors, candidates, fifo)
     if options.early_dw and {"dw2", "dw1"}.issubset(rg):
-        changed = _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo) or changed
+        changed = _prioritize_guest_dw(cfg, rg, cubes, candidates, fifo, spec) or changed
     cube_depth = options.cube or cfg.worker_queues[0].ready_depth
-    vector_depths = [q.ready_depth for q in cfg.worker_queues[32:]]
+    vector_depths = [q.ready_depth for q in cfg.worker_queues[spec.num_cube_cores:]]
     cand_depths = list(cfg.worker_candidate_depths) or [1] * len(cfg.worker_queues)
     first = cfg.worker_queues[0]
     depth_or_poll_changed = cube_depth != first.ready_depth or options.poll != first.poll_interval_us
@@ -690,7 +724,7 @@ def apply_bwd_cube_opts(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
 
 def apply_fwd_lookahead(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     """Apply full-slot Forward lookahead depths for Cubes, math AIVs, and unpaired comm AIVs."""
-    if not _ep32_slot_layout(spec) or spec.forward_dispatch_dtype != "mxfp8":
+    if not _whole_slot_queues(spec, host.config) or spec.forward_dispatch_dtype != "mxfp8":
         return host
     cfg = host.config
     if _has_fixed_queues(cfg):
@@ -703,12 +737,12 @@ def apply_fwd_lookahead(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     cube_depth = _queue_depth("FWD_CUBE_DEPTH", 64 if depth is None else depth, minimum=1, empty=64)
     math_depth = _queue_depth("FWD_MATH_DEPTH", defaults.fwd_math_depth, minimum=1, empty=64)
     comm_depth = _queue_depth("FWD_COMM_DEPTH", defaults.fwd_comm_depth)
-    cubes, vectors, candidates, fifo = _worker_layout(cfg, 32)
+    cubes, vectors, candidates, fifo = _worker_layout(cfg, spec.num_cube_cores)
     pair_role_mask = 0xC0
     has_paired_combine = any((cfg.all_tasks[t].extra_value_1 & pair_role_mask) != 0 for t in rg["combine"])
-    vector_depths = [q.ready_depth for q in cfg.worker_queues[32:]]
+    vector_depths = [q.ready_depth for q in cfg.worker_queues[spec.num_cube_cores:]]
     applied_comm = 0
-    for lane in range(32):
+    for lane in range(spec.num_cube_cores):
         math_idx = 2 * lane
         primary_count = sum(t not in candidates and t not in fifo for t in vectors[math_idx])
         if primary_count > 0:

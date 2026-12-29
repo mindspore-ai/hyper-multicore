@@ -25,7 +25,7 @@ from hyper_multicore.scheduler.runtime import RUNTIME_HEADER_BYTES, copy_runtime
 from hyper_multicore.scheduler.worker_queues import install_worker_queues, serialize_worker_queues
 from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
 from ...transport import validate_peer_pairs, validate_transport_owners
-from .ep32_queue_opts import apply_reserve_prefetch_helpers
+from .indexed_schedule import apply_reserve_prefetch_helpers
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -41,9 +41,13 @@ _JOIN = {'combine', 'routed_cube_done'}
 
 def _balanced_push_transport(spec, qps):
     """Check the topology and transport used by the paired Push queues."""
+    # Additional gradient teams use odd lanes starting at 3. Each reader needs
+    # a distinct non-reader to receive its join credit before RestoreDx.
+    extra = GRADIENT_HELPERS * (GRADIENT_TEAMS - 1)
     return (
-        spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size == 32
-        and spec.local_experts == spec.top_k == 8 and spec.device_replica_planner and not spec.indexed_moonep
+        spec.architecture == 3510 and spec.num_cube_cores == spec.ep_size and not spec.ep_size % 2
+        and spec.num_cube_cores >= 2 * max(GRADIENT_HELPERS, extra + 1)
+        and spec.local_experts > 0 and spec.top_k > 0 and spec.device_replica_planner and not spec.indexed_moonep
         and spec.transport_engine == 'udma' and qps == 8 and spec.udma_dual_qp and spec.pair_peer_puts
         and spec.dispatch_mode == 'push' and spec.fuse_route_metadata and spec.fuse_token_permute
         and spec.forward_dispatch_dtype == spec.backward_dispatch_dtype == spec.input_replay_dtype == 'mxfp8'
@@ -51,7 +55,7 @@ def _balanced_push_transport(spec, qps):
 
 
 def use_balanced_indexed_push(spec: MegaMoeSpec, qps: int) -> bool:
-    """Select the measured EP topology before expanding physical guest slots."""
+    """Validate peer pairs and gradient reader capacity before expanding physical guest slots."""
     phase = spec.backward_schedule
     return (
         _balanced_push_transport(spec, qps)
@@ -161,7 +165,7 @@ def _release_readers(vectors, ranges, candidates, fifo, balanced):
     return True
 
 
-def _rebalance_restore(cfg, groups, restore, n):
+def _rebalance_restore(cfg, groups, restore, n, top_k):
     """Repartition restore rows on a private copy and check exact coverage."""
     # PartitionRestoreRows repeats this split with the actual launch rows.
     width, extra = divmod(n, len(groups))
@@ -171,36 +175,37 @@ def _rebalance_restore(cfg, groups, restore, n):
         chunk, tail = divmod(width + int(position < extra), len(tasks))
         for j, tid in enumerate(tasks):
             desc = cfg.all_tasks[tid]
-            if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != 8
-                    or desc.task_split_num != 64 or desc.task_index != tid - restore.start):
+            if (desc.task_type != TaskType.TASK_MX_RESTORE_DX or desc.task_split_value != top_k
+                    or desc.extra_value_1 != 1 or len(groups) * len(tasks) >= 1 << 32
+                    or desc.task_split_num != len(restore) or desc.task_index != tid - restore.start):
                 return False
             desc.task_index = position * len(tasks) + j
             desc.task_split_num = len(groups) * len(tasks)
+            # RestoreTokenGradient first divides the runtime rows among active lanes.
+            desc.extra_value_1 = len(tasks)
             begin = first + j * chunk + min(j, tail)
             end = begin + chunk + int(j < tail)
-            if cursor != begin or end <= begin:
+            if cursor != begin or end < begin or end > n:
                 return False
             cursor = end
     return cursor == n
 
 
 def _even_restore_tasks(result, ranges, spec, vectors):
-    """Equalize backward dX restoration across the 48 active AIVs after _release_readers."""
+    """Equalize backward dX restoration across the active AIVs after _release_readers."""
     if os.environ.get("HYPER_MULTICORE_MX_EVEN_RESTORE", "1").strip() in ("0", "false", "False"):
         return result
     n = spec.local_num_tokens
-    if n not in (4096, 8192) or spec.reduction_cores != 64 or spec.top_k != 8:
-        return result
     restore = ranges.get("backward_restore_dx", ())
-    if len(restore) != 64:
+    if n < 0 or not restore or restore.step != 1 or len(restore) != spec.reduction_cores:
         return result
-    ids = [[t for t in q if t in restore] for q in vectors]
-    if [sum(len(g) == v for g in ids) for v in range(3)] != [16, 32, 16]:
+    groups = [ids for queue in vectors if (ids := [tid for tid in queue if tid in restore])]
+    if not groups or len(groups) == len(restore) or sorted(t for g in groups for t in g) != list(restore):
         return result
-    # First 32 singletons cover the remainder at 8192; 16 pairs first at 4096.
-    groups = sorted(filter(bool, ids), key=len, reverse=n == 4096)
+    # Give a longer lane slice to paired descriptors when its base length is odd.
+    groups.sort(key=len, reverse=bool((n // len(groups)) % 2))
     cfg = copy_runtime_config(result)
-    return cfg if _rebalance_restore(cfg, groups, restore, n) else result
+    return cfg if _rebalance_restore(cfg, groups, restore, n, spec.top_k) else result
 
 
 def _project_queues(host, spec, skip, *, release=False):
