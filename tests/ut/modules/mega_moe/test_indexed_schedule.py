@@ -87,7 +87,7 @@ def _ep32_spec(tokens=8192):
 
 
 def test_preset_forward_workspace_and_overrides(monkeypatch):
-    """K2 workspace sizing and queue ownership follow one per-layer preset."""
+    """K4 workspace sizing and queue ownership follow one per-layer preset."""
     for name in (*_PLAN_OPTIONS, "PLANNER_TIGHT_FILL"):
         monkeypatch.delenv("HYPER_MULTICORE_MX_" + name, raising=False)
     defaults = resolve_preset("aiv_bound", indexed=True, whole_expert=True).indexed_push
@@ -96,7 +96,7 @@ def test_preset_forward_workspace_and_overrides(monkeypatch):
     tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
     host = _schedule_forward(build_mxfp8_runtime(spec, forward=True, shared_tilings=tilings), spec)
     cfg = host.config
-    assert cfg.schedule_info["mx_fwd_waves"] == 2
+    assert cfg.schedule_info["mx_fwd_waves"] == 4
     assert cfg.schedule_info["mx_fwd_wave_scope"] == "all"
     _, vectors, _, _ = _worker_layout(cfg, spec.num_cube_cores)
     assert not any(cfg.all_tasks[tid].task_type == TaskType.TASK_MX_SWIGLU_QUANT

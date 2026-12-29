@@ -555,7 +555,7 @@ def test_preset_preserves_explicit_shared_replay(monkeypatch, shared, expected):
         assert spec["recompute"].shared == expected and replay.shared == shared
         assert (spec["dispatch_mode"], spec["dispatch_split"], spec["combine_split"]) == ("push", 4096, 4096)
         defaults = spec["indexed_defaults"]
-        assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (2, "all", 3)
+        assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (4, "all", 3)
 
 
 @pytest.mark.parametrize("preset,rows,fp32,activation", [
@@ -578,7 +578,7 @@ def test_indexed_preset_scope(monkeypatch, preset, rows, fp32, activation):
         else:
             assert spec["recompute"].shared == "activation"
             defaults = spec["indexed_defaults"]
-            assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (2, "all", 3)
+            assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (4, "all", 3)
 
 
 @pytest.mark.parametrize("shared_width", [None, 512])
@@ -594,7 +594,7 @@ def test_indexed_preset_other_layout(monkeypatch, shared_width):
         spec = layer.specification
         assert spec["recompute"].shared == ("activation" if shared_width else "none")
         assert not spec["recompute"].permute and not spec["recompute"].activation
-        assert spec["indexed_defaults"].fwd_guest_waves == 2
+        assert spec["indexed_defaults"].fwd_guest_waves == 4
         assert spec["indexed_defaults"].planner_tight_fill == 3
 
 
