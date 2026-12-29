@@ -423,8 +423,8 @@ class MegaMoeExperts(MulticoreModule):
                 ``([E,2I,H], [E,H,I])``. Layout binds on first use; EOI must be
                 contiguous. MXFP8 accepts EIO roots with packed column data and
                 scales for forward, and packed row data and scales for backward.
-            tokens_per_expert: Exact global-expert histogram. The fused route verifies it against
-                the final IDs. Other routes reuse it instead of counting again.
+            tokens_per_expert: Exact global-expert histogram. Fused routes and built-in BF16
+                host placement check supplied counts against the final IDs. Other routes reuse them.
             shared_expert_weights: Current local Dense root weights in EOI order.
             weight_grad_buffers: Optional backward callback returning FP32 destination tensors,
                 a bitmask of destinations to accumulate into, and a completion callback.

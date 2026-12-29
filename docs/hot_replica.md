@@ -222,7 +222,7 @@ A5 MXFP8 可使用[训练框架回调](mega_moe.md#训练框架回调)换出 FC1
 
 主机路径的 `ReplayCheckpoint` 和 `wrap_checkpoint` 保留在 `hyper_multicore.modules.mega_moe.hot_replica.checkpoint`。每次 checkpoint 调用独立记录路由与参数版本。重放前各 EP 成员核对记录，不兼容的非重入重放会报错。设备规划可直接使用 PyTorch 的 `checkpoint`，复用输入和激活时请参照上文的 `MegaMoeRecomputeOptions`。
 
-启用规划器后，即使落位表为空也会绑定副本执行图。请在首次调用前预留足够的对称堆空间，并确认安装的执行桥和内核版本一致。资源不足或当前设备不支持所选协议时，执行器会报错。
+设备规划器即使返回空落位表，也会绑定副本执行图。主机规划器返回 `None` 时使用普通执行图。请在首次调用前预留足够的对称堆空间，并确认安装的执行桥和内核版本一致。资源不足或当前设备不支持所选协议时，执行器会报错。
 
 ## 诊断、验证与旧接口迁移
 

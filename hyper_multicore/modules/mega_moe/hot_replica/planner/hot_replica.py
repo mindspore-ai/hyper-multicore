@@ -129,6 +129,11 @@ class HotReplicaPlanner(BasePlanner, _HotReplicaSettings):
 
     def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
         """Return host quotas if saved work repays movement."""
+        plan = self._execution_plan(request)
+        return None if plan is None else as_placement(plan)
+
+    def _execution_plan(self, request: PlacementRequest) -> ExpertExecutionPlan | None:
+        """Keep the native quota table available to the built-in executor before API conversion."""
         counts = np.asarray(request.counts_by_source)
         if counts.ndim != 2 or counts.size == 0:
             raise ValueError("HotReplica counts must describe an ordered EP topology")
@@ -151,10 +156,7 @@ class HotReplicaPlanner(BasePlanner, _HotReplicaSettings):
         )
         if keep_home:
             return None
-        plan = self._search(counts, config, request.rank_nodes, prices, limit)
-        if plan is None:
-            return None
-        return as_placement(plan)
+        return self._search(counts, config, request.rank_nodes, prices, limit)
 
 
 def replica_slot_budget(home: int, requested: int | None) -> int:

@@ -21,6 +21,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -566,6 +567,90 @@ def _pack_host_route(
         all_experts_active=all_experts_active,
         _elements=(hidden_size, native),
     )
+
+
+@dataclass
+class PlacementWire:
+    """Validated count exchange and lazily packed ordinary metadata."""
+
+    wire: np.ndarray
+    summary: _RouteSummary
+    source_rows: list[int]
+    stream: Any
+    metadata: RouteMetadata | None = None
+    inference: bool = field(init=False, default_factory=torch.is_inference_mode_enabled)
+    counts_by_source: tuple[tuple[int, ...], ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Freeze ordered counts before the pinned readback area is reused."""
+        self.counts_by_source = tuple(map(tuple, self.wire[:, 3:].tolist()))
+
+    def ordinary_metadata(self, spec: MegaMoeSpec, hidden: torch.Tensor) -> RouteMetadata:
+        """Build the home descriptors when placement selects the original route."""
+        if self.metadata is None:
+            metadata = _host_count_metadata(self.wire[:, 3:], spec, self.summary.capacity, hidden.device)
+            self.metadata = replace(metadata, local_num_tokens=hidden.shape[0], plan_tokens=self.summary.plan_tokens)
+        return self.metadata
+
+
+class PlacementWireCache:
+    """Own the replica route readback and metadata for one placement resource."""
+
+    @classmethod
+    def for_spec(cls, spec: MegaMoeSpec) -> PlacementWireCache | None:
+        """Use the cached host path for bounded, unbatched count exchanges."""
+        if spec.batch_experts or spec.ep_size * spec.num_experts > 16384:
+            return None
+        return cls()
+
+    def __init__(self) -> None:
+        """Allocate staging lazily when the first bounded route arrives."""
+        self.snapshot: PlacementWire | None = None
+        self.readback: tuple[torch.Tensor, Any] | None = None
+        self.lock = Lock()
+
+    def read(self, payload: torch.Tensor, spec: MegaMoeSpec, stream: Any) -> PlacementWire:
+        """Reuse the snapshot for an identical count exchange on the same stream."""
+        with self.lock:
+            wire = self._read_host(payload, stream)
+            previous = self.snapshot
+            if (previous is not None and previous.stream == stream
+                    and previous.inference == torch.is_inference_mode_enabled()
+                    and np.array_equal(previous.wire, wire)):
+                return previous
+            counts = wire[:, 3:]
+            loads = counts.reshape(spec.ep_size, spec.ep_size, spec.local_experts).sum(axis=(0, 2), dtype=np.int64)
+            start = spec.rank_id * spec.local_experts
+            active = bool(counts[:, start:start + spec.local_experts].sum(axis=0, dtype=np.int64).min() > 0)
+            rows = np.column_stack((wire[:, :3], counts.sum(1, dtype=np.int64), counts.min(1),
+                                    counts.max(1), loads)).tolist()
+            summary = _summarize_dynamic_rows(rows, spec, all_experts_active=active)
+            self.snapshot = PlacementWire(wire.copy(), summary, [row[3] for row in rows], stream)
+            return self.snapshot
+
+    def _read_host(self, payload: torch.Tensor, stream: Any) -> np.ndarray:
+        """Wait for the count exchange on its metadata stream before reading the host."""
+        if (stream is None or payload.device.type != "npu"
+                or payload.numel() * payload.element_size() > _PLACEMENT_WIRE_MAX_BYTES):
+            return payload.cpu().numpy()
+        staged = self.readback
+        if staged is None or staged[0].shape != payload.shape or staged[0].dtype != payload.dtype:
+            with torch.inference_mode(False):
+                staged = (torch.empty(payload.shape, dtype=payload.dtype, device="cpu", pin_memory=True),
+                          torch.npu.Event())
+            self.readback = staged
+        host, ready = staged
+        with torch.npu.stream(stream):
+            host.copy_(payload, non_blocking=True)
+        ready.record(stream)
+        ready.synchronize()
+        return host.numpy()
+
+    def clear(self) -> None:
+        """Release the route metadata and pinned staging with the placement owner."""
+        with self.lock:
+            self.snapshot = None
+            self.readback = None
 
 
 def _route_inputs(hidden_states, topk_ids, topk_weights, spec, tokens_per_expert, autograd_mask):
