@@ -151,6 +151,8 @@ class TestRuntimeLifecycle(unittest.TestCase):
         self.native = SimpleNamespace(
             _initialize=Mock(),
             _get_unique_id=Mock(return_value=b"group-bootstrap"),
+            _validate_dispatch=Mock(),
+            _abort_local=Mock(),
             _validate_shutdown=Mock(return_value=None),
             _shutdown=Mock(return_value=None),
             _debug_state=Mock(return_value={
@@ -484,6 +486,117 @@ class TestRuntimeLifecycle(unittest.TestCase):
         """Expose an unmatched release instead of silently underflowing the user count."""
         with self.assertRaisesRegex(RuntimeError, "no active reference"):
             _lifecycle.release()
+
+    def test_rebuild_rejects_peer_disagreement(self) -> None:
+        """Ranks must agree on recovery and workspace manifests before bootstrap."""
+        _lifecycle.acquire()
+        self.native._debug_state.return_value["root_rank"] = 0
+        snapshot = _lifecycle._abort_local(())
+
+        def disagree(output, value, **_kwargs):
+            output[:] = [value, ((8, (), (), {}), None, False)]
+
+        self.dist.all_gather_object.side_effect = disagree
+        self.native._get_unique_id.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "values differ"):
+            _lifecycle._reinitialize(snapshot, 7, (), Mock())
+        self.native._get_unique_id.assert_not_called()
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+
+    def test_rebuild_restore_failure_blocks_replay(self) -> None:
+        """A failed rebind must leave the new runtime unusable."""
+        _lifecycle.acquire()
+        self.native._debug_state.return_value["root_rank"] = 0
+        self.native._debug_state.return_value["config"]["udma_qp_count"] = 8
+        snapshot = _lifecycle._abort_local(())
+        restore = Mock(side_effect=RuntimeError("workspace invalid"))
+        with self.assertRaisesRegex(RuntimeError, "workspace invalid"):
+            _lifecycle._reinitialize(snapshot, 1, (), restore)
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+
+    def test_local_abort_and_rebuild(self) -> None:
+        """No old-domain collectives, followed by fresh bootstrap and replacement storage."""
+        _lifecycle.acquire()
+        self.dist.all_gather_object.reset_mock()
+        old = torch.empty(4)
+        new = torch.empty_like(old)
+        state = self.native._debug_state.return_value
+        state.update(root_rank=0, active_allocations=[{"allocation_base": old.data_ptr(), "allocation_bytes": 16}])
+        state["config"]["udma_qp_count"] = 8
+        spec = _lifecycle._AllocationSpec((4,), torch.float32, 16)
+        snapshot = _lifecycle._abort_local((_lifecycle._AllocationReplacement(old, spec),))
+        self.native._abort_local.assert_called_once_with([old])
+        self.torch.npu.synchronize.assert_not_called()
+        self.dist.all_gather_object.assert_not_called()
+        self.native._shutdown.assert_not_called()
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+        self.native._get_unique_id.return_value = b"new-bootstrap"
+        restore = Mock()
+        with patch("hyper_multicore.shmem._api.empty", return_value=new) as allocate:
+            _lifecycle._reinitialize(snapshot, 9, (), restore)
+        self.native._initialize.assert_called_with(0, 2, b"new-bootstrap", 128, 8)
+        allocate.assert_called_once_with((4,), dtype=torch.float32, alignment=16)
+        self.assertIs(restore.call_args.args[0].tensors[0], new)
+        self.assertTrue(_lifecycle._runtime_is_healthy())
+
+    def test_retire_error_invalidates_root(self) -> None:
+        """Never retry a list that the local transport may have partially destroyed."""
+        _lifecycle.acquire()
+        self.dist.all_gather_object.reset_mock()
+        self.native._debug_state.return_value.update(root_rank=0, active_allocations=[])
+        self.native._abort_local.side_effect = RuntimeError("HcommChannelDestroy failed")
+        with self.assertRaisesRegex(RuntimeError, "HcommChannelDestroy"):
+            _lifecycle._abort_local(())
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+        with self.assertRaisesRegex(RuntimeError, "exclusively owned"):
+            _lifecycle._abort_local(())
+        self.native._abort_local.assert_called_once_with([])
+        self.native._shutdown.assert_not_called()
+        self.dist.all_gather_object.assert_not_called()
+
+    def test_rebuild_rejects_local_dispatch_abort(self) -> None:
+        """A pending device abort must prevent bootstrap even after local retirement."""
+        self._check_dispatch_abort(0)
+
+    def test_rebuild_rejects_peer_dispatch_abort(self) -> None:
+        """A healthy rank must not bootstrap while its peer fails dispatch validation."""
+        self._check_dispatch_abort(1)
+
+    def _check_dispatch_abort(self, failed_rank: int) -> None:
+        _lifecycle.acquire()
+        self.native._debug_state.return_value["root_rank"] = 0
+        snapshot = _lifecycle._abort_local(())
+        self.native._initialize.reset_mock()
+        self.native._get_unique_id.reset_mock()
+        error = "Cannot recover with pending PTA dispatch status=107022"
+
+        def gather(output, value, **_kwargs):
+            output[:] = [value, (None, ("RuntimeError", error), False) if failed_rank else (None, None, False)]
+
+        self.dist.all_gather_object.side_effect = gather
+        if failed_rank == 0:
+            self.native._validate_dispatch.side_effect = RuntimeError(error)
+        restore = Mock()
+        with self.assertRaisesRegex(RuntimeError, rf"Preflight.*root_rank={failed_rank}.*107022"):
+            _lifecycle._reinitialize(snapshot, 2, (), restore)
+        self.native._validate_dispatch.assert_called_once()
+        self.native._get_unique_id.assert_not_called()
+        self.native._initialize.assert_not_called()
+        restore.assert_not_called()
+        self.assertFalse(_lifecycle._runtime_is_healthy())
+
+    def test_rebuild_rejects_changed_root(self) -> None:
+        """An ordered rank change cannot reuse existing execution owners."""
+        _lifecycle.acquire()
+        state = self.native._debug_state.return_value
+        state["root_rank"] = 0
+        snapshot = _lifecycle._abort_local(())
+        self.dist.get_process_group_ranks.return_value = [1, 0]
+        self.native._initialize.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "membership changed"):
+            _lifecycle._reinitialize(snapshot, 3, (), Mock())
+        self.native._initialize.assert_not_called()
+        self.assertFalse(_lifecycle._runtime_is_healthy())
 
     def test_runtime_restart_preserves_collective_operation_order(self) -> None:
         """Rebuild explicit Allocations around one Native restart."""
