@@ -2,7 +2,7 @@
 # Routed replay and explicit shared replay are always model-owned.
 # The selected preset supplies defaults. Each backend applies only the options it supports.
 indexed_push:
-  shared_recompute: activation
+  shared_recompute: none
   indexed_policy: 2
   local_burst: 3
   planner_tight_fill: 3

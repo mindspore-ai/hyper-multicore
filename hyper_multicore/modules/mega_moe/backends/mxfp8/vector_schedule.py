@@ -122,11 +122,19 @@ def finalize_backward_vector_schedule(host: MXFP8Runtime, spec: MegaMoeSpec) -> 
     if phase is None or phase.vector.comm_aiv_work_sharing != 'swiglu_grad_quant':
         return host
     count = spec.local_experts // 2
+    balance = False
     if spec.balanced_indexed_push and spec.activation_parameters.fp32:
         count = _replay_tail_count(host, spec)
+        home = spec.indexed_home_experts
+        balance = (spec.shared_intermediate_size is not None and spec.recompute.shared == 'none'
+                   and home == spec.early_replay_quant_experts and spec.input_replay_dtype == 'mxfp8'
+                   and spec.num_cube_cores % 2 == 0)
+        if balance:
+            # With shared activations retained, let math AIVs cover at least half the home slots.
+            count = min(count, spec.local_experts - home // 2)
     replay_ready = (host.row_plan.replay_ready
                     if spec.dispatch_mode == 'push' and spec.input_replay_dtype == 'mxfp8' else 0)
-    return _share_partitions(host, spec, 'swiglu_grad_quant', count, replay_ready)
+    return _share_partitions(host, spec, 'swiglu_grad_quant', count, replay_ready, balance=balance)
 
 
 def share_forward_tail(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
@@ -156,7 +164,22 @@ def _borrow_partitions(math, comm, prefix, borrowed, candidates, fifo):
     return remaining, comm[:prefix] + deferred + borrowed + rest, primary
 
 
-def _share_partitions(host, spec, stage, count, replay_ready=0):
+def _balance_cube_partitions(cubes, ranges):
+    """Mirror dX and rotate even-slot dW2 partitions without moving tasks across slots."""
+    cores = len(cubes)
+    dx, dw2 = ranges['dx'], ranges['dw2']
+    for queue in cubes:
+        for pos, tid in enumerate(queue):
+            if tid in dx:
+                lane = (tid - dx.start) % cores
+                queue[pos] = tid + cores - 1 - 2 * lane
+            elif tid in dw2:
+                slot, lane = divmod(tid - dw2.start, cores)
+                if slot % 2 == 0:
+                    queue[pos] = tid + (cores // 2 if lane < cores // 2 else -cores // 2)
+
+
+def _share_partitions(host, spec, stage, count, replay_ready=0, *, balance=False):
     """Share late SwiGLU partitions only if every communication lane can make progress."""
     cfg, cores = host.config, spec.num_cube_cores
     ranges = task_ranges(host.graph)
@@ -189,6 +212,8 @@ def _share_partitions(host, spec, stage, count, replay_ready=0):
         depths[target] = 1
         candidate_depths[cores + target] = depth
 
+    if balance:
+        _balance_cube_partitions(cubes, ranges)
     result = install_worker_queues(
         cfg, cubes, vectors, cube_ready_depth=cfg.worker_queues[0].ready_depth,
         vector_ready_depths=depths,

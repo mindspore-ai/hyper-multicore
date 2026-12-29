@@ -216,6 +216,13 @@ __aicore__ inline bool MultiOwnerPlan(Tensor totals, Tensor nodes,
         int32_t expert = -1, rows = 0;
         FindReplicaExpert(totals, owner, home, spare, expert, rows);
         if (expert < 0) break;
+        // A near-capacity expert can dominate a lightly loaded guest. When the owner
+        // must offload over half, allow only the excess plus one K64 round-off.
+        const int32_t excess = peak - limit;
+        if (split && totals.GetValue(expert) > 0 && rows >= cap - cap / home &&
+            rows > 2LL * cold && excess > rows / 2 && spare > excess + 63LL) {
+            spare = excess + 63;
+        }
         const int32_t keep = ChooseReplicaKeep(rows, spare, peak, limit, cold);
         copies.SetValue(guest, expert);
         scratch.SetValue(guest, keep);

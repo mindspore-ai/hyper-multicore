@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 
 from hyper_multicore import SwiGLUParameters
+from hyper_multicore.experimental import PhaseScheduleOptions, VectorScheduleOptions
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
 from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import (
     _BACKWARD_OPTIONS, _FORWARD_OPTIONS, _PLAN_OPTIONS, _queue_environment, _schedule_forward,
@@ -699,3 +700,58 @@ def test_self_combine_prefers_same_node_puts(nodes, near):
     moved = [i // 2 for i, q in enumerate(queues) for t in q if t < home - 1]
     assert len(moved) == home - 1 and set(moved) == near
     assert sorted(t for q in queues for t in q) == list(ids)
+
+
+@pytest.mark.parametrize("fp32,shared,moved", [(True, "none", 9), (True, "activation", 11), (False, "none", 6)])
+def test_saved_shared_gradient_partitions(fp32, shared, moved):
+    """Keep each expert's task set and events unchanged across the EP32 queue permutation."""
+    spec = replace(_ep32_spec(), balanced_indexed_push=True, early_replay_quant_experts=8,
+                   activation_parameters=SwiGLUParameters(fp32=fp32),
+                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared=shared),
+                   backward_schedule=PhaseScheduleOptions(
+                       vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")))
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = fuse_input_replay(host, spec)
+    cfg = finalize_backward_vector_schedule(host, spec).config
+    assert cfg.schedule_info["vector_tasks_moved"] == moved * 32
+    assert bytes(cfg.all_tasks) == bytes(host.config.all_tasks)
+    assert bytes(cfg.all_event_num_triggers) == bytes(host.config.all_event_num_triggers)
+    before = _worker_layout(host.config, 32)[0]
+    after = _worker_layout(cfg, 32)[0]
+    assert sorted(sum(before, [])) == sorted(sum(after, []))
+    ranges = task_ranges(host.graph)
+    for lane, queue in enumerate(after):
+        for old, new in zip(before[lane], queue, strict=True):
+            if moved == 9 and old in ranges["dx"]:
+                assert new == old + 31 - 2 * lane
+            elif moved == 9 and old in ranges["dw2"] and (old - ranges["dw2"].start) // 32 % 2 == 0:
+                assert new == old + (lane ^ 16) - lane
+            else:
+                assert new == old
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+def test_split_push_cube_poll_interval(fp32, monkeypatch):
+    """Only split Push changes Cube polling, including both serialized guest views."""
+    monkeypatch.setenv("HYPER_MULTICORE_MX_QUEUE_POLL_US", "2")
+    spec = replace(_ep32_spec(), balanced_indexed_push=True, early_replay_quant_experts=8,
+                   activation_parameters=SwiGLUParameters(fp32=fp32),
+                   recompute=MegaMoeRecomputeOptions(permute=True, activation=True, shared="none"),
+                   backward_schedule=PhaseScheduleOptions(
+                       vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")))
+    tilings = prepare_shared_tilings(spec, 0, "cpu", with_backward=True)
+    host = build_mxfp8_runtime(spec, forward=False, shared_tilings=tilings)
+    host = finalize_backward_vector_schedule(fuse_input_replay(host, spec), spec)
+    host = apply_bwd_cube_opts(host, spec)
+    cfg = with_home_queues(host, spec).config
+    _, images = cfg.runtime_extension
+    size = len(_queue_image(_home_queues(host, spec)))
+    views = [[q.poll_interval_us for q in cfg.worker_queues]]
+    for image in (images[:size], images[size + (-size % 64):]):
+        _, queues = _decode_queue_image(image, cfg)
+        views.append([q[-1] for q in queues])
+    for polls in views:
+        assert polls[:32] == [30 if fp32 else polls[32]] * 32
+        assert polls[32:] == [polls[32]] * 64
+        assert polls[32] in (2, 10)
