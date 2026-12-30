@@ -56,6 +56,9 @@ bool enable_exception_report(runtime::ExceptionReport level) noexcept;
 /** @brief Drain a pending snapshot while SHMEM and its streams are still valid. */
 bool report_exception();
 
+/** @brief Retire instance zero locally in its original ACL context, after external isolation. */
+runtime::Status abort_local(uintptr_t context);
+
 /** @brief Finalize the initialized process-local CANN SHMEM Runtime. */
 runtime::Status finalize();
 

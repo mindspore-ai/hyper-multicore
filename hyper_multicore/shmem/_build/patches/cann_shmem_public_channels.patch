@@ -1,0 +1,273 @@
+diff --git a/src/host/entity/mem_entity_base.h b/src/host/entity/mem_entity_base.h
+index d06247e..1ae0599 100644
+--- a/src/host/entity/mem_entity_base.h
++++ b/src/host/entity/mem_entity_base.h
+@@ -45,6 +45,7 @@ public:
+     virtual int32_t SetExtraContext(const void* context, uint32_t size) noexcept = 0;
+
+     virtual int32_t Unmap() noexcept = 0;
++    virtual int32_t RetireLocalUdmaChannels() noexcept { return ACLSHMEM_NOT_SUPPORTED; }
+     virtual int32_t CloseTransport() noexcept = 0;
+     virtual int32_t Mmap() noexcept = 0;
+     virtual bool SdmaReaches(uint32_t remoteRank) const noexcept = 0;
+diff --git a/src/host/entity/mem_entity_default.cpp b/src/host/entity/mem_entity_default.cpp
+index 0b5e698..6d9cc5d 100644
+--- a/src/host/entity/mem_entity_default.cpp
++++ b/src/host/entity/mem_entity_default.cpp
+@@ -488,6 +488,15 @@ int32_t MemEntityDefault::SetExtraContext(const void* context, uint32_t size) no
+     return UpdateHybmDeviceInfo(size);
+ }
+
++int32_t MemEntityDefault::RetireLocalUdmaChannels() noexcept
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!initialized || !transportManager_) {
++        return ACLSHMEM_NOT_INITED;
++    }
++    return transportManager_->RetireLocalUdmaChannels();
++}
++
+ int32_t MemEntityDefault::CloseTransport() noexcept
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+diff --git a/src/host/entity/mem_entity_default.h b/src/host/entity/mem_entity_default.h
+index 32ae4f6..52c0b32 100644
+--- a/src/host/entity/mem_entity_default.h
++++ b/src/host/entity/mem_entity_default.h
+@@ -71,6 +71,7 @@ public:
+
+     int32_t Mmap() noexcept override;
+     int32_t Unmap() noexcept override;
++    int32_t RetireLocalUdmaChannels() noexcept override;
+     int32_t CloseTransport() noexcept override;
+
+     bool CheckAddressInEntity(const void* ptr, uint64_t length) const noexcept override;
+diff --git a/src/host/init/shmem_init.cpp b/src/host/init/shmem_init.cpp
+index 23665dd..5a9a89c 100644
+--- a/src/host/init/shmem_init.cpp
++++ b/src/host/init/shmem_init.cpp
+@@ -30,6 +30,7 @@
+ #include "prof/prof_util.h"
+ #include "shmemi_scope_guard.h"
+ #include "utils/exception/shmem_exception_report.h"
++#include "entity/mem_entity_factory.h"
+ #include "utils/under_api/dl_api.h"
+ #include "utils/under_api/dl_acl_api.h"
+ #include "utils/under_api/dl_hcomm_api.h"
+@@ -112,6 +113,7 @@ struct aclshmem_context {
+     uint64_t instance_id = 0;
+     bool local_abort_supported = false;
+     bool abort_in_progress = false;
++    bool channel_retirement_failed = false;
+     bool finalize_in_progress = false;
+     bool finalize_heaps_released = false;
+     bool finalize_backend_released = false;
+@@ -1617,6 +1619,31 @@ int32_t aclshmemx_abort(void)
+     if (!context->second->local_abort_supported) {
+         return ACLSHMEM_NOT_SUPPORTED;
+     }
++    // HMC invokes local abort only after a group-wide quiescence decision. Keep the
++    // heap registered until its actual channel list has been retired successfully.
++    auto& ctx = *context->second;
++    if (ctx.channel_retirement_failed) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    if (!ctx.abort_in_progress && !ctx.finalize_in_progress && g_state.npes > 1) {
++        const auto* elem = init_manager->get_entity_member(instance_id);
++        if (!elem) {
++            return ACLSHMEM_NOT_INITED;
++        }
++        if (elem->enabled_engine_mask & ACLSHMEM_DATA_OP_UDMA) {
++            if (!elem->hbm_entity || !elem->entity_device_state || !elem->hbm_slice ||
++                elem->user_buffer_heap_input || elem->dram_slice || ctx.teardown_started) {
++                return ACLSHMEM_NOT_SUPPORTED;
++            }
++            auto entity = shm::MemEntityFactory::Instance().FindEngineByPtr(elem->hbm_entity);
++            if (!entity) {
++                return ACLSHMEM_NOT_INITED;
++            }
++            ctx.channel_retirement_failed = true;
++            ACLSHMEM_CHECK_RET(entity->RetireLocalUdmaChannels());
++            ctx.channel_retirement_failed = false;
++        }
++    }
+     return aclshmemi_finalize_impl(instance_id, false);
+ }
+
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+index 3261aa3..6030e35 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -391,6 +391,22 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+     return ACLSHMEM_SUCCESS;
+ }
+
++Result UdmaTransportManager::RetireLocalUdmaChannels()
++{
++    if (!connected_ || channel_handles_.empty() || shared_jetty_enabled_ || ACLSHMEM_UDMA_RELAY_ENABLED) {
++        return ACLSHMEM_NOT_SUPPORTED;
++    }
++    if (channel_handles_.size() > std::numeric_limits<uint32_t>::max() ||
++        std::find(channel_handles_.begin(), channel_handles_.end(), 0) != channel_handles_.end()) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    // Never destroy the same list twice after a partial failure. The next init builds new descriptors.
++    const auto rc = DestroyChannels();
++    retirement_failed_ = rc != ACLSHMEM_SUCCESS;
++    connected_ = false;
++    return rc;
++}
++
+ Result UdmaTransportManager::CloseDevice() { return CleanupResources(); }
+
+ Result UdmaTransportManager::RegisterMemoryRegion(const TransportMemoryRegion& mr)
+@@ -1506,6 +1522,16 @@ Result UdmaTransportManager::CreateChannelsForSlot(
+                                                             << ", channelNum=" << channel_num);
+ #endif
+
++    if (!shared_jetty_enabled_ && !ACLSHMEM_UDMA_RELAY_ENABLED && qp_num_ > 1) {
++        for (uint32_t i = 0; i < channel_num; ++i) {
++            // mem_handles is stack-local. Rebind the descriptor after all pending entries are stable.
++            channel_descs[i].memHandles = nullptr;
++            state.groups[local_endpoint_key].push_back(state.pending.size());
++            state.pending.push_back({channel_descs[i], mem_handles[0], dst_pe, first_qp_idx + i});
++        }
++        return ACLSHMEM_SUCCESS;
++    }
++
+     std::vector<ChannelHandle> channel_handles(channel_num, 0);
+     HcommResult hcomm_ret = 0;
+     auto create_ret = CreateHcommChannelBatch(endpoint_it->second, dst_pe, channel_descs, channel_handles, hcomm_ret);
+@@ -1662,6 +1688,56 @@ Result UdmaTransportManager::BuildRelayChannels(const EndpointExchange& exchange
+     return ACLSHMEM_SUCCESS;
+ }
+
++// Batch only descriptors with the same local endpoint. Keep independent queues and scatter
++// handles back to the original (peer, QP) order before publishing device tables.
++Result UdmaTransportManager::CreateEndpointBatches(ChannelBuildState& state)
++{
++    std::vector<ChannelHandle> ordered(state.pending.size(), 0);
++    for (const auto& group : state.groups) {
++        auto endpoint = endpoint_handle_map_.find(group.first);
++        const auto& indices = group.second;
++        if (endpoint == endpoint_handle_map_.end() || !endpoint->second || indices.empty() ||
++            indices.size() > std::numeric_limits<uint32_t>::max()) {
++            return ACLSHMEM_INNER_ERROR;
++        }
++        std::vector<HcommChannelDesc> descs;
++        descs.reserve(indices.size());
++        for (auto index : indices) {
++            auto& item = state.pending[index];
++            descs.push_back(item.desc);
++            descs.back().memHandles = &item.memory;
++        }
++        std::vector<ChannelHandle> handles(indices.size(), 0);
++        const auto rc = DlHcommApi::HcommChannelCreate(
++            endpoint->second, COMM_ENGINE_AIV, descs.data(), static_cast<uint32_t>(descs.size()), handles.data());
++        // AsyncConnect owns rollback for all completed batches and the valid subset of a failed batch.
++        bool complete = true;
++        for (size_t i = 0; i < indices.size(); ++i) {
++            if (handles[i] == 0) {
++                complete = false;
++                continue;
++            }
++            state.handles.push_back(handles[i]);
++            ordered[indices[i]] = handles[i];
++        }
++        if (rc != 0 || !complete) {
++            SHM_LOG_ERROR("HcommChannelCreate failed on local EID " << group.first.eid_index
++                          << ", channels=" << handles.size() << ", ret=" << rc);
++            return ACLSHMEM_INNER_ERROR;
++        }
++    }
++    if (state.handles.size() != ordered.size()) {
++        return ACLSHMEM_INNER_ERROR;
++    }
++    state.handles.swap(ordered);
++    for (const auto& item : state.pending) {
++        state.slots.push_back(item.peer);
++        state.dst_pes.push_back(item.peer);
++        state.qp_indices.push_back(item.qp);
++    }
++    return ACLSHMEM_SUCCESS;
++}
++
+ Result UdmaTransportManager::BuildDirectChannels(const EndpointExchange& exchange, ChannelBuildState& state)
+ {
+     for (uint32_t peer = 0; peer < rank_count_; ++peer) {
+@@ -1700,7 +1776,7 @@ Result UdmaTransportManager::BuildDirectChannels(const EndpointExchange& exchang
+             }
+         }
+     }
+-    return ACLSHMEM_SUCCESS;
++    return state.pending.empty() ? ACLSHMEM_SUCCESS : CreateEndpointBatches(state);
+ }
+
+ Result UdmaTransportManager::BuildChannels(const EndpointExchange& exchange, ChannelBuildState& state)
+@@ -2197,6 +2273,9 @@ Result UdmaTransportManager::FreeDeviceInfo()
+
+ Result UdmaTransportManager::DestroyChannels()
+ {
++    if (retirement_failed_) {
++        return ACLSHMEM_INNER_ERROR;
++    }
+ #if defined(ACLSHMEM_MSSANITIZER_BUILD)
+     // mssanitizer: withdraw the UDMA SQ/CQ ring/doorbell regions BEFORE the HCOMM channels
+     // (and the URMA-owned sqVa/scqVa/dbVa they hold) are torn down. Converging the unregister
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
+index 656f5e0..a4ef769 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.h
++++ b/src/host/transport/device_udma/device_udma_transport_manager.h
+@@ -49,6 +49,7 @@ public:
+     UdmaTransportManager() noexcept;
+     ~UdmaTransportManager() noexcept;
+     Result OpenDevice(const TransportOptions& options) override;
++    Result RetireLocalUdmaChannels() override;
+     Result CloseDevice() override;
+     Result RegisterMemoryRegion(const TransportMemoryRegion& mr) override;
+     Result UnregisterMemoryRegion(uint64_t addr) override;
+@@ -119,7 +120,16 @@ private:
+     // Channels created during Connect, kept in parallel arrays. handles[i] feeds udma info slot
+     // slots[i] and physically targets dst_pes[i]. Direct: slots[i] == dst_pes[i] == peer;
+     // relay: slots[i] == dst_pes[i] * rank_count_ + relay_pe.
++    struct PendingChannel {
++        HcommChannelDesc desc;
++        HcommMemHandle memory;
++        uint32_t peer;
++        uint32_t qp;
++    };
++
+     struct ChannelBuildState {
++        std::vector<PendingChannel> pending;
++        std::map<EndpointKey, std::vector<size_t>> groups;
+         std::vector<ChannelHandle> handles;
+         std::vector<uint32_t> slots;
+         std::vector<uint32_t> dst_pes;
+@@ -179,6 +189,7 @@ private:
+     // ACLSHMEM_UDMA_RELAY_ENABLED. On failure the caller cleans up state.handles.
+     Result BuildChannels(const EndpointExchange& exchange, ChannelBuildState& state);
+     // Direct build: slot == peer, and each peer/QP route creates one HCOMM channel.
++    Result CreateEndpointBatches(ChannelBuildState& state);
+     Result BuildDirectChannels(const EndpointExchange& exchange, ChannelBuildState& state);
+     // One channel per meaningful (actual_pe, relay_pe) slot (relay build). Only reached when
+     // ACLSHMEM_UDMA_RELAY_ENABLED. Channels are created non-blocking; readiness is polled once
+@@ -248,6 +259,7 @@ private:
+     void UnregisterUdmaQpSanitizerRegions();
+ #endif
+     Result FreeDeviceInfo();
++    bool retirement_failed_{false};
+     Result DestroyChannels();
+     Result CheckPrepareOptions(const HybmTransPrepareOptions& options);
+     Result CleanupResources();
+diff --git a/src/host/transport/transport_manager.h b/src/host/transport/transport_manager.h
+index 6ecc58d..dff0c7d 100644
+--- a/src/host/transport/transport_manager.h
++++ b/src/host/transport/transport_manager.h
+@@ -39,6 +39,7 @@ public:
+      */
+     virtual Result OpenDevice(const TransportOptions& options) = 0;
+
++    virtual Result RetireLocalUdmaChannels() { return ACLSHMEM_NOT_SUPPORTED; }
+     virtual Result CloseDevice() = 0;
+
+     virtual Result ConnectWithOptions(const HybmTransPrepareOptions& options);

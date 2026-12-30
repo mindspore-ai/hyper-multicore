@@ -25,8 +25,8 @@ import sysconfig
 
 def cann_includes(cann: Path, source: Path, sdk: Path) -> list[str]:
     """Use the same CANN and private SHMEM SDK as the enclosing native build."""
-    paths = [source.parent, source.parents[3] / "shmem/ccsrc", sdk / "include", sdk / "include/device",
-             sdk / "src", sdk / "src/device"]
+    paths = [source.parent, source.parents[3] / "shmem/ccsrc", source.parents[3] / "ops/common",
+             sdk / "include", sdk / "include/device", sdk / "src", sdk / "src/device"]
     paths += [
         cann / path
         for path in (

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "cann/host.h"
 #include "cann/log.h"
@@ -18,6 +19,7 @@
 
 namespace {
 
+using hyper_multicore::shmem::runtime::AllocationView;
 using hyper_multicore::shmem::runtime::Config;
 using hyper_multicore::shmem::runtime::DataEngine;
 using hyper_multicore::shmem::runtime::ErrorCode;
@@ -27,6 +29,7 @@ using hyper_multicore::shmem::runtime::Runtime;
 struct FakeHost {
   int32_t device{0};
   bool active{false};
+  bool abort_fails{false};
   bool report_after_finalize{false};
   bool supports_callback{true};
   bool dump_succeeds{true};
@@ -113,6 +116,12 @@ runtime::Status initialize(const InitOptions &) {
   return {};
 }
 
+runtime::Status abort_local(uintptr_t) {
+  if (fake_host.abort_fails) return {ErrorCode::CannError, -4, "transport retired"};
+  fake_host.active = false;
+  return {};
+}
+
 runtime::Status finalize() {
   fake_host.active = false;
   return {};
@@ -139,7 +148,7 @@ bool report_exception() {
 }
 
 void barrier_on_stream(const runtime::StreamView &) {}
-runtime::Result<uintptr_t> allocate(uint64_t) { throw std::logic_error("unexpected allocation"); }
+runtime::Result<uintptr_t> allocate(uint64_t) { return runtime::Result<uintptr_t>::Success(0x1000); }
 runtime::Result<uintptr_t> aligned_allocate(uint64_t, uint64_t) { throw std::logic_error("unexpected allocation"); }
 void free_memory(uintptr_t) { throw std::logic_error("unexpected free"); }
 
@@ -153,6 +162,24 @@ int main() {
   try {
     test_reporting();
     test_failure_and_restart();
+    start(ExceptionReport::Debug);
+    auto &runtime = Runtime::Instance();
+    const auto first = runtime.Allocate({64, 0}).value();
+    check(runtime.AbortLocal({}).error_code != ErrorCode::Ok, "retired incomplete ownership");
+    check(fake_host.active, "called abort on incomplete manifest");
+    check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code == ErrorCode::Ok, "abort failed");
+    check(!fake_host.active, "abort did not retire instance");
+    start(ExceptionReport::Debug);
+    const auto second = runtime.Allocate({64, 0}).value();
+    check(first.allocation_id < second.allocation_id, "allocation identity reused");
+    check(runtime.AbortLocal({{first.allocation_id, 0x1000, 64, 0}}).error_code != ErrorCode::Ok,
+          "retired a new allocation through a stale handle");
+    fake_host.abort_fails = true;
+    const std::vector<AllocationView> buffers = {{second.allocation_id, 0x1000, 64, 0}};
+    check(runtime.AbortLocal(buffers).error_code == ErrorCode::CannError, "lost abort failure");
+    check(runtime.AbortLocal(buffers).error_code == ErrorCode::InvalidState, "retried retired transport");
+    runtime.ReportException();
+    check(fake_host.reports == 0, "read invalid transport during reporting");
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

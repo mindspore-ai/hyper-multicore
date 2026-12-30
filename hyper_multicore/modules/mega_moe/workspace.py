@@ -469,6 +469,20 @@ class MegaMoeWorkspace:
             if tuple(tensor.shape) != target.shape or tensor.dtype != target.dtype:
                 raise RuntimeError("SHMEM restart returned an unexpected Allocation specification")
 
+    def _clear_route_cache(self) -> None:
+        self.route_cache = self.route_header_cache = self.route_preparation_stream = None
+        self.route_cache_probe_after = 0
+
+    def reset_protocol(self) -> None:
+        """Retire events and clear both directions before any peer can signal a new epoch."""
+        self._clear_route_cache()
+        self.used = False
+        if self.completion_event is not None:
+            self.completion_event = torch.npu.Event()
+            self.forward_event_counters.zero_()
+            self.backward_event_counters.zero_()
+            self.forward_ready_initialized = self.backward_ready_initialized = True
+
     def track_graph(self, context: Any) -> None:
         """Retain a weak lease while this context can still run backward.
 
@@ -610,7 +624,7 @@ class MegaMoeWorkspace:
             self.backward_ready_initialized = True
         return view
 
-    def _wait_for_completion(self, stream: Any = None) -> None:
+    def wait_on_producer(self, stream: Any = None) -> None:
         """FIFO orders the producer stream; another stream still needs its event."""
         if self.used:
             if stream is None:
@@ -621,7 +635,7 @@ class MegaMoeWorkspace:
     def wait_for_reuse(self, *, stream: Any = None) -> None:
         """Order count exchange after the previous workspace lease."""
         with self._access(), self.lock:
-            self._wait_for_completion(stream)
+            self.wait_on_producer(stream)
 
     def claim(self, *, stream: Any = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
@@ -633,12 +647,14 @@ class MegaMoeWorkspace:
                 raise RuntimeError("MegaMoe execution resources do not support concurrent calls.")
             if stream is None and getattr(self.device, "type", None) == "npu":
                 stream = torch.npu.current_stream(self.device)
-            self._wait_for_completion(stream)
+            self.wait_on_producer(stream)
+            if self.heap_manager is not None:
+                self.heap_manager.order_submission(self, stream)
             self.lease_stream = stream
             self.in_use = True
 
     def release(self, *, stream: Any = None) -> None:
-        """Always record completion, including for a future cross-stream consumer."""
+        """Publish the last use before returning the lease, including during drain."""
         with self._access(), self.lock:
             if not self.in_use:
                 raise RuntimeError("MegaMoe workspace was released without an active lease.")
@@ -709,11 +725,7 @@ class MegaMoeWorkspace:
             ))
             root_group = self._root_group()
             self.closing = True
-            self.route_cache = None
-            self.route_header_cache = None
-            self.route_preparation_stream = None
-            self.planned_route_cache = None
-            self.route_cache_probe_after = 0
+            self._clear_route_cache()
         # An empty rank must still participate when peers retain buffers after a failure.
         peers = _collective.exchange(
             empty, group=root_group, failure_prefix="MegaMoe workspace close failed while converging rank results",
