@@ -149,16 +149,31 @@ class _MXResources(_MegaMoeExecutionResources):
                                      and self.spec.route_mode == "bounded_device")
         self._plans = OrderedDict()
         self._shared_templates = OrderedDict()
-        # Only immutable launch bounds are cached; route contents and pointers
-        # belong to each invocation and never participate in this cache.
+        # Immutable bounds also retain their upload stream and completion event.
         self.launch_cache = OrderedDict()
 
     def close(self) -> None:
         """Release shared resources and clear the launch cache."""
         super().close()
+        self._clear_plans()
+
+    def _clear_plans(self) -> None:
+        """Discard device plans and upload events tied to the old execution context."""
         self.launch_cache.clear()
         self._plans.clear()
         self._shared_templates.clear()
+
+    def reset_execution(self) -> None:
+        """Invalidate retained backward contexts and rebuild device plans lazily."""
+        for ctx in tuple(self.workspace.graphs):
+            ctx.execution = None
+            ctx.routed_up_restore = None
+            ctx.execution_metadata = None
+            ctx.workspace = None
+            self.workspace.release_graph(ctx)
+        self._clear_plans()
+        if self.placement is not None:
+            self.placement.invalidate_route()
 
     def _check_replica_backend(self):
         """Reject incompatible native builds before exchanging route counts."""

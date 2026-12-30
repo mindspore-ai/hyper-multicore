@@ -48,19 +48,22 @@ class TestMegaMoeHeapManager(unittest.TestCase):
     # These tests deliberately inspect the private manager and lifecycle transaction.
     # pylint: disable=protected-access
 
-    def _automatic_workspace(self, mode: str) -> tuple:
+    def _automatic_workspace(self, mode: str, *, precision: str = "bf16") -> tuple:
         """Materialize a small symmetric layout using CPU storage for restart validation."""
-        specification = {"local_num_tokens": 128, "hidden_size": 16, "intermediate_size": 8,
+        hidden, intermediate, arch = (128, 128, 3510) if precision == "mxfp8" else (16, 8, 2201)
+        specification = {"local_num_tokens": 128, "hidden_size": hidden, "intermediate_size": intermediate,
+                         "precision": precision,
                          "num_experts": 4, "top_k": 2, "ep_size": 2, "dispatch_mode": mode,
                          "initial_capacity_factor": 1.25 if mode == "push" else None, "auto_tokens": True}
         layout = _workspace_layout(specification, torch.bfloat16)
         manager = self._manager_with_reservation(specification, layout)
-        spec = MegaMoeSpec(128, 16, 8, 4, 2, specification["initial_capacity_factor"],
+        spec = MegaMoeSpec(128, hidden, intermediate, 4, 2, specification["initial_capacity_factor"],
                            layout.receive_capacity, 2, None, 0, 24, dispatch_mode=mode,
+                           precision=precision, architecture=arch,
                            capacity_growth_factor=1.25 if mode == "push" else None, auto_tokens=True)
         workspace = MegaMoeWorkspace(shared=True)
         workspace.capacity_floor = manager.bind(workspace, spec, specification)
-        for name, allocation in self._allocations(spec, layout.receive_capacity):
+        for name, allocation in workspace._allocation_specs(spec, torch.bfloat16, layout.receive_capacity):
             setattr(workspace, name, torch.empty(allocation.shape, dtype=allocation.dtype))
         workspace.completion_event = object()
         return manager, workspace, spec
@@ -101,6 +104,32 @@ class TestMegaMoeHeapManager(unittest.TestCase):
                     self.assertIs(manager.ensure_token_capacity(workspace, 128, 1), committed)
                     self.assertEqual(restart.call_count, 1)
                 self.assertEqual(manager.epoch, 1)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_repeated_recovery_preserves_grown_mx_capacity(self) -> None:
+        """Recovery replaces both event planes but retains the last committed exact layout."""
+        for mode in ("push", "pull"):
+            with self.subTest(mode=mode), patch.object(torch, "npu", create=True) as npu:
+                manager, workspace, _ = self._automatic_workspace(mode, precision="mxfp8")
+                with patch.object(shmem, "_restart", side_effect=self._cpu_restart):
+                    manager.ensure_token_capacity(workspace, 512, 1700)
+                capacity = workspace.expert_capacity
+                npu.Event.side_effect = (object(), object())
+                for epoch in (2, 3):
+                    previous = workspace.completion_event
+                    with patch.object(_lifecycle, "_abort_local") as abort:
+                        _, bindings, _ = manager.retire()
+                    tensors = tuple(torch.ones(item.target.shape, dtype=item.target.dtype)
+                                    for item in abort.call_args.args[0])
+                    manager.rebind(_lifecycle._RestartResult(tensors, {}), bindings)
+                    workspace.reset_protocol()
+                    self.assertEqual(manager.epoch, epoch)
+                    self.assertEqual(workspace.expert_capacity, capacity)
+                    self.assertEqual(workspace.routed_slots, 1024)
+                    self.assertIsNot(workspace.completion_event, previous)
+                    self.assertFalse(workspace.forward_event_counters.any())
+                    self.assertFalse(workspace.backward_event_counters.any())
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

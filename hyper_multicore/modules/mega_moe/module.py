@@ -34,6 +34,7 @@ from hyper_multicore.modules.mega_moe.numerics import (
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
 from ..module import MulticoreModule
+from ._submission import submissions
 from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
@@ -877,10 +878,10 @@ class MegaMoeExperts(MulticoreModule):
         if routed_up_offload is not None and self.precision != "mxfp8":
             raise ValueError("Routed GMM1 output offload requires MXFP8 MegaMoE")
         callbacks = int(weight_grad_buffers is not None) | (int(routed_up_offload is not None) << 1)
-        with self._prepare_invocation(hidden_states, topk_ids, topk_weights,
-                                      tokens_per_expert, expert_weights, shared_expert_weights,
-                                      framework_callbacks=callbacks) as (
-                                          hidden_flat, weights, resources, route):
+        with submissions, self._prepare_invocation(
+            hidden_states, topk_ids, topk_weights, tokens_per_expert, expert_weights, shared_expert_weights,
+            framework_callbacks=callbacks,
+        ) as (hidden_flat, weights, resources, route):
             shared = {}
             if shared_expert_weights is not None:
                 shared.update(shared_weights=route.shared_weights, shared_tilings=route.shared_tilings)

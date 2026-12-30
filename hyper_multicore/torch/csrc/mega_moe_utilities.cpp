@@ -16,10 +16,10 @@
 
 #include "ATen/ATen.h"
 #include "ATen/MemoryOverlap.h"
-extern "C" void HmcLaunchZeroCold_arch2201(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
+extern "C" int HmcLaunchZeroCold_arch2201(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
                                   uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
                                   int64_t second_bytes, int64_t experts);
-extern "C" void HmcLaunchZeroCold_arch3510(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
+extern "C" int HmcLaunchZeroCold_arch3510(unsigned blocks, void* stream, uint8_t* first, uint8_t* second,
                                   uint8_t* cumulative, uint8_t* guest_experts, int64_t first_bytes,
                                   int64_t second_bytes, int64_t experts);
 #if HMC_UTILITY_ARCH2201
@@ -121,8 +121,7 @@ Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& gr
   auto run = [=, tensors = std::make_tuple(first, second, groups, guest_experts)]() -> int {
     (void)tensors;  // Keep ordinary tensor owners alive through submission.
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
-    launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
   };
   at_npu::native::OpCommand::RunOpApi("HmcZeroEmptyExpertGrad", run);
   return {first, second};
@@ -142,26 +141,26 @@ TORCH_LIBRARY_FRAGMENT(hyper_multicore, m) {
 TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyNpu); }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("zero_empty_expert_grad_", &ZeroEmptyMeta); }
 
-extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
+extern "C" int HmcLaunchRouteMetadata_arch2201(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
                                        uint8_t* sizes, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
                                        int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size);
-extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
+extern "C" int HmcLaunchRouteMetadata_arch3510(unsigned blocks, void* stream, uint8_t* counts, uint8_t* offsets,
                                        uint8_t* sizes, int32_t ep, int32_t experts,
                                        int32_t rank, int32_t stride, int32_t group,
                                        int32_t programs, int32_t bytes, int32_t row_stride, int32_t hidden_size);
-extern "C" void HmcLaunchRoutePreparation_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRoutePreparation_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern "C" void HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t);
-extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t);
 #if defined(HMC_UTILITY_ARCH3510)
-extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t, int32_t, int32_t, int32_t, uint8_t*);
 #endif
@@ -210,8 +209,7 @@ RouteBuffers BuildRouteMetadata(const at::Tensor& input, const RouteLayout& layo
   auto sizes = at::empty({layout.copies * 2 * layout.stride}, input.options());
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
-    launch(offsets, sizes, stream);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return launch(offsets, sizes, stream);
   };
   at_npu::native::OpCommand::RunOpApi(name, run);
   return {offsets, sizes};
@@ -221,9 +219,10 @@ RouteBuffers RouteOffsets(const at::Tensor& counts, int64_t rank, int64_t ub, in
   return BuildRouteMetadata(counts, g, "HmcRouteOffsets", [=](const auto& offsets, const auto& sizes, void* stream) {
     auto launch = SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchRouteMetadata),
                                 HMC_UTILITY_ARCH35(HmcLaunchRouteMetadata));
-    launch(2 * g.programs, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
-           static_cast<uint8_t*>(sizes.data_ptr()), g.peers, g.experts, rank, g.stride, g.group,
-           g.programs, g.bytes, g.row_stride, hidden_size);
+    return launch(
+        2 * g.programs, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+        static_cast<uint8_t*>(sizes.data_ptr()), g.peers, g.experts, rank, g.stride, g.group,
+        g.programs, g.bytes, g.row_stride, hidden_size);
   });
 }
 PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, int64_t hidden_size) {
@@ -234,9 +233,10 @@ PreparedRoute PrepareRoute(const at::Tensor& payload, int64_t rank, int64_t ub, 
       [=](const auto& offsets, const auto& sizes, void* stream) {
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchRoutePreparation),
                                 HMC_UTILITY_ARCH35(HmcLaunchRoutePreparation));
-    launch(2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
-           static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(summary.data_ptr()), g.peers, g.experts,
-           rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size);
+    return launch(
+        2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+        static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(summary.data_ptr()), g.peers, g.experts,
+        rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size);
   });
   return {std::get<0>(buffers), std::get<1>(buffers), summary};
 }
@@ -346,22 +346,22 @@ std::vector<at::Tensor> BoundedRoute(const at::Tensor& payload, int64_t rank,
     if (ids) {
 #if defined(HMC_UTILITY_ARCH3510)
       auto address = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
-      HmcLaunchBoundedIndexedRoute_arch3510(workers, stream, address(payload), address(offsets), address(sizes),
+      return HmcLaunchBoundedIndexedRoute_arch3510(workers, stream, address(payload), address(offsets), address(sizes),
           g.peers, g.experts, rank, g.stride, g.group, g.programs, g.bytes, g.row_stride, hidden_size,
           capacity, tokens, topk, address(*ids), address(*probabilities), address(*mapping), address(*index_scratch),
           ids->scalar_type() == at::kLong, scratch_bytes ? address(scratch) : nullptr, scratch_bytes,
           wave_compute_rows, source_token_bound, layout_routes, expert_order ? address(order) : nullptr);
-      return;
 #else
       TORCH_CHECK(false, "Indexed route requires NPU_ARCH=3510");
 #endif
     }
     auto launch = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchBoundedRoute),
                                 HMC_UTILITY_ARCH35(HmcLaunchBoundedRoute));
-    launch(2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
-           static_cast<uint8_t*>(sizes.data_ptr()), g.peers, g.experts, rank, g.stride, g.group,
-           g.programs, g.bytes, g.row_stride, hidden_size, capacity, tokens, topk,
-           scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
+    return launch(
+        2 * g.programs, stream, static_cast<uint8_t*>(payload.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+        static_cast<uint8_t*>(sizes.data_ptr()), g.peers, g.experts, rank, g.stride, g.group,
+        g.programs, g.bytes, g.row_stride, hidden_size, capacity, tokens, topk,
+        scratch_bytes ? scratch.data_ptr<uint8_t>() : nullptr, scratch_bytes);
   });
   auto views = RouteViews(buffers, g, pull);
   if (expert_order) views.push_back(order);
@@ -546,10 +546,10 @@ TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
   m.impl("bf16_backward_buffers", Bf16BackwardBuffers);
 }
 
-extern "C" void HmcLaunchPermuteFromMapping_arch2201(unsigned blocks, void* stream, uint8_t* tokens, uint8_t* mapping,
+extern "C" int HmcLaunchPermuteFromMapping_arch2201(unsigned blocks, void* stream, uint8_t* tokens, uint8_t* mapping,
                                             uint8_t* probabilities, uint8_t* output, uint8_t* output_probabilities,
                                             int64_t token_count, int64_t row_bytes, int64_t top_k);
-extern "C" void HmcLaunchPermuteFromMapping_arch3510(unsigned blocks, void* stream, uint8_t* tokens, uint8_t* mapping,
+extern "C" int HmcLaunchPermuteFromMapping_arch3510(unsigned blocks, void* stream, uint8_t* tokens, uint8_t* mapping,
                                             uint8_t* probabilities, uint8_t* output, uint8_t* output_probabilities,
                                             int64_t token_count, int64_t row_bytes, int64_t top_k);
 namespace {
@@ -602,12 +602,12 @@ Outputs PermuteFromMappingNpu(const at::Tensor& tokens, const at::Tensor& mappin
   auto run = [=]() -> int {
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchPermuteFromMapping),
                                 HMC_UTILITY_ARCH35(HmcLaunchPermuteFromMapping));
-    launch(cores, stream, static_cast<uint8_t*>(tokens.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
-           static_cast<uint8_t*>(probabilities.data_ptr()), static_cast<uint8_t*>(output.data_ptr()),
-           static_cast<uint8_t*>(output_probabilities.data_ptr()), tokens.size(0),
-           tokens.size(1) * tokens.element_size(),
-           probabilities.size(1));
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return launch(
+        cores, stream, static_cast<uint8_t*>(tokens.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+        static_cast<uint8_t*>(probabilities.data_ptr()), static_cast<uint8_t*>(output.data_ptr()),
+        static_cast<uint8_t*>(output_probabilities.data_ptr()), tokens.size(0),
+        tokens.size(1) * tokens.element_size(),
+        probabilities.size(1));
   };
   at_npu::native::OpCommand::RunOpApi("HmcPermuteFromMapping", run);
   return {output, output_probabilities};
@@ -630,11 +630,11 @@ TORCH_LIBRARY_IMPL(hyper_multicore, PrivateUse1, m) {
 }
 TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) { m.impl("moe_token_permute_from_mapping_out", &PermuteFromMappingMeta); }
 
-extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
+extern "C" int HmcLaunchCapacityReplicaPlan_arch2201(unsigned, void *, uint8_t *, uint8_t *, uint8_t *,
     uint8_t *, uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
     int32_t, int32_t);
 extern "C" decltype(HmcLaunchCapacityReplicaPlan_arch2201) HmcLaunchCapacityReplicaPlan_arch3510;
-extern "C" void HmcLaunchTopEight_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchTopEight_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                            uint32_t, uint32_t, bool, bool);
 namespace {
 at::Tensor TopEightMeta(const at::Tensor& rows, const at::Tensor& mapping, bool expand) {
@@ -670,17 +670,17 @@ at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool e
   auto stream = c10_npu::getCurrentNPUStream(rows.get_device()).stream(false);
   auto run = [=]() -> int {
     const auto tokens = mapping.numel() / 8;
-    launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
-           static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
-           tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return launch(
+        std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
+        static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
+        tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered);
   };
   at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);
   return output;
 }
 
 }  // namespace
-extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(
+extern "C" int HmcLaunchLogicalRouteMetadata_arch2201(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint8_t*, int32_t, int32_t);
 extern "C" decltype(HmcLaunchLogicalRouteMetadata_arch2201) HmcLaunchLogicalRouteMetadata_arch3510;
@@ -719,12 +719,12 @@ std::pair<at::Tensor, at::Tensor> RouteMetadata(
   auto run = [=]() -> int {
     auto ordered = SelectUtility(counts.get_device(), HMC_UTILITY_ARCH22(HmcLaunchLogicalRouteMetadata),
                                  HMC_UTILITY_ARCH35(HmcLaunchLogicalRouteMetadata));
-    ordered(blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
-            static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
-            p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
-            source_cap, cap, top_k, receive_percent,
-            static_cast<uint8_t*>(logical_map.data_ptr()), bands, slots);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return ordered(
+        blocks, stream, static_cast<uint8_t*>(counts.data_ptr()), static_cast<uint8_t*>(offsets.data_ptr()),
+        static_cast<uint8_t*>(sizes.data_ptr()), static_cast<uint8_t*>(aux.data_ptr()),
+        p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
+        source_cap, cap, top_k, receive_percent,
+        static_cast<uint8_t*>(logical_map.data_ptr()), bands, slots);
   };
   at_npu::native::OpCommand::RunOpApi("HmcParallelRouteOffsets", run);
   return {offsets, sizes};
@@ -789,12 +789,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
   auto run = [=]() -> int {
     auto elastic = SelectUtility(payload.get_device(), HMC_UTILITY_ARCH22(HmcLaunchCapacityReplicaPlan),
                                  HMC_UTILITY_ARCH35(HmcLaunchCapacityReplicaPlan));
-    elastic((experts + 15) / 16, stream, static_cast<uint8_t*>(payload.data_ptr()),
-            static_cast<uint8_t*>(nodes.data_ptr()), static_cast<uint8_t*>(edges.data_ptr()),
-            static_cast<uint8_t*>(wire.data_ptr()), static_cast<uint8_t*>(copies.data_ptr()),
-            static_cast<uint8_t*>(mapping.data_ptr()), peers, experts / peers, rank, cap, source_cap, top_k,
-            receive_percent, words * 4, slots, Moon ? 2 : bands);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return elastic(
+        (experts + 15) / 16, stream, static_cast<uint8_t*>(payload.data_ptr()),
+        static_cast<uint8_t*>(nodes.data_ptr()), static_cast<uint8_t*>(edges.data_ptr()),
+        static_cast<uint8_t*>(wire.data_ptr()), static_cast<uint8_t*>(copies.data_ptr()),
+        static_cast<uint8_t*>(mapping.data_ptr()), peers, experts / peers, rank, cap, source_cap, top_k,
+        receive_percent, words * 4, slots, Moon ? 2 : bands);
   };
   at_npu::native::OpCommand::RunOpApi("HmcCapacityReplicaPlan", run);
   auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
@@ -829,7 +829,7 @@ TORCH_LIBRARY_IMPL(hyper_multicore, Meta, m) {
   });
 }
 #if HMC_UTILITY_ARCH3510
-extern "C" void HmcStageMxReplica_arch3510(
+extern "C" int HmcStageMxReplica_arch3510(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
@@ -891,9 +891,9 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
   auto stream = c10_npu::getCurrentNPUStream(device).stream(false);
   auto run = [=]() -> int {
     (void)inputs;
-    HmcStageMxReplica_arch3510(cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
-                               weight, epoch, home, slots, rank, words, bytes1, bytes2);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return HmcStageMxReplica_arch3510(
+        cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
+        weight, epoch, home, slots, rank, words, bytes1, bytes2);
   };
   at_npu::native::OpCommand::RunOpApi("HmcStageMxReplica", run);
 }

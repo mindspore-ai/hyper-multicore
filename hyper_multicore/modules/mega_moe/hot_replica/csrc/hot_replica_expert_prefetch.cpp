@@ -1,13 +1,15 @@
 // Copyright 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
-#include "acl/acl.h"
 
 #include "cann/device.h"
 #include "kernel_operator.h"  // NOLINT(build/include_subdir)
 #include "shmem.h"            // NOLINT(build/include_subdir)
 
 #include "opdev/bfloat16.h"
+#include "mega_moe/launch.h"
+
+using hyper_multicore::moe::Launch;
 
 #ifndef ASCEND_IS_AIC
 #define ASCEND_IS_AIC (false)
@@ -63,8 +65,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void hmc_hot_repl
 }
 
 extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_mte_peers(void* stream, uint8_t* peers) {
-    hmc_hot_replica_mte_peer_kernel<<<1, nullptr, stream>>>(shmemx_get_ffts_config(), peers);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return Launch(hmc_hot_replica_mte_peer_kernel, 1, stream, shmemx_get_ffts_config(), peers);
 }
 
 __aicore__ inline int32_t CollectBorrowedExperts(__gm__ int32_t* plan,
@@ -185,13 +186,6 @@ extern "C" ASCEND_HOT_REPLICA_EXPORT int hmc_hot_replica_prefetch_weight_kernel_
     int64_t num_slots,
     int64_t block_dim, bool publish, bool finish) {
 
-    prefetch_weight_kernel<<<block_dim, nullptr, stream>>>(
-        shmemx_get_ffts_config(), remote_expert,
-        prefetch_buffers,
-        experts_to_copy,
-        num_experts,
-        hidden,
-        hidden_prime,
-        num_slots, publish, finish);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return Launch(prefetch_weight_kernel, block_dim, stream, shmemx_get_ffts_config(), remote_expert,
+        prefetch_buffers, experts_to_copy, num_experts, hidden, hidden_prime, num_slots, publish, finish);
 }

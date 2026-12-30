@@ -36,6 +36,7 @@ struct DeviceIdentity {
   int32_t device_index;
   int64_t npu_arch;
   std::string device_soc_name;
+  uintptr_t context{0};
 };
 
 }  // namespace hyper_multicore::shmem

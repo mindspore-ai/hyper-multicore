@@ -178,10 +178,10 @@ class MXDeviceWeightPrefetch:
 
         guests = self._weight_views(originals, slots, backward)
         self.epoch += 1
-        metadata = self._command(copies, slots, stream, backward=backward, indexed=indexed)
-        copies.record_stream(stream)
         self.leased = True
         try:
+            metadata = self._command(copies, slots, stream, backward=backward, indexed=indexed)
+            copies.record_stream(stream)
             yield guests, metadata
         finally:
             self.consumed.record(stream)

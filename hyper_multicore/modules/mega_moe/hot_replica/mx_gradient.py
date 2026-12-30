@@ -122,6 +122,17 @@ class MXGradientPool(SharedExpertPool):
         super()._allocate()
         self.prefetch = MXDeviceWeightPrefetch(self)
 
+    def reset_protocol(self, config: dict) -> None:
+        """Initialize signals after rebind has replaced the views and advanced the bank generation."""
+        self.used = False
+        self.completion_event = torch.npu.Event()
+        self.prefetch = MXDeviceWeightPrefetch(self)
+        self.weights[-1].view(torch.uint8)[:self.prefetch.flags_bytes].zero_()
+        self.prefetch.generation = self.generation
+        self._qp_count = replica_qp_count(config)
+        self.weights[2].view(torch.int32)[:3 * self.flag_words + self._completion_words].zero_()
+        self.cache_generation = 0
+
     def _wait_for_close(self):
         super()._wait_for_close()
         if self.prefetch is not None:

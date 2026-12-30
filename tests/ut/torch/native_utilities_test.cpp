@@ -1,6 +1,6 @@
 // Copyright 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Execute the production RouteOffsets callback with host-only launch failures.
+// Exercise the production MoE utility callbacks using host-only launch providers.
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -15,8 +15,9 @@
 namespace launch_test {
 static bool ordered_sum = false;
 static int band_layout = 1;
-int injected_status = 0;
+bool fail_launch = false;
 int last_status = 0;
+int launch_status = 0;
 int npu_arch = 2201;
 int selected_arch = 0;
 int callback_status = -1;
@@ -26,13 +27,14 @@ int forwarded_compute_rows = 0;
 int forwarded_source_token_bound = 0;
 }  // namespace launch_test
 
-static void RecordLaunch(int arch) {
+static int RecordLaunch(int arch) {
   launch_test::selected_arch = arch;
   ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  if (launch_test::fail_launch) throw std::runtime_error("provider launch failed");
+  return launch_test::launch_status;
 }
 
-extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
+extern "C" int HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* output, uint8_t* rows,
                                            uint8_t* mapping, uint32_t tokens, uint32_t words,
                                            bool expand, bool ordered) {
   if (ordered != launch_test::ordered_sum) throw std::logic_error("incorrect Top8 reduction order");
@@ -40,102 +42,88 @@ extern "C" void HmcLaunchTopEight_arch3510(unsigned blocks, void*, uint8_t* outp
       (expand ? (words != 128 && words != 2640) : words != 64)) {
     throw std::logic_error("unexpected Top8 launch");
   }
-  RecordLaunch(3510);
+  return RecordLaunch(3510);
 }
 
-static void CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride,
+static int CheckLogical(int arch, uint8_t* rows, int ep, int e, int bytes, int stride,
                          uint8_t* map, int bands, int slots) {
   if (!map || !rows || ep != 64) throw std::logic_error("missing logical stripes");
   if (e != 512 || stride != 528 || slots != 2 || bands != launch_test::band_layout ||
       bytes != (8 + 520 + 512 + 3 * 576 + 4 * 8) * 4)
     throw std::logic_error("wrong multi-slot stripe geometry");
-  RecordLaunch(arch);
+  return RecordLaunch(arch);
 }
 
-extern "C" void HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+extern "C" int HmcLaunchLogicalRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
     int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
   if (percent != 200) throw std::logic_error("wrong logical receive percentage");
-  CheckLogical(2201, rows, ep, e, bytes, stride, map, bands, slots);
+  return CheckLogical(2201, rows, ep, e, bytes, stride, map, bands, slots);
 }
 
-extern "C" void HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
+extern "C" int HmcLaunchLogicalRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t* rows,
     int32_t ep, int32_t e, int32_t, int32_t, int32_t, int32_t, int32_t bytes, int32_t stride,
     int32_t, int32_t, int32_t, int32_t, int32_t percent, uint8_t* map, int32_t bands, int32_t slots) {
   if (percent != 200) throw std::logic_error("wrong logical receive percentage");
-  CheckLogical(3510, rows, ep, e, bytes, stride, map, bands, slots);
+  return CheckLogical(3510, rows, ep, e, bytes, stride, map, bands, slots);
 }
 
-extern "C" void HmcLaunchCapacityReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchCapacityReplicaPlan_arch2201(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
     uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
     int32_t, int32_t slots, int32_t layout) {
   if (blocks != 24 || percent != 200 || slots != 2 || layout != launch_test::band_layout)
     throw std::logic_error("wrong capacity plan");
-  RecordLaunch(2201);
+  return RecordLaunch(2201);
 }
 
-extern "C" void HmcLaunchCapacityReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchCapacityReplicaPlan_arch3510(unsigned blocks, void*, uint8_t*, uint8_t*, uint8_t*,
     uint8_t*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t percent,
     int32_t, int32_t slots, int32_t layout) {
   if (blocks != 24 || percent != 200 || slots != 2 || layout != launch_test::band_layout)
     throw std::logic_error("wrong capacity plan");
-  RecordLaunch(3510);
+  return RecordLaunch(3510);
 }
 
-extern "C" void HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRouteMetadata_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  launch_test::selected_arch = 2201;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(2201);
 }
 
-extern "C" void HmcLaunchRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRouteMetadata_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
                                        int32_t, int32_t, int32_t,
                                        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  launch_test::selected_arch = 3510;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(3510);
 }
 
-extern "C" void HmcLaunchRoutePreparation_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRoutePreparation_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  launch_test::selected_arch = 2201;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(2201);
 }
-extern "C" void HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchRoutePreparation_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-  launch_test::selected_arch = 3510;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(3510);
 }
 
-extern "C" void HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedRoute_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t) {
-  launch_test::selected_arch = 2201;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(2201);
 }
-extern "C" void HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, int32_t) {
-  launch_test::selected_arch = 3510;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(3510);
 }
 
-extern "C" void HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchBoundedIndexedRoute_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int64_t, int32_t, int32_t,
     uint8_t*, uint8_t*, uint8_t*, uint8_t*, int32_t, uint8_t*, int32_t,
     int32_t compute_rows, int32_t source_token_bound, int32_t, uint8_t* order) {
   TORCH_CHECK(order != nullptr, "expert order output must be forwarded");
-  launch_test::selected_arch = 3510;
   launch_test::forwarded_compute_rows = compute_rows;
   launch_test::forwarded_source_token_bound = source_token_bound;
-  ++launch_test::launch_calls;
-  launch_test::last_status = launch_test::injected_status;
+  return RecordLaunch(3510);
 }
 
 void CheckForwardAllocations() {
@@ -206,7 +194,8 @@ void CheckMxPushBackwardAllocations() {
   const auto [saved, dense] = backward.call(dy, 129, 128, 2, 192, 8448, 32, 768, false, true, false, false);
   TORCH_CHECK(saved.size() == 10 && dense.size() == 12 && !saved[0].is_alias_of(routed[0]),
               "routed replay must be independent of shared replay and previous calls");
-  const auto [replay, empty] = backward.call(dy.narrow(0, 0, 0), 129, 128, 2, 192, 8448, 32, 768, true, false, true, false);
+  const auto [replay, empty] =
+      backward.call(dy.narrow(0, 0, 0), 129, 128, 2, 192, 8448, 32, 768, true, false, true, false);
   TORCH_CHECK(replay[14].scalar_type() == at::kBFloat16, "expected BF16 replay origin");
   TORCH_CHECK(replay.size() == 15 && empty.size() == 10 && empty[0].numel() == 0,
               "an empty source rank may still receive routed rows");
@@ -229,60 +218,66 @@ void CheckBackwardAllocations() {
               "backward allocation or zero-initialization mismatch");
 }
 
-extern "C" void HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {
+extern "C" int HmcLaunchZeroCold_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t) {
   launch_test::selected_arch = 2201;
   throw std::logic_error("unexpected cold-gradient launch");
 }
 
-extern "C" void HmcLaunchZeroCold_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, int64_t, int64_t, int64_t) {
+extern "C" int HmcLaunchZeroCold_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+    int64_t, int64_t, int64_t) {
   launch_test::selected_arch = 3510;
   throw std::logic_error("unexpected cold-gradient launch");
 }
 
-extern "C" void HmcLaunchPermuteFromMapping_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchPermuteFromMapping_arch2201(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                             int64_t, int64_t, int64_t) {
   launch_test::selected_arch = 2201;
   throw std::logic_error("unexpected permutation launch");
 }
 
-extern "C" void HmcLaunchPermuteFromMapping_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+extern "C" int HmcLaunchPermuteFromMapping_arch3510(unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                             int64_t, int64_t, int64_t) {
   launch_test::selected_arch = 3510;
   throw std::logic_error("unexpected permutation launch");
+}
+
+static void CheckBoundedRoute(bool indexed) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  using Optional = std::optional<at::Tensor>;
+  using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                        int64_t, int64_t, const Optional&, const Optional&, const Optional&,
+                                        const Optional&, int64_t, bool, int64_t, int64_t, bool);
+  auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
+  auto payload = at::zeros({2, 7}, options);
+  Optional ids, probabilities, mapping, index;
+  if (indexed) {
+    ids = at::zeros({256}, options);
+    probabilities = at::zeros({256}, options.dtype(at::kFloat));
+    mapping = at::zeros({256}, options);
+    index = at::zeros({8 * 256 + 2 * 4}, options);
+  }
+  auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
+                                0, 262144, 128, 384, 128, 2, 0,
+                                ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
+                                indexed ? 192 : 0, indexed);
+  TORCH_CHECK(views.size() == (indexed ? 15 : 14) && views[6].numel() == 2 && views[13].numel() == 2,
+              "bounded route must return row and element views");
+  if (indexed) {
+    TORCH_CHECK(views.back().sizes() == mapping->sizes() &&
+                launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
+                views[0].data_ptr() != views[4].data_ptr(),
+                "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
+  } else {
+    TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
+                views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");
+  }
 }
 
 void CheckRouteLaunch(const std::string& mode) {
   auto counts = at::zeros({2, 4}, at::TensorOptions().dtype(at::kInt));
   if (mode == "bounded" || mode == "indexed") {
-    using Optional = std::optional<at::Tensor>;
-    using Route = std::vector<at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                          int64_t, int64_t, const Optional&, const Optional&, const Optional&,
-                                          const Optional&, int64_t, bool, int64_t, int64_t, bool);
-    auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::bounded_route", "").typed<Route>();
-    auto payload = at::zeros({2, 7}, counts.options());
-    const bool indexed = mode == "indexed";
-    Optional ids, probabilities, mapping, index;
-    if (indexed) {
-      ids = at::zeros({256}, counts.options());
-      probabilities = at::zeros({256}, counts.options().dtype(at::kFloat));
-      mapping = at::zeros({256}, counts.options());
-      index = at::zeros({8 * 256 + 2 * 4}, counts.options());
-    }
-    auto views = route.redispatch(c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), payload,
-                                  0, 262144, 128, 384, 128, 2, 0,
-                                  ids, probabilities, mapping, index, indexed ? 8 : 0, !indexed, indexed ? 256 : 0,
-                                  indexed ? 192 : 0, indexed);
-    TORCH_CHECK(views.size() == (indexed ? 15 : 14) && views[6].numel() == 2 && views[13].numel() == 2,
-                "bounded route must return row and element views");
-    if (indexed) {
-      TORCH_CHECK(views.back().sizes() == mapping->sizes() &&
-                  launch_test::forwarded_compute_rows == 256 && launch_test::forwarded_source_token_bound == 192 &&
-                  views[0].data_ptr() != views[4].data_ptr(),
-                  "indexed Push must use Dispatch offsets and forward the Wave row split and source bound");
-    } else {
-      TORCH_CHECK(views[0].data_ptr() == views[4].data_ptr() && views[1].data_ptr() == views[3].data_ptr() &&
-                  views[2].data_ptr() == views[5].data_ptr(), "Pull metadata aliases changed");
-    }
+    CheckBoundedRoute(mode == "indexed");
   } else if (mode == "prepare") {
     using Route = std::tuple<at::Tensor, at::Tensor, at::Tensor>(const at::Tensor&, int64_t, int64_t, int64_t);
     auto route = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::prepare_route", "").typed<Route>();
@@ -295,89 +290,131 @@ void CheckRouteLaunch(const std::string& mode) {
   }
 }
 
-int main(int argc, char** argv) {
-  if (argc != 4) {
-    return 2;
+static void CheckTop8Launch(const std::string& operation) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+  using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
+  auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
+                .typed<Transform>();
+  const bool expand = operation == "expand" || operation == "packet";
+  const bool packet = operation == "packet";
+  const bool ordered = operation == "ordered_sum";
+  const int tokens = expand ? 41 : 3;
+  const int width = packet ? 5280 : (expand ? 128 : 64);
+  auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
+  auto mapping = at::zeros({tokens * 8}, options);
+  at::Tensor result;
+  launch_test::ordered_sum = ordered;
+  if (ordered) {
+    using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
+    auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
+                   .typed<Sum>();
+    result = sum.redispatch(key, rows, mapping);
+  } else {
+    result = op.redispatch(key, rows, mapping, expand);
   }
-  launch_test::injected_status = std::stoi(argv[1]);
-  launch_test::npu_arch = std::stoi(argv[2]);
-  CheckForwardAllocations();
-  CheckMxPushForwardAllocations();
-  CheckMxPushBackwardAllocations();
-  CheckBackwardAllocations();
-  const std::string operation(argv[3]);
-  const bool stable = operation == "capacity_ordered";
-  launch_test::band_layout = stable ? 3 : 1;
-  const bool ordered_top8 = operation == "ordered_sum";
-  launch_test::ordered_sum = ordered_top8;
-  const bool top8 = ordered_top8 || operation == "reduce" || operation == "expand" || operation == "packet";
-  const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
-  bool raised = false;
-  try {
-    const auto options = at::TensorOptions().dtype(at::kInt);
-    const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
-    if (top8) {
-      using Transform = at::Tensor(const at::Tensor&, const at::Tensor&, bool);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_rows", "")
-                    .typed<Transform>();
-      const bool expand = operation == "expand" || operation == "packet";
-      const bool packet = operation == "packet";
-      const int tokens = expand ? 41 : 3;
-      const int width = packet ? 5280 : (expand ? 128 : 64);
-      auto rows = at::empty({tokens * (expand ? 1 : 8), width}, packet ? at::kChar : at::kBFloat16);
-      auto mapping = at::zeros({tokens * 8}, options);
-      at::Tensor result;
-      if (ordered_top8) {
-        using Sum = at::Tensor(const at::Tensor&, const at::Tensor&);
-        auto sum = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::mx_top8_ordered_sum", "")
-                       .typed<Sum>();
-        result = sum.redispatch(key, rows, mapping);
-      } else {
-        result = op.redispatch(key, rows, mapping, expand);
-      }
-      if (result.size(0) != tokens * (expand ? 8 : 1) || result.size(1) != width ||
-          result.scalar_type() != rows.scalar_type()) return 12;
-    } else if (operation == "capacity" || stable) {
-      using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
-          const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
-          int64_t, int64_t, int64_t, bool, bool);
-      auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "")
-                    .typed<Capacity>();
-      auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
-          at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200, 2, true, stable);
-      if (wire.size(1) != 515 || copies.size(0) != 64 || copies.size(1) != 2 ||
-          off.numel() != 2 * (4 * 576 + 8) || sz.numel() != 4 * (576 + 64 * 8)) return 13;
-    } else {
-      CheckRouteLaunch(operation);
-    }
-  } catch (const c10::Error& error) {
-    const auto message = top8 ? "Top8 rows require the A5 utility provider"
-                              : "unsupported NPU architecture for MoE utility";
-    if (!supported && std::string(error.what()).find(message) != std::string::npos &&
-        launch_test::launch_calls == 0 && launch_test::status_reads == 0) {
-      return 0;
-    }
-    std::cerr << error.what() << '\n';
-    return 1;
-  } catch (const std::runtime_error& error) {
-    raised = true;
-    if (std::string(error.what()) != "launch status " + std::to_string(launch_test::injected_status)) {
-      std::cerr << error.what() << '\n';
-      return 1;
-    }
-  }
-  const bool ordered = operation == "capacity" || stable;
-  const auto expected = ordered && !raised ? 2 : 1;
-  if (launch_test::launch_calls != expected || launch_test::status_reads != expected ||
-      launch_test::callback_status != launch_test::injected_status || raised != (launch_test::injected_status != 0)) {
-    std::cerr << "launch status was not propagated to RunOpApi\n";
+  TORCH_CHECK(result.size(0) == tokens * (expand ? 8 : 1) && result.size(1) == width &&
+              result.scalar_type() == rows.scalar_type(), "unexpected Top8 output shape or type");
+}
+
+static void CheckCapacityLaunch(bool stable) {
+  const auto options = at::TensorOptions().dtype(at::kInt);
+  const auto key = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+  using Capacity = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+      const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
+      int64_t, int64_t, int64_t, bool, bool);
+  auto op = c10::Dispatcher::singleton().findSchemaOrThrow("hyper_multicore::capacity_replica_route_k64", "")
+                .typed<Capacity>();
+  auto [wire, copies, off, sz] = op.redispatch(key, at::zeros({64, 387}, options), at::zeros({64}, options),
+      at::ones({64, 64}, options), 0, 253952, 65536, 4096, 8, 5120, 200, 2, true, stable);
+  TORCH_CHECK(wire.size(1) == 515 && copies.size(0) == 64 && copies.size(1) == 2 &&
+              off.numel() == 2 * (4 * 576 + 8) && sz.numel() == 4 * (576 + 64 * 8),
+              "unexpected capacity route layout");
+}
+
+static int CheckLaunchResult(bool capacity, bool raised, bool supported) {
+  const auto expected = capacity && !raised ? 2 : 1;
+  const bool rejected = launch_test::launch_status != 0;
+  if (launch_test::launch_calls != expected || launch_test::status_reads != 0 ||
+      raised != (launch_test::fail_launch || rejected) ||
+      (!launch_test::fail_launch && launch_test::callback_status != launch_test::launch_status)) {
+    std::cerr << "unexpected launch count, thread error query or callback result\n";
     return 1;
   }
   if (!supported || launch_test::selected_arch != launch_test::npu_arch) return 9;
   return 0;
 }
 
-extern "C" void HmcStageMxReplica_arch3510(
+static bool IsTop8(const std::string& operation) {
+  return operation == "ordered_sum" || operation == "reduce" || operation == "expand" || operation == "packet";
+}
+
+static bool IsUnsupportedProvider(const c10::Error& error, bool top8) {
+  const auto message = top8 ? "Top8 rows require the A5 utility provider"
+                            : "unsupported NPU architecture for MoE utility";
+  return std::string(error.what()).find(message) != std::string::npos &&
+         launch_test::launch_calls == 0 && launch_test::status_reads == 0;
+}
+
+static int CheckOperation(const std::string& operation) {
+  launch_test::launch_calls = 0;
+  launch_test::status_reads = 0;
+  launch_test::selected_arch = 0;
+  launch_test::callback_status = -1;
+  launch_test::forwarded_compute_rows = 0;
+  launch_test::forwarded_source_token_bound = 0;
+  const bool stable = operation == "capacity_ordered";
+  launch_test::band_layout = stable ? 3 : 1;
+  const bool top8 = IsTop8(operation);
+  const bool capacity = operation == "capacity" || stable;
+  const bool supported = (!top8 && launch_test::npu_arch == 2201) || launch_test::npu_arch == 3510;
+  bool raised = false;
+  try {
+    if (top8) {
+      CheckTop8Launch(operation);
+    } else if (capacity) {
+      CheckCapacityLaunch(stable);
+    } else {
+      CheckRouteLaunch(operation);
+    }
+  } catch (const c10::Error& error) {
+    if (!supported && IsUnsupportedProvider(error, top8)) return 0;
+    std::cerr << error.what() << '\n';
+    return 1;
+  } catch (const std::runtime_error& error) {
+    raised = true;
+    const auto expected = launch_test::launch_status ? "launch status 100000" : "provider launch failed";
+    if (std::string(error.what()) != expected) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
+  return CheckLaunchResult(capacity, raised, supported);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 4) return 2;
+  const std::string scenario(argv[1]);
+  // A previous stop_device can leave an unrelated error on the submitting thread.
+  launch_test::last_status = scenario == "stale" ? 107022 : 0;
+  launch_test::launch_status = scenario == "reject" ? 100000 : 0;
+  launch_test::fail_launch = scenario == "throw";
+  launch_test::npu_arch = std::stoi(argv[2]);
+  CheckForwardAllocations();
+  CheckMxPushForwardAllocations();
+  CheckMxPushBackwardAllocations();
+  CheckBackwardAllocations();
+  for (int i = 3; i < argc; ++i) {
+    const int status = CheckOperation(argv[i]);
+    if (status != 0) {
+      std::cerr << "Failed operation: " << argv[i] << '\n';
+      return status;
+    }
+  }
+  return 0;
+}
+
+extern "C" int HmcStageMxReplica_arch3510(
     unsigned, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
   throw std::logic_error("unexpected MX command launch");

@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 
+from ..._submission import submissions
 from ...route import PreparedTopKRoute
 from .weights import MXFP8ForwardWeights
 
@@ -214,6 +215,14 @@ class _MXFP8ExpertsFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, gradient: torch.Tensor) -> tuple[Any, ...]:
         """Resolve backward weight storage and return logical gradients."""
+        with submissions:
+            return _MXFP8ExpertsFunction._backward(ctx, gradient)
+
+    @staticmethod
+    def _backward(ctx: Any, gradient: torch.Tensor) -> tuple[Any, ...]:
+        """Run the admitted backward while holding the host submission lease."""
+        if ctx.execution is None:
+            raise RuntimeError("MegaMoE backward graph invalidated by step recovery; replay forward first")
         if ctx.backward_failed:
             raise RuntimeError("MegaMoE backward already failed for this output. Run forward again before backward.")
         completed = False
