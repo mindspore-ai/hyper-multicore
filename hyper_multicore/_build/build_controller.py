@@ -346,6 +346,8 @@ def prepare_native(args: argparse.Namespace, run: BuildContext, transaction: Sou
             return build_common(args, run, Path(sys.executable).absolute())
 
     if args.all:
+        # Initialize sysconfig before workers can read SOABI from a partially populated cache.
+        FRAMEWORK.python_identity()
         (_, pythons, identities), (common, sdk) = run_tasks(run, [frameworks, resources], min(args.jobs, 2))
     else:
         _, pythons, identities = frameworks()
