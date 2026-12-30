@@ -144,7 +144,7 @@ launcher 已经负责启动分布式 worker，以下 pytest 命令直接运行�
 | 入口 | 需要的 NPU | 主要覆盖 |
 | --- | --- | --- |
 | [test_mega_gate.py](torch/test_mega_gate.py) | 1 | text/vision 路由、正反向、数学顺序、动态形状、训练图、符号解析并发和 Tensor dump |
-| [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
+| [test_mega_mhc.py](torch/test_mega_mhc.py) | 1 | 全零行的 epsilon 取值与梯度、同形状多 stream 前向/反向，以及 profiler、Kernel/Task 快照与 native 结果一致 |
 | [test_mega_moe.py](torch/test_mega_moe.py) | 按用例为 2、4 或 8 | 输出及完整梯度、概率/clamp 位置、checkpoint 重算、SGD、push/pull、Router、容量、生命周期、subgroup 和动态 token |
 | [test_hot_replica.py](torch/test_hot_replica.py) | 按用例为 2、4 或 8 | Atlas A3系列产品的 BF16 HotReplica Push/Pull、EP8 compact 反向与精度、EIO/EOI、宽槽与硬限、重入/非重入重算、共享 bank 与诊断 |
 | [MXFP8 Token Wave](torch/test_mega_moe.py) | 8 张卡，Ascend 950PR&950DT系列产品 | UDMA Pull 和 MXFP8 索引 Push。覆盖 256/512 行、Wave 和 task 采集、变长和零 token。已验证规格包括 32 AIC/卡。 |

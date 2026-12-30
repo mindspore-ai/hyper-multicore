@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Framework-free launcher for mHC multi-stream NPU regression tests."""
+"""Framework-free launcher for mHC NPU regression tests."""
 
 from pathlib import Path
 
@@ -25,25 +25,32 @@ from tests.common.multicore._test_env import (
 )
 
 
+def _run_worker(case: str) -> None:
+    """Launch one mHC worker with the active native payload."""
+    prepare_multicore_test_environment()
+    if not multicore_adapter_is_available():
+        raise RuntimeError("mHC ST requires a payload built with bash build.sh")
+    worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
+    with without_inherited_rank_environment():
+        run_multicore_case(worker, case, num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
+          card_mark="onecard", essential_mark="unessential")
+def test_mega_mhc_forward_epsilons_on_zero_rows() -> None:
+    """Check normalization and pre-mix epsilons on zero rows and finite backward results."""
+    _run_worker("test_forward_epsilons_on_zero_rows")
+
+
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="unessential")
 def test_mega_mhc_same_shape_multistream() -> None:
     """Run same-shape forward/backward calls on two independent NPU streams."""
-    prepare_multicore_test_environment()
-    if not multicore_adapter_is_available():
-        raise RuntimeError("mHC multi-stream ST requires a payload built with bash build.sh")
-    worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
-    with without_inherited_rank_environment():
-        run_multicore_case(worker, "test_same_shape_multistream_forward_backward", num_proc=1)
+    _run_worker("test_same_shape_multistream_forward_backward")
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
           card_mark="onecard", essential_mark="unessential")
 def test_mega_mhc_diagnostics() -> None:
     """Validate forward/backward profiles and both dump levels on real NPUs."""
-    prepare_multicore_test_environment()
-    if not multicore_adapter_is_available():
-        raise RuntimeError("mHC diagnostics ST requires a payload built with bash build.sh")
-    worker = str(Path(__file__).resolve().with_name("_test_mega_mhc.py"))
-    with without_inherited_rank_environment():
-        run_multicore_case(worker, "test_diagnostics_forward_backward", num_proc=1)
+    _run_worker("test_diagnostics_forward_backward")
