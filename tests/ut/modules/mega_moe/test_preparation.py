@@ -23,10 +23,14 @@ import torch
 from hyper_multicore.modules.mega_moe import route
 from hyper_multicore.modules.mega_moe.route import (
     _INVALID_WEIGHT_MASK,
+    _bind_metadata_views,
     _compute_route_metadata,
     _prepare_parallel_route,
     _read_prepared_device_route,
+    _route_stream,
+    _select_metadata_stream,
     _summarize_dynamic_rows,
+    _summarize_host_route,
     _unpack_route_offsets,
 )
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -200,7 +204,8 @@ def test_parallel_route_preserves_publication_and_side_stream_lifetimes(mode, fa
     workspace = SimpleNamespace(route_preparation_stream=None, wait_for_reuse=lambda **_: None,
                                 source_buffer=SimpleNamespace(shape=(256, 4)), in_use=False)
 
-    def _claim():
+    def _claim(*, stream):
+        assert stream is caller
         assert not workspace.in_use
         workspace.in_use = True
         events.append('claim')
@@ -238,7 +243,7 @@ def test_parallel_route_preserves_publication_and_side_stream_lifetimes(mode, fa
         assert not workspace.in_use
         events.append('capacity_commit')
         if mode == 'pull':
-            _claim()
+            _claim(stream=caller)
 
     def _direct(*args):
         assert workspace.in_use
@@ -304,7 +309,8 @@ def test_early_pull_uses_only_the_final_owner_and_never_publishes_invalid_counts
         shape=(2 if initial_source == 'too_small' else 256, 4))
     workspace = SimpleNamespace(source_buffer=source, in_use=False, route_preparation_stream=None)
 
-    def _claim():
+    def _claim(*, stream):
+        assert stream is caller
         assert not workspace.in_use
         workspace.in_use = True
 
@@ -336,7 +342,7 @@ def test_early_pull_uses_only_the_final_owner_and_never_publishes_invalid_counts
         if initial_source != 'ready':
             workspace.source_buffer = SimpleNamespace(shape=(tokens * spec.top_k, 4))
         events.append('capacity_committed')
-        _claim()
+        _claim(stream=caller)
 
     def _finalize(permuted, *_):
         assert workspace.in_use
@@ -371,3 +377,77 @@ def test_early_pull_uses_only_the_final_owner_and_never_publishes_invalid_counts
             assert len(writes) == (2 if initial_source == 'peer_growth' else 1)
             if initial_source == 'peer_growth':
                 assert writes[0] is source and writes[1] is not source
+
+
+@pytest.mark.parametrize("side_index,active,fast", [(1, 1, True), (0, 1, False), (1, 0, False), (None, 1, False)])
+def test_route_stream_restores_caller_on_failure(side_index, active, fast):
+    """Only use direct restoration when both streams are on the active device."""
+    caller = SimpleNamespace(device_index=1)
+    side = SimpleNamespace(device_index=side_index)
+    switches = []
+
+    @contextmanager
+    def _scope(stream):
+        switches.append(("enter", stream))
+        try:
+            yield
+        finally:
+            switches.append(("exit", stream))
+
+    with (patch.object(route.torch.npu, "current_device", return_value=active),
+          patch.object(route.torch.npu, "set_stream", side_effect=switches.append),
+          patch.object(route.torch.npu, "stream", side_effect=_scope)):
+        with pytest.raises(RuntimeError, match="gather failed"):
+            with _route_stream(side, caller):
+                raise RuntimeError("gather failed")
+    assert len(switches) == 2
+    if fast:
+        assert switches[0] is side and switches[1] is caller
+    else:
+        assert switches == [("enter", side), ("exit", side)]
+
+
+@pytest.mark.parametrize("mode", ["pull", "push"])
+@pytest.mark.parametrize("dtype,active,invalid,indexed,reuse", [
+    ("bf16", 1, 0, True, True),
+    ("bf16", 0, 0, True, False),
+    ("bf16", 1, _INVALID_WEIGHT_MASK, True, False),
+    ("mxfp8", 1, 0, True, False),
+    ("bf16", 1, 0, False, False),
+])
+def test_exact_metadata_stream_keeps_source_behind_readback(mode, dtype, active, invalid, indexed, reuse):
+    """Exact routes must validate the gathered capacity before publishing source rows."""
+    hidden = SimpleNamespace(device=SimpleNamespace(type="npu", index=1))
+    spec = SimpleNamespace(dispatch_mode=mode, fuse_token_permute=indexed, precision=dtype, ep_size=4)
+    caller = object()
+    with (patch.object(route.torch.npu, "current_device", return_value=active),
+          patch.object(route.torch.npu, "current_stream", return_value=caller),
+          patch.object(route, "_bounded_route_side_stream") as side):
+        current, early, lease, scope = _select_metadata_stream(
+            hidden, None, None, None, None, spec, None, True, False, invalid)
+    assert current is caller
+    assert not early
+    if reuse:
+        side.assert_not_called()
+        assert lease is caller
+        with scope as producer:
+            assert producer is caller
+    else:
+        side.assert_called_once()
+        assert lease is None
+        assert scope is side.return_value
+
+
+@pytest.mark.parametrize("rank,capacity,active", [(0, 7, True), (1, 5, False)])
+def test_exact_route_binds_current_activity_to_both_views(rank, capacity, active):
+    """A remote rank may be the only contributor to an active local expert."""
+    raw = [[0, 3, 0, 3, 0, 0, 3], [0, 3, 0, 1, 3, 0, 2]]
+    summary = _summarize_host_route(raw, specification(rank=rank))
+    assert (summary[0], summary[2], summary.all_experts_active) == (capacity, 7, active)
+    views = [SimpleNamespace(record_stream=lambda _: None) for _ in range(14)]
+    metadata = _bind_metadata_views(views, capacity, 3, summary[1], 4, summary, (), object())
+    for current in (metadata, metadata.for_kernel(4)):
+        assert current.all_experts_active is active
+        assert current.expert_capacity == capacity
+        assert current.plan_tokens == summary[1]
+        assert current.local_num_tokens == 3

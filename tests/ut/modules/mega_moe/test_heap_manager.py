@@ -33,7 +33,7 @@ from hyper_multicore.modules.mega_moe.heap_manager import (
     _get_heap_manager,
     _workspace_layout,
 )
-from hyper_multicore.modules.mega_moe.spec import MegaMoeRecomputeOptions, MegaMoeSpec
+from hyper_multicore.modules.mega_moe.spec import MegaMoeRecomputeOptions, MegaMoeSpec, expert_event_layout
 from hyper_multicore.modules.mega_moe.workspace import (
     MegaMoeWorkspace,
     _workspace_allocation_specs,
@@ -50,7 +50,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
 
     def _automatic_workspace(self, mode: str) -> tuple:
         """Materialize a small symmetric layout using CPU storage for restart validation."""
-        specification = {"local_num_tokens": 128, "hidden_size": 16, "intermediate_size": 8,
+        specification = {"graph_kind": "classic", "local_num_tokens": 128, "hidden_size": 16,
+                         "intermediate_size": 8,
                          "num_experts": 4, "top_k": 2, "ep_size": 2, "dispatch_mode": mode,
                          "initial_capacity_factor": 1.25 if mode == "push" else None, "auto_tokens": True}
         layout = _workspace_layout(specification, torch.bfloat16)
@@ -107,7 +108,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
     def test_mte_workspace_does_not_budget_for_indexed_dispatch(self) -> None:
         """A fallback workspace keeps its original footprint through automatic growth."""
         recompute = MegaMoeRecomputeOptions(permute=True)
-        specification = {"local_num_tokens": 128, "hidden_size": 512, "intermediate_size": 128, "num_experts": 4,
+        specification = {"graph_kind": "staged", "local_num_tokens": 128, "hidden_size": 512,
+                         "intermediate_size": 128, "num_experts": 4,
                              "top_k": 2, "ep_size": 2, "dispatch_mode": "pull", "initial_capacity_factor": None,
                              "auto_tokens": True, "precision": "mxfp8", "recompute": recompute,
                          "fuse_token_permute": True}
@@ -188,7 +190,8 @@ class TestMegaMoeHeapManager(unittest.TestCase):
         """A lazy virtual owner honors its final route capacity at the first bind."""
         for mode in ("push", "pull"):
             with self.subTest(mode=mode):
-                specification = {"local_num_tokens": 128, "hidden_size": 16, "intermediate_size": 8,
+                specification = {"graph_kind": "classic", "local_num_tokens": 128, "hidden_size": 16,
+                         "intermediate_size": 8,
                                  "num_experts": 4, "top_k": 2, "ep_size": 2, "dispatch_mode": mode,
                                  "initial_capacity_factor": None, "auto_tokens": True}
                 layout = _workspace_layout(specification, torch.bfloat16, capacity=1792, token_capacity=512)
@@ -698,3 +701,28 @@ class TestMegaMoeHeapManager(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_staged_heap_reserves_full_events_when_indexed_rows_are_masked():
+    """Only the directory and source rows change when reserving a contiguous layout."""
+    for experts, classic, staged in ((96, 1024, 1024), (1024, 1248, 2592)):
+        base = {
+            "local_num_tokens": 128,
+            "num_experts": experts,
+            "hidden_size": 512,
+            "top_k": 8,
+            "ep_size": 16,
+            "initial_capacity_factor": None,
+            "dispatch_mode": 'pull',
+            "precision": 'bf16',
+        }
+        for kind, expected in (("classic", classic), ("staged", staged)):
+            assert expert_event_layout(experts, 16, kind)[0] == expected
+            spec = dict(base, graph_kind=kind, fuse_token_permute=True)
+            masked = _workspace_layout(spec, torch.bfloat16, capacity=4096, allow_indexed_dispatch=False)
+            plain = _workspace_layout(dict(spec, fuse_token_permute=False), torch.bfloat16, capacity=4096)
+            assert masked.required_bytes == plain.required_bytes
+            if kind == "classic":
+                baseline = masked.required_bytes
+            else:
+                assert (masked.required_bytes > baseline) == (experts == 1024)

@@ -22,9 +22,9 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from hyper_multicore import MegaMoeNumericsOptions, SwiGLUParameters
+from hyper_multicore import HotReplicaPlanner, MegaMoeNumericsOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe.hot_replica.bf16.pipeline import _band_layout, projection_shapes
-from tests.torch._test_hot_replica import SkewPlanner, _compare, _ep, _expert
+from tests.torch._test_hot_replica import _capture_placements, _compare, _ep, _expert
 
 
 def relative(got: torch.Tensor, expected: torch.Tensor) -> float:
@@ -56,15 +56,15 @@ def _execute_graph(call, leaves, local_dy, mode):
     return [output, *(leaf.grad for leaf in leaves)]
 
 
-def _check_joint_result(op, planner, observed, reference, config):
+def _check_joint_result(op, placements, observed, reference, config):
     """Require real transfers and compare all differentiable tensor outputs."""
     owner = op._resource_group.resources.placement  # pylint: disable=protected-access
     assert owner.statistics["placements"] > 0 and owner.pool is not None
     transfers = owner.pool.statistics
     assert transfers.get("fused_gradient_returns", 0) > 0
     if config[-1] == "multiple_guests":
-        placement = planner.last_placement
-        assert max(sum(expert >= 0 for expert in row) for row in placement.copies_by_rank) >= 2
+        placement = placements[-1]
+        assert max(sum(expert >= 0 for expert in row) for row in placement.copies.tolist()) >= 2
         spec = owner.parent.spec
         bands = [_band_layout(shape)[1]
                  for shape in projection_shapes(spec.hidden_size, spec.intermediate_size, spec.expert_weight_layout)]
@@ -88,7 +88,8 @@ def _check_shared_bank(device):
 
     def _run(policy):
         numerics = MegaMoeNumericsOptions(partial_weight_grad_dtype="float32")
-        experts = [_expert(h, i, home, 2, SkewPlanner(), replica_bank=policy, numerics=numerics) for _ in range(2)]
+        experts = [_expert(h, i, home, 2, HotReplicaPlanner(), replica_bank=policy, numerics=numerics)
+                   for _ in range(2)]
         layers = [
             tuple(v.detach().requires_grad_() for v in (hidden, probs, w13, w2)),
             tuple(v.detach().requires_grad_() for v in (
@@ -181,7 +182,7 @@ def test_placement_edge_cases() -> None:
         for number, config in enumerate(configs):
             layout, before, dw, split, mode = config
             reference = None
-            for planner in (None, SkewPlanner()):
+            for planner in (None, HotReplicaPlanner()):
                 op = _expert(
                     h, i, local_experts, k, planner, dispatch_split=split, combine_split=split,
                     activation=SwiGLUParameters(clamp_limit=0.15, clamp_after_silu=number % 2 == 0),
@@ -189,9 +190,10 @@ def test_placement_edge_cases() -> None:
                 )
                 leaves = _edge_leaves(values, layout, mode, rank)
                 rows = leaves[0].shape[0]
-                observed = _execute_graph(partial(_call_experts, op, ids[:rows]), leaves, dy[:rows], mode)
+                with _capture_placements() as placements:
+                    observed = _execute_graph(partial(_call_experts, op, ids[:rows]), leaves, dy[:rows], mode)
                 if planner is not None:
-                    records.append(_check_joint_result(op, planner, observed, reference, config))
+                    records.append(_check_joint_result(op, placements, observed, reference, config))
                 else:
                     reference = [a.detach().clone() for a in observed]
                 del observed, leaves

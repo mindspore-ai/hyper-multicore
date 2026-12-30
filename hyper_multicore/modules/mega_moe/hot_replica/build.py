@@ -46,7 +46,6 @@ def cann_includes(cann: Path, source: Path, sdk: Path) -> list[str]:
             f"{platform.machine()}-linux/include",
         )
     ]
-    paths += [p.parent.parent for p in cann.rglob("bfloat16.h") if p.parent.name == "opdev"]
     return [f"-I{path}" for path in paths if path.is_dir()]
 
 
@@ -67,7 +66,8 @@ def build_kernels(output: Path, sdk: Path, npu_arch: int) -> None:
         "-O2",
         "-std=c++17",
         "-Wl,-z,relro,-z,now,-z,noexecstack",
-        str(source / "hot_replica_expert_prefetch.cpp"),
+        str(source / "mte_peers.cpp"),
+        str(source / "bf16_device.cpp"),
         "-o",
         str(output / "libhmc_hot_replica_kernels.so"),
         "-Wl,-soname,libhmc_hot_replica_kernels.so",

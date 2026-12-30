@@ -80,7 +80,9 @@ __aicore__ inline void PackSourceScales(GM_ADDR *inputs, const __gm__ MxLaunchDe
                                         uint64_t start, uint64_t count) {
   using AscendC::Trap;
   if (start >= rows) return;
-  const uint32_t mapping_slot = packed_slot - 1;
+  // Both projections pack scales with the same permutation. The two packed
+  // destinations remain separate when dY and X are in flight together.
+  const uint32_t mapping_slot = launch->replay_slot ? launch->replay_slot + REPLAY_MAPPING : packed_slot - 1;
   const uint64_t routes = launch->buffer_bytes[mapping_slot] / sizeof(int32_t);
   const uint32_t scale_bytes = launch->hidden / 32;
   if (routes == 0 || routes % rows || routes * scale_bytes > launch->buffer_bytes[packed_slot]) Trap();

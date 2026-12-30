@@ -25,7 +25,8 @@ from hyper_multicore import shmem
 from hyper_multicore.scheduler.config import RuntimeConfigC, TaskDescC, TaskType
 from hyper_multicore.scheduler.worker_queues import EXPLICIT_QUEUE_LAYOUT
 from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions, set_transfer_engine
-from .spec import MegaMoeSpec
+from .capabilities import indexed_features
+from .spec import MegaMoeSpec, is_indexed_bf16
 
 _PAIR_MASK = ShmemTransferOptions.PAIR_LEADER | ShmemTransferOptions.PAIR_FOLLOWER
 _DUAL_UDMA = ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP
@@ -79,16 +80,47 @@ def _runtime_transport(engine: str | None) -> tuple[str | None, int]:
     return engine, qps
 
 
-def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_put: bool | None) -> MegaMoeSpec:
-    """Resolve the transport and its dependent features from the acquired Runtime."""
-    engine, qps = _runtime_transport(spec.transport_engine)
-    use_indices = engine == "udma"
+def uses_mte_indexing(spec: MegaMoeSpec) -> bool:
+    """The MTE row provider accepts dense 910C inputs with direct peer access."""
+    if spec.transport_engine != "mte" or not is_indexed_bf16(spec):
+        return False
+    features = indexed_features(spec.architecture, spec.transport_engine, spec.precision)
+    return bool(features and features.mapped)
+
+
+def _use_indexed_transport(spec: MegaMoeSpec) -> bool:
+    """Validate routing and payload requirements against the acquired transport."""
+    engine = spec.transport_engine
+    use_indices = engine == "udma" or uses_mte_indexing(spec)
+    if is_indexed_bf16(spec) and not use_indices:
+        raise ValueError("indexed_bf16 requires MTE on 910C or UDMA on Ascend950")
     if not use_indices and spec.fuse_token_permute and spec.route_mode == "bounded_device":
         raise ValueError("Bounded indexed Dispatch requires the UDMA runtime")
     if spec.reduction_cores and not use_indices:
         raise ValueError("expert_order_fp32 requires the UDMA runtime")
-    if not use_indices and "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype):
+    if engine != "udma" and "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype):
         raise ValueError("MXFP8 Dispatch requires the UDMA runtime")
+    return use_indices
+
+
+def without_indexed_rows(spec: MegaMoeSpec) -> MegaMoeSpec:
+    """Only exact, unplaced MXFP8 with dense transfers can switch row providers."""
+    if not spec.fuse_token_permute:
+        return spec
+    if (spec.precision != "mxfp8" or spec.route_mode != "exact" or spec.device_replica_planner
+            or spec.fuse_route_metadata or spec.reduction_cores or spec.shared_single_axis
+            or "mxfp8" in (spec.forward_dispatch_dtype, spec.backward_dispatch_dtype, spec.input_replay_dtype)
+            or (spec.compute_split is not None and spec.dispatch_mode == "push")):
+        raise ValueError("Selected MegaMoE worker requires indexed Dispatch")
+    return replace(spec, fuse_token_permute=False, fuse_token_unpermute=False)
+
+
+def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_put: bool | None) -> MegaMoeSpec:
+    """Resolve the transport and its dependent features from the acquired Runtime."""
+    engine, qps = _runtime_transport(spec.transport_engine)
+    bound = replace(spec, transport_engine=engine)
+    if not _use_indexed_transport(bound):
+        bound = without_indexed_rows(bound)
     # Keep four exclusive helper queues after the ordinary token queues.
     minimum = 6 if spec.device_replica_planner and spec.fuse_token_permute else 2
     dual = (spec.architecture == 3510 and qps >= minimum) if dual_qp is None else dual_qp
@@ -96,10 +128,7 @@ def bind_runtime_transport(spec: MegaMoeSpec, *, dual_qp: bool | None, paired_pu
         raise ValueError("Dual-QP transport requires a SHMEM runtime with both UDMA queues")
     if engine == "udma":
         require_queue_backend()
-    return replace(spec,
-        transport_engine=engine,
-        fuse_token_permute=use_indices and spec.fuse_token_permute,
-        fuse_token_unpermute=use_indices and spec.fuse_token_unpermute,
+    return replace(bound,
         udma_dual_qp=dual,
         pair_peer_puts=dual if paired_put is None else paired_put,
     )
@@ -276,3 +305,51 @@ def validate_peer_pairs(cfg: RuntimeConfigC, spec: MegaMoeSpec, vectors: list[li
                     or _pair_key(task, spec.ep_size) != _pair_key(partner, spec.ep_size)
                     or (role == ShmemTransferOptions.PAIR_LEADER) != (position < other_position)):
                 raise ValueError('Invalid paired PUT dependency or FIFO ordering')
+
+
+# QP0 carries tokens, QP1..4 belong to gradient and weight helpers.
+REPLICA_STRIPE = (1 << 7) | (1 << 9)
+_SECOND_TOKEN_QUEUE = 5
+
+
+def require_scaled_arch(spec: MegaMoeSpec) -> None:
+    """Validate packed operands even when indexing is off."""
+    if spec.architecture != 3510:
+        raise ValueError("MXFP8 experts require NPU_ARCH=3510")
+
+
+def require_wave_transport(spec: MegaMoeSpec) -> None:
+    """Wave rows require a native indexed provider."""
+    if spec.transport_engine != 'udma' and not uses_mte_indexing(spec):
+        raise ValueError('token_wave requires UDMA or mapped indexed BF16')
+
+
+def require_packed_replica(spec: MegaMoeSpec) -> None:
+    """The separate packed layout has a dedicated transfer protocol."""
+    if (spec.architecture != 3510 or spec.transport_engine != 'udma'
+            or not spec.device_replica_planner or (spec.route_mode != "exact" and spec.max_receive_rows is None)
+            or spec.partial_weight_grad_dtype != 'float32'):
+        raise ValueError("MX replicas require Ascend950 UDMA with FP32 TN outputs")
+
+
+def replay_transfer_flags(dispatch_flags: int) -> int:
+    """Replay inherits only its Dispatch task's data-plane selection."""
+    return dispatch_flags & _DUAL_UDMA
+
+
+def replica_striping(spec: MegaMoeSpec) -> bool:
+    """Inspect queue availability only after acquiring the UDMA runtime."""
+    return (spec.transport_engine == 'udma'
+            and shmem.debug_state()['config']['udma_qp_count'] > _SECOND_TOKEN_QUEUE)
+
+
+def record_striping(cfg: RuntimeConfigC) -> None:
+    """Expose the actual second queue of a striped replica transfer."""
+    cfg.schedule_info.update(mx_put='stripe', mx_second_qp=_SECOND_TOKEN_QUEUE)
+
+
+def transport_schedule(spec: MegaMoeSpec, *, single: bool = False) -> str:
+    """Describe the transport actually bound to this graph."""
+    if spec.transport_engine == 'mte':
+        return f'{spec.schedule_policy}/MTE'
+    return f'{spec.schedule_policy}/QP{2 if spec.udma_dual_qp and not single else 1}'

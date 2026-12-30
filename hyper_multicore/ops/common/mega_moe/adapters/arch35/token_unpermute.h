@@ -21,6 +21,8 @@ struct MoeInitRoutingV2GradRegbaseTilingData {
 #include "moe_init_routing_v2_grad/moe_init_routing_v2_grad_split_h.h"
 
 namespace MulticoreMx {
+// Up to this fanout the native tiler uses full-load reduction for any row width.
+constexpr int64_t kFullLoadTopK = 10;
 struct TokenUnpermuteBlocks {
   int64_t factor, count;
   bool split_hidden;
@@ -83,7 +85,6 @@ __aicore__ inline void UnpermuteTokens(GM_ADDR input, GM_ADDR mapping, GM_ADDR o
   using Ops::Base::CeilAlign;
   using Ops::Base::FloorAlign;
   constexpr int64_t kAlign = BLOCK_SIZE / sizeof(bfloat16_t);
-  constexpr int64_t kFullLoadTopK = 10;
   const int64_t active = rows * top_k;
   const int64_t full_row_bytes = (DOUBLE_BUFFER * top_k + 1) * sizeof(bfloat16_t);
   const int64_t extent = blocks.split_hidden ? blocks.factor : hidden;

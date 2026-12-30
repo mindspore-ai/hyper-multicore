@@ -47,7 +47,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_f
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import (
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
-from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _exact_geometry, HOME_PREFIX
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import _exact_geometry, HOME_PREFIX
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
 from hyper_multicore.scheduler.config import TaskSplitValue
@@ -358,8 +358,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                 placed = torch.tensor([[0, n, HOME_PREFIX, n//2, 0, 0, n//2], [0, 0, HOME_PREFIX, 0, 0, 0, 0]])
                 split = torch.tensor([[0, n, 0, 3*n//4, 0, 0, n//4], [0, 0, 0, 0, 0, 0, 0]])
                 planner = Mock()
-                planner.prepare.return_value = (split,)
-                outputs, bands, summary = _exact_geometry(planner, gathered, (placed,), spec, True)
+                planner.prepare.side_effect = [(placed,), (split,)]
+                outputs, bands, summary = _exact_geometry(planner, gathered, spec, True)
                 self.assertEqual((bands, summary.plan_tokens, summary.maximum), (n <= 128, expected, peak))
                 self.assertIs(outputs[0], placed if bands else split)
                 self.assertEqual(gathered[0, 2].item(), HOME_PREFIX if bands else 0)
@@ -404,7 +404,7 @@ class TestMegaMoeExperts(unittest.TestCase):
               card_mark="allcards", essential_mark="unessential")
     def test_indexed_route_uses_the_ep_ub_capability_before_reserving(self) -> None:
         """Use the same ordinary Pull layout on both ranks when either lacks UB information."""
-        tensor = SimpleNamespace(device=torch.device("npu:0"), dtype=torch.bfloat16)
+        tensor = SimpleNamespace(device=torch.device("privateuseone:0"), dtype=torch.bfloat16)
         bound = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 2, "ep", 0, 32, precision="mxfp8",
                             architecture=3510, dispatch_mode="pull", transport_engine=None,
                             fuse_token_permute=True, fuse_token_unpermute=True)

@@ -17,7 +17,6 @@ from typing import Any, TYPE_CHECKING
 import torch
 
 from ...hot_replica.checkpoint import ActivationReservation
-
 from ...route import PreparedTopKRoute, restore_topk_output
 
 from .autograd import _CheckpointedMegaMoeFunction, execute_mega_moe_with_permutation, _execute_mega_moe_without_autograd
@@ -43,10 +42,10 @@ def forward(
     else:
         plan = route.forward_preparation[0]
     options = {} if binding is None else {"weight_binding": binding}
-    record = route.checkpoint_record
+    record = getattr(route, "checkpoint_record", None)
     if not torch.is_grad_enabled():
         save = None
-        if record is not None and before_fc2 and hidden_flat.shape[0]:
+        if _can_save_checkpoint(record, before_fc2, hidden_flat, plan.spec):
             save = _save_replay_activations(record, plan.spec, route, hidden_flat, topk_weights)
         output = _execute_mega_moe_without_autograd(
             topk_weights, *weights, route, plan, resources.workspace,
@@ -72,13 +71,17 @@ def forward(
 
 def _replica_plan_options(binding, num_experts):
     """Match the plan to the execution slots and gradient return workers."""
-    options = {}
+    options = {"replica_pipeline": True, "reserve_merge_workers": True}
     route_experts = binding.placement.counts_by_source.shape[1]
     if route_experts != num_experts:
         options["route_experts"] = route_experts
-    if binding.fused:
-        options.update(replica_pipeline=True, reserve_merge_workers=binding.owns_returns)
     return options
+
+
+def _can_save_checkpoint(record, before_fc2, hidden, spec):
+    """Only the original full-activation BF16 layout is reusable across reentrant calls."""
+    return (record is not None and before_fc2 and hidden.shape[0] and not spec.recompute.permute
+            and not spec.recompute.activation)
 
 
 def _save_replay_activations(record, spec, route, hidden: torch.Tensor, probs: torch.Tensor):

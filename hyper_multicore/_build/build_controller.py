@@ -599,6 +599,20 @@ def build_adapters(
     return list(outputs), list(records)
 
 
+def _backend_manifest(architectures: dict[str, dict]) -> dict[str, dict]:
+    """Declare replica capabilities only for the targets built into this payload."""
+    backends = {
+        name: {k: sdk[k] for k in ("shmem_root", "kernel_root", "npu_arch", "sdk_soc_type", "soc_list")}
+        for name, sdk in architectures.items()
+    }
+    if "ascend910_93" in backends.get("arch22", {}).get("soc_list", ()):
+        backends["arch22"]["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": True,
+                                              "bf16_device_placement": True}
+    if "ascend950" in backends.get("arch35", {}).get("soc_list", ()):
+        backends["arch35"]["capabilities"] = {"bf16_replica_fp32_return": True, "bf16_device_placement": True}
+    return backends
+
+
 def assemble_payload(
     args: argparse.Namespace, run_id: str, identities: list[dict], outputs: list[Path],
     records: list[dict], common: Path, architectures: dict[str, dict],
@@ -609,12 +623,7 @@ def assemble_payload(
     shutil.copytree(common, payload)
     for output, record in zip(outputs, records):
         shutil.copytree(output, payload / "adapters" / record["id"])
-    backends = {
-        name: {k: sdk[k] for k in ("shmem_root", "kernel_root", "npu_arch", "sdk_soc_type", "soc_list")}
-        for name, sdk in architectures.items()
-    }
-    if "ascend910_93" in backends.get("arch22", {}).get("soc_list", ()):
-        backends["arch22"]["capabilities"] = {"bf16_replica_partials": True, "bf16_pull_runtime_rows": True}
+    backends = _backend_manifest(architectures)
     manifest = {
         "schema_version": 2,
         "architectures": backends,

@@ -15,6 +15,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Shared error convergence, source leases and dynamic MX plan bounds."""
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import replace
 import struct
 from types import MethodType, SimpleNamespace
@@ -25,12 +26,13 @@ import torch
 
 from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions, SwiGLUParameters
 from hyper_multicore.modules.mega_moe import invocation, route as route_module
+from hyper_multicore.modules.mega_moe.heap_manager import _HeapCapacityError
 from hyper_multicore.modules.mega_moe.route import _INVALID_WEIGHT_MASK
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import backend, execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.execution import (
-    _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
+from hyper_multicore.modules.mega_moe.indexed import backend, execution
+from hyper_multicore.modules.mega_moe.indexed.execution import (
+    _mx_private_sizes, _mx_private_views, _mx_receive_views, _prepare_forward_buffers, _shared_forward_state,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.workspace import MegaMoeWorkspace, _bound_workspace_allocations
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
@@ -70,6 +72,71 @@ def test_framework_callbacks_use_existing_route_agreement():
         route_module._validate_route_flags([[0, 1, flags], [0, 1, 0]])
     # pylint: disable-next=protected-access
     route_module._validate_route_flags([[0, 1, flags], [0, 1, flags]])
+
+
+@pytest.mark.parametrize("hook", ["weight_grad_buffers", "routed_up_offload"])
+def test_invalid_callback_joins_exact_route(hook):
+    """Both the initial binding and a warm count exchange must reject one malformed hook."""
+    spec = SimpleNamespace(auto_tokens=True, num_experts=16)
+    resources = SimpleNamespace(spec=spec, heap_manager=SimpleNamespace(device=torch.device("cpu")))
+    x = torch.empty(1)
+    work = Mock()
+    with (patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=2),
+          closing(MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=16, top_k=8,
+                                 precision="mxfp8", preset=None)) as layer,
+          patch.object(layer, "_reject_execution_binding") as vote,
+          patch.object(torch, "npu", create=True) as npu,
+          patch.object(route_module, "_start_dynamic_gather", return_value=(x, work)) as gather):
+        # pylint: disable-next=protected-access
+        group = layer._resource_group
+        config = group.specification
+        assert not config["fuse_route_metadata"] and config["route_mode"] == "exact"
+        with pytest.raises(TypeError, match=hook) as cold:
+            layer(x, x, x, expert_weights=(), **{hook: 1})
+        vote.assert_called_once_with(cold.value)
+        gather.assert_not_called()
+        with patch.object(group, "resources", resources):
+            with pytest.raises(TypeError, match=hook):
+                layer(x, x, x, expert_weights=(), **{hook: 1})
+        vote.assert_called_once()
+        gather.assert_called_once()
+        work.wait.assert_called_once()
+        npu.current_stream.return_value.synchronize.assert_called_once()
+        payload, target = gather.call_args.args
+        assert target is spec and payload.shape == (19,) and payload.dtype == torch.int32
+        valid, invalid = [0, 1, 0], payload[:3].tolist()
+        for rows in ([valid, invalid], [invalid, valid], [invalid, invalid]):
+            with pytest.raises(ValueError, match="framework callback"):
+                route_module._validate_route_flags(rows)  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("claim", [False, True, "capacity"])
+def test_device_placement_failure_releases_only_claimed_pull_workspace(claim):
+    """An error while binding a replica bank must not leak a Pull publication lease."""
+    spec = SimpleNamespace(fuse_route_metadata=False, dispatch_mode="pull", device_replica_planner=True)
+    workspace = Mock()
+    resources = SimpleNamespace(spec=spec, workspace=workspace, prepare_auto_workspace=Mock(), placement=Mock())
+    hidden = torch.ones(1, 64)
+    ids, probs = torch.zeros(1, 1), torch.ones(1, 1)
+
+    def _fail(rows, token_ids, probabilities, counts, mask, prepare_workspace, planner):
+        del counts, mask, planner
+        assert rows is hidden and token_ids is ids and probabilities is probs
+        if claim:
+            prepare_workspace(64, 1)
+        raise RuntimeError("injected placement error")
+
+    resources.placement.prepare_route.side_effect = _fail
+    failure = _HeapCapacityError("injected capacity error")
+    if claim == "capacity":
+        resources.prepare_auto_workspace.side_effect = failure
+    with pytest.raises(RuntimeError, match="injected .* error") as caught:
+        with invocation.prepare_expert_invocation(hidden, ids, probs, None, (hidden, hidden), resources):
+            pytest.fail("invalid placement reached the graph")
+    if claim == "capacity":
+        assert caught.value is failure
+    assert resources.prepare_auto_workspace.call_count == int(bool(claim))
+    assert workspace.release.call_count == int(claim is True)
 
 
 @pytest.mark.parametrize("route_mode", ["exact", "bounded_device"])
@@ -267,7 +334,7 @@ def test_whole_shared_queues_rebind_exact_tilings_on_token_change(monkeypatch, s
             return bmm_mxfp8.MxBmmTiling(key | (11 << 8), struct.pack("<3I156x", m, n, k), 16)
         return bmm_mxfp8.MxBmmTiling(key, struct.pack("<3I52x", m, n, k))
 
-    monkeypatch.setattr("hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert.make_mx_bmm_tiling", make_tiling)
+    monkeypatch.setattr("hyper_multicore.modules.mega_moe.indexed.shared_expert.make_mx_bmm_tiling", make_tiling)
     device = torch.device("cpu")
 
     resources = _plan_resources(spec)
@@ -324,6 +391,23 @@ def test_push_mx_receive_views_follow_restarted_storage():
         assert repeated[0] is q and repeated[1] is scale
         previous = q
         workspace.shared_forward_scratch = ((), {})
+
+
+@pytest.mark.parametrize("rows", [1, 65, 8192])
+def test_pull_mx_receive_views_use_private_allocations(rows):
+    """Batched Pull allocation must retain one byte per element and two scales per 64 columns."""
+    spec = MegaMoeSpec(128, 128, 128, 2, 1, None, rows, 1, None, 0, 32,
+                       precision="mxfp8", dispatch_mode="pull")
+    workspace = MegaMoeWorkspace(shared=True)
+    elements, height, width = _mx_private_sizes(spec, rows)
+    assert (elements, height, width) == (rows * 128, rows, 4)
+    data = torch.empty(elements, dtype=torch.uint8)
+    aux = torch.empty(height, width, dtype=torch.uint8)
+    (x, scale), source, scratch = _mx_private_views(workspace, spec, data, aux)
+    assert x.shape == (rows, 128) and x.dtype == torch.float8_e4m3fn
+    assert scale.shape == (rows, 2, 2) and scale.dtype == torch.uint8
+    assert x.data_ptr() == data.data_ptr() and scale.data_ptr() == aux.data_ptr()
+    assert source is None and scratch is None and workspace.mx_receive_views is None
 
 
 def test_full_replay_scratch_uses_current_input_and_separates_streams():

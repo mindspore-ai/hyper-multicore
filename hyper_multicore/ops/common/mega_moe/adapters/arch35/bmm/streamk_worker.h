@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-#include "common/mega_moe/adapters/arch35/mx_matrix.h"
+#include "common/mega_moe/indexed_matrix.h"
 #include "common/mega_moe/contracts/mx_bmm_descriptor.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "blaze/gemm/kernel/kernel_qbmm_streamk.h"

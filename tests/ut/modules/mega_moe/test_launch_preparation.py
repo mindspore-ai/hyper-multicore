@@ -24,11 +24,11 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import replica_execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch import _require_mxfp8_capability, prepare_mxfp8_launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MxLaunchDescriptor, MxRowPlan
+from hyper_multicore.modules.mega_moe.indexed import launch
+from hyper_multicore.modules.mega_moe.indexed import execution
+from hyper_multicore.modules.mega_moe.indexed import replica_execution
+from hyper_multicore.modules.mega_moe.indexed.launch import _require_mxfp8_capability, prepare_mxfp8_launch
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MxLaunchDescriptor, MxRowPlan
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 
 
@@ -59,10 +59,11 @@ def test_launch_reuses_bounds_for_fresh_storage_and_rejects_stale_sizes():
 
 
 @pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_push_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction):
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_launch_orders_cached_descriptor_on_workspace_stream(monkeypatch, direction, mode):
     """A new consumer waits for the upload and keeps the descriptor alive on its stream."""
     cache = OrderedDict()
-    spec = replace(specification(), dispatch_mode="push")
+    spec = replace(specification(), dispatch_mode=mode)
     runtime = torch.empty(128, dtype=torch.uint8)
     events = torch.empty(256, dtype=torch.uint8)
     buffers = [torch.empty(64)]
@@ -135,7 +136,7 @@ def test_launch_cache_distinguishes_wave_metadata():
     assert (record.version, record.wave_buffer) == (2, 1)
 
 
-@pytest.mark.parametrize("mode,forward_version,backward_version", [("pull", 9, 11), ("push", 18, 14)])
+@pytest.mark.parametrize("mode,forward_version,backward_version", [("pull", 9, 20), ("push", 18, 14)])
 def test_indexed_backward_has_its_own_launch_format(mode, forward_version, backward_version):
     """Separate the indexed bindings by direction even when byte sizes match."""
     cache = OrderedDict()
@@ -278,7 +279,7 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
         assert calls[-2][3].data_ptr() != calls[-1][3].data_ptr()
 
 
-@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 11, 15), ('push', 14, 16)])
+@pytest.mark.parametrize(('mode', 'ordinary_version', 'quantized_version'), [('pull', 20, 21), ('push', 14, 16)])
 def test_launch_cache_distinguishes_backward_dispatch_dtype(monkeypatch, mode, ordinary_version, quantized_version):
     """Check launch cache distinguishes backward dispatch dtype."""
     monkeypatch.setattr(launch, 'device_ub_bytes', lambda _: 253952)
@@ -316,8 +317,8 @@ def test_capability_rechecks_only_failures(monkeypatch, name):
     require.cache_clear()
     provider, capability = SimpleNamespace(), Mock(side_effect=[False, True])
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[25, 34, 34, 34]))
-    with pytest.raises(RuntimeError, match="expected 34, found 25"):
+    monkeypatch.setattr(launch, "mxfp8_backend_version", Mock(side_effect=[34, 35, 35, 35]))
+    with pytest.raises(RuntimeError, match="expected 35, found 34"):
         require(name)
     with pytest.raises(RuntimeError, match="provider lacks"):
         require(name)
@@ -403,7 +404,7 @@ def test_indexed_replica_requires_command_staging_before_first_lease(monkeypatch
     require.cache_clear()
     provider = SimpleNamespace(mega_moe_mxfp8_indexed_replica=lambda: True)
     monkeypatch.setattr(torch.ops, "hyper_multicore", provider)
-    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 34)
+    monkeypatch.setattr(launch, "mxfp8_backend_version", lambda: 35)
     try:
         with pytest.raises(RuntimeError, match="command staging"):
             require("indexed_replica")
@@ -443,3 +444,30 @@ def test_exact_indexed_push_sizes_private_buffers_independently(mode, dispatch, 
                                                        retain_backward=True)
     prepare.assert_called_once_with(resources.workspace, spec, expected, rows, save_x_columns=False)
     assert result == (plan, prepare.return_value, None, 0)
+
+
+@pytest.mark.parametrize("precision,magic", [("bf16", 0x42464C47), ("mxfp8", 0x4D584C47)])
+@pytest.mark.parametrize("mode,versions", [("pull", (9, 20)), ("push", (18, 14))])
+def test_dense_dispatch_abi_tracks_compute_separately(precision, magic, mode, versions):
+    """The worker magic changes with compute, while BF16 payload versions stay fixed."""
+    spec = replace(specification(), dispatch_mode=mode, precision=precision, fuse_token_permute=True)
+    runtime = torch.empty(128, dtype=torch.uint8)
+    assert (MxLaunchDescriptor.reduction_span.offset, MxLaunchDescriptor.replica_operands.offset) == (804, 808)
+    for direction, version in zip(("forward", "backward"), versions, strict=True):
+        launch_bytes = prepare_mxfp8_launch([runtime] * 41, runtime, runtime, spec,
+                                           direction=direction, indexed_dispatch=True)
+        assert launch_bytes.numel() == ctypes.sizeof(MxLaunchDescriptor) == 816
+        record = MxLaunchDescriptor.from_buffer_copy(launch_bytes.numpy().tobytes())
+        assert (record.magic, record.version) == (magic, version)
+
+
+def test_staged_worker_rejects_unsupported_row_and_route_layouts():
+    """Reject incompatible operands before producing a native descriptor."""
+    runtime = torch.empty(128, dtype=torch.uint8)
+    args = ([runtime] * 41, runtime, runtime)
+    with pytest.raises(ValueError, match="BF16 worker requires indexed"):
+        prepare_mxfp8_launch(*args, replace(specification(), precision="bf16"))
+    with pytest.raises(ValueError, match="forward restoration"):
+        prepare_mxfp8_launch(*args, specification(), indexed_dispatch=True, route_mask=1)
+    with pytest.raises(ValueError, match="forward restoration"):
+        prepare_mxfp8_launch(*args, specification(), indexed_dispatch=True, row_plan=MxRowPlan(route_event=8))

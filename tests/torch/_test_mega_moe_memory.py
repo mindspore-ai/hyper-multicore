@@ -245,7 +245,7 @@ def _check_unknown_owner(mega: MegaMoeExperts, shape: baseline.MoeShape) -> None
     hidden = baseline.make_data(shape)[0]
     # pylint: disable-next=protected-access
     resources = mega._get_execution_resources(hidden)
-    resources.prepare_auto_workspace(shape.local_num_tokens, shape.local_num_tokens * shape.top_k, hidden)
+    resources.prepare_auto_workspace(shape.local_num_tokens, shape.local_num_tokens * shape.top_k)
     before = resources.workspace.expert_buffer
     if baseline.RANK == 0:
         shmem.acquire()

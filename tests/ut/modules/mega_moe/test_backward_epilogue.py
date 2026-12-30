@@ -21,10 +21,10 @@ import pytest
 import torch
 
 from hyper_multicore.diagnostics.common.graph import validate_mega_kernel_diagnostic_contract
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import execution
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed import execution
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import MAX_GRAPH_BUFFERS, RUNTIME_INPUT_COUNT
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, SharedBackwardStage
 from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, TaskType
@@ -131,6 +131,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     # pylint: disable-next=protected-access
     metadata = execution._ExecutionMetadata(plan, (2, 128), 4, torch.float32)
     workspace = SimpleNamespace(claim=Mock(), release=Mock(), prepare_event_counters=Mock(return_value=empty),
+                                lease_stream=object(),
                                 routed_buffer=empty, source_buffer=torch.empty((4, 128), dtype=torch.bfloat16))
     runner = execution.MXFP8Execution(SimpleNamespace(workspace=workspace))
     launch = Mock()
@@ -149,6 +150,7 @@ def test_fp32_outputs_use_each_invocations_destinations(monkeypatch):
     second = tuple(torch.empty_like(buffer) for buffer in first)
     for targets in (first, second):
         runner.backward(hidden, saved, metadata, *roots[:2], roots[2:], weight_grad_destinations=targets)
+        workspace.release.assert_called_with(stream=workspace.lease_stream)
         bindings = launch.call_args.args[0]
         assert len(bindings) == host.buffer_count
         assert [bindings[slot].data_ptr() for slot in (18, 6, *shared_slots)] == [

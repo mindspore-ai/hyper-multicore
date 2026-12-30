@@ -20,8 +20,8 @@ import pytest
 
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.bf16.plan import _build_runtime_artifacts
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import launch
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed import launch
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.task_options import validate_task_options
@@ -85,7 +85,7 @@ def test_mxfp8_requires_matching_native_abi(monkeypatch, offset):
 def _payload_credit_replay(cfg, original, vectors):
     """Replay the paired payloads before each task's original completion credit."""
     covered = Counter()
-    credits = Counter()
+    credit_counts = Counter()
     ready = set()
     leaders = 0
     for queue in vectors:
@@ -110,8 +110,8 @@ def _payload_credit_replay(cfg, original, vectors):
                     ready.add(partner)
                     leaders += 1
             assert key in ready
-            credits[key] += 1
-    assert covered == credits and set(covered.values()) == {1}
+            credit_counts[key] += 1
+    assert covered == credit_counts and set(covered.values()) == {1}
     return leaders
 
 
@@ -174,7 +174,8 @@ def test_pair_validator_rejects_credit_before_payload():
 def test_probability_payload_keeps_independent_transfer(forward):
     """Scalar-bearing routes must retain their original scalar completion path."""
     spec = replace(_specification(ep=4, mode='push', tokens=128, split=128),
-                   precision='bf16', hidden_size=128, intermediate_size=512, apply_probs_before_fc2=True)
+                   graph_kind='classic', precision='bf16', hidden_size=128, intermediate_size=512,
+                   apply_probs_before_fc2=True)
     _, forward_cfg, _, backward_cfg = _build_runtime_artifacts(spec)
     cfg = forward_cfg if forward else backward_cfg
     weighted = [cfg.all_tasks[t] for q in _vector_queues(cfg) for t in q
