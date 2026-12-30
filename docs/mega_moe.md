@@ -398,7 +398,7 @@ MXFP8 可通过 `recompute_options=MegaMoeRecomputeOptions(...)` 用额外反向
 | --- | --- | --- |
 | `permute` | `False` | 在反向恢复路由专家输入 |
 | `activation` | `False` | 在反向根据保存的 FC1 输出恢复路由专家激活 |
-| `shared` | `None`，继承预设 | `"none"` 保留共享激活，`"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
+| `shared` | `None`，继承预设（`aiv_bound` 默认保留共享激活） | `"none"` 保留共享激活，`"activation"` 恢复共享专家激活，`"full"` 从共享专家的输入重放 FC1 和激活。两者均要求共享专家融合 |
 
 使用 `shared="full"` 时，框架需在反向提供共享 FC1 重放所需的前向权重。
 融合共享专家时，普通 MXFP8 索引 Push 和 HotReplica 索引 Push 均可显式设置

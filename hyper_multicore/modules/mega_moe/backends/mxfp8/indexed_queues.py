@@ -306,6 +306,9 @@ def _split_push(cfg, spec, ranges):
                 raise ValueError("Split Push requires identical slot coverage across peers")
             if peer < ep // 2:
                 indices[pos], indices[other] = indices[other], indices[pos]
+    # Apply the split-Push Cube interval after queue projection. Keep the AIV cadence.
+    for queue in cfg.worker_queues[:spec.num_cube_cores]:
+        queue.poll_interval_us = 30
 
 
 def _queue_image(home):

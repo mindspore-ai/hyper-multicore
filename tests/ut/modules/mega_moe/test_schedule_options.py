@@ -79,7 +79,7 @@ def test_aiv_bound_matches_explicit_options(monkeypatch):
     manual = replace(tuning, dispatch_mode="push", forward_dispatch_dtype="mxfp8", fuse_route_metadata=True,
                      device_route_receive_factor=1.25, scheduler=scheduler)
     explicit_model = model.copy()
-    explicit_model["recompute_options"] = replace(model["recompute_options"], shared="activation")
+    explicit_model["recompute_options"] = replace(model["recompute_options"], shared="none")
     with (
         patch("hyper_multicore.modules.mega_moe.module._resolve_ep_size", return_value=32),
         closing(MegaMoeExperts(**model, numerics_options=numerics, tuning_options=tuning)) as implicit,

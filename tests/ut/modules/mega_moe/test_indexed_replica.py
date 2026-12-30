@@ -541,7 +541,7 @@ def _check_home_task_ids(view, ranges, spec, tasks, events, keep):
 
 
 @pytest.mark.parametrize("shared,expected", [
-    (None, "activation"), ("none", "none"), ("full", "full"), ("activation", "activation"),
+    (None, "none"), ("none", "none"), ("full", "full"), ("activation", "activation"),
 ])
 def test_preset_preserves_explicit_shared_replay(monkeypatch, shared, expected):
     """Shared replay inherits the preset unless the caller requests a specific mode."""
@@ -572,11 +572,10 @@ def test_indexed_preset_scope(monkeypatch, preset, rows, fp32, activation):
     with closing(_replica_layer(tuning, recompute_options=replay, preset=preset,
                                 activation=SwiGLUParameters(fp32=fp32))) as layer:
         spec = layer.specification
+        assert spec["recompute"].shared == "none"
         if preset is None:
-            assert spec["recompute"].shared == "none"
             assert spec["indexed_defaults"] == spec_module.BASE_INDEXED
         else:
-            assert spec["recompute"].shared == "activation"
             defaults = spec["indexed_defaults"]
             assert (defaults.fwd_guest_waves, defaults.fwd_wave_scope, defaults.planner_tight_fill) == (2, "all", 3)
 
@@ -592,7 +591,7 @@ def test_indexed_preset_other_layout(monkeypatch, shared_width):
                             shared_intermediate_size=shared_width, tuning_options=tuning, numerics_options=numerics)
     ) as layer:
         spec = layer.specification
-        assert spec["recompute"].shared == ("activation" if shared_width else "none")
+        assert spec["recompute"].shared == "none"
         assert not spec["recompute"].permute and not spec["recompute"].activation
         assert spec["indexed_defaults"].fwd_guest_waves == 2
         assert spec["indexed_defaults"].planner_tight_fill == 3
