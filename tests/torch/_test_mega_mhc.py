@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""NPU worker for cached-plan isolation across concurrent mHC invocations."""
+"""NPU regressions for mHC numerics, concurrent invocations and diagnostics."""
 
 import json
 import os
@@ -51,6 +51,27 @@ def _run_case(inputs: tuple[torch.Tensor, ...], gradients: tuple[torch.Tensor, .
     outputs, cache = _hyper_mega_mhc_forward(*inputs, need_backward=True)
     grad_outputs = hyper_mega_mhc_grad(*gradients, *inputs, cache)
     return (*outputs, *grad_outputs)
+
+
+def test_forward_epsilons_on_zero_rows() -> None:
+    """Check both FLOAT attributes on zero rows, where each epsilon is directly observable."""
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    inputs, gradients = _make_case(42)
+    zero_rows = slice(-32, None)
+    previous_output, residual = inputs[:2]
+    previous_output[zero_rows].zero_()
+    residual[zero_rows].zero_()
+    hc_eps, norm_eps = 1e-4, 1e-5
+    outputs, cache = _hyper_mega_mhc_forward(*inputs, hc_eps=hc_eps, norm_eps=norm_eps, need_backward=True)
+
+    # Zero residuals have zero mean square and, with the fixture's zero bias, zero pre-mix logits.
+    inv_rms = cache.inv_rms.flatten()[zero_rows]
+    pre_mix = outputs[1][zero_rows]
+    torch.testing.assert_close(inv_rms, torch.full_like(inv_rms, norm_eps ** -0.5), rtol=1e-5, atol=0)
+    torch.testing.assert_close(pre_mix, torch.full_like(pre_mix, 0.5 + hc_eps), rtol=0, atol=1e-6)
+    assert all(torch.isfinite(value).all() for value in outputs)
+    grad_outputs = hyper_mega_mhc_grad(*gradients, *inputs, cache, hc_eps=hc_eps)
+    assert all(torch.isfinite(value).all() for value in grad_outputs)
 
 
 def test_same_shape_multistream_forward_backward() -> None:

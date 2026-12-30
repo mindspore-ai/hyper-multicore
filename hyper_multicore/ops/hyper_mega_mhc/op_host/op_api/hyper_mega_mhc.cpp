@@ -41,7 +41,7 @@ const std::array<const aclTensor *, 11> HyperMegaMhc(
              nextResidualMix, blockInput, hcBeforeNorm, invRms, sumOut, normOut, mixedInput, rmsRstd),
     OP_OUTPUT(newResidualOut, nextPreMixOut, nextPostMixOut, nextResidualMixOut, blockInputOut, hcBeforeNormOut,
               invRmsOut, sumOutOut, normOutOut, mixedInputOut, rmsRstdOut),
-    OP_ATTR(hcMult, numIters, hcEps, normEps, needBackward));
+    OP_ATTR(hcMult, numIters, static_cast<float>(hcEps), static_cast<float>(normEps), needBackward));
   return {newResidualOut, nextPreMixOut, nextPostMixOut, nextResidualMixOut, blockInputOut, hcBeforeNormOut,
           invRmsOut,      sumOutOut,     normOutOut,     mixedInputOut,      rmsRstdOut};
 }
