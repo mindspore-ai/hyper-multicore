@@ -51,7 +51,7 @@ import torch
 from hyper_multicore._loader import (
     NativeComponentUnavailableError,
     load_torch_npu,
-    get_multicore_paths,
+    get_multicore_adapter,
     preload_vendor_library,
     native_loading, native_context, native_ready,
 )
@@ -69,27 +69,35 @@ def _launch_diagnostic_out(
                         *outputs, *attributes)
 
 
+def _check_moe_adapter(operators: tuple[str, ...]) -> None:
+    """Only validate transport and storage aliasing for the packaged MoE implementations."""
+    if not any(op.startswith("hyper_mega_moe") for op in operators):
+        return
+    if torch.ops.hyper_multicore.mega_moe_transport_version() != 2:
+        raise RuntimeError("adapter transport ABI mismatch; rebuild the Torch adapter")
+    if "hyper_mega_moe" in operators:
+        # Torch exposes operator alias metadata through this private schema attribute.
+        schema = torch.ops.hyper_multicore.mega_moe_grad.default._schema  # pylint: disable=protected-access
+        dispatch_alias = schema.arguments[0].alias_info.before_set
+        input_grad_alias = schema.arguments[12].alias_info.before_set
+        if not dispatch_alias or dispatch_alias != input_grad_alias:
+            raise RuntimeError("adapter does not declare backward dispatch storage reuse; "
+                               "rebuild the Torch adapter")
+
+
 def _load_native() -> None:
     """Register the ABI-specific native adapter once on first operation."""
     if native_ready("torch"):
         return
     load_torch_npu()
-    vendor_root, adapter_path = get_multicore_paths()
+    vendor_root, adapter_path, operators = get_multicore_adapter()
     with native_loading("torch") as needed:
         if not needed:
             return
         preload_vendor_library(vendor_root)
         try:
             torch.ops.load_library(str(adapter_path))
-            if torch.ops.hyper_multicore.mega_moe_transport_version() != 2:
-                raise RuntimeError("adapter transport ABI mismatch; rebuild the Torch adapter")
-            # Torch exposes operator alias metadata through this private schema attribute.
-            schema = torch.ops.hyper_multicore.mega_moe_grad.default._schema  # pylint: disable=protected-access
-            dispatch_alias = schema.arguments[0].alias_info.before_set
-            input_grad_alias = schema.arguments[12].alias_info.before_set
-            if not dispatch_alias or dispatch_alias != input_grad_alias:
-                raise RuntimeError("adapter does not declare backward dispatch storage reuse; "
-                                   "rebuild the Torch adapter")
+            _check_moe_adapter(operators)
         except (AttributeError, OSError, RuntimeError) as error:
             raise NativeComponentUnavailableError(
                 "[HP-NATIVE-FRAMEWORK-ADAPTER-LOAD-FAILED] component=multicore framework=torch "

@@ -35,7 +35,9 @@ from packaging.version import Version
 from packaging.utils import canonicalize_name
 from ._bootstrap import load_module
 from .build_utils import version_label
-from .soc_selection import DEFAULT_SOC_LIST, SOC_ARCHITECTURES, SUPPORTED_SOCS
+from .soc_selection import (
+    DEFAULT_SOC_LIST, SOC_ARCHITECTURES, SUPPORTED_SOCS, operator_bases, resolve_operator_profile,
+)
 
 COMPONENT_VERSION = "0.5.0"
 PYTHON_REQUIRES = ">=3.10"
@@ -44,26 +46,16 @@ TYPED_MXFP8_TILER_LIBRARY = "lib/libhyper_multicore_qbmm_tiling.so"
 REQUIRED_LIBRARIES = (
     "lib/vendors/hyper_multicore_nn/op_api/lib/libcust_opapi.so",
 )
-_VENDOR_OPERATORS = (
-    "hyper_mega_moe",
-    "hyper_mega_moe_grad",
-    "hyper_mega_mhc",
-    "hyper_mega_mhc_grad",
-    "hyper_mega_gate_route",
-    "hyper_mega_gate_route_grad",
-)
 
 
-def artifact_version(pta_version: str) -> str:
-    """Return the component version tagged with the actual PTA distribution version.
-
-    Args:
-        pta_version: Full installed torch-npu version, preserving post releases.
-
-    Returns:
-        Component version with a safe local label; the original PTA version remains in metadata.
-    """
-    return str(Version(f"{COMPONENT_VERSION}+pt.{version_label(pta_version)}"))
+def artifact_version(pta_version: str, profile: str = "full", socs: str = "") -> str:
+    """Keep reduced wheels out of stable public version pins even if indexes are combined."""
+    framework = version_label(pta_version)
+    if profile == "full":
+        return str(Version(f"{COMPONENT_VERSION}+pt.{framework}"))
+    suffix = "a5.megamoe" if profile == "a5-megamoe" else version_label(
+        f"{socs}.{profile}".replace(",", "."))
+    return str(Version(f"{COMPONENT_VERSION}.dev0+pt.{framework}.{suffix}"))
 
 
 def torch_op_plugin_version(torch_root: Path) -> str:
@@ -136,7 +128,7 @@ def _source_identity(root: Path) -> dict:
                 path.name == "hyper_multicore_build_info"
                 or path.suffix
                 in {".py", ".asc", ".cpp", ".cc", ".h", ".hpp", ".sh", ".bash",
-                    ".patch", ".json", ".ini", ".cmake", ".txt"}
+                    ".patch", ".json", ".yaml", ".yml", ".ini", ".cmake", ".txt"}
             ):
                 if any(part in {"lib", "__pycache__"} for part in path.relative_to(root).parts):
                     continue
@@ -275,7 +267,43 @@ def _kernel_index_resources(kernel_root: Path, index: Path, device_arch: str) ->
     return required
 
 
-def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) -> None:
+def _profile_operators(profile: str, socs: list[str]) -> tuple[str, ...]:
+    """Validate the recorded profile with the same rules as the command line."""
+    try:
+        if profile != "full":
+            selection = "megamoe" if profile == "a5-megamoe" else profile
+            if not isinstance(selection, str) or resolve_operator_profile(socs, selection) != profile:
+                raise ValueError("Noncanonical operator selection")
+        return operator_bases(profile)
+    except ValueError as error:
+        raise RuntimeError(f"Invalid operator profile {profile} for {socs}") from error
+
+
+def _soc_resources(vendor: Path, soc: str, bases: tuple[str, ...]) -> list[Path]:
+    """Require the exact set of selected device kernel pairs and their referenced metadata."""
+    operators = [base + suffix for base in bases if soc == "ascend950" or base != "hyper_mega_moe_mxfp8"
+                 for suffix in ("", "_grad")]
+    kernel = vendor / "kernel" / SOC_ARCHITECTURES[soc]
+    extra = {path.parent.name for path in kernel.glob("*/*.o")} - set(operators)
+    if extra:
+        raise RuntimeError(f"Unexpected native kernels for {soc}: {sorted(extra)}")
+    indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
+    required = [vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
+    for operator in operators:
+        index = vendor / f"kernel/config/{soc}/{operator}.json"
+        required.append(index)
+        indexes.append(index)
+        for suffix in (".o", ".json"):
+            matches = sorted((kernel / operator).glob(f"*{suffix}"))
+            if not matches:
+                raise RuntimeError(f"Missing native payload resource: {soc}/{operator}/*{suffix}")
+            required.extend(matches)
+    for index in indexes:
+        required.extend(_kernel_index_resources(vendor / "kernel", index, SOC_ARCHITECTURES[soc]))
+    return required
+
+
+def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str, profile: str = "full") -> None:
     """Apply the vendor build's required runtime-resource checks at packaging time."""
     if (
         not isinstance(soc_list, list)
@@ -291,23 +319,28 @@ def _validate_vendor_resources(root: Path, soc_list: list[str], host_arch: str) 
         vendor / f"op_tiling/lib/linux/{host_arch}/libcust_opmaster_rt2.0.so",
         root / f"lib/vendors/hyper_multicore_nn/op_proto/lib/linux/{host_arch}/libcust_opsproto_rt2.0.so",
     ]
+    bases = _profile_operators(profile, soc_list)
     for soc in soc_list:
-        indexes = [vendor / f"kernel/config/{soc}/binary_info_config.json"]
-        required = [*host_libraries, vendor / f"config/{soc}/aic-{soc}-ops-info.json", *indexes]
-        for operator in _VENDOR_OPERATORS:
-            index = vendor / f"kernel/config/{soc}/{operator}.json"
-            required.append(index)
-            indexes.append(index)
-            for suffix in (".o", ".json"):
-                matches = sorted((vendor / f"kernel/{SOC_ARCHITECTURES[soc]}/{operator}").glob(f"*{suffix}"))
-                if not matches:
-                    raise RuntimeError(f"Missing native payload resource: {soc}/{operator}/*{suffix}")
-                required.extend(matches)
-        for index in indexes:
-            required.extend(_kernel_index_resources(vendor / "kernel", index, SOC_ARCHITECTURES[soc]))
+        required = [*host_libraries, *_soc_resources(vendor, soc, bases)]
         for path in required:
             if not path.is_file() or path.stat().st_size == 0:
                 raise RuntimeError(f"Missing or empty native payload resource: {path.relative_to(root)}")
+
+
+def _validate_operator_payload(root: Path, info: dict) -> str:
+    """Validate the recorded operator set against the packaged device and host resources."""
+    profile = info.get("operator_profile", "full")
+    _validate_vendor_resources(root, info.get("soc_list"), info.get("host_arch"), profile)
+    operators = list(operator_bases(profile))
+    if info.get("operators", operators if profile == "full" else None) != operators:
+        raise RuntimeError("Payload operators disagree with the build profile")
+    if info.get("build_mode") == "all" and profile != "full":
+        raise RuntimeError("A release matrix must include all operators")
+    if "ascend950" in info["soc_list"] and "hyper_mega_moe_mxfp8" in operators:
+        tiler = root / TYPED_MXFP8_TILER_LIBRARY
+        if not tiler.is_file() or not tiler.stat().st_size:
+            raise RuntimeError(f"Missing native payload file: {TYPED_MXFP8_TILER_LIBRARY}")
+    return profile
 
 
 def validate_payload(root: Path, info: dict) -> None:
@@ -326,18 +359,15 @@ def validate_payload(root: Path, info: dict) -> None:
             raise RuntimeError(f"Missing native payload file: {relative}")
     if (root / "lib/framework").exists() or (root / "shmem/lib/framework").exists():
         raise RuntimeError("Expected only the shared Torch adapter in each variant; stale framework layout")
-    _validate_vendor_resources(root, info.get("soc_list"), info.get("host_arch"))
-    if "ascend950" in info["soc_list"]:
-        tiler = root / TYPED_MXFP8_TILER_LIBRARY
-        if not tiler.is_file() or not tiler.stat().st_size:
-            raise RuntimeError(f"Missing native payload file: {TYPED_MXFP8_TILER_LIBRARY}")
+    profile = _validate_operator_payload(root, info)
     try:
         manifest = _MANIFEST.read_manifest(root)
         _MANIFEST.check_integrity(root, info, manifest)
     except (OSError, ValueError, KeyError) as error:
         raise RuntimeError(str(error)) from error
     expected_version = (
-        COMPONENT_VERSION if info.get("build_mode") == "all" else artifact_version(info["variants"][0]["pta_version"])
+        COMPONENT_VERSION if info.get("build_mode") == "all"
+        else artifact_version(info["variants"][0]["pta_version"], profile, ",".join(info["soc_list"]))
     )
     if info["artifact_version"] != expected_version:
         raise RuntimeError("Payload version does not match its framework matrix")

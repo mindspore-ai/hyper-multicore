@@ -43,6 +43,51 @@ def resolve_soc_selection(value: str) -> tuple[list[str], dict[str, list[str]]]:
     return socs, groups
 
 
+# One selection unit includes the forward and backward operators.
+OPERATOR_BASES = {
+    "megamoe-bf16": "hyper_mega_moe",
+    "megamoe-mxfp8": "hyper_mega_moe_mxfp8",
+    "megamhc": "hyper_mega_mhc",
+    "megagate": "hyper_mega_gate_route",
+}
+
+
+def resolve_operator_profile(socs: list[str], value: str | None) -> str:
+    """Canonicalize the requested operator families before naming packages or looking up caches."""
+    if value is None:
+        return "full"
+    moe = ["megamoe-bf16"]
+    if "ascend950" in socs:
+        moe.append("megamoe-mxfp8")
+    requested = []
+    for entry in value.split(","):
+        name = entry.strip().lower()
+        if name == "megamoe":
+            requested.extend(moe)
+        elif name in OPERATOR_BASES:
+            requested.append(name)
+        else:
+            raise ValueError(f"Invalid --ops entry {entry!r}. Choose megamoe or {', '.join(OPERATOR_BASES)}")
+    if len(set(requested)) != len(requested):
+        raise ValueError("--ops must not contain duplicate or overlapping operators")
+    if "megamoe-mxfp8" in requested and "ascend950" not in socs:
+        raise ValueError("megamoe-mxfp8 requires ascend950")
+    if requested == ["megamoe-mxfp8"] and socs != ["ascend950"]:
+        raise ValueError("An MXFP8-only build requires --soc-list ascend950")
+    if socs == ["ascend950"] and set(requested) == set(moe):
+        return "a5-megamoe"
+    return ",".join(name for name in OPERATOR_BASES if name in requested)
+
+
+def operator_bases(profile: str) -> tuple[str, ...]:
+    """Return the shared host operator set. Only arch35 registers MXFP8 device kernels."""
+    if profile == "full":
+        return tuple(OPERATOR_BASES.values())
+    if profile == "a5-megamoe":
+        return ("hyper_mega_moe", "hyper_mega_moe_mxfp8")
+    return tuple(OPERATOR_BASES[name] for name in profile.split(","))
+
+
 def read_device_ub_bytes(cann_root: Path, host_arch: str) -> dict[str, dict[str, int]]:
     """Read unambiguous UB capacities keyed by NpuArch and full SoC name."""
     config_dir = cann_root / f"{host_arch}-linux/data/platform_config"

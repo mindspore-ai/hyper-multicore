@@ -39,6 +39,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from packaging.specifiers import SpecifierSet
+
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
     "_hyper_multicore_bootstrap", ROOT / "hyper_multicore/_build/_hyper_multicore_bootstrap.py")
@@ -50,6 +52,7 @@ PUBLICATION = BOOTSTRAP.load_module("build_publication")
 PYPI = BOOTSTRAP.load_module("pypi_wheel")
 FRAMEWORK = BOOTSTRAP.load_module("framework_environments")
 VENDOR = BOOTSTRAP.load_module("vendor_cache")
+CACHE = BOOTSTRAP.load_module("native_cache")
 WORKSPACE = BOOTSTRAP.load_module("build_workspace")
 ARTIFACTS = BOOTSTRAP.load_module("artifacts")
 MERGE = BOOTSTRAP.load_module("merge_multicore_vendors")
@@ -91,9 +94,14 @@ class _HandoffCommands:
         if command[:2] == ["cmake", "-S"] and command[2].endswith("/torch"):
             build_dir = Path(command[command.index("-B") + 1])
             write(build_dir / "torch_cxx_standard.txt", "20")
+        if kwargs.get("label", "").startswith("compile-hot_replica-device-"):
+            output = Path(command[command.index("--output-dir") + 1])
+            write(output / "libhmc_hot_replica_kernels.so", command[command.index("--npu-arch") + 1])
         if self.fail_vendor and kwargs.get("label", "").startswith("vendor-"):
             raise RuntimeError("vendor failed")
         if kwargs.get("label") == "common-prepare":
+            for backend in self.handoff:
+                (Path(kwargs["env"]["HP_COMPONENT_ROOT"]) / "shmem/lib" / backend).mkdir(parents=True)
             write(Path(kwargs["env"]["HP_SHMEM_HANDOFF"]), json.dumps({"architectures": self.handoff}))
             return json.dumps({"ops_nn_source": "nn", "ops_transformer_source": "transformer",
                                "host_input_identity": "f" * 64, "pending": list(self.handoff)})
@@ -363,10 +371,18 @@ class BuildChecks(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith("HP_")}
         env.update(PYTHON_BIN=sys.executable, PYTHONDONTWRITEBYTECODE="1",
                    PATH=str(tools) + os.pathsep + os.environ["PATH"], TOOL_CALLS=str(self.root / "calls"))
+        exposed = self.root / "public"
+        exposed.mkdir()
+        exposed.chmod(0o755)
+        linked = self.root / "link"
+        linked.symlink_to(self.root, target_is_directory=True)
+        root_cases = [["--native-cache", str(path)] for path in (exposed, linked, exposed / ".." / "cache")]
+        root_cases.extend([["--ops", "unknown"], ["--ops", "megamoe-mxfp8", "--soc-list", "ascend910b"]])
         before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-        for entry, stage in (("build.sh", ""), ("hyper_multicore/build.sh", "common"),
-                             ("hyper_multicore/shmem/build.sh", "")):
-            for arguments in (["--soc-list", "ascend950,unknown"], ["--jobs", "0"]):
+        for entry, stage, extra in (("build.sh", "", root_cases), ("hyper_multicore/build.sh", "common", []),
+                                    ("hyper_multicore/shmem/build.sh", "", [])):
+            cases = [["--soc-list", "ascend950,unknown"], ["--jobs", "0"], *extra]
+            for arguments in cases:
                 with self.subTest(entry=entry, arguments=arguments):
                     result = subprocess.run(["bash", str(root / entry), "--clean", *arguments], cwd=root,
                                             env={**env, "HP_NATIVE_STAGE": stage}, capture_output=True, text=True,
@@ -395,8 +411,7 @@ class BuildChecks(unittest.TestCase):
             self.assertEqual(record[key]["soc"], soc)
             self.assertEqual(record[key]["planner"], "host/_replica_host.so")
             device = common / f"shmem/lib/{backend}/hot_replica"
-            common_call = next(call for call in replica_calls if "--npu-arch" in call and str(device) in call)
-            self.assertEqual(common_call[common_call.index("--npu-arch") + 1], arch)
+            self.assertEqual((device / "libhmc_hot_replica_kernels.so").read_text(), arch)
             adapter = next(call for call in replica_calls if "--device-root" in call and str(device) in call)
             self.assertEqual(adapter[adapter.index("--cxx-standard") + 1], "20")
 
@@ -417,10 +432,11 @@ class BuildChecks(unittest.TestCase):
     def test_backend_handoff_reaches_bindings_and_rejects_mismatch(self):
         """Share Torch once and compile every requested binding against its own SDK."""
         previous_common = None
-        for socs, mismatch in (("ascend910b,ascend910_93,ascend950", False),
-                               ("ascend910_93", False), ("ascend950", False),
-                               ("ascend950", True)):
-            args = BUILD.parse_arguments(["--soc-list", socs, "--jobs", "1"])
+        for socs, mismatch, jobs in (("ascend910b,ascend910_93,ascend950", False, 1),
+                                     ("ascend910b,ascend910_93,ascend950", False, 9),
+                                     ("ascend910_93", False, 1), ("ascend950", False, 1),
+                                     ("ascend950", True, 1)):
+            args = BUILD.parse_arguments(["--all", "--soc-list", socs, "--jobs", str(jobs)])
             handoff = {name: {"install_root": str(self.root / name),
                               "sdk_soc_type": BUILD.ARCHITECTURES[name]["sdk_soc_type"],
                               "soc_list": selected, "toolchain_key": "fixture"}
@@ -432,7 +448,7 @@ class BuildChecks(unittest.TestCase):
             identity = {"python_abi": "cp310", "host_arch": "aarch64", "torch_version": "2.12.0",
                         "pta_version": "2.12.0.post3", "torch_cxx11_abi": True,
                         "build_fingerprint": "f" * 64, "source_sha256": "f" * 64, "build_commit": "fixture"}
-            with self.subTest(socs=socs, mismatch=mismatch), \
+            with self.subTest(socs=socs, mismatch=mismatch, jobs=jobs), \
                     patch.multiple(BUILD, ROOT=self.root, NATIVE=self.root / "native", _source_identity=lambda _: {},
                                    adapter_environment=lambda *a, **kw: {}, validate_elf=lambda *a: None,
                                    load_backend=lambda *a: None), \
@@ -451,12 +467,96 @@ class BuildChecks(unittest.TestCase):
                 BUILD.build_shared_host_planner(Path(sys.executable), identity["host_arch"], args, run, common)
                 _, record = BUILD.build_framework(Path(sys.executable), identity, common, sdks, args, run)
                 self._assert_framework_artifacts(commands, record, sdks, common)
-                if len(sdks) == 2:
+                if jobs > 1:
+                    vendor_jobs = [int(c[-1]) for c in commands.calls if "vendor" in c]
+                    self.assertEqual(sum(vendor_jobs), jobs - 1)
+                    adapter_jobs = [int(c[c.index("--parallel") + 1]) for c in commands.calls if "--parallel" in c]
+                    self.assertEqual(adapter_jobs[0], jobs)
+                    self.assertEqual(sorted(adapter_jobs[1:]), [4, 5])
+                    self.assertEqual(sum(c[0] == "ctest" for c in commands.calls), 2)
+                elif len(sdks) == 2:
                     commands.calls.clear()
                     commands.fail_vendor = True
                     with self.assertRaises(RuntimeError):
                         BUILD.build_common(args, run, Path(sys.executable))
                     self.assertFalse(any("merge" in call for call in commands.calls))
+
+    def test_matrix_keeps_probe_order_while_compiling_common(self):
+        """Finish environments out of order and require both inputs before building any adapter."""
+        args = BUILD.parse_arguments(["--all", "--jobs", "8"])
+        run = BUILD.BuildContext(self.root, self.root / "native")
+        targets = FRAMEWORK.load_targets(ROOT / "hyper_multicore/_build/frameworks.lock.json")[:3]
+        ready = threading.Barrier(3, timeout=5)
+        third = threading.Event()
+        order = []
+
+        def prepare(target: dict, *_args: Any, identity_probe: Any, python_abi: dict) -> Path:
+            """The first two environments must overlap CANN, and the last must run before the first returns."""
+            self.assertTrue(python_abi["soabi"])
+            index = targets.index(target)
+            if index < 2:
+                ready.wait()
+            if index == 0:
+                self.assertTrue(third.wait(5))
+            python = self.root / target["id"] / "bin/python"
+            packages = identity_probe(python, {"torch": target["torch_version"]})
+            self.assertEqual(packages, [target["id"]])
+            write(python.parent.parent / "ready.json", json.dumps({"request": target}))
+            order.append(index)
+            if index == 2:
+                third.set()
+            return python
+
+        def probe(python: Path, *_args: Any, expected: dict, **_kwargs: Any) -> Any:
+            """Keep the version identity and package record tied to the selected interpreter."""
+            return BUILD.PreparedFramework(python, expected, [python.parent.parent.name])
+
+        def common(*_args: Any) -> tuple:
+            """Do not allow the framework phase to precede all compilation."""
+            ready.wait()
+            return self.root, {}
+
+        def adapters(selected: Any, context: Any, pythons: list, identities: list, *_rest: Any) -> tuple:
+            """The matrix must keep order and all corresponding version metadata."""
+            self.assertIs(selected, args)
+            self.assertIs(context, run)
+            self.assertEqual(order, [1, 2, 0])
+            self.assertEqual([p.parent.parent.name for p in pythons], [t["id"] for t in targets])
+            for target, identity in zip(targets, identities):
+                self.assertEqual(identity["torch"], target["torch_version"])
+                self.assertEqual(identity["framework_environment"]["installed_packages"], [target["id"]])
+            return [], []
+
+        with patch.dict(os.environ, ASCEND_HOME_PATH=str(self.root)), \
+                patch.object(FRAMEWORK, "load_targets", return_value=targets), \
+                patch.object(FRAMEWORK, "prepare_environment", prepare), \
+                patch.multiple(BUILD, probe_identity=probe, build_common=common, build_adapters=adapters,
+                               _source_identity=lambda _: {}, assemble_payload=lambda *_: (self.root, {})):
+            BUILD.prepare_native(args, run, SimpleNamespace(check_source=lambda: None))
+
+    def test_matrix_failure_cancels_common_before_publication(self):
+        """A failed framework probe must stop a running compiler and prevent assembly."""
+        args = BUILD.parse_arguments(["--all", "--jobs", "8"])
+        run = BUILD.BuildContext(self.root, self.root / "native")
+        started = threading.Event()
+        stopped = threading.Event()
+
+        def common(*_args: Any) -> None:
+            """Wait for the framework error to cancel the parallel step."""
+            started.set()
+            if run.commands.cancelled.wait(5):
+                stopped.set()
+
+        def frameworks(*_args: Any) -> None:
+            """Fail only after the independent step has started."""
+            self.assertTrue(started.wait(5))
+            raise ValueError("bad framework")
+
+        with patch.multiple(BUILD, prepare_frameworks=frameworks, build_common=common), \
+                patch.object(BUILD, "build_adapters") as adapters, self.assertRaisesRegex(ValueError, "bad framework"):
+            BUILD.prepare_native(args, run, None)
+        self.assertTrue(stopped.is_set())
+        adapters.assert_not_called()
 
     def test_vendor_schedule_overlaps_misses_with_bounded_jobs(self):
         """Compile only misses, share the job budget and leave serial builds fully funded."""
@@ -813,8 +913,8 @@ time.sleep(30)
                 self.assertIn(f"BACKEND={backend}", second.stdout)
                 self.assertIn(f"-DSOC_TYPE={backend}", Path(fixture.env["TOOL_CALLS"]).read_text(encoding="utf-8"))
 
-    def vendor_fixture(self, compile_soc: str, series: list[str]) -> Path:
-        """Build the smallest complete six-operator vendor with shared host fixtures."""
+    def vendor_fixture(self, compile_soc: str, series: list[str], operators: list[str] | None = None) -> Path:
+        """Build a minimal vendor with one kernel pair per selected operator."""
         vendor = self.root / compile_soc / "hyper_multicore_nn"
         for name in ("op_api/lib/libcust_opapi.so", "op_impl/ai_core/tbe/op_tiling/liboptiling.so",
                      "op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64/libcust_opmaster_rt2.0.so",
@@ -824,8 +924,11 @@ time.sleep(30)
         for soc in series:
             write(tbe / f"config/{soc}/aic-{soc}-ops-info.json", "{}")
         index = {}
-        for operator in ("hyper_mega_moe", "hyper_mega_moe_grad", "hyper_mega_mhc", "hyper_mega_mhc_grad",
-                         "hyper_mega_gate_route", "hyper_mega_gate_route_grad"):
+        if operators is None:
+            operators = ["hyper_mega_moe", "hyper_mega_mhc", "hyper_mega_gate_route"]
+            if compile_soc == "ascend950":
+                operators.append("hyper_mega_moe_mxfp8")
+        for operator in [base + suffix for base in operators for suffix in ("", "_grad")]:
             relative = f"{compile_soc}/{operator}/kernel"
             write(tbe / f"kernel/{relative}.o")
             write(tbe / f"kernel/{relative}.json", "{}")
@@ -962,6 +1065,38 @@ time.sleep(30)
             with self.assertRaisesRegex(RuntimeError, "Framework Python ABI changed"):
                 BUILD.probe_identity(base, "ascend910b", run, source={}, expected={"torch": "not-installed"})
 
+    def test_cold_matrix_shares_one_python_identity(self):
+        """Exercise real scheduling and marker keys before sysconfig has been initialized."""
+        code = """
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, "hyper_multicore/_build")
+from _hyper_multicore_bootstrap import load_module
+build = load_module("build_controller")
+framework = build.FRAMEWORK
+targets = framework.load_targets(Path("hyper_multicore/_build/frameworks.lock.json"))
+base = Path(sys.executable).absolute()
+args = build.parse_arguments(["--all", "--jobs", "80"])
+run = SimpleNamespace(commands=lambda *a, **k: None)
+probed = []
+
+def probe(python, *args, python_abi, **kwargs):
+    probed.append(python_abi)
+    return build.PreparedFramework(python, {})
+
+with patch.object(framework, "install_framework", return_value={}), patch.object(build, "probe_identity", probe):
+    result = build.prepare_matrix_environments(targets, run, base, args, {})
+assert len(probed) == len(targets) and all(identity is probed[0] for identity in probed)
+assert probed[0]["soabi"] and probed[0] == framework.python_identity()
+for item, target in zip(result, targets):
+    assert item.python.parent.parent.name.endswith(framework.environment_key(target, base)[:20])
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_environment_pruning_keeps_only_selected_managed_environments(self):
         """Discard old managed installs while preserving current and unrelated data."""
         environments = self.root / "envs"
@@ -985,6 +1120,141 @@ time.sleep(30)
         self.assertEqual(unrelated.read_text(), "fixture")
         self.assertEqual(external.read_text(), "fixture")
         self.assertTrue(link.is_symlink())
+
+    def test_megamoe_profile_is_scoped_to_950(self):
+        """Operator pruning is explicit and cannot silently produce a reduced release."""
+        args = BUILD.parse_arguments(["--a5-megamoe"])
+        self.assertEqual(args.architectures, {"arch35": ["ascend950"]})
+        self.assertEqual(BUILD.operator_profile(args), "a5-megamoe")
+        self.assertEqual(BUILD.operator_profile(BUILD.parse_arguments([])), "full")
+        self.assertNotEqual(ARTIFACTS.artifact_version("2.12.0"), ARTIFACTS.artifact_version("2.12.0", "a5-megamoe"))
+        for flags in (["--a5-megamoe", "--all"], ["--a5-megamoe", "--soc-list", "ascend910_93"],
+                      ["--native-cache", "relative"], ["--native-cache", str(self.root), "--all"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                BUILD.parse_arguments(flags)
+
+    def test_operator_selection_and_wheel_isolation(self):
+        """Aliases agree, canonical order is stable, and release pins exclude reduced wheels."""
+        legacy = BUILD.parse_arguments(["--a5-megamoe", "--soc-list", " ascend950 "])
+        a5 = BUILD.parse_arguments(["--soc-list", "ascend950", "--ops", "megamoe"])
+        self.assertEqual(legacy.operators, a5.operators)
+        self.assertEqual(legacy.operator_profile, a5.operator_profile)
+        self.assertEqual(a5.operators, ("hyper_mega_moe", "hyper_mega_moe_mxfp8"))
+        a3 = BUILD.parse_arguments(["--soc-list", "ascend910_93", "--ops", "megamoe"])
+        self.assertEqual(a3.operators, ("hyper_mega_moe",))
+        for name in ("megagate", "megamhc", "megamoe-mxfp8", "megamoe-bf16", "megamoe"):
+            args = BUILD.parse_arguments(["--soc-list", "ascend950", "--ops", name])
+            reduced = ARTIFACTS.artifact_version("2.12.0", args.operator_profile, args.soc_list)
+            self.assertNotIn(reduced, SpecifierSet("==" + ARTIFACTS.COMPONENT_VERSION))
+            self.assertEqual(BUILD.replica_backends(args), ["arch35"] if name.startswith("megamoe") else [])
+        mixed = BUILD.parse_arguments(["--ops", "megamoe-mxfp8,megagate"])
+        self.assertEqual(BUILD.replica_backends(mixed), ["arch35"])
+        pair = BUILD.parse_arguments(["--ops", "megagate, megamhc"])
+        self.assertEqual(pair.operators, ("hyper_mega_mhc", "hyper_mega_gate_route"))
+        self.assertEqual(pair.operator_profile, BUILD.parse_arguments(["--ops", "megamhc,megagate"]).operator_profile)
+        for flags in (["--ops", ""], ["--ops", "megagate,"], ["--ops", "megagate,megagate"],
+                      ["--ops", "megamoe,megamoe-bf16"], ["--ops", "megamoe-mxfp8"],
+                      ["--ops", "megamhc", "--all"], ["--a5-megamoe", "--ops", "megamoe"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                BUILD.parse_arguments(flags)
+
+    def test_compiler_retry_preserves_operator_scope(self):
+        """The C++20 retry must produce the same type of wheel and use the same native cache."""
+        identity = {"torch_version": "2.14.0", "pta_version": "2.14.0"}
+        for flags in (["--ops", "megagate"], ["--a5-megamoe"]):
+            args = BUILD.parse_arguments([*flags, "--native-cache", str(self.root / "cache")])
+            message = BUILD.framework_failure(identity, args, Path(sys.executable), RuntimeError("C++20 required"))
+            self.assertIn(" ".join(flags), message)
+            self.assertIn("--native-cache", message)
+
+    def test_selected_vendor_requires_exact_kernel_pairs(self):
+        """A gate-only payload must include its gradient and reject a mismatched profile."""
+        # pylint: disable=protected-access
+        socs = ["ascend950"]
+        vendor = self.vendor_fixture("ascend950", socs, ["hyper_mega_gate_route"])
+        root = self.root / "selected"
+        output = root / "lib/vendors/hyper_multicore_nn"
+        with patch.object(MERGE, "_host_elf_abi_fingerprint", return_value={}):
+            MERGE.merge_vendors([("ascend950", vendor)], output, {"ascend950": "a" * 64}, socs)
+        ARTIFACTS._validate_vendor_resources(root, socs, "aarch64", "megagate")
+        extra = write(output / "op_impl/ai_core/tbe/kernel/arch35/hyper_mega_mhc/unwanted.o")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected"):
+            ARTIFACTS._validate_vendor_resources(root, socs, "aarch64", "megagate")
+        extra.unlink()
+        with self.assertRaises(RuntimeError):
+            ARTIFACTS._validate_vendor_resources(root, socs, "aarch64", "megamhc")
+        grad = output / "op_impl/ai_core/tbe/kernel/arch35/hyper_mega_gate_route_grad/kernel.o"
+        grad.unlink()
+        with self.assertRaises(RuntimeError):
+            ARTIFACTS._validate_vendor_resources(root, socs, "aarch64", "megagate")
+
+    def test_untracked_native_inputs_disable_snapshots(self):
+        """Custom toolchains and directory symlinks must not allow stale binary reuse."""
+        write(self.root / "build.sh")
+        external = write(self.root / "outside/src/kernel.h")
+        native = self.root / "hyper_multicore"
+        native.mkdir()
+        with patch.dict(os.environ, CMAKE_TOOLCHAIN_FILE=str(external)):
+            self.assertIsNone(CACHE.cache_key(self.root, {}, "full"))
+            with self.assertRaisesRegex(ValueError, "CMAKE_TOOLCHAIN_FILE"):
+                VENDOR.vendor_inputs(self.root, self.root, "arch35", dict(os.environ))
+        with patch.dict(os.environ, CMAKE_TOOLCHAIN_FILE=""):
+            (native / "ops").symlink_to(external.parent, target_is_directory=True)
+            self.assertIsNone(CACHE.cache_key(self.root, {}, "full"))
+            with self.assertRaisesRegex(ValueError, "linked source"):
+                VENDOR.development_files(native / "ops")
+
+    def test_native_snapshot_identity_across_worktrees(self):
+        """Runtime-only edits reuse compiled code, native inputs and different targets do not."""
+        first, other = self.root / "one", self.root / "two"
+        for root in (first, other):
+            write(root / "build.sh")
+            write(root / "hyper_multicore/ops/kernel.h")
+            write(root / "hyper_multicore/modules/mega_moe/presets/aiv_bound.yaml", root.name)
+        abi = {"torch_version": "2.12.0", "build_commit": "old"}
+        with patch.object(VENDOR, "tool_inputs", side_effect=lambda env: {"compiler": env["CXX"]}), \
+                patch.dict(os.environ, HYPER_MULTICORE_FRAMEWORK_CXX="", CXXFLAGS=""):
+            key = CACHE.cache_key(first, abi, "full")
+            self.assertEqual(key, CACHE.cache_key(other, dict(abi, build_commit="new"), "full"))
+            with patch.dict(os.environ, HYPER_MULTICORE_FRAMEWORK_CXX="adapter-g++"):
+                adapter_key = CACHE.cache_key(first, abi, "full")
+                self.assertNotEqual(key, adapter_key)
+                self.assertEqual(adapter_key, CACHE.cache_key(other, abi, "full"))
+            self.assertNotEqual(key, CACHE.cache_key(other, abi, "a5-megamoe"))
+            self.assertNotEqual(key, CACHE.cache_key(first, dict(abi, torch_version="2.13.0"), "full"))
+            with patch.dict(os.environ, CXXFLAGS="-g"):
+                self.assertNotEqual(key, CACHE.cache_key(first, abi, "full"))
+            write(other / "hyper_multicore/ops/kernel.h", "changed")
+            self.assertNotEqual(key, CACHE.cache_key(other, abi, "full"))
+
+    def test_native_snapshot_copy_is_private_and_rejects_damage(self):
+        """A bad entry must never reach the loader or erase unrelated data."""
+        slot = CACHE.private_directory(self.root / "cache") / "entry"
+        src = self.root / "original"
+        target = self.root / "restored"
+        identity = {"build_commit": "old", "source_sha256": "src", "build_fingerprint": "bin"}
+        write(src / "build_info.json", json.dumps(dict(identity, operator_profile="full", build_mode="current")))
+        write(src / "lib/a.so", "original")
+        CACHE.publish(slot, src)
+        with patch.object(ARTIFACTS, "validate_payload") as verify:
+            hit = CACHE.restore(slot, target, dict(identity, build_commit="new"), "full")
+            self.assertEqual(hit["native_cache"]["origin"], identity)
+            self.assertEqual(hit["build_commit"], "new")
+            write(target / "lib/a.so", "modified")
+            self.assertEqual((slot / "payload/lib/a.so").read_text(), "original")
+            write(slot / "payload/lib/a.so", "corrupt")
+            self.assertIsNone(CACHE.restore(slot, self.root / "rejected", identity, "full"))
+            verify.assert_called_once()
+        CACHE.publish(slot, src)
+        self.assertEqual((slot / "payload/lib/a.so").read_text(), "original")
+        extra = write(slot / "manual")
+        with self.assertRaises(ValueError):
+            CACHE.publish(slot, src)
+        self.assertTrue(extra.is_file())
+        linked = self.root / "linked"
+        linked.symlink_to(slot.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            CACHE.private_directory(linked)
 
     def test_vendor_reuse_rejects_changed_source_and_corrupt_output(self):
         """An intact snapshot is reusable; local header edits and damaged kernels are misses."""

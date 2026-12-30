@@ -25,6 +25,7 @@ from pathlib import Path
 import platform
 import sys
 from types import ModuleType
+from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import RLock
 
@@ -129,9 +130,18 @@ def require_multicore_environment() -> Path:
 
 def get_multicore_paths() -> tuple[Path, Path]:
     """Return the vendor root and shared Torch adapter after ABI validation."""
+    vendor_root, adapter, _ = get_multicore_adapter()
+    return vendor_root, adapter
+
+
+def get_multicore_adapter() -> tuple[Path, Path, tuple[str, ...]]:
+    """Select the native library and its operator scope in the same ABI check."""
     vendor_root = require_multicore_environment()
     selected = validate_native_compatibility()
-    return vendor_root, resource_path(selected["root"], selected["variant"]["torch_so"])
+    adapter = resource_path(selected["root"], selected["variant"]["torch_so"])
+    # Older payloads always included BF16 MoE and require both MoE ABI checks.
+    operators = selected.get("build_info", {}).get("operators", ("hyper_mega_moe",))
+    return vendor_root, adapter, tuple(operators)
 
 
 def _runtime_identity() -> dict:
@@ -216,7 +226,7 @@ def native_ready(kind: str) -> bool:
 
 
 @contextmanager
-def native_loading(kind: str):
+def native_loading(kind: str) -> Iterator[bool]:
     """Serialize initial registration and make partial native initialization failures terminal."""
     global _native_failure
     with _NATIVE_LOCK:

@@ -17,11 +17,16 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 
@@ -42,7 +47,7 @@ def _parse_args(dependencies: dict[str, Any]) -> argparse.Namespace:
     )
     parser.add_argument("--architecture", action="append", choices=("arch22", "arch35"),
                         help="Limit architecture-specific revisions to the requested architectures.")
-    parser.add_argument("--cache-dir", default=str(_DEFAULT_CACHE))
+    parser.add_argument("--cache-dir", default=os.environ.get("HP_LOCKED_SOURCE_CACHE", str(_DEFAULT_CACHE)))
     parser.add_argument("--source-dir")
     parser.add_argument("--verify-only", action="store_true")
     return parser.parse_args()
@@ -58,31 +63,58 @@ def main() -> int:
     if args.source_dir and len(args.dependency) != 1:
         raise ValueError("--source-dir can only be used with one --dependency value.")
     architectures = frozenset(args.architecture or ())
-    prepared: dict[str, Any] = {}
-    for dependency in dict.fromkeys(args.dependency):
+
+    def prepare(dependency: str) -> tuple[str, dict]:
+        """Fetch and verify one independently locked dependency."""
         source_dir = Path(args.source_dir) if args.source_dir else cache_dir / dependency / "src"
         if not source_dir.is_absolute():
             source_dir = _REPO_ROOT / source_dir
-        dependency_lock = dependencies[dependency]
-        revisions = dependency_revisions(dependency_lock, architectures=architectures)
-        external_source = bool(args.source_dir and source_dir.exists())
-        if not source_dir.exists():
-            if args.verify_only:
-                raise ValueError(f"Dependency source directory does not exist: {source_dir}")
-            _clone_dependency(next(iter(revisions.values())), source_dir)
-        verified = {}
-        for revision_name, revision in revisions.items():
-            _ensure_commit(revision, source_dir, allow_fetch=not (args.verify_only or external_source))
-            verified[revision_name] = verify_git_dependency(
-                revision, source_dir, dependency_name=f"{dependency}.{revision_name}"
-                if "revisions" in dependency_lock else dependency,
-            )
-        prepared[dependency] = (
-            {"repository": dependency_lock["repository"], "source_dir": str(source_dir.resolve()),
-             "revisions": verified} if "revisions" in dependency_lock else verified["default"]
-        )
+        with _source_lock(source_dir, not (args.verify_only or args.source_dir)):
+            data = _prepare_one(dependency, dependencies[dependency], source_dir, architectures, args)
+        return dependency, data
+
+    names = list(dict.fromkeys(args.dependency))
+    with ThreadPoolExecutor(max_workers=min(3, len(names))) as pool:
+        prepared = dict(pool.map(prepare, names))
     print(json.dumps(prepared, sort_keys=True))
     return 0
+
+
+@contextmanager
+def _source_lock(source: Path, managed: bool):
+    """Different repositories can fetch concurrently. Serialize writers to a single Git checkout."""
+    if not managed:
+        yield
+        return
+    source.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if source.resolve() != source.absolute():
+        raise ValueError(f"Refusing redirected dependency cache: {source}")
+    with (source.parent / ".fetch.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _prepare_one(name: str, spec: dict, source: Path, architectures: frozenset[str], args: argparse.Namespace) -> dict:
+    """Verify all selected immutable revisions, including those from previous builds."""
+    revisions = dependency_revisions(spec, architectures=architectures)
+    external_source = bool(args.source_dir and source.exists())
+    if not source.exists():
+        if args.verify_only:
+            raise ValueError(f"Dependency source directory does not exist: {source}")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=source.parent) as folder:
+            candidate = Path(folder) / "src"
+            _clone_dependency(next(iter(revisions.values())), candidate)
+            candidate.rename(source)
+    verified = {}
+    for label, revision in revisions.items():
+        _ensure_commit(revision, source, allow_fetch=not (args.verify_only or external_source))
+        verified[label] = verify_git_dependency(
+            revision, source, dependency_name=f"{name}.{label}" if "revisions" in spec else name,
+        )
+    if "revisions" not in spec:
+        return verified["default"]
+    return {"repository": spec["repository"], "source_dir": str(source.resolve()), "revisions": verified}
 
 
 def verify_git_dependency(

@@ -28,9 +28,11 @@ import tarfile
 import tempfile
 from typing import Any
 
+from _hyper_multicore_bootstrap import load_module
 from prepare_dependencies import dependency_revisions, load_dependency_locks, verify_git_dependency
 
 
+_ALL_OPERATORS = load_module("soc_selection").operator_bases("full")
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LOCK_PATH = Path(__file__).with_name("dependencies.lock.json")
 _MULTICORE_OPS = _REPO_ROOT / "hyper_multicore" / "ops"
@@ -88,6 +90,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--ops-nn-source")
     parser.add_argument("--ops-transformer-source", required=True)
     parser.add_argument("--architecture", choices=("arch22", "arch35"))
+    parser.add_argument("--operators", type=lambda value: tuple(value.split(",")), default=_ALL_OPERATORS)
     parser.add_argument("--route-sort-headers", action="store_true")
     parser.add_argument("--ops-tensor-source", help="Locked Blaze source for the arch35 task adapters")
     parser.add_argument("--work-dir", required=True)
@@ -106,16 +109,24 @@ def _export_route_sort_headers(args: argparse.Namespace) -> None:
     shutil.move(target / _TOKEN_PERMUTE, target / "moe_init_routing_v2")
 
 
+def _validate_selection(args: argparse.Namespace) -> None:
+    """Require the source sets used by the selected device operators."""
+    if not args.architecture or not args.ops_nn_source:
+        raise ValueError("operator assembly requires --architecture and --ops-nn-source")
+    if not set(args.operators).issubset(_ALL_OPERATORS):
+        raise ValueError(f"Unknown operators: {args.operators}")
+    moe = any(op.startswith("hyper_mega_moe") for op in args.operators)
+    if (args.architecture == "arch35" and moe) != bool(args.ops_tensor_source):
+        raise ValueError("--ops-tensor-source is required only for arch35 MegaMoE")
+
+
 def main() -> int:
     """Verify, export, adapt, and compose the selected kernel sources."""
     args = _parse_args()
     if args.route_sort_headers:
         _export_route_sort_headers(args)
         return 0
-    if not args.architecture or not args.ops_nn_source:
-        raise ValueError("operator assembly requires --architecture and --ops-nn-source")
-    if (args.architecture == "arch35") != bool(args.ops_tensor_source):
-        raise ValueError("--ops-tensor-source is required for arch35 and only used on that architecture")
+    _validate_selection(args)
     lock = load_dependency_locks(_LOCK_PATH)
     nn_revisions = dependency_revisions(lock["ops_nn"])
     transformer_revisions = dependency_revisions(lock["ops_transformer"])
@@ -130,7 +141,6 @@ def main() -> int:
 
     nn_common = nn_revisions["common"]
     verify_git_dependency(nn_common, ops_nn_source, dependency_name="ops_nn.common")
-    verify_git_dependency(nn_revisions["situ"], ops_nn_source, dependency_name="ops_nn.situ")
     verify_git_dependency(
         transformer_revisions["gmm"],
         ops_transformer_source,
@@ -145,7 +155,6 @@ def main() -> int:
         verify_git_dependency(lock["ops_tensor"], ops_tensor_source, dependency_name="ops_tensor")
 
     ops_nn_copy = work_dir / "adapter-inputs" / "ops-nn"
-    situ_copy = work_dir / "adapter-inputs" / "ops-nn-situ"
     transformer_copy = work_dir / "adapter-inputs" / "ops-transformer"
     transformer_mhc_copy = work_dir / "adapter-inputs" / "ops-transformer-mhc"
     _export_git_tree(
@@ -164,14 +173,12 @@ def main() -> int:
         ops_transformer_source,
         transformer_mhc_copy,
         transformer_revisions["mhc"]["commit"],
-        _OPS_TRANSFORMER_MHC_PATHS,
+        _OPS_TRANSFORMER_MHC_PATHS if "hyper_mega_mhc" in args.operators else ("common/include",),
     )
-    situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
-    _export_git_tree(ops_nn_source, situ_copy, nn_revisions["situ"]["commit"], situ_paths)
-    _apply_locked_adapters(situ_copy, nn_revisions["situ"], architecture=args.architecture)
     _apply_locked_adapters(ops_nn_copy, nn_common, architecture=args.architecture)
     _apply_locked_adapters(transformer_copy, transformer_revisions["gmm"], architecture=args.architecture)
-    _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
+    if "hyper_mega_mhc" in args.operators:
+        _apply_locked_adapters(transformer_mhc_copy, transformer_revisions["mhc"])
 
     source_root = work_dir / "source"
     _compose_hyper_multicore_ops(
@@ -179,12 +186,10 @@ def main() -> int:
         ops_nn_copy,
         transformer_copy,
         transformer_mhc_copy,
+        operators=args.operators,
     )
-    for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
-        kernel = source_root / operator / "op_kernel"
-        for name in ("situ_glu", "situ_glu_grad"):
-            (kernel / name).mkdir()
-            shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
+    if "hyper_mega_moe" in args.operators:
+        _add_situ_sources(ops_nn_source, source_root, nn_revisions["situ"], args.architecture)
     if ops_tensor_source is not None:
         token_permute = transformer_revisions["token_permute"]
         verify_git_dependency(token_permute, ops_transformer_source, dependency_name="ops_transformer.token_permute")
@@ -202,9 +207,23 @@ def main() -> int:
             "ops_nn": nn_common, "ops_nn_mxfp8": nn_mxfp8, "ops_nn_swiglu_grad": swiglu_grad,
             "ops_tensor": lock["ops_tensor"], "token_unpermute": token_permute,
         })
-    _require_assembled_files(source_root)
+    _require_assembled_files(source_root, operators=args.operators)
     print(json.dumps({"source_root": str(source_root)}, sort_keys=True))
     return 0
+
+
+def _add_situ_sources(ops_nn_source: Path, source_root: Path, revision: dict, architecture: str) -> None:
+    """Prepare the BF16 MegaMoE activation headers only for kernels that use them."""
+    verify_git_dependency(revision, ops_nn_source, dependency_name="ops_nn.situ")
+    situ_copy = source_root.parent / "adapter-inputs" / "ops-nn-situ"
+    situ_paths = ("activation/situ_glu/op_kernel", "activation/situ_glu_grad/op_kernel")
+    _export_git_tree(ops_nn_source, situ_copy, revision["commit"], situ_paths)
+    _apply_locked_adapters(situ_copy, revision, architecture=architecture)
+    for operator in ("hyper_mega_moe", "hyper_mega_moe_grad"):
+        kernel = source_root / operator / "op_kernel"
+        for name in ("situ_glu", "situ_glu_grad"):
+            (kernel / name).mkdir()
+            shutil.copy2(situ_copy / "activation" / name / "op_kernel" / f"{name}.hpp", kernel / name)
 
 
 def _prepare_mxfp8_sources(source: Path, inputs: Path, mxfp8: dict[str, Any], swiglu_grad: dict[str, Any]) -> Path:
@@ -355,6 +374,7 @@ def _compose_hyper_multicore_ops(
     ops_nn_copy: Path,
     transformer_copy: Path,
     transformer_mhc_copy: Path,
+    *, operators: tuple[str, ...] = _ALL_OPERATORS,
 ) -> None:
     """Compose HP operator code with selected adapted upstream kernel sources."""
     shutil.copytree(_MULTICORE_OPS / "runtime", source_root / "runtime")
@@ -371,7 +391,10 @@ def _compose_hyper_multicore_ops(
         transformer_mhc_copy / "common" / "include",
         source_root / "ops_transformer_common",
     )
+    selected = {base.removesuffix("_route") for base in operators}
     for operator_name in _HYPER_OPERATORS:
+        if operator_name.removesuffix("_grad") not in selected:
+            continue
         operator_root = source_root / operator_name
         shutil.copytree(_MULTICORE_OPS / operator_name, operator_root)
         if operator_name == "hyper_mega_gate":
@@ -397,10 +420,13 @@ def _compose_hyper_multicore_ops(
             transformer_copy / "gmm" / "grouped_matmul" / "op_kernel",
             operator_root / "op_kernel" / "grouped_matmul",
         )
-    shutil.copytree(
-        ops_nn_copy / "activation" / "swi_glu_grad" / "op_kernel",
-        source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad",
-    )
+    if "hyper_mega_moe" in operators:
+        shutil.copytree(
+            ops_nn_copy / "activation" / "swi_glu_grad" / "op_kernel",
+            source_root / "hyper_mega_moe_grad" / "op_kernel" / "swi_glu_grad",
+        )
+    if "hyper_mega_mhc" not in operators:
+        return
     mhc_root = source_root / "hyper_mega_mhc"
     shutil.copytree(_MULTICORE_OPS / "hyper_mega_mhc", mhc_root)
     shutil.copytree(_MULTICORE_OPS / "runtime", mhc_root / "op_kernel" / "runtime")
@@ -442,7 +468,7 @@ def _compose_hyper_multicore_ops(
     )
 
 
-def _require_assembled_files(source_root: Path) -> None:
+def _require_assembled_files(source_root: Path, *, operators: tuple[str, ...] = _ALL_OPERATORS) -> None:
     """Reject incomplete source closures before invoking the CANN toolchain."""
     required_paths = (
         source_root / "hyper_mega_moe" / "op_host" / "hyper_mega_moe_def.cpp",
@@ -487,7 +513,9 @@ def _require_assembled_files(source_root: Path) -> None:
         / "arch22"
         / "mhc_pre_grad_kernel.h",
     )
-    missing = [str(path) for path in required_paths if not path.is_file()]
+    selected = {base.removesuffix("_route") for base in operators} | {"common", "shmem"}
+    missing = [str(path) for path in required_paths
+               if path.relative_to(source_root).parts[0].removesuffix("_grad") in selected and not path.is_file()]
     if missing:
         raise ValueError(f"Incomplete Multicore operator source closure: {missing}")
 

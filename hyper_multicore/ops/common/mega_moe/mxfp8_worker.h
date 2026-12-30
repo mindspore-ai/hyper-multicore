@@ -356,7 +356,15 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #endif
   }
 
-  __aicore__ inline void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
+  // Keep a single dispatch body across the ready, prefix and fallback queue loops.
+  // Mixed kernels link AIC and AIV in one ELF. Their dispatch bodies use
+  // different instructions and must not resolve to the same weak symbol.
+#ifdef __DAV_CUBE__
+  template <bool CubeDispatch = true>
+#else
+  template <bool CubeDispatch = false>
+#endif
+  __aicore__ __attribute__((noinline)) void ExecuteTaskKernel(const TaskDesc &task, TaskId task_id, uint32_t owner_id,
                                           CycleTraceRecorder *recorder) {
     const auto launch = Launch();
     CheckTaskOperands(task, launch->buffer_count);
@@ -488,8 +496,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 
   struct WaveSharedQueue {
     WorkerQueue queue;
-    uint32_t tail_end;
-    uint32_t depth;
+    uint32_t tail_end{0};
+    uint32_t depth{0};
     WaveReadyCursor early;
 
     __aicore__ inline uint32_t FirstEarly() const { return tail_end + early.head * queue.stride; }

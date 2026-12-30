@@ -39,56 +39,17 @@ npu_op_kernel_options(ascendc_kernels ALL OPTIONS
     -Wno-ignored-attributes
 )
 
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMoe
-    KERNEL_DIR ./hyper_mega_moe/op_kernel
-    KERNEL_FILE hyper_mega_moe.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMhc
-    KERNEL_DIR ./hyper_mega_mhc/op_kernel
-    KERNEL_FILE hyper_mega_mhc.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMoeGrad
-    KERNEL_DIR ./hyper_mega_moe_grad/op_kernel
-    KERNEL_FILE hyper_mega_moe_grad.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaMhcGrad
-    KERNEL_DIR ./hyper_mega_mhc_grad/op_kernel
-    KERNEL_FILE hyper_mega_mhc_grad.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaGateRoute
-    KERNEL_DIR ./hyper_mega_gate/op_kernel
-    KERNEL_FILE hyper_mega_gate_route.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-npu_op_kernel_sources(ascendc_kernels
-    OP_TYPE HyperMegaGateRouteGrad
-    KERNEL_DIR ./hyper_mega_gate_grad/op_kernel
-    KERNEL_FILE hyper_mega_gate_route_grad.cpp
-    SOC_SERIES ${ASCEND_COMPUTE_UNIT}
-)
-
-
-if(EXISTS "${HP_MULTICORE_SOURCE_ROOT}/arch35/sources.json")
+foreach(op IN LISTS HP_VENDOR_OPS)
+    if(op MATCHES "^hyper_mega_moe_mxfp8" AND NOT ASCEND_COMPUTE_UNIT STREQUAL "ascend950")
+        continue()
+    endif()
     npu_op_kernel_sources(ascendc_kernels
-        OP_TYPE HyperMegaMoeMxfp8
-        KERNEL_DIR ./hyper_mega_moe_mxfp8/op_kernel
-        KERNEL_FILE hyper_mega_moe_mxfp8.cpp
-        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
-    npu_op_kernel_sources(ascendc_kernels
-        OP_TYPE HyperMegaMoeMxfp8Grad
-        KERNEL_DIR ./hyper_mega_moe_mxfp8_grad/op_kernel
-        KERNEL_FILE hyper_mega_moe_mxfp8_grad.cpp
-        SOC_SERIES ${ASCEND_COMPUTE_UNIT})
-endif()
+        OP_TYPE ${${op}_TYPE}
+        KERNEL_DIR ./${${op}_DIR}/op_kernel
+        KERNEL_FILE ${op}.cpp
+        SOC_SERIES ${ASCEND_COMPUTE_UNIT}
+    )
+endforeach()
 
 npu_op_package_add(${package_name}
     LIBRARY ascendc_kernels
