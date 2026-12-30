@@ -33,7 +33,7 @@ from .launch_contract import ROUTE_ABORT_VERSION, MxLaunchDescriptor, MxRowPlan,
 if TYPE_CHECKING:
     from ...workspace import MegaMoeWorkspace
 
-_MXFP8_ABI_VERSION = 37
+_MXFP8_ABI_VERSION = 38
 _TENSOR_NBYTES = attrgetter("nbytes")
 
 

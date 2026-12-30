@@ -23,6 +23,7 @@
 #include "common/mega_moe/adapters/arch35/token_unpermute.h"
 #ifdef HMC_MX_ORDERED_SHARED_GATHER
 #include "common/mega_moe/adapters/arch35/token_gradient.h"
+#include "common/mega_moe/mx_ready_send.h"
 #endif
 #include "common/mega_moe/fused_route.h"
 #include "common/mega_moe/indexed_replica_route.h"
@@ -432,6 +433,77 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     }
   }
 
+  __aicore__ inline void DispatchSlot(const SlotRuns &sends, uint32_t index, DeviceDiagnosticMode mode,
+                                      CycleTraceRecorder &recorder) {
+    const uint32_t slot = sends.order[index];
+    for (uint32_t part = 0; part < sends.length[slot]; ++part) {
+      ExecuteTask(GetTaskIndex(sends.start[slot] + part), mode, recorder);
+    }
+  }
+
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  __aicore__ inline bool ReadyTransfer(const TaskDesc &task, uint32_t waves, uint32_t event) {
+    const uint32_t base = task.extra_value_0 & 0xFFFFFFU;
+    constexpr uint32_t flags = kWaveCombineFlag | MulticoreMx::ReadyRows::kRowFlag;
+    return (task.extra_value_0 & flags) == flags && ValidCombineWaves(task, base, waves) &&
+           task.dependent_event == base && task.trigger_event == event && event && event < runtime_event_capacity &&
+           GetShmemTransferEngine(task) == ShmemTransferEngine::UDMA && UsesDualQp(task) &&
+           GetMegaMoeTransportPayload(task) == MegaMoeTransportPayload::TOKENS;
+  }
+
+  // IndexPushRuns already checked the peer and slot, consecutive fragments,
+  // and optional self-copy. Nothing is posted until every interval fits.
+  __aicore__ inline bool PlanReadySends(MulticoreMx::ReadyRows::Sender &out, const SlotRuns &returns) {
+    for (uint32_t i = 0; i < returns.count; ++i) {
+      const auto slot = returns.order[i];
+      const uint32_t end = returns.start[slot] + returns.length[slot];
+      for (uint32_t cursor = returns.start[slot]; cursor < end;) {
+        TaskDesc task;
+        LoadTaskDescriptor(GetTaskIndex(cursor), task);
+        if (!out.event) out.event = task.trigger_event;
+        const uint32_t waves = (task.extra_value_0 >> 24) & 0xFU;
+        const uint32_t parts = task.task_split_num / Launch()->experts;
+        if (!ReadyTransfer(task, waves, out.event) || !out.Add(slot, task.task_index / parts, parts, waves)) {
+          return false;
+        }
+        cursor += parts;
+      }
+    }
+    return true;
+  }
+
+  __aicore__ __attribute__((noinline)) bool DispatchAndSendReadyRows(
+      const SlotRuns &sends, const SlotRuns &returns, uint32_t peer, DeviceDiagnosticMode mode,
+      CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx::ReadyRows;
+    const auto launch = Launch();
+    if (mode == DeviceDiagnosticMode::TASK_TENSOR_DUMP || plane::udma_qp_count() < 2 ||
+        launch->hidden <= 0 || launch->hidden % MulticoreMx::MX_WAVE_TILE ||
+        launch->hidden > plane::kUdmaBatchBytes / sizeof(bfloat16_t)) return false;
+    Run storage[kMaxRuns];
+    Sender out(storage, launch, input_list, input_list[EVENT_IDX], peer);
+    if (!PlanReadySends(out, returns)) return false;
+    // Do not block the Dispatch dependency chain. After the last slot the
+    // math workers can finish independently, so it is safe to wait for rows.
+    for (uint32_t i = sends.count / 2; i < sends.count; ++i) {
+      if (out.length) out.Progress(1, 2);
+      DispatchSlot(sends, i, mode, recorder);
+    }
+    const bool profile = isTaskProfileMode(mode);
+    const uint64_t start = profile ? recorder.Now() : 0;
+    while (out.length) {
+      if (out.Progress(kBurst, 8)) continue;
+      const auto until = AscendC::GetSystemCycle() + SYSTEM_CYCLES_PER_US;
+      while (AscendC::GetSystemCycle() < until) {}
+    }
+    out.Complete();
+    if (profile) {
+      recorder.Record(0x1001B, PROFILE_TASK_INVALID_ID, out.rows_sent, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    }
+    return true;
+  }
+#endif
+
   __aicore__ __attribute__((always_inline)) inline uint32_t RunCustomQueuePrefix(
       const WorkerQueue &view, uint32_t split, DeviceDiagnosticMode mode, CycleTraceRecorder &recorder) {
     const auto launch = Launch();
@@ -444,13 +516,14 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     int pitch = 0;
     GM_ADDR wire = MulticoreMx::route::IndexedReplicaRoute::WireTable(launch, input_list[36], pitch);
     if (sort_dsp) ComputeSlotOrder(wire, pitch, peer, sends.order, true);
-    for (uint32_t i = 0; i < sends.count; ++i) {
-      const uint32_t slot = sends.order[i];
-      for (uint32_t f = 0; f < sends.length[slot]; ++f)
-        ExecuteTask(GetTaskIndex(sends.start[slot] + f), mode, recorder);
-    }
+    for (uint32_t i = 0; i < sends.count / 2; ++i) DispatchSlot(sends, i, mode, recorder);
     SlotRuns returns;
-    if (!sort_cmb || !IndexPushRuns(returns, sends.end, split, false, peer)) return sends.end;
+    const bool indexed = sort_cmb && IndexPushRuns(returns, sends.end, split, false, peer);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    if (indexed && DispatchAndSendReadyRows(sends, returns, peer, mode, recorder)) return returns.end;
+#endif
+    for (uint32_t i = sends.count / 2; i < sends.count; ++i) DispatchSlot(sends, i, mode, recorder);
+    if (!indexed) return sends.end;
     ComputeSlotOrder(wire, pitch, launch->rank, returns.order, false);
     RunCombineSlots(returns, returns.order, mode, recorder);
     return returns.end;

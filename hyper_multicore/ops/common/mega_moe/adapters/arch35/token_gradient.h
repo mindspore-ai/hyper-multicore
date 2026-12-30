@@ -50,9 +50,84 @@ __aicore__ inline void OrderedDx(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t
   }
 }
 
+// Adjacent column groups are independent. Each starts at +0 and retains
+// the existing expert order and both BF16 rounding points of OrderedDx.
+__aicore__ inline void OrderedPairs(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t width, uint16_t choices) {
+  __VEC_SCOPE__ {
+    Reg::MaskReg valid = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    for (uint16_t col = 0; col < width; col += 128) {
+      Reg::RegTensor<Data> lo, hi;
+      Reg::RegTensor<float> sum_lo, sum_hi, x, y;
+      Reg::Duplicate(sum_lo, 0.0f);
+      Reg::Duplicate(sum_hi, 0.0f);
+      for (uint16_t j = 0; j < choices; ++j) {
+        const uint32_t offset = j * width + col;
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(lo, in + offset);
+        Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(hi, in + offset + 64);
+        Reg::Cast<float, Data, kWiden>(x, lo, valid);
+        Reg::Cast<float, Data, kWiden>(y, hi, valid);
+        Reg::Add(sum_lo, sum_lo, x, valid);
+        Reg::Add(sum_hi, sum_hi, y, valid);
+      }
+      Reg::Cast<Data, float, kRound>(lo, sum_lo, valid);
+      Reg::Cast<Data, float, kRound>(hi, sum_hi, valid);
+      Reg::Cast<float, Data, kWiden>(sum_lo, lo, valid);
+      Reg::Cast<float, Data, kWiden>(sum_hi, hi, valid);
+      Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(lo, in + choices * width + col);
+      Reg::LoadAlign<Data, Reg::LoadDist::DIST_UNPACK_B16>(hi, in + choices * width + col + 64);
+      Reg::Cast<float, Data, kWiden>(x, lo, valid);
+      Reg::Cast<float, Data, kWiden>(y, hi, valid);
+      Reg::Add(sum_lo, sum_lo, x, valid);
+      Reg::Add(sum_hi, sum_hi, y, valid);
+      Reg::Cast<Data, float, kRound>(lo, sum_lo, valid);
+      Reg::Cast<Data, float, kRound>(hi, sum_hi, valid);
+      Reg::StoreAlign<Data, Reg::StoreDist::DIST_PACK_B32>(out + col, lo, valid);
+      Reg::StoreAlign<Data, Reg::StoreDist::DIST_PACK_B32>(out + col + 64, hi, valid);
+    }
+  }
+}
+
 struct TokenRange {
   uint32_t hidden, choices, routes, begin, length;
 };
+
+// The shared ordered restore has no output alias. Its two input banks
+// alternate independently of the two stores, even for a partial map tile.
+constexpr uint32_t kBankElements = 90 * 1024 / sizeof(Data);
+
+template <bool shared>
+__aicore__ inline void ReadRoutes(const AscendC::GlobalTensor<Data> &src, const AscendC::GlobalTensor<Data> &aux,
+                                  AscendC::LocalTensor<Data> buffer, AscendC::LocalTensor<int32_t> ids,
+                                  const TokenRange &range, uint32_t start, uint32_t step,
+                                  uint32_t parts, uint32_t chunk) {
+  using AscendC::HardEvent;
+  const uint32_t bank = step % 2;
+  const uint32_t i = step / parts, offset = step % parts * chunk;
+  const uint32_t width = chunk < range.hidden - offset ? chunk : range.hidden - offset;
+  auto data = buffer[bank * kBankElements];
+  if (step >= 2) AscendC::WaitFlag<HardEvent::V_MTE2>(bank);
+  for (uint32_t j = 0; j < range.choices; ++j) {
+    const uint32_t row = ids.GetValue(i * range.choices + j);
+    if (row >= range.routes) AscendC::Trap();
+    AscendC::DataCopy(data[j * width], src[static_cast<uint64_t>(row) * range.hidden + offset], width);
+  }
+  if constexpr (shared) {
+    const uint64_t dest = static_cast<uint64_t>(range.begin + start + i) * range.hidden + offset;
+    AscendC::DataCopy(data[range.choices * width], aux[dest], width);
+  }
+  AscendC::SetFlag<HardEvent::MTE2_V>(bank);
+}
+
+template <bool shared, bool expertOrder>
+__aicore__ inline void ReduceRoutes(__ubuf__ Data *out, __ubuf__ Data *in, uint32_t width, uint16_t choices) {
+  if constexpr (shared && expertOrder) {
+    if (width % 128 == 0) {
+      OrderedPairs(out, in, width, choices);
+      return;
+    }
+  }
+  OrderedDx<shared, expertOrder>(out, in, width, choices);
+}
 
 // One worker owns all choices for its tokens. The previous store can overlap
 // the next gather. Keep the output at a fixed offset, even on a short tile.
@@ -73,10 +148,12 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
   const auto hidden = range.hidden, choices = range.choices;
   const auto begin = range.begin, length = range.length;
   // Two 90 KiB banks plus at most 4 KiB of INT32 map entries.
-  constexpr uint32_t map_rows = 64, bank_size = 90 * 1024 / sizeof(Data);
+  constexpr bool prefetch = shared && expertOrder;
+  constexpr uint32_t map_words = 64 * 16, bank_size = kBankElements;
+  const uint32_t map_rows = prefetch ? map_words / choices : 64;
   TPipe pipe;
   TBuf<TPosition::VECCALC> scratch;
-  pipe.InitBuffer(scratch, 2 * bank_size * sizeof(Data) + map_rows * 16 * sizeof(int32_t));
+  pipe.InitBuffer(scratch, 2 * bank_size * sizeof(Data) + map_words * sizeof(int32_t));
   auto buffer = scratch.Get<Data>();
   auto ids = buffer[2 * bank_size].ReinterpretCast<int32_t>();
   GlobalTensor<Data> src, dst, aux;
@@ -95,6 +172,7 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
     SetFlag<HardEvent::MTE2_S>(0);
     WaitFlag<HardEvent::MTE2_S>(0);
     const uint32_t steps = count * parts;
+    if constexpr (prefetch) ReadRoutes<shared>(src, aux, buffer, ids, range, start, 0, parts, chunk);
     for (uint32_t t = 0; t < steps; ++t) {
       const uint32_t bank = t % 2;
       const uint32_t i = t / parts, offset = t % parts * chunk;
@@ -102,17 +180,11 @@ __aicore__ inline void Gather(GM_ADDR rows, GM_ADDR map, GM_ADDR other, GM_ADDR 
       const uint64_t dest = static_cast<uint64_t>(begin + start + i) * hidden + offset;
       auto data = buffer[bank * bank_size];
       auto acc = data[bank_size - chunk];
-      if (t >= 2) WaitFlag<HardEvent::V_MTE2>(bank);
-      for (uint32_t j = 0; j < choices; ++j) {
-        const uint32_t row = ids.GetValue(i * choices + j);
-        if (row >= range.routes) AscendC::Trap();
-        DataCopy(data[j * width], src[static_cast<uint64_t>(row) * hidden + offset], width);
-      }
-      if constexpr (shared) DataCopy(data[choices * width], aux[dest], width);
-      SetFlag<HardEvent::MTE2_V>(bank);
+      const uint32_t next = t + static_cast<uint32_t>(prefetch);
+      if (next < steps) ReadRoutes<shared>(src, aux, buffer, ids, range, start, next, parts, chunk);
       if (t >= 2) WaitFlag<HardEvent::MTE3_V>(bank);
       WaitFlag<HardEvent::MTE2_V>(bank);
-      OrderedDx<shared, expertOrder>(reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr()),
+      ReduceRoutes<shared, expertOrder>(reinterpret_cast<__ubuf__ Data *>(acc.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ Data *>(data.GetPhyAddr()), width, choices);
       if (t + 2 < steps) SetFlag<HardEvent::V_MTE2>(bank);
       SetFlag<HardEvent::V_MTE3>(bank);

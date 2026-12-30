@@ -672,7 +672,9 @@ def _check_indexed_moon(options, tuning, x, dy, roots, shared):
     with (patch.object(MXDeviceReplicaRoute, "prepare", _standalone),
           patch.object(MXPlacementResources, "bind_fused_route", _fused)):
         for forward, backward in (("mxfp8", "bf16"), ("mxfp8", "mxfp8"), ("bf16", "mxfp8")):
+            # BF16 X with MXFP8 dY defaults to standalone planning. Request fusion for this comparison.
             variant = replace(tuning, forward_dispatch_dtype=forward, backward_dispatch_dtype=backward,
+                              fuse_route_metadata=True if forward == "bf16" else None,
                               input_replay_dtype="bf16" if forward == "bf16" else backward)
             _compare_fused_routes(options, variant, batches, roots, shared)
     assert len(actual) == len(expected) == 6

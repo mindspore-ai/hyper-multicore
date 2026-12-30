@@ -26,9 +26,24 @@
      }
 
      __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
+@@ -232,2 +239,9 @@
++        GetBlockCoordByIndex(index, blockCoord);
++        roundIdx_++;
++        return true;
++    }
++
++    __aicore__ inline void GetBlockCoordByIndex(int64_t index, BlockCoord& blockCoord) const
++    {
+         // SWAT order walks a short M window first, then N; odd rows reverse N for locality.
+         int64_t rowIdx = index / nBlockNums_ / mainMWindow_;
+@@ -245,4 +259,2 @@
+         }
+-        roundIdx_++;
+-        return true;
+     }
 --- a/include/blaze/gemm/kernel/kernel_qgmm_mx.h
 +++ b/include/blaze/gemm/kernel/kernel_qgmm_mx.h
-@@ -134,7 +134,40 @@
+@@ -134,7 +134,41 @@
  
      __aicore__ inline void operator()(const Params& params) { Run(params); }
  
@@ -63,13 +78,14 @@
 +                                ((t.n + t.baseN - 1) / t.baseN);
 +        scheduler.SetLogicalWorkers(mapping(lane, cores, blocks), cores);
 +        scheduler.UpdateNextProblem(SchedulerProblemShape{t.m, t.n, t.k, 0});
-+        ProcessSingleGroup<false>(scheduler, 0, useWeightL2Cache);
++        ProcessSingleGroup<false>(scheduler, 0, useWeightL2Cache, &mapping);
++        mapping.DrainFix();
 +    }
 +
      static constexpr uint32_t C0_SIZE = IsFp4<AType>() ? C0_SIZE_B4 : C0_SIZE_B8;
      using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<C0_SIZE>>;
      using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<C0_SIZE>>;
-@@ -253,17 +286,22 @@
+@@ -253,17 +287,22 @@
          }
      }
  
@@ -97,16 +113,18 @@
          singleW_ = params.gmmParams.singleW == 1;
          if (gmmParams.isBias == 1) {
              biasBasePtr_ = reinterpret_cast<__gm__ BiasType*>(params.mmadParams.biasGmAddr);
-@@ -401,7 +439,7 @@
+@@ -401,7 +440,8 @@
      }
  
-     template <bool isLastGroupAndNeedSplit>
+-    template <bool isLastGroupAndNeedSplit>
 -    __aicore__ inline void ProcessSingleGroup(BlockScheduler& scheduler, uint32_t groupIdx)
-+    __aicore__ inline void ProcessSingleGroup(BlockScheduler& scheduler, uint32_t groupIdx, bool useWeightL2Cache = false)
++    template <bool isLastGroupAndNeedSplit, class Observer = void>
++    __aicore__ inline void ProcessSingleGroup(BlockScheduler& scheduler, uint32_t groupIdx, bool useWeightL2Cache = false,
++                                              Observer* observer = nullptr)
      {
          BlockCoord blockCoord;
          if (!scheduler.GetNextBlockCoord(blockCoord)) {
-@@ -440,7 +478,12 @@
+@@ -440,7 +480,12 @@
          auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasPtr), layoutBias);
  
          if constexpr (!isLastGroupAndNeedSplit) {
@@ -120,6 +138,13 @@
          }
  
          do {
+@@ -473,3 +518,6 @@
+             mmadOp_(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBlockBias, gmBlockC, blockShape);
++            if constexpr (!AscendC::Std::is_same_v<Observer, void>) {
++                observer->AfterFix(mBlockIdx, curBaseM_);
++            }
+         } while (scheduler.GetNextBlockCoord(blockCoord));
+     }
 --- a/include/blaze/gemm/kernel/kernel_grouped_matmul.h
 +++ b/include/blaze/gemm/kernel/kernel_grouped_matmul.h
 @@ -119,6 +119,23 @@

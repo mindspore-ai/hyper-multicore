@@ -87,6 +87,14 @@ BF16 专家、非索引路径、Token Wave 和显式 `preset=None` 使用基础�
 全槽双波和规划器填充级别 3。各项在对应功能可用时生效，无需额外的训练脚本或调度环境变量。
 融合共享专家时，显式传入的 `shared` 优先。没有共享专家时不启用共享重算。
 
+在 Ascend 950PR&950DT系列产品上，HotReplica 的整专家索引 Push 可按实际分块分配矩阵计算，
+并在 Down 完成一组行后开始回传。预设按阶段检查通信队列、分波、重算和事件空间。
+不满足条件的阶段沿用原排程。模型选择的 SwiGLU 精度、截断位置、量化轴和权重梯度精度保持不变。
+适用范围见[索引 Push 的计算与回传](design/mega_moe_design.md#索引-push-的计算与回传)。
+
+升级时请在所有 rank 同步安装同一版本的 wheel。MXFP8 适配器 ABI 升至 38，
+Python 加载旧适配器会在任务下发前报错。
+
 | 配置 | 基础值 | `aiv_bound` |
 | --- | --- | --- |
 | Dispatch 方向 | Pull，HotReplica 默认 Push | Push |

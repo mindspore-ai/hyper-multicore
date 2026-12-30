@@ -72,6 +72,29 @@ __aicore__ inline void complete_udma_requests(UdmaByteRequest (&requests)[Count]
   }
 }
 
+/** Post a bounded batch to one remote peer on exclusively owned QPs 0/1.
+ * Each request has private staging. Retire both queues before returning.
+ */
+template <uint32_t Capacity>
+__aicore__ __attribute__((noinline)) void put_peer_batch_complete(
+    const UdmaByteRequest (&requests)[Capacity], uint32_t length) {
+  static_assert(Capacity > 0 && Capacity <= 4);
+  if (!length || length > Capacity || udma_qp_count() < 2 || requests[0].peer == my_pe()) AscendC::Trap();
+  constexpr uint32_t stride = 2 * ACLSHMEM_UDMA_MTE_STAGING_UB_SIZE;
+  AscendC::TPipe pipe;
+  AscendC::TBuf<AscendC::TPosition::VECOUT> staging;
+  pipe.InitBuffer(staging, Capacity * stride);
+  auto scratch = reinterpret_cast<__ubuf__ uint8_t *>(staging.Get<uint8_t>().GetPhyAddr());
+  bool posted[2]{};
+  for (uint32_t i = 0; i < length; ++i) {
+    if (requests[i].peer != requests[0].peer || requests[i].bytes > kUdmaBatchBytes) AscendC::Trap();
+    post_udma_batch<false, 2>(requests[i], 0, scratch + i * stride, posted);
+  }
+  for (uint32_t qp = 0; qp < 2; ++qp) {
+    if (posted[qp]) aclshmemx_udma_qp_quiet(requests[0].peer, qp);
+  }
+}
+
 template <bool IsGet, typename T>
 __aicore__ inline void transfer_dual_qp_complete(GM_ADDR destination, GM_ADDR source, int64_t elements, int32_t peer) {
   if (elements < 0 || static_cast<uint64_t>(elements) > ~uint64_t{0} / sizeof(T)) AscendC::Trap();

@@ -113,6 +113,7 @@ class IndexedPushDefaults:
     bwd_comm_depth: int = 32
     queue_poll_us: int = 2
     bwd_early_guest_dw: bool = True
+    pipeline: bool = False
 
 
 BASE_INDEXED = IndexedPushDefaults()

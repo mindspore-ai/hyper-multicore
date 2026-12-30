@@ -32,9 +32,16 @@ constexpr uint32_t MX_GMM_WAVE_INDEX_SHIFT = 2;
 constexpr uint32_t MX_GMM_WAVE_INDEX_MASK = 0xFU << MX_GMM_WAVE_INDEX_SHIFT;
 constexpr uint32_t MX_GMM_WAVE_COUNT_SHIFT = 6;
 constexpr uint32_t MX_GMM_WAVE_COUNT_MASK = 0xFU << MX_GMM_WAVE_COUNT_SHIFT;
+constexpr uint32_t MX_GMM_SCHEDULE_SHIFT = 10;
+constexpr uint32_t MX_GMM_ARGUMENT_SHIFT = MX_GMM_SCHEDULE_SHIFT + 3;
+constexpr uint32_t MX_GMM_GROUP_FLAGS = (1U << MX_GMM_SCHEDULE_SHIFT) - 1;
 
 enum class MxLayout : uint32_t { NN = 0, NT = 1, TN = 2 };
 enum class MxOutput : uint32_t { BF16 = 0, FP32 = 1 };
+enum class MxGmmPartition : uint32_t { INDEXED_WAVES, REPLICA_BANDS };
+enum class MxGmmSchedule : uint32_t {
+  DEFAULT = 0, UP_CLAIM = 1, DOWN_PUBLISH = 2, NT_FIRST = 3, NT_SECOND = 4, TN_CLAIM = 5
+};
 
 struct MxGmmDescriptor {
   uint32_t magic, version, size, layout, flags;
@@ -98,8 +105,40 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmTilingValid(const MxGmmDescriptor& r) {
   return (tile256 || tile512) && r.db_l0c == 2;
 }
 
+MX_DESCRIPTOR_INLINE MxGmmSchedule DecodeMxGmmSchedule(uint32_t flags) {
+  return static_cast<MxGmmSchedule>((flags >> MX_GMM_SCHEDULE_SHIFT) & 7U);
+}
+
+MX_DESCRIPTOR_INLINE uint32_t MxGmmScheduleArgument(uint32_t flags) {
+  return flags >> MX_GMM_ARGUMENT_SHIFT;
+}
+
+MX_DESCRIPTOR_INLINE bool IsMxGmmActivationScheduleValid(const MxGmmDescriptor& r, MxGmmSchedule policy) {
+  const auto layout = static_cast<MxLayout>(r.layout);
+  if (r.output_dtype != static_cast<uint32_t>(MxOutput::BF16)) return false;
+  if (policy == MxGmmSchedule::NT_FIRST || policy == MxGmmSchedule::NT_SECOND) {
+    return layout == MxLayout::NT && r.version == MX_GMM_VERSION;
+  }
+  if (layout != MxLayout::NN || r.version != MX_GMM_WAVE_VERSION) return false;
+  return policy == MxGmmSchedule::UP_CLAIM ||
+         (policy == MxGmmSchedule::DOWN_PUBLISH && r.base_m == 256 && r.base_n == 256 && r.n % 256 == 0);
+}
+
+MX_DESCRIPTOR_INLINE bool IsMxGmmScheduleValid(const MxGmmDescriptor& r, bool replica) {
+  const auto policy = DecodeMxGmmSchedule(r.flags);
+  const uint32_t value = MxGmmScheduleArgument(r.flags);
+  if (policy == MxGmmSchedule::DEFAULT) return value == 0;
+  if (!replica || !value || !(r.flags & MX_GMM_DYNAMIC_GROUP)) return false;
+  if (policy == MxGmmSchedule::TN_CLAIM) {
+    return r.layout == static_cast<uint32_t>(MxLayout::TN) && (r.flags & MX_GMM_PREZEROED_OUTPUT) &&
+           r.output_dtype == static_cast<uint32_t>(MxOutput::FP32);
+  }
+  return IsMxGmmActivationScheduleValid(r, policy);
+}
+
 MX_DESCRIPTOR_INLINE bool IsMxGmmModeValid(const MxGmmDescriptor& r, bool replica) {
-  const uint32_t flags = r.flags;
+  if (!IsMxGmmScheduleValid(r, replica)) return false;
+  const uint32_t flags = r.flags & MX_GMM_GROUP_FLAGS;
   const uint32_t wave_idx = DecodeMxGmmWaveIndex(flags);
   const uint32_t wave_count = DecodeMxGmmWaveCount(flags);
   const bool wave_bits_clean = !(flags & ~(MX_GMM_DYNAMIC_GROUP | MX_GMM_WAVE_INDEX_MASK | MX_GMM_WAVE_COUNT_MASK));
@@ -122,14 +161,24 @@ MX_DESCRIPTOR_INLINE bool IsMxGmmDescriptorValid(const MxGmmDescriptor& r, bool 
     && r.x_scale_position < MX_GMM_MAX_BUFFERS && r.w_scale_position < MX_GMM_MAX_BUFFERS
     && r.output_dtype <= static_cast<uint32_t>(MxOutput::FP32) && r.group_list_offset % 8 == 0;
 }
-MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end, uint32_t cubes) {
+MX_DESCRIPTOR_INLINE bool ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, uint64_t end, uint32_t cubes,
+                                             MxGmmPartition partition) {
   if (r.version == MX_GMM_WAVE_VERSION) {
-    uint64_t rel_begin = 0, rel_end = 0;
-    MxRowWaveSlice(end - start, DecodeMxGmmWaveIndex(r.flags), DecodeMxGmmWaveCount(r.flags),
-                   cubes, rel_begin, rel_end);
-    const uint64_t orig_start = start;
-    start = orig_start + rel_begin;
-    end = orig_start + rel_end;
+    const auto wave = DecodeMxGmmWaveIndex(r.flags);
+    const auto count = DecodeMxGmmWaveCount(r.flags);
+    if (partition == MxGmmPartition::REPLICA_BANDS) {
+      // The replica planner, quantization and Combine all use this fixed cut.
+      // Only indexed queues may collapse a small expert onto the first wave.
+      if (count != 2 || wave >= count) return false;
+      const uint64_t cut = start + MxRowWaveCut(end - start);
+      start = wave == 0 ? start : cut;
+      end = wave == 0 ? cut : end;
+    } else {
+      uint64_t begin = 0, limit = 0;
+      MxRowWaveSlice(end - start, wave, count, cubes, begin, limit);
+      end = start + limit;
+      start += begin;
+    }
   }
   const uint64_t expert = r.group_list_offset / 8;
   const uint64_t output_bytes = r.output_dtype == static_cast<uint32_t>(MxOutput::BF16) ? 2 : 4;
@@ -146,6 +195,7 @@ MX_DESCRIPTOR_INLINE void ResolveMxGmmGroup(MxGmmDescriptor& r, uint64_t start, 
     r.x_scale_offset += start * ((r.k + 63) / 64) * 2;
     r.m = end - start;
   }
+  return true;
 }
 #undef MX_DESCRIPTOR_INLINE
 }  // namespace MulticoreMx
