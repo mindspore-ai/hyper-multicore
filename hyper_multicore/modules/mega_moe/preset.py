@@ -23,7 +23,9 @@ from hyper_multicore.experimental import (
     MegaMoePriorityOptions, MegaMoeSchedulerOptions, MegaMoeTuningOptions, PhaseScheduleOptions, VectorScheduleOptions,
 )
 
+from .hot_replica.planner.hot_replica import HotReplicaPlanner
 from .numerics import MegaMoeNumericsOptions
+from .routing import MegaMoeRoutingOptions
 
 
 @dataclass(frozen=True)
@@ -74,15 +76,40 @@ def _load_preset(name: str) -> MegaMoePreset:
     return _make_preset(**yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
-def resolve_preset(name: str | None, *, indexed: bool, whole_expert: bool) -> MegaMoePreset:
+def resolve_preset(
+    name: str | None, *, indexed: bool, whole_expert: bool, routing: MegaMoeRoutingOptions | None,
+) -> MegaMoePreset:
     """A preset never enables indexed transport or changes the requested compute policy."""
     if name is not None and name != DEFAULT_PRESET:
         raise ValueError(f"Unknown MegaMoE preset {name!r}. Expected {DEFAULT_PRESET!r} or None")
-    if name is None or not indexed or not whole_expert:
+    if name is None or not indexed or (not whole_expert and routing is None):
         return BASE_PRESET
     # functools.cache alone can execute concurrent first calls more than once.
     with _LOAD_LOCK:
-        return _load_preset(name)
+        preset = _load_preset(name)
+    if routing is not None and isinstance(routing.planner, HotReplicaPlanner):
+        # Keep the smaller symmetric source on the indexed replica path.
+        preset = replace(preset, tuning_options=replace(preset.tuning_options, dispatch_mode="pull"))
+    if whole_expert:
+        return preset
+    # A stable routing configuration binds the transfer and reduction semantics
+    # independently of the schedule. Waves have separate readiness and planning.
+    return replace(preset, tuning_options=replace(
+        preset.tuning_options, scheduler=BASE_PRESET.tuning_options.scheduler, fuse_route_metadata=False,
+    ))
+
+
+def _resolve_input_dtypes(
+    tuning: MegaMoeTuningOptions, defaults: MegaMoeTuningOptions, replay: bool,
+) -> tuple[str | None, str | None]:
+    """Inherit MXFP8 replay only for MXFP8 forward inputs with permutation replay."""
+    forward = tuning.forward_dispatch_dtype
+    if forward is None:
+        forward = defaults.forward_dispatch_dtype
+    replay_dtype = tuning.input_replay_dtype
+    if replay_dtype is None:
+        replay_dtype = defaults.input_replay_dtype if replay and forward == "mxfp8" else "bf16"
+    return forward, replay_dtype
 
 
 def apply_tuning_defaults(
@@ -97,14 +124,10 @@ def apply_tuning_defaults(
     if fusion is None:
         fusion = bounded and defaults.fuse_route_metadata
     factor = tuning.device_route_receive_factor
-    if bounded and factor is None:
+    # Replica planners own their live load budgets, including automatic MoonEP capacity.
+    if bounded and factor is None and tuning.expert_placement is None:
         factor = defaults.device_route_receive_factor
-    forward = tuning.forward_dispatch_dtype
-    if forward is None:
-        forward = defaults.forward_dispatch_dtype
-    replay_dtype = tuning.input_replay_dtype
-    if replay_dtype is None:
-        replay_dtype = defaults.input_replay_dtype if replay and forward == "mxfp8" else "bf16"
+    forward, replay_dtype = _resolve_input_dtypes(tuning, defaults, replay)
     return replace(
         tuning,
         dispatch_mode=mode,

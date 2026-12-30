@@ -22,7 +22,7 @@ from unittest.mock import patch
 import torch
 
 from hyper_multicore.modules.mega_moe.hot_replica.mx_gradient import (
-    MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
+    MXGradientPool, MXGradientStorage, pack_mx_backward_returns, pack_mx_gradient_return,
 )
 from hyper_multicore.modules.mega_moe.hot_replica.mx_prefetch import _device_weight_descriptor
 from hyper_multicore.modules.mega_moe.backends.bf16.activation import build_activation_node
@@ -32,9 +32,12 @@ from hyper_multicore.modules.mega_moe.backends.bf16.plan import (
     _build_runtime_artifacts, _build_task_values, build_mega_moe_plan,
 )
 from hyper_multicore import SiTUGLUParameters
+from hyper_multicore.modules.mega_moe.execution import task_ranges
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.modules.mega_moe.schedule_policy import MegaMoeSchedulePolicy, pipeline_cube_queue
-from hyper_multicore.modules.mega_moe.task_options import validate_task_options
+from hyper_multicore.modules.mega_moe.task_options import MegaMoeTransportPayload, validate_task_options
+from hyper_multicore.tasks.alltoall import ShmemTaskPartition
 from hyper_multicore.scheduler.config import TaskDescC, TaskType
 from hyper_multicore.scheduler.runtime import copy_runtime_config, serialize_runtime_config
 
@@ -61,12 +64,82 @@ class TestTaskContracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "QP"):
                 pack_mx_gradient_return(*args, count)
 
+    def test_mapped_replica_records(self):
+        """MTE retains per-expert producer fences and omits staging and queue IDs."""
+        placement = SimpleNamespace(borrowed_capacity=1, copies=torch.full((8, 1), -1, dtype=torch.int32))
+        events = tuple(range(60, 67))
+        storage = MXGradientStorage(256, 512, 768, 1024, 1280, 0, 0)
+        args = placement, 2, 6, events, 5120 * 3584, storage, 21, None
+        record = pack_mx_gradient_return(*args, indexed=True)
+        words = struct.unpack("<23Q", record)
+        self.assertEqual(words[11], 6)
+        with (
+            patch("torch.distributed.get_rank", return_value=2),
+            patch("torch.distributed.get_world_size", return_value=8),
+        ):
+            hidden = torch.empty((1, 5120), dtype=torch.bfloat16)
+            pool = MXGradientPool(hidden, None, 6, 1792, 24, "EIO", root=None, access=None,
+                                  guest_slots=1, bf16=True, mapped=True)
+        gradient_bytes = 3 * 5120 * 1792 * 4
+        weight_bytes = 3 * 5120 * 1792 * 2 + (2 * 4 + 8) * 64
+        flag_bytes = (3 * 8 + words[11] * 4) * 64
+        self.assertEqual(pool.allocation_bytes, gradient_bytes + weight_bytes + flag_bytes + 1024)
+        self.assertEqual(words[12:16], (0, 0, 4, 23))
+        self.assertEqual(words[16:], events)
+        self.assertEqual(struct.unpack_from("<3Q", pack_mx_backward_returns(record, record)), (3, 3, 26))
+        with self.assertRaisesRegex(ValueError, "Unsupported MX gradient return QP count"):
+            pack_mx_gradient_return(*args)
+
     @staticmethod
     def spec(mode: str = "push", weighted: bool = True) -> MegaMoeSpec:
         """Build one small validated topology for the production plan compiler."""
         return MegaMoeSpec(256, 128, 512, 12, 2, 1.25 if mode == "push" else None,
                            640, 4, None, 0, 20, dispatch_mode=mode,
                            apply_probs_before_fc2=weighted)
+
+    def test_classic_transfer_dependencies(self) -> None:
+        """Every dispatch slice publishes one credit before its expert can read X or dY."""
+        for mode in ("push", "pull"):
+            for arch, compact in ((2201, False), (2201, True), (3510, False)):
+                spec = replace(self.spec(mode), architecture=arch, compact_pull=mode == "pull",
+                               local_num_tokens=131072 if compact else 256, lowering="compact" if compact else "dense")
+                _, forward, _, backward = _build_runtime_artifacts(spec)
+                for cfg, plane in ((forward, 16), (backward, 25)):
+                    with self.subTest(mode=mode, arch=arch, compact=compact, plane=plane):
+                        self._check_transfers(cfg, spec, plane, compact)
+
+    def _check_dispatch_events(self, cfg, spec, dispatch):
+        """Check the publisher count and local Cube dependencies for each expert."""
+        events = {t.trigger_event for t in dispatch}
+        # Push has a publication slot per physical expert, Pull only for local readers.
+        expected = spec.num_experts if spec.dispatch_mode == "push" else spec.local_experts
+        self.assertEqual(events, set(range(1, expected + 1)))
+        readers = {t.dependent_event for t in cfg.all_tasks if t.task_type == TaskType.TASK_GROUPED_MATMUL}
+        self.assertEqual(events & readers, set(range(1, spec.local_experts + 1)))
+        for event in events:
+            self.assertEqual(cfg.all_event_num_triggers[event], len(dispatch) // spec.local_experts)
+
+    def _check_transfers(self, cfg, spec, plane, compact):
+        """Validate the data and probability ports of both transport phases."""
+        put, get = TaskType.TASK_SHMEM_PUT_MEM_SIGNAL, TaskType.TASK_SHMEM_GET_MEM
+        transfer = [t for t in cfg.all_tasks if t.task_type in (put, get)]
+        dispatch = [t for t in transfer if t.outputs[0].input_position == 0]
+        combine = [t for t in transfer if t.outputs[0].input_position != 0]
+        self.assertEqual(len(dispatch), dispatch[0].task_split_num)
+        self.assertEqual(len(combine), combine[0].task_split_num)
+        self._check_dispatch_events(cfg, spec, dispatch)
+        for task in dispatch:
+            self.assertEqual(task.task_type, get if spec.dispatch_mode == "pull" else put)
+            self.assertEqual([t.input_position for t in task.inputs[:task.num_inputs]], [1, 2, 3, 4])
+            self.assertEqual(task.outputs[1].input_position, plane)
+            self.assertTrue(task.extra_value_1 & MegaMoeTransportPayload.TOKENS_WITH_PROBABILITIES)
+        for task in combine:
+            self.assertEqual(task.task_type, put)
+            self.assertEqual(task.outputs[0].input_position, 12 if plane == 16 else 13)
+            grad = MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS
+            self.assertEqual(bool(task.extra_value_1 & grad), plane == 25)
+        for task in transfer:
+            self.assertEqual(bool(task.extra_value_1 & ShmemTaskPartition.RUNTIME_ROWS), compact)
 
     def test_situglu_tiling_and_protocol(self):
         """SiTUGLU parameters belong to the shared tiling, including weighted backward."""
@@ -220,3 +293,43 @@ class TestTaskContracts(unittest.TestCase):
                     "fwd_runtime_config_tensor", "bwd_runtime_config_tensor", "swiglu_tiling", "swiglu_grad_tiling",
                 ):
                     self.assertTrue(getattr(baseline, field).equal(getattr(candidate, field)), field)
+
+    def test_compact_indexed_transport_bounds_descriptors_and_rejects_invalid(self):
+        """Compact A3 indexed BF16 Push MTE bounds transfer lanes to 3 (864 descriptors)."""
+        spec = replace(
+            self.spec(),
+            graph_kind="staged",
+            architecture=2201,
+            precision="bf16",
+            ep_size=16,
+            num_experts=288,
+            local_num_tokens=12288,
+            dispatch_mode="push",
+            transport_engine="mte",
+            dispatch_split=512,
+            combine_split=512,
+            compute_split=None,
+            fuse_token_permute=True,
+            fuse_token_unpermute=True,
+            shared_intermediate_size=None,
+            prioritize_routed=False,
+        )
+        runtime = build_mxfp8_runtime(spec, forward=True, include_shared=False, compact_transport=True)
+        cfg = runtime.config
+        pieces = task_ranges(runtime.graph)
+        for name, expected_triggers in (("dispatch", 48), ("combine", 864)):
+            group = pieces[name]
+            self.assertEqual(len(group), 864)
+            self.assertEqual(runtime.graph.get_op(name).compact_lanes, 3)
+            self.assertTrue(all((cfg.all_tasks[t].extra_value_1 & 2) and cfg.all_tasks[t].task_split_value == 512
+                                for t in group))
+            self.assertEqual(cfg.all_event_num_triggers[cfg.all_tasks[group[0]].trigger_event], expected_triggers)
+        for bad in (
+            replace(spec, architecture=3510),
+            replace(spec, dispatch_mode="pull"),
+            replace(spec, transport_engine="udma"),
+            replace(spec, prioritize_routed=True),
+            replace(spec, shared_intermediate_size=256),
+        ):
+            with self.assertRaisesRegex(ValueError, "Compact indexed transport"):
+                build_mxfp8_runtime(bad, forward=True, include_shared=False, compact_transport=True)

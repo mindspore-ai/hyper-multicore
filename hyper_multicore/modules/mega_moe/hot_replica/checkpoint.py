@@ -30,7 +30,7 @@ import weakref
 import torch
 import torch.distributed as dist
 
-from hyper_multicore.modules.mega_moe.route import (
+from ..route import (
     _INVALID_COUNTS_MASK, _INVALID_ROUTE_INPUT_MASK, _INVALID_TOPK_MASK,
     _reject_invalid_route_inputs, _validate_supplied_counts, _validate_topk_inputs,
 )
@@ -107,6 +107,8 @@ class ReplayCheckpoint:
     def scope(self, replay: bool, *, non_reentrant: bool = False) -> Iterator[None]:
         """Enter the tape before running any operator of the checkpointed block."""
         version = self.parameter_version()
+        if replay and not self.started:
+            raise RuntimeError("Checkpoint replay before the original forward")
         if not replay:
             if self.started:
                 raise RuntimeError("Create a separate wrap_checkpoint wrapper or ReplayCheckpoint for each forward")
@@ -130,7 +132,7 @@ def wrap_checkpoint(
 
     The framework supplies a lightweight logical parameter version for its
     sharded module. A changed version disables weight and activation reuse.
-    The consumer restores saved guest weights after route agreement.
+    Replays still acquire current weights from the placement owner.
     The legacy ``prepare_replay`` argument is accepted for compatibility.
     """
     del prepare_replay

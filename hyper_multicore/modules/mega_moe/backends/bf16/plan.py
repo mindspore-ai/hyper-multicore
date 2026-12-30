@@ -66,6 +66,7 @@ from ...schedule_policy import (
 from ...spec import MegaMoeSpec, _COMMUNICATION_SPLIT, _align_capacity
 from ...task_dump import attach_view_resolver
 from .activation import prepare_activation_tiling
+from .replay import replay_images
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,10 @@ class MegaMoePlan:
     w1_grad_tiling: Any
     w2_grad_tiling: Any
     swiglu_grad_tiling: Any
+    replay: dict[str, torch.Tensor] = field(default_factory=dict, repr=False, compare=False)
     reuse_backward_dispatch: bool = False
     weight_grad_dtype: torch.dtype | None = None
+    weight_gradients: bool = True
     _recorded_streams: set = field(default_factory=set, repr=False, compare=False)
 
     @property
@@ -180,7 +183,7 @@ def _communication_splits(spec: MegaMoeSpec, explicit_queues: bool) -> tuple[int
 
 def _build_runtime_artifacts(
     spec: MegaMoeSpec, weight_grad_dtype: torch.dtype | None = None, *,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, weight_gradients: bool = True,
 ) -> tuple[Any, Any, Any, Any]:
     """Build forward/backward graphs and their serialized RuntimeConfig objects."""
     explicit_queues = _uses_explicit_queues(spec)
@@ -223,8 +226,9 @@ def _build_runtime_artifacts(
         activation_parameters=spec.activation_parameters,
         apply_probs_before_fc2=spec.apply_probs_before_fc2,
         expert_weight_layout=spec.expert_weight_layout,
+        weight_gradients=weight_gradients,
     )
-    if weight_grad_dtype == torch.float32:
+    if weight_gradients and weight_grad_dtype == torch.float32:
         for name in ("w1_grad", "w2_grad"):
             backward_graph.get_op(name).outputs[0].dtype_size = 4
     if compact:
@@ -241,13 +245,39 @@ def _build_runtime_artifacts(
         forward_data = configure_expert_queues(
             forward_data, forward_graph, spec, forward=True)
         backward_data = configure_expert_queues(
-            backward_data, backward_graph, spec, forward=False)
+            backward_data, backward_graph, spec, forward=False, bf16_replica_helpers=replica_pipeline)
     else:
         _schedule_arch22(
             spec, task_values, forward_graph, forward_data, backward_graph, backward_data,
             compact=compact, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers,
         )
     return forward_graph, forward_data, backward_graph, backward_data
+
+
+def _schedule_frozen_bank(forward, backward, spec, home):
+    """Keep per-expert GMMs and remove the frozen bank's dW producers."""
+    if (spec.architecture != 2201 or spec.batch_experts or spec.dispatch_mode != "push"
+            or not 0 < 2 * home <= spec.local_experts):
+        raise ValueError("Frozen expert banks require A3 Push and per-expert GMMs")
+    cubes = spec.num_cube_cores
+    for task_id in forward.cube_task_indices[:forward.task_index_num[0]]:
+        forward.all_tasks[task_id].extra_value_1 = GroupedMatmulTaskMode.SINGLE_GROUP
+    active = []
+    for task_id in backward.cube_task_indices[:backward.task_index_num[0]]:
+        task = backward.all_tasks[task_id]
+        expert = task.task_index // cubes
+        if home <= expert < 2 * home and task.outputs[0].input_position in (6, 18):
+            event = task.trigger_event
+            if event:
+                backward.all_event_num_triggers[event] -= 1
+            continue
+        task.extra_value_1 = GroupedMatmulTaskMode.SINGLE_GROUP
+        active.append(task_id)
+    backward.cube_task_indices[:len(active)] = active
+    backward.task_index_num[0] = len(active)
+    if backward.queue_layout:
+        for lane in range(cubes):
+            backward.worker_queues[lane].end = len(active)
 
 
 def _schedule_arch22(
@@ -304,16 +334,18 @@ def _prepare_diagnostics(
         "rank": dist.get_rank() if dist.is_initialized() else spec.rank_id,
         **_mega_moe_owner_options(topology, num_cube_cores=spec.num_cube_cores),
     }
-    backward_options = {}
+    forward_options, backward_options = {}, {}
     if replica_pipeline:
         options.update(profile_extra_stages=REPLICA_TRACE_STAGES, profile_extra_aic_records_per_task=1)
-        # Per projection: reduce, longest ready wait, drain, publish and at
+        forward_options["profile_extra_aiv_records_per_worker"] = 2
+        # Per projection: weight publication, reduce, longest ready wait, drain, publish and at
         # most one ACK wait per guest. The physical width bounds guest slots.
-        backward_options["profile_extra_aiv_records_per_worker"] = 2 * (4 + spec.local_experts)
+        backward_options["profile_extra_aiv_records_per_worker"] = 2 * (5 + spec.local_experts)
     return (
         prepare_mega_kernel_diagnostics(
             forward_graph, forward_config,
-            parameter_count=PROBABILITY_POSITION_FORWARD + 1 if spec.apply_probs_before_fc2 else 16, **options),
+            parameter_count=PROBABILITY_POSITION_FORWARD + 1 if spec.apply_probs_before_fc2 else 16,
+            **options, **forward_options),
         prepare_mega_kernel_diagnostics(
             backward_graph, backward_config,
             parameter_count=PROBABILITY_POSITION_BACKWARD + 1 if spec.apply_probs_before_fc2 else 20,
@@ -321,9 +353,39 @@ def _prepare_diagnostics(
     )
 
 
+def _gradient_tilings(spec, backward_graph, device, gmm_options, weight_gradients):
+    """Bind all three ABI slots even when the plan omits weight-gradient tasks."""
+    act_grad_tiling = _tensor_from_bytes(
+        get_act_grad_tiling_bytes(backward_graph.get_op("act_grad").split_value, **gmm_options), device)
+    # The existing native ABI requires tiling tensors for both dW slots.
+    # The input-gradient graph has no task that dereferences those slots.
+    w1_grad_tiling = w2_grad_tiling = act_grad_tiling
+    if weight_gradients:
+        w1_grad_tiling = _tensor_from_bytes(
+            get_w1_grad_tiling_bytes(backward_graph.get_op("w1_grad").split_value,
+                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options), device)
+        w2_grad_tiling = _tensor_from_bytes(
+            get_w2_grad_tiling_bytes(backward_graph.get_op("w2_grad").split_value,
+                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options), device)
+    return act_grad_tiling, w1_grad_tiling, w2_grad_tiling
+
+
+def _validate_gradient_plan(spec, weight_grad_dtype, replica_pipeline, reserve_merge_workers, weight_gradients):
+    """Keep the replica protocol consistent with the gradient tasks present in the graph."""
+    if weight_grad_dtype not in (None, torch.float32):
+        raise ValueError("Partial expert gradients support only the native dtype or FP32")
+    if replica_pipeline and (spec.architecture not in (2201, 3510) or spec.batch_experts):
+        raise ValueError("BF16 replica pipeline requires per-expert GMMs")
+    if replica_pipeline and spec.architecture == 3510 and weight_grad_dtype != torch.float32:
+        raise ValueError("Ascend950 BF16 replica TN requires FP32 weight gradients")
+    if reserve_merge_workers and not (replica_pipeline and weight_gradients):
+        raise ValueError("Replica merge workers require a split-weight plan with weight gradients")
+
+
 def build_mega_moe_plan(
     spec: MegaMoeSpec, device: Any, *, weight_grad_dtype: torch.dtype | None = None,
-    replica_pipeline: bool = False, reserve_merge_workers: bool = False,
+    replica_pipeline: bool = False, reserve_merge_workers: bool = False, weight_gradients: bool = True,
+    frozen_home_experts: int = 0,
 ) -> MegaMoePlan:
     """Build trimmed dense forward/backward runtime images without fusion slots.
 
@@ -337,30 +399,33 @@ def build_mega_moe_plan(
     Returns:
         Rank-local forward and backward runtime resources.
     """
-    if weight_grad_dtype not in (None, torch.float32):
-        raise ValueError("Partial expert gradients support only the native dtype or FP32")
-    if replica_pipeline and (spec.architecture != 2201 or spec.batch_experts):
-        raise ValueError("BF16 replica pipeline requires per-expert GMMs")
-    if reserve_merge_workers and not replica_pipeline:
-        raise ValueError("ascend910_93 replica merge workers require a split-weight plan")
+    _validate_gradient_plan(spec, weight_grad_dtype, replica_pipeline, reserve_merge_workers, weight_gradients)
     forward_graph, forward_config, backward_graph, backward_config = _build_runtime_artifacts(
-        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers)
+        spec, weight_grad_dtype, replica_pipeline=replica_pipeline, reserve_merge_workers=reserve_merge_workers,
+        weight_gradients=weight_gradients)
+    if frozen_home_experts:
+        _schedule_frozen_bank(forward_config, backward_config, spec, frozen_home_experts)
     fwd_diagnostics, bwd_diagnostics = _prepare_diagnostics(
         spec, forward_graph, forward_config, backward_graph, backward_config, device, replica_pipeline=replica_pipeline,
     )
     gmm_options = {
         "hidden_size": spec.hidden_size,
         "intermediate_size": spec.intermediate_size,
-        "num_groups": (1 if replica_pipeline or (
+        "num_groups": (1 if replica_pipeline or frozen_home_experts or (
                        not spec.batch_experts and hasattr(forward_graph.get_op("dispatch"), "compact_lanes"))
                        else spec.local_experts),
         "num_cube_cores": spec.num_cube_cores,
     }
+    act_grad_tiling, w1_grad_tiling, w2_grad_tiling = _gradient_tilings(
+        spec, backward_graph, device, gmm_options, weight_gradients)
     return MegaMoePlan(
         spec=spec,
         event_counter_bytes=forward_config.event_capacity * 4,
+        replay={name: _tensor_from_bytes(image, device) for name, image in replay_images(
+            spec, forward_graph, forward_config, _build_task_values(spec))},
         weight_grad_dtype=weight_grad_dtype,
-        reuse_backward_dispatch=can_reuse_backward_dispatch(
+        weight_gradients=weight_gradients,
+        reuse_backward_dispatch=weight_gradients and can_reuse_backward_dispatch(
             backward_config, spec.local_experts, spec.num_cube_cores,
         ),
         forward_graph=forward_graph,
@@ -383,24 +448,13 @@ def build_mega_moe_plan(
         ),
         backward_graph=backward_graph,
         bwd_diagnostics=bwd_diagnostics,
-        act_grad_tiling=_tensor_from_bytes(
-            get_act_grad_tiling_bytes(backward_graph.get_op("act_grad").split_value, **gmm_options),
-            device,
-        ),
+        act_grad_tiling=act_grad_tiling,
         gate_grad_tiling=_tensor_from_bytes(
             get_gate_grad_tiling_bytes(backward_graph.get_op("gate_grad").split_value, **gmm_options),
             device,
         ),
-        w1_grad_tiling=_tensor_from_bytes(
-            get_w1_grad_tiling_bytes(backward_graph.get_op("w1_grad").split_value,
-                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options),
-            device,
-        ),
-        w2_grad_tiling=_tensor_from_bytes(
-            get_w2_grad_tiling_bytes(backward_graph.get_op("w2_grad").split_value,
-                                    expert_weight_layout=spec.expert_weight_layout, **gmm_options),
-            device,
-        ),
+        w1_grad_tiling=w1_grad_tiling,
+        w2_grad_tiling=w2_grad_tiling,
         swiglu_grad_tiling=_tensor_from_bytes(
             prepare_activation_tiling(
                 spec.activation_parameters, intermediate_size=spec.intermediate_size,

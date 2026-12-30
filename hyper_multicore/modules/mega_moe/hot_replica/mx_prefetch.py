@@ -1,5 +1,17 @@
-# Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
 """Lease phase-current MX guest weight buffers during projection prefetch."""
 from __future__ import annotations
 
@@ -12,7 +24,8 @@ from hyper_multicore import shmem
 from hyper_multicore.torch import ops as multicore_ops
 
 if TYPE_CHECKING:
-    from ..backends.mxfp8.weights import MXFP8PhysicalWeight
+    from ..indexed.weights import MXFP8PhysicalWeight
+    from .mx_gradient import MXGradientPool
     from .placement import _LoweredPlacement
 
 
@@ -36,7 +49,8 @@ def _device_weight_descriptor(epoch, ready, projection_bytes, home, slots, copie
 class MXDeviceWeightPrefetch:
     """Describe phase-current weights for the fused MTE helpers."""
 
-    def __init__(self, pool):
+    def __init__(self, pool: MXGradientPool) -> None:
+        """Track completion of readers sharing the gradient pool during weight publication."""
         self.pool = pool
         self.epoch = 0
         self.generation = -1
@@ -48,11 +62,12 @@ class MXDeviceWeightPrefetch:
         self.leased = False
 
     @property
-    def flags_bytes(self):
+    def flags_bytes(self) -> int:
+        """Reserve one cache line per helper or rank and guest slot."""
         pool = self.pool
         return (2 * MX_WEIGHT_HELPERS + pool.ranks) * pool.guest_slots * 64
 
-    def wait_for_release(self):
+    def wait_for_release(self) -> None:
         """Drain the last readers before freeing or replacing the symmetric bank."""
         if self.leased:
             raise RuntimeError("Cannot close MX device guest buffers during a weight lease")
@@ -77,7 +92,7 @@ class MXDeviceWeightPrefetch:
             guests = []
             offset = self.flags_bytes
             for original in originals:
-                size = original.numel() * original.element_size() // pool.local_experts * slots
+                size = original.numel() * original.element_size() // original.shape[0] * slots
                 view = storage.narrow(0, offset, size).view(original.dtype)
                 guests.append(view.view(slots, *original.shape[1:]))
                 offset += (size + 63) // 64 * 64
@@ -120,7 +135,7 @@ class MXDeviceWeightPrefetch:
     @contextmanager
     def lease(
         self, weights: tuple[MXFP8PhysicalWeight, MXFP8PhysicalWeight], placement: _LoweredPlacement, *,
-        backward: bool, indexed: bool = False,
+        backward: bool, indexed: bool = False, joint: bool = False,
     ) -> Iterator[tuple[tuple[torch.Tensor, ...], torch.Tensor | bytes | None]]:
         """Reserve guest buffers for the weight axes used by this launch."""
         pool = self.pool
@@ -128,7 +143,8 @@ class MXDeviceWeightPrefetch:
             raise RuntimeError("MX device guest buffers already have an active lease")
         fields = ("row_data", "row_scale") if backward else ("col_data", "col_scale")
         originals = tuple(getattr(weight, field) for weight in weights for field in fields)
-        if any(tensor is None or not tensor.is_contiguous() or tensor.shape[0] != pool.local_experts
+        home = pool.local_experts // 2 if joint else pool.local_experts
+        if any(tensor is None or not tensor.is_contiguous() or tensor.shape[0] != home
                for tensor in originals):
             raise ValueError("MX device prefetch requires current contiguous weight axes")
         slots = placement.borrowed_capacity

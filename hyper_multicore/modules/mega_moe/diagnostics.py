@@ -48,6 +48,8 @@ REPLICA_TRACE_STAGES = {
     0x10109: "ReplicaDW2AckPublish",
     0x1010A: "ReplicaDW13GuestAckWait",
     0x1010B: "ReplicaDW2GuestAckWait",
+    0x1010C: "ReplicaW13WeightPut",
+    0x1010D: "ReplicaW2WeightPut",
 }
 
 @dataclass(frozen=True)
@@ -96,7 +98,7 @@ def _resolve_expert_owner(
         if task_count_per_expert == 0:
             raise ValueError("AllToAll diagnostic owner resolved a zero task count per expert")
         expert_index = task_desc.task_index // task_count_per_expert
-        if operator.name == "dispatch":
+        if operator.name in ("dispatch", "restore_input_dispatch"):
             if topology.dispatch_mode == "pull":
                 return rank_owner_base + expert_index % topology.single_rank_expert_num
             return expert_index

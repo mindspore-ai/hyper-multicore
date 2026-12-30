@@ -20,11 +20,11 @@ import pytest
 import torch
 
 from hyper_multicore import MegaMoeExperts
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fx
-from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
-from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
-from hyper_multicore.modules.mega_moe.backends.mxfp8.fx import _operands, _quantize
-from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
+from hyper_multicore.modules.mega_moe.indexed import fx
+from hyper_multicore.modules.mega_moe.indexed.autograd import MXFP8ForwardState, execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.indexed.backend import prepare_weights
+from hyper_multicore.modules.mega_moe.indexed.fx import _operands, _quantize
+from hyper_multicore.modules.mega_moe.indexed.weights import MXFP8ExpertWeightBinding
 
 
 @pytest.mark.parametrize("flatten", [False, True])

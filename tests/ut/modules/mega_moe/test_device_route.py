@@ -25,10 +25,14 @@ from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecom
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.modules.mega_moe import route
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fused_route
-from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import Resources
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.route import _prepare_device_metadata_route, _unpack_route_offsets
+from hyper_multicore.modules.mega_moe.indexed import fused_route
+from hyper_multicore.modules.mega_moe.indexed.backend import Resources
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.route import (
+    _allocate_route_indices,
+    _prepare_device_metadata_route,
+    _unpack_route_offsets,
+)
 from hyper_multicore.modules.mega_moe.spec import _device_route_capacity
 from hyper_multicore.scheduler.config import ATOMIC_ADD_VALUE_LEN
 from tests.ut.modules.mega_moe.test_preparation import specification, packed_metadata
@@ -88,20 +92,18 @@ def test_exact_and_bounded_routes_keep_separate_selection(mode):
     assert bounded.called == (mode == "bounded_device")
 
 
-@pytest.mark.parametrize(('device', 'auto_tokens', 'workspace', 'placement', 'message'), [
-    ('cpu', True, object(), None, 'requires automatic NPU'),
-    ('npu', False, object(), None, 'requires automatic NPU'),
-    ('npu', True, None, None, 'requires automatic NPU'),
-    ('npu', True, object(), Mock(), 'does not support expert placement'),
+@pytest.mark.parametrize(('device', 'auto_tokens', 'workspace', 'message'), [
+    ('cpu', True, object(), 'requires automatic NPU'),
+    ('npu', False, object(), 'requires automatic NPU'),
+    ('npu', True, None, 'requires automatic NPU'),
 ])
-def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, placement, message):
+def test_explicit_device_route_never_falls_back(device, auto_tokens, workspace, message):
     """Reject unsupported inputs when device routing is enabled."""
     spec = replace(specification(), auto_tokens=auto_tokens, route_mode="bounded_device")
     tensor = SimpleNamespace(device=SimpleNamespace(type=device))
     with (patch.object(route, '_validate_topk_inputs'),
           pytest.raises(ValueError, match=message)):
-        route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace,
-                                 select_placement=placement)
+        route.prepare_topk_route(tensor, torch.empty(0, dtype=torch.int32), object(), spec, None, workspace)
 
 
 @pytest.mark.parametrize('initial_tokens,ep,wave', [(0, 64, False), (4096, 64, True), (16512, 64, True),
@@ -592,7 +594,8 @@ def test_fused_route_rejects_local_error_without_stranding_peers(monkeypatch, ep
 ])
 def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts, mode, dtype):
     """Count all route participants independently of the local quantizers."""
-    spec = replace(specification(), architecture=3510, precision="mxfp8", num_experts=experts,
+    spec = replace(specification(), graph_kind="staged", architecture=3510, precision="mxfp8",
+                   num_experts=experts,
                    ep_size=ep, rank_id=0, num_cube_cores=32, top_k=min(8, experts), hidden_size=3584,
                    intermediate_size=1792, local_num_tokens=4096, receive_capacity=32768,
                    dispatch_mode=mode, route_mode="bounded_device", device_route_token_bound=4096,
@@ -628,12 +631,55 @@ def test_fused_route_events_do_not_alias_dispatch_or_backward(ep, experts, mode,
 def test_expert_order_accepts_wide_rows_and_requires_exact_sort_keys():
     """H tiling is independent of the FP32 representation of expert IDs."""
     resources = Resources.__new__(Resources)
-    spec = replace(specification(), architecture=3510, precision="mxfp8", reduction_cores=64)
+    spec = replace(specification(), graph_kind="staged", architecture=3510, precision="mxfp8", reduction_cores=64,
+                   transport_engine="udma", fuse_token_permute=True, fuse_token_unpermute=True)
     # pylint: disable=protected-access
-    with patch("hyper_multicore.modules.mega_moe.backends.mxfp8.backend.require_mxfp8_backend"):
+    with patch("hyper_multicore.modules.mega_moe.indexed.backend.require_mxfp8_backend"):
         for hidden in (3584, 9856, 9920, 12288, 16384, 32768):
             resources.spec = replace(spec, hidden_size=hidden, num_experts=256)
             resources._initial_plan(None)
         resources.spec = replace(spec, hidden_size=512, num_experts=2**24 + 2)
         with pytest.raises(ValueError, match="expert IDs"):
             resources._initial_plan(None)
+
+
+@pytest.mark.parametrize("mode", ["pull", "push"])
+def test_all_empty_exact_records_use_positive_address_bound(monkeypatch, mode):
+    """The operator needs a positive address limit even when no rank has a live row."""
+    spec = replace(specification(), graph_kind="staged", fuse_token_permute=True,
+                   route_mode="exact", dispatch_mode=mode)
+    wire = torch.zeros(spec.ep_size, spec.num_experts + 3, dtype=torch.int32)
+    ids, probs = torch.empty(0, dtype=torch.int32), torch.empty(0)
+    hidden = torch.empty(0, spec.hidden_size, dtype=torch.bfloat16)
+    workspace = Mock(dispatch_indices=torch.empty(64, dtype=torch.int32))
+    monkeypatch.setattr(route, "device_ub_bytes", lambda _: 192 * 1024)
+    with patch.object(route.multicore_ops, "bounded_indexed_route", return_value=[]) as launch:
+        mapping, _, records, _ = _allocate_route_indices(
+            spec, ids, 128, workspace, pull=mode == "pull", needs_growth=False, early_source=True, stream=None)
+        route._build_device_metadata(  # pylint: disable=protected-access
+            spec, wire, hidden, 0, 0, ids, probs, mapping, records, mode == "pull", 0, 0, 128)
+    assert launch.call_args.args[4:6] == (1, 0)
+    assert launch.call_args.args[7].numel() == launch.call_args.args[8].numel() == 0
+    assert not wire.count_nonzero()
+
+
+@pytest.mark.parametrize("mode", ["push", "pull"])
+def test_exact_private_indices_do_not_publish_invalid_peer_counts(monkeypatch, mode):
+    """Only Push has local geometry before the readback. Neither mode can publish invalid rows."""
+    spec = replace(specification(mode), graph_kind="staged", fuse_token_permute=True, route_mode="exact")
+    hidden = torch.ones((3, spec.hidden_size), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+    wire = torch.tensor([[0, 3, 15, 3, 3, 0, 0], [0, 3, 15, 3, 4, 0, 0]], dtype=torch.int32)
+    caller, workspace, reserve = Mock(), Mock(), Mock()
+    monkeypatch.setattr(route, "_select_metadata_stream", lambda *_: (caller, False, caller, nullcontext(caller)))
+    monkeypatch.setattr(route, "_gather_device_route", lambda *_: (wire[0, 3:], wire, 0, None))
+    with (patch.object(route, "_allocate_route_indices", wraps=_allocate_route_indices) as allocate,
+          patch.object(route, "_build_device_metadata") as submit,
+          patch.object(route, "_publish_indexed_records") as publish):
+        with pytest.raises(RuntimeError, match="actual distinct Top-K routes"):
+            _prepare_device_metadata_route(hidden, ids, ids.flatten(), spec, None, workspace, 15, reserve)
+    assert allocate.call_count == int(mode == "push")
+    assert not workspace.mock_calls
+    reserve.assert_not_called()
+    submit.assert_not_called()
+    publish.assert_not_called()

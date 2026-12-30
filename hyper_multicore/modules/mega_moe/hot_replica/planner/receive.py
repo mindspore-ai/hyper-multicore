@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from ...spec import _capacity_factor
+from ...capacity import _capacity_factor
 from ._dispatch import ReplicaCapacityError, _materialize
 from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 

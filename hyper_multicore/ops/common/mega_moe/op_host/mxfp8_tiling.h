@@ -40,7 +40,10 @@ inline ge::graphStatus Tiling(gert::TilingContext* context) {
   } else {
     return ge::GRAPH_FAILED;
   }
-  context->GetWorkspaceSizes(1)[0] = 0;
+  const auto soc = platform.GetSocVersion();
+  const bool needs_workspace = soc == platform_ascendc::SocVersion::ASCEND910B ||
+                               soc == platform_ascendc::SocVersion::ASCEND910_93;
+  context->GetWorkspaceSizes(1)[0] = needs_workspace ? platform.GetLibApiWorkSpaceSize() : 0;
   return ge::GRAPH_SUCCESS;
 }
 }  // namespace optiling::mega_moe_mxfp8_detail

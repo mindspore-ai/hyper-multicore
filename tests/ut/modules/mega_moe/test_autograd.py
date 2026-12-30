@@ -15,6 +15,7 @@
 """CPU storage-lifetime tests for the MegaMoe autograd bridge."""
 
 import unittest
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -26,13 +27,14 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
-from hyper_multicore import MegaMoeExperts
+from hyper_multicore import MegaMoeExperts, MegaMoeRecomputeOptions
 from hyper_multicore.diagnostics import MegaKernelDiagnostics
 from hyper_multicore.modules.mega_moe.backends.bf16 import autograd as function_module
 from hyper_multicore.modules.mega_moe.backends.bf16 import graph as graph_module
 from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _MegaMoeFunction
 from hyper_multicore.modules.mega_moe.backends.graph import register_executor
-from hyper_multicore.modules.mega_moe.backends.mxfp8 import fx
+from hyper_multicore.modules.mega_moe.indexed import fx
+from hyper_multicore.modules.mega_moe.numerics import SiTUGLUParameters
 from tests.common.mark_utils import arg_mark
 
 
@@ -41,6 +43,149 @@ class TestMegaMoeFunction(unittest.TestCase):
     """Exercise real autograd contexts with mocked communication and kernels."""
 
     # pylint: disable=protected-access
+
+    def test_backward_drops_combine_before_scratch(self) -> None:
+        """The checkpoint's Combine copy must not overlap backward intermediates."""
+        ctx = SimpleNamespace(workspace=Mock(), weight_binding=None, has_frozen_bank=True,
+                              plan=SimpleNamespace(spec=SimpleNamespace(apply_probs_before_fc2=False)))
+        ctx.saved_tensors = tuple(torch.ones(1) for _ in range(18))
+        ctx.joint_replay_proof = [ctx.saved_tensors[i].data_ptr() for i in (0, -4)]
+        ctx.maybe_clear_saved_tensors = partial(delattr, ctx, "saved_tensors")
+        combine = weakref.ref(ctx.saved_tensors[-4])
+
+        def _stage(context, gradient, inputs):
+            self.assertIs(context, ctx)
+            self.assertIs(inputs[1], combine())
+            return gradient, None
+
+        def _allocate(*args, **kwargs):
+            del args, kwargs
+            self.assertIsNone(combine())
+            raise RuntimeError("reached scratch allocation")
+
+        with (
+            patch.object(function_module, "_stage_backward_source", _stage),
+            patch.object(function_module, "_prepare_backward_execution", _allocate),
+            self.assertRaisesRegex(RuntimeError, "reached scratch allocation"),
+        ):
+            _MegaMoeFunction.backward(ctx, torch.ones(1))
+        ctx.workspace.release.assert_called_once()
+
+    def test_joint_replay_push_uses_only_the_leased_rows(self) -> None:
+        """Use the SHMEM prefix for owned replay, preserving the ordinary Push path."""
+        workspace = SimpleNamespace(routed_buffer=torch.full((8, 4), -1.0))
+        spec = SimpleNamespace(dispatch_mode="push", apply_probs_before_fc2=False, hidden_size=4)
+        ctx = SimpleNamespace(plan=SimpleNamespace(spec=spec), workspace=workspace, has_unpermute=True,
+                              source_rows=4, topk_dtype=torch.float32, needs_input_grad=(True,) * 8)
+        inputs = torch.arange(4), torch.full((4, 4), 2.0), torch.ones(4)
+
+        def _write_gradient(output, dy, mapping, probs, rows, grad):
+            del mapping, probs
+            rows.copy_(output * dy)
+            grad.fill_(3)
+
+        with patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out", _write_gradient):
+            stage = function_module._stage_backward_source
+            original, _ = stage(ctx, torch.ones(4, 4), inputs)
+            self.assertNotEqual(original.data_ptr(), workspace.routed_buffer.data_ptr())
+            ctx.joint_replay_proof = []
+            rows, grad = stage(ctx, torch.ones(4, 4), inputs)
+            self.assertEqual(rows.data_ptr(), workspace.routed_buffer.data_ptr())
+            self.assertTrue(torch.equal(rows, original))
+            self.assertTrue(torch.all(grad == 3))
+            self.assertTrue(torch.all(workspace.routed_buffer[4:] == -1))
+            ctx.source_rows = 0
+            self.assertEqual(tuple(stage(ctx, rows[:0], inputs)[0].shape), (0, 4))
+
+    def test_replay_uses_disjoint_storage_for_tokens_and_gradients(self):
+        """Keep both borrowed tensors unmodified through the unpermute gradient."""
+        received = torch.arange(20).reshape(5, 4)
+        combined = torch.full((4, 4), 2.0)
+        down = torch.zeros_like(received)
+        workspace = SimpleNamespace(input_replay_buffer=received, routed_buffer=combined)
+        execution = SimpleNamespace(dispatch=received, combine=combined,
+                                    intermediates=SimpleNamespace(down_proj=down))
+        spec = SimpleNamespace(dispatch_mode="push", apply_probs_before_fc2=False, hidden_size=4)
+        ctx = SimpleNamespace(plan=SimpleNamespace(spec=spec), workspace=workspace, has_unpermute=True,
+                              source_rows=4, topk_dtype=torch.float32, needs_input_grad=(True,) * 8)
+        ticket = SimpleNamespace(replay=False)
+        snapshot = function_module._push_snapshots
+        snapshot(ctx, execution, 5, combined, ticket, workspace)
+        ticket.replay = True
+        saved, output = snapshot(ctx, execution, 5, combined, ticket, workspace)
+        self.assertEqual(saved.data_ptr(), received.data_ptr())
+        self.assertEqual(output.data_ptr(), combined.data_ptr())
+        self.assertFalse(down.any())
+        function_module._verify_joint_replay(ctx, (saved, output, None, None, None))
+        self.assertIs(workspace.pending_replay, ctx.joint_replay_proof)
+        with patch.object(function_module.multicore_ops, "mega_moe_unpermute_grad_out"):
+            src, _ = function_module._stage_backward_source(
+                ctx, torch.ones_like(output), (torch.arange(4), output, torch.ones(4)))
+        self.assertNotEqual(src.data_ptr(), combined.data_ptr())
+
+    def test_joint_deferred_copies_require_owned_replay(self) -> None:
+        """A placeholder, wrong output or second unpack must never reach backward."""
+        ctx, ticket = SimpleNamespace(), SimpleNamespace(replay=False)
+        data = torch.arange(12).reshape(4, 3)
+        output = data.clone()
+        execution = SimpleNamespace(dispatch=data, intermediates=SimpleNamespace(down_proj=torch.zeros_like(data)))
+        snapshots = function_module._push_snapshots
+        verify = function_module._verify_joint_replay
+        stub, other = snapshots(ctx, execution, 4, output, ticket)
+        with self.assertRaises(RuntimeError):
+            verify(ctx, (stub, other, None, None, None))
+        with self.assertRaises(RuntimeError):
+            snapshots(ctx, execution, 4, output, ticket)
+        ticket.replay = True
+        saved, owned = snapshots(ctx, execution, 4, output, ticket)
+        self.assertTrue(torch.equal(data, saved))
+        with self.assertRaises(RuntimeError):
+            verify(ctx, (saved, owned.clone(), None, None, None))
+        verify(ctx, (saved, owned, None, None, None))
+        with self.assertRaises(RuntimeError):
+            verify(ctx, (saved, owned, None, None, None))
+
+    def test_joint_up_reuse_requires_last_backward(self) -> None:
+        """Keep an independent buffer for retained graphs, diagnostics and incompatible shapes."""
+        spec = SimpleNamespace(architecture=2201, dispatch_mode="push", apply_probs_before_fc2=False,
+                               route_mode="bounded_device", intermediate_size=32,
+                               activation_parameters=function_module.SwiGLUParameters())
+        ctx = SimpleNamespace(has_frozen_bank=True, plan=SimpleNamespace(spec=spec))
+        single_ctx = SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=spec))
+        up = torch.empty(7, 64, dtype=torch.bfloat16)
+        check = function_module._can_reuse_up_proj
+        with torch.no_grad(), patch.object(function_module, "_last_backward", return_value=True) as last:
+            self.assertTrue(check(ctx, up, up))
+            self.assertTrue(check(single_ctx, up, up))
+            self.assertFalse(check(ctx, up[:, :32], up))
+            self.assertFalse(check(ctx, up, up.float()))
+            with torch.enable_grad():
+                self.assertFalse(check(ctx, up, up))
+                self.assertFalse(check(single_ctx, up, up))
+            with patch.object(function_module, "is_tensor_dump_active", return_value=True):
+                self.assertFalse(check(ctx, up, up))
+            for field, value in (("apply_probs_before_fc2", True), ("architecture", 3510),
+                                 ("route_mode", "exact"), ("dispatch_mode", "pull")):
+                with patch.object(spec, field, value):
+                    self.assertFalse(check(ctx, up, up))
+                    self.assertFalse(check(single_ctx, up, up))
+            last.return_value = False
+            self.assertFalse(check(ctx, up, up))
+            self.assertFalse(check(single_ctx, up, up))
+            last.return_value = True
+            situ_spec = SimpleNamespace(architecture=2201, dispatch_mode="push", apply_probs_before_fc2=False,
+                                        route_mode="bounded_device", intermediate_size=1408,
+                                        activation_parameters=SiTUGLUParameters(beta=4, linear_beta=25, piecewise=True))
+            situ_up = torch.empty(2, 2816, dtype=torch.bfloat16)
+            self.assertTrue(check(SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=situ_spec)),
+                                  situ_up, situ_up))
+            other = SiTUGLUParameters(beta=3, linear_beta=25, piecewise=True)
+            with patch.object(situ_spec, "activation_parameters", other):
+                self.assertFalse(check(SimpleNamespace(plan=SimpleNamespace(spec=situ_spec)), situ_up, situ_up))
+            situ_spec.intermediate_size = 1024
+            self.assertFalse(check(SimpleNamespace(has_frozen_bank=False, plan=SimpleNamespace(spec=situ_spec)),
+                                   torch.empty(2, 2048, dtype=torch.bfloat16),
+                                   torch.empty(2, 2048, dtype=torch.bfloat16)))
 
     def test_block_fp8_fx_joint_graph(self):
         """Trace BF16 logical roots with no device kernel or dynamic routing during capture."""
@@ -131,6 +276,10 @@ class TestMegaMoeFunction(unittest.TestCase):
     def test_fx_backward_consumes_forward_state(self) -> None:
         """The joint graph has one forward and its state flows into the native backward."""
         executor = Mock(precision="bf16", hidden_size=8, intermediate_size=4, num_experts=2, local_experts=2)
+        executor._resource_group.specification = {
+            "graph_kind": "classic",
+            "recompute": SimpleNamespace(activation=False, permute=False),
+        }
         executor._fx_id, executor._fx_handle = register_executor(executor)
         ids = torch.zeros(4, 1, dtype=torch.long)
 
@@ -245,6 +394,27 @@ class TestMegaMoeFunction(unittest.TestCase):
         self.assertEqual(tuple(placeholder.shape), (1, 4))
         self.assertNotEqual(placeholder.data_ptr(), 0)
 
+    def test_fp32_weight_views_preserve_shape_and_native_storage(self) -> None:
+        """Both EIO transposed inputs and EOI roots reach GMM in contiguous BF16."""
+        w = torch.randn(2, 6, 4)
+        for layout, weight in [("EOI", w), ("EIO", w.transpose(1, 2))]:
+            plan = SimpleNamespace(spec=SimpleNamespace(expert_weight_layout=layout))
+            operand = function_module._native_weight_operand(weight, plan)
+            self.assertTrue(operand.is_contiguous())
+            torch.testing.assert_close(operand, weight.bfloat16(), atol=0, rtol=0)
+
+    def test_fp32_conversion_runs_after_claim_and_releases_workspace_on_failure(self) -> None:
+        """A failed conversion must not leave a Push workspace leased."""
+        spec = SimpleNamespace(hidden_size=8, top_k=1, apply_probs_before_fc2=False, auto_tokens=True)
+        plan, workspace = SimpleNamespace(spec=spec), Mock()
+        weight = Mock(dtype=torch.float32)
+        weight.bfloat16.side_effect = RuntimeError("failed to cast expert weights")
+        with self.assertRaisesRegex(RuntimeError, "failed to cast"):
+            _MegaMoeFunction.forward(Mock(), torch.empty(4, 8), weight, weight, Mock(), plan,
+                                     workspace, None, None, False)
+        workspace.claim.assert_called_once_with()
+        workspace.release.assert_called_once_with(stream=workspace.lease_stream)
+
     def test_eoi_weight_operands_and_gradients_keep_contiguous_layout(self) -> None:
         """Native EOI operands and gradients already match the parameter storage layout."""
         spec = SimpleNamespace(
@@ -254,8 +424,8 @@ class TestMegaMoeFunction(unittest.TestCase):
             intermediate_size=3,
         )
         plan = SimpleNamespace(spec=spec)
-        gate_up = torch.empty(2, 6, 4)
-        down = torch.empty(2, 4, 3)
+        gate_up = torch.empty(2, 6, 4, dtype=torch.bfloat16)
+        down = torch.empty(2, 4, 3, dtype=torch.bfloat16)
         self.assertIs(function_module._native_weight_operand(gate_up, plan), gate_up)
         self.assertIs(function_module._native_weight_operand(down, plan), down)
 
@@ -301,7 +471,7 @@ class TestMegaMoeFunction(unittest.TestCase):
         Expectation: Backward unpacks saved tensors once.
         """
         tensors = tuple(torch.ones(1) for _ in range(14))
-        context = Mock()
+        context = Mock(replay_capacity=None, joint_replay_proof=None)
         context.weight_binding = None
         context.has_unpermute = False
         context.needs_input_grad = (False,) * 9
@@ -413,7 +583,8 @@ class TestMegaMoeFunction(unittest.TestCase):
     def _check_deferred_backward(self, *, permuted: bool, input_grad: bool = True,
                                 vary_tokens: bool = False, replay: bool = False) -> None:
         """Exercise delayed backward with an optional input permutation boundary."""
-        spec = SimpleNamespace(apply_probs_before_fc2=False, hidden_size=4, intermediate_size=2, rank_id=0,
+        spec = SimpleNamespace(recompute=MegaMoeRecomputeOptions(), apply_probs_before_fc2=False,
+                               hidden_size=4, intermediate_size=2, rank_id=0,
                                ep_size=2, num_experts=4, local_num_tokens=2, top_k=2,
                                dispatch_mode="push", expert_weight_layout="EIO", auto_tokens=False)
         plan = SimpleNamespace(

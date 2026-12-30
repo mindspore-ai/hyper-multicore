@@ -17,13 +17,16 @@
 #include <cstddef>
 namespace MulticoreMx {
 constexpr uint32_t MX_LAUNCH_MAGIC = 0x4D584C47;
+// Same indexed operand order, but two-byte matrix inputs and no scales.
+// An older executor must reject this launch before accessing any tensor.
+constexpr uint32_t INDEXED_BF16_MAGIC = 0x42464C47;
 constexpr uint32_t MX_LAUNCH_VERSION = 1;
 constexpr uint32_t MX_INDEXED_DISPATCH_VERSION = 9;
-constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 11;
+constexpr uint32_t MX_INDEXED_BACKWARD_VERSION = 20;
 constexpr uint32_t MX_INDEXED_MXFP8_DISPATCH_VERSION = 12;
 constexpr uint32_t MX_INDEXED_MXFP8_PUSH_VERSION = 13;
 constexpr uint32_t MX_INDEXED_BACKWARD_PUSH_VERSION = 14;
-constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 15;
+constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_VERSION = 21;
 constexpr uint32_t MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION = 16;
 constexpr uint32_t MX_INDEXED_PUSH_VERSION = 18;
 constexpr uint32_t MX_INDEXED_PUSH_OPERANDS = 2;
@@ -67,6 +70,9 @@ struct MxLaunchDescriptor {
   // Legacy replica operand boundary, or the logical home width for indexed Push.
   // Zero is always the ordinary routed graph.
   uint32_t replica_operands;
+  // The existing last word is zero on every classic launch. The joint BF16
+  // contract uses it for the received probability stride on 910C.
+  uint32_t joint_stride;
 };
 // The ACLNN host selects a separately compiled worker from the descriptor
 // length. Its input table includes the fixed runtime, event, diagnostic and
@@ -120,7 +126,7 @@ __aicore__ inline uint32_t MxReplicaOperandCount(const __gm__ MxLaunchDescriptor
 __aicore__ inline uint32_t PackedPullScaleOperands(const __gm__ MxLaunchDescriptor *launch) {
   return launch->ep > 1 && (launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION ||
                                  launch->version == MX_INDEXED_MXFP8_BACKWARD_VERSION)
-      ? MX_PACKED_PULL_SCALE_OPERANDS : 0;
+      ? MX_PACKED_PULL_SCALE_OPERANDS - (launch->replay_slot != 0) : 0;
 }
 __aicore__ inline uint32_t PackedPullScaleSlot(const __gm__ MxLaunchDescriptor *launch) {
   return MxOperatorOperandCount(launch->buffer_count, launch->wave_buffer) - MX_QUANT_X_ROW_OPERANDS - 1;
@@ -131,12 +137,15 @@ __aicore__ inline
 #else
 inline
 #endif
-uint32_t BackwardIndexedOperands(uint32_t version) {
+uint32_t BackwardIndexedOperands(uint32_t version, bool mx_replay) {
+  // The MX replay block already contains its own source and destination.
+  const auto pull = MX_INDEXED_BACKWARD_OPERANDS - static_cast<uint32_t>(mx_replay);
+  const auto push = MX_INDEXED_BACKWARD_PUSH_OPERANDS + (mx_replay ? 0u : 2u);
   switch (version) {
-    case MX_INDEXED_BACKWARD_VERSION: return MX_INDEXED_BACKWARD_OPERANDS;
-    case MX_INDEXED_BACKWARD_PUSH_VERSION: return 2 + MX_INDEXED_BACKWARD_PUSH_OPERANDS;
-    case MX_INDEXED_MXFP8_BACKWARD_VERSION: return MX_INDEXED_BACKWARD_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
-    case MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION: return 2 + MX_INDEXED_BACKWARD_PUSH_OPERANDS + MX_QUANT_X_ROW_OPERANDS;
+    case MX_INDEXED_BACKWARD_VERSION: return pull;
+    case MX_INDEXED_BACKWARD_PUSH_VERSION: return push;
+    case MX_INDEXED_MXFP8_BACKWARD_VERSION: return pull + MX_QUANT_X_ROW_OPERANDS;
+    case MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION: return push + MX_QUANT_X_ROW_OPERANDS;
     default: return 0;
   }
 }
@@ -156,6 +165,29 @@ inline
 bool IsIndexedPush(uint32_t version) {
   return IsForwardPush(version) || version == MX_INDEXED_BACKWARD_PUSH_VERSION ||
          version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
+}
+
+// In a joint BF16 Push the source can weight dY while copying the row.
+// Larger rows and Pull transfer probabilities for the destination to apply.
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+bool UseJointSourceWeight(uint32_t version, uint32_t joint_stride, uint32_t hidden) {
+  return joint_stride != 0 && IsIndexedPush(version) && hidden <= 8192;
+}
+
+#ifdef __NPU_ARCH__
+__aicore__ inline
+#else
+inline
+#endif
+bool IsReplayRangeValid(uint32_t version, uint32_t operands, uint32_t slot, bool replica, uint32_t scale_tail) {
+  const uint32_t first = MX_PREWEIGHTED_BACKWARD_OPERANDS + (replica ? 8 : 0);
+  const uint32_t size = IsIndexedPush(version) ? REPLAY_HIDDEN + 1 : REPLAY_PACKED_SCALE + 1;
+  const uint32_t required = size + BackwardIndexedOperands(version, true) + scale_tail;
+  return slot >= first && operands >= required && slot <= operands - required;
 }
 
 #ifdef __NPU_ARCH__

@@ -1,23 +1,30 @@
 // Copyright 2026 Huawei Technologies Co., Ltd. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 #pragma once
-// MXFP8 task dispatch shared by forward and backward native entries.
+// Replica task dispatch shared by forward and backward native entries.
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_byte_tensor_list.h"
 #include "common/mega_moe/contracts/mx_replica_edges.h"
 #include "runtime/worker_kernel.h"
 #include "common/mega_moe/invocation_protocol.h"
+#include "common/mega_moe/adapters/arch_traits.h"
+#if HMC_INDEXED_SCALED
 #include "common/mega_moe/replica_transport.h"
 #ifdef __DAV_CUBE__
 #include "common/mega_moe/adapters/arch35/gmm/mxfp8_worker.h"
 #else
 #include "common/mega_moe/adapters/arch35/quantization/replica_quant.h"
-#include "common/mega_moe/adapters/arch35/mx_replica_prefetch.h"
+#include "common/mega_moe/adapters/arch35/replica_gradient.h"
 #include "common/mega_moe/gradient_band_producer.h"
-#include "common/mega_moe/replica_gradient_udma.h"
 #include "common/mega_moe/home_prefix.h"
 #include "common/mega_moe/contracts/mx_row_wave.h"
+#endif
+#elif !defined(__DAV_CUBE__)
+#include "common/mega_moe/adapters/arch22/replica_gradient.h"
+#endif
+#ifndef __DAV_CUBE__
+#include "common/mega_moe/indexed_prefetch.h"
 #endif
 
 namespace MulticoreRuntime {
@@ -42,8 +49,9 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     const bool indexed = launch->version != MulticoreMx::MX_REPLICA_VERSION;
     const auto return_position = indexed ? MulticoreMx::kIndexedBackwardReturnPort : MulticoreMx::kMxBackwardReturnPort;
     if (!indexed && !MulticoreMx::HasMxReplicaTail(MulticoreMx::MxReplicaOperandCount(launch), return_position)) return;
-    auto team = MulticoreMx::MxGradientWorker(worker_id_);
-    if (team.id >= MulticoreMx::kMxMaxGradientTeams || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
+    auto team = kQueueReturn ? MulticoreMx::MxGradientWorker(worker_id_)
+                             : MulticoreMx::MappedGradientWorker(worker_id_, vector_num);
+    if (team.id >= kTeamCapacity || team.lane >= MulticoreMx::kMxReplicaHelpers) return;
     const auto queues = MulticoreMx::GetMxReplicaQueues(indexed);
     if (team.lane >= queues.lanes) return;
     const uint64_t words = launch->buffer_bytes[return_position] / sizeof(uint64_t);
@@ -54,7 +62,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     if (team.id >= team.count) return;
     const bool handoff = team.count > 1 &&
         launch->buffer_bytes[return_position - 3] == sizeof(MulticoreMx::MxWeightReady);
-    if (handoff) HandoffWeightQps(down, up, team);
+    if (handoff && kQueueReturn) HandoffWeightQps(down, up, team);
     // Both projections use the same edges. Each helper finishes its W2 reads
     // before W13; W13's final ACK therefore releases both guest banks.
     ReturnMxProjection(table + table[1], table[2] - table[1], launch->ep,
@@ -64,6 +72,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
 #endif
   }
 
+#if HMC_INDEXED_SCALED
 #ifndef __DAV_CUBE__
   static constexpr uint32_t kHomeOutput = 1U << 29;
   static constexpr uint32_t kPeerDrain = 1U << 26;
@@ -97,6 +106,12 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
            task.inputs[0].base_ptr_offset == offset && task.inputs[2].base_ptr_offset == offset;
   }
 
+  __aicore__ inline bool ValidHomeBuffers(const __gm__ MulticoreMx::MxLaunchDescriptor *launch, int64_t local) {
+    const uint64_t offsets = launch->experts * sizeof(int64_t);
+    return launch->buffer_bytes[6] >= local * sizeof(int64_t) && launch->buffer_bytes[13] >= offsets &&
+           launch->buffer_bytes[14] >= offsets && launch->buffer_bytes[15] >= launch->experts * sizeof(int32_t);
+  }
+
   __aicore__ inline bool ValidHomeCombine(const TaskDesc &task, const __gm__ MulticoreMx::MxLaunchDescriptor *launch) {
     namespace plane = hyper_multicore::shmem::data_plane;
     const int64_t experts = launch->experts, local = experts / launch->ep, width = launch->hidden;
@@ -108,9 +123,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
         GetMegaMoeTransportPayload(task) != MegaMoeTransportPayload::TOKENS ||
         task.num_outputs != 1 || task.task_split_num != experts || width <= 0 ||
         index >= static_cast<uint64_t>(experts) || index != task.task_index || peer == launch->rank ||
-        slot == local - 1 || !ValidCombinePorts(task, 15, index) ||
-        launch->buffer_bytes[6] < local * sizeof(int64_t) || launch->buffer_bytes[13] < experts * sizeof(int64_t) ||
-        launch->buffer_bytes[14] < experts * sizeof(int64_t) || launch->buffer_bytes[15] < experts * sizeof(int32_t) ||
+        slot == local - 1 || !ValidCombinePorts(task, 15, index) || !ValidHomeBuffers(launch, local) ||
         task.trigger_event >= runtime_event_capacity || tail >= runtime_event_capacity ||
         tail == task.dependent_event);
   }
@@ -336,11 +349,18 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     }
   }
 
+#endif
+
  private:
 #if !defined(__DAV_CUBE__)
   struct GradientEdge {
     uint32_t peer, slot, home_expert, event;
   };
+
+  __aicore__ inline bool SameGradientTargets(const __gm__ uint64_t *down, const __gm__ uint64_t *up) {
+    return down[1] == up[1] && down[2] && down[2] == up[2] && down[10] && down[10] == up[10] &&
+           (down[11] == MulticoreMx::kMxMaxGradientTeams || down[11] == kTeamCapacity) && down[11] == up[11];
+  }
 
   __aicore__ inline void ValidateGradientPair(const __gm__ MulticoreMx::MxLaunchDescriptor *launch,
                                              const __gm__ uint64_t *table, uint64_t words) {
@@ -350,9 +370,7 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     }
     const auto down = table + table[1], up = table + table[2];
     if (down[0] != MulticoreMx::kMxGroupedGradientRecord || up[0] != down[0] ||
-        down[1] != up[1] || !down[2] || down[2] != up[2] || !down[10] || down[10] != up[10] ||
-        down[11] != MulticoreMx::kMxMaxGradientTeams || down[11] != up[11] ||
-        launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
+        !SameGradientTargets(down, up) || launch->ep == 0 || launch->experts / launch->ep <= down[2]) AscendC::Trap();
   }
 
   __aicore__ inline void HandoffWeightQps(const __gm__ uint64_t *down, const __gm__ uint64_t *up,
@@ -398,12 +416,17 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     for (uint32_t i = 0; i < ep * slots; ++i) {
       const int32_t expert = copies[i];
       if (expert < 0 || expert / home != record[1]) continue;
-      // Earlier slots belong to a repair. Multiple reads from the same
-      // peer must share a single ordered team on QP lane+1.
-      if ((i + 1) % slots != 0) return;
+      // Queue-backed readers from one peer must stay on one ordered team.
+      // Mapped reads are independent across all slots. Assign by home expert
+      // so that repeated contributions retain their original FP32 order.
+      if (kQueueReturn && (i + 1) % slots != 0) return;
       targets.Add(expert % home);
     }
-    targets.Assign(team, vector_num);
+    if constexpr (kQueueReturn) {
+      targets.Assign(team, vector_num);
+    } else {
+      targets.AssignMapped(team, vector_num, record[11]);
+    }
   }
 
   __aicore__ inline bool EmptyHomeExpert(uint32_t expert) {
@@ -411,16 +434,26 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     return ends[expert] == (expert == 0 ? 0 : ends[expert - 1]);
   }
 
+  // The mapped provider reads remote FP32 tiles directly. Only the queue
+  // provider has two GM staging banks and a per-peer list of helper queues.
+  static constexpr bool kQueueReturn = IndexedArch::kQueueReturn;
+  static constexpr uint32_t kTeamCapacity =
+      kQueueReturn ? MulticoreMx::kMxMaxGradientTeams : MulticoreMx::kMappedGradientTeams;
+
   __aicore__ inline uint32_t ProjectionChunk(const __gm__ uint64_t *record, uint64_t words, uint32_t ep,
                                              uint32_t local_experts, uint32_t teams) {
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
-    const uint32_t rank = record[1], slots = record[2], epoch = record[3];
+    const uint32_t rank = record[1], epoch = record[3];
     const uint64_t elements = record[4];
     const uint64_t qp_offset = 16 + local_experts;
-    if (!record[10] || rank >= ep || slots == 0 || slots >= local_experts ||
-        epoch == 0 || elements == 0 || record[14] != helpers ||
-        record[15] != qp_offset || words != qp_offset + ep * helpers) {
+    if (rank >= ep || epoch == 0 || elements == 0 || record[14] != helpers ||
+        record[15] != qp_offset || words != qp_offset + (kQueueReturn ? ep * helpers : 0)) {
       AscendC::Trap();
+    }
+    // ValidateGradientPair has already checked the shared slots and copy table.
+    if constexpr (!kQueueReturn) {
+      if (record[12] || record[13]) AscendC::Trap();
+      return 0;
     }
     // Keep the staging banks and logical stripes independent of the physical queue count.
     const uint32_t banks = teams == 3 ? 4 : teams;
@@ -456,31 +489,36 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
     }
   }
 
+  __aicore__ inline void PublishProducers(__gm__ const uint64_t *record, uint32_t ep, uint32_t home,
+                                           GM_ADDR ready) {
+    const uint32_t rank = record[1], slots = record[2], epoch = record[3];
+    for (uint32_t i = 0; i < slots; ++i) {
+      const auto edge = ReadGradientEdge(record, i, ep, home, true);
+      if (edge.peer == ep) continue;
+      WaitForDependency(edge.event, 5);
+      aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t *>(ready +
+          (rank * slots + edge.slot) * kReplicaFlagLineBytes), epoch, ACLSHMEM_SIGNAL_SET, edge.peer);
+    }
+  }
+
   __aicore__ inline void ReturnMxProjection(__gm__ const uint64_t *record, uint64_t words, uint32_t ep,
                                            uint32_t local_experts, bool acknowledge,
                                            MulticoreMx::MxGradientTeam team, MulticoreMx::MxReplicaQueues queues) {
     const uint32_t chunk = ProjectionChunk(record, words, ep, local_experts, team.count);
     constexpr uint32_t helpers = MulticoreMx::kMxReplicaHelpers;
-    const uint32_t rank = record[1], slots = record[2], epoch = record[3], worker = team.lane;
+    const uint32_t slots = record[2], epoch = record[3], worker = team.lane;
     const uint64_t elements = record[4];
-    const uint64_t incoming_count = slots, owned_count = ep * slots;
+    const uint64_t owned_count = ep * slots;
     const uint64_t qp_offset = 16 + local_experts;
     const auto output = reinterpret_cast<GM_ADDR>(record[5]);
     const auto guest = reinterpret_cast<GM_ADDR>(record[6]);
     const auto ready = reinterpret_cast<GM_ADDR>(record[7]);
     const auto done = reinterpret_cast<GM_ADDR>(record[9]) + team.id * helpers * kReplicaFlagLineBytes;
-    const auto scratch = reinterpret_cast<GM_ADDR>(record[12]) + team.id * helpers * 2 * chunk * sizeof(float);
+    const auto scratch = kQueueReturn ?
+        reinterpret_cast<GM_ADDR>(record[12]) + team.id * helpers * 2 * chunk * sizeof(float) : nullptr;
     const uint32_t home = local_experts - slots;
-    // Publish all local producers before waiting for any remote producer or ACK.
-    if (team.id == 0 && worker == 0) {
-      for (uint32_t i = 0; i < incoming_count; ++i) {
-        const auto edge = ReadGradientEdge(record, i, ep, home, true);
-        if (edge.peer == ep) continue;
-        WaitForDependency(edge.event, 5);
-        aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t *>(ready +
-            (rank * slots + edge.slot) * kReplicaFlagLineBytes), epoch, ACLSHMEM_SIGNAL_SET, edge.peer);
-      }
-    }
+    // Publish local producers before waiting for any remote producer or ACK.
+    if (team.id == 0 && worker == 0) PublishProducers(record, ep, home, ready);
     uint32_t ordinal = 0;
     for (uint32_t i = 0; i < owned_count; ++i) {
       const auto edge = ReadGradientEdge(record, i, ep, home, false);
@@ -493,9 +531,13 @@ class MxReplicaWorker : public KernelWorkerBase<MxReplicaWorker, VectorWorkerPol
       auto dst = output + edge.home_expert * elements * sizeof(float);
       auto src = guest + edge.slot * elements * sizeof(float);
       for (uint32_t part = worker; part < helpers; part += queues.lanes) {
-        const uint32_t qp = record[qp_offset + edge.peer * helpers + part];
-        if (qp != worker + queues.first) AscendC::Trap();
-        AddReplicaGradientUdma(dst, src, elements, edge.peer, part, helpers, scratch, chunk, qp);
+        const uint32_t qp = kQueueReturn ? record[qp_offset + edge.peer * helpers + part] : 0;
+        if (kQueueReturn && qp != worker + queues.first) AscendC::Trap();
+#if HMC_INDEXED_QUEUE_RETURN
+        IndexedArch::ReplicaGradient::Reduce(dst, src, elements, edge.peer, part, helpers, scratch, chunk, qp);
+#else
+        IndexedArch::ReplicaGradient::Reduce(dst, src, elements, edge.peer, part, helpers);
+#endif
       }
     }
     if (acknowledge) AcknowledgeGradients(record, ep, home, team, done, queues.lanes);

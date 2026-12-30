@@ -69,14 +69,19 @@ def validate_mxfp8_activation(activation: SwiGLUParameters) -> None:
 class SiTUGLUParameters:
     """SiTUGLU parameters; nonpositive linear_beta disables up-branch tanh.
 
-    Describes the algorithm only. Execution requires an available backend.
+    With piecewise=True, clamp each input x to c in [-b, b] and apply
+    c + b * tanh((x - c) / b) before FP32 SiLU and multiplication.
+    Requires the matching A3 BF16 backend. A nonpositive linear_beta leaves the up branch unchanged.
     """
 
     beta: float
     linear_beta: float = 0.0
+    piecewise: bool = False
 
     def __post_init__(self) -> None:
         _check_positive_float32("beta", self.beta)
+        if not isinstance(self.piecewise, bool):
+            raise TypeError("piecewise must be a boolean")
         if not _is_finite_number(self.linear_beta):
             raise ValueError("linear_beta must be a finite number")
         if self.linear_beta > 0:
@@ -90,6 +95,12 @@ class SiTUGLUParameters:
                 raise ValueError(f"SiTUGLU {name} and its reciprocal must be normal FP32 values")
 
 
+def uses_packed_situ(activation: SwiGLUParameters | SiTUGLUParameters, width: int) -> bool:
+    """Identify the complete-row specialization used by the original A3 kernel."""
+    return (isinstance(activation, SiTUGLUParameters) and activation.piecewise and width == 1408
+            and activation.beta == 4.0 and activation.linear_beta == 25.0)
+
+
 @dataclass(frozen=True)
 class MegaMoeNumericsOptions:
     """Probability placement, token reduction and partial weight-gradient precision.
@@ -99,10 +110,13 @@ class MegaMoeNumericsOptions:
     again. Activation-specific parameters belong to the activation object.
     For A3 BF16 HotReplica, None or "native" always uses BF16 split-expert
     partials; "float32" always uses FP32 partials. Both merge in FP32 and
-    preserve the final parameter gradient dtype.
+    preserve the final parameter gradient dtype. With MegaMoeRoutingOptions,
+    Ascend950 replicas default to FP32 partials for both compute precisions.
+    MXFP8 replicas require FP32 parameter roots and return FP32 dW.
 
-    None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
-    for whole-expert indexed MXFP8. Other paths keep "default".
+    For token_reduction, None inherits the executor preset. The aiv_bound preset selects "expert_order_fp32"
+    for indexed MXFP8 with routing_options or whole-expert execution.
+    MoonEPPlanner always keeps Top-K order. Other paths keep "default".
     "expert_order_fp32" reduces routed outputs and input gradients in stable
     expert ID order using segmented FP32 sums. For wide rows with fewer than
     four local routes per AIV on average, deterministic ScatterAdd may partition

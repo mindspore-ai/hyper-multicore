@@ -193,7 +193,7 @@
  #if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 220) || \
      (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
      RoundMode downcastRoundMode_ = RoundMode::CAST_RINT;
-@@ -88,15 +91,54 @@
+@@ -88,15 +91,57 @@
  template<typename inType, typename calcType, typename outType, uint16_t bufferNum>
  __aicore__ inline void SwiGluGradBF16<inType, calcType, outType, bufferNum>::Compute(uint64_t tileLength)
  {
@@ -239,6 +239,9 @@
 +        LocalTensor<outType> mLocal_ = outQueueM.template AllocTensor<outType>();
 +
 +        Mul(mLocal, mLocal, bLocal, tileLength);
++#ifdef HMC_INDEXED_SWIGLU_EXPLICIT_SYNC
++        PipeBarrier<PIPE_V>();
++#endif
 +        inQueueB.template FreeTensor(bLocal_);
 +
 +        Cast(mLocal_, mLocal, downcastRoundMode_, tileLength);
@@ -256,7 +259,7 @@
      Muls(tempLocal, sigLocal, (calcType)(-1.0), tileLength);
      PipeBarrier<PIPE_V>();
      Adds(tempLocal, tempLocal, (calcType)(1.0), tileLength);
-@@ -112,22 +154,53 @@
+@@ -112,22 +157,53 @@
      PipeBarrier<PIPE_V>();
      Add(mLocal, mLocal, sigLocal, tileLength);
  
@@ -323,7 +326,7 @@
  }
  
  template<typename inType, typename calcType, typename outType, uint16_t bufferNum>
-@@ -137,11 +210,19 @@
+@@ -137,11 +213,19 @@
      // deque input tensors from VECIN queue
      //calc sigLocal
      LocalTensor<inType> aLocal_ = inQueueA.template DeQue<inType>(); //input a
@@ -346,7 +349,7 @@
      Muls(sigLocal, aLocal, beta, tileLength);
      PipeBarrier<PIPE_V>();
      Exp(sigLocal, sigLocal, tileLength);
-@@ -157,14 +238,29 @@
+@@ -157,14 +241,29 @@
  template<typename inType, typename calcType, typename outType, uint16_t bufferNum>
  __aicore__ inline void SwiGluGradBF16<inType, calcType, outType, bufferNum>::ComputeGradN(uint64_t tileLength)
  {

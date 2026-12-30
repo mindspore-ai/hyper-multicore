@@ -23,13 +23,13 @@ import pytest
 import torch
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
-from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import (
+from hyper_multicore.modules.mega_moe.indexed.diagnostics import (
     MxProfileOwnerContext, _capture_token_wave_annotation, _transfer_profile_tiles, resolve_mx_profile_owner,
 )
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.launch_contract import serialize_mx_launch_metadata
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
-from hyper_multicore.modules.mega_moe.backends.mxfp8.token_wave import (
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.launch_contract import serialize_mx_launch_metadata
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.token_wave import (
     serialize_token_wave_plan, token_wave_profile_records, token_wave_storage_bytes, validate_token_wave_device,
 )
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule, resolve_compute_split
@@ -40,12 +40,7 @@ from hyper_multicore.scheduler.config import EVENT_INVALID_ID, EVENT_PAIR_FLAG, 
 from tests.common.native_sources import native_source
 
 
-def test_token_wave_descriptor_and_partition(tmp_path):
-    """Check token wave descriptor and partition."""
-    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
-    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
-    source = tmp_path / 'contract.cpp'
-    source.write_text('''
+_WAVE_CONTRACT = '''
 #include <fstream>
 #include "mx_launch_descriptor.h"
 #include "mx_token_wave.h"
@@ -65,6 +60,33 @@ constexpr bool CheckOutOfOrderIssuance() {
   return cursor.head == 3 && !cursor.IsIssued(0) && cursor.IsIssued(28);
 }
 static_assert(CheckOutOfOrderIssuance());
+
+constexpr bool CheckFixRingWrap() {
+  WaveFixCursor<true> producer{}, consumer{};
+  uint32_t words[MX_TOKEN_WAVE_FIX_SLOTS]{};
+  uint32_t previous[MX_TOKEN_WAVE_FIX_SLOTS]{};
+  for (uint32_t step = 0; step < 96; ++step) {
+    const uint32_t slot = step % MX_TOKEN_WAVE_FIX_SLOTS;
+    if (producer.slot != slot || consumer.slot != slot || words[slot] != producer.phase) return false;
+    if (consumer.Decode(words[slot]) != 0 || consumer.Decode(previous[slot]) != 0) return false;
+    // A delayed load of tile 58 must not supply the next flag for tile 61.
+    const uint32_t tile = step == 73 ? 58 : step == 77 ? 61 : step;
+    words[slot] = producer.Encode(tile + 1);
+    if (consumer.Decode(words[slot]) != tile + 1 || words[slot] == producer.phase) return false;
+    previous[slot] = words[slot];
+    words[slot] = consumer.Release();
+    if (words[slot] == producer.phase || consumer.Decode(words[slot]) != 0) return false;
+    if (consumer.Decode(producer.Encode(producer.kEnd)) != consumer.kEnd) return false;
+    producer.Advance();
+    consumer.Advance();
+  }
+  return true;
+}
+static_assert(CheckFixRingWrap());
+static_assert(WaveFixCursor<false>{}.Release() == 0 && WaveFixCursor<false>::kEnd == UINT32_MAX);
+static_assert(WaveFixCursor<false>{}.Decode(62) == 62);
+static_assert(!IsTokenWavePlanValid({MX_TOKEN_WAVE_MAGIC, MX_TOKEN_WAVE_VERSION, 512, 256,
+                                    WaveFixCursor<true>::kEnd}));
 
 static_assert(ReadyBitmapWords(0) == 0 && ReadyBitmapWords(32) == 1 && ReadyBitmapWords(33) == 2);
 static_assert(ReadyBitmapWindow(0x80000000, 1, 31, 24) == 3);
@@ -114,6 +136,17 @@ int main(int, char **argv) {
       launch.buffer_bytes[backward_tail] != 0 || launch.buffer_bytes[backward_tail + 1] != 512 ||
       launch.buffer_bytes[backward_tail + 2] != 512) return 6;
 
+  if (BackwardIndexedOperands(MX_INDEXED_BACKWARD_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, true) != 4 ||
+      BackwardIndexedOperands(MX_INDEXED_MXFP8_BACKWARD_VERSION, false) != 5 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, true) != 2 ||
+      BackwardIndexedOperands(MX_INDEXED_BACKWARD_PUSH_VERSION, false) != 4) return 90;
+  if (!IsReplayRangeValid(MX_INDEXED_BACKWARD_PUSH_VERSION, 42, 35, false, 0) ||
+      !IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 54, 43, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, 42, true, 1) ||
+      IsReplayRangeValid(MX_INDEXED_MXFP8_BACKWARD_VERSION, 55, UINT32_MAX, true, 1)) return 91;
+
   // The expert starts at 11. The peer starts 480 rows inside it, so its
   // first GET overlaps two compute tiles and its final PUT is short.
   constexpr RowRange expert{11, 661};
@@ -151,7 +184,15 @@ int main(int, char **argv) {
   static_assert(WaveColumn(0, 2, 24, 32) == 16);
   static_assert(WaveColumn(21, 2, 24, 32) == 13);
 }
-''', encoding='utf-8')
+'''
+
+
+def test_token_wave_descriptor_and_partition(tmp_path):
+    """Check token wave descriptor and partition."""
+    header = native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_token_wave.h'), tmp_path)
+    native_source(Path('hyper_multicore/ops/common/mega_moe/contracts/mx_launch_descriptor.h'), tmp_path)
+    source = tmp_path / 'contract.cpp'
+    source.write_text(_WAVE_CONTRACT, encoding='utf-8')
     descriptor = tmp_path / 'plan.bin'
     spec = MegaMoeSpec(
         local_num_tokens=3584, hidden_size=7168, intermediate_size=3072, num_experts=56, top_k=6,
@@ -256,14 +297,15 @@ def test_input_replay_shares_dispatch_owners_and_releases_dw1(weighted):
     runtime = build_mxfp8_runtime(spec, forward=False)
     cfg = runtime.config
     control = build_mxfp8_runtime(replace(spec, prioritize_routed=False), forward=False).config
+
+    def _combine_order(config, queue):
+        indices = config.vector_task_indices[queue.begin:queue.end:queue.stride]
+        tasks = (config.all_tasks[index] for index in indices)
+        return [task.task_index for task in tasks if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL]
+
     for before, after in zip(control.worker_queues[spec.num_cube_cores + 1::2],
                              cfg.worker_queues[spec.num_cube_cores + 1::2]):
-        def combine_order(config, queue):
-            return [task.task_index for task in (
-                config.all_tasks[index] for index in config.vector_task_indices[queue.begin:queue.end:queue.stride])
-                    if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL]
-
-        assert combine_order(control, before) == combine_order(cfg, after)
+        assert _combine_order(control, before) == _combine_order(cfg, after)
     combine = next(task for task in cfg.all_tasks if task.task_type == TaskType.TASK_SHMEM_PUT_MEM_SIGNAL)
     assert transport_payload(combine) == (MegaMoeTransportPayload.TOKENS_WITH_PROBABILITY_GRADIENTS
                                           if weighted else MegaMoeTransportPayload.TOKENS)
@@ -436,7 +478,7 @@ def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
         initial_capacity_factor=None, receive_capacity=8192, ep_size=ep, ep_group=None, rank_id=rank,
         num_cube_cores=cores, architecture=3510, precision='mxfp8', dispatch_mode='pull',
         transport_engine='udma', udma_dual_qp=True, pair_peer_puts=False,
-        schedule_policy=scheduler.policy, compute_split=resolve_compute_split(tuning, scheduler, 'mxfp8'),
+        schedule_policy=scheduler.policy, compute_split=resolve_compute_split(tuning, scheduler, 'staged'),
         dispatch_split=tuning.dispatch_split,
     )
     validate_token_wave_device(spec)
@@ -483,49 +525,61 @@ def test_token_wave_dispatch_matches_filtered_worker_queues(ep, cores, rank):
         assert len(set(owners.values())) == min(cores, ep - 1)
 
 
-@pytest.mark.parametrize(('split', 'direction', 'first', 'last', 'quant'), [
-    (256, 'forward', 'Up', 'Down', 'QuantX'),
-    (512, 'backward', 'Da', 'Dx', 'QuantDy'),
-])
-def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant):
-    """Match exact Wave membership and a transfer spanning two Tiles after an empty expert."""
-    expert_count = 2
-    spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024, num_cube_cores=32,
-                           hidden_size=64, compute_split=split)
-    descriptor = serialize_token_wave_plan(receive_capacity=split + 80, local_experts=expert_count,
-                                           compute_split=split, stage_tasks=(0, 1, 2, 3))
+def _trace_packet_scratch(descriptor, expert_count, architecture, direction):
+    """Encode the same synthetic producer packets in the two physical scratch layouts."""
     capacity = struct.unpack_from('<5I', descriptor)[4]
-    scratch = bytearray(token_wave_storage_bytes(descriptor, expert_count, 32, 8))
+    scratch = bytearray(token_wave_storage_bytes(descriptor, expert_count, 32, 8, architecture=architecture))
     packet_words = (0, 0, 0, 0x80000201, 1, 2, 0, 6)
     if direction == 'backward':
         packet_words += (2, 0, 0, 9)
     packet_words += (0, 0, 0, 0xFFFFFFFF)
-    struct.pack_into(f'<{len(packet_words)}I', scratch, 4 * (1 + expert_count + capacity * 5), *packet_words)
+    first_word = 1 + expert_count + capacity * 5
+    if architecture == 2201:
+        first_word = (first_word + 3) // 4 * 4
+    for word, value in enumerate(packet_words, first_word):
+        index = word // 8 * 32 + word % 8 if architecture == 2201 else word
+        struct.pack_into('<I', scratch, 4 * index, value)
+    return scratch
+
+
+@pytest.mark.parametrize(('split', 'direction', 'first', 'last', 'quant'), [
+    (256, 'forward', 'Up', 'Down', 'QuantX'),
+    (512, 'backward', 'Da', 'Dx', 'QuantDy'),
+])
+@pytest.mark.parametrize('architecture', (2201, 3510))
+def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant, architecture):
+    """Match exact Wave membership and a transfer spanning two Tiles after an empty expert."""
+    expert_count = 2
+    spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024, num_cube_cores=32,
+                           hidden_size=64, compute_split=split, architecture=architecture)
+    descriptor = serialize_token_wave_plan(receive_capacity=split + 80, local_experts=expert_count,
+                                           compute_split=split, stage_tasks=(0, 1, 2, 3))
+    scratch = _trace_packet_scratch(descriptor, expert_count, architecture, direction)
     group_list = torch.tensor([0, split + 80])
     offsets = torch.tensor([0, (split - 32) * spec.hidden_size])
     sizes = torch.tensor([0, 64 * spec.hidden_size])
     routes = {stage: (offsets, sizes, 128, 'pull') for stage in ('Dispatch', 'Combine')}
 
-    def event(name, stage, **args):
+    def _event(name, stage, **args):
         return {'ph': 'X', 'name': name, 'args': {'task_stage': stage, **args}}
 
     for wave in (False, True):
-        entries = [event('Expert5_Dispatch_task9', 'Dispatch', stage_task_index=8),
-                   event(f'Expert5_{quant}_task1', quant, stage_task_index=0, task_id=1),
-                   event('Expert5_Combine_task9', 'Combine', stage_task_index=8)]
+        entries = [_event('Expert5_Dispatch_task9', 'Dispatch', stage_task_index=8),
+                   _event(f'Expert5_{quant}_task1', quant, stage_task_index=0, task_id=1),
+                   _event('Expert5_Combine_task9', 'Combine', stage_task_index=8)]
         if wave:
             entries.extend([
-                event(f'{first} wave', first, wave_id=0),
-                event(f'{first} FIX', first, tile_id=1, end_kind='fix_observed'),
-                event(f'{last} wave', last, wave_id=1),
+                _event(f'{first} wave', first, wave_id=0),
+                _event(f'{first} FIX', first, tile_id=1, end_kind='fix_observed'),
+                _event(f'{last} wave', last, wave_id=1),
             ])
             expected = [f'{first}_wave0_tile_0_tile_1', f'{first}_wave0_FIX_task2_tile_1',
                         f'{last}_wave1_tile_0_tile_1']
             if direction == 'backward':
-                entries.append(event('Dw2', 'Dw2', schedule_index=2, task_template_id=100, block_id=3))
+                entries.append(_event('Dw2', 'Dw2', schedule_index=2, task_template_id=100, block_id=3))
                 expected.append('Expert5_Dw2_task36')
         else:
-            entries.extend(event(f'Expert5_{first}_task2', first, tile_id=1,
+            entries.extend(_event(f'Expert5_{first}_task2', first, tile_id=1,
                                  m_block_in_tile=split // 256 - 1, n_block=column) for column in (0, 32))
             expected = [f'Expert5_{first}_task2_tile_1', f'Expert5_{first}_task2_n_32_tile_1']
         annotate = _capture_token_wave_annotation(

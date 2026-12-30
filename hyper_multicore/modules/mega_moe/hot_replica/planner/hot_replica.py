@@ -15,6 +15,7 @@
 """Plan one expert placement over validated EP counts."""
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
 from sys import float_info
 
 import numpy as np
@@ -24,8 +25,18 @@ from .plan import ExpertExecutionPlan, ExpertReplicaConfig
 from .receive import ReplicaCost, bf16_cost, receive_limit, receive_percent, select_replica_plan
 
 
-class HotReplicaPlanner(BasePlanner):
-    """Choose execution slots without allocating either backend's workspaces."""
+@dataclass(frozen=True, kw_only=True, init=False)  # pylint: disable=unexpected-keyword-arg
+class _HotReplicaSettings:
+    """Keep field defaults separate from the read-only planner properties for dataclasses.replace."""
+
+    replica_slots_per_rank: int | None = None
+    cross_node_cost: float | None = None
+    preserve_token_order: bool = False
+
+
+@dataclass(frozen=True, init=False)
+class HotReplicaPlanner(BasePlanner, _HotReplicaSettings):
+    """Select guest slots and the source order within each physical slot."""
 
     def __init__(
         self, *, replica_slots_per_rank: int | None = None,
@@ -46,9 +57,9 @@ class HotReplicaPlanner(BasePlanner):
         if type(preserve_token_order) is not bool:
             raise TypeError("preserve_token_order must be a bool")
         # pylint: enable=unidiomatic-typecheck
-        self._preserve_token_order = preserve_token_order
-        self._replica_slots_per_rank = replica_slots_per_rank
-        self._cross_node_cost = cross_node_cost
+        object.__setattr__(self, "_preserve_token_order", preserve_token_order)
+        object.__setattr__(self, "_replica_slots_per_rank", replica_slots_per_rank)
+        object.__setattr__(self, "_cross_node_cost", cross_node_cost)
 
     @property
     def replica_slots_per_rank(self) -> int | None:
@@ -65,6 +76,19 @@ class HotReplicaPlanner(BasePlanner):
         """Keep each MXFP8 slot in source rank order, including across transfer waves."""
         return self._preserve_token_order
 
+    def __setstate__(self, state):
+        """Restore both planner field spellings and any subclass attributes or slots."""
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
+        extra = dict(attributes or {})
+        settings = {}
+        for field in fields(HotReplicaPlanner):
+            prior = extra.pop("_" + field.name, field.default)
+            settings[field.name] = extra.pop(field.name, prior)
+        HotReplicaPlanner.__init__(self, **settings)
+        for values in (extra, slots or {}):
+            for name, value in values.items():
+                object.__setattr__(self, name, value)
+
     def configuration_key(self) -> str:
         """Include the explicit limits in the configuration agreed by EP ranks."""
         settings = []
@@ -76,17 +100,14 @@ class HotReplicaPlanner(BasePlanner):
             settings.append("preserve_token_order=True")
         return ",".join(settings)
 
-    def _resource_options(self, num_experts: int, ep_size: int) -> dict[str, int | float | None]:
+    def _resource_options(self, num_experts: int, ep_size: int) -> dict[str, int | None]:
         """Freeze the effective configuration used by MegaMoE resource sharing."""
         slots = self.replica_slots_per_rank
         # The common specification validates expert counts and group divisibility.
         # pylint: disable-next=unidiomatic-typecheck
         if slots is not None and type(num_experts) is int and num_experts % ep_size == 0:
             replica_slot_budget(num_experts // ep_size, slots)
-        return {
-            "replica_slots_per_rank": slots,
-            "cross_node_cost": self.cross_node_cost if self.cross_node_cost != 1.0 else None,
-        }
+        return {"replica_slots_per_rank": slots}
 
     def _search(
         self, counts: np.ndarray, config: ExpertReplicaConfig, nodes: tuple[int, ...],
@@ -108,6 +129,11 @@ class HotReplicaPlanner(BasePlanner):
 
     def plan(self, request: PlacementRequest) -> ExpertPlacement | None:
         """Return host quotas if saved work repays movement."""
+        plan = self._execution_plan(request)
+        return None if plan is None else as_placement(plan)
+
+    def _execution_plan(self, request: PlacementRequest) -> ExpertExecutionPlan | None:
+        """Keep the native quota table available to the built-in executor before API conversion."""
         counts = np.asarray(request.counts_by_source)
         if counts.ndim != 2 or counts.size == 0:
             raise ValueError("HotReplica counts must describe an ordered EP topology")
@@ -130,10 +156,7 @@ class HotReplicaPlanner(BasePlanner):
         )
         if keep_home:
             return None
-        plan = self._search(counts, config, request.rank_nodes, prices, limit)
-        if plan is None:
-            return None
-        return as_placement(plan)
+        return self._search(counts, config, request.rank_nodes, prices, limit)
 
 
 def replica_slot_budget(home: int, requested: int | None) -> int:

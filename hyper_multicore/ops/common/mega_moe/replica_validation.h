@@ -20,6 +20,7 @@ __aicore__ inline int32_t ReplicaReceiveLimit(int64_t rows, int32_t peers, int32
 // execution on the same stream. No host size estimate can authorize an overflow.
 struct ReplicaRouteValidation {
     static constexpr int32_t prefix = 1 << 12;
+    static constexpr int32_t frozen_bank = 1 << 21;
     int32_t max_source_tokens;
     int32_t max_receive_rows;
     int32_t top_k;
@@ -30,7 +31,7 @@ struct ReplicaRouteValidation {
         constexpr int32_t callbacks = 3 << 17;
         // mx_adapter keeps the shared roots separate from the home prefix on bit 12.
         constexpr int32_t shared_gradients = 3 << 19;
-        constexpr int32_t participation_mask = 0x1f | (1 << 8) | prefix | callbacks | shared_gradients;
+        constexpr int32_t participation_mask = 0x1f | (1 << 8) | prefix | callbacks | shared_gradients | frozen_bank;
         const int32_t flags = wire.GetValue(base + 2);
         const bool has_prefix = (flags & prefix) != 0;
         const int32_t tokens = wire.GetValue(base + 1);

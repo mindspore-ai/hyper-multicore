@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Validate custom quotas and materialize MegaMoE's virtual routes."""
+"""Device-planned execution slots shared by both precision backends."""
 
 from __future__ import annotations
 
@@ -30,16 +30,11 @@ from .planner.plan import ExpertExecutionPlan, ExpertReplicaConfig, physical_rep
 class _LoweredPlacement:
     """Per-invocation route and weight-copy metadata owned by MegaMoE."""
 
-    virtual_ids: torch.Tensor | None
     counts_by_source: torch.Tensor
     copies: torch.Tensor
     borrowed_capacity: int
     receive_capacity: int
-    local_receive_capacity: int
-    published_slots: int
-    copies_by_rank: tuple[tuple[int, ...], ...] | None
-    owner_rows: tuple[int, ...] | None
-    route_metadata: RouteMetadata | None
+    route_metadata: RouteMetadata
 
 
 def _validated_copy_width(result: object, ranks: int, slots: int) -> int:

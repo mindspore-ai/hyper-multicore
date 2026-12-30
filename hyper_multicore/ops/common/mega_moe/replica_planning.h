@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "adapters/arch_traits.h"
 #include "route_metadata.h"
 #include "replica_validation.h"
 #include "guest_bands.h"
 #include "replica_cuts.h"
+#include "replica_balance.h"
 #include "moon_ep_plan.h"
 
 namespace hyper_multicore::moe_route {
@@ -101,9 +103,9 @@ __aicore__ inline void FindReplicaGuest(LocalTensor<int32_t> loads, LocalTensor<
     }
 }
 
-__aicore__ inline void FindReplicaExpert(LocalTensor<int32_t> totals, int32_t owner, int32_t home,
+__aicore__ inline void FindReplicaExpert(LocalTensor<int32_t> totals, int32_t start, int32_t end,
                                         int32_t spare, int32_t &expert, int32_t &rows) {
-    for (int32_t e = owner * home; e < (owner + 1) * home; ++e) {
+    for (int32_t e = start; e < end; ++e) {
         const auto available = totals.GetValue(e);
         const auto n = available < 0 ? -available : available;
         if (n > rows && (n - 1) % 64 + 1 <= spare) {
@@ -152,7 +154,8 @@ __aicore__ inline int32_t ChooseReplicaKeep(int32_t rows, int32_t spare, int32_t
 __aicore__ inline bool MultiOwnerPlan(LocalTensor<int32_t> totals, LocalTensor<int32_t> nodes,
                                       LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
                                       LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
-                                      int32_t peers, int32_t home, int32_t cap, bool prefer_whole, bool mapped,
+                                      int32_t peers, int32_t home, int32_t eligible, int32_t cap,
+                                      bool prefer_whole, bool mapped,
                                       bool split = false) {
     const auto degree = loads[Aligned(peers)];
     const auto order = scratch[peers];
@@ -176,7 +179,7 @@ __aicore__ inline bool MultiOwnerPlan(LocalTensor<int32_t> totals, LocalTensor<i
         const int32_t limit = peak > cap ? cap : peak - 1;
         int32_t spare = limit - cold;
         int32_t expert = -1, rows = 0;
-        FindReplicaExpert(totals, owner, home, spare, expert, rows);
+        FindReplicaExpert(totals, owner * home, owner * home + eligible, spare, expert, rows);
         if (expert < 0) break;
         const int32_t keep = ChooseReplicaKeep(rows, spare, peak, limit, cold);
         copies.SetValue(guest, expert);
@@ -200,7 +203,7 @@ __aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor
                                         LocalTensor<int32_t> access, LocalTensor<int32_t> copies,
                                         LocalTensor<int32_t> loads, LocalTensor<int32_t> scratch,
                                         int32_t peers, int32_t home, int32_t cap, int32_t receive_percent,
-                                        bool &matched) {
+                                        bool &matched, int32_t eligible) {
     int32_t largest_expert = 0;
     int64_t total_rows = 0;
     for (int32_t peer = 0; peer < peers; ++peer) {
@@ -219,29 +222,14 @@ __aicore__ inline int32_t MatchReplicas(LocalTensor<int32_t> totals, LocalTensor
     const int32_t goal = target < cap ? static_cast<int32_t>(target) : cap;
     const int64_t fill = ((home + 1LL) * total_rows + scale - 1) / scale * 64;
     matched = (fill < goal && largest_expert <= 3 * fill &&
-               MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home,
+               MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible,
                               static_cast<int32_t>(fill), false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, goal, false, true, true) ||
-        (goal < cap && MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap,
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, goal, false, true, true) ||
+        (goal < cap && MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap,
                                       false, true, true)) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, true) ||
-        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, cap, true, false);
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap, true, true) ||
+        MultiOwnerPlan(totals, nodes, access, copies, loads, scratch, peers, home, eligible, cap, true, false);
     return cap;
-}
-
-template <class Plan>
-__aicore__ inline void RepairReplicaCapacity(Plan &plan, LocalTensor<int32_t> totals, LocalTensor<int32_t> access,
-    LocalTensor<int32_t> loads, LocalTensor<int32_t> logical, int32_t limit,
-    int32_t cap, int32_t slots, int32_t receive_percent) {
-    // Try the full slot budget at the live target first. The K64
-    // envelope is only a fallback for a failed construction.
-    if (!plan.Repair(totals, access, loads, logical, limit)) {
-        const auto bound = hyper_multicore::moe_route::ReplicaRepairLimit(
-            limit, cap, slots, receive_percent);
-        if (bound <= limit) AscendC::Trap();
-        plan.Clear();
-        if (!plan.Repair(totals, access, loads, logical, bound)) AscendC::Trap();
-    }
 }
 
 // Totals are dead after planning. Publish the capacity and empty decision
@@ -255,11 +243,56 @@ __aicore__ inline void PublishReplicaDecision(GM_ADDR reduced, LocalTensor<int32
     Store(reduced, totals, 2);
 }
 
+// A3 BF16 returns partials in bands. Spend available guest slots on a
+// near-mean plan before the single-guest and mandatory repair paths.
+__aicore__ inline bool TryBalance(ReplicaCapacityPlan<LocalTensor<int32_t>> plan, LocalTensor<int32_t> totals,
+                                  LocalTensor<int32_t> access, LocalTensor<int32_t> logical,
+                                  LocalTensor<int32_t> loads, int64_t sum, int32_t limit) {
+    if constexpr (!MulticoreRuntime::IndexedArch::kBalanceBeforeMatching) return false;
+    if (plan.slots == 1 || sum == 0) return false;
+    ReplicaBalance<LocalTensor<int32_t>> balance{logical, loads, loads[Aligned(plan.peers)], plan};
+    const int64_t divisor = 64LL * plan.peers;
+    const int64_t target = (sum * 65 + divisor - 1) / divisor;
+    return balance.Build(totals, access, target < limit ? static_cast<int32_t>(target) : limit);
+}
+
+__aicore__ inline int64_t LoadReplicaTotals(LocalTensor<int32_t> totals, GM_ADDR reduced, int32_t experts,
+                                             int32_t peers, int32_t source_cap, int32_t top_k) {
+    // Every source is checked by the rendering pass. Until then, bound
+    // the sum so even a malformed wire cannot overflow an owner load.
+    Load(totals, reduced, experts);
+    int64_t sum = 0;
+    for (int32_t e = 0; e < experts; ++e) sum += totals.GetValue(e);
+    if (sum > static_cast<int64_t>(peers) * source_cap * top_k) AscendC::Trap();
+    return sum;
+}
+
+template <class Tensor>
+__aicore__ inline void FinishReplicaMatches(ReplicaCapacityPlan<Tensor> plan, Tensor totals, Tensor remap,
+                                           Tensor logical, Tensor loads, Tensor copies, Tensor nodes,
+                                           Tensor access, int32_t policy) {
+    const int32_t peers = plan.peers, home = plan.home, slots = plan.slots;
+    const int32_t peer_stride = Aligned(peers);
+    // Reuse the input row, transfer order and load scratch. All three
+    // are dead after matching. No additional GM, UB or host decision.
+    hyper_multicore::moe_route::ReplicaCuts<Tensor> cuts{
+        totals, remap, logical, remap[peers], loads, loads[peer_stride], home};
+    cuts.Adjust(copies, peers);
+    if (policy == kSpreadBands || policy == kOrderedBands) {
+        cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
+    }
+    // Keep the single-slot route in the final, banded position.
+    plan.Clear();
+    if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
+    for (int32_t g = 0; g < peers; ++g) plan.ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
+}
+
 template <bool Indexed = false>
 __aicore__ inline void DecideReplicaPlan(
     GM_ADDR node_ids, GM_ADDR mte_edges, GM_ADDR copy_table, GM_ADDR local_map,
     GM_ADDR reduced, int32_t peers, int32_t home, int32_t cap, int32_t source_cap, int32_t top_k,
-    int32_t receive_percent, int32_t bytes, int32_t policy, int32_t slots, GM_ADDR expanded) {
+    int32_t receive_percent, int32_t bytes, int32_t policy, int32_t slots, GM_ADDR expanded,
+    int32_t fixed_tail = 0) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> scratch;
     pipe.InitBuffer(scratch, bytes);
@@ -275,17 +308,13 @@ __aicore__ inline void DecideReplicaPlan(
 
     Load(nodes, node_ids, peers);
     Load(access, mte_edges, peers * peers);
-    // Every source is checked by the rendering pass. Until then, bound
-    // the sum so even a malformed wire cannot overflow an owner load.
-    Load(totals, reduced, experts);
-    int64_t sum = 0;
-    for (int32_t e = 0; e < experts; ++e) sum += totals.GetValue(e);
-    if (sum > static_cast<int64_t>(peers) * source_cap * top_k) AscendC::Trap();
+    const int64_t sum = LoadReplicaTotals(totals, reduced, experts, peers, source_cap, top_k);
     for (int32_t peer = 0; peer < peers; ++peer) copies.SetValue(peer, -1);
     const int32_t count = peers * slots, pitch = Aligned(count);
     const auto ids = copies[peer_stride];
     hyper_multicore::moe_route::ReplicaCapacityPlan<LocalTensor<int32_t>> plan{
-        ids, ids[pitch], ids[2 * pitch], peers, home, slots};
+        ids, ids[pitch], ids[2 * pitch], peers, home, slots, fixed_tail};
+    // Both banks contribute to the load. Only the first bank can lend a weight.
     if (policy == kMoonEP) {
         hyper_multicore::moe_route::MoonEPPlan<LocalTensor<int32_t>> moon{
             totals, logical, ids[3 * pitch], loads, loads[peer_stride], loads[2 * peer_stride], plan};
@@ -301,26 +330,16 @@ __aicore__ inline void DecideReplicaPlan(
         return;
     }
     bool multi = false;
-    const auto limit = MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap,
-                                     receive_percent, multi);
-    if (multi) {
-        // Reuse the input row, transfer order and load scratch. All three
-        // are dead after matching. No additional GM, UB or host decision.
-        hyper_multicore::moe_route::ReplicaCuts<LocalTensor<int32_t>> cuts{
-            totals, remap, logical, remap[peers], loads, loads[peer_stride], home};
-        cuts.Adjust(copies, peers);
-        if (policy == kSpreadBands || policy == kOrderedBands) {
-            cuts.Exchange(copies, nodes, access, loads[2 * peer_stride], peers);
-        }
+    const int32_t limit = ReplicaReceiveLimit(sum, peers, receive_percent, cap);
+    const bool balanced = TryBalance(plan, totals, access, logical, loads, sum, limit);
+    if (!balanced) {
+        MatchReplicas(totals, nodes, access, copies, loads, remap, peers, home, cap,
+                      receive_percent, multi, home - plan.fixed_tail);
     }
-    // The single-slot route stays in the final, banded position. Only
-    // a failed match needs a wider set of K64 intervals and receivers.
-    plan.Clear();
     if (multi) {
-        if (copies.GetValue(0) < 0) remap.SetValue(0, INT32_MAX);
-        for (int32_t g = 0; g < peers; ++g) ids.SetValue((g + 1) * slots - 1, copies.GetValue(g));
+        FinishReplicaMatches(plan, totals, remap, logical, loads, copies, nodes, access, policy);
     } else {
-        RepairReplicaCapacity(plan, totals, access, loads, logical, limit, cap, slots, receive_percent);
+        if (!balanced && !plan.Fit(totals, access, loads, logical, limit, cap, receive_percent)) AscendC::Trap();
         // Suppress the narrow source-spreading pass. A negative keep
         // never denotes a valid K64 prefix.
         for (int32_t g = 0; g < peers; ++g) copies.SetValue(g, -1);

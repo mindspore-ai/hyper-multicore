@@ -47,7 +47,7 @@ from hyper_multicore.modules.mega_moe.backends.bf16.forward.graph import build_f
 from hyper_multicore.modules.mega_moe.backends.bf16.forward.tiling_tables import (
     get_down_proj_tiling_bytes, get_up_proj_tiling_bytes,
 )
-from hyper_multicore.modules.mega_moe.hot_replica.mx_adapter import _exact_geometry, HOME_PREFIX
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import _exact_geometry, HOME_PREFIX
 from hyper_multicore.modules.mega_moe.module import MegaMoeExperts
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec, _initial_receive_capacity
 from hyper_multicore.scheduler.config import TaskSplitValue
@@ -96,6 +96,23 @@ class TestMegaMoeExperts(unittest.TestCase):
         self.assertIsNone(ordinary.weight_grad_dtype)
         self.assertEqual(precise.weight_grad_dtype, torch.float32)
         self.assertEqual(builder.call_count, 2)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_frozen_expert_plan_keeps_its_own_cache_entry(self) -> None:
+        """Freeze and unfreeze the same invocation geometry without changing a retained plan."""
+        resources = self._cache_resources(256, automatic=True)
+
+        def _build(spec, device, **options):
+            return SimpleNamespace(spec=spec, device=device, options=options)
+
+        with patch.object(bf16_resources, "build_mega_moe_plan", side_effect=_build):
+            full = resources.plan_for_tokens(128, "cpu")
+            frozen = resources.plan_for_tokens(128, "cpu", weight_gradients=False)
+            self.assertIs(resources.plan_for_tokens(128, "cpu"), full)
+            self.assertIs(resources.plan_for_tokens(128, "cpu", weight_gradients=False), frozen)
+        self.assertEqual(full.options, {})
+        self.assertEqual(frozen.options, {"weight_gradients": False})
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -358,8 +375,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                 placed = torch.tensor([[0, n, HOME_PREFIX, n//2, 0, 0, n//2], [0, 0, HOME_PREFIX, 0, 0, 0, 0]])
                 split = torch.tensor([[0, n, 0, 3*n//4, 0, 0, n//4], [0, 0, 0, 0, 0, 0, 0]])
                 planner = Mock()
-                planner.prepare.return_value = (split,)
-                outputs, bands, summary = _exact_geometry(planner, gathered, (placed,), spec, True)
+                planner.prepare.side_effect = [(placed,), (split,)]
+                outputs, bands, summary = _exact_geometry(planner, gathered, spec, True)
                 self.assertEqual((bands, summary.plan_tokens, summary.maximum), (n <= 128, expected, peak))
                 self.assertIs(outputs[0], placed if bands else split)
                 self.assertEqual(gathered[0, 2].item(), HOME_PREFIX if bands else 0)
@@ -404,7 +421,7 @@ class TestMegaMoeExperts(unittest.TestCase):
               card_mark="allcards", essential_mark="unessential")
     def test_indexed_route_uses_the_ep_ub_capability_before_reserving(self) -> None:
         """Use the same ordinary Pull layout on both ranks when either lacks UB information."""
-        tensor = SimpleNamespace(device=torch.device("npu:0"), dtype=torch.bfloat16)
+        tensor = SimpleNamespace(device=torch.device("privateuseone:0"), dtype=torch.bfloat16)
         bound = MegaMoeSpec(128, 512, 128, 4, 2, None, 256, 2, "ep", 0, 32, precision="mxfp8",
                             architecture=3510, dispatch_mode="pull", transport_engine=None,
                             fuse_token_permute=True, fuse_token_unpermute=True)
@@ -418,7 +435,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             (None, True, {"shared_single_axis": True}, None),
         )
 
-        def peer_agreement(reports, value, *, peer_has_ub, group):
+        def _peer_agreement(reports, value, *, peer_has_ub, group):
             """Vote on the capability for the same configuration on each rank."""
             assert group == "ep"
             manifest, _, failure = value
@@ -435,7 +452,7 @@ class TestMegaMoeExperts(unittest.TestCase):
                 patch.object(common_resources, "bind_mega_moe_spec", return_value=replace(bound, **options)),
                 patch.object(common_resources, "device_ub_bytes", return_value=size) as ub_size,
                 patch.object(common_resources.dist, "all_gather_object",
-                             side_effect=partial(peer_agreement, peer_has_ub=peer_has_ub)),
+                             side_effect=partial(_peer_agreement, peer_has_ub=peer_has_ub)),
                 patch.object(common_resources, "_workspace_layout") as layout,
                 patch.object(common_resources, "_get_heap_manager", return_value=manager) as acquire,
                 patch.object(common_resources._collective, "collective_call", side_effect=lambda call, **_: call()),
@@ -452,7 +469,8 @@ class TestMegaMoeExperts(unittest.TestCase):
                     plan.assert_not_called()
                 else:
                     resources = common_resources._MegaMoeExecutionResources(candidate, tensor, **arguments)
-                    layout.assert_called_once_with(candidate, tensor.dtype, allow_indexed_dispatch=indexed)
+                    layout.assert_called_once_with(candidate, tensor.dtype, defer_push=False,
+                                               allow_indexed_dispatch=indexed)
                     plan.assert_called_once_with(resources, tensor)
                     self.assertIs(resources.spec.fuse_token_permute, indexed)
                     self.assertIs(resources.spec.fuse_token_unpermute, indexed)
@@ -875,7 +893,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         tokens_per_expert = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
         expected = hidden_states.reshape(128, 16) + 1
         resources = SimpleNamespace(spec=SimpleNamespace(auto_tokens=False, dynamic_tokens=False, dispatch_mode="push",
-                                                         apply_probs_before_fc2=False, fuse_route_metadata=False),
+                                                         architecture=2201, apply_probs_before_fc2=False,
+                                                         fuse_route_metadata=False),
                                     plan=object(), workspace=object(), ensure_capacity=Mock(), placement=None,
                                     plan_for_tokens=Mock())
         route = SimpleNamespace(forward_preparation=None, execution_resources=None,
@@ -955,7 +974,8 @@ class TestMegaMoeExperts(unittest.TestCase):
         workspace = Mock()
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=True, fuse_route_metadata=False, route_mode="exact",
-                                 apply_probs_before_fc2=False, forward_dispatch_dtype="bf16",
+                                 dynamic_tokens=True, architecture=2201, apply_probs_before_fc2=False,
+                                 forward_dispatch_dtype="bf16",
                                  dispatch_mode=experts._resource_group.specification["dispatch_mode"]),
             workspace=workspace, prepare_auto_workspace=Mock(), plan_for_tokens=Mock(return_value=object()),
             placement=None,
@@ -979,6 +999,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             actual = experts(hidden, ids, weights, expert_weights=expert_weights)
         torch.testing.assert_close(actual, hidden)
         resources.prepare_auto_workspace.assert_called_once_with(128, 4)
+        self.assertFalse(resources.plan_for_tokens.call_args.kwargs["weight_gradients"])
         self.assertIs(mock_execute.call_args.kwargs["topk_weights"], weights)
         self.assertTrue(mock_execute.call_args.kwargs["workspace_claimed"])
         workspace.release.assert_called_once_with()
@@ -1002,7 +1023,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         resources = SimpleNamespace(
             spec=SimpleNamespace(auto_tokens=False, dispatch_mode="push", fuse_route_metadata=False,
-                                 apply_probs_before_fc2=True),
+                                 dynamic_tokens=False, architecture=2201, apply_probs_before_fc2=True),
             workspace=object(), ensure_capacity=Mock(), placement=None, plan_for_tokens=Mock(return_value=object()),
         )
         with (

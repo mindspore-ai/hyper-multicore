@@ -91,7 +91,16 @@ __aicore__ inline TransferSlice ResolveTransferSlice(const MulticoreRuntime::Tas
   const auto engine = static_cast<plane::TransferEngine>(static_cast<uint32_t>(GetShmemTransferEngine(task)) >> 4);
   const bool pull = task.task_type == TaskType::TASK_SHMEM_GET_MEM;
   if (total < 0) AscendC::Trap();
-  const uint64_t extent = static_cast<uint64_t>(task.task_split_value) * route.hidden;
+  if (task.task_split_value == 0) AscendC::Trap();
+  uint64_t extent = static_cast<uint64_t>(task.task_split_value) * route.hidden;
+  if (MulticoreRuntime::GetShmemTaskPartition(task) == MulticoreRuntime::ShmemTaskPartition::RUNTIME_ROWS) {
+    if (total % route.hidden) AscendC::Trap();
+    // Keep an empty route's credit count while avoiding a zero tile extent.
+    if (total > 0) {
+      const int64_t rows = total / route.hidden;
+      extent = ((rows + route.fragments - 1) / route.fragments) * route.hidden;
+    }
+  }
   if (extent == 0) AscendC::Trap();
   const uint64_t tile = task.task_index % route.fragments;
   const uint64_t valid_tiles = total / extent + (total % extent != 0);
@@ -136,7 +145,14 @@ __aicore__ inline void ExecuteTransfer(const MulticoreRuntime::TaskDesc &task, G
         static_cast<uint64_t>(slice.destination) > limit - slice.first) AscendC::Trap();
     auto dst = inputs[task.outputs[0].input_position] + (slice.destination + slice.first) * sizeof(T);
     auto src = inputs[task.inputs[1].input_position] + (slice.source + slice.first) * sizeof(T);
-    CompleteTokenPayload<T>(task, dst, src, slice.count, slice.peer, slice.engine, slice.pull);
+    const bool compact = MulticoreRuntime::GetShmemTaskPartition(task) ==
+                         MulticoreRuntime::ShmemTaskPartition::RUNTIME_ROWS;
+    const int64_t chunk = compact ? task.task_split_value * slice.hidden : slice.count;
+    for (int64_t offset = 0; offset < slice.count; offset += chunk) {
+      const int64_t length = slice.count - offset < chunk ? slice.count - offset : chunk;
+      CompleteTokenPayload<T>(task, dst + offset * sizeof(T), src + offset * sizeof(T),
+                              length, slice.peer, slice.engine, slice.pull);
+    }
     // Finish every payload before the original data credit. The RMA provider
     // supplies complete semantics even when token and scalar engines differ.
     TransferProbability(task, inputs, slice.first, slice.count, slice.source, slice.destination,

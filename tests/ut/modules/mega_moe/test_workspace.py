@@ -98,6 +98,41 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
                         sum(t.nbytes + _WORKSPACE_ALIGNMENT - 1 for t in tensors),
                     )
 
+    def test_separate_receive_has_one_extra_symmetric_plane(self) -> None:
+        """Budget exactly the storage needed to preserve X when dY arrives."""
+        spec = MegaMoeSpec(128, 256, 128, 32, 4, 1.0, 640, 2, None, 0, 24,
+                           device_replica_planner=True, separate_replay_receive=True)
+        dtype = torch.bfloat16
+        slots = dict(_bound_workspace_allocations(spec, dtype, 640))
+        self.assertEqual(slots["expert_buffer"], slots["input_replay_buffer"])
+        config = vars(spec).copy()
+        extra = _spec_workspace_bytes(config, dtype, receive_capacity=640)
+        config["separate_replay_receive"] = False
+        original = _spec_workspace_bytes(config, dtype, receive_capacity=640)
+        self.assertEqual(extra - original, 640 * 256 * 2 + _WORKSPACE_ALIGNMENT - 1)
+        with self.assertRaisesRegex(ValueError, "compact BF16"):
+            _bound_workspace_allocations(spec, torch.float32, 640)
+
+    def test_replay_is_valid_only_for_the_next_lease(self):
+        """A stale snapshot or intervening user must be rejected before overwriting X."""
+        workspace = MegaMoeWorkspace(shared=True, completion_event=Mock())
+        stream, other, proof = Mock(), Mock(), []
+        workspace.claim(stream=stream)
+        workspace.pending_replay = proof
+        workspace.release(stream=stream)
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            workspace.claim(stream=stream, replay=[])
+        self.assertFalse(workspace.in_use)
+        workspace.claim(stream=other, replay=proof)
+        other.wait_event.assert_called_once_with(workspace.completion_event)
+        self.assertIsNone(workspace.pending_replay)
+        workspace.pending_replay = proof
+        workspace.release(stream=other)
+        workspace.claim(stream=stream)
+        workspace.release(stream=stream)
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            workspace.claim(stream=stream, replay=proof)
+
     def test_ep1_does_not_allocate_packed_scales(self):
         allocations = dict(_workspace_allocation_specs(
             dispatch_mode='pull', routed_slots=128, receive_capacity=128, hidden_size=64,
@@ -150,6 +185,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
     def _specification(initial_capacity_factor):
         """Build a fixed capacity-planning specification."""
         return {
+            "graph_kind": "classic",
             "local_num_tokens": 128,
             "hidden_size": 16,
             "num_experts": 8,
@@ -207,7 +243,8 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
         Description: Configure fitting, undersized, partial-page and zero limits.
         Expectation: Preserve fitting limits and reject insufficient or malformed limits.
         """
-        spec = {"local_num_tokens": 4096, "hidden_size": 5120, "top_k": 8, "num_experts": 48,
+        spec = {"graph_kind": "classic", "local_num_tokens": 4096, "hidden_size": 5120,
+                "top_k": 8, "num_experts": 48,
                 "ep_size": 4, "initial_capacity_factor": 4.0}
         reference = torch.empty(0, dtype=torch.bfloat16)
         for mib, error in ((1602, None), (1664, None), (2, RuntimeError), (1603, ValueError), (0, ValueError)):
@@ -254,13 +291,13 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
     def test_pre_fc2_swiglu_scratch_matches_backend(self) -> None:
         """Feature: Pre-FC2 probability gradients.
         Description: Allocate the workspace for each backend using CPU substitutes for SHMEM.
-        Expectation: Only the BF16 backward operator needs the full global scratch area.
+        Expectation: Only the classic backward operator needs the full global scratch area.
         """
-        for precision in ("bf16", "mxfp8"):
+        for precision, graph in (("bf16", "classic"), ("bf16", "staged"), ("mxfp8", "staged")):
             spec = MegaMoeSpec(local_num_tokens=128, hidden_size=128, intermediate_size=256, num_experts=16,
                                top_k=2, initial_capacity_factor=None, receive_capacity=256, ep_size=8,
                                ep_group=None, rank_id=0, num_cube_cores=32, architecture=3510,
-                               precision=precision, apply_probs_before_fc2=True)
+                               precision=precision, graph_kind=graph, apply_probs_before_fc2=True)
             workspace = MegaMoeWorkspace(shared=True)
             with (
                 patch.object(workspace_module.shmem, "empty", side_effect=lambda shape, **kw: torch.empty(
@@ -270,7 +307,7 @@ class TestMegaMoeWorkspaceSizing(unittest.TestCase):
             ):
                 workspace.ensure(spec, torch.bfloat16, torch.device("cpu"))
             size = 2 * spec.num_cube_cores * spec.swiglu_split * spec.intermediate_size * 2
-            self.assertEqual(workspace.swiglu_grad_workspace.numel(), size if precision == "bf16" else 512)
+            self.assertEqual(workspace.swiglu_grad_workspace.numel(), size if graph == "classic" else 512)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")

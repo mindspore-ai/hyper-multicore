@@ -31,8 +31,8 @@ from hyper_multicore.experimental import (
     PhaseScheduleOptions, VectorScheduleOptions,
 )
 from hyper_multicore.modules.mega_moe import preset
-from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
-from hyper_multicore.modules.mega_moe.backends.mxfp8.shared_expert import prepare_shared_tilings
+from hyper_multicore.modules.mega_moe.indexed.graph import build_mxfp8_runtime
+from hyper_multicore.modules.mega_moe.indexed.shared_expert import prepare_shared_tilings
 from hyper_multicore.modules.mega_moe.schedule import (
     describe_schedule_policy, explain_schedule, list_schedule_policies, validate_schedule_options,
 )
@@ -158,7 +158,7 @@ def test_preset_is_cached_outside_forward(monkeypatch):
         closing(MegaMoeExperts(**model, preset="aiv_bound")),
         patch.object(layer, "_prepare_invocation", return_value=nullcontext((None, None, None, None))),
         patch.object(layer._backend, "forward"),
-        patch("hyper_multicore.modules.mega_moe.module.resolve_preset", side_effect=AssertionError),
+        patch("hyper_multicore.modules.mega_moe.configuration.resolve_preset", side_effect=AssertionError),
     ):
         assert preset._load_preset.cache_info().misses == 1
         for _ in range(3):
@@ -175,7 +175,7 @@ def test_swiglu_grad_quant_rejects_bf16_math():
     """The new placement is supported for whole-expert MXFP8 backward only."""
     options = MegaMoeSchedulerOptions(backward=PhaseScheduleOptions(
         vector=VectorScheduleOptions(comm_aiv_work_sharing="swiglu_grad_quant")))
-    with pytest.raises(ValueError, match="requires MXFP8 backward"):
+    with pytest.raises(ValueError, match="requires staged backward"):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2,
                        tuning_options=MegaMoeTuningOptions(scheduler=options))
 
@@ -199,6 +199,27 @@ def test_phase_schedule_separates_resources_and_lifecycle(monkeypatch):
     before = resources.lifecycle_signature()
     resources.spec = replace(resources.spec, backward_schedule=phase)
     assert resources.lifecycle_signature() != before
+
+
+def test_replay_receive_participates_in_allocation_identity():
+    """All ranks must bind the same symmetric receive planes before the first allocation."""
+    resources = _MegaMoeExecutionResources.__new__(_MegaMoeExecutionResources)
+    resources.placement = None
+    resources.spec = MegaMoeSpec(128, 512, 128, 4, 2, None, 1024, 2, None, 0, 4)
+    before = resources.lifecycle_signature()
+    resources.spec = replace(resources.spec, separate_replay_receive=True)
+    assert resources.lifecycle_signature() != before
+    votes = []
+
+    def gather(output: list, value: tuple, **_kwargs: object) -> None:
+        """Model the peer retaining the first allocation specification."""
+        votes.append(value)
+        output[:] = [value, votes[0]]
+
+    with patch("hyper_multicore.modules.mega_moe.resources.dist.all_gather_object", side_effect=gather):
+        resources._agree_distributed_configuration(({},), True, None)
+        with pytest.raises(ValueError, match="configurations differ"):
+            resources._agree_distributed_configuration(({"separate_replay_receive": True},), True, None)
 
 
 @pytest.mark.parametrize("dispatch", ["push", "pull"])
@@ -269,25 +290,26 @@ def test_phase_order_isolation(direction, role):
 
 @pytest.mark.parametrize('dispatch_mode', ['pull', 'push'])
 @pytest.mark.parametrize('top_k', [512, 513])
-def test_mxfp8_preweight_rejects_unsupported_output_restore_before_binding(dispatch_mode, top_k, monkeypatch):
+@pytest.mark.parametrize('preweight', [True, False])
+def test_mxfp8_output_restore_limit_before_binding(dispatch_mode, top_k, preweight, monkeypatch):
     """Check both indexed directions at the output restoration limit."""
     monkeypatch.setenv("HYPER_MULTICORE_SHMEM_DATA_ENGINE", "mte_udma")
     options = {
         "hidden_size": 64, "intermediate_size": 64, "num_experts": 640, "top_k": top_k, "precision": "mxfp8",
-        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=True),
+        "numerics_options": MegaMoeNumericsOptions(apply_probs_before_fc2=preweight),
         "recompute_options": MegaMoeRecomputeOptions(permute=True),
         "tuning_options": MegaMoeTuningOptions(
             dispatch_mode=None if dispatch_mode == 'pull' else 'push',
-            forward_dispatch_dtype='bf16' if dispatch_mode == 'pull' else 'mxfp8',
+            forward_dispatch_dtype='bf16' if not preweight or dispatch_mode == 'pull' else 'mxfp8',
         ),
     }
-    if top_k == 513:
+    if preweight and top_k == 513:
         with pytest.raises(ValueError, match="top_k <= 512 for output restoration"):
             MegaMoeExperts(**options)
     else:
         layer = MegaMoeExperts(**options)
         try:
-            assert layer._resource_group.specification['fuse_token_unpermute']
+            assert layer._resource_group.specification['fuse_token_unpermute'] is preweight
         finally:
             layer.close()
 
@@ -396,8 +418,8 @@ def test_permutation_fusion_has_no_public_toggle(name):
 @pytest.mark.parametrize('mode, dtype, before_fc2, replay, engine, error', [
     ('pull', 'bf16', False, False, 'mte', None),
     ('push', 'bf16', True, False, 'mte_udma', None),
-    ('push', 'bf16', True, True, 'mte', 'indexed MXFP8'),
-    ('push', 'bf16', False, True, 'mte_udma', 'indexed MXFP8'),
+    ('push', 'bf16', True, True, 'mte', 'indexed Push'),
+    ('push', 'bf16', False, True, 'mte_udma', 'indexed Push'),
     ('pull', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', True, True, 'mte_udma', None),
     ('push', 'mxfp8', False, True, 'mte_udma', 'requires MXFP8'),
@@ -460,20 +482,35 @@ def test_backward_dispatch_dtype_configuration(monkeypatch, mode, forward, backw
         layer.close()
 
 
-@pytest.mark.parametrize('forward,backward,replay,policy,error', [
-    ('mxfp8', 'bf16', 'mxfp8', 'two_expert_pipeline', 'input replay requires permute=True'),
-    ('mxfp8', 'bf16', 'bf16', 'token_wave', 'token_wave with MXFP8'),
-    ('bf16', 'mxfp8', 'bf16', 'token_wave', 'token_wave with MXFP8'),
-])
-def test_invalid_transport_without_input_replay(monkeypatch, forward, backward, replay, policy, error):
-    """Reject replay-only formats or unsupported wave combinations before binding."""
+@pytest.mark.parametrize('policy', ['two_expert_pipeline', 'token_wave'])
+def test_invalid_transport_without_input_replay(monkeypatch, policy):
+    """A requested MX input replay requires permutation recomputation."""
     monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
-    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype=forward,
-                                  backward_dispatch_dtype=backward, input_replay_dtype=replay,
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', forward_dispatch_dtype='mxfp8',
+                                  backward_dispatch_dtype='bf16', input_replay_dtype='mxfp8',
                                   scheduler=MegaMoeSchedulerOptions(policy=policy))
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match="input replay requires permute=True"):
         MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
                        numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
+
+
+@pytest.mark.parametrize('mode', ['push', 'pull'])
+@pytest.mark.parametrize('forward,backward', [('mxfp8', 'bf16'), ('bf16', 'mxfp8'), ('bf16', 'bf16')])
+def test_wave_transport_independent_of_replay(monkeypatch, mode, forward, backward):
+    """A Wave can save columns and choose each indexed transport precision independently."""
+    monkeypatch.setenv('HYPER_MULTICORE_SHMEM_DATA_ENGINE', 'mte_udma')
+    tuning = MegaMoeTuningOptions(dispatch_mode=mode, forward_dispatch_dtype=forward,
+                                  backward_dispatch_dtype=backward,
+                                  scheduler=MegaMoeSchedulerOptions(policy='token_wave'))
+    layer = MegaMoeExperts(hidden_size=512, intermediate_size=128, num_experts=4, top_k=2, precision='mxfp8',
+                           numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=True), tuning_options=tuning)
+    try:
+        spec = layer._resource_group.specification
+        assert spec['fuse_token_permute'] and spec['compute_split'] == 256
+        assert (spec['forward_dispatch_dtype'], spec['backward_dispatch_dtype']) == (forward, backward)
+        assert not spec['recompute'].permute
+    finally:
+        layer.close()
 
 
 @pytest.mark.parametrize('forward,replay,error', [
@@ -521,7 +558,7 @@ def test_token_wave_normalizes_compute_split(split, expected):
 @pytest.mark.parametrize('tuning, match', [
     (MegaMoeTuningOptions(compute_split=256), 'requires MegaMoE policy'),
     (MegaMoeTuningOptions(dispatch_mode='push', scheduler=MegaMoeSchedulerOptions(policy='token_wave')),
-     'requires MXFP8 Pull'),
+     'requires staged Pull'),
     (MegaMoeTuningOptions(dispatch_mode='pull', compute_split=384,
                           scheduler=MegaMoeSchedulerOptions(policy='token_wave')), '256 or 512'),
     (MegaMoeTuningOptions(dispatch_mode='pull', scheduler=MegaMoeSchedulerOptions(

@@ -16,7 +16,8 @@ class RoutingProbabilityTile {
  public:
   __aicore__ inline RoutingProbabilityTile() {}
 
-  __aicore__ inline void Forward(GM_ADDR output, GM_ADDR probs, uint32_t rows, uint32_t width) {
+  __aicore__ inline void Forward(GM_ADDR output, GM_ADDR probs, uint32_t rows, uint32_t width,
+                                 GM_ADDR saved = nullptr) {
     InitBuffers(false);
     BeginChunk();
     Load(probabilities.Get<float>(), probs, rows, true);
@@ -35,6 +36,14 @@ class RoutingProbabilityTile {
       auto fp32 = values.Get<float>();
       GM_ADDR address = output + static_cast<int64_t>(start) * sizeof(T);
       Load(data, address, count);
+      if (saved) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID3);
+        AscendC::GlobalTensor<T> saved_global;
+        saved_global.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(saved + static_cast<int64_t>(start) * sizeof(T)));
+        AscendC::DataCopyExtParams copy{1, count * static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+        DataCopyPad(saved_global, data, copy);
+      }
       Cast(fp32, data, AscendC::RoundMode::CAST_NONE, count);
       AscendC::PipeBarrier<PIPE_V>();
       for (uint32_t cursor = 0; cursor < count;) {
@@ -45,6 +54,10 @@ class RoutingProbabilityTile {
         cursor += segment;
       }
       AscendC::PipeBarrier<PIPE_V>();
+      if (saved) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+      }
       Cast(data, fp32, AscendC::RoundMode::CAST_RINT, count);
       Store(address, data, count);
       start += count;

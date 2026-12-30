@@ -34,7 +34,7 @@ def moon_receive_rows(mean_bound: int, home: int, factor: float | None) -> int:
 
 @dataclass(frozen=True)
 class MoonEPPlanner:
-    """Select MoonEP balancing, physical slot order and ordered Top8 reductions.
+    """Select MoonEP balancing, physical slot order and ordered Top-K reductions.
 
     Uses only MegaMoE's device planner and transport. Each rank reserves one
     guest slot per home expert. Bounded routing covers the balance tolerance
@@ -51,5 +51,6 @@ class MoonEPPlanner:
     def validate(spec: dict) -> None:
         """Check the numerical contract for matching MoonEP outputs and dX."""
         width = spec["hidden_size"]
-        if spec["top_k"] != 8 or not spec["apply_probs_before_fc2"] or width > 5120 or width % 64:
-            raise ValueError("MoonEPPlanner requires Top8, FC2 preweighting and 64-aligned hidden_size <= 5120")
+        if not 1 <= spec["top_k"] <= 512 or not spec["apply_probs_before_fc2"] or width <= 0 or width % 64:
+            raise ValueError(
+                "MoonEPPlanner requires Top-K in [1, 512], FC2 preweighting and positive 64-aligned hidden_size")

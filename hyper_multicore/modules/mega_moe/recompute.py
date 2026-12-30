@@ -21,12 +21,14 @@ from typing import Literal
 class MegaMoeRecomputeOptions:
     """Discard routed input/activation axes or shared activation axes until backward.
 
-    Permute recompute repeats token expansion, Dispatch and input column quantization.
-    Activation recompute repeats SwiGLU and quantization from retained FC1 output.
-    Routed replay does not run FC1/FC2. The shared mode selects retained activations
-    (none), SwiGLU and quantization replay (activation), or shared FC1 and activation
-    replay (full). Full uses the current forward weight axis. No replay retains a
-    forward physical weight view.
+    Routed experts can replay the input permutation and Dispatch, the
+    activation from retained FC1 output, or both. Replay preserves the forward
+    route and does not rerun the routed FC1 or FC2. MXFP8 also regenerates
+    the corresponding quantized axes.
+
+    For a fused MXFP8 shared expert, retain activations ("none"), recompute
+    SwiGLU and quantization ("activation"), or recompute FC1 and activation
+    ("full"). Full replay requires the current forward FC1 weight axis.
     """
     permute: bool = False
     activation: bool = False

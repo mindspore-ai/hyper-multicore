@@ -25,6 +25,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import torch
 
 from hyper_multicore.modules.mega_moe import route as route_module
+from hyper_multicore.modules.mega_moe.hot_replica.device_route import DevicePlacement
 from hyper_multicore.modules.mega_moe.route import (
     _HOST_DESCRIPTOR_MAX_COUNTS,
     _HOST_ROUTE_CACHE_ENTRIES,
@@ -55,6 +56,34 @@ from tests.common.mark_utils import arg_mark
 
 class TestMegaMoeRoute(unittest.TestCase):
     """Validate trusted Router counts and bounded capacity without hardware."""
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_push_capacity_override(self) -> None:
+        """Restrict only the current invocation and retain the physical workspace size."""
+        spec = SimpleNamespace(ep_size=16, rank_id=0, hidden_size=128, route_mode="bounded",
+                               device_route_token_bound=256, max_receive_rows=4096,
+                               fuse_token_permute=False, dispatch_mode="push")
+        placement = SimpleNamespace(route_spec=spec, parent=Mock())
+        placement.parent.route_spec.return_value.receive_capacity = 4096
+        planner = Mock(width=2)
+
+        def geometry(limit: int | None = None) -> tuple:
+            """Run the device-independent sizing phase without allocating a workspace."""
+            # pylint: disable-next=protected-access
+            return DevicePlacement._plan_geometry(placement, planner, None, False, False, None, limit=limit)[-1]
+
+        sizes = geometry(2048)
+        self.assertEqual((sizes.capacity, sizes.maximum), (2048, 4096))
+        planner.prepare.assert_called_with(None, 0, 128, False, limit=2048)
+        for bound, fused, mode in ((0, False, "push"), (4097, False, "push"),
+                                   (2048, True, "push"), (2048, False, "pull")):
+            spec.fuse_token_permute, spec.dispatch_mode = fused, mode
+            with self.assertRaisesRegex(ValueError, "receive bound"):
+                geometry(bound)
+        spec.dispatch_mode = "push"
+        self.assertEqual(geometry().capacity, 4096)
+        planner.prepare.assert_called_with(None, 0, 128, False, limit=None)
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
@@ -424,34 +453,6 @@ class TestMegaMoeRoute(unittest.TestCase):
             torch.equal(computed, expected),
             f"computed counts mismatch: expected={expected}, got={computed}",
         )
-
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
-    def test_placed_push_counts_before_materializing_full_width_rows(self) -> None:
-        """Use the single-column metadata launch only when placement is enabled."""
-        spec = replace(self._spec(ep_size=1), auto_tokens=True)
-        hidden = torch.empty((2, 4), dtype=torch.bfloat16)
-        ids = torch.tensor([[0, 1], [0, 2]], dtype=torch.int32)
-        mapping = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
-        counts = torch.tensor([2, 1, 1, 0], dtype=torch.int32)
-        vendor = Mock()
-        vendor.npu_moe_init_routing_v2.return_value = (torch.empty((4, 1)), mapping, counts, None)
-        with (
-            patch.object(route_module, "_can_fuse_count", return_value=True),
-            patch.object(route_module, "load_torch_npu", return_value=vendor),
-            patch.object(route_module, "_stage_dynamic_permutation") as stage,
-            patch.object(route_module, "_prepare_placed_route") as place,
-        ):
-            route = _prepare_dynamic_route(
-                hidden, ids, ids.flatten(), spec, None, None, 0, select_placement=Mock(),
-            )
-
-        self.assertIs(route, place.return_value)
-        self.assertIsNone(place.call_args.args[4])
-        self.assertIs(place.call_args.args[5], counts)
-        torch.testing.assert_close(place.call_args.kwargs["inverse"], mapping)
-        self.assertEqual(vendor.npu_moe_init_routing_v2.call_args.args[0].shape, (2, 1))
-        stage.assert_not_called()
 
     @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
