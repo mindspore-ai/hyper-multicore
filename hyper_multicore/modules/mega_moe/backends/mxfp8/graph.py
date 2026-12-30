@@ -34,6 +34,7 @@ from hyper_multicore.tasks.swiglu_mxfp8 import Mxfp8SwiGLUFillConfig
 from hyper_multicore.tasks.utils import add_dynamic_data, add_terminate, advance_tsv_vector_only
 from ...spec import MegaMoeSpec, expert_event_layout
 from .indexed_queues import restore_worker_count
+from .adaptive_credits import apply_adaptive_row_credits
 from .backward_epilogue import append_epilogue_tasks, describe_epilogue
 from .launch_contract import INDEXED_INPUT_REPLAY, ROUTE_OPERANDS, MxRowPlan, replay_operands
 from .probability import probability_positions, declare_mx_probability_transport
@@ -767,6 +768,9 @@ def _lower_mx_graph_queues(cfg, graph, spec, forward, cube_path, weight_stages, 
                                   shared_output_event=shared_restore_event,
                                   vector_epilogue=vector_epilogue, wave_transfers=replay_gets,
                                   shared_ready_depth=8 if shared_tiles else 1)
+    # Derive transport credits from the emitted graph. Unsupported layouts are
+    # deliberately left unchanged by the conservative helper.
+    apply_adaptive_row_credits(cfg, graph, spec, forward=forward)
     return cfg
 
 
