@@ -443,6 +443,29 @@ def test_device_binding_failure_joins_the_configuration_vote():
     heap.assert_not_called()
 
 
+@pytest.mark.parametrize("device", [False, True])
+def test_initial_heap_only_includes_mandatory_replica_banks(device):
+    """A home-only host route must be able to start with just the ordinary workspace."""
+    options = {"host_replica_planner": not device, "device_replica_planner": device}
+    spec = SimpleNamespace(local_num_tokens=128, ep_size=2, ep_group=object(), architecture=2201,
+                           graph_kind="classic", precision="bf16", device_replica_planner=device, dispatch_mode="push")
+    owner = resource_module._MegaMoeExecutionResources
+    manager = Mock()
+    manager.reserve.side_effect = RuntimeError("heap admission")
+    with (
+        patch.object(resource_module, "_bind_device", return_value=spec),
+        patch.object(owner, "_validate_distributed_configuration", return_value=True),
+        patch.object(resource_module, "_require_bf16", return_value=False),
+        patch.object(resource_module._collective, "exchange", side_effect=lambda local, **kwargs: [local, local]),
+        patch.object(resource_module, "_get_heap_manager", return_value=manager),
+        patch.object(resource_module, "_workspace_layout", return_value=object()),
+        patch.object(resource_module.DeviceBF16Placement, "initial_bank_bytes", return_value=4096),
+        pytest.raises(RuntimeError, match="heap admission"),
+    ):
+        owner(options, torch.empty(1, 1), expert_weight_layout="EIO", shared=False, active_specifications=(options,))
+    assert manager.reserve.call_args.kwargs["initial_bank_bytes"] == (4096 if device else 0)
+
+
 @pytest.mark.parametrize("stage", ["manager", "bank", "layout"])
 def test_replica_workspace_failure_joins_capability_vote(stage):
     """Do not let peers enter a Heap collective after local sizing fails."""

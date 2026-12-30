@@ -304,7 +304,8 @@ class _MegaMoeExecutionResources:
             """Calculate the rank's layout before voting on the shared reservation."""
             nonlocal reservations, bank_bytes
             self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
-            if self.spec.device_replica_planner or specification.get("host_replica_planner"):
+            # A host plan may stay home-only. Its first actual placement reserves the bank with the workspace.
+            if self.spec.device_replica_planner:
                 bank_bytes = device_class.initial_bank_bytes(self, tensor, specification)
             needs_udma = any(item.get("fuse_token_permute") and item.get("precision") != "bf16"
                              for item in active_specifications)
