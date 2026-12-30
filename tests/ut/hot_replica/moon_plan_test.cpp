@@ -21,14 +21,24 @@ static void Check(int peers, std::vector<int> totals, const std::vector<int>& ex
     hyper_multicore::moe_route::MoonEPPlan<Array> plan{
         {totals.data()}, {retained.data()}, {cursor.data()}, {balance.data()}, {donor.data()}, {quota.data()},
         {{ids.data()}, {begin.data()}, {end.data()}, peers, home, home}};
-    assert(plan.Build(std::accumulate(totals.begin(), totals.end(), 0), {edges.data()}) == reachable);
+    const int rows = std::accumulate(totals.begin(), totals.end(), 0);
+    assert(plan.Build(rows, {edges.data()}) == reachable);
     if (!reachable) return;
     assert(ids == expected && totals == cursor);
-    for (int i = 0; i < n; ++i) {
-        if (ids[i] >= 0) {
-            assert(begin[i] == first && end[i] == last);
-            return;
+    bool checked_first = false;
+    for (int rank = 0; rank < peers; ++rank) {
+        int received = 0;
+        for (int i = rank * home; i < (rank + 1) * home; ++i) {
+            received += retained[i];
+            if (ids[i] < 0) continue;
+            assert(0 <= begin[i] && begin[i] < end[i] && end[i] <= totals[ids[i]]);
+            received += end[i] - begin[i];
+            if (!checked_first) {
+                assert(begin[i] == first && end[i] == last);
+                checked_first = true;
+            }
         }
+        assert(received == rows / peers + (rank < rows % peers));
     }
 }
 
@@ -57,19 +67,22 @@ int main() {
     // Full receiver quota makes rank 1 a donor and then a receiver.
     // Tied donor ranks prefer rank 1. Equal-size slots prefer the higher expert.
     Check(3, {0, 0, 0, 4, 4, 4, 4, 4, 4}, {4, 3, -1, 6, -1, -1, -1, -1, -1}, 0, 4);
-    Check(2, {10, 10, 990, 590}, {2, -1, -1, -1}, 0, 768);
-    Check(2, {990, 590, 10, 10}, {-1, -1, 0, -1}, 192, 990);
+    Check(2, {10, 10, 990, 590}, {2, -1, -1, -1}, 0, 780);
+    Check(2, {990, 590, 10, 10}, {-1, -1, 0, -1}, 210, 990);
     Check(2, {990, 590, 10, 10}, {}, 0, 0, false);
-    // Within the large-input tolerance, keep the original ownership.
-    Check(2, {501, 399, 300, 400}, {-1, -1, -1, -1}, 0, 0);
-    // At 1152 rows per rank, rank 15 can retain the full 384-row tolerance
-    // plus six 63-row cuts rounded to zero. Its 1914 rows attain the bound.
+    // Small imbalances also move rows, even below one column block.
+    Check(2, {501, 399, 300, 400}, {-1, -1, 0, -1}, 401, 501);
+    Check(2, {400, 399, 401, 400}, {2, -1, -1, -1}, 0, 1);
+    Check(2, {400, 400, 400, 400}, {-1, -1, -1, -1}, 0, 0);
+    // The same donor supplies fifteen receivers in sub-block intervals.
     std::vector<int> peak(16 * 6, 192);
     for (int rank = 0; rank < 15; ++rank) {
         peak[rank * 6] -= rank < 6 ? 63 : (rank < 12 ? 43 : 42);
     }
     std::fill(peak.end() - 6, peak.end(), 319);
-    Check(16, peak, std::vector<int>(peak.size(), -1), 0, 0);
+    std::vector<int> borrowed(peak.size(), -1);
+    for (int rank = 0; rank < 15; ++rank) borrowed[rank * 6] = 90 + rank % 6;
+    Check(16, peak, borrowed, 0, 63);
     // Small inputs retain exact cuts and give the first rank the remainder.
     Check(2, {2, 1, 0, 0}, {-1, -1, 0, -1}, 1, 2);
 }
