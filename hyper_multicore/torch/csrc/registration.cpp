@@ -33,6 +33,7 @@ TORCH_LIBRARY(hyper_multicore, m) {
   m.def("mega_moe_transport_version() -> int", []() -> int64_t { return 2; });
   m.def("worker_queue_layout_version() -> int", []() -> int64_t { return 5; });
   // -------------------------------------------------------------------------
+#ifdef HMC_MOE_BF16
   // mega_moe: MoE-FFN forward operator (wraps aclnnHyperMegaMoe)
   //
   // Output buffers written in-place:
@@ -117,4 +118,5 @@ TORCH_LIBRARY(hyper_multicore, m) {
     "  int hidden_size,"
     "  int seq_size"
     ") -> (Tensor(a!), Tensor(b!), Tensor(c!), Tensor(d!), Tensor(a!), Tensor(f!), Tensor(g!), Tensor(h!))");
+#endif
 }

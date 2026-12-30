@@ -64,69 +64,79 @@ find_library(ASCENDC_HOST_RUNTIME ascendc_runtime
 if(NOT HP_MULTICORE_NPU_ARCHS)
     message(FATAL_ERROR "HP_MULTICORE_NPU_ARCHS must come from the build SoC selection")
 endif()
-set(UTILITY_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/utilities.asc")
-set(UTILITY_OBJECTS)
-foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
-    if(NOT utility_arch MATCHES "^(2201|3510)$")
-        message(FATAL_ERROR "Unsupported MoE utility architecture ${utility_arch}")
-    endif()
-    set(utility_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_utilities_${utility_arch}.o")
-    set(route_sort_options)
-    set(route_sort_dependencies)
-    if(utility_arch STREQUAL "3510")
-        if(NOT EXISTS "${HP_ROUTE_SORT_HEADERS}/moe_init_routing_v2")
-            message(FATAL_ERROR "Missing assembled Ascend950 route sort headers")
+function(hp_add_moe_utilities target)
+    set(UTILITY_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/utilities.asc")
+    set(UTILITY_OBJECTS)
+    foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
+        if(NOT utility_arch MATCHES "^(2201|3510)$")
+            message(FATAL_ERROR "Unsupported MoE utility architecture ${utility_arch}")
         endif()
-        list(APPEND route_sort_options -DHMC_MX_INDEXED_ROUTE=1
-            "-I${HP_ROUTE_SORT_HEADERS}" "-I${HP_ROUTE_SORT_HEADERS}/shared/common/include")
-        file(GLOB_RECURSE route_sort_dependencies CONFIGURE_DEPENDS "${HP_ROUTE_SORT_HEADERS}/*.h")
-        list(APPEND route_sort_dependencies
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/expert_order.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h")
-    endif()
-    add_custom_command(OUTPUT "${utility_object}"
-        COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}" --cce-auto-sync=off
-            "-DHMC_UTILITY_SUFFIX=_arch${utility_arch}" "-DHMC_UTILITY_ARCH=${utility_arch}"
-            -std=c++17 -O2 -fPIC -c "${UTILITY_SOURCE}"
-            -o "${utility_object}"
-            "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include"
-            "-I${CANN_ROOT}/asc/include/interface" "-I${CANN_ROOT}/asc/include/utils"
-            "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
-            "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
-            ${route_sort_options}
-        DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_validation.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/guest_bands.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_cuts.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/mx_top8.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"
-            "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_validation.h" VERBATIM)
-    set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    list(APPEND UTILITY_OBJECTS "${utility_object}")
-endforeach()
+        if(utility_arch STREQUAL "2201" AND NOT "hyper_mega_moe" IN_LIST HP_OPERATORS)
+            continue()
+        endif()
+        set(utility_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_utilities_${utility_arch}.o")
+        set(route_sort_options)
+        set(route_sort_dependencies)
+        if(utility_arch STREQUAL "3510")
+            if(NOT EXISTS "${HP_ROUTE_SORT_HEADERS}/moe_init_routing_v2")
+                message(FATAL_ERROR "Missing assembled Ascend950 route sort headers")
+            endif()
+            list(APPEND route_sort_options -DHMC_MX_INDEXED_ROUTE=1
+                "-I${HP_ROUTE_SORT_HEADERS}" "-I${HP_ROUTE_SORT_HEADERS}/shared/common/include")
+            file(GLOB_RECURSE route_sort_dependencies CONFIGURE_DEPENDS "${HP_ROUTE_SORT_HEADERS}/*.h")
+            list(APPEND route_sort_dependencies
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/route_indices.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/expert_order.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/indexed_route_record.h")
+        endif()
+        add_custom_command(OUTPUT "${utility_object}"
+            COMMAND "${ASCEND_BISHENG}" -x asc "--npu-arch=dav-${utility_arch}" --cce-auto-sync=off
+                "-DHMC_UTILITY_SUFFIX=_arch${utility_arch}" "-DHMC_UTILITY_ARCH=${utility_arch}"
+                -std=c++17 -O2 -fPIC -c "${UTILITY_SOURCE}"
+                -o "${utility_object}"
+                "-I${CANN_ROOT}/asc" "-I${CANN_ROOT}/asc/include"
+                "-I${CANN_ROOT}/asc/include/interface" "-I${CANN_ROOT}/asc/include/utils"
+                "-I${CANN_ROOT}/asc/impl" "-I${CANN_ROOT}/include"
+                "-I${CANN_ROOT}/include/runtime" "-I${CANN_ROOT}/pkg_inc" "-I${CANN_ROOT}/pkg_inc/runtime"
+                ${route_sort_options}
+            DEPENDS "${UTILITY_SOURCE}" ${route_sort_dependencies}
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_validation.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/guest_bands.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_cuts.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/replica_capacity.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/home_prefix.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_row_wave.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/adapters/arch35/mx_top8.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/contracts/mx_token_wave.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_metadata.h"
+                "${CMAKE_CURRENT_LIST_DIR}/../ops/common/mega_moe/route_validation.h" VERBATIM)
+        set_source_files_properties("${utility_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        list(APPEND UTILITY_OBJECTS "${utility_object}")
+        target_compile_definitions(${target} PRIVATE "HMC_UTILITY_ARCH${utility_arch}=1")
+    endforeach()
+    target_sources(${target} PRIVATE csrc/mega_moe_utilities.cpp ${UTILITY_OBJECTS})
+endfunction()
 
-add_library(hyper_multicore_torch SHARED
-    csrc/mega_moe_utilities.cpp
-    ${UTILITY_OBJECTS}
-    csrc/registration.cpp
-    csrc/registration_mhc.cpp
-    csrc/mega_mhc.cpp
-    csrc/mega_moe.cpp
-    csrc/mega_moe_grad.cpp
-    csrc/moe_token_permute_grad.cpp
-    csrc/moe_token_permute_out.cpp
-    csrc/mega_moe_unpermute.cpp
-    csrc/mega_gate_registration.cpp
-    csrc/mega_gate.cpp
-    csrc/mega_moe_mxfp8.cpp)
-foreach(utility_arch IN LISTS HP_MULTICORE_NPU_ARCHS)
-    target_compile_definitions(hyper_multicore_torch PRIVATE "HMC_UTILITY_ARCH${utility_arch}=1")
-endforeach()
+add_library(hyper_multicore_torch SHARED)
+if("hyper_mega_moe" IN_LIST HP_OPERATORS OR "hyper_mega_moe_mxfp8" IN_LIST HP_OPERATORS)
+    hp_add_moe_utilities(hyper_multicore_torch)
+    target_sources(hyper_multicore_torch PRIVATE
+        csrc/registration.cpp csrc/moe_token_permute_grad.cpp
+        csrc/moe_token_permute_out.cpp csrc/mega_moe_unpermute.cpp)
+endif()
+if("hyper_mega_moe" IN_LIST HP_OPERATORS)
+    target_compile_definitions(hyper_multicore_torch PRIVATE HMC_MOE_BF16=1)
+    target_sources(hyper_multicore_torch PRIVATE csrc/mega_moe.cpp csrc/mega_moe_grad.cpp)
+endif()
+if("hyper_mega_moe_mxfp8" IN_LIST HP_OPERATORS)
+    target_sources(hyper_multicore_torch PRIVATE csrc/mega_moe_mxfp8.cpp)
+endif()
+if("hyper_mega_mhc" IN_LIST HP_OPERATORS)
+    target_sources(hyper_multicore_torch PRIVATE csrc/registration_mhc.cpp csrc/mega_mhc.cpp)
+endif()
+if("hyper_mega_gate_route" IN_LIST HP_OPERATORS)
+    target_sources(hyper_multicore_torch PRIVATE csrc/mega_gate_registration.cpp csrc/mega_gate.cpp)
+endif()
 hp_apply_torch_cxx_standard(
     hyper_multicore_torch "${TORCH_CXX_STANDARD}")
 # Match the active op-plugin compatibility headers.

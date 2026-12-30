@@ -15,6 +15,7 @@
 """One local developer vendor snapshot per device architecture; never cache framework adapters."""
 
 import argparse
+from collections.abc import Iterator
 import hashlib
 import json
 import os
@@ -46,7 +47,7 @@ SOURCE_TREES = (
 ENVIRONMENT = (
     "PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "ASCEND_HOME_PATH", "CC", "CXX", "CFLAGS", "CXXFLAGS",
     "CPPFLAGS", "LDFLAGS", "CMAKE_BUILD_TYPE", "CMAKE_GENERATOR", "CMAKE_PREFIX_PATH",
-    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
+    "HP_OPERATORS", "CMAKE_TOOLCHAIN_FILE", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
 )
 
 
@@ -74,10 +75,27 @@ def tree_files(root: Path) -> dict:
     return files
 
 
+def source_files(root: Path) -> Iterator[Path]:
+    """Reject directory links that pathlib cannot walk as part of the source tree."""
+    if root.is_symlink():
+        raise ValueError(f"Cannot fingerprint a linked source tree: {root}")
+    for path in root.rglob("*"):
+        if path.is_symlink() and not path.is_file():
+            raise ValueError(f"Cannot fingerprint a linked source directory: {path}")
+        if path.is_file():
+            yield path
+
+
 def development_files(root: Path) -> dict:
     """Record SDK/source file contents and resolved symlink targets, including device headers."""
     return {str(p.relative_to(root)): {"path": str(p.resolve()), "sha256": sha256(p)}
-            for p in sorted(root.rglob("*")) if p.is_file()}
+            for p in source_files(root)}
+
+
+def check_toolchain(environment: dict) -> None:
+    """Custom toolchains can include arbitrary nested configuration files."""
+    if environment.get("CMAKE_TOOLCHAIN_FILE"):
+        raise ValueError("CMAKE_TOOLCHAIN_FILE is set, bypassing compiled snapshots")
 
 
 def tool_inputs(environment: dict) -> dict:
@@ -96,6 +114,7 @@ def tool_inputs(environment: dict) -> dict:
 
 def vendor_inputs(root: Path, sdk: Path, device_arch: str, environment: dict) -> dict:
     """A bounded local fingerprint, not certification of an arbitrary CANN installation."""
+    check_toolchain(environment)
     component = root / "hyper_multicore"
     cann = Path(environment["ASCEND_HOME_PATH"]).resolve()
     version = cann / "opp/version.info"

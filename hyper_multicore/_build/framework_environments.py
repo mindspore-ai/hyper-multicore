@@ -208,11 +208,14 @@ def environment_request(target: dict) -> dict:
 
 def python_identity() -> dict:
     """Identify compatible Python runtimes independently of patch and build metadata."""
+    soabi = sysconfig.get_config_var("SOABI")
+    if not soabi:
+        raise RuntimeError("The build interpreter did not report a Python SOABI")
     return {
         "implementation": sys.implementation.name,
         "version": list(sys.version_info[:2]),
         "cache_tag": sys.implementation.cache_tag,
-        "soabi": sysconfig.get_config_var("SOABI"),
+        "soabi": soabi,
         "arch": platform.machine(),
     }
 
@@ -224,13 +227,13 @@ def verify_python_identity(expected: dict) -> None:
         raise RuntimeError(f"Framework Python ABI changed: {actual!r} != {expected!r}")
 
 
-def environment_key(target: dict, base_python: Path) -> str:
+def environment_key(target: dict, base_python: Path, python_abi: dict | None = None) -> str:
     """Separate framework requests and Python ABIs without pinning Python patches."""
     return digest_json(
         {
             "schema": 3,
             "base_python": str(base_python.resolve()),
-            "python": python_identity(),
+            "python": python_abi or python_identity(),
             "request": environment_request(target),
         }
     )
@@ -292,11 +295,11 @@ def download_roots(target: dict, directory: Path, python: Path, run: Callable[..
 
 def prepare_environment(
     target: dict, native: Path, run: Callable[..., str | None], base_python: Path,
-    *, identity_probe: Callable[[Path, dict], list] | None = None,
+    *, identity_probe: Callable[[Path, dict], list] | None = None, python_abi: dict | None = None,
 ) -> Path:
     """Reuse an exact framework pair without requiring its historical download snapshot."""
     validate_target(target)
-    key = environment_key(target, base_python)
+    key = environment_key(target, base_python, python_abi)
     prefix = (f"cp{sys.version_info.major}{sys.version_info.minor}-{platform.machine()}"
               f"-torch{target['torch_release']}-pta{target['pta_build_version']}")
     directory = environment_directory(native) / f"{prefix}-{key[:20]}"

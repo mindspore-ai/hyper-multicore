@@ -184,18 +184,20 @@ function validate_multicore_vendor() {
     local -a libraries=()
     local -a artifacts=()
     local -a validation_socs=()
-    local -a required_symbols=(
-        aclnnHyperMegaMoe
-        aclnnHyperMegaMoeGetWorkspaceSize
-        aclnnHyperMegaMoeGrad
-        aclnnHyperMegaMoeGradGetWorkspaceSize
-        aclnnHyperMegaMhc
-        aclnnHyperMegaMhcGetWorkspaceSize
-        aclnnHyperMegaGateRoute
-        aclnnHyperMegaGateRouteGetWorkspaceSize
-        aclnnHyperMegaGateRouteGrad
-        aclnnHyperMegaGateRouteGradGetWorkspaceSize
-    )
+    local -a required_symbols=() operators=() selected=()
+    local base api
+    IFS=',' read -r -a selected <<< "${HP_OPERATORS:?Missing operator selection}"
+    for base in "${selected[@]}"; do
+        case "${base}" in
+            hyper_mega_moe) api=aclnnHyperMegaMoe ;;
+            hyper_mega_moe_mxfp8) api=aclnnHyperMegaMoeMxfp8 ;;
+            hyper_mega_mhc) api=aclnnHyperMegaMhc ;;
+            hyper_mega_gate_route) api=aclnnHyperMegaGateRoute ;;
+            *) fail "INVALID_SELECTION" "Unknown operator ${base}" 2 ;;
+        esac
+        required_symbols+=("${api}" "${api}GetWorkspaceSize" "${api}Grad" "${api}GradGetWorkspaceSize")
+        operators+=("${base}" "${base}_grad")
+    done
 
     if [[ -n "${build_log}" ]]; then
         validate_multicore_build_log "${build_log}"
@@ -232,8 +234,11 @@ function validate_multicore_vendor() {
         if [[ "${kernel_layout}" == "architecture" ]]; then
             read -r kernel_id _ <<< "$("${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/soc_selection.py" --groups "${soc}")"
         fi
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
+        for op_name in "${operators[@]}"; do
+            if [[ "${op_name}" == hyper_mega_moe_mxfp8* && "${soc}" != ascend950 ]]; then continue; fi
+            require_nonempty_artifact \
+                "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/${op_name}.json" \
+                "${soc} ${op_name} binary config"
             mapfile -t artifacts < <(
                 find "${vendor_root}/op_impl/ai_core/tbe/kernel/${kernel_id}/${op_name}" \
                     -maxdepth 1 -type f -name '*.o' -print 2>/dev/null
@@ -263,12 +268,6 @@ function validate_multicore_vendor() {
         require_nonempty_artifact \
             "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/binary_info_config.json" \
             "${soc} binary index"
-        for op_name in hyper_mega_moe hyper_mega_moe_grad hyper_mega_mhc hyper_mega_mhc_grad \
-                hyper_mega_gate_route hyper_mega_gate_route_grad; do
-            require_nonempty_artifact \
-                "${vendor_root}/op_impl/ai_core/tbe/kernel/config/${soc}/${op_name}.json" \
-                "${soc} ${op_name} binary config"
-        done
     done
 
     dynamic_section=$(readelf -d "${library}")
@@ -434,7 +433,7 @@ function prepare_common() {
     while read -r device_arch _; do
         DEPENDENCY_ARGS+=(--architecture "${device_arch}")
     done <<< "${ARCH_GROUPS}"
-    if [[ ",${SOC_LIST}," == *",ascend950,"* ]]; then
+    if [[ ",${SOC_LIST}," == *",ascend950,"* && "${HP_OPERATORS}" == *hyper_mega_moe* ]]; then
         DEPENDENCY_ARGS+=(--dependency ops_tensor)
     fi
     PREPARED_DEPENDENCIES=$("${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/prepare_dependencies.py" \
@@ -536,7 +535,8 @@ PYCONTEXT
                            --ops-nn-source "${HP_OPS_NN_SOURCE}"
                            --ops-transformer-source "${HP_OPS_TRANSFORMER_SOURCE}"
                            --work-dir "${ASSEMBLY_ROOT}")
-            if [[ "${device_arch}" == "arch35" ]]; then
+            ASSEMBLY_ARGS+=(--operators "${HP_OPERATORS}")
+            if [[ "${device_arch}" == "arch35" && "${HP_OPERATORS}" == *hyper_mega_moe* ]]; then
                 ASSEMBLY_ARGS+=(--ops-tensor-source "${HP_OPS_TENSOR_SOURCE}")
             fi
             "${PYTHON_BIN}" "${PROJECT_ROOT}/hyper_multicore/_build/assemble_multicore_source.py" \
@@ -554,6 +554,7 @@ PYCONTEXT
                     -DASCEND_COMPUTE_UNIT="${cann_soc}" \
                     -DHP_MULTICORE_REGISTERED_SOCS="${registered_socs//,/;}" \
                     -DASCEND_PYTHON_EXECUTABLE="${PYTHON_BIN}" \
+                    -DHP_OPERATORS="${HP_OPERATORS//,/;}" \
                     -DHP_MULTICORE_SOURCE_ROOT="${SOURCE_ROOT}" \
                     -DHP_SHMEM_SDK_ROOT="${SHMEM_INSTALL_ROOT}/shmem" \
                     -DHP_VENDOR_STAGE_ROOT="${VENDOR_STAGE_ROOT}"

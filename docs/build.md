@@ -206,6 +206,9 @@ bash hyper_multicore/build.sh --soc-list ascend910b --jobs 24
 | --- | --- | --- |
 | `--all` | 关闭 | 根入口遍历框架矩阵；关闭时使用当前 Torch/TorchNpu |
 | `--soc-list` | `ascend910b,ascend910_93,ascend950` | 选择目标 SoC，默认和全量构建均适用 |
+| `--ops` | 全部 | 与 `--soc-list` 组合，按[算子选择](#算子选择)生成当前框架的专用 wheel |
+| `--a5-megamoe` | 关闭 | 等价于 `--soc-list ascend950 --ops megamoe`，保留[原有用法](#ascend950-megamoe-源码构建) |
+| `--native-cache DIR` | 关闭 | 当前框架构建可跨工作树复用原生制品和锁定依赖，DIR 是仅本人可访问的绝对目录 |
 | `--jobs` | 根入口 Python 的 `os.cpu_count()` | 正整数编译预算，分配方式见[并行预算](#并行预算) |
 | `--tests on/off` | 默认构建为 `off`，全量构建为 `on` | 控制轻量构建源码检查，显式值覆盖默认值 |
 | `--clean` | 关闭 | 清除所选 vendor 缓存并重编，范围见[清理与保留规则](#清理与保留规则) |
@@ -270,7 +273,7 @@ bash build.sh --all --tests off
 | `--clean` | 执行相应阶段时清除所选 vendor 缓存并重编；保留 venv、依赖源码仓库和用户 pip 缓存 |
 | 成功全量构建后的环境回收 | 仅保留本次选定的框架环境，回收配置根目录中的其他受管环境；默认构建和提交前失败不执行此项回收 |
 
-SDK、ops 和框架适配库每次重建受管工作区，vendor 复用跨构建编译结果。
+未命中完整原生快照时，SDK、ops 和框架适配库重建受管工作区，vendor 仍可命中当前工作树的缓存。
 `--all --clean` 对全部配置目标执行完整重编。提交后的维护告警不要求重新编译有效制品。
 源码在构建和发布期间变化时拒绝提交；框架任务失败或收到 Ctrl-C/SIGTERM 时，停止领取新任务、终止活动进程组并归并日志。
 
@@ -310,6 +313,7 @@ bash build.sh --all --jobs 24
 变量未设置或为空时使用默认目录；不接受相对路径或未展开的 `~/...`，默认构建忽略此变量。
 环境的创建、复用和回收使用同一根目录，启动日志展示实际位置。
 环境身份区分基础解释器路径、Python 实现及主次版本、ABI（含 `SOABI`）、CPU 架构和框架安装请求。
+并行准备环境前统一获取有效的 Python ABI，目录名计算和解释器校验使用同一份记录。
 同一 ABI 下的 Python 补丁版本或解释器构建信息变化不触发环境重建。
 复用时检查实际解释器 ABI、Torch/PTA 准确版本及导入可用性；解释器失效或检查不通过时明确报错。
 更换根目录不迁移已有环境，也不查找旧目录；删除项目 `build/` 不会清理外部 venv。
@@ -341,6 +345,9 @@ pybind11 头文件使用 Torch 提供的版本，无需独立安装 `pybind11` P
 
 默认 wheel 的版本号包含 TorchNpu 版本标识，例如 `0.5.0+pt.2.12.0`。
 特殊字符或过长框架版本标识使用可读前缀和摘要，原文保存在 `build_info.json`。
+指定 `--ops` 或 `--a5-megamoe` 时，专用 wheel 写入 `dist/selected/`，使用开发版本号，例如
+`0.5.0.dev0+pt.2.12.0.post3.a5.megamoe`。即使放入同一目录，也不会匹配 `hyper-multicore==0.5.0`。
+请用专用 wheel 的完整路径安装。与其他构建一样，下一次构建会清空 `dist/`，需保留的包请先移出。
 全量 wheel 使用组件版本，例如 `hyper_multicore-0.5.0-cp310-cp310-manylinux_2_34_aarch64.whl`。
 Python ABI 和 CPU 架构由 wheel 标签约束。
 
@@ -431,7 +438,8 @@ flowchart TD
     C -->|默认构建| D["探测调用者 Torch/TorchNpu"]
     C -->|全量构建| E["按矩阵准备并验证框架 venv"]
     D --> F["调用者环境：编译公共资源；复用或生成 vendor"]
-    E --> F
+    C -->|全量构建| F
+    E --> G
     F --> G["选定框架环境：编译框架适配库、CTest 与加载检查"]
     G --> H["组装并校验 payload；按入口打包 wheel"]
     H --> I["发布制品并复核源码"]
@@ -440,12 +448,27 @@ flowchart TD
 
 ### native 源码与 vendor 摘要
 
-锁定的第三方 Git 仓库位于 `build/native/deps/`，只 fetch 缺失提交，已缓存提交不访问远端。
+锁定的第三方 Git 仓库默认位于 `build/native/deps/`。指定 `--native-cache DIR` 后使用 `DIR/deps/`。
+不同仓库最多同时准备三个，同一仓库串行写入。只 fetch 缺失提交，已缓存提交不访问远端。
 ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段，工作目录 HEAD 不决定版本。
 提交、tree、archive 和补丁按锁校验，补丁只应用于隔离源码副本。
 面向 `ascend950` 的 JSON 头文件同样从锁定提交导出，其记录参与 SDK 工具链身份。
 
-默认和全量构建共用 vendor 缓存，每个 CPU/设备架构组合保留一份。
+使用 `--native-cache DIR` 时，各个工作树可以共用一份原生制品。首次使用可传入尚不存在的目录。
+路径须为不含 `..` 和符号链接的绝对路径。已有目录须由当前用户持有且仅本人可访问（建议 `0700`）。
+构建器在清理制品前校验这些条件。不要与其他账号共享可执行制品。
+
+- 缓存区分算子范围、SoC、原生源码及构建脚本、依赖锁、工具链、Python 和所用框架身份。
+  工作树路径和 Git 提交号不会单独使原生快照失效。只改 MegaMoE 的 Python 实现或 preset 后仍可命中。
+- 命中时按清单校验内容及文件集合，在隔离目录复核原生库加载，用当前工作树重新组装并校验 wheel。
+  `build_info.json` 的 `native_cache.origin` 记录原生编译来源，顶层源码身份对应本次组包。
+- 未命中或文件损坏时回到编译流程。`--clean` 跳过原生快照和本地 vendor 快照，仍复用已核验的依赖。
+  要释放缓存空间，可在没有读写该目录的构建时移除自己指定的专用缓存目录。
+- 设置 `CMAKE_TOOLCHAIN_FILE` 时，自定义工具链可以继续引入其他配置，因此跳过原生和 vendor 快照的读取与发布。
+  源码摘要遇到目录符号链接或损坏的链接时，也跳过对应的快照，不影响锁定依赖源码的使用。
+- `--native-cache`、`--ops` 和 `--a5-megamoe` 仅用于当前框架构建，均不与 `--all` 组合。
+
+默认和全量构建共用本工作树的 vendor 缓存，每个 CPU/设备架构组合保留一份。
 摘要覆盖锁定源码及补丁、vendor 构建脚本、SDK 头文件和链接库、CANN 实际路径及版本、
 所选工具、调用者 Python 和参与缓存计算的环境变量；`--jobs` 不参与缓存身份。
 `shmem/ccsrc/cann/` 和 `shmem/ccsrc/data_plane/` 按目录整体取摘要，文件新增、删除或修改均触发重编，
@@ -462,7 +485,13 @@ ops-transformer 的 GMM 和 MHC 共用仓库，按各自锁定提交导出片段
 
 每架构只编译一次 vendor kernel，按 SoC 生成注册信息；每组框架编译一份 Torch 库及所选架构的 SHMEM binding。
 `--jobs` 是全局编译任务预算；SDK/ops 和单组框架适配库使用完整预算，多个框架或设备架构并行时共享预算。
-框架任务预算按执行槽分配，最终制品清单按矩阵配置顺序排列。
+全量构建在至少 2 个 jobs 时同时准备框架环境和编译公共资源。框架环境按每 4 个 jobs 一个并发槽准备，至少 1 个、最多 3 个。
+两路都成功后才编译适配库。环境验证和制品清单按矩阵顺序对应，某一路失败时取消其他在途任务。
+
+全量构建有至少 8 个 jobs 且需要编译 vendor 时，可从预算中分出 1 个 job 同时编译 HotReplica 设备库。
+设备库在独立目录完成校验，等 vendor 合并和校验完成后再移入对应架构目录。
+每组框架先编译共享的 Torch 库，该组有至少 4 个 jobs 时，两个架构平分该组预算，并行构建各自的 SHMEM 和 HotReplica 适配库。
+每个架构仍独立执行 CTest 和加载检查。
 具体调度见[构建控制器](../hyper_multicore/_build/build_controller.py)。
 
 ### 工作区与源码入口
@@ -493,11 +522,52 @@ SDK/ops、vendor 和 binding 的子工作区按设备架构隔离。
 | [command_runner.py](../hyper_multicore/_build/command_runner.py) | 工具进程、并发输出、取消及日志记录 |
 | [build_workspace.py](../hyper_multicore/_build/build_workspace.py) | 工作区归属、构建锁、日志和正式输出生命周期 |
 | [build_publication.py](../hyper_multicore/_build/build_publication.py) | 源码复核、制品校验及原子发布操作 |
+| [native_cache.py](../hyper_multicore/_build/native_cache.py) | 跨工作树原生制品校验与复用 |
 | [vendor_cache.py](../hyper_multicore/_build/vendor_cache.py) | vendor 输入摘要与共享快照 |
 | [prepare_dependencies.py](../hyper_multicore/_build/prepare_dependencies.py) | 锁定 native 源码获取与校验 |
 | [torch_compat.cmake](../hyper_multicore/cmake/torch_compat.cmake) | 从选定框架环境确定头文件、C++ 标准及 ABI |
 
+## 算子选择
+
+从仓库根目录构建时，用 `--soc-list` 选择产品系列，用 `--ops` 选择算子。每个算子同时编译前向和反向，
+并保留所需的 SHMEM、Torch 适配和辅助库。未指定 `--ops` 和 `--a5-megamoe` 时沿用完整构建。
+
+| `--ops` 名称 | `ascend910b`、`ascend910_93`（arch22） | `ascend950`（arch35） |
+| --- | --- | --- |
+| `megamoe` | BF16 | BF16 和 MXFP8 |
+| `megamoe-bf16` | BF16 | BF16 |
+| `megamoe-mxfp8` | 不支持 | MXFP8 |
+| `megagate` | MegaGate | MegaGate |
+| `megamhc` | MegaMHC | MegaMHC |
+
+```bash
+# 只编译 Ascend 950 的 MXFP8 MegaMoE
+bash build.sh --soc-list ascend950 --ops megamoe-mxfp8 --jobs 80
+
+# 在 ascend910_93 上只编译 MegaGate 和 MegaMHC
+bash build.sh --soc-list ascend910_93 --ops megagate,megamhc --jobs 80
+
+# 两种架构都编译 MegaGate，另为 ascend950 编译 MXFP8 MegaMoE
+bash build.sh --soc-list ascend910_93,ascend950 --ops megagate,megamoe-mxfp8 --jobs 80
+```
+
+多个名称用逗号分隔。空项、重复、未知名称和重叠选择（例如 `megamoe,megamoe-bf16`）会在清理前报错。
+单独选择 `megamoe-mxfp8` 时须同时指定 `--soc-list ascend950`。混合架构时每种架构都须至少有一个可用算子。
+`build_info.json` 中的 `operator_profile` 和 `operators` 记录规范化后的选择和对应的主机算子。
+不同选择可以共用同一缓存目录，只有输入一致时才会复用编译产物。
+
 ## ascend950 MegaMoE 源码构建
+
+只需 MegaMoE 的开发环境可以从仓库根目录直接构建专用 wheel。已激活 CANN 和本地 Torch 环境时运行
+
+```bash
+bash build.sh --a5-megamoe --jobs 80 --native-cache "$HOME/.cache/hyper-multicore"
+```
+
+此选项不能与 `--ops` 同时使用。它只编译 Ascend 950PR&950DT系列产品的 MegaMoE BF16 和 MXFP8 前反向算子，
+保留 SHMEM 和 HotReplica。版本标签以 `.a5.megamoe` 结尾，`operator_profile` 为 `a5-megamoe`。
+需要 MegaMHC 或 MegaGate 的应用请用 `--soc-list ascend950` 替换 `--a5-megamoe`，可沿用同一缓存目录。
+命中日志显示 `Native snapshot` 和 `hit`，详见[native 源码与 vendor 摘要](#native-源码与-vendor-摘要)。
 
 针对 `ascend950`，构建器按[依赖锁](../hyper_multicore/_build/dependencies.lock.json)
 获取 ops-nn、ops-transformer、ops-tensor 和 SHMEM，在隔离目录应用适配补丁。

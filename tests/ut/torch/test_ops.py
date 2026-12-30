@@ -65,7 +65,8 @@ class TestTorchOps(unittest.TestCase):
         Expectation: Preserve the failed library and original ABI error.
         """
         with (
-            patch.object(ops, "get_multicore_paths", return_value=(Path("vendor"), Path("bad.so"))),
+            patch.object(ops, "get_multicore_adapter",
+                         return_value=(Path("vendor"), Path("bad.so"), ("hyper_mega_moe",))),
             patch.object(ops, "preload_vendor_library"),
             patch.object(ops.torch.ops, "load_library", side_effect=OSError("bad ABI")),
             self.assertRaisesRegex(NativeComponentUnavailableError, "ADAPTER-LOAD-FAILED.*bad ABI"),
@@ -80,7 +81,8 @@ class TestTorchOps(unittest.TestCase):
         Expectation: Register once per cache lifetime and retain transport and alias validation.
         """
         with (
-            patch.object(ops, "get_multicore_paths", return_value=(Path("vendor"), Path("good.so"))),
+            patch.object(ops, "get_multicore_adapter",
+                         return_value=(Path("vendor"), Path("good.so"), ("hyper_mega_moe",))),
             patch.object(ops, "preload_vendor_library") as preload,
             patch.object(ops.torch.ops, "load_library") as load,
             patch.object(ops.torch.ops.hyper_multicore, "mega_moe_transport_version",
@@ -113,6 +115,25 @@ class TestTorchOps(unittest.TestCase):
                 backward.default._schema = self._backward_op(alias).default._schema
                 with self.assertRaisesRegex(NativeComponentUnavailableError, message):
                     ops._load_native()
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_selected_adapters_only_check_their_own_schemas(self) -> None:
+        """Gate and MHC need no MoE symbols. MXFP8 uses the transport check without BF16 storage reuse."""
+        for operator in ("hyper_mega_gate_route", "hyper_mega_mhc", "hyper_mega_moe_mxfp8"):
+            _loader._loaded_kinds.clear()
+            with (
+                self.subTest(operator=operator),
+                patch.object(ops, "get_multicore_adapter",
+                             return_value=(Path("vendor"), Path("selected.so"), (operator,))),
+                patch.object(ops, "preload_vendor_library"),
+                patch.object(ops.torch.ops, "load_library"),
+                patch.object(ops.torch.ops.hyper_multicore, "mega_moe_transport_version",
+                             return_value=2, create=True) as version,
+                patch.object(ops.torch.ops.hyper_multicore, "mega_moe_grad", None, create=True),
+            ):
+                ops._load_native()
+                self.assertEqual(version.call_count, int(operator == "hyper_mega_moe_mxfp8"))
 
     def test_import_and_gate_bridge_keep_shared_adapter_lazy(self):
         """Importing the shared wrappers and selecting them must not load native code."""
