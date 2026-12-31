@@ -46,10 +46,13 @@ from .indexed_schedule import (
     apply_bwd_cube_opts, apply_early_last_guest, apply_fwd_lookahead, apply_fwd_swiglu_share,
     apply_reserve_prefetch_helpers, apply_single_axis_activation, apply_spread_self_combine,
 )
+from .projection_schedule import apply_projection_schedule
+from .replay_gradient import apply_paired_rows, apply_replay_gradient
+from .shared_first import shared_first_enabled
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .forward_waves import expand_forward_slot_waves, unwaved_forward_slots
+from .forward_waves import can_publish_rows, enable_ready_rows, expand_forward_slot_waves, unwaved_forward_slots
 from .vector_schedule import finalize_backward_vector_schedule, share_forward_tail
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
@@ -223,7 +226,7 @@ class _MXResources(_MegaMoeExecutionResources):
 
 _QUEUE_OPTIONS = ("SINGLE_AXIS_ACT", "SPREAD_SELF_COMBINE", "RESERVE_PREFETCH_HELPERS", "QUEUE_POLL_US")
 _FORWARD_OPTIONS = _QUEUE_OPTIONS + ("EARLY_LAST_GUEST", "FWD_GUEST_WAVES", "FWD_WAVE_SCOPE", "FWD_CUBE_DEPTH",
-                                    "FWD_MATH_DEPTH", "FWD_COMM_DEPTH", "FWD_SWIGLU_SHARE")
+                                    "FWD_MATH_DEPTH", "FWD_COMM_DEPTH", "FWD_SWIGLU_SHARE", "SORT_FWD_COMBINE")
 _BACKWARD_OPTIONS = _QUEUE_OPTIONS + ("EVEN_RESTORE", "BWD_CUBE_DEPTH", "BWD_MATH_DEPTH", "BWD_MATH_CAND_DEPTH",
                                      "BWD_COMM_DEPTH", "BWD_EARLY_GUEST_DW", "BWD_EARLY_LAST_GUEST")
 _PLAN_OPTIONS = tuple(dict.fromkeys(_FORWARD_OPTIONS + _BACKWARD_OPTIONS))
@@ -248,7 +251,30 @@ def _schedule_forward(host, spec, nodes=()):
         host = apply_fwd_swiglu_share(host, spec, available)
     host = expand_forward_slot_waves(host, spec)
     host = apply_reserve_prefetch_helpers(host, spec)
-    return apply_fwd_lookahead(host, spec)
+    host = apply_fwd_lookahead(host, spec)
+    if spec.indexed_defaults.pipeline:
+        host = apply_paired_rows(host, spec)
+        host = apply_projection_schedule(host, spec, forward=True, publish=can_publish_rows(host, spec))
+        host = enable_ready_rows(host)
+    return host
+
+
+def _schedule_backward(host, spec, nodes, fuse_expert_replay, shared_first):
+    """Bind projection and replay descriptors before deriving all guest views."""
+    if fuse_expert_replay:
+        host = fuse_input_replay(host, spec)
+    host = finalize_backward_vector_schedule(host, spec)
+    host = apply_single_axis_activation(host, spec)
+    host = apply_spread_self_combine(host, spec, nodes)
+    host = apply_bwd_cube_opts(host, spec)
+    if spec.indexed_defaults.pipeline:
+        host = apply_replay_gradient(host, spec)
+        host = apply_projection_schedule(host, spec, forward=False)
+    if spec.indexed_home_experts:
+        events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
+        host = with_home_queues(host, spec, shared_first=shared_first)
+        host = replace(host, gradient_ready_events=events)
+    return host
 
 
 class Resources(_MXResources):
@@ -294,6 +320,7 @@ class Resources(_MXResources):
     def _build_phase_runtime(self, spec, device, shared_tilings, is_forward, fuse_expert_replay, *,
                              retain_backward=True):
         """Create a phase runtime or bind its shared tilings to a cached template."""
+        shared_first = not is_forward and spec.indexed_defaults.pipeline and shared_first_enabled(spec, shared_tilings)
         if shared_tilings is not None and shared_tilings.rows and spec.compute_split is None:
             matmuls = shared_tilings.matmuls_for(spec, is_forward)
             topology = tuple((stage, tiling.native_cubes) for stage, tiling in matmuls.items())
@@ -301,7 +328,7 @@ class Resources(_MXResources):
                               and shared_tilings.backward is not None)
             queue_key = _queue_environment(_FORWARD_OPTIONS if is_forward else _BACKWARD_OPTIONS)
             template_key = (spec.local_num_tokens, spec.receive_capacity, is_forward,
-                            retain_columns, topology, queue_key)
+                            retain_columns, topology, shared_first, fuse_expert_replay, queue_key)
             template = self._shared_templates.get(template_key)
             if template is not None:
                 self._shared_templates.move_to_end(template_key)
@@ -314,15 +341,7 @@ class Resources(_MXResources):
         if is_forward:
             host = _schedule_forward(host, spec, nodes)
         else:
-            if fuse_expert_replay:
-                host = fuse_input_replay(host, spec)
-            host = finalize_backward_vector_schedule(host, spec)
-            host = apply_single_axis_activation(host, spec)
-            host = apply_spread_self_combine(host, spec, nodes)
-            host = apply_bwd_cube_opts(host, spec)
-            if spec.indexed_home_experts:
-                events = _mx_gradient_ready_events(host.config, spec.local_experts, spec.num_cube_cores, indexed=True)
-                host = replace(with_home_queues(host, spec), gradient_ready_events=events)
+            host = _schedule_backward(host, spec, nodes, fuse_expert_replay, shared_first)
         runtime = _device_runtime(host, device, spec)
         if template_key is not None:
             self._shared_templates[template_key] = runtime

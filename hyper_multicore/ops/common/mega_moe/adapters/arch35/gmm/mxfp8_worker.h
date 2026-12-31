@@ -16,7 +16,10 @@
 
 #include "kernel_operator.h"
 #include "common/mega_moe/contracts/mx_replica_edges.h"
-#include "common/mega_moe/contracts/mx_gmm_descriptor.h"
+#include "common/mega_moe/contracts/mx_gmm_schedule.h"
+#ifdef HMC_MX_INDEXED_FORWARD
+#include "common/mega_moe/contracts/mx_ready_rows.h"
+#endif
 #include "common/mega_moe/contracts/mx_launch_descriptor.h"
 #include "common/mega_moe/contracts/mx_token_wave.h"
 #include "mxfp8_resource_policy.h"
@@ -35,7 +38,8 @@ struct MxGmmBuffers {
   GM_ADDR y;
 };
 
-template <class LayoutA, class LayoutB, class Output>
+template <class LayoutA, class LayoutB, class Output,
+          class Scheduler = Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit>
 struct MxGmmMath {
   using RowMajor = asc::te::nd_ext_layout_ptn;
   using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0, false, Blaze::Gemm::KernelGroupedMmadWithScaleMx>;
@@ -43,7 +47,7 @@ struct MxGmmMath {
                                 Output, RowMajor, float, RowMajor>;
   using Shape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
   using MxKernel = Blaze::Gemm::Kernel::GemmUniversal<Shape, Mmad, Blaze::Epilogue::Block::BlockEpilogueEmpty,
-                                        Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit>;
+                                                       Scheduler>;
 
   __aicore__ static inline typename MxKernel::Params Params(const MxGmmDescriptor &r, MxGmmBuffers buffers) {
     const auto resource = SelectMxGmmResources(r);
@@ -57,11 +61,152 @@ struct MxGmmMath {
 
   struct Mapping {
     uint32_t expert;
+    __aicore__ inline void AfterFix(uint32_t, uint32_t) const {}
+    __aicore__ inline void DrainFix() const {}
     __aicore__ inline uint32_t operator()(uint32_t lane, uint32_t cores, uint64_t blocks) const {
       return Mmad::TRANS_A ? MulticoreGmm::RotateLogicalCube(lane, expert, blocks, cores) : lane;
     }
   };
 };
+
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+using MxBlockScheduler = Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit;
+
+struct MxBlockMapping {
+  struct Work {
+    __gm__ int32_t* counter;
+    uint32_t lane, blocks, columns;
+  };
+  __gm__ int32_t* counter;
+  uint32_t columns;
+
+  __aicore__ inline Work operator()(uint32_t lane, uint32_t cores, uint64_t blocks) const {
+    if (blocks > static_cast<uint64_t>(INT32_MAX) - cores) AscendC::Trap();
+    return {counter, lane, static_cast<uint32_t>(blocks), columns};
+  }
+  __aicore__ inline void AfterFix(uint32_t, uint32_t) const {}
+  __aicore__ inline void DrainFix() const {}
+};
+
+// Change only the owner and order of complete output tiles. Blaze still
+// computes the balanced M pitch, edge shapes, full K loop and final cast.
+template <MxLayout Layout>
+class MxProjectionScheduler : public MxBlockScheduler {
+ public:
+  __aicore__ inline MxProjectionScheduler(int32_t m, int32_t n, int32_t k) : MxBlockScheduler(m, n, k) {}
+
+  __aicore__ inline void SetLogicalWorkers(MxBlockMapping::Work work, uint32_t cores) {
+    MxBlockScheduler::SetLogicalWorkers(work.lane, cores);
+    work_ = work;
+    cores_ = cores;
+    if constexpr (Layout == MxLayout::TN) pairs_ = MxPairedClaims(work.blocks, cores);
+  }
+
+  __aicore__ inline bool GetNextBlockCoord(BlockCoord& coord) {
+    if constexpr (Layout == MxLayout::NT) {
+      if (work_.lane >= work_.blocks) return false;
+      const uint32_t row = work_.lane / work_.columns;
+      const uint32_t column = work_.lane % work_.columns;
+      AscendC::Std::get<0>(coord) = row;
+      AscendC::Std::get<1>(coord) = (row & 1U) ? work_.columns - 1 - column : column;
+      work_.lane += cores_;
+    } else {
+      uint32_t index = second_;
+      second_ = 0;
+      if (!index) {
+        const uint32_t ticket = AscendC::AtomicAdd<int32_t>(work_.counter, 1);
+        index = MxClaimBlock(ticket, pairs_, cores_, second_);
+        if (index >= work_.blocks) return false;
+      }
+      MxBlockScheduler::GetBlockCoordByIndex(index, coord);
+    }
+    return true;
+  }
+
+ private:
+  MxBlockMapping::Work work_{};
+  uint32_t cores_ = 0;
+  uint32_t pairs_ = 0;
+  uint32_t second_ = 0;
+};
+
+template <MxLayout Layout>
+__aicore__ static __attribute__((noinline)) void RunMxProjection(
+    const MxGmmDescriptor& r, MxGmmBuffers buffers, uint32_t lane, __gm__ int32_t* counter) {
+  using Row = asc::te::nd_ext_layout_ptn;
+  using Column = asc::te::dn_ext_layout_ptn;
+  using A = AscendC::Std::conditional_t<Layout == MxLayout::TN, Column, Row>;
+  using B = AscendC::Std::conditional_t<Layout == MxLayout::NT, Column, Row>;
+  using Out = AscendC::Std::conditional_t<Layout == MxLayout::TN, float, bfloat16_t>;
+  using Math = MxGmmMath<A, B, Out, MxProjectionScheduler<Layout>>;
+  AscendC::TPipe pipe;
+  typename Math::MxKernel kernel;
+  kernel.RunSingleProblem(Math::Params(r, buffers), lane, r.cube_count,
+                          MxBlockMapping{counter, MxTileCount(r.n, r.base_n)});
+}
+
+__aicore__ inline __gm__ int32_t* MxProjectionCounters(GM_ADDR* inputs, const __gm__ MxLaunchDescriptor* launch,
+                                                       uint32_t first, uint32_t count) {
+  const uint32_t words = MulticoreRuntime::getRuntimeEventCapacity(inputs[MX_BUFFER_LIMIT]);
+  if (words > launch->event_bytes / sizeof(int32_t) || first >= words || count > words - first) {
+    AscendC::Trap();
+    return nullptr;
+  }
+  return reinterpret_cast<__gm__ int32_t*>(inputs[MX_BUFFER_LIMIT + 1]) + first;
+}
+#endif
+
+#ifdef HMC_MX_INDEXED_FORWARD
+// Retire each FIX before crediting its row. Delay one notification so that
+// the next FIX can issue first. Empty workers never signal a row.
+struct MxDownRows {
+  __gm__ int32_t* base = nullptr;
+  uint32_t height = 0;
+  uint32_t pending = UINT32_MAX;
+  uint32_t phase = 0;
+
+  __aicore__ inline uint32_t operator()(uint32_t lane, uint32_t, uint64_t) const { return lane; }
+
+  __aicore__ inline void DrainFix() {
+    if (pending == UINT32_MAX) return;
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(phase ? EVENT_ID7 : EVENT_ID6);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+    AscendC::AtomicAdd<int32_t>(base + pending, 1);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+    pending = UINT32_MAX;
+  }
+
+  __aicore__ inline void AfterFix(uint32_t group, uint32_t balanced) {
+    if (balanced != height) AscendC::Trap();
+    DrainFix();
+    phase ^= 1U;
+    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(phase ? EVENT_ID7 : EVENT_ID6);
+    pending = group;
+  }
+};
+
+__aicore__ static __attribute__((noinline)) void RunMxDownRows(
+    const MxGmmDescriptor& r, MxGmmBuffers buffers, GM_ADDR* inputs, const __gm__ MxLaunchDescriptor* launch) {
+  using Row = asc::te::nd_ext_layout_ptn;
+  using Math = MxGmmMath<Row, Row, bfloat16_t>;
+  const uint32_t base = MxGmmScheduleArgument(r.flags);
+  const uint32_t slot = r.group_list_offset / sizeof(int64_t);
+  const uint64_t stride = r.n * sizeof(bfloat16_t);
+  const uint64_t begin = r.y_offset / stride;
+  if (base != ReadyRows::First(launch->route_event) || !launch->route_event ||
+      r.n != launch->hidden || r.y_offset % stride || begin + r.m > launch->route_receive_bound) {
+    AscendC::Trap();
+    return;
+  }
+  const uint32_t first = ReadyRows::Bucket(base, static_cast<uint32_t>(begin), slot, DecodeMxGmmWaveIndex(r.flags),
+                                            DecodeMxGmmWaveCount(r.flags), r.base_m);
+  auto counters = MxProjectionCounters(inputs, launch, first, MxTileCount(r.m, r.base_m));
+  AscendC::TPipe pipe;
+  typename Math::MxKernel kernel;
+  kernel.RunSingleProblem(Math::Params(r, buffers), r.cube_index, r.cube_count,
+                          MxDownRows{counters, ReadyRows::Height(r.m, r.base_m)});
+}
+#endif
 
 // Compile each unbatched matrix specialization once for all task queues.
 template <class LayoutA, class LayoutB, class Output>
@@ -205,6 +350,27 @@ __aicore__ inline MxGmmBuffers GetMxGmmBuffers(const Task& task, const MxGmmDesc
 }
 
 template <class Task>
+__aicore__ inline void CheckMxProjectionTask(const Task& task, const MxGmmDescriptor& r,
+                                             const __gm__ MxLaunchDescriptor* launch) {
+  if (DecodeMxGmmSchedule(r.flags) == MxGmmSchedule::DEFAULT) return;
+#ifdef HMC_MX_INDEXED_FORWARD
+  const bool supported = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION &&
+                         r.layout == static_cast<uint32_t>(MxLayout::NN);
+#elif defined(HMC_MX_INDEXED_BACKWARD)
+  const bool supported = launch->version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION &&
+                         r.layout != static_cast<uint32_t>(MxLayout::NN);
+#else
+  constexpr bool supported = false;
+#endif
+  const uint64_t slot = r.group_list_offset / sizeof(int64_t);
+  if (!supported || !launch->ep || launch->wave_buffer || !launch->replica_operands ||
+      r.cube_count != launch->cube_count || r.group_list_offset % sizeof(int64_t) ||
+      slot >= launch->experts / launch->ep || task.task_index != slot * r.cube_count + r.cube_index) {
+    AscendC::Trap();
+  }
+}
+
+template <class Task>
 __aicore__ inline MxGmmDescriptor LoadMxGmmTask(const Task& task, GM_ADDR* inputs,
                                                const __gm__ MxLaunchDescriptor* launch) {
   CheckMxRange(static_cast<uint64_t>(task.extra_value_0) * sizeof(MxGmmDescriptor),
@@ -215,6 +381,7 @@ __aicore__ inline MxGmmDescriptor LoadMxGmmTask(const Task& task, GM_ADDR* input
       r.x_scale_position >= launch->buffer_count || r.w_scale_position >= launch->buffer_count) {
     AscendC::Trap();
   }
+  CheckMxProjectionTask(task, r, launch);
   return r;
 }
 
@@ -243,7 +410,9 @@ __aicore__ inline MxGmmDescriptor ResolveMxGmmTask(const Task& task, GM_ADDR* in
     const uint64_t start = expert == 0 ? 0 : groups[expert - 1];
     const uint64_t maximum = r.layout == static_cast<uint32_t>(MxLayout::TN) ? r.k : r.m;
     if (end < start || end - start > maximum) AscendC::Trap();
-    ResolveMxGmmGroup(r, start, end, launch->cube_count);
+    const auto partition = launch->version == MX_REPLICA_VERSION
+        ? MxGmmPartition::REPLICA_BANDS : MxGmmPartition::INDEXED_WAVES;
+    if (!ResolveMxGmmGroup(r, start, end, launch->cube_count, partition)) AscendC::Trap();
   }
   CheckMxGmmBuffers(task, r, launch);
   return r;
@@ -394,6 +563,28 @@ __aicore__ inline void ExecuteMxGmmTask(const Task& task, GM_ADDR* inputs,
   if (launch->version == MX_REPLICA_VERSION || launch->replica_operands)
     WaitMxProjectionWeight(task, r, inputs, launch);
   const auto buffers = GetMxGmmBuffers(task, r, inputs);
+  // Empty slots must retain the ordinary zero/pre-zero contract and task fence.
+#if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  const auto schedule = DecodeMxGmmSchedule(r.flags);
+  if (r.m && r.k && schedule != MxGmmSchedule::DEFAULT) {
+    const uint32_t word = MxGmmScheduleArgument(r.flags);
+#ifdef HMC_MX_INDEXED_FORWARD
+    if (schedule == MxGmmSchedule::DOWN_PUBLISH) {
+      RunMxDownRows(r, buffers, inputs, launch);
+    } else {
+      RunMxProjection<MxLayout::NN>(r, buffers, r.cube_index, MxProjectionCounters(inputs, launch, word, 1));
+    }
+#else
+    if (schedule == MxGmmSchedule::TN_CLAIM) {
+      RunMxProjection<MxLayout::TN>(r, buffers, r.cube_index, MxProjectionCounters(inputs, launch, word, 1));
+    } else {
+      auto groups = reinterpret_cast<const __gm__ int64_t*>(inputs[task.inputs[2].input_position]);
+      RunMxProjection<MxLayout::NT>(r, buffers, MxNtLane(r, groups), nullptr);
+    }
+#endif
+    return;
+  }
+#endif
   ExecuteMxGmm(r, buffers.x, buffers.w, buffers.x_scale, buffers.w_scale, buffers.y);
 }
 }  // namespace MulticoreMx

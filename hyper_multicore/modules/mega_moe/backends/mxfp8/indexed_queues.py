@@ -26,6 +26,7 @@ from ...hot_replica.mx_gradient import GRADIENT_HELPERS, GRADIENT_TEAMS
 from ...spec import indexed_flag
 from ...transport import PAIR_ROLE_MASK, validate_peer_pairs, validate_transport_owners
 from .indexed_schedule import apply_reserve_prefetch_helpers
+from .shared_first import apply_shared_first
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -318,12 +319,17 @@ def _queue_image(home):
                      bytes(home.cube_task_indices), bytes(home.vector_task_indices), serialize_worker_queues(home)))
 
 
-def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
-    """Attach an alternate queue view. Both paths share all descriptors and event pairs."""
+def _indexed_home_view(host, spec):
+    """Return the guest-free schedule only for whole-expert indexed Push."""
     if not (spec.indexed_home_experts and spec.fuse_route_metadata and spec.compute_split is None
             and spec.dispatch_mode == 'push' and spec.prioritize_routed and hasattr(host.config, 'worker_queues')):
-        return host
-    home = _home_queues(host, spec)
+        return None
+    return _home_queues(host, spec)
+
+
+def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec, *, shared_first: bool = False) -> MXFP8Runtime:
+    """Attach an alternate queue view. Both paths share all descriptors and event pairs."""
+    home = _indexed_home_view(host, spec)
     if home is None:
         return host
     split_push = spec.balanced_indexed_push and spec.activation_parameters.fp32
@@ -337,6 +343,7 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
         host = replace(host, config=active)
         host = apply_reserve_prefetch_helpers(host, spec)
     version = _HOME_QUEUES
+    single = None
     # A narrow match only assigns the last physical slot. A capacity repair
     # can fill any of them and must continue to use the unmodified queues.
     if spec.local_experts > spec.indexed_home_experts + 1:
@@ -350,4 +357,8 @@ def with_home_queues(host: MXFP8Runtime, spec: MegaMoeSpec) -> MXFP8Runtime:
     if split_push:
         _split_push(cfg, spec, ranges)
     cfg.runtime_extension = version, image
-    return replace(host, config=cfg)
+    result = replace(host, config=cfg)
+    if not shared_first:
+        return result
+    views = (home,) if single is None else (home, single)
+    return apply_shared_first(result, spec, views)

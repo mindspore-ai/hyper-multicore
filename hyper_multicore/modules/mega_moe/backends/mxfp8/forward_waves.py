@@ -33,8 +33,9 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from hyper_multicore.tasks.gmm_mxfp8 import (
     MX_GMM_DYNAMIC_GROUP, MX_GMM_TILES, MxGmmDescriptor, resolve_mx_gmm_tile,
 )
-from ...spec import BASE_INDEXED, IndexedPushDefaults
-from ...transport import PAIR_ROLE_MASK
+from hyper_multicore.tasks.alltoall import ShmemTransferEngine, ShmemTransferOptions
+from ...spec import BASE_INDEXED, IndexedPushDefaults, indexed_flag
+from ...transport import PAIR_ROLE_MASK, validate_transport_owners
 from .vector_schedule import _worker_layout, task_ranges
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ MX_GMM_WAVE_INDEX_SHIFT = 2
 MX_GMM_WAVE_COUNT_SHIFT = 6
 MX_GMM_WAVE_MAX = 8
 WAVE_COMBINE_FLAG = 1 << 31
+ROW_COMBINE_FLAG = 1 << 30
 MAX_EVENT_ID_24 = (1 << 24) - 1
 
 
@@ -511,3 +513,54 @@ def expand_forward_slot_waves(
     _check_wave_dependencies(installed, new_event_cap)
     gmm_bytes = b"".join(bytes(d) for d in gmms)
     return replace(host, config=installed, gmm_descriptors=gmm_bytes)
+
+
+def _row_transfer(task, index, parts, event, waves):
+    """A whole interval must be equivalent to all its fixed-row BF16 fragments."""
+    if (task.task_type != TaskType.TASK_SHMEM_PUT_MEM_SIGNAL or task.num_inputs != 4 or task.num_outputs != 1
+            or task.task_index != index or not task.task_split_value or task.trigger_event != event
+            or task.extra_value_1 != ShmemTransferEngine.UDMA | ShmemTransferOptions.DUAL_QP):
+        return False
+    if (not task.dependent_event or task.extra_value_0 != encode_wave_combine_extra(waves, task.dependent_event)
+            or task.outputs[0].input_position != 12 or task.outputs[0].data_type != 2):
+        return False
+    edge = index // parts
+    return [(p.input_position, p.base_ptr_offset, p.data_type) for p in task.inputs[:4]] == [
+        (13, edge, 8), (11, 0, 2), (14, edge, 8), (15, edge, 4)]
+
+
+def can_publish_rows(host: MXFP8Runtime, spec: MegaMoeSpec) -> bool:
+    """Prove queue and payload ownership before assigning row counters to Down."""
+    cfg = host.config
+    waves = cfg.schedule_info.get('mx_fwd_waves')
+    # The worker uses a 16-bit occupied-slot mask. Other layouts keep wave PUTs.
+    if (not waves or not spec.udma_dual_qp or spec.transport_engine != "udma"
+            or not 1 < spec.ep_size <= spec.num_cube_cores or spec.local_experts > 16
+            or not indexed_flag("SORT_FWD_COMBINE", spec.indexed_defaults.sort_fwd_combine)):
+        return False
+    stage = task_ranges(host.graph)['combine']
+    parts, remainder = divmod(len(stage), spec.num_experts)
+    if not parts or remainder or not host.combine_event:
+        return False
+    _, vectors, candidates, fifo = _worker_layout(cfg, spec.num_cube_cores)
+    if candidates.intersection(stage) or fifo.intersection(stage):
+        return False
+    validate_transport_owners(cfg, spec, vectors)
+    return all(cfg.all_tasks[tid].task_split_num == len(stage)
+               and _row_transfer(cfg.all_tasks[tid], i, parts, host.combine_event, waves)
+               for i, tid in enumerate(stage))
+
+
+def enable_ready_rows(host: MXFP8Runtime) -> MXFP8Runtime:
+    """Tag only the all-wave plan whose Down workers publish complete row groups."""
+    cfg = host.config
+    if "row_base" not in cfg.schedule_info.get("mx_projection", {}):
+        return host
+    # The projection pass owns a fresh config. Keep the original Down event
+    # and fragment descriptors usable by the ordinary queue on a device fallback.
+    for tid in task_ranges(host.graph)["combine"]:
+        task = cfg.all_tasks[tid]
+        if not task.extra_value_0 & WAVE_COMBINE_FLAG:
+            raise ValueError("Row publication requires per-wave Combine dependencies")
+        task.extra_value_0 |= ROW_COMBINE_FLAG
+    return host

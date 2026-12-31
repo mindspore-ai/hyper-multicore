@@ -83,14 +83,9 @@ __simd_callee__ inline void RowQuant(RegTensor<float>& value, __ubuf__ fp8_e4m3f
 }
 
 template <bool Clamp>
-__simd_callee__ inline void SwiGLU(__ubuf__ bfloat16_t* gateAddr, __ubuf__ bfloat16_t* upAddr,
-                                   RegTensor<float>& value, MaskReg& all, float limit) {
-  RegTensor<bfloat16_t> packed;
-  RegTensor<float> gate, up, tmp;
-  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, gateAddr);
-  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(gate, packed, all);
-  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, upAddr);
-  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(up, packed, all);
+__simd_callee__ inline void ActivateLane(RegTensor<float>& gate, RegTensor<float>& up,
+                                          RegTensor<float>& value, MaskReg& all, float limit) {
+  RegTensor<float> tmp;
   if constexpr (Clamp) {
     Mins(gate, gate, limit, all);
     Mins(up, up, limit, all);
@@ -104,6 +99,18 @@ __simd_callee__ inline void SwiGLU(__ubuf__ bfloat16_t* gateAddr, __ubuf__ bfloa
   Div(tmp, value, tmp, all);
   Mul(value, gate, tmp, all);
   Mul(value, value, up, all);
+}
+
+template <bool Clamp>
+__simd_callee__ inline void SwiGLU(__ubuf__ bfloat16_t* gateAddr, __ubuf__ bfloat16_t* upAddr,
+                                   RegTensor<float>& value, MaskReg& all, float limit) {
+  RegTensor<bfloat16_t> packed;
+  RegTensor<float> gate, up;
+  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, gateAddr);
+  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(gate, packed, all);
+  LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(packed, upAddr);
+  Cast<float, bfloat16_t, SwigluGroupQuantAxis1::CAST_B16_TO_B32_LAYOUT0>(up, packed, all);
+  ActivateLane<Clamp>(gate, up, value, all, limit);
 }
 
 // Activation replay reconstructs both the unweighted value and the columns.
@@ -228,8 +235,114 @@ __aicore__ inline GlobalTensor<T> Global(GM_ADDR address) {
 
 constexpr uint32_t kRowElements = 8192;
 
+#ifdef HMC_MX_INDEXED_FORWARD
+constexpr uint32_t kRowUbBytes = 2 * (2 * kRowElements * sizeof(bfloat16_t) +
+    kRowElements / kSide * sizeof(float) + kRowElements + kRowElements / 32);
+__simd_callee__ inline void LoadWeightedPair(RegTensor<float>& x, RegTensor<float>& y, __ubuf__ bfloat16_t* input,
+                                             uint16_t width, RegTensor<float>& p, MaskReg& all, float limit) {
+  RegTensor<bfloat16_t> packed;
+  RegTensor<float> gate0, gate1, up0, up1, even, odd;
+  // Layout ONE needs the odd B16 mask bits. A B32 mask zeroes those lanes.
+  MaskReg both = CreateMask<bfloat16_t, MaskPattern::ALL>();
+  SwigluGroupQuantAxis1::LoadInput(packed, gate0, gate1, input, both);
+  SwigluGroupQuantAxis1::LoadInput(packed, up0, up1, input + width, both);
+  ActivateLane<true>(gate0, up0, even, all, limit);
+  Mul(even, even, p, all);
+  ActivateLane<true>(gate1, up1, odd, all, limit);
+  Mul(odd, odd, p, all);
+  // Return to the original contiguous lanes before the 8 -> 16 -> 32 reduction.
+  Interleave(x, y, even, odd);
+}
+
+__simd_callee__ inline void PairIndices(RegTensor<uint32_t>& compact, RegTensor<uint32_t>& lower,
+                                        RegTensor<uint32_t>& upper, MaskReg& all) {
+  RegTensor<uint32_t> index, bits, base, lane;
+  Arange(reinterpret_cast<RegTensor<int32_t>&>(index), static_cast<int32_t>(0));
+  Duplicate(bits, static_cast<uint32_t>(2));
+  AscendC::Reg::And(base, index, bits, all);
+  AscendC::Reg::ShiftLefts(base, base, static_cast<int16_t>(3), all);
+  Duplicate(bits, static_cast<uint32_t>(1));
+  AscendC::Reg::And(lane, index, bits, all);
+  AscendC::Reg::Add(compact, base, lane, all);
+  ShiftRights(lower, index, static_cast<int16_t>(5), all);
+  Adds(upper, lower, static_cast<uint32_t>(2), all);
+}
+
+__simd_callee__ inline void PairMaxima(RegTensor<float>& maximum, RegTensor<float>& x, RegTensor<float>& y,
+                                       RegTensor<uint32_t>& compact, MaskReg& all) {
+  RegTensor<float> ax, ay, xBlocks, yBlocks, even, odd, pairs, sparse;
+  Abs(ax, x, all);
+  Abs(ay, y, all);
+  ReduceDataBlock<ReduceType::MAX>(xBlocks, ax, all);
+  ReduceDataBlock<ReduceType::MAX>(yBlocks, ay, all);
+  DeInterleave(even, odd, xBlocks, yBlocks);
+  Max(pairs, even, odd, all);
+  DeInterleave(even, odd, pairs, pairs);
+  Max(sparse, even, odd, all);
+  // The four valid maxima are at lanes 0, 1, 16, 17 after the two shuffles.
+  Gather(reinterpret_cast<RegTensor<uint32_t>&>(maximum),
+         reinterpret_cast<RegTensor<uint32_t>&>(sparse), compact);
+}
+
+__simd_vf__ inline void PairedRows(__ubuf__ bfloat16_t* input, __ubuf__ float* probability,
+                                   __ubuf__ fp8_e4m3fn_t* row, __ubuf__ uint8_t* scales,
+                                   uint16_t rows, uint16_t width, float limit) {
+  MaskReg all = CreateMask<float, MaskPattern::ALL>();
+  uint32_t groups = 4;
+  MaskReg four = UpdateMask<uint32_t>(groups);
+  RegTensor<uint32_t> compact, lower, upper;
+  PairIndices(compact, lower, upper, all);
+  UnalignReg stream;
+  for (uint16_t i = 0; i < rows; ++i) {
+    RegTensor<float> p;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(p, probability + i);
+    for (uint16_t j = 0; j < width / (2 * kSide); ++j) {
+      const uint32_t start = j * 2 * kSide;
+      RegTensor<float> x, y, maximum;
+      LoadWeightedPair(x, y, input + 2 * i * width + start, width, p, all, limit);
+      PairMaxima(maximum, x, y, compact, all);
+      RegTensor<uint32_t> encoded, inverse, expanded;
+      RegTensor<uint32_t> coefficient;
+      Duplicate(coefficient, SwigluGroupQuantMx::FP8_E4M3_MAX);
+      SwigluGroupQuantAxis1::EncodeMxScale(encoded, inverse, maximum, coefficient, four);
+      auto dest = row + i * width + start;
+      auto& scale = reinterpret_cast<RegTensor<float>&>(expanded);
+      Gather(expanded, inverse, lower);
+      SwigluGroupQuantAxis1::QuantizeAndStore(x, scale, dest, all, 0);
+      Gather(expanded, inverse, upper);
+      SwigluGroupQuantAxis1::QuantizeAndStore(y, scale, dest + kSide, all, 0);
+      RegTensor<uint16_t> halves;
+      RegTensor<uint8_t> codes;
+      Pack(halves, encoded);
+      Pack(codes, halves);
+      StoreUnAlign<uint8_t, PostLiteral::POST_MODE_UPDATE>(scales, codes, stream, 4);
+    }
+  }
+  StoreUnAlignPost(scales, stream, 0);
+}
+#endif
+
+__aicore__ inline void RunRowVector(__ubuf__ bfloat16_t* x, __ubuf__ float* p, __ubuf__ fp8_e4m3fn_t* y,
+                                   __ubuf__ uint8_t* scales, uint16_t rows, uint16_t width, float limit,
+                                   bool pairRows) {
+#ifdef HMC_MX_INDEXED_FORWARD
+  if (pairRows && limit > 0.0F && width % kReplayColumns == 0 && GetUBSizeInBytes() >= kRowUbBytes) {
+    VF_CALL<PairedRows>(x, p, y, scales, rows, width, limit);
+    return;
+  }
+#else
+  (void)pairRows;
+#endif
+  if (limit > 0.0F) {
+    VF_CALL<Rows<true>>(x, p, y, scales, rows, width, limit);
+  } else {
+    VF_CALL<Rows<false>>(x, p, y, scales, rows, width, limit);
+  }
+}
+
 __aicore__ inline void RunRows(TPipe& pipe, int64_t count, uint32_t width, uint32_t worker, uint32_t workers,
-                               float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR row, GM_ADDR rowScale) {
+                               float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR row, GM_ADDR rowScale,
+                               bool pairRows) {
   constexpr uint32_t inputBytes = 2 * kRowElements * sizeof(bfloat16_t);
   TQue<QuePosition::VECIN, 1> inputs;
   TQue<QuePosition::VECOUT, 1> outputs;
@@ -252,11 +365,7 @@ __aicore__ inline void RunRows(TPipe& pipe, int64_t count, uint32_t width, uint3
     auto x = (__ubuf__ bfloat16_t*)data;
     auto p = (__ubuf__ float*)(data + inputBytes);
     auto y = (__ubuf__ fp8_e4m3fn_t*)dest;
-    if (limit > 0.0F) {
-      VF_CALL<Rows<true>>(x, p, y, dest + kRowElements, rows, static_cast<uint16_t>(width), limit);
-    } else {
-      VF_CALL<Rows<false>>(x, p, y, dest + kRowElements, rows, static_cast<uint16_t>(width), limit);
-    }
+    RunRowVector(x, p, y, dest + kRowElements, rows, static_cast<uint16_t>(width), limit, pairRows);
     inputs.FreeTensor(in);
     outputs.EnQue(out);
     out = outputs.DeQue<uint8_t>();
@@ -359,12 +468,13 @@ __aicore__ inline bool SupportsWeightedRows(int64_t width, GM_ADDR probability, 
 
 __aicore__ inline void Run(TPipe& pipe, int64_t count, int64_t width, uint32_t worker, uint32_t workers,
                            float limit, GM_ADDR source, GM_ADDR probability, GM_ADDR origin,
-                           GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale) {
+                           GM_ADDR row, GM_ADDR rowScale, GM_ADDR column, GM_ADDR columnScale,
+                           bool pairRows = false) {
 #if (__NPU_ARCH__ == 3510)
   SetCtrlSpr<60, 60>(0);
 #endif
   if (SupportsWeightedRows(width, probability, row, column, origin)) {
-    RunRows(pipe, count, width, worker, workers, limit, source, probability, row, rowScale);
+    RunRows(pipe, count, width, worker, workers, limit, source, probability, row, rowScale, pairRows);
     return;
   }
 #ifdef HMC_MX_INDEXED_BACKWARD

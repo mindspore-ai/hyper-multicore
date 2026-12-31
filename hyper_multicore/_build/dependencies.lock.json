@@ -146,6 +146,14 @@
                 "architectures": [
                   "arch35"
                 ]
+              },
+              {
+                "path": "hyper_multicore/ops/patches/mx_replay_gradient.patch",
+                "sha256": "ab785dc8622141b66ea77dcc057c1b332e4006ce7dbd51ddb6fc02a3ec419fb5",
+                "purpose": "Reuse the routed FP32 SiLU for replay, dZ and dP products on indexed backward tiles",
+                "architectures": [
+                  "arch35"
+                ]
               }
             ],
             "upgrade_policy": "compare row and column data and scales against the CANN operators before upgrading",
@@ -222,8 +230,8 @@
               },
               {
                 "path": "hyper_multicore/ops/patches/moe_token_permute_grad_logical_worker.patch",
-                "sha256": "5eb72eaaa2af1dd90d0424bf75d8d2923e1675bfc9479004b39ed20c2a8701f7",
-                "purpose": "take the logical vector worker index when restoring token gradients inside a megakernel"
+                "sha256": "6cc88f373aad1e533f82bda8ddd3d1d2abfd42dbbe8c4f5853f39dd1a68fa145",
+                "purpose": "restore token gradients by logical worker and wait for index DMA before scalar reads"
               }
             ],
             "upgrade_policy": "a version change must rebase the adapter and pass the full multicore kernel matrix"
@@ -358,8 +366,8 @@
         "patches": [
           {
             "path": "hyper_multicore/ops/patches/blaze_gmm_logical_workers.patch",
-            "sha256": "5b724d1773a2d9f9f87e79c6f21959cb5b269585ece0c7b10c48cf0cf7a0e8f1",
-            "purpose": "BF16 and MXFP8 GMM task-local entry and logical-worker binding for arch35; standard mathematics unchanged",
+            "sha256": "bb17223b4b0ebf62362bc0f5460c0b416c035e23e6134b89c4ad417706b79255",
+            "purpose": "Bind logical GMM workers on arch35 and expose complete MXFP8 tiles and FIX retirement to the task scheduler",
             "architectures": [
               "arch35"
             ]

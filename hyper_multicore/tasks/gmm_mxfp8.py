@@ -17,6 +17,7 @@
 import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import Any
 
 from hyper_multicore.scheduler.config import TaskDescC, TaskSplitValue
@@ -29,6 +30,9 @@ MX_GMM_TASK_TYPE = 142
 MX_GMM_MAX_BUFFERS = 64
 MX_GMM_DYNAMIC_GROUP = 1
 MX_GMM_PREZEROED_OUTPUT = 2
+MX_GMM_SCHEDULE_SHIFT = 10  # Low ten bits belong to group, pre-zero and row waves.
+MX_GMM_ARGUMENT_SHIFT = MX_GMM_SCHEDULE_SHIFT + 3
+MX_GMM_ARGUMENT_LIMIT = 1 << (32 - MX_GMM_ARGUMENT_SHIFT)
 MX_GMM_LAYOUTS = {'NN': 0, 'NT': 1, 'TN': 2}
 MX_GMM_OUTPUT_BF16 = 0
 MX_GMM_OUTPUT_FP32 = 1
@@ -43,6 +47,16 @@ MX_GMM_TILES = {
 }
 
 
+class MxGmmSchedule(IntEnum):
+    """Full-K assignment for one indexed projection. Zero preserves the ordinary scheduler."""
+    DEFAULT = 0
+    UP_CLAIM = 1
+    DOWN_PUBLISH = 2
+    NT_FIRST = 3
+    NT_SECOND = 4
+    TN_CLAIM = 5
+
+
 class MxGmmDescriptor(ctypes.LittleEndianStructure):
     """One pointer-free, per-expert/per-worker MX task record."""
 
@@ -54,6 +68,24 @@ class MxGmmDescriptor(ctypes.LittleEndianStructure):
     )] + [(name, ctypes.c_uint64) for name in (
         'x_offset', 'w_offset', 'y_offset', 'x_scale_offset', 'w_scale_offset', 'group_list_offset',
     )]
+
+    @property
+    def schedule(self) -> MxGmmSchedule:
+        """Return the typed schedule independent of the existing row-wave fields."""
+        return MxGmmSchedule((self.flags >> MX_GMM_SCHEDULE_SHIFT) & 7)
+
+    @property
+    def schedule_argument(self) -> int:
+        """Counter word for claims, pool start for publication, or peer N tiles for paired NT."""
+        return self.flags >> MX_GMM_ARGUMENT_SHIFT
+
+    def set_schedule(self, schedule: MxGmmSchedule, argument: int) -> None:
+        """Bind a verified projection without changing record size or row-wave encoding."""
+        if not isinstance(schedule, MxGmmSchedule) or not schedule or self.flags >> MX_GMM_SCHEDULE_SHIFT:
+            raise ValueError("MX GMM needs one non-default projection schedule")
+        if not isinstance(argument, int) or isinstance(argument, bool) or not 0 < argument < MX_GMM_ARGUMENT_LIMIT:
+            raise ValueError("MX GMM schedule argument exceeds its field")
+        self.flags |= (schedule << MX_GMM_SCHEDULE_SHIFT) | (argument << MX_GMM_ARGUMENT_SHIFT)
 
 
 def resolve_mx_gmm_tile(tile: str | None = None) -> str:

@@ -1,5 +1,5 @@
 diff --git a/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h b/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
-index 91a634b..4f7a0f6 100644
+index 91a634b..e6c8882 100644
 --- a/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
 +++ b/moe/moe_token_permute_grad/op_kernel/moe_token_permute_grad.h
 @@ -31,7 +31,7 @@ public:
@@ -68,3 +68,11 @@ index 91a634b..4f7a0f6 100644
      }
  
      this->outGM.SetGlobalBuffer(
+@@ -202,4 +202,7 @@
+             this->probs_tensor = temp_probs_tensor;
+         }
+     }
++    // DeQue hands the copy to V. GetValue reads the route indices on S.
++    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
++    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+     this->indicesLocal = this->indices_inque.template DeQue<T2>();

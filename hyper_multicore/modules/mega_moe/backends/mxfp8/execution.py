@@ -328,6 +328,16 @@ def _stage_backward_source(workspace, metadata, dy, source_bytes, expert_output,
     return (workspace.source_buffer if pull else source), None, grad_probs
 
 
+def _bind_dispatch_dy(shared, source, scale):
+    """Use this launch's token-major dY rows without retaining source or scale in the plan."""
+    dy = shared['dy']
+    if not (source.dtype == scale.dtype == torch.uint8 and source.numel() == dy.numel()
+            and scale.numel() * 32 == dy.numel() and source.is_contiguous() and scale.is_contiguous()
+            and source.device == scale.device == dy.device and dy.dtype == torch.bfloat16):
+        raise ValueError("Shared dA requires the full MX Dispatch row and scale planes")
+    shared.update(dispatch_dy_row=source, dispatch_dy_row_scale=scale)
+
+
 def _shared_backward_temporaries(dy, width, replay_activation, buffers):
     """Match the shared portion of mx_push_backward_buffers for both allocation paths."""
     names = ('da', 'dx', 'dy_row', 'dy_row_scale', 'dy_col', 'dy_col_scale',
@@ -980,7 +990,10 @@ class MXFP8Execution:
                 shared = self._bind_shared_backward(
                     plan, dy, partial_dtype, shared_saved, shared_weights, direct[2:], prepared.shared)
                 shared.update(replay_shared)
-                buffers.extend(shared[name] for name in plan.backward.host.shared_buffer_names)
+                names = plan.backward.host.shared_buffer_names
+                if 'dispatch_dy_row' in names:
+                    _bind_dispatch_dy(shared, source, source_scale)
+                buffers.extend(shared[name] for name in names)
             if spec.fuse_backward_epilogue:
                 grad_hidden = torch.empty_like(dy)
                 buffers.extend((restore_mapping, grad_hidden))
