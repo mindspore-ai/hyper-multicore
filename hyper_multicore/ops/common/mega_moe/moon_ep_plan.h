@@ -18,7 +18,7 @@ struct MoonEPPlan {
         return best;
     }
 
-    HMC_MOE_INLINE void Match(int32_t rows, int32_t tolerance) {
+    HMC_MOE_INLINE void Match(int32_t rows) {
         const int32_t peers = output.peers, home = output.home;
         for (int32_t r = 0; r < peers; ++r) {
             int32_t delta = -(rows / peers) - (r < rows % peers);
@@ -41,7 +41,8 @@ struct MoonEPPlan {
             for (int32_t r = 1; r < peers; ++r)
                 if (balance.GetValue(r) < balance.GetValue(dst)) dst = r;
             const int32_t need = -balance.GetValue(dst), extra = balance.GetValue(owner);
-            if (extra <= tolerance && need <= tolerance) break;
+            // The balances sum to zero. No deficit means all ranks met their targets.
+            if (need == 0) break;
             donor.SetValue(dst, owner);
             quota.SetValue(dst, need);
             balance.SetValue(owner, extra - need);
@@ -85,11 +86,10 @@ struct MoonEPPlan {
 
     HMC_MOE_INLINE bool Build(int32_t rows, Tensor access) {
         const int32_t home = output.home, peers = output.peers;
-        const int32_t slack = rows / peers >= 3 * home * 64 ? home * 64 : 0;
-        Match(rows, slack);
+        Match(rows);
         Assign();
         // An expert's occurrences are consumed by destination rank, including
-        // its owner. Only interior boundaries round down to column blocks.
+        // its owner. Preserve each quota down to the last row.
         for (int32_t dst = 0; dst < peers; ++dst) {
             const int32_t first = dst * home, owner = donor.GetValue(dst);
             int32_t used = 0;
@@ -103,11 +103,8 @@ struct MoonEPPlan {
                 const int32_t e = owner * home + j;
                 const int32_t start = cursor.GetValue(e), stop = start + n;
                 cursor.SetValue(e, stop);
-                const int32_t lo = slack ? start / 64 * 64 : start;
-                const int32_t hi = slack && stop < totals.GetValue(e) ? stop / 64 * 64 : stop;
-                if (lo == hi) continue;
                 if (!access.GetValue(owner * peers + dst)) return false;
-                Insert(first, first + used++, e, lo, hi);
+                Insert(first, first + used++, e, start, stop);
             }
         }
         return true;

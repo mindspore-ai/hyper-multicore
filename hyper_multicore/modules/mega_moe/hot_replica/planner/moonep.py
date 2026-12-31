@@ -19,14 +19,13 @@ from math import ceil
 
 
 def moon_receive_rows(mean_bound: int, home: int, factor: float | None) -> int:
-    """Reserve rows without changing MoonEPPlan::Match or its K64 boundaries."""
+    """Reserve workspace independently of the per-step MoonEP quotas."""
     if factor is not None:
         if factor > 2**31 - 1:
             raise ValueError("MoonEP device_route_receive_factor exceeds the INT32 row limit")
         return ceil(mean_bound * factor)
-    # Small inputs use exact cuts. Above the threshold, each physical interval
-    # can gain at most 63 rows. A receiver matches its target before rounding
-    # (2 * home intervals). Only non-receivers can retain 64 * home excess.
+    # Keep the existing bounded workspace layout for large inputs.
+    # This headroom never increases a rank's target in the device planner.
     if mean_bound < 3 * home * 64:
         return mean_bound
     return mean_bound + (64 + 63) * home
@@ -37,8 +36,8 @@ class MoonEPPlanner:
     """Select MoonEP balancing, physical slot order and ordered Top8 reductions.
 
     Uses only MegaMoE's device planner and transport. Each rank reserves one
-    guest slot per home expert. Bounded routing covers the balance tolerance
-    and K64 rounding unless an explicit receive factor overrides the reservation.
+    guest slot per home expert. Rank loads differ by at most one row.
+    Bounded routing reserves workspace independently of these quotas.
     Exact routing uses the live placement.
     """
 

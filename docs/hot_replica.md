@@ -144,10 +144,10 @@ experts = MegaMoeExperts(
 - Push 和 Pull 均支持。每卡保留与原属专家数相同的借入槽，保留空槽位置。倍率不改变专家选择、借槽、行序或归约顺序。
 - 上例显式指定 BF16，以便和使用 BF16 通信的 PanGu 对照。使用 UDMA 时，去掉 `forward_dispatch_dtype="bf16"` 即采用默认的 MXFP8 索引 Push。通信精度变化可能影响逐位对齐。
 - 前向传输 MXFP8 且使用整专家调度时，`aiv_bound` 默认融合路由元数据。设置 `fuse_route_metadata=False` 可改用独立设备规划。两条路径都按原始 Top8 顺序归约，不接受 `token_reduction="expert_order_fp32"`。
-- 有界模式默认根据源上界、Top-K 和原属专家数自动预留。记 `M = device_route_token_bound × top_k`，每卡原属专家数为 L。若 `M < 192 × L` 则预留 M 行，否则预留 `M + 127 × L` 行。上例每卡上限为 33530 行，工作区再按计算块对齐。推导见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
-- 显式设置 `device_route_receive_factor` 时，有界接收硬限改为 `ceil(M × factor)`，不额外补齐安全余量。倍率须为不小于 1.0 的有限数。1.0 可能不足以容纳均衡容差和切分取整。超过上限或预取边不可达时会报错。
+- 有界模式默认根据源上界、Top-K 和原属专家数自动预留。记 `M = device_route_token_bound × top_k`，每卡原属专家数为 L。若 `M < 192 × L` 则预留 M 行，否则预留 `M + 127 × L` 行。上例每卡上限为 33530 行，工作区再按计算块对齐。预留空间不影响本轮均分配额，详见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
+- 显式设置 `device_route_receive_factor` 时，有界接收硬限改为 `ceil(M × factor)`，不额外补齐安全余量。倍率须为不小于 1.0 的有限数。取 1.0 时为每卡预留 M 行，足以容纳均分配额。超过上限或预取边不可达时会报错。
 - 切换到 `route_mode="exact"` 时，省略源上界和接收倍率，按实际落位准备工作区。
-- 规划器按来源顺序分配连续区间。输出和 dX 按八个选择的顺序做 FP32 累加，最后转为 BF16。额外槽位会增加显存占用。策略细节见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
+- 规划器按总行数均分，余数依次分给编号靠前的卡。每个专家按实际配额切分连续区间，切点可以落在 64 行块内。输出和 dX 按八个选择的顺序做 FP32 累加，最后转为 BF16。额外槽位会增加显存占用。策略细节见[设备规划](design/hot_replica_design.md#moonep-均衡策略)。
 - 逐位对照还需要相同的原生规划规则、初始权重、输入、路由概率、激活参数和确定性设置。不同模型、训练配置和运行时版本应分别验证。
 
 ### 与 MegaMoE 配置的关系
